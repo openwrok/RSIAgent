@@ -226,14 +226,28 @@ fn the_candidate_vectors_hold() {
         assert_eq!(got.candidates.len(), want.len(), "{name}: {got:?}");
         for (got, want) in got.candidates.iter().zip(want) {
             assert_eq!(family(got), want["family"], "{name}");
-            assert_eq!(got.signal.subject(), want["subject"], "{name}");
-            assert_eq!(json!(got.signal.qualifier()), want["qualifier"], "{name}");
+            assert_eq!(got.subject.as_str(), want["subject"], "{name}");
+            assert_eq!(json!(got.qualifier.as_deref()), want["qualifier"], "{name}");
             assert_eq!(json!(got.failed), want["failed"], "{name}");
             if let Some(summary) = want.get("narrative_summary") {
                 // The command_failed line is not part of the vectors.
-                assert_eq!(&got.narrative_summary, summary, "{name}");
+                assert_eq!(&got.narrative_summary.as_str(), summary, "{name}");
             }
-            assert_eq!(got.signal_sha256, got.signal.sha256().unwrap());
+            let expected_signal = match got.family {
+                SignalFamily::Command => {
+                    evo_storage::memory::signal::MemorySignal::command(got.subject.as_str())
+                        .unwrap()
+                }
+                SignalFamily::Fix => evo_storage::memory::signal::MemorySignal::fix(
+                    got.subject.as_str(),
+                    got.qualifier.as_deref().unwrap(),
+                )
+                .unwrap(),
+                SignalFamily::Path => {
+                    evo_storage::memory::signal::MemorySignal::path(got.subject.as_str()).unwrap()
+                }
+            };
+            assert_eq!(got.signal_sha256, expected_signal.sha256().unwrap());
         }
     }
 }
@@ -342,7 +356,11 @@ fn the_three_fixed_signals_come_out_of_extraction() {
             .iter()
             .find(|c| c.signal_sha256 == case["sha256"].as_str().unwrap())
             .unwrap_or_else(|| panic!("{}: {got:?}", case["name"]));
-        assert_eq!(serde_json::to_value(&found.signal).unwrap(), case["input"]);
+        assert_eq!(found.subject.as_str(), case["input"]["subject"]);
+        assert_eq!(
+            json!(found.qualifier.as_deref()),
+            case["input"]["qualifier"]
+        );
         checked += 1;
     }
     assert_eq!(checked, 3);
@@ -422,7 +440,7 @@ fn the_last_structured_line_stands_in_for_a_diagnostic_and_nothing_else_does() {
     let u = got
         .candidates
         .iter()
-        .find(|c| c.signal.subject() == "u")
+        .find(|c| c.subject.as_str() == "u")
         .unwrap();
     assert_eq!(u.own_details, None);
 }
@@ -462,13 +480,16 @@ fn a_path_is_found_only_as_a_file_section_of_the_diff() {
     let renamed = "diff --git a/o.c b/n.c\nsimilarity index 100%\nrename from o.c\nrename to n.c\n";
     assert!(found("n.c", renamed));
     assert!(!found("o.c", renamed));
-    let binary = "diff --git a/x y.bin b/x y.bin\nBinary files a/x y.bin and b/x y.bin differ\n";
-    assert!(found("x y.bin", binary));
+    let binary = "diff --git a/x_y.bin b/x_y.bin\nBinary files a/x_y.bin and b/x_y.bin differ\n";
+    assert!(found("x_y.bin", binary));
+    // Paths containing spaces or non-ASCII characters are rejected by admission.
+    let spaced_bin =
+        "diff --git a/x y.bin b/x y.bin\nBinary files a/x y.bin and b/x y.bin differ\n";
+    assert!(!found("x y.bin", spaced_bin));
     let spaced = "diff --git a/x y b/x y\n--- a/x y\t\n+++ b/x y\t\n@@ -1 +1 @@\n-a\n+b\n";
-    assert!(found("x y", spaced));
+    assert!(!found("x y", spaced));
     let quoted = "diff --git \"a/\\303\\251\\t.c\" \"b/\\303\\251\\t.c\"\n--- \"a/\\303\\251\\t.c\"\n+++ \"b/\\303\\251\\t.c\"\n@@ -1 +1 @@\n-a\n+b\n";
-    // The signal of the event path turns the tab into a space, as does that of the section.
-    assert!(found("é\t.c", quoted));
+    assert!(!found("é\t.c", quoted));
     let broken = "diff --git \"a/q\\q\" \"b/q\\q\"\n--- \"a/q\\q\"\n+++ \"b/q\\q\"\n@@ -1 +1 @@\n";
     assert!(!found("q", broken));
     // Only mentioned in a hunk.
@@ -573,12 +594,15 @@ fn role_and_call_id_are_never_stored() {
 
 #[test]
 fn texts_are_cut_at_character_boundaries_and_output_is_stable() {
-    let long = "界".repeat(400);
+    // Non-alphabetic 3-byte UTF-8 punctuation (`—`) stays admitted while
+    // exercising multi-byte character-boundary truncation at every limit.
+    let long = "—".repeat(400);
     let output: String = (0..20).map(|i| format!("error: {i} {long}\n")).collect();
+    let cmd = "x".repeat(512);
     let mut trace = Trace::default();
-    trace.run_at(1, &format!("make {long}"), "error", json!(1), &output);
+    trace.run_at(1, &cmd, "error", json!(1), &output);
     trace.change(2, "a.c");
-    trace.run_at(3, &format!("make {long}"), "ok", json!(0), &output);
+    trace.run_at(3, &cmd, "ok", json!(0), &output);
     trace.longer_section("a.c", &format!("+{}\n", long.repeat(4)));
     let got = trace.extract();
     let by_family = |name| got.candidates.iter().find(|c| family(c) == name).unwrap();
@@ -684,12 +708,6 @@ fn a_command_summary_never_cuts_its_exit_code() {
             &[("command: ", 1), ("x", 491), (" -> exit 127", 1)],
         ),
         (
-            &[("x", 492), ("界", 6)],
-            1,
-            "error: z",
-            &[("command: ", 1), ("x", 492), (" -> exit 1", 1)],
-        ),
-        (
             &[("x", 493)],
             1,
             "error: z",
@@ -716,24 +734,14 @@ fn a_command_summary_never_cuts_its_exit_code() {
         (
             &[("x", 481)],
             1,
-            "error: 界",
+            "error: —",
             &[("command: ", 1), ("x", 481), (" -> exit 1 | error: ", 1)],
         ),
         (
             &[("x", 480)],
             1,
-            "error: 界",
-            &[("command: ", 1), ("x", 480), (" -> exit 1 | error: 界", 1)],
-        ),
-        (
-            &[("make ' -> exit 7' ", 1), ("x", 480)],
-            3,
-            "",
-            &[
-                ("command: make ' -> exit 7' ", 1),
-                ("x", 475),
-                (" -> exit 3", 1),
-            ],
+            "error: —",
+            &[("command: ", 1), ("x", 480), (" -> exit 1 | error: —", 1)],
         ),
     ];
     for (subject, exit, diagnostic, summary) in cases {
@@ -748,6 +756,10 @@ fn a_command_summary_never_cuts_its_exit_code() {
         assert_eq!(signal.subject(), subject);
         assert_eq!(got.candidates[0].signal_sha256, signal.sha256().unwrap());
     }
+    // Non-ASCII alphabetic diagnostic line is dropped; the command summary stays valid.
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "error: 界");
+    assert_eq!(summaries(&trace.extract()), ["command: make -> exit 1"]);
 }
 
 /// The summary of the fix of `command`, which failed with `error` and changed `paths`.
@@ -763,32 +775,50 @@ fn fix_summary(command: &str, error: &str, paths: &[&str]) -> String {
     summaries(&got)[0].to_owned()
 }
 
+/// Build an admitted multi-segment path of exact length `len` (<= 200, each
+/// segment <= 64).
+fn valid_long_path(prefix: char, len: usize) -> String {
+    assert!(len <= 200);
+    let mut parts = Vec::new();
+    let mut left = len;
+    while left > 60 {
+        parts.push(prefix.to_string().repeat(60));
+        left -= 61;
+    }
+    parts.push(prefix.to_string().repeat(left));
+    parts.join("/")
+}
+
 #[test]
 fn a_fix_summary_leaves_out_what_it_cannot_hold_whole() {
-    let head = "fix: make | was: error: x";
+    // Use a long admitted command so the room left for ` | changed: ...` is
+    // tightly bounded while every path still respects the 200-byte path cap.
+    let cmd = "x".repeat(360);
+    let head = format!("fix: {cmd} | was: error: x");
     let room = 512 - head.len() - " | changed: ".len();
-    let fits = "p".repeat(room);
+    assert!(room <= 200);
+    let fits = valid_long_path('p', room);
     assert_eq!(
-        fix_summary("make", "error: x", &[&fits]),
+        fix_summary(&cmd, "error: x", &[&fits]),
         format!("{head} | changed: {fits}")
     );
-    let long = "p".repeat(room + 1);
-    assert_eq!(fix_summary("make", "error: x", &[&long]), head);
+    let long = valid_long_path('p', room + 1);
+    assert_eq!(fix_summary(&cmd, "error: x", &[&long]), head);
     // One path too long does not take the shorter ones with it.
     assert_eq!(
-        fix_summary("make", "error: x", &[&long, "b.c"]),
+        fix_summary(&cmd, "error: x", &[&long, "b.c"]),
         format!("{head} | changed: b.c")
     );
-    let first = "p".repeat(room - ", b.c".len());
+    let first = valid_long_path('q', room - ", b.c".len());
     assert_eq!(
-        fix_summary("make", "error: x", &[&first, "b.c", "c.c"]),
+        fix_summary(&cmd, "error: x", &[&first, "b.c", "c.c"]),
         format!("{head} | changed: {first}, b.c")
     );
 
     // The error line is cut at a character boundary, the subject before it.
     let command = "x".repeat(512 - "fix:  | was: ".len() - 8);
     assert_eq!(
-        fix_summary(&command, "error: 界", &["a.c"]),
+        fix_summary(&command, "error: —", &["a.c"]),
         format!("fix: {command} | was: error: ")
     );
     for (left, was) in [(9, " | was: e"), (8, ""), (0, "")] {
@@ -826,20 +856,15 @@ fn path_summary(path: &str, starts: &[&str]) -> String {
 fn a_path_summary_leaves_out_what_it_cannot_hold_whole() {
     let hunks = " | hunks: +1,2, +6,2, +11";
     let starts = ["+1,2", "+6,2", "+11"];
-    let path = "p".repeat(512 - "edit: ".len() - hunks.len());
+    let path = valid_long_path('p', 200);
     assert_eq!(path_summary(&path, &starts), format!("edit: {path}{hunks}"));
-    let path = format!("{path}p");
-    assert_eq!(
-        path_summary(&path, &starts),
-        format!("edit: {path} | hunks: +1,2, +6,2")
-    );
-    let path = "p".repeat(512 - "edit:  | hunks: +1,2".len() + 1);
-    assert_eq!(path_summary(&path, &starts[..1]), format!("edit: {path}"));
-    let path = format!("{}界界", "p".repeat(504));
-    assert_eq!(
-        path_summary(&path, &starts),
-        format!("edit: {}", "p".repeat(504))
-    );
+    // Paths exceeding the 200-byte admission cap or 64-byte segment cap yield no candidate.
+    for over in [format!("{path}x"), "p".repeat(65)] {
+        let mut trace = Trace::default();
+        trace.change(1, &over);
+        trace.section(&over);
+        assert!(trace.extract().candidates.is_empty(), "{over}");
+    }
     // With no hunk at all the label stays, as long as it fits.
     assert_eq!(path_summary("a.bin", &[]), "edit: a.bin | hunks: ");
 }
@@ -910,7 +935,7 @@ fn a_result_of_a_shared_call_is_still_judged_by_its_own_command() {
         let got = extract(events, None).unwrap();
         got.candidates
             .iter()
-            .map(|c| c.signal.subject().to_owned())
+            .map(|c| c.subject.as_str().to_owned())
             .collect()
     };
     // The call passes, the first result's own command reads a file.
@@ -1157,8 +1182,8 @@ fn a_path_left_over_keeps_the_fix_with_its_own_patch_only() {
         "{other}"
     );
     assert_eq!(
-        got.candidates[0].own_details,
-        Some(format!("error: x\n{}", modified("k.py"))),
+        got.candidates[0].own_details.as_deref(),
+        Some(format!("error: x\n{}", modified("k.py")).as_str()),
         "{other}"
     );
     assert!(got.gap_reasons.is_empty(), "{other}");
@@ -1307,8 +1332,8 @@ fn a_section_naming_a_hidden_path_is_not_used() {
             "{section}"
         );
         assert_eq!(
-            got.candidates[1].own_details,
-            Some(modified("k.py")),
+            got.candidates[1].own_details.as_deref(),
+            Some(modified("k.py").as_str()),
             "{section}"
         );
         assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
@@ -1366,16 +1391,27 @@ fn the_qualifier_is_normalized_from_the_whole_line() {
         let second = fix(&line("fedcba9876543210"));
         assert_eq!(first.signal_sha256, second.signal_sha256, "{head}");
         let want = format!("{head}{filler} <hex>");
-        assert_eq!(first.signal.qualifier(), Some(want.as_str()));
-        // The stored line is still cut at 240 bytes.
+        assert_eq!(first.qualifier.as_deref(), Some(want.as_str()));
+        // Whole-line admission masks the 16-hex token to `<hex>` before cutting at 240.
         let details = first.own_details.unwrap();
-        assert_eq!(details.lines().next().unwrap().len(), 240, "{head}");
+        assert_eq!(details.lines().next().unwrap(), want, "{head}");
     }
     // The first diagnostic is used even when other lines follow.
     let got = fix("error: at 0xab:12\ntest a ... FAILED");
-    assert_eq!(got.signal.qualifier(), Some("error: at <hex>:<n>"));
+    assert_eq!(got.qualifier.as_deref(), Some("error: at <hex>:<n>"));
     let long = fix(&format!("error: {}", "z".repeat(400)));
-    assert_eq!(long.signal.qualifier().unwrap().len(), 256);
+    assert_eq!(long.qualifier.as_deref().unwrap().len(), 256);
+    // An admitted line longer than 240 bytes is cut at 240 bytes.
+    assert_eq!(
+        long.own_details
+            .as_deref()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .len(),
+        240
+    );
 }
 
 #[test]
@@ -1475,17 +1511,28 @@ const CUT_ASSIGNMENT: &str = " token=Ab3dE6gH9kL2\\x";
 
 #[test]
 fn the_recheck_reads_the_subject() {
+    // Admission sanitizes unwhitelisted args before truncation so no secret leaks.
     let command = format!("make {}{CUT_ASSIGNMENT}", "x".repeat(487));
     assert_eq!(command.find('\\'), Some(511));
     let mut trace = Trace::default();
     trace.run_at(1, &command, "ok", json!(0), "");
     let got = trace.extract();
+    assert_eq!(got.candidates.len(), 1);
+    assert_eq!(got.candidates[0].subject.as_str(), "make <arg> <arg>");
+    assert!(!format!("{got:?}").contains("Ab3dE6"));
+
+    // A secret joined only after cleaning still triggers the output tripwire recheck.
+    let split = format!("gh\u{1}p_{}", "a1B2".repeat(10));
+    let mut trace = Trace::default();
+    trace.run_at(1, &split, "ok", json!(0), "");
+    let got = trace.extract();
     assert!(got.candidates.is_empty(), "{:?}", got.candidates);
-    assert_eq!(got.gap_reasons, ["output_tripwire:assignment_unquoted"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
 }
 
 #[test]
 fn the_recheck_reads_the_qualifier() {
+    // Record-side admission masks the token value before truncation so no secret leaks.
     let line = format!("error: {}{CUT_ASSIGNMENT}", "y".repeat(229));
     assert_eq!(line.find('\\'), Some(255));
     let mut trace = Trace::default();
@@ -1493,14 +1540,29 @@ fn the_recheck_reads_the_qualifier() {
     trace.change(2, "a.c");
     trace.run_at(3, "make", "ok", json!(0), "");
     let got = trace.extract();
+    assert!(!format!("{got:?}").contains("Ab3dE6"));
+    assert!(
+        got.candidates[0]
+            .qualifier
+            .as_deref()
+            .unwrap()
+            .contains("token=<opaque>")
+    );
+
+    // A secret joined in the qualifier by cleaning drops the fix via output_tripwire.
+    let split = format!("error: gh\u{1}p_{}", "a1B2".repeat(10));
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), &split);
+    trace.change(2, "a.c");
+    trace.run_at(3, "make", "ok", json!(0), "");
+    let got = trace.extract();
     assert_eq!(summaries(&got), ["command: make -> exit 0"]);
-    assert_eq!(got.gap_reasons, ["output_tripwire:assignment_unquoted"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
 }
 
 #[test]
 fn the_recheck_reads_the_details() {
-    // The whole value has too little entropy to be a secret; what the line cut
-    // leaves of it has not.
+    // Record-side admission masks `--password=...` before line truncation.
     let line = format!(
         "error: {} --password=Xy7Qk9Lm2Pz{}",
         "y".repeat(206),
@@ -1510,8 +1572,22 @@ fn the_recheck_reads_the_details() {
     // A success: no diagnostic in the summary.
     trace.run_at(1, "make", "ok", json!(0), &line);
     let got = trace.extract();
+    assert!(!format!("{got:?}").contains("Xy7Qk9"));
+    assert!(
+        got.candidates[0]
+            .own_details
+            .as_deref()
+            .unwrap()
+            .contains("--password=<opaque>")
+    );
+
+    // A secret in details joined by cleaning drops the candidate on recheck.
+    let split = format!("error: gh\u{1}p_{}", "a1B2".repeat(10));
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "ok", json!(0), &split);
+    let got = trace.extract();
     assert!(got.candidates.is_empty(), "{:?}", got.candidates);
-    assert_eq!(got.gap_reasons, ["output_tripwire:secret_option_unquoted"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
 }
 
 #[test]
@@ -1590,8 +1666,8 @@ const BOTH: [&str; 2] = ["a.py", "t.py"];
 fn assert_patch(got: &Extraction, kept: &str, what: &str) {
     assert_eq!(got.candidates[0].family, SignalFamily::Fix, "{what:?}");
     assert_eq!(
-        got.candidates[0].own_details,
-        Some(format!("error: x\n{kept}")),
+        got.candidates[0].own_details.as_deref(),
+        Some(format!("error: x\n{kept}").as_str()),
         "{what:?}"
     );
     assert!(got.gap_reasons.is_empty(), "{what:?}");
@@ -1737,6 +1813,6 @@ fn the_rule_file_is_the_reviewed_one() {
     let bytes = include_bytes!("../../../governance/memory-extractor.toml");
     assert_eq!(
         evo_core::hash(bytes),
-        "93b55214674a0fedf0c4736e9d1822909604c44a183b2b99100679459a0e54dc"
+        "01ccd316f120030bcc9d580ffcbb7e094d033bbbb5124b4db9472ec98e1a7da5"
     );
 }

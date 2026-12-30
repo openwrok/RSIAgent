@@ -174,3 +174,14 @@ These items concern the shipped programs too.
 - **Optimization calls outside formal evaluation** can still be compiled by another build on an old profile, and a custom host can run them through its own model transport. Their results cannot get a ticket, so check the build before you spend money.
 - **A repeated command is refused as `forbidden` although the credential is right.** Often nothing is damaged: the answer is the same when an id is sent again with different content, and when `bootstrap` is repeated after the authority program was restarted. If the first command succeeded, do not repeat it. Otherwise the record that the first command stored may be damaged; it is not replaced. Send the command again with a new id. The id of a host or profile in the `v2` format is computed from the record, so it changes only when the record changes. For `freeze_profile` use a new `profile_id` as well, or the existing releases stop; a new `profile_id` also needs a new host registration (see the host item above). Whatever names the old id must also be made again with the new one: a profile names its host and provider, an evaluation names its candidate.
 - **Damage from repeated commands in earlier builds is not repaired.** If an earlier build ran the same registration command twice, what depended on the first run stays unusable. Restore a backup taken before the repeat, if the restore accepts it (this path has not been tested), or promote a new, different candidate. After such a promotion the earlier releases stay unreadable and cannot be rollback targets.
+
+## Memory extraction
+
+Deterministic memory extraction runs without a model and gates every emitted byte through the admission rules (plan2:AM-11, plan2:D-64, plan2:D-39). Known limitations of these rules:
+
+- **Instruction text without a locator.** Plain-English imperative sentences that contain no URL, hostname, email, or IP address are rejected on a best-effort basis by signal phrases and can still reach stored candidates.
+- **Multi-line payloads.** Admission inspects one line at a time; an instruction or credential split across multiple lines may not be caught.
+- **Two-label domains ending in a code extension.** Two-label names whose suffix matches a common source or configuration file extension (such as `.rs`, `.py`, `.sh`, `.go`, `.md`) are treated as file names rather than bare hostnames.
+- **Non-ASCII diagnostic lines.** Free-text diagnostic lines containing non-ASCII letters are dropped rather than stored.
+- **Short bare passwords in prose.** Short passwords written inline without an assignment, flag, or URL structure are not caught.
+- **Command gate budget and nesting limits.** Commands that exceed the gate's byte-reading budget or nesting limit (8) are treated as read-only without emitting a gap reason. Arithmetic shifts such as `$((1<<2))` are conservatively treated as here-documents and refused by the gate.

@@ -146,16 +146,32 @@ pattern = '^Found [0-9]+ errors?(?: in (?:[0-9]+ files?|the same file, starting 
 class = 'summary'
 pattern = '^(?:✖|×) [0-9]+ problems? \([0-9]+ errors?, [0-9]+ warnings?\)$'
 
-# Diagnostics: rustc, cargo, Rust panics.
+# Diagnostics: rustc, cargo, Rust panics, and tool-agnostic diagnostic shapes.
 [[structured_line]]
 class = 'diagnostic'
-pattern = '^(?:error|warning)(?:\[[A-Za-z0-9_:]+\])?: '
+pattern = '^(?:error|warning)(?:\[[A-Za-z0-9_:-]+\])?: '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^\[(?:ERROR|FATAL|WARN|WARNING|ERR)\] '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^(?:ERROR|WARNING|CRITICAL|FATAL)(?: - |: )'
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^[A-Z][A-Za-z0-9_]* (?:error|warning): '
 
 [[structured_line]]
 class = 'diagnostic'
 pattern = '^thread \x27[^\x27]*\x27(?: \([0-9]+\))? panicked at '
 
 # gcc, clang and their linkers.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^[A-Za-z_./][A-Za-z0-9_./-]*:[0-9]+:(?:[0-9]+:)? (?i:fatal error|fatal|error|warning|warn|note): '
+
 [[structured_line]]
 class = 'diagnostic'
 pattern = '^[^ :]+:[0-9]+:(?:[0-9]+:)? (?:fatal error|error|warning|note): '
@@ -168,10 +184,39 @@ pattern = '^(?:gcc|g\+\+|cc|cc1|cc1plus|clang|clang\+\+|ld|collect2): (?:fatal )
 class = 'diagnostic'
 pattern = '^[^ :]+:[0-9]+: undefined reference to '
 
-# tsc, plain and pretty.
 [[structured_line]]
 class = 'diagnostic'
-pattern = '^(?:[^ ]+\([0-9]+,[0-9]+\): |[^ :]+:[0-9]+:[0-9]+ - )?(?:error|warning) TS[0-9]+: '
+pattern = '^[^ :]+: (?:in function .*undefined reference to |undefined reference to |multiple definition of )'
+
+# tsc, dotnet/msbuild/csc, and tool-agnostic coded diagnostics.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^(?:[^ ]+\([0-9]+,[0-9]+\): |[^ :]+:[0-9]+:[0-9]+(?: - |: ))?(?:error|warning)(?:\[[A-Za-z0-9_:-]+\]| [A-Z]{1,6}[0-9]{2,6}): '
+
+# Elixir, R, Gradle, Webpack/Node, psql, and shell errors.
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^\*\* \([A-Za-z0-9_.]+(?:Error|Exception)\) '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^Error in [^:]+: '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^> (?:Could not |Execution failed for |Compilation failed)'
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^Module not found: '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^[^ :]+:[^ :]+:[0-9]+: (?:ERROR|FATAL|WARNING): '
+
+[[structured_line]]
+class = 'diagnostic'
+pattern = '^(?:bash|sh|zsh|dash): [^ :]+: '
 
 # eslint, under its file heading.
 [[structured_line]]
@@ -246,7 +291,13 @@ pattern = '^(?:PASS|FAIL) [^ ]+\.[cm]?[jt]sx?(?: > .+| \([0-9.]+ ?m?s\))?$'
 class = 'test_case_result'
 pattern = '^--- (?:PASS|FAIL|SKIP): [^ ]+ \([0-9.]+s\)$'
 
-# Locations: rustc, Python, JavaScript, then `file:line` of any tool.
+# Tool-agnostic FAILED line.
+[[structured_line]]
+class = 'test_case_result'
+pattern = '^FAILED .+'
+
+# Locations: rustc, Python, JavaScript, then `file:line` of any tool (including
+# extensionless build files such as `BUILD:86:8: ...`).
 [[structured_line]]
 class = 'file_line_location'
 pattern = '^--> [^ ]+:[0-9]+:[0-9]+$'
@@ -262,3 +313,7 @@ pattern = '^at (?:[^()]+ \([^ ()]+:[0-9]+:[0-9]+\)|[^ ()]+:[0-9]+:[0-9]+)$'
 [[structured_line]]
 class = 'file_line_location'
 pattern = '^[^ :]+\.[A-Za-z0-9]{1,8}:[0-9]+(?::[0-9]+)?(?::(?: |$)|$)'
+
+[[structured_line]]
+class = 'file_line_location'
+pattern = '^[A-Za-z_./][A-Za-z0-9_./-]*:[0-9]+(?::[0-9]+)?(?::(?: |$)|$)'

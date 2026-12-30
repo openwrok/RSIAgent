@@ -1,13 +1,20 @@
 //! The three candidate families, derived without a model (plan2:AM-11,
 //! plan2:D-64, plan2:RV-69, plan2:D-121, plan2:A1-05). Every text comes from
-//! prepared events that passed the gate and from the redacted diff. A fix all
-//! of whose changed paths the tripwire replaced is only a gap reason, as is
-//! every fix when the diff names grader material.
+//! prepared events that passed the gate and from the redacted diff, and every
+//! byte stored in a candidate passes through the single admission gate in
+//! `admit.rs`. Pre-admission `MemorySignal` values are used only to compute
+//! `signal_sha256` and are discarded immediately.
+use super::admit::{
+    AdmitPolicy, AdmittedCandidateContent, AdmittedCommand, AdmittedLine, AdmittedPatch,
+    AdmittedPath, AdmittedText, admit_command_with_policy, admit_patch_section_with_policy,
+    admit_path_with_policy, compose_command_candidate, compose_fix_candidate,
+    compose_path_candidate,
+};
 use super::gate::gate;
-use super::lines::{Line, Structured, cut, structured};
+use super::lines::{AdmittedStructured, AdmittedStructuredLine, structured_admitted};
 use super::prepare::{DiffInput, EventKind, Outcome, Prepared, ToolClass, TraceEvent, prepare};
 use super::tripwire::{Class, Rule, detect, rules};
-use evo_core::Result;
+use evo_core::{Error, Result};
 use evo_storage::memory::signal::{MemorySignal, SignalFamily, clean, normalize_path};
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,10 +22,6 @@ use std::ops::Range;
 use std::rc::Rc;
 
 pub const CANDIDATES_MAX: usize = 16;
-const SUMMARY_MAX_BYTES: usize = 512;
-const OWN_DETAILS_MAX_BYTES: usize = 4000;
-const FIX_DETAILS_MAX_BYTES: usize = 2000;
-const PATCH_PREFIX_MAX_BYTES: usize = 2000;
 const CHANGED_PATHS_MAX: usize = 3;
 const HUNKS_MAX: usize = 3;
 const SECTION_START: &str = "diff --git ";
@@ -38,13 +41,14 @@ fn work(steps: usize) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    pub signal: MemorySignal,
     pub signal_sha256: String,
     pub family: SignalFamily,
+    pub subject: AdmittedText,
+    pub qualifier: Option<AdmittedText>,
     /// Only a command candidate says whether its execution failed.
     pub failed: Option<bool>,
-    pub narrative_summary: String,
-    pub own_details: Option<String>,
+    pub narrative_summary: AdmittedText,
+    pub own_details: Option<AdmittedText>,
     pub basis_event_index: u64,
 }
 
@@ -52,12 +56,36 @@ pub struct Candidate {
 pub struct Extraction {
     /// At most `CANDIDATES_MAX`, in priority order.
     pub candidates: Vec<Candidate>,
-    /// Of preparation, the gate and the candidates, in that order.
+    /// Of preparation, the gate, tainted executions, and the candidates, in that
+    /// order.
     pub gap_reasons: Vec<String>,
     pub prepared: Prepared,
 }
 
+/// Gate extraction behind the bank's `extraction_enabled` switch (plan2:D-39).
+/// When disabled, returns `Conflict("extraction_disabled")` immediately with
+/// zero work and zero candidates.
+pub fn extract_if_enabled(
+    extraction_enabled: bool,
+    events: &[TraceEvent],
+    diff: Option<DiffInput<'_>>,
+) -> Result<Extraction> {
+    if !extraction_enabled {
+        return Err(Error::Conflict("extraction_disabled".into()));
+    }
+    extract(events, diff)
+}
+
 pub fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Extraction> {
+    extract_with_policy(events, diff, AdmitPolicy::STRICT)
+}
+
+#[doc(hidden)]
+pub fn extract_with_policy(
+    events: &[TraceEvent],
+    diff: Option<DiffInput<'_>>,
+    policy: AdmitPolicy,
+) -> Result<Extraction> {
     let prepared = prepare(events, diff)?;
     let gated = gate(&prepared.events);
     work(gated.bytes_read as usize);
@@ -67,9 +95,15 @@ pub fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Ext
     let (sections, graded) = prepared
         .diff
         .as_ref()
-        .map(|diff| sections(&diff.text, &mut hidden))
+        .map(|diff| sections(&diff.text, &mut hidden, policy))
         .unwrap_or_default();
-    let (executions, changes) = observed(&prepared.events, &gated.passed_event_indexes, &hidden)?;
+    let (executions, changes) = observed(
+        &prepared.events,
+        &gated.passed_event_indexes,
+        &hidden,
+        policy,
+        &mut gap_reasons,
+    )?;
     let mut drafts = Vec::new();
     command_and_fix(&executions, &changes, &sections, graded, &mut drafts)?;
     path_drafts(&changes, &sections, &mut drafts)?;
@@ -81,30 +115,50 @@ pub fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Ext
     })
 }
 
-/// A command, worked out once for all the results that share it.
+/// A command, worked out once for all the results that share it. Pre-admission
+/// signal text is kept only as a digest and an internal adjacency key; it never
+/// enters a `Candidate`.
 struct Command {
-    /// Cleaned, before it is normalized into a subject.
+    /// Cleaned raw text for whole-command tripwire recheck.
     text: String,
-    subject: String,
-    /// Of `text`; its subject is what candidates show.
-    signal: Option<MemorySignal>,
+    /// Pre-admission normalized subject, used only to group executions of the
+    /// same command and derive fix digests.
+    raw_subject: String,
+    /// Pre-admission `rsia.memory_signal.v1` SHA-256 of the command family.
+    command_sha256: String,
+    /// Admitted command subject from the single admission gate.
+    admitted: Option<AdmittedCommand>,
     hit: OnceCell<Option<&'static str>>,
 }
 
 impl Command {
-    fn new(raw: &str) -> Option<Rc<Self>> {
+    fn new(raw: &str, policy: AdmitPolicy) -> Result<Option<Rc<Self>>> {
         work(raw.len());
-        let subject = MemorySignal::command(raw)?.subject().to_owned();
+        let Some(signal) = MemorySignal::command(raw) else {
+            return Ok(None);
+        };
+        let raw_subject = signal.subject().to_owned();
+        let command_sha256 = signal.sha256()?;
+        drop(signal);
         let text = clean(raw);
-        Some(Rc::new(Self {
-            signal: MemorySignal::command(&text),
+        let admitted = admit_command_with_policy(raw, policy);
+        Ok(Some(Rc::new(Self {
             text,
-            subject,
+            raw_subject,
+            command_sha256,
+            admitted,
             hit: OnceCell::new(),
-        }))
+        })))
     }
 
-    /// The first tripwire rule that matches the whole command.
+    /// Pre-admission `signal_sha256` for a `fix` of this command and `error_line`.
+    /// Uses the already-normalized command subject so many fixes of one long
+    /// command do not re-normalize it; the `MemorySignal` is discarded immediately.
+    fn fix_sha256(&self, error_line: &str) -> Result<Option<String>> {
+        MemorySignal::fix_sha256_for_subject(&self.raw_subject, error_line)
+    }
+
+    /// The first non-rubric tripwire rule that matches the whole command.
     fn hit(&self) -> Result<Option<&'static str>> {
         if let Some(hit) = self.hit.get() {
             return Ok(*hit);
@@ -120,6 +174,7 @@ struct Call<'a> {
     event: &'a TraceEvent,
     command: OnceCell<Option<Rc<Command>>>,
     path: OnceCell<Option<Changed>>,
+    rubric_hits: OnceCell<Vec<usize>>,
 }
 
 /// A command result that passed the gate.
@@ -128,7 +183,11 @@ struct Execution {
     command: Rc<Command>,
     failed: bool,
     exit_code: Option<i64>,
-    output: Structured,
+    output: AdmittedStructured,
+    /// True when any `rubric_*` rule matched this execution's command, result,
+    /// or path: emits no command candidate and cannot serve as either side of a
+    /// fix (and breaks adjacency in `previous`).
+    tainted: bool,
 }
 
 /// A passed change of one file.
@@ -139,11 +198,16 @@ struct Change {
 
 #[derive(Clone)]
 struct Changed {
-    /// Normalized; `None` for a hidden file, which only counts as a change.
-    path: Option<Rc<str>>,
+    /// Pre-admission normalized path (for diff section lookup and `signal_sha256`).
+    /// `None` for a hidden path.
+    raw_path: Option<Rc<str>>,
+    /// Admitted path that passed the Point 6 gate; `None` if hidden or rejected.
+    admitted: Option<AdmittedPath>,
     /// The first rule that replaced something in the path, or that hides it, by
     /// its place in the rule file. A fix does not name such a path.
     taken: Option<usize>,
+    /// First tripwire rule matched after cleaning joined a split secret in the path.
+    cleaned_hit: Option<&'static str>,
 }
 
 /// Grader material that no candidate may name or show.
@@ -180,24 +244,56 @@ impl Hidden {
         self.markers.iter().any(holds)
     }
 
+    /// Collect the indexes of every rubric rule whose marker appears in `text`,
+    /// or that matches `clean(text)` directly.
+    fn collect_rubric_rules(&self, text: &str, out: &mut BTreeSet<usize>) -> Result<()> {
+        for (idx, (marker, rubric)) in self.markers.iter().enumerate() {
+            if *rubric && text.contains(marker) {
+                out.insert(idx);
+            }
+        }
+        let cleaned = clean(text);
+        let all_rules = rules()?;
+        for hit in detect(&cleaned)? {
+            if hit.class == Class::Rubric
+                && let Some(idx) = all_rules.iter().position(|r| r.rule_id == hit.rule_id)
+            {
+                out.insert(idx);
+            }
+        }
+        Ok(())
+    }
+
     /// What a change event of `path` changed; `None` when it names no file.
-    fn change(&self, path: &str) -> Option<Changed> {
+    fn change(&self, path: &str, policy: AdmitPolicy) -> Result<Option<Changed>> {
         let taken = self.replaced(path);
         if self.marked(path) {
-            return Some(Changed { path: None, taken });
+            return Ok(Some(Changed {
+                raw_path: None,
+                admitted: None,
+                taken,
+                cleaned_hit: None,
+            }));
         }
-        let path = normalize_path(path)?;
-        Some(match self.paths.get(&path) {
+        let Some(normalized) = normalize_path(path) else {
+            return Ok(None);
+        };
+        let cleaned_hit = detect(&normalized)?.first().map(|h| h.rule_id);
+        Ok(Some(match self.paths.get(&normalized) {
             // Its section names it, so `rule` is not after a rule of its own.
             Some(&rule) => Changed {
-                path: None,
+                raw_path: None,
+                admitted: None,
                 taken: Some(rule),
+                cleaned_hit,
             },
             None => Changed {
-                path: Some(path.into()),
+                admitted: admit_path_with_policy(&normalized, policy),
+                raw_path: Some(normalized.into()),
                 taken,
+                cleaned_hit,
             },
-        })
+        }))
     }
 }
 
@@ -206,12 +302,15 @@ fn observed(
     events: &[TraceEvent],
     passed: &[u64],
     hidden: &Hidden,
+    policy: AdmitPolicy,
+    gap_reasons: &mut Vec<String>,
 ) -> Result<(Vec<Execution>, Vec<Change>)> {
     let passed: BTreeSet<u64> = passed.iter().copied().collect();
     let mut ordered: Vec<&TraceEvent> = events.iter().collect();
     ordered.sort_by_key(|event| event.event_index);
     let mut calls: BTreeMap<&str, Call<'_>> = BTreeMap::new();
     let (mut executions, mut changes) = (Vec::new(), Vec::new());
+    let all_rules = rules()?;
     for event in ordered {
         if event.kind == EventKind::ToolCall {
             if let Some(id) = event.call_id.as_deref() {
@@ -219,6 +318,7 @@ fn observed(
                     event,
                     command: OnceCell::new(),
                     path: OnceCell::new(),
+                    rubric_hits: OnceCell::new(),
                 };
                 calls.insert(id, call);
             }
@@ -238,32 +338,108 @@ fn observed(
                 continue;
             };
             let command = match call.and_then(|call| Some((call, call.event.command.as_deref()?))) {
-                Some((call, text)) => call.command.get_or_init(|| Command::new(text)).clone(),
-                None => event.command.as_deref().and_then(Command::new),
+                Some((call, text)) => {
+                    if let Some(cached) = call.command.get() {
+                        cached.clone()
+                    } else {
+                        let built = Command::new(text, policy)?;
+                        let _ = call.command.set(built.clone());
+                        built
+                    }
+                }
+                None => match event.command.as_deref() {
+                    Some(text) => Command::new(text, policy)?,
+                    None => None,
+                },
             };
             let Some(command) = command else {
                 continue;
             };
+            let failed = outcome == Outcome::Error;
+
+            // Point 10: Check every field of the call (cached once per call) and
+            // result for `rubric_*` hits; if any match, taint the whole execution
+            // and emit one `output_tripwire:<rule_id>` per matching rubric rule.
+            let mut rubric_hits = BTreeSet::new();
+            if let Some(call) = call {
+                let call_hits = if let Some(cached) = call.rubric_hits.get() {
+                    cached.as_slice()
+                } else {
+                    let mut found = BTreeSet::new();
+                    for field in [
+                        call.event.command.as_deref(),
+                        call.event.path.as_deref(),
+                        call.event.content.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        hidden.collect_rubric_rules(field, &mut found)?;
+                    }
+                    let vec: Vec<usize> = found.into_iter().collect();
+                    let _ = call.rubric_hits.set(vec);
+                    call.rubric_hits.get().map(Vec::as_slice).unwrap_or(&[])
+                };
+                rubric_hits.extend(call_hits.iter().copied());
+            }
+            for field in [
+                event.command.as_deref(),
+                event.path.as_deref(),
+                event.content.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                hidden.collect_rubric_rules(field, &mut rubric_hits)?;
+            }
+            let content = event.content.as_deref().unwrap_or("");
+            work(content.len());
+            let output = if rubric_hits.is_empty() {
+                let parsed = structured_admitted(content, failed, policy)?;
+                rubric_hits.extend(&parsed.rubric_hits);
+                parsed
+            } else {
+                AdmittedStructured::default()
+            };
+            let tainted = !rubric_hits.is_empty();
+            if tainted {
+                for rule_idx in rubric_hits {
+                    if let Some(rule) = all_rules.get(rule_idx) {
+                        gap_reasons.push(format!("output_tripwire:{}", rule.rule_id));
+                    }
+                }
+            }
             executions.push(Execution {
                 at: event.event_index,
                 command,
-                failed: outcome == Outcome::Error,
+                failed,
                 exit_code: event.exit_code,
-                output: {
-                    let content = event.content.as_deref().unwrap_or("");
-                    work(content.len());
-                    structured(content)?
+                output: if tainted {
+                    AdmittedStructured::default()
+                } else {
+                    output
                 },
+                tainted,
             });
         } else if event.outcome != Some(Outcome::Error) {
             // A failed edit changed nothing.
             let path = match event.path.as_deref() {
-                Some(path) => hidden.change(path),
-                None => call.and_then(|call| {
-                    let path = call.event.path.as_deref();
-                    let change = || path.and_then(|path| hidden.change(path));
-                    call.path.get_or_init(change).clone()
-                }),
+                Some(path) => hidden.change(path, policy)?,
+                None => match call {
+                    Some(call) => {
+                        if let Some(cached) = call.path.get() {
+                            cached.clone()
+                        } else {
+                            let built = match call.event.path.as_deref() {
+                                Some(path) => hidden.change(path, policy)?,
+                                None => None,
+                            };
+                            let _ = call.path.set(built.clone());
+                            built
+                        }
+                    }
+                    None => None,
+                },
             };
             if let Some(file) = path {
                 changes.push(Change {
@@ -278,13 +454,10 @@ fn observed(
 
 /// A candidate before the recheck.
 struct Draft {
-    signal: MemorySignal,
+    family: SignalFamily,
+    signal_sha256: String,
     failed: Option<bool>,
-    /// As it reads with no byte limit, for the tripwire.
-    whole: String,
-    /// Within `SUMMARY_MAX_BYTES`.
-    summary: String,
-    own_details: Option<String>,
+    content: Option<AdmittedCandidateContent>,
     at: u64,
     /// The first rule that matched a whole line or command this is built from.
     hit: Option<&'static str>,
@@ -292,17 +465,14 @@ struct Draft {
     withheld: Option<&'static str>,
 }
 
-fn joined(lines: &[Line]) -> String {
-    let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-    texts.join("\n")
-}
-
 fn first_hit<'a>(
     command: &Command,
-    lines: impl IntoIterator<Item = &'a Line>,
+    output_hit: Option<&'static str>,
+    lines: impl IntoIterator<Item = &'a AdmittedStructuredLine>,
 ) -> Result<Option<&'static str>> {
     Ok(command
         .hit()?
+        .or(output_hit)
         .or_else(|| lines.into_iter().find_map(|line| line.hit)))
 }
 
@@ -320,16 +490,19 @@ struct LastChanges<'a> {
 }
 
 impl<'a> LastChanges<'a> {
-    fn advance(&mut self, changes: &'a [Change], to: usize, sections: &Sections<'_>) {
+    fn advance(&mut self, changes: &'a [Change], to: usize, sections: &Sections) {
         for (at, change) in changes.iter().enumerate().take(to).skip(self.next) {
             work(1);
             if let Some(rule) = change.file.taken {
                 self.taken.insert(rule, at);
                 continue;
             }
-            let Some(path) = change.file.path.as_deref() else {
+            let Some(path) = change.file.raw_path.as_deref() else {
                 continue;
             };
+            if change.file.admitted.is_none() {
+                continue;
+            }
             if let Some(before) = self.last.insert(path, at) {
                 self.all.remove(&before);
                 self.patched.remove(&before);
@@ -349,50 +522,22 @@ impl<'a> LastChanges<'a> {
     }
 }
 
-/// `label`, the subject cut to leave room for `tail`, then `tail`.
-fn summary_head(label: &str, subject: &str, tail: &str) -> String {
-    let room = SUMMARY_MAX_BYTES - label.len() - tail.len();
-    format!("{label}{}{tail}", cut(subject, room))
-}
-
-/// Free text takes the room left; nothing of it, no label.
-fn push_text(summary: &mut String, label: &str, text: &str) {
-    let text = cut(
-        text,
-        SUMMARY_MAX_BYTES.saturating_sub(summary.len() + label.len()),
-    );
-    if !text.is_empty() {
-        summary.push_str(label);
-        summary.push_str(text);
-    }
-}
-
-/// Each item whole or not at all; with no item, no label.
-fn push_items(summary: &mut String, label: &str, items: &[&str]) {
-    let mut separator = label;
-    for item in items {
-        if summary.len() + separator.len() + item.len() <= SUMMARY_MAX_BYTES {
-            summary.push_str(separator);
-            summary.push_str(item);
-            separator = ", ";
-        }
-    }
-}
-
 fn command_and_fix(
     executions: &[Execution],
     changes: &[Change],
-    sections: &Sections<'_>,
+    sections: &Sections,
     graded: Option<usize>,
     drafts: &mut Vec<Draft>,
 ) -> Result<()> {
     let rule_id = |at: usize| rules().map(|r| r.get(at).map(|rule| rule.rule_id.as_str()));
     let graded = graded.map(rule_id).transpose()?.flatten();
-    // The execution before, of each command.
+    // The execution before, of each command (keyed by pre-admission raw_subject).
     let mut previous: BTreeMap<&str, &Execution> = BTreeMap::new();
     let mut latest = LastChanges::default();
     for run in executions {
-        if let Some(failed) = previous.insert(&run.command.subject, run)
+        if let Some(failed) = previous.insert(&run.command.raw_subject, run)
+            && !failed.tainted
+            && !run.tainted
             && failed.failed
             && !run.failed
         {
@@ -401,43 +546,66 @@ fn command_and_fix(
             if from < to {
                 latest.advance(changes, to, sections);
                 // Of the paths changed between, in the order of their last change.
-                let path = |&at: &usize| {
+                let admitted_paths = latest.all.range(from..).filter_map(|&at| {
                     work(1);
-                    changes[at].file.path.as_deref()
-                };
-                let paths = latest.all.range(from..).filter_map(path);
-                let patched = latest.patched.range(from..).filter_map(path);
+                    changes[at].file.admitted.as_ref()
+                });
+                let patched = latest.patched.range(from..).filter_map(|&at| {
+                    work(1);
+                    changes[at].file.raw_path.as_deref()
+                });
                 let taken = latest.first_taken(from).map(rule_id).transpose()?.flatten();
-                let dropped = (graded, taken);
-                fix(failed, run.at, paths, patched, dropped, sections, drafts)?;
+                let cleaned_path_hit = changes[from..to].iter().find_map(|c| c.file.cleaned_hit);
+                let dropped = (graded, taken, cleaned_path_hit);
+                fix(
+                    failed,
+                    run.at,
+                    admitted_paths,
+                    patched,
+                    dropped,
+                    sections,
+                    drafts,
+                )?;
             }
         }
     }
     for run in previous.values() {
+        if run.tainted {
+            continue;
+        }
         let Some(exit_code) = run.exit_code else {
             continue;
         };
-        let Some(signal) = run.command.signal.clone() else {
+        let diagnostic = run.output.first_diagnostic.as_ref().filter(|_| run.failed);
+        let hit = first_hit(
+            &run.command,
+            run.output.secret_hit,
+            run.output.lines.iter().chain(diagnostic),
+        )?;
+        let Some(admitted_cmd) = run.command.admitted.as_ref() else {
+            if let Some(rule) = hit {
+                drafts.push(Draft {
+                    family: SignalFamily::Command,
+                    signal_sha256: run.command.command_sha256.clone(),
+                    failed: Some(run.failed),
+                    content: None,
+                    at: run.at,
+                    hit: None,
+                    withheld: Some(rule),
+                });
+            }
             continue;
         };
-        let tail = format!(" -> exit {exit_code}");
-        let mut whole = format!("command: {}{tail}", signal.subject());
-        let mut summary = summary_head("command: ", signal.subject(), &tail);
-        let diagnostic = run.output.first_diagnostic.as_ref().filter(|_| run.failed);
-        if let Some(line) = diagnostic {
-            whole.push_str(" | ");
-            whole.push_str(&line.text);
-            push_text(&mut summary, " | ", &line.text);
-        }
-        let lines = &run.output.lines;
+        let lines: Vec<&AdmittedLine> = run.output.lines.iter().map(|l| &l.text).collect();
+        let content =
+            compose_command_candidate(admitted_cmd, exit_code, diagnostic.map(|d| &d.text), &lines);
         drafts.push(Draft {
-            signal,
+            family: SignalFamily::Command,
+            signal_sha256: run.command.command_sha256.clone(),
             failed: Some(run.failed),
-            whole,
-            summary,
-            own_details: (!lines.is_empty()).then(|| joined(lines)),
+            content: Some(content),
             at: run.at,
-            hit: first_hit(&run.command, lines.iter().chain(diagnostic))?,
+            hit,
             withheld: None,
         });
     }
@@ -447,106 +615,135 @@ fn command_and_fix(
 fn fix<'a>(
     failed: &Execution,
     succeeded_at: u64,
-    paths: impl Iterator<Item = &'a str>,
+    paths: impl Iterator<Item = &'a AdmittedPath>,
     patched: impl Iterator<Item = &'a str>,
-    // Why there is none: always, or when no path is left to name.
-    (graded, taken): (Option<&'static str>, Option<&'static str>),
-    sections: &Sections<'_>,
+    // Why there is none: always, when no path is left to name, or a cleaned path hit.
+    (graded, taken, cleaned_path_hit): (
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+    ),
+    sections: &Sections,
     drafts: &mut Vec<Draft>,
 ) -> Result<()> {
     let output = &failed.output;
     let Some(line) = output.first_diagnostic.as_ref().or(output.last.as_ref()) else {
         return Ok(());
     };
-    let command = failed.command.signal.as_ref();
     let text = output.fix_text.as_deref().unwrap_or("");
-    let Some(signal) = command.and_then(|command| command.fix_of(text)) else {
+    let Some(signal_sha256) = failed.command.fix_sha256(text)? else {
         return Ok(());
     };
-    let shown: Vec<&str> = paths.take(CHANGED_PATHS_MAX).collect();
-    if let Some(rule) = graded.or(taken.filter(|_| shown.is_empty())) {
+    let shown: Vec<&AdmittedPath> = paths.take(CHANGED_PATHS_MAX).collect();
+    if let Some(rule) = graded
+        .or(cleaned_path_hit)
+        .or(taken.filter(|_| shown.is_empty()))
+    {
         drafts.push(Draft {
-            signal,
+            family: SignalFamily::Fix,
+            signal_sha256,
             failed: None,
-            whole: String::new(),
-            summary: String::new(),
-            own_details: None,
+            content: None,
             at: succeeded_at,
             hit: None,
             withheld: Some(rule),
         });
         return Ok(());
     }
-    let qualifier = signal.qualifier().unwrap_or("");
-    let whole = format!(
-        "fix: {} | was: {qualifier} | changed: {}",
-        signal.subject(),
-        shown.join(", ")
-    );
-    let mut summary = summary_head("fix: ", signal.subject(), "");
-    push_text(&mut summary, " | was: ", qualifier);
-    push_items(&mut summary, " | changed: ", &shown);
-    let mut details = joined(&output.lines);
-    details.push('\n');
-    for section in patched.filter_map(|path| sections.get(path)).flatten() {
-        details.push_str(cut(section, FIX_DETAILS_MAX_BYTES));
-        if details.len() >= FIX_DETAILS_MAX_BYTES {
-            break;
+    let hit = first_hit(
+        &failed.command,
+        output.secret_hit,
+        output.lines.iter().chain([line]),
+    )?;
+    let (Some(admitted_cmd), Some(qualifier)) = (
+        failed.command.admitted.as_ref(),
+        output.fix_qualifier.as_ref(),
+    ) else {
+        if let Some(rule) = hit {
+            drafts.push(Draft {
+                family: SignalFamily::Fix,
+                signal_sha256,
+                failed: None,
+                content: None,
+                at: succeeded_at,
+                hit: None,
+                withheld: Some(rule),
+            });
         }
-    }
-    details.truncate(cut(&details, FIX_DETAILS_MAX_BYTES).len());
+        return Ok(());
+    };
+    let lines: Vec<&AdmittedLine> = output.lines.iter().map(|l| &l.text).collect();
+    let patch_refs: Vec<&AdmittedPatch> = patched
+        .filter_map(|path| sections.get(path))
+        .flatten()
+        .collect();
+    let content = compose_fix_candidate(admitted_cmd, qualifier, &shown, &lines, &patch_refs);
     drafts.push(Draft {
-        signal,
+        family: SignalFamily::Fix,
+        signal_sha256,
         failed: None,
-        whole,
-        summary,
-        own_details: Some(details),
+        content: Some(content),
         at: succeeded_at,
-        hit: first_hit(&failed.command, output.lines.iter().chain([line]))?,
+        hit,
         withheld: None,
     });
     Ok(())
 }
 
-fn path_drafts(changes: &[Change], sections: &Sections<'_>, drafts: &mut Vec<Draft>) -> Result<()> {
-    let last: BTreeMap<&str, u64> = changes
-        .iter()
-        .filter_map(|change| Some((change.file.path.as_deref()?, change.at)))
-        .collect();
-    for (path, at) in last {
-        let (Some(parts), Some(signal)) = (sections.get(path), MemorySignal::path(path)) else {
+fn path_drafts(changes: &[Change], sections: &Sections, drafts: &mut Vec<Draft>) -> Result<()> {
+    let mut last: BTreeMap<&str, (u64, Option<&AdmittedPath>, Option<&'static str>)> =
+        BTreeMap::new();
+    for change in changes {
+        if let Some(raw) = change.file.raw_path.as_deref() {
+            last.insert(
+                raw,
+                (
+                    change.at,
+                    change.file.admitted.as_ref(),
+                    change.file.cleaned_hit,
+                ),
+            );
+        }
+    }
+    for (raw_path, (at, admitted_path, cleaned_hit)) in last {
+        let Some(parts) = sections.get(raw_path) else {
             continue;
         };
-        parts.iter().for_each(|part| work(part.len()));
+        let Some(signal) = MemorySignal::path(raw_path) else {
+            continue;
+        };
+        let signal_sha256 = signal.sha256()?;
+        drop(signal);
+        if let Some(rule) = cleaned_hit {
+            drafts.push(Draft {
+                family: SignalFamily::Path,
+                signal_sha256,
+                failed: None,
+                content: None,
+                at,
+                hit: None,
+                withheld: Some(rule),
+            });
+            continue;
+        }
+        let Some(admitted_path) = admitted_path else {
+            continue;
+        };
+        parts.iter().for_each(|part| work(part.as_str().len()));
         let hunks: Vec<&str> = parts
             .iter()
-            .flat_map(|part| part.lines())
+            .flat_map(|part| part.as_str().lines())
             .filter_map(|line| line.strip_prefix("@@ "))
             .filter_map(|header| header.split(' ').find(|word| word.starts_with('+')))
             .take(HUNKS_MAX)
             .collect();
-        let mut details = String::new();
-        for part in parts {
-            details.push_str(cut(part, PATCH_PREFIX_MAX_BYTES));
-            if details.len() >= PATCH_PREFIX_MAX_BYTES {
-                break;
-            }
-        }
-        details.truncate(cut(&details, PATCH_PREFIX_MAX_BYTES).len());
-        let whole = format!("edit: {} | hunks: {}", signal.subject(), hunks.join(", "));
-        let mut summary = summary_head("edit: ", signal.subject(), "");
-        if hunks.is_empty() {
-            // A section without hunks keeps the bare label.
-            push_items(&mut summary, "", &[" | hunks: "]);
-        } else {
-            push_items(&mut summary, " | hunks: ", &hunks);
-        }
+        let patch_refs: Vec<&AdmittedPatch> = parts.iter().collect();
+        let content = compose_path_candidate(admitted_path, &hunks, &patch_refs);
         drafts.push(Draft {
-            whole,
-            summary,
-            signal,
+            family: SignalFamily::Path,
+            signal_sha256,
             failed: None,
-            own_details: Some(details),
+            content: Some(content),
             at,
             hit: None,
             withheld: None,
@@ -555,8 +752,8 @@ fn path_drafts(changes: &[Change], sections: &Sections<'_>, drafts: &mut Vec<Dra
     Ok(())
 }
 
-fn priority(candidate: &Candidate) -> u8 {
-    match (candidate.family, candidate.failed) {
+fn priority(family: SignalFamily, failed: Option<bool>) -> u8 {
+    match (family, failed) {
         (SignalFamily::Fix, _) => 0,
         (SignalFamily::Command, Some(true)) => 1,
         (SignalFamily::Command, _) => 2,
@@ -569,49 +766,41 @@ fn priority(candidate: &Candidate) -> u8 {
 fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candidate>> {
     let mut latest: BTreeMap<String, Draft> = BTreeMap::new();
     for mut draft in drafts {
-        work(draft.whole.len());
-        // The cut of a summary could shorten a match below what a rule needs.
-        draft.hit = draft
-            .hit
-            .or(detect(&draft.whole)?.first().map(|hit| hit.rule_id));
-        let sha256 = draft.signal.sha256()?;
+        if let Some(content) = &draft.content {
+            work(content.whole_summary.len());
+            // The cut of a summary could shorten a match below what a rule needs.
+            draft.hit = draft.hit.or(detect(&content.whole_summary)?
+                .first()
+                .map(|hit| hit.rule_id));
+        }
+        let sha256 = draft.signal_sha256.clone();
         if latest.get(&sha256).is_none_or(|kept| kept.at <= draft.at) {
             latest.insert(sha256, draft);
         }
     }
-    let mut ordered: Vec<(Candidate, Option<&'static str>, Option<&'static str>)> = latest
-        .into_iter()
-        .map(|(signal_sha256, draft)| {
-            let candidate = Candidate {
-                family: draft.signal.family(),
-                signal: draft.signal,
-                signal_sha256,
-                failed: draft.failed,
-                narrative_summary: draft.summary,
-                own_details: draft
-                    .own_details
-                    .map(|text| cut(&text, OWN_DETAILS_MAX_BYTES).to_owned()),
-                basis_event_index: draft.at,
-            };
-            (candidate, draft.hit, draft.withheld)
-        })
-        .collect();
-    ordered.sort_by(|(a, ..), (b, ..)| {
-        (priority(a), a.basis_event_index, &a.signal_sha256).cmp(&(
-            priority(b),
-            b.basis_event_index,
+    let mut ordered: Vec<Draft> = latest.into_values().collect();
+    ordered.sort_by(|a, b| {
+        (priority(a.family, a.failed), a.at, &a.signal_sha256).cmp(&(
+            priority(b.family, b.failed),
+            b.at,
             &b.signal_sha256,
         ))
     });
     let mut kept = Vec::new();
     let mut truncated = 0usize;
-    for (candidate, hit, withheld) in ordered {
+    for draft in ordered {
+        let Some(content) = draft.content else {
+            if let Some(rule) = draft.withheld {
+                gap_reasons.push(format!("output_tripwire:{rule}"));
+            }
+            continue;
+        };
         let mut rule = None;
         for text in [
-            Some(candidate.narrative_summary.as_str()),
-            candidate.own_details.as_deref(),
-            Some(candidate.signal.subject()),
-            candidate.signal.qualifier(),
+            Some(content.narrative_summary.as_str()),
+            content.own_details.as_deref(),
+            Some(content.subject.as_str()),
+            content.qualifier.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -619,10 +808,19 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
             work(text.len());
             rule = rule.or(detect(text)?.first().map(|hit| hit.rule_id));
         }
-        if let Some(rule) = withheld.or(rule).or(hit) {
+        if let Some(rule) = draft.withheld.or(rule).or(draft.hit) {
             gap_reasons.push(format!("output_tripwire:{rule}"));
         } else if kept.len() < CANDIDATES_MAX {
-            kept.push(candidate);
+            kept.push(Candidate {
+                signal_sha256: draft.signal_sha256,
+                family: draft.family,
+                subject: content.subject,
+                qualifier: content.qualifier,
+                failed: draft.failed,
+                narrative_summary: content.narrative_summary,
+                own_details: content.own_details,
+                basis_event_index: draft.at,
+            });
         } else {
             truncated += 1;
         }
@@ -633,13 +831,14 @@ fn select(drafts: Vec<Draft>, gap_reasons: &mut Vec<String>) -> Result<Vec<Candi
     Ok(kept)
 }
 
-/// The file sections of a diff, by normalized path.
-type Sections<'a> = BTreeMap<String, Vec<&'a str>>;
+/// The admitted file sections of a diff, by normalized path.
+type Sections = BTreeMap<String, Vec<AdmittedPatch>>;
 
 /// Sections that name a hidden path are left out, and their paths noted. Of the
-/// others, what is certainly of their file is kept. With them, the first rule of
-/// a rubric line anywhere in the diff but inside a hunk of such a section.
-fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> (Sections<'a>, Option<usize>) {
+/// others, what is certainly of their file is admitted and kept. With them, the
+/// first rule of a rubric line anywhere in the diff but inside a hunk of such a
+/// section.
+fn sections(diff: &str, hidden: &mut Hidden, policy: AdmitPolicy) -> (Sections, Option<usize>) {
     let mut starts: Vec<usize> = diff
         .match_indices(SECTION_START)
         .map(|(at, _)| at)
@@ -674,8 +873,9 @@ fn sections<'a>(diff: &'a str, hidden: &mut Hidden) -> (Sections<'a>, Option<usi
             }
         } else if let Some(path) =
             section_path(&section[..end]).and_then(|path| normalize_path(&path))
+            && let Some(admitted) = admit_patch_section_with_policy(&section[..end], policy)
         {
-            out.entry(path).or_default().push(&section[..end]);
+            out.entry(path).or_default().push(admitted);
         }
     }
     (out, graded)

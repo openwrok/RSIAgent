@@ -1,10 +1,15 @@
 //! The structured lines of tool output (plan2:AM-11, plan2:D-121). Everything
 //! else is dropped. The patterns are data: `[[structured_line]]` tables at the
 //! end of `governance/memory-extractor.toml`.
-use super::tripwire::{detect, quoted, read_tables, regex_builder};
+use super::admit::{
+    AdmitPolicy, AdmittedLine, AdmittedQualifier, admit_line_with_policy,
+    admit_qualifier_with_policy,
+};
+use super::tripwire::{Class, detect, quoted, read_tables, regex_builder, rules};
 use evo_core::{Error, Result};
-use evo_storage::memory::signal::clean;
+use evo_storage::memory::signal::{clean, normalize_error_line};
 use regex_automata::{Anchored, Input, meta};
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 const RULES: &str = include_str!("../../../../governance/memory-extractor.toml");
@@ -112,6 +117,120 @@ fn line(class: LineClass, full: &str) -> Result<Line> {
         text: cut(full, LINE_MAX_BYTES).to_owned(),
         hit: detect(full)?.first().map(|hit| hit.rule_id),
     })
+}
+
+/// An admitted structured line paired with any pre-admission secret tripwire
+/// hit on the cleaned full line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AdmittedStructuredLine {
+    pub text: AdmittedLine,
+    pub hit: Option<&'static str>,
+}
+
+/// Admitted lines extracted from one execution's output, plus pre-admission
+/// `fix_text` used solely to derive `signal_sha256`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct AdmittedStructured {
+    pub lines: Vec<AdmittedStructuredLine>,
+    pub first_diagnostic: Option<AdmittedStructuredLine>,
+    pub last: Option<AdmittedStructuredLine>,
+    /// Pre-admission cleaned line of `first_diagnostic`, else `last`, used only
+    /// to compute the fix signal digest and immediately discarded.
+    pub fix_text: Option<String>,
+    pub fix_qualifier: Option<AdmittedQualifier>,
+    /// First `Class::Secret` tripwire rule that matched any structured line
+    /// after cleaning (even if admission masked or dropped that line).
+    pub secret_hit: Option<&'static str>,
+    /// Indexes in `tripwire::rules()` of any rubric rule that hit any line of
+    /// the output after cleaning.
+    pub rubric_hits: BTreeSet<usize>,
+}
+
+fn error_word_regex() -> &'static meta::Regex {
+    static RE: OnceLock<meta::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex_builder()
+            .build(
+                r"(?i:\b(?:error|errors|failed|failure|fatal|panic|panicked|exception|undefined|unresolved|cannot|can't|could not|not found|no such|permission denied|denied|refused|invalid|unexpected|missing|mismatch|mismatched|syntax|traceback|abort|aborted|segfault|timeout|timed out|nil pointer|null pointer|out of bounds|index out of range|does not exist|not assignable|multiple definition|unrecognized|conflict|corrupt|violation|forbidden|unauthorized|rejected|crashed|killed)\b|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)\b)",
+            )
+            .expect("error word regex must compile")
+    })
+}
+
+fn contains_error_word(line: &str) -> bool {
+    error_word_regex().is_match(line)
+}
+
+/// Extract and admit structured lines from one execution's output. When
+/// `failed` is true, any line containing an error word is also treated as a
+/// diagnostic candidate (plan2:AM-11, plan2:D-121).
+pub(super) fn structured_admitted(
+    content: &str,
+    failed: bool,
+    policy: AdmitPolicy,
+) -> Result<AdmittedStructured> {
+    let patterns = patterns()?;
+    let all_rules = rules()?;
+    let mut out = AdmittedStructured::default();
+    let mut last_full: Option<String> = None;
+    let mut diag_full: Option<String> = None;
+    for raw in content.lines() {
+        let full = clean(raw);
+        if full.is_empty() {
+            continue;
+        }
+        let hits = detect(&full)?;
+        let mut secret_hit = None;
+        for hit in &hits {
+            if hit.class == Class::Rubric {
+                if let Some(pos) = all_rules.iter().position(|r| r.rule_id == hit.rule_id) {
+                    out.rubric_hits.insert(pos);
+                }
+            } else if secret_hit.is_none() {
+                secret_hit = Some(hit.rule_id);
+            }
+        }
+        let input = Input::new(&full).anchored(Anchored::Yes);
+        let class = match patterns.regex.search(&input) {
+            Some(found) => {
+                let matched = patterns.classes[found.pattern().as_usize()];
+                if failed && matched == LineClass::FileLineLocation && contains_error_word(&full) {
+                    LineClass::Diagnostic
+                } else {
+                    matched
+                }
+            }
+            None if failed && contains_error_word(&full) && !full.ends_with(['?', '？']) => {
+                LineClass::Diagnostic
+            }
+            None => continue,
+        };
+        if out.secret_hit.is_none() {
+            out.secret_hit = secret_hit;
+        }
+        let Some(admitted) = admit_line_with_policy(&full, policy) else {
+            continue;
+        };
+        let item = AdmittedStructuredLine {
+            text: admitted,
+            hit: secret_hit,
+        };
+        if out.lines.len() < LINES_MAX {
+            out.lines.push(item.clone());
+        }
+        if class == LineClass::Diagnostic && out.first_diagnostic.is_none() {
+            out.first_diagnostic = Some(item.clone());
+            diag_full = Some(full.clone());
+        }
+        out.last = Some(item);
+        last_full = Some(full);
+    }
+    if let Some(fix_raw) = diag_full.or(last_full) {
+        out.fix_qualifier =
+            normalize_error_line(&fix_raw).and_then(|q| admit_qualifier_with_policy(&q, policy));
+        out.fix_text = Some(fix_raw);
+    }
+    Ok(out)
 }
 
 pub fn structured(content: &str) -> Result<Structured> {

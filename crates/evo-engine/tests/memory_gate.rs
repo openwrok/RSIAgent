@@ -734,6 +734,8 @@ fn a_here_document_given_to_an_interpreter_is_refused() {
         "source /dev/stdin",
         ". /dev/stdin",
         "sudo -s",
+        "sudo -s make",
+        "sudo -i make",
         "sudo -u root bash",
         "env A=1 python -",
         "env -S 'python -'",
@@ -751,15 +753,19 @@ fn a_here_document_given_to_an_interpreter_is_refused() {
             assert!(!passes(&command), "{command:?}");
         }
     }
-    // Down a pipe, also one that goes on over the body.
+    // Down a pipe, also in a middle stage and one that goes on over the body.
     for command in [
         "tee f <<'E' | sh\nx\nE",
+        "tee f <<'E' | sh | make\nx\nE",
+        "tee f <<'E' | python - | make\nx\nE",
         "tee f <<'E' |& make | python -\nx\nE",
         "tee f <<'E' |\nx\nE\nsh",
         "sh -c \"bash <<'E'\nx\nE\"",
     ] {
         assert!(!passes(command), "{command:?}");
     }
+    // Arithmetic shift `$((1<<2))` is conservatively refused as a here-document.
+    assert!(!passes("echo $((1<<2))"));
     for command in [
         "make <<'E'\nx\nE",
         "tee run.sh <<'E' | make\nx\nE",
