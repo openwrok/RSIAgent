@@ -620,11 +620,12 @@ if len(sys.argv) > 2 and sys.argv[2] == "sleep":
             )
 
         mark_to = f"rsia-bridge-to-{os.getpid()}-{os.urandom(8).hex()}"
-        with self.assertRaises(bi.BwrapTimeoutError):
+        with self.assertRaises(bi.BwrapTimeoutError) as cm_to:
             bi.run_in_bwrap_sandbox(
                 self._config(timeout_secs=0.8),
                 ["/usr/bin/python3", "-I", "-c", orphan_script, mark_to, "sleep"],
             )
+        self.assertNotIsInstance(cm_to.exception, bi.BwrapIsolationError)
         self.assertEqual(
             _host_marked_pids(mark_to),
             [],
