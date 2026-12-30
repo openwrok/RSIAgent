@@ -324,6 +324,46 @@ def _init_reg_repo_with_host_paths(repo_dir: Path) -> str:
     return sha
 
 
+def _commit_gate0_auth_on_main(repo_dir: Path, ledger: Any, *, attempt: int = 1) -> str:
+    """Commit a matching Gate 0 budget authorization JSON onto refs/remotes/origin/main."""
+    cfg = ledger.config
+    assert cfg.registration_id is not None
+    auth_doc = {
+        "schema": "rsia.budget_authorization.v1",
+        "budget_line": cfg.budget_line,
+        "attempt": attempt,
+        "registration_id": cfg.registration_id,
+        "authorization_seq": cfg.authorization_seq,
+        "limit_usd_micros": cfg.limit_total_usd_micros,
+        "parts": [
+            {"part": part_name, "limit_usd_micros": part_limit}
+            for part_name, part_limit in sorted(cfg.part_limits_usd_micros.items())
+        ],
+    }
+    auth_path = (
+        repo_dir
+        / "eval"
+        / "gate0"
+        / cfg.registration_id
+        / f"budget-auth-gate0-{cfg.registration_id}.json"
+    )
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    auth_path.write_text(json.dumps(auth_doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    _git(repo_dir, ["add", "-A", "-f"])
+    _git(repo_dir, ["commit", "-q", "-m", f"commit budget auth for {cfg.registration_id}"])
+    sha = _git(repo_dir, ["rev-parse", "HEAD"])
+    _git(repo_dir, ["update-ref", "refs/remotes/origin/main", sha])
+    return sha
+
+
+def _make_auth_repo_for_ledger(repo_dir: Path, ledger: Any, *, attempt: int = 1) -> tuple[Path, str]:
+    """Create a standalone local git repo with a matching budget authorization on origin/main."""
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, ["init", "-q"])
+    sha = _commit_gate0_auth_on_main(repo_dir, ledger, attempt=attempt)
+    return repo_dir, sha
+
+
 def _build_three_subtask_hidden_tests(base_dir: Path) -> tuple[Any, ...]:
     hdir = base_dir / "hidden-tests"
     hdir.mkdir(parents=True, exist_ok=True)
@@ -621,21 +661,19 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(work_root: Path) -> d
                 "main": 578_280_000,
             },
         )
+        reg_commit = _commit_gate0_auth_on_main(reg_repo, ledger)
         local_dispatches = reg_repo / "reports" / "gate0" / "g0-lc02a-run" / "dispatches.jsonl"
         local_dispatches.parent.mkdir(parents=True, exist_ok=True)
         local_dispatches.write_text("", encoding="utf-8")
-        # Main dispatch gate checks refs/remotes/origin/main pinned to reg_commit.
-        dispatch_gate = runner_mod.make_guarded_dispatch_gate(
-            ledger,
-            repo_root=reg_repo,
-            expected_main_commit=reg_commit,
-        )
+        # Factory wraps ledger in GuardedDispatchGate pinned to refs/remotes/origin/main at reg_commit.
         proxy_factory = runner_mod.make_bound_proxy_factory(
             model_endpoint=upstream.endpoint_url,
             network_allowlist=(f"{upstream.host}:{upstream.port}",),
             prices=_unit_prices(),
             profile_max_output_tokens=2_000,
-            dispatch_gate=dispatch_gate,
+            ledger=ledger,
+            repo_root=reg_repo,
+            expected_main_commit=reg_commit,
             expected_model_version="syn-loopback-model-v1",
             allowed_request_body_keys=("model", "max_tokens", "messages"),
             allowed_request_headers=("content-type", "accept", "user-agent"),
@@ -1259,12 +1297,15 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             limit_total=10_000_000,
             part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
         )
+        auth_repo_4b, auth_sha_4b = _make_auth_repo_for_ledger(base / "auth-repo-4b", ledger_4b)
         proxy_factory_4b = runner_mod.make_bound_proxy_factory(
             model_endpoint=upstream_4b.endpoint_url,
             network_allowlist=(f"{upstream_4b.host}:{upstream_4b.port}",),
             prices=_unit_prices(),
             profile_max_output_tokens=2_000,
-            dispatch_gate=ledger_4b,
+            ledger=ledger_4b,
+            repo_root=auth_repo_4b,
+            expected_main_commit=auth_sha_4b,
             expected_model_version="syn-loopback-model-v1",
             allowed_request_body_keys=("model", "max_tokens", "messages"),
             allowed_request_headers=("content-type", "accept", "user-agent"),
@@ -1400,12 +1441,15 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             limit_total=10_000_000,
             part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
         )
+        auth_repo_4c, auth_sha_4c = _make_auth_repo_for_ledger(base / "auth-repo-4c", ledger_4c)
         proxy_factory_4c = runner_mod.make_bound_proxy_factory(
             model_endpoint=upstream_4c.endpoint_url,
             network_allowlist=(f"{upstream_4c.host}:{upstream_4c.port}",),
             prices=_unit_prices(),
             profile_max_output_tokens=2_000,
-            dispatch_gate=ledger_4c,
+            ledger=ledger_4c,
+            repo_root=auth_repo_4c,
+            expected_main_commit=auth_sha_4c,
             expected_model_version="syn-loopback-model-v1",
             allowed_request_body_keys=("model", "max_tokens", "messages"),
             allowed_request_headers=("content-type", "accept", "user-agent"),
@@ -1486,12 +1530,15 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             limit_total=10_000_000,
             part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
         )
+        auth_repo_4d, auth_sha_4d = _make_auth_repo_for_ledger(base / "auth-repo-4d", ledger_4d)
         proxy_factory_4d = runner_mod.make_bound_proxy_factory(
             model_endpoint=upstream_4d.endpoint_url,
             network_allowlist=(f"{upstream_4d.host}:{upstream_4d.port}",),
             prices=_unit_prices(),
             profile_max_output_tokens=2_000,
-            dispatch_gate=ledger_4d,
+            ledger=ledger_4d,
+            repo_root=auth_repo_4d,
+            expected_main_commit=auth_sha_4d,
             expected_model_version="syn-loopback-model-v1",
             allowed_request_body_keys=("model", "max_tokens", "messages"),
             allowed_request_headers=("content-type", "accept", "user-agent"),
@@ -1600,12 +1647,15 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             limit_total=10_000_000,
             part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
         )
+        auth_repo_4e, auth_sha_4e = _make_auth_repo_for_ledger(base / "auth-repo-4e", ledger_4e)
         proxy_factory_4e = runner_mod.make_bound_proxy_factory(
             model_endpoint=upstream_4e.endpoint_url,
             network_allowlist=(f"{upstream_4e.host}:{upstream_4e.port}",),
             prices=_unit_prices(),
             profile_max_output_tokens=2_000,
-            dispatch_gate=ledger_4e,
+            ledger=ledger_4e,
+            repo_root=auth_repo_4e,
+            expected_main_commit=auth_sha_4e,
             expected_model_version="syn-loopback-model-v1",
             allowed_request_body_keys=("model", "max_tokens", "messages"),
             allowed_request_headers=("content-type", "accept", "user-agent"),
@@ -1646,12 +1696,15 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             limit_total=5_000,
             part_limits={"smoke": 5_000, "pilot": 5_000, "canary": 5_000, "main": 5_000},
         )
+        auth_repo_4f, auth_sha_4f = _make_auth_repo_for_ledger(base / "auth-repo-4f", ledger_4f)
         proxy_factory_4f = runner_mod.make_bound_proxy_factory(
             model_endpoint=upstream_4f.endpoint_url,
             network_allowlist=(f"{upstream_4f.host}:{upstream_4f.port}",),
             prices=_unit_prices(),
             profile_max_output_tokens=20_000,
-            dispatch_gate=ledger_4f,
+            ledger=ledger_4f,
+            repo_root=auth_repo_4f,
+            expected_main_commit=auth_sha_4f,
             expected_model_version="syn-loopback-model-v1",
             allowed_request_body_keys=("model", "max_tokens", "messages"),
             allowed_request_headers=("content-type", "accept", "user-agent"),
