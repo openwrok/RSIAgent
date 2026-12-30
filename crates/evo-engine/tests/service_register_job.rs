@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use evo_core::routing::RoutingStage;
 use evo_core::{Context, Error, Result, Role, hash};
 use evo_engine::dispatch::{
-    ManagementCommittedEffect, ManagementDispatcher, ManagementFeeKnowledge, ManagementJobState,
-    ManagementResultV2, ManagementServiceRegistrationResultV2, VersionedManagementJob,
+    ManagementCancelArrival, ManagementCommittedEffect, ManagementDispatcher,
+    ManagementFeeKnowledge, ManagementJobState, ManagementResultV2,
+    ManagementServiceRegistrationResultV2, VersionedManagementJob,
 };
 use evo_engine::service_registration::{
     ServiceRegisterRequest, SmokeOutcome, SmokeRequestSpec, SmokeTransport, begin_smoke_test,
@@ -1812,6 +1813,533 @@ async fn stopping_parent_between_tx1_and_tx1b_fails_job_with_smoke_parent_exhaus
             .service_state(&admin, "svc-tx1b-stop")
             .await
             .unwrap(),
+        ServiceState::Unregistered
+    );
+    session.commit().await.unwrap();
+}
+
+/// Cancelling a submitted `service.register` job before TX 1 commits prevents
+/// opening any smoke sub-authorization, deducts zero parent budget, emits zero
+/// upstream sends, writes no registration row, and finishes `Cancelled`
+/// (`BeforeSideEffect`) (plan2:AM-38, plan2:H2-09).
+#[tokio::test]
+async fn cancel_after_submit_before_tx1_performs_zero_deduction_and_zero_sends() {
+    let (_dir, path, store) = open_store().await;
+    let admin = admin_in("ns-cancel-pre-tx1");
+    authorize_parent(
+        &store,
+        &admin,
+        "parent-cancel-pre",
+        "USD",
+        vec!["ns-cancel-pre-tx1".into()],
+        10_000,
+        5_000,
+    )
+    .await;
+
+    // Deterministically simulate cancellation landing right after claim and
+    // before TX 1 runs `begin_management_step`.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER cancel_service_register_after_claim
+         AFTER UPDATE OF body ON objects
+         WHEN NEW.kind = 'job'
+           AND json_extract(NEW.body, '$.operation') = 'service.register'
+           AND json_extract(NEW.body, '$.request_key') = 'k-cancel-pre-tx1'
+           AND json_extract(NEW.body, '$.state') = 'running'
+           AND json_extract(NEW.body, '$.cancel_requested') = 0
+         BEGIN
+           UPDATE objects
+           SET body = json_set(NEW.body, '$.cancel_requested', json('true'), '$.state', 'draining')
+           WHERE namespace = NEW.namespace AND kind = NEW.kind AND id = NEW.id;
+         END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let transport = ScriptedSmokeTransport::passing(1);
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()])
+        .unwrap()
+        .with_smoke_transport(transport.clone());
+
+    let payload = remote_payload(
+        "k-cancel-pre-tx1",
+        "svc-cancel-pre-tx1",
+        "parent-cancel-pre",
+        0,
+        0,
+    );
+    let submitted = dispatcher
+        .submit(&admin, "service.register", payload)
+        .await
+        .unwrap();
+    let job = wait_terminal(&dispatcher, &admin, submitted.identity().id).await;
+    assert_eq!(job.state, ManagementJobState::Cancelled, "{job:?}");
+    assert!(job.cancel_requested);
+    assert_eq!(
+        job.cancel_arrival,
+        Some(ManagementCancelArrival::BeforeSideEffect)
+    );
+    assert_eq!(transport.sends(), 0);
+    assert_eq!(
+        store
+            .root_budget(&admin, "parent-cancel-pre")
+            .await
+            .unwrap()
+            .unwrap()
+            .total_limit_micros,
+        10_000
+    );
+    let scope = smoke_billing_scope(
+        "ns-cancel-pre-tx1",
+        "admin",
+        "svc-cancel-pre-tx1",
+        "k-cancel-pre-tx1",
+    )
+    .unwrap();
+    assert!(store.root_budget(&admin, &scope).await.unwrap().is_none());
+    let mut session = store.session().await.unwrap();
+    assert_eq!(
+        session
+            .service_state(&admin, "svc-cancel-pre-tx1")
+            .await
+            .unwrap(),
+        ServiceState::Unregistered
+    );
+    session.commit().await.unwrap();
+}
+
+struct CancelOnPrepareTransport {
+    store: Store,
+    db_path: std::path::PathBuf,
+    admin: Context,
+    request_key: String,
+    outcome: SmokeOutcome,
+    sends: AtomicUsize,
+}
+
+#[async_trait]
+impl SmokeTransport for CancelOnPrepareTransport {
+    fn prepare(&self, _spec: &SmokeRequestSpec) -> Result<()> {
+        let store = self.store.clone();
+        let db_path = self.db_path.clone();
+        let admin = self.admin.clone();
+        let request_key = self.request_key.clone();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+                    .await
+                    .unwrap();
+                let job_id: String = sqlx::query_scalar(
+                    "SELECT id FROM objects
+                     WHERE namespace = ? AND kind = 'job'
+                       AND json_extract(body, '$.request_key') = ?",
+                )
+                .bind(admin.namespace())
+                .bind(&request_key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let canceller = ManagementDispatcher::new(store, vec![admin.clone()]).unwrap();
+                let cancelled = canceller.cancel(&admin, &job_id).await.unwrap();
+                assert!(cancelled.cancel_requested());
+            })
+        });
+        Ok(())
+    }
+
+    async fn send(&self, spec: &SmokeRequestSpec) -> SmokeOutcome {
+        let n = self.sends.fetch_add(1, Ordering::SeqCst) + 1;
+        match &self.outcome {
+            SmokeOutcome::Passed(charge) => {
+                let mut filled = charge.clone();
+                filled.pricing_version = spec.pricing_version.clone();
+                filled.provider_request_id = format!("{}-{n}", filled.provider_request_id);
+                filled.usage_record_id = format!("{}-{n}", filled.usage_record_id);
+                SmokeOutcome::Passed(filled)
+            }
+            SmokeOutcome::Failed(charge) => {
+                let mut filled = charge.clone();
+                filled.pricing_version = spec.pricing_version.clone();
+                filled.provider_request_id = format!("{}-{n}", filled.provider_request_id);
+                filled.usage_record_id = format!("{}-{n}", filled.usage_record_id);
+                SmokeOutcome::Failed(filled)
+            }
+            SmokeOutcome::Uncertain => SmokeOutcome::Uncertain,
+        }
+    }
+}
+
+/// Cancelling a remote `service.register` job after TX 1 commits the smoke
+/// sub-authorization and before the HTTP send still sends once, deducts the
+/// parent root once, finishes in its natural terminal state (both passing and
+/// failing smoke outcomes), and records `cancel_arrival = AfterSideEffect`
+/// (plan2:AM-38, plan2:H2-09).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_tx1_before_send_still_sends_once_and_records_after_side_effect() {
+    // 1. Passing smoke outcome reaches Succeeded with AfterSideEffect.
+    {
+        let (_dir, path, store) = open_store().await;
+        let admin = admin_in("ns-cancel-mid-pass");
+        authorize_parent(
+            &store,
+            &admin,
+            "parent-cancel-mid-pass",
+            "USD",
+            vec!["ns-cancel-mid-pass".into()],
+            10_000,
+            5_000,
+        )
+        .await;
+        let transport = Arc::new(CancelOnPrepareTransport {
+            store: store.clone(),
+            db_path: path.clone(),
+            admin: admin.clone(),
+            request_key: "k-cancel-mid-pass".into(),
+            outcome: SmokeOutcome::Passed(UsageCharge {
+                amount_micros: 1,
+                currency: "USD".into(),
+                pricing_version: String::new(),
+                provider_request_id: "smoke-req-mid-pass".into(),
+                usage_record_id: "smoke-usage-mid-pass".into(),
+                output_digest: Some(hash(b"ok")),
+            }),
+            sends: AtomicUsize::new(0),
+        });
+        let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()])
+            .unwrap()
+            .with_smoke_transport(transport.clone());
+
+        let payload = remote_payload(
+            "k-cancel-mid-pass",
+            "svc-cancel-mid-pass",
+            "parent-cancel-mid-pass",
+            0,
+            0,
+        );
+        let submitted = dispatcher
+            .submit(&admin, "service.register", payload)
+            .await
+            .unwrap();
+        let job = wait_terminal(&dispatcher, &admin, submitted.identity().id).await;
+        assert_eq!(job.state, ManagementJobState::Succeeded, "{job:?}");
+        assert!(job.cancel_requested);
+        assert_eq!(
+            job.cancel_arrival,
+            Some(ManagementCancelArrival::AfterSideEffect)
+        );
+        assert_eq!(transport.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .root_budget(&admin, "parent-cancel-mid-pass")
+                .await
+                .unwrap()
+                .unwrap()
+                .total_limit_micros,
+            9_999
+        );
+        let mut session = store.session().await.unwrap();
+        assert_eq!(
+            session
+                .service_state(&admin, "svc-cancel-mid-pass")
+                .await
+                .unwrap(),
+            ServiceState::Active
+        );
+        session.commit().await.unwrap();
+    }
+
+    // 2. Failing smoke outcome reaches Failed with AfterSideEffect.
+    {
+        let (_dir, path, store) = open_store().await;
+        let admin = admin_in("ns-cancel-mid-fail");
+        authorize_parent(
+            &store,
+            &admin,
+            "parent-cancel-mid-fail",
+            "USD",
+            vec!["ns-cancel-mid-fail".into()],
+            10_000,
+            5_000,
+        )
+        .await;
+        let transport = Arc::new(CancelOnPrepareTransport {
+            store: store.clone(),
+            db_path: path.clone(),
+            admin: admin.clone(),
+            request_key: "k-cancel-mid-fail".into(),
+            outcome: SmokeOutcome::Failed(UsageCharge {
+                amount_micros: 1,
+                currency: "USD".into(),
+                pricing_version: String::new(),
+                provider_request_id: "smoke-req-mid-fail".into(),
+                usage_record_id: "smoke-usage-mid-fail".into(),
+                output_digest: Some(hash(b"bad")),
+            }),
+            sends: AtomicUsize::new(0),
+        });
+        let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()])
+            .unwrap()
+            .with_smoke_transport(transport.clone());
+
+        let payload = remote_payload(
+            "k-cancel-mid-fail",
+            "svc-cancel-mid-fail",
+            "parent-cancel-mid-fail",
+            0,
+            0,
+        );
+        let submitted = dispatcher
+            .submit(&admin, "service.register", payload)
+            .await
+            .unwrap();
+        let job = wait_terminal(&dispatcher, &admin, submitted.identity().id).await;
+        assert_eq!(
+            (job.state, job.error_code.as_deref()),
+            (ManagementJobState::Failed, Some("smoke_failed")),
+            "{job:?}"
+        );
+        assert!(job.cancel_requested);
+        assert_eq!(
+            job.cancel_arrival,
+            Some(ManagementCancelArrival::AfterSideEffect),
+            "failing smoke job cancelled after TX 1 must record AfterSideEffect"
+        );
+        assert_eq!(transport.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .root_budget(&admin, "parent-cancel-mid-fail")
+                .await
+                .unwrap()
+                .unwrap()
+                .total_limit_micros,
+            9_999
+        );
+        let mut session = store.session().await.unwrap();
+        assert_eq!(
+            session
+                .service_state(&admin, "svc-cancel-mid-fail")
+                .await
+                .unwrap(),
+            ServiceState::Unregistered
+        );
+        session.commit().await.unwrap();
+    }
+}
+
+/// Cancelling an already-`Succeeded` `service.register` job preserves its
+/// terminal state and registration result, records `AfterSideEffect`, and
+/// performs zero new sends or budget deductions (plan2:AM-38, plan2:H2-09).
+#[tokio::test]
+async fn cancel_after_succeeded_preserves_result_records_after_side_effect_and_sends_nothing() {
+    let (_dir, _path, store) = open_store().await;
+    let admin = admin_in("ns-cancel-done");
+    authorize_parent(
+        &store,
+        &admin,
+        "parent-cancel-done",
+        "USD",
+        vec!["ns-cancel-done".into()],
+        10_000,
+        5_000,
+    )
+    .await;
+    let transport = ScriptedSmokeTransport::passing(1);
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()])
+        .unwrap()
+        .with_smoke_transport(transport.clone());
+
+    let payload = remote_payload(
+        "k-cancel-done",
+        "svc-cancel-done",
+        "parent-cancel-done",
+        0,
+        0,
+    );
+    let submitted = dispatcher
+        .submit(&admin, "service.register", payload)
+        .await
+        .unwrap();
+    let done = wait_terminal(&dispatcher, &admin, submitted.identity().id).await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    assert_eq!(transport.sends(), 1);
+
+    let cancelled = dispatcher.cancel(&admin, &done.id).await.unwrap();
+    assert_eq!(cancelled.identity().state, ManagementJobState::Succeeded);
+    assert_eq!(
+        serde_json::to_value(cancelled.result()).unwrap(),
+        serde_json::to_value(&done.result).unwrap()
+    );
+    assert!(cancelled.cancel_requested());
+    assert_eq!(
+        cancelled.cancel_arrival(),
+        Some(ManagementCancelArrival::AfterSideEffect)
+    );
+    assert_eq!(transport.sends(), 1);
+    assert_eq!(
+        store
+            .root_budget(&admin, "parent-cancel-done")
+            .await
+            .unwrap()
+            .unwrap()
+            .total_limit_micros,
+        9_999
+    );
+}
+
+/// Restart recovery when a remote `service.register` job has a `Dispatched`
+/// unsettled smoke call under its sub-authorization reports unproven side
+/// effects before recovery (`Unknown` provenance), then settles the call as
+/// `Uncertain` with execution closed, stops the smoke sub-root, ends the job
+/// as `Failed / smoke_uncertain`, emits zero upstream sends, deducts the
+/// parent root only once, and writes no registration row (plan2:AM-38,
+/// plan2:H2-09).
+#[tokio::test]
+async fn dispatched_smoke_call_reports_unknown_before_recovery_and_settles_smoke_uncertain_with_zero_sends()
+ {
+    let (_dir, path, store) = open_store().await;
+    let admin = admin_in("ns-crash-dispatched");
+    let payload = remote_payload("k-crash-c", "svc-crash-c", "parent-crash-c", 0, 0);
+    let parsed = parse_service_register_request(&payload).unwrap();
+    let spec = smoke_request_spec("ns-crash-dispatched", &parsed).unwrap();
+    let scope =
+        smoke_billing_scope("ns-crash-dispatched", "admin", "svc-crash-c", "k-crash-c").unwrap();
+    let call_id = smoke_call_id(&scope);
+
+    let d1 = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    let sub = d1
+        .submit(&admin, "service.register", payload.clone())
+        .await
+        .unwrap();
+    let done = wait_terminal(&d1, &admin, sub.identity().id).await;
+    assert_eq!(done.error_code.as_deref(), Some("smoke_parent_exhausted"));
+
+    authorize_parent(
+        &store,
+        &admin,
+        "parent-crash-c",
+        "USD",
+        vec!["ns-crash-dispatched".into()],
+        10_000,
+        5_000,
+    )
+    .await;
+
+    // Pre-seed the exact post-TX1b crash state: opened smoke sub-root +
+    // Dispatched (unsettled) budget call + Running job.
+    {
+        let now_s = store.now().unwrap();
+        let mut session = store.session().await.unwrap();
+        let root = begin_smoke_test(&mut session, &admin, &parsed, now_s)
+            .await
+            .unwrap();
+        let reservation = BudgetCallReservation {
+            billing_scope: root.billing_scope.clone(),
+            call_id: call_id.clone(),
+            dispatch_group_id: format!(
+                "smoke-group-{}",
+                &hash(root.billing_scope.as_bytes())[..32]
+            ),
+            stage: BudgetStage::DevelopmentExecution,
+            actual_input_digest: hash(&spec.wire),
+            request_artifact: None,
+            max_cost_micros: root.total_limit_micros,
+            lease_token: hash(b"smoke-lease-c"),
+            lease_until: now_s + 60,
+            now: now_s,
+        };
+        let reserved = session
+            .reserve_budget_call_typed(&admin, &reservation)
+            .await
+            .unwrap()
+            .unwrap();
+        let fence = BudgetCallFence {
+            billing_scope: reserved.billing_scope,
+            call_id: reserved.call_id,
+            actual_input_digest: reserved.actual_input_digest,
+            lease_token: reserved.lease_token,
+            lease_epoch: reserved.lease_epoch,
+            now: now_s,
+        };
+        session
+            .begin_budget_dispatch_typed(&admin, &fence)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rewound = done.clone();
+        rewound.state = ManagementJobState::Running;
+        rewound.step = "claimed".into();
+        rewound.error_code = None;
+        rewound.finished_at = None;
+        rewound.lease_token = Some(hash(b"lease-c"));
+        rewound.lease_until = 9_999_999_999;
+        session
+            .put(&admin, "job", &rewound.id, admin.actor(), &rewound)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let transport = ScriptedSmokeTransport::passing(1);
+    let d2 = ManagementDispatcher::new(store.clone(), vec![admin.clone()])
+        .unwrap()
+        .with_smoke_transport(transport.clone());
+
+    // Before recovery closes the Dispatched call, consumer progress must be
+    // Unknown so status_view never claims proven empty side effects.
+    let pre_view = d2.status_view(&admin, &done.id).await.unwrap();
+    assert!(
+        pre_view.committed_side_effects.is_none(),
+        "in-flight Dispatched smoke call must report unproven side effects (Unknown)"
+    );
+    assert_eq!(pre_view.pending_fees.as_ref().map(Vec::len), Some(1));
+
+    assert_eq!(d2.recover_pending().await.unwrap(), 1);
+    let recovered = wait_terminal(&d2, &admin, &done.id).await;
+    assert_eq!(
+        (recovered.state, recovered.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("smoke_uncertain")),
+        "{recovered:?}"
+    );
+    assert_eq!(transport.sends(), 0);
+
+    let smoke_root = store.root_budget(&admin, &scope).await.unwrap().unwrap();
+    assert!(smoke_root.stopped);
+    assert_eq!(smoke_root.reserved_micros, 1);
+    assert_eq!(smoke_root.spent_micros, 0);
+
+    let call = store
+        .budget_call(&admin, &scope, &call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.state, BudgetCallState::Uncertain);
+    assert!(call.execution_closed);
+
+    let parent = store
+        .root_budget(&admin, "parent-crash-c")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent.total_limit_micros, 9_999);
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let limit_amend_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM root_budget_events
+         WHERE billing_scope = 'parent-crash-c' AND event_kind = 'limit_amend'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(limit_amend_rows, 1);
+
+    let mut session = store.session().await.unwrap();
+    assert_eq!(
+        session.service_state(&admin, "svc-crash-c").await.unwrap(),
         ServiceState::Unregistered
     );
     session.commit().await.unwrap();

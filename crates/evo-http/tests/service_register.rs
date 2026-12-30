@@ -249,11 +249,41 @@ async fn http_service_register_refuses_bad_roles_and_fields_with_zero_writes() {
 
     let mut bad_closing = loopback_body("http-k3", "http-svc-3");
     bad_closing["parent_billing_scope"] = json!("parent-1");
-    for bad in [
+    let mut bad_payloads = vec![
         bad_closing.to_string(),
         json!({}).to_string(),
         json!({"request_key": "http-k4", "service_id": "http-svc-4", "retire": false}).to_string(),
+    ];
+    for reserved in [
+        "RSIA_HOST_TOKEN",
+        "RSIA_ADMIN_TOKEN",
+        "RSIA_EVALUATOR_TOKEN",
     ] {
+        bad_payloads.push(
+            json!({
+                "request_key": format!("http-rsia-{reserved}"),
+                "service_id": "http-rsia-svc",
+                "protocol": "chat_completions_nonstream_v1",
+                "endpoint": "https://api.example.test/v1/chat/completions",
+                "model": "org/http-rsia",
+                "credential_kind": "console_api_key",
+                "credential_environment_key": reserved,
+                "credential_principal": "fixture-http-account",
+                "max_output_tokens": 4096,
+                "timeout_ms": 60_000,
+                "price": {
+                    "currency": "USD",
+                    "input_micros_per_mtok": 0,
+                    "output_micros_per_mtok": 0
+                },
+                "sampling_support": ["vendor_default_v1"],
+                "declared_default_effort": null,
+                "parent_billing_scope": "http-parent"
+            })
+            .to_string(),
+        );
+    }
+    for bad in bad_payloads {
         let (status, body) = send(&app, "POST", URI, ADMIN_TOKEN, &bad).await;
         assert_eq!(
             (status, body),

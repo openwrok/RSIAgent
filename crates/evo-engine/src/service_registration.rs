@@ -218,9 +218,12 @@ pub(crate) fn loopback_endpoint(endpoint: &str) -> Result<bool> {
     }
 }
 
-/// The closing conditions between an endpoint and its credential (plan2:RV-135):
-/// loopback takes the loopback kind and names no variable, anything else takes
-/// another kind and names one.
+/// The closing conditions between an endpoint and its credential (plan2:RV-135,
+/// plan2:AM-38): loopback takes the loopback kind and names no variable; any
+/// non-loopback endpoint takes another kind and names one. Stricter than the
+/// clause's allowed variable-name format: refuses the server's own `RSIA_`
+/// environment variable prefix so registered services cannot reference process
+/// authentication secrets.
 pub(crate) fn check_endpoint_credential(
     loopback: bool,
     kind: &str,
@@ -232,7 +235,8 @@ pub(crate) fn check_endpoint_credential(
     }
     let name = bounded(environment_key, 64)?.as_bytes();
     require(
-        name[0].is_ascii_uppercase()
+        !name.starts_with(b"RSIA_")
+            && name[0].is_ascii_uppercase()
             && name
                 .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'),
