@@ -41,6 +41,20 @@ fn secrets() -> Vec<(&'static str, String, String)> {
     whole("private_key", pem(false));
     whole("aws_access_key", format!("AKIA{}", upper(16)));
     whole("aws_access_key", format!("ASIA{}", upper(16)));
+    whole("aws_access_key", format!("ABIA{}", upper(16)));
+    whole("aws_access_key", format!("ACCA{}", upper(16)));
+    whole("aws_access_key", format!("A3T9{}", upper(16)));
+    whole("docker_pat", format!("dckr_pat_{}", random(27)));
+    whole(
+        "dynatrace_token",
+        format!("dt0c01.{}.{}", upper(24), upper(64)),
+    );
+    whole("databricks_token", format!("dapi{}", "a1b2c3d4".repeat(4)));
+    whole("azure_client_secret", format!("36S8Q~{}", random(31)));
+    whole("stripe_key", format!("s{}_live_{}", "k", random(24)));
+    whole("pypi_token", format!("pypi-AgE{}", random(44)));
+    whole("sendgrid_key", format!("SG.{}.{}", random(22), random(43)));
+    whole("hashicorp_vault_token", format!("hvs.{}", random(24)));
     whole("google_api_key", format!("AIza{}", random(35)));
     for letter in ["p", "o", "u", "s", "r"] {
         whole("github_token", format!("gh{letter}_{}", random(36)));
@@ -84,6 +98,8 @@ fn secrets() -> Vec<(&'static str, String, String)> {
     with("assignment_double_quoted", "let token: &str = \"", "\";");
     with("assignment_single_quoted", "password: '", "'");
     with("authorization_value", "Authorization: ", "");
+    with("basic_auth", "use Basic ", " ok");
+    with("assignment_single_quoted", "$env:REDIS_AUTH='", "';");
     with("url_password_delimited", "postgres://u:", "/x1@db/x");
     with("assignment_backtick_quoted", "const password = `", "`;");
     with(
@@ -114,7 +130,7 @@ fn keys_and_options(out: &mut Vec<(&'static str, String, String)>) {
     whole("model_api_key", sk("", 32));
     let xox = |kind: &str, rest: String| format!("xo{}{kind}-{rest}", "x");
     let numbers = "123456789012-1234567890123";
-    for kind in ["b", "p", "a", "r", "s", "e"] {
+    for kind in ["b", "c", "p", "a", "r", "s", "e"] {
         whole(
             "slack_token",
             xox(kind, format!("{numbers}-{}", random(24))),
@@ -202,12 +218,22 @@ fn rubric() -> Vec<(&'static str, String)> {
         ("rubric_grader_field", "grader_receipt_digest".into()),
         ("rubric_grader_field", "oracle_digest".into()),
         ("rubric_grader_field", "hidden_tests_sha256".into()),
+        ("rubric_grader_field", "address grader feedback".into()),
         ("rubric_hidden_test_path", "eval/grader/check.py".into()),
         (
             "rubric_hidden_test_path",
             "eval/tasks/c-a/s1/hidden/t.rs".into(),
         ),
         ("rubric_hidden_test_path", "hidden_tests/test_a.py".into()),
+        (
+            "rubric_hidden_test_path",
+            "./grader/hidden/check_test.go".into(),
+        ),
+        (
+            "rubric_hidden_test_path",
+            "__hidden__/test_empty_header_071.spec.ts".into(),
+        ),
+        ("rubric_hidden_test_path", "tests/hidden/extra.py".into()),
         ("rubric_gold_marker", "oracle_solution:".into()),
         ("rubric_gold_marker", "GROUND_TRUTH:".into()),
         ("rubric_gold_marker", "gold patch".into()),
@@ -321,6 +347,16 @@ fn every_rule_has_a_hit_and_a_near_miss_that_passes() {
     let near = [
         ("private_key", format!("{dashes}BEGIN PUBLIC KEY{dashes}")),
         ("aws_access_key", format!("AKIA{}", upper(15))),
+        ("aws_access_key", "AKIAIOSFODNN7EXAMPLE".into()),
+        ("docker_pat", format!("dckr_pat_{}", random(26))),
+        ("dynatrace_token", format!("dt0c01.{}", upper(10))),
+        ("databricks_token", format!("dapi{}", "a1b2c3d4".repeat(3))),
+        ("azure_client_secret", format!("36S8Q~{}", random(10))),
+        ("stripe_key", format!("s{}_live_{}", "k", random(12))),
+        ("pypi_token", format!("pypi-AgE{}", random(12))),
+        ("sendgrid_key", format!("SG.{}.short", random(22))),
+        ("hashicorp_vault_token", format!("hvs.{}", random(12))),
+        ("basic_auth", "Basic Authentication".into()),
         ("google_api_key", format!("AIza{}", random(34))),
         ("azure_account_key", "AccountKey=short".into()),
         ("github_token", format!("ghp_{}", random(35))),
@@ -555,6 +591,15 @@ fn a_rule_file_with_anything_unexpected_is_refused() {
         ] {
             assert!(parse_rules(&bad).is_err(), "{bad}");
         }
+    }
+    let gated = format!("{rule}value_gate = 'strong'\n");
+    assert_eq!(parse_rules(&gated).unwrap().len(), 1);
+    for bad in [
+        format!("{gated}value_gate = 'strong'\n"),
+        format!("{rule}value_gate = 'weak'\n"),
+        format!("{rule}value_gate = 1\n"),
+    ] {
+        assert!(parse_rules(&bad).is_err(), "{bad}");
     }
     for bad in [
         format!("{rule}extra = 'y'\n"),
@@ -1058,7 +1103,62 @@ fn the_rule_file_is_the_reviewed_one() {
     let bytes = include_bytes!("../../../governance/memory-tripwire.toml");
     assert_eq!(
         evo_core::hash(bytes),
-        "d421af619a505d599934eada43a68dd5fb3199212d77c2c88eea523792ad2229"
+        "b0a791381d3f44667f42722ad43fd243d149eaacc0d6463651184b6132a764b3"
+    );
+}
+
+#[test]
+fn value_strength_gate_passes_placeholders_short_digits_and_plain_words() {
+    for benign in [
+        "password: \"{{ vault_db_password }}\"",
+        "f\"postgresql://{user}:{password}@{host}:{port}/{name}\"",
+        "API_KEY=your-api-key-here",
+        "const userKey ctxKey = \"auth.user\"",
+        "\"auth.token_expired\": \"Your token has expired\"",
+        "\"key\": \"ctrl+shift+p\"",
+        "KEY_ACCESS_TOKEN = \"pref_access_token\"",
+        "\"password\": \"wrong-password\"",
+        "auth.token-header = \"X-Auth-Token\"",
+        "DB_PASSWORD=\"$(openssl rand -base64 24)\"",
+        "read -rsp \"Password: \" PASSWORD",
+        "AKIAIOSFODNN7EXAMPLE",
+        "KeyError: 'priority'",
+        "password = \"12345678\"",
+        "https://user:12345678@db.example/app",
+        "password = \"%s\"",
+        "https://%s:%s@db.example/app",
+        "password = \"<your-password>\"",
+        "password = \"${DB_PASSWORD}\"",
+        "x --password \"your-password-here\"",
+        "x --token \"12345678\"",
+        "Basic Authentication",
+        "Basic Configuration",
+        "TestHiddenFile oracle_client grader_uid golden_file",
+        "\"token_error\": \"Token expired; please retry\"",
+        "\"key_label\": \"Invalid key (empty)\"",
+    ] {
+        assert_eq!(detect(benign).unwrap(), [], "{benign:?}");
+    }
+    // 9-digit value crosses the <=8 digit exemption and is redacted.
+    assert_value(
+        "assignment_double_quoted",
+        "password = \"",
+        "123456789",
+        "\"",
+    );
+    assert_value("url_password", "https://u:", "123456789", "@db/x");
+    // Unpronounceable single-word 12-char and 20-char random lowercase values still trip.
+    assert_value(
+        "assignment_double_quoted",
+        "password = \"",
+        "xkwpqrznvbtm",
+        "\"",
+    );
+    assert_value(
+        "assignment_double_quoted",
+        "password = \"",
+        "xkqzwvjpmnbtrfndhsgl",
+        "\"",
     );
 }
 
@@ -1099,29 +1199,28 @@ fn the_entropy_threshold_is_two_and_a_half_bits() {
         ("assignment_env", "API_KEY=", ""),
         ("assignment_unquoted", "token: ", ""),
     ];
-    // Two bytes twice and four once: 2.5. One three times and five once: 2.41.
+    // Two bytes twice and four once: 2.5. Twelve bytes [3,3,2,2,1,1]: 2.459
+    // (between 2.45 and 2.50, catching a lowering to 2.45).
     for (rule, before, after) in forms {
         let hits = detect(&format!("{before}aa11bcde{after}")).unwrap();
         assert_eq!(hits.first().map(|h| h.rule_id), Some(rule), "{rule}");
-        let under = format!("{before}aaa1bcde{after}");
+        let under = format!("{before}aaa111bb22cd{after}");
         assert_eq!(detect(&under).unwrap(), [], "{rule}");
     }
     let url = |value: &str| detect(&format!("postgres://u:{value}@db")).unwrap();
     assert_eq!(url("aa//1bcd")[0].rule_id, "url_password_delimited");
-    assert_eq!(url("aaa/1bcd"), []);
-    // The same shares of 64 bytes; under: one byte moved between the two most.
-    let hook = |a: usize| {
-        let value = format!(
-            "T{}/{}{}{}{}{}",
-            "A".repeat(a),
-            "B".repeat(32 - a),
-            "C".repeat(8),
-            "D".repeat(8),
-            "T".repeat(7),
-            "/".repeat(7)
-        );
-        detect(&format!("hooks.slack.com/services/{value}")).unwrap()
-    };
-    assert_eq!(hook(16)[0].rule_id, "slack_webhook");
-    assert_eq!(hook(17), []);
+    assert_eq!(url("aaa111//22bc"), []);
+    // Entropy 2.50 vs 2.466 (strictly between 2.45 and 2.50).
+    let hook_at_25 = format!(
+        "hooks.slack.com/services/T{}/{}{}{}{}{}",
+        "A".repeat(16),
+        "B".repeat(16),
+        "C".repeat(8),
+        "D".repeat(8),
+        "T".repeat(7),
+        "/".repeat(7)
+    );
+    assert_eq!(detect(&hook_at_25).unwrap()[0].rule_id, "slack_webhook");
+    let hook_at_2466 = "hooks.slack.com/services/TAAAAAAA/BBBBBBBBBBCCCCCCDDDDDDDDDDEEEEEEEEEEEEE";
+    assert_eq!(detect(hook_at_2466).unwrap(), []);
 }
