@@ -179,9 +179,11 @@ struct EvaluatedRelease {
     /// `Some(parent_opt)` when the release record itself decoded and passed its
     /// Admin witness; `None` when the release record itself is unreadable.
     next_parent: Option<Option<String>>,
-    /// `Some(epoch)` when the release record itself is readable; `None` sorts last.
-    epoch: Option<u64>,
 }
+
+#[cfg(test)]
+static TEST_EVALUATE_RELEASE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 async fn evaluate_release_record(
     tx: &mut ReadOnlyTx,
@@ -189,11 +191,12 @@ async fn evaluate_release_record(
     profile_id: &str,
     raw_value: Value,
 ) -> Result<EvaluatedRelease> {
+    #[cfg(test)]
+    TEST_EVALUATE_RELEASE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let Ok(release) = serde_json::from_value::<ReleaseRecordWire>(raw_value.clone()) else {
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent: None,
-            epoch: None,
         });
     };
     if !validate_release_wire(rel_id, profile_id, &release)
@@ -204,18 +207,15 @@ async fn evaluate_release_record(
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent: None,
-            epoch: None,
         });
     }
 
     let next_parent = Some(release.expected_parent_release_id.clone());
-    let epoch = Some(release.expected_pointer_epoch);
 
     if release.state == PersistentReleaseState::Revoked {
         return Ok(EvaluatedRelease {
             item: revoked_stub(rel_id),
             next_parent,
-            epoch,
         });
     }
 
@@ -243,11 +243,7 @@ async fn evaluate_release_record(
             Ok(true) => revoked_stub(rel_id),
             _ => unreadable_stub(rel_id),
         };
-        return Ok(EvaluatedRelease {
-            item,
-            next_parent,
-            epoch,
-        });
+        return Ok(EvaluatedRelease { item, next_parent });
     };
 
     let cand_roots = vec![(cand_kind.to_owned(), release.candidate_id.clone())];
@@ -256,14 +252,12 @@ async fn evaluate_release_record(
             return Ok(EvaluatedRelease {
                 item: revoked_stub(rel_id),
                 next_parent,
-                epoch,
             });
         }
         Err(_) => {
             return Ok(EvaluatedRelease {
                 item: unreadable_stub(rel_id),
                 next_parent,
-                epoch,
             });
         }
         Ok(false) => {}
@@ -276,21 +270,18 @@ async fn evaluate_release_record(
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent,
-            epoch,
         });
     };
     let Ok(candidate) = decode_candidate_record(&release.candidate_id, cand_val) else {
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent,
-            epoch,
         });
     };
     if candidate.bundle_digest != release.bundle_digest || candidate.profile_id != profile_id {
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent,
-            epoch,
         });
     }
 
@@ -305,14 +296,12 @@ async fn evaluate_release_record(
                 return Ok(EvaluatedRelease {
                     item: revoked_stub(rel_id),
                     next_parent,
-                    epoch,
                 });
             }
             Err(_) => {
                 return Ok(EvaluatedRelease {
                     item: unreadable_stub(rel_id),
                     next_parent,
-                    epoch,
                 });
             }
             Ok(false) => {}
@@ -407,7 +396,6 @@ async fn evaluate_release_record(
     Ok(EvaluatedRelease {
         item: Value::Object(obj),
         next_parent,
-        epoch,
     })
 }
 
@@ -490,31 +478,48 @@ async fn load_releases_chain(tx: &mut ReadOnlyTx, profile_id: &str) -> Result<Ch
     }
 
     // 3. Scan remaining releases in objects(namespace, kind='release') by id ASC, max 1,000 rows.
+    // Pre-filter already-visited lineage nodes, surface unparseable release records via
+    // `truncated = true`, sort by (readable expected_pointer_epoch DESC, id ASC; unreadable last),
+    // truncate to remaining output slots, and evaluate ONLY the items actually returned.
     let mut scanned = tx.list_release_objects(MAX_REMAINING_SCAN_ROWS + 1).await?;
     if scanned.len() > MAX_REMAINING_SCAN_ROWS {
         truncated = true;
         scanned.truncate(MAX_REMAINING_SCAN_ROWS);
     }
 
-    let mut remaining: Vec<(Option<u64>, String, Value)> = Vec::new();
+    let mut remaining_candidates: Vec<(Option<u64>, String, Value)> = Vec::new();
     for (id, parsed_opt) in scanned {
         if visited.contains(&id) {
             continue;
         }
         let Some(raw_val) = parsed_opt else {
+            // Cannot determine which profile_id this unparseable release belongs to;
+            // omit from items and signal the gap via the existing `truncated` flag.
+            truncated = true;
             continue;
         };
-        if raw_val.get("schema_version").and_then(Value::as_str) != Some(PERSISTENT_RELEASE_SCHEMA)
-            || raw_val.get("profile_id").and_then(Value::as_str) != Some(profile_id)
-        {
+        let Some(schema) = raw_val.get("schema_version").and_then(Value::as_str) else {
+            truncated = true;
+            continue;
+        };
+        if schema != PERSISTENT_RELEASE_SCHEMA {
             continue;
         }
-        let eval = evaluate_release_record(tx, &id, profile_id, raw_val).await?;
-        remaining.push((eval.epoch, id, eval.item));
+        let Some(row_profile_id) = raw_val.get("profile_id").and_then(Value::as_str) else {
+            truncated = true;
+            continue;
+        };
+        if row_profile_id != profile_id {
+            continue;
+        }
+        let sort_epoch = raw_val
+            .get("expected_pointer_epoch")
+            .and_then(Value::as_u64);
+        remaining_candidates.push((sort_epoch, id, raw_val));
     }
 
     // Readable expected_pointer_epoch descending, id ascending; unreadable epochs last (id ascending).
-    remaining.sort_by(|(ea, ida, _), (eb, idb, _)| {
+    remaining_candidates.sort_by(|(ea, ida, _), (eb, idb, _)| {
         (ea.is_none(), Reverse(ea.unwrap_or(0)), ida.as_str()).cmp(&(
             eb.is_none(),
             Reverse(eb.unwrap_or(0)),
@@ -522,12 +527,15 @@ async fn load_releases_chain(tx: &mut ReadOnlyTx, profile_id: &str) -> Result<Ch
         ))
     });
 
-    for (_, _, item) in remaining {
-        if items.len() >= MAX_CHAIN_NODES {
-            truncated = true;
-            break;
-        }
-        items.push(item);
+    let remaining_slots = MAX_CHAIN_NODES.saturating_sub(items.len());
+    if remaining_candidates.len() > remaining_slots {
+        truncated = true;
+        remaining_candidates.truncate(remaining_slots);
+    }
+
+    for (_, id, raw_val) in remaining_candidates {
+        let eval = evaluate_release_record(tx, &id, profile_id, raw_val).await?;
+        items.push(eval.item);
     }
 
     Ok(ChainSnapshot {
@@ -630,5 +638,125 @@ mod tests {
             pointer_host_class_suffix(&format!("base:{}:http", "a".repeat(33))),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn presorts_remaining_releases_and_evaluates_only_output_subset() {
+        use evo_storage::{Store, sqlx};
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("releases_lazy_eval.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let ns = "releases-lazy-ns";
+        let prof = "prof-lazy";
+
+        // Seed 300 releases with epochs 1..=300 plus 2 unreadable-epoch releases.
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        for i in 1..=300usize {
+            let id = format!("rel-z-{i:04}");
+            let body = json!({
+                "id": id,
+                "schema_version": PERSISTENT_RELEASE_SCHEMA,
+                "profile_id": prof,
+                "expected_pointer_epoch": i,
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+                 VALUES (?1, 'release', ?2, 'admin-1', ?3, 1)",
+            )
+            .bind(ns)
+            .bind(&id)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        for bad_id in ["rel-a-bad-epoch-b", "rel-a-bad-epoch-a"] {
+            let body = json!({
+                "id": bad_id,
+                "schema_version": PERSISTENT_RELEASE_SCHEMA,
+                "profile_id": prof,
+                "expected_pointer_epoch": "bad",
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+                 VALUES (?1, 'release', ?2, 'admin-1', ?3, 1)",
+            )
+            .bind(ns)
+            .bind(bad_id)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        // Also seed a small profile with tied epochs and unreadable epochs to verify exact ordering.
+        for (id, ep_val) in [
+            ("rel-tie-b", json!(7)),
+            ("rel-tie-a", json!(7)),
+            ("rel-low-3", json!(3)),
+            ("rel-bad-b", json!("nope")),
+            ("rel-bad-a", json!(null)),
+        ] {
+            let body = json!({
+                "id": id,
+                "schema_version": PERSISTENT_RELEASE_SCHEMA,
+                "profile_id": "prof-order",
+                "expected_pointer_epoch": ep_val,
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+                 VALUES (?1, 'release', ?2, 'admin-1', ?3, 1)",
+            )
+            .bind(ns)
+            .bind(id)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        pool.close().await;
+
+        let ro = ReadOnlyStore::from_store(&store);
+        let mut rtx = ro.begin_read(ns).await.unwrap();
+        TEST_EVALUATE_RELEASE_CALLS.store(0, Ordering::SeqCst);
+        let snap = load_releases_chain(&mut rtx, prof).await.unwrap();
+        let eval_calls = TEST_EVALUATE_RELEASE_CALLS.load(Ordering::SeqCst);
+        let order_snap = load_releases_chain(&mut rtx, "prof-order").await.unwrap();
+        rtx.close().await.unwrap();
+
+        assert_eq!(snap.items.len(), MAX_CHAIN_NODES);
+        assert!(snap.truncated);
+        assert_eq!(
+            eval_calls, MAX_CHAIN_NODES,
+            "must evaluate only the {MAX_CHAIN_NODES} output releases, not all 302 scanned"
+        );
+        assert_eq!(snap.items[0]["id"], "rel-z-0300");
+        assert_eq!(snap.items[MAX_CHAIN_NODES - 1]["id"], "rel-z-0101");
+
+        let ordered_ids: Vec<&str> = order_snap
+            .items
+            .iter()
+            .map(|it| it["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "rel-tie-a",
+                "rel-tie-b",
+                "rel-low-3",
+                "rel-bad-a",
+                "rel-bad-b"
+            ]
+        );
+
+        store.close().await;
     }
 }
