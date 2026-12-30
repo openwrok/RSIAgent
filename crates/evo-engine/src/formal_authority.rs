@@ -12975,6 +12975,7 @@ pub(crate) mod test_socket_authority {
                 authority: owner.service.observed.clone(),
                 operation: envelope.command.operation().into(),
                 request_digest: envelope.command.authentication_digest()?,
+                client_self_report: None,
             };
             let result = OPERATOR_CREDENTIAL
                 .scope(cap, owner.execute(&ctx, envelope.command))
