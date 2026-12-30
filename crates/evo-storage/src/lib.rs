@@ -3790,7 +3790,7 @@ impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let clock = Clock::process();
         let limits = CapacityLimits::default();
-        let (root, opts) = Self::prepare_open(path, &clock).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, true).await?;
         // One connection serializes state transitions, including read/modify/write budget transactions.
         // Production entry points hold a shared data-directory OS lock until close.
         let pool = SqlitePoolOptions::new()
@@ -3813,7 +3813,27 @@ impl Store {
         clock: Clock,
         limits: CapacityLimits,
     ) -> Result<Self> {
-        let (root, opts) = Self::prepare_open(path, &clock).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, true).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts);
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(internal(error));
+        }
+        Self::finish_open(pool, root, clock, limits).await
+    }
+
+    /// A test-only store that leaves SQLite statement logging enabled on the
+    /// `sqlx::query` tracing target so query-log assertions can inspect every
+    /// statement run inside a write transaction (plan2:A1-13).
+    #[cfg(feature = "test-seams")]
+    pub async fn open_with_seams_and_query_log(
+        path: &Path,
+        clock: Clock,
+        limits: CapacityLimits,
+    ) -> Result<Self> {
+        let (root, opts) = Self::prepare_open(path, &clock, false).await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(opts);
@@ -3826,7 +3846,11 @@ impl Store {
 
     /// Everything that precedes the pool: the floor check, the data files and
     /// the connect options.
-    async fn prepare_open(path: &Path, clock: &Clock) -> Result<(PathBuf, SqliteConnectOptions)> {
+    async fn prepare_open(
+        path: &Path,
+        clock: &Clock,
+        disable_statement_logging: bool,
+    ) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
         // V110.d: an existing database is held against the clock before
         // mkdir, staging cleanup or migration may write anything.
@@ -3858,14 +3882,16 @@ impl Store {
         }
         cleanup_private_blob_staging(&root).await?;
         cleanup_private_export_staging(&root).await?;
-        let opts = SqliteConnectOptions::new()
+        let mut opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(Duration::from_secs(5))
-            .disable_statement_logging();
+            .busy_timeout(Duration::from_secs(5));
+        if disable_statement_logging {
+            opts = opts.disable_statement_logging();
+        }
         Ok((root, opts))
     }
 
