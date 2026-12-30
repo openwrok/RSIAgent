@@ -545,6 +545,14 @@ print(json.dumps(report))
 
         run_live_grader_bwrap_isolation_assertions(self)
 
+        # Live Linux kernel end-to-end loopback smoke covering BOTH bwrap agent session
+        # AND no-bridge bwrap grader isolation with 1:1 ledger spend reconciliation.
+        from eval.tests.test_lc02a_bwrap_e2e_linux import (
+            run_live_lc02a_bwrap_e2e_assertions,
+        )
+
+        run_live_lc02a_bwrap_e2e_assertions(self)
+
     def test_inside_sandbox_seccomp_blocks_x32_and_32bit_kernel_entries(self) -> None:
         if os.uname().machine != "x86_64":
             self.assertEqual(os.uname().machine, "aarch64")

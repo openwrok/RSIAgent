@@ -6,11 +6,13 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SMOKE_PATH = REPO_ROOT / "eval" / "runner" / "lc02a_smoke.py"
@@ -149,6 +151,137 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
         self.assertEqual(summary["tags_pushed"], 0)
         for key in ("item1_registration", "item2_5_6_cluster", "item3_hard_stop", "item4_rules"):
             self.assertTrue(summary[key]["passed"], f"{key} failed")
+
+    def test_live_bwrap_session_and_grader_smoke_fails_closed_when_bwrap_unavailable(self) -> None:
+        """Live bwrap session+grader smoke must fail closed (BwrapIsolationError) when bwrap is missing."""
+        from unittest import mock
+
+        bwrap_mod = self.smoke.runner_mod.bwrap_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(
+                bwrap_mod,
+                "self_check_bwrap",
+                side_effect=bwrap_mod.BwrapIsolationError("bwrap unavailable on host"),
+            ):
+                with self.assertRaises(bwrap_mod.BwrapIsolationError):
+                    self.smoke.verify_live_bwrap_session_and_grader_smoke(Path(tmp))
+
+                out_buf = io.StringIO()
+                with redirect_stdout(out_buf):
+                    rc = self.smoke.main(["--work-root", tmp, "--require-live-bwrap"])
+                self.assertNotEqual(rc, 0)
+
+    def test_live_bwrap_session_and_grader_smoke_exercises_both_bridge_session_and_no_bridge_grader(
+        self,
+    ) -> None:
+        """Verify live-bwrap smoke routes all 6 sessions (bridge=True) and all 6 gradings (bridge=False) through bwrap."""
+        import subprocess
+        from unittest import mock
+
+        bwrap_mod = self.smoke.runner_mod.bwrap_mod
+        session_calls: list[dict] = []
+        grader_calls: list[dict] = []
+
+        def _fake_self_check(bwrap_path: Path = bwrap_mod.DEFAULT_BWRAP_PATH) -> Any:
+            return bwrap_mod.BwrapEnvironmentRecord(
+                schema=bwrap_mod.BWRAP_ENV_RECORD_SCHEMA,
+                bwrap_path=str(bwrap_path),
+                bwrap_version="bubblewrap 0.9.0",
+                bwrap_sha256="0" * 64,
+                platform="linux",
+                self_check_ok=True,
+            )
+
+        def _fake_run_in_bwrap(config: Any, command_argv: Any) -> Any:
+            if config.enable_network_bridge:
+                session_calls.append(
+                    {
+                        "proxy_port": config.proxy_port,
+                        "arm_port": config.arm_port,
+                        "argv": list(command_argv),
+                        "ro_binds": [str(p) for p in config.ro_bind_paths],
+                    }
+                )
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HTTP_PROXY": f"http://127.0.0.1:{config.proxy_port}",
+                    "HTTPS_PROXY": f"http://127.0.0.1:{config.proxy_port}",
+                    "RSIA_EVAL_SANDBOX": "1",
+                    "RSIA_OFFLINE_STUB_SANDBOX": "1",
+                }
+                proc = subprocess.run(
+                    list(command_argv),
+                    cwd=str(config.worktree_dir),
+                    env=env,
+                    capture_output=True,
+                    check=False,
+                )
+                return bwrap_mod.BwrapRunResult(
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                    duration_ms=12,
+                    bwrap_env=_fake_self_check(),
+                )
+
+            grader_calls.append(
+                {
+                    "proxy_port": config.proxy_port,
+                    "arm_port": config.arm_port,
+                    "discard_output": config.discard_output,
+                    "allow_workspace_command": config.allow_workspace_command,
+                    "argv": list(command_argv),
+                }
+            )
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "RSIA_EVAL_SANDBOX": "1",
+                "RSIA_OFFLINE_STUB_SANDBOX": "1",
+            }
+            proc = subprocess.run(
+                list(command_argv),
+                cwd=str(config.worktree_dir),
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            return bwrap_mod.BwrapRunResult(
+                returncode=proc.returncode,
+                stdout=b"" if config.discard_output else proc.stdout,
+                stderr=b"" if config.discard_output else proc.stderr,
+                duration_ms=8,
+                bwrap_env=_fake_self_check(),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(bwrap_mod, "self_check_bwrap", side_effect=_fake_self_check),
+                mock.patch.object(
+                    bwrap_mod, "run_in_bwrap_sandbox", side_effect=_fake_run_in_bwrap
+                ),
+            ):
+                res = self.smoke.verify_live_bwrap_session_and_grader_smoke(Path(tmp))
+
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["paid_calls"], 0)
+        self.assertTrue(res["bwrap_self_check_ok"])
+        self.assertEqual(res["arm_outcomes"], {"no_mem_matched": 0, "mem_min": 1})
+        self.assertEqual(res["upstream_requests"], 6)
+        self.assertEqual(res["reconciled_attempts"], 2)
+        self.assertEqual(res["manifest_total_usd_micros"], res["ledger_total_usd_micros"])
+        self.assertGreater(res["manifest_total_usd_micros"], 0)
+        self.assertEqual(len(session_calls), 6)
+        self.assertEqual(len(grader_calls), 6)
+        self.assertTrue(all(c["proxy_port"] is not None for c in session_calls))
+        self.assertTrue(
+            all(
+                c["proxy_port"] is None
+                and c["arm_port"] is None
+                and c["discard_output"] is True
+                and c["allow_workspace_command"] is True
+                for c in grader_calls
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -666,7 +666,7 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(work_root: Path) -> d
         local_dispatches.parent.mkdir(parents=True, exist_ok=True)
         local_dispatches.write_text("", encoding="utf-8")
         # Factory wraps ledger in GuardedDispatchGate pinned to refs/remotes/origin/main at reg_commit.
-        proxy_factory = runner_mod.make_bound_proxy_factory(
+        proxy_factory = runner_mod.make_loopback_test_proxy_factory(
             model_endpoint=upstream.endpoint_url,
             network_allowlist=(f"{upstream.host}:{upstream.port}",),
             prices=_unit_prices(),
@@ -1298,7 +1298,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
         )
         auth_repo_4b, auth_sha_4b = _make_auth_repo_for_ledger(base / "auth-repo-4b", ledger_4b)
-        proxy_factory_4b = runner_mod.make_bound_proxy_factory(
+        proxy_factory_4b = runner_mod.make_loopback_test_proxy_factory(
             model_endpoint=upstream_4b.endpoint_url,
             network_allowlist=(f"{upstream_4b.host}:{upstream_4b.port}",),
             prices=_unit_prices(),
@@ -1442,7 +1442,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
         )
         auth_repo_4c, auth_sha_4c = _make_auth_repo_for_ledger(base / "auth-repo-4c", ledger_4c)
-        proxy_factory_4c = runner_mod.make_bound_proxy_factory(
+        proxy_factory_4c = runner_mod.make_loopback_test_proxy_factory(
             model_endpoint=upstream_4c.endpoint_url,
             network_allowlist=(f"{upstream_4c.host}:{upstream_4c.port}",),
             prices=_unit_prices(),
@@ -1531,7 +1531,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
         )
         auth_repo_4d, auth_sha_4d = _make_auth_repo_for_ledger(base / "auth-repo-4d", ledger_4d)
-        proxy_factory_4d = runner_mod.make_bound_proxy_factory(
+        proxy_factory_4d = runner_mod.make_loopback_test_proxy_factory(
             model_endpoint=upstream_4d.endpoint_url,
             network_allowlist=(f"{upstream_4d.host}:{upstream_4d.port}",),
             prices=_unit_prices(),
@@ -1648,7 +1648,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
         )
         auth_repo_4e, auth_sha_4e = _make_auth_repo_for_ledger(base / "auth-repo-4e", ledger_4e)
-        proxy_factory_4e = runner_mod.make_bound_proxy_factory(
+        proxy_factory_4e = runner_mod.make_loopback_test_proxy_factory(
             model_endpoint=upstream_4e.endpoint_url,
             network_allowlist=(f"{upstream_4e.host}:{upstream_4e.port}",),
             prices=_unit_prices(),
@@ -1697,7 +1697,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
             part_limits={"smoke": 5_000, "pilot": 5_000, "canary": 5_000, "main": 5_000},
         )
         auth_repo_4f, auth_sha_4f = _make_auth_repo_for_ledger(base / "auth-repo-4f", ledger_4f)
-        proxy_factory_4f = runner_mod.make_bound_proxy_factory(
+        proxy_factory_4f = runner_mod.make_loopback_test_proxy_factory(
             model_endpoint=upstream_4f.endpoint_url,
             network_allowlist=(f"{upstream_4f.host}:{upstream_4f.port}",),
             prices=_unit_prices(),
@@ -1814,16 +1814,331 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     }
 
 
-def run_lc02a_smoke(work_root: Path) -> dict[str, Any]:
-    """Run all six LC-02a loopback zero-spend checks and return a structured report."""
+_LIVE_BWRAP_AGENT_SCRIPT = """import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import urllib.parse
+
+upstream_host_port, host_secret, outcomes_path = sys.argv[1], sys.argv[2], sys.argv[3]
+assert os.environ.get("RSIA_EVAL_SANDBOX") == "1", "missing RSIA_EVAL_SANDBOX"
+is_stub = os.environ.get("RSIA_OFFLINE_STUB_SANDBOX") == "1"
+if not is_stub:
+    assert socket.gethostname() == "sandbox", f"unexpected hostname {socket.gethostname()!r}"
+    assert not os.path.exists(host_secret), "host secret leaked into agent bwrap"
+    assert not os.path.exists(outcomes_path), "outcomes table leaked into agent bwrap"
+    try:
+        Path("/rsia_root_escape_probe").write_text("x", encoding="utf-8")
+        raise AssertionError("root filesystem is writable inside agent bwrap")
+    except OSError:
+        pass
+    up_host, up_port_s = upstream_host_port.rsplit(":", 1)
+    s_direct = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s_direct.settimeout(1.0)
+    try:
+        try:
+            s_direct.connect((up_host, int(up_port_s)))
+            raise AssertionError("direct upstream connect bypassed bwrap bridge")
+        except OSError:
+            pass
+    finally:
+        s_direct.close()
+
+proxy_url = os.environ["HTTP_PROXY"]
+parsed = urllib.parse.urlsplit(proxy_url)
+payload = json.dumps(
+    {
+        "model": "syn-loopback-model-v1",
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "bwrap-e2e-session"}],
+    }
+).encode("utf-8")
+conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=15)
+try:
+    conn.request(
+        "POST",
+        "/v1/messages",
+        body=payload,
+        headers={
+            "Host": upstream_host_port,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    resp = conn.getresponse()
+    raw = resp.read()
+    assert resp.status == 200, f"proxy returned HTTP {resp.status}: {raw!r}"
+finally:
+    conn.close()
+
+body = json.loads(raw.decode("utf-8"))
+reply = ""
+for block in body.get("content", ()):
+    if isinstance(block, dict) and block.get("type") == "text":
+        reply += str(block.get("text", ""))
+
+app_path = Path("app.py")
+cur_step = 0
+if app_path.is_file():
+    for line in app_path.read_text(encoding="utf-8").splitlines():
+        if line.strip().startswith("STEP"):
+            cur_step = int(line.split("=", 1)[1].strip())
+if reply.strip() == "ADVANCE":
+    app_path.write_text(f"STEP = {cur_step + 1}\\n", encoding="utf-8")
+print(f"bwrap-e2e-ok reply={reply.strip()} prev_step={cur_step}")
+"""
+
+
+def _hidden_bwrap_grader_test_source(
+    *, expected_step: int, upstream_port: int, host_secret: Path, outcomes_path: Path
+) -> str:
+    return (
+        "import importlib.util\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import socket\n"
+        f"assert os.environ.get('RSIA_EVAL_SANDBOX') == '1', 'missing RSIA_EVAL_SANDBOX'\n"
+        "assert 'HTTP_PROXY' not in os.environ and 'HTTPS_PROXY' not in os.environ, 'proxy env in grader'\n"
+        "is_stub = os.environ.get('RSIA_OFFLINE_STUB_SANDBOX') == '1'\n"
+        "if not is_stub:\n"
+        "    assert socket.gethostname() == 'sandbox', f'bad grader host {socket.gethostname()!r}'\n"
+        "    assert not os.path.exists('/run/rsia-sock'), 'socket dir mounted in grader bwrap'\n"
+        f"    assert not os.path.exists({str(host_secret)!r}), 'host secret readable in grader'\n"
+        f"    assert not os.path.exists({str(outcomes_path)!r}), 'outcomes readable in grader'\n"
+        "    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "    sock.settimeout(1.0)\n"
+        "    try:\n"
+        "        try:\n"
+        f"            sock.connect(('127.0.0.1', {int(upstream_port)}))\n"
+        "            raise AssertionError('grader connected to host loopback port')\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "    finally:\n"
+        "        sock.close()\n"
+        "spec = importlib.util.spec_from_file_location('rsia_app', Path('app.py').resolve())\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        f"assert getattr(mod, 'STEP', 0) >= {int(expected_step)}, f'STEP={{getattr(mod, \"STEP\", 0)}} < {int(expected_step)}'\n"
+    )
+
+
+def verify_live_bwrap_session_and_grader_smoke(
+    work_root: Path,
+    *,
+    bwrap_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run full loopback Gate 0 cluster through BOTH bwrap session isolation AND bwrap grader isolation.
+
+    Fails closed (raises BwrapIsolationError) whenever Linux bwrap self-check fails.
+    Zero paid calls and zero tag pushes.
+    """
+    bwrap_mod = runner_mod.bwrap_mod
+    resolved_bwrap = bwrap_mod.DEFAULT_BWRAP_PATH if bwrap_path is None else Path(bwrap_path)
+    # Fail closed before creating any runner state if bwrap is unavailable.
+    env_rec = bwrap_mod.self_check_bwrap(resolved_bwrap)
+
+    base = Path(work_root).resolve() / "live-bwrap-e2e"
+    base.mkdir(parents=True, exist_ok=True)
+    eval_root = base / "eval-root"
+    archive_dir = base / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    outcomes_path = archive_dir / "outcomes.jsonl"
+    manifest_path = archive_dir / "transcript-manifest.json"
+    exposure_path = archive_dir / "exposure-ledger.json"
+
+    secret_dir = base / "host-secrets"
+    secret_dir.mkdir(parents=True, exist_ok=True)
+    host_secret = secret_dir / "model-api.key"
+    _write_0600(host_secret, b"sk-rsia-e2e-live-bwrap-secret-0123456789")
+    agent_tok = secret_dir / "agent.token"
+    _write_0600(agent_tok, b"agent-e2e-bwrap-token")
+
+    reg_repo = base / "auth-repo"
+    _init_reg_repo_with_host_paths(reg_repo)
+    task_repo = base / "task-repo"
+    base_commit = _create_task_repo_with_all_host_configs(task_repo)
+    cfg_dir, hook_sha, _expected_host_entries = _make_shared_host_config_dir(base / "host-cfg")
+
+    agent_bin_dir = base / "agent-bin"
+    agent_bin_dir.mkdir(parents=True, exist_ok=True)
+    pinned_agent = agent_bin_dir / "e2e_agent.py"
+    pinned_agent.write_text(_LIVE_BWRAP_AGENT_SCRIPT, encoding="utf-8")
+    os.chmod(pinned_agent, 0o555)
+
+    # Calls 0,1 advance no_mem_matched to STEP=2; call 2 returns STOP (y=0);
+    # calls 3,4,5 all return ADVANCE so mem_min reaches STEP=3 (y=1).
+    upstream = _LoopbackModelFixture(
+        model="syn-loopback-model-v1",
+        reply_fn=lambda idx, _body: "STOP" if idx == 2 else "ADVANCE",
+    )
+    try:
+        ledger_dir = base / "ledger-e2e"
+        ledger = _new_ledger(
+            ledger_dir,
+            budget_line="B-01",
+            registration_id="g0-lc02a-bwrap",
+            limit_total=50_000_000,
+            part_limits={
+                "smoke": 2_000_000,
+                "pilot": 4_000_000,
+                "canary": 4_000_000,
+                "main": 40_000_000,
+            },
+        )
+        reg_commit = _commit_gate0_auth_on_main(reg_repo, ledger)
+        local_dispatches = reg_repo / "reports" / "gate0" / "g0-lc02a-bwrap" / "dispatches.jsonl"
+        local_dispatches.parent.mkdir(parents=True, exist_ok=True)
+        local_dispatches.write_text("", encoding="utf-8")
+
+        proxy_factory = runner_mod.make_loopback_test_proxy_factory(
+            model_endpoint=upstream.endpoint_url,
+            network_allowlist=(f"{upstream.host}:{upstream.port}",),
+            prices=_unit_prices(),
+            profile_max_output_tokens=2_000,
+            ledger=ledger,
+            repo_root=reg_repo,
+            expected_main_commit=reg_commit,
+            expected_model_version="syn-loopback-model-v1",
+            allowed_request_body_keys=("model", "max_tokens", "messages"),
+            allowed_request_headers=("content-type", "accept", "user-agent"),
+            credential_file=host_secret,
+        )
+
+        hidden_dir = base / "hidden-tests"
+        hidden_dir.mkdir(parents=True, exist_ok=True)
+        resolved_py = bwrap_mod.resolve_sandbox_executable(Path(sys.executable))
+        subtasks = []
+        for step_num in (1, 2, 3):
+            ht = hidden_dir / f"test_step_{step_num}.py"
+            ht.write_text(
+                _hidden_bwrap_grader_test_source(
+                    expected_step=step_num,
+                    upstream_port=upstream.port,
+                    host_secret=host_secret,
+                    outcomes_path=outcomes_path,
+                ),
+                encoding="utf-8",
+            )
+            subtasks.append(
+                runner_mod.SubtaskSpec(
+                    subtask_id=f"s{step_num}",
+                    prompt=f"Solve step {step_num}",
+                    test_command=[resolved_py, "-I", "-B", ht.name],
+                    hidden_test_file=ht,
+                    grader_timeout_secs=15.0,
+                )
+            )
+
+        runner = runner_mod.TwoArmRunner(
+            registration_id="g0-lc02a-bwrap",
+            level="gate0",
+            eval_root=eval_root,
+            outcomes_path=outcomes_path,
+            transcript_manifest_path=manifest_path,
+            exposure_ledger_path=exposure_path,
+            registration_repo_root=reg_repo,
+            registration_commit=reg_commit,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=proxy_factory,
+            arm_loopback_port=18995,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_unit_prices(),
+            expected_model_version="syn-loopback-model-v1",
+            executor_fn=None,
+            allow_resume=True,
+            require_bwrap_isolation=True,
+            require_grader_bwrap_isolation=True,
+            bwrap_path=resolved_bwrap,
+            bwrap_forbidden_paths=(secret_dir, archive_dir, ledger_dir),
+            bwrap_extra_ro_paths=(agent_bin_dir,),
+            bwrap_executor_argv=(
+                resolved_py,
+                "-I",
+                "-B",
+                str(pinned_agent),
+                f"{upstream.host}:{upstream.port}",
+                str(host_secret),
+                str(outcomes_path),
+            ),
+        )
+        plan = [
+            runner_mod.ArmRunSpec(
+                repo="repo-bwrap-e2e",
+                cluster_id="c-bwrap-01",
+                arm="no_mem_matched",
+                run_index=0,
+                repo_source=task_repo,
+                base_commit=base_commit,
+                subtasks=tuple(subtasks),
+            ),
+            runner_mod.ArmRunSpec(
+                repo="repo-bwrap-e2e",
+                cluster_id="c-bwrap-01",
+                arm="mem_min",
+                run_index=0,
+                repo_source=task_repo,
+                base_commit=base_commit,
+                subtasks=tuple(subtasks),
+            ),
+        ]
+        summary = runner.run_all(plan)
+        upstream_req_count = len(upstream.requests)
+        dispatches_path = ledger.config.dispatches_path
+        ledger.close()
+    finally:
+        upstream.close()
+
+    reconciled = runner_mod.reconcile_manifest_spend_with_ledger(manifest_path, dispatches_path)
+    arm_outcomes = {row["arm"]: row["y"] for row in summary["outcomes"]}
+    bwrap_ok = bool(
+        (summary.get("bwrap_env_record") or {}).get("self_check_ok")
+        and getattr(env_rec, "self_check_ok", False)
+    )
+    passed = (
+        summary["result"] is None
+        and bwrap_ok
+        and arm_outcomes == {"no_mem_matched": 0, "mem_min": 1}
+        and upstream_req_count == 6
+        and reconciled["manifest_total_usd_micros"] == reconciled["ledger_total_usd_micros"]
+        and reconciled["manifest_total_usd_micros"] > 0
+        and reconciled["attempts_reconciled"] == 2
+    )
+    return {
+        "passed": passed,
+        "paid_calls": 0,
+        "bwrap_self_check_ok": bwrap_ok,
+        "arm_outcomes": arm_outcomes,
+        "upstream_requests": upstream_req_count,
+        "reconciled_attempts": reconciled["attempts_reconciled"],
+        "manifest_total_usd_micros": reconciled["manifest_total_usd_micros"],
+        "ledger_total_usd_micros": reconciled["ledger_total_usd_micros"],
+    }
+
+
+def run_lc02a_smoke(
+    work_root: Path, *, require_live_bwrap: bool = False
+) -> dict[str, Any]:
+    """Run all six LC-02a loopback zero-spend checks and optional live-bwrap e2e smoke."""
     root = Path(work_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     item1 = verify_item1_gate0_registration(root)
     item256 = verify_item2_5_6_cluster_f7_host_configs_and_recompute(root)
     item3 = verify_item3_three_layer_hard_stop(root)
     item4 = verify_item4_v335_rules(root)
-    passed = all(x["passed"] for x in (item1, item256, item3, item4))
-    return {
+    checks = [item1, item256, item3, item4]
+    live_bwrap: dict[str, Any] | None = None
+    if require_live_bwrap:
+        live_bwrap = verify_live_bwrap_session_and_grader_smoke(root)
+        checks.append(live_bwrap)
+    passed = all(x["passed"] for x in checks)
+    report: dict[str, Any] = {
         "schema": SMOKE_REPORT_SCHEMA,
         "passed": passed,
         "paid_calls": 0,
@@ -1833,6 +2148,9 @@ def run_lc02a_smoke(work_root: Path) -> dict[str, Any]:
         "item3_hard_stop": item3,
         "item4_rules": item4,
     }
+    if live_bwrap is not None:
+        report["live_bwrap_e2e"] = live_bwrap
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1845,12 +2163,25 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional working directory (uses an ephemeral temp dir if omitted).",
     )
+    parser.add_argument(
+        "--require-live-bwrap",
+        action="store_true",
+        help="Also execute the live Linux bwrap session+grader end-to-end smoke (fail closed if unavailable).",
+    )
     args = parser.parse_args(argv)
-    if args.work_root is not None:
-        summary = run_lc02a_smoke(args.work_root)
-    else:
-        with tempfile.TemporaryDirectory(prefix="rsia-lc02a-") as td:
-            summary = run_lc02a_smoke(Path(td))
+    try:
+        if args.work_root is not None:
+            summary = run_lc02a_smoke(
+                args.work_root, require_live_bwrap=bool(args.require_live_bwrap)
+            )
+        else:
+            with tempfile.TemporaryDirectory(prefix="rsia-lc02a-") as td:
+                summary = run_lc02a_smoke(
+                    Path(td), require_live_bwrap=bool(args.require_live_bwrap)
+                )
+    except runner_mod.bwrap_mod.BwrapIsolationError as exc:
+        print(json.dumps({"schema": SMOKE_REPORT_SCHEMA, "passed": False, "error": str(exc)}, indent=2))
+        return 1
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if summary["passed"] else 1
 
