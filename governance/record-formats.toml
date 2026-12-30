@@ -469,6 +469,11 @@ name = "rsia.host_capability_surface.v1"
 reason = "the digest input of the host capability surface projection; never stored"
 anchor = "plan2:AM-41"
 
+[[not_a_format_added]]
+name = "rsia.identities.v1"
+reason = "local startup identity configuration file read by rsia serve; never stored in SQLite"
+anchor = "plan2:AM-22"
+
 [[format]]
 schema = "rsia.release_candidate.v3"
 kind = "artifact"
@@ -854,18 +859,17 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::authenticate_current_control_registration" = 2
 "crates/evo-engine/src/formal_authority.rs::bind_control_principals" = 1
 "crates/evo-engine/src/formal_authority.rs::bind_release_principal" = 1
-"crates/evo-engine/src/formal_authority.rs::bootstrap_complete" = 10
+"crates/evo-engine/src/formal_authority.rs::bootstrap_complete" = 21
+"crates/evo-engine/src/formal_authority.rs::build_independent_grade_capture" = 29
 "crates/evo-engine/src/formal_authority.rs::capture_episode_cost" = 2
-"crates/evo-engine/src/formal_authority.rs::capture_independent_grade" = 12
-"crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 5
-"crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 5
+"crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 7
+"crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 6
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
-"crates/evo-engine/src/formal_authority.rs::issue_complete_authority_in_session" = 2
 "crates/evo-engine/src/formal_authority.rs::new" = 3
 "crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 3
-"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 3
+"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 9
 "crates/evo-engine/src/formal_authority.rs::principal" = 1
 "crates/evo-engine/src/formal_authority.rs::principal_set" = 4
 "crates/evo-engine/src/formal_authority.rs::process_principal" = 4
@@ -873,7 +877,6 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::record_grader_action" = 13
 "crates/evo-engine/src/formal_authority.rs::record_operator_action" = 6
 "crates/evo-engine/src/formal_authority.rs::require_principal_action" = 1
-"crates/evo-engine/src/formal_authority.rs::serve_owned" = 1
 "crates/evo-engine/src/formal_authority.rs::shared_fields" = 6
 "crates/evo-engine/src/formal_authority.rs::struct IndependentGradeCapture" = 5
 "crates/evo-engine/src/formal_authority.rs::struct PrincipalSetObservation" = 4
@@ -888,7 +891,10 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate_optimizer_in_session" = 2
 "crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
+"crates/evo-engine/src/formal_authority.rs::validate_serving_socket_parent" = 1
 "crates/evo-engine/src/formal_authority.rs::validate_shape" = 1
+"crates/evo-engine/src/formal_authority.rs::verify_issue_authority_principal_and_pids" = 3
+"crates/evo-engine/src/formal_authority.rs::verify_per_target_grader_pid_independence" = 4
 
 # Code that lists which kinds of source can be revoked (plan2:D-90).
 [[inventory]]
