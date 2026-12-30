@@ -234,6 +234,24 @@ fn required_management_token() -> Result<String> {
 
 fn main() -> Result<()> {
     evo_storage::initialize_private_process_umask()?;
+    // Dispatch `rsia recall` and `rsia capture` BEFORE `Cli::try_parse()` so
+    // invalid arguments exit with code 1 and NEVER exit with code 2
+    // (plan2:AM-24, plan2:D-106, plan2:D-121, plan2:RV-88).
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("recall") {
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(evo_bridge::recall::run_recall_cli(&raw_args[2..]));
+        std::process::exit(code);
+    }
+    if raw_args.get(1).map(String::as_str) == Some("capture") {
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(evo_bridge::capture::run_capture_cli(&raw_args[2..]));
+        std::process::exit(code);
+    }
     // Parse diagnostics can contain arbitrary argv values, including a rejected
     // credential. Help/version contain only the fixed argument model.
     let cli = match Cli::try_parse() {
