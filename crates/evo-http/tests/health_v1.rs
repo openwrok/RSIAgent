@@ -853,7 +853,8 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
                 wired_plane += 1;
                 match op.name {
                     "development.edit_template.register"
-                    | "development.improver_patch.register" => "invalid_input",
+                    | "development.improver_patch.register"
+                    | "optimization.source_selection.grant" => "invalid_input",
                     _ => "management_operation_not_wired",
                 }
             } else {
