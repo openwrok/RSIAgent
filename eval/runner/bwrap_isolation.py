@@ -1283,6 +1283,34 @@ def key_filter(machine: str | None = None) -> bytes:
     return b"".join(struct.pack("=HBBI", *line) for line in program)
 
 
+def _base_root_entries(root_prefix: Path = Path("/")) -> tuple[tuple[str, str, str], ...]:
+    """Return canonical base root mounts as (flag, source_or_target, dest) tuples."""
+    entries: list[tuple[str, str, str]] = []
+    usr_path = root_prefix / "usr"
+    if usr_path.is_dir() and not usr_path.is_symlink():
+        entries.append(("--ro-bind", os.path.realpath(usr_path), "/usr"))
+    else:
+        entries.append(("--ro-bind", "/usr", "/usr"))
+
+    for name in ("bin", "lib", "lib64"):
+        entry = root_prefix / name
+        if entry.is_symlink():
+            target = os.readlink(entry)
+            if target in (f"usr/{name}", f"/usr/{name}"):
+                entries.append(("--symlink", f"usr/{name}", f"/{name}"))
+            else:
+                resolved = os.path.realpath(entry)
+                if os.path.isdir(resolved):
+                    entries.append(("--ro-bind", resolved, f"/{name}"))
+                else:
+                    entries.append(("--symlink", f"usr/{name}", f"/{name}"))
+        elif entry.is_dir():
+            entries.append(("--ro-bind", os.path.realpath(entry), f"/{name}"))
+        else:
+            entries.append(("--symlink", f"usr/{name}", f"/{name}"))
+    return tuple(entries)
+
+
 def build_base_bwrap_args(
     bwrap_path: Path = DEFAULT_BWRAP_PATH,
     *,
@@ -1314,28 +1342,8 @@ def build_base_bwrap_args(
         "ALL",
         "--clearenv",
     ]
-    usr_path = root_prefix / "usr"
-    if usr_path.is_dir() and not usr_path.is_symlink():
-        argv.extend(["--ro-bind", os.path.realpath(usr_path), "/usr"])
-    else:
-        argv.extend(["--ro-bind", "/usr", "/usr"])
-
-    for name in ("bin", "lib", "lib64"):
-        entry = root_prefix / name
-        if entry.is_symlink():
-            target = os.readlink(entry)
-            if target in (f"usr/{name}", f"/usr/{name}"):
-                argv.extend(["--symlink", f"usr/{name}", f"/{name}"])
-            else:
-                resolved = os.path.realpath(entry)
-                if os.path.isdir(resolved):
-                    argv.extend(["--ro-bind", resolved, f"/{name}"])
-                else:
-                    argv.extend(["--symlink", f"usr/{name}", f"/{name}"])
-        elif entry.is_dir():
-            argv.extend(["--ro-bind", os.path.realpath(entry), f"/{name}"])
-        else:
-            argv.extend(["--symlink", f"usr/{name}", f"/{name}"])
+    for flag, src_or_target, dest in _base_root_entries(root_prefix):
+        argv.extend([flag, src_or_target, dest])
 
     argv.extend(
         [
@@ -2376,6 +2384,52 @@ def build_bwrap_argv(
     return argv
 
 
+def collect_effective_ro_bind_paths(
+    ro_bind_paths: Sequence[Path] = (),
+    *,
+    python_executable: Path | None = None,
+    command_argv: Sequence[str] | None = None,
+) -> tuple[Path, ...]:
+    """Single source of truth for non-base ro-bind mounts (explicit + non-/usr runtime prefixes)."""
+    python_exe = Path(resolve_sandbox_executable(python_executable or Path(sys.executable)))
+    extra_cmd_ro: tuple[Path, ...] = ()
+    if command_argv and isinstance(command_argv[0], str) and os.path.isabs(command_argv[0]):
+        resolved_cmd0 = resolve_sandbox_executable(command_argv[0])
+        if os.path.exists(resolved_cmd0):
+            extra_cmd_ro = _detect_python_runtime_ro_binds(Path(resolved_cmd0))
+    return (
+        tuple(Path(p) for p in ro_bind_paths)
+        + _detect_python_runtime_ro_binds(
+            python_exe,
+            include_host_base_prefix=(python_executable is None),
+        )
+        + extra_cmd_ro
+    )
+
+
+def collect_sandbox_ro_mount_sources(
+    ro_bind_paths: Sequence[Path] = (),
+    *,
+    python_executable: Path | None = None,
+    command_argv: Sequence[str] | None = None,
+    root_prefix: Path = Path("/"),
+) -> tuple[tuple[str, Path], ...]:
+    """Return every host read-only mount source exposed inside bwrap (base root + effective ro-binds)."""
+    sources: list[tuple[str, Path]] = []
+    for flag, src, dest in _base_root_entries(root_prefix):
+        if flag == "--ro-bind":
+            sources.append((f"bwrap_base({dest})", Path(src)))
+    for idx, ro_path in enumerate(
+        collect_effective_ro_bind_paths(
+            ro_bind_paths,
+            python_executable=python_executable,
+            command_argv=command_argv,
+        )
+    ):
+        sources.append((f"bwrap_ro_bind[{idx}]", ro_path))
+    return tuple(sources)
+
+
 def run_in_bwrap_sandbox(
     config: BwrapSandboxConfig,
     command_argv: Sequence[str],
@@ -2386,18 +2440,10 @@ def run_in_bwrap_sandbox(
     cleanup_val = _validate_cleanup_deadline_secs(config.cleanup_deadline_secs)
     env_record = self_check_bwrap(config.bwrap_path)
     python_exe = Path(resolve_sandbox_executable(config.python_executable or Path(sys.executable)))
-    extra_cmd_ro: tuple[Path, ...] = ()
-    if command_argv and isinstance(command_argv[0], str) and os.path.isabs(command_argv[0]):
-        resolved_cmd0 = resolve_sandbox_executable(command_argv[0])
-        if os.path.exists(resolved_cmd0):
-            extra_cmd_ro = _detect_python_runtime_ro_binds(Path(resolved_cmd0))
-    all_ro_binds = (
-        tuple(config.ro_bind_paths)
-        + _detect_python_runtime_ro_binds(
-            python_exe,
-            include_host_base_prefix=(config.python_executable is None),
-        )
-        + extra_cmd_ro
+    all_ro_binds = collect_effective_ro_bind_paths(
+        config.ro_bind_paths,
+        python_executable=config.python_executable,
+        command_argv=command_argv,
     )
 
     if not config.enable_network_bridge:
