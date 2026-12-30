@@ -16,6 +16,9 @@ These can lose data, or block an instance, a namespace or a rollback for good.
 - **Do not issue evaluation tickets you cannot run.** A ticket is the permission to run one evaluation on protected test tasks, and issuing it uses them up. See [What can be evaluated](#what-can-be-evaluated).
 - **Keep the old authority program while you may need to roll back.** A new build cannot roll back releases approved under the old one. See [Registrations and builds](#registrations-and-builds).
 - **Do not activate a release under the `profile_id` `default` in a namespace that `rsia serve` or `rsia mcp` uses.** If the release was registered in the current formats, these programs then refuse every new `evo_prepare` call in that namespace, and no command takes the activation back. See [Delivering a release](#delivering-a-release).
+- **In multi-identity mode, a `host` identity can still read native traces, `feedback`, `candidate`, `job`, `release`, and `improvement` records belonging to other `host_class` values through `/v1/tools/inspect`.** Host `host_class` scoping on `/v1/tools/inspect` applies to service `run` records and application `receipt` records only.
+- **In multi-identity mode, a `host` identity can detect that a record id is already taken by another `host_class` by submitting a native `/v1/host/trace` under that id.** Because revocation tombstones share one id namespace across service runs and traces, colliding with an existing service run id returns `409 Conflict` instead of storing the trace.
+- **Once a `host` identity writes in multi-identity mode, a v1.0.1 binary opening that data directory reports a broken audit chain.** Multi-identity host writes append `actor_host`, `actor_host_class`, and `source_ingress` to audit rows; rolling back to v1.0.1 requires restoring a snapshot taken before upgrading.
 
 ## Who is affected
 
