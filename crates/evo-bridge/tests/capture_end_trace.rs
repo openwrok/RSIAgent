@@ -5406,3 +5406,605 @@ async fn rework2_extra_staging_order_batch_collision_last_trimmed_head_drop_and_
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn rework3_item1_foreign_pending_409_refreshes_own_bank_only_and_leaves_inactive_pending() {
+    use evo_bridge::capture::append_buffer_events;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type IngestAttemptLog = Arc<Mutex<Vec<(String, String, String)>>>;
+    let ingest_attempts: IngestAttemptLog = Arc::new(Mutex::new(Vec::new()));
+    let health_calls = Arc::new(AtomicUsize::new(0));
+    let foreign_x_409_done = Arc::new(AtomicUsize::new(0));
+
+    let ia = ingest_attempts.clone();
+    let hc = health_calls.clone();
+    let fx = foreign_x_409_done.clone();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let hc = hc.clone();
+                async move {
+                    let n = hc.fetch_add(1, Ordering::SeqCst);
+                    let x_epoch = if n == 0 { "bep_x_1" } else { "bep_x_2" };
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "caller": {"role": "host"},
+                            "memory_banks": [
+                                {"bank_id": "bank_x", "bank_epoch_id": x_epoch, "state": "active"},
+                                {"bank_id": "bank_y", "bank_epoch_id": "bep_y_1", "state": "active"},
+                                {"bank_id": "bank_z", "bank_epoch_id": "bep_z_2", "state": "archived"}
+                            ]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/host/memory/ingest_trace",
+            post(move |body: Bytes| {
+                let ia = ia.clone();
+                let fx = fx.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let run_id = v["run_id"].as_str().unwrap_or("").to_owned();
+                    let bank_id = v["bank_id"].as_str().unwrap_or("").to_owned();
+                    let bank_epoch_id = v["bank_epoch_id"].as_str().unwrap_or("").to_owned();
+                    ia.lock()
+                        .unwrap()
+                        .push((run_id.clone(), bank_id, bank_epoch_id));
+                    if run_id == "run_foreign_x" && fx.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({"error_code": "epoch_mismatch"})),
+                        );
+                    }
+                    if run_id == "run_foreign_z" {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({"error_code": "epoch_mismatch"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({"status": "no_candidates", "records": []})),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let st = dir.path().join("state");
+    let tok_file = dir.path().join("host.tok");
+    write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let runtime = CaptureRuntimeConfig::default();
+
+    let sid_fx = derive_session_id(Tool::ClaudeCode, "sess-r3-foreign-x").unwrap();
+    let sid_fz = derive_session_id(Tool::ClaudeCode, "sess-r3-foreign-z").unwrap();
+    let sid_ay = derive_session_id(Tool::ClaudeCode, "sess-r3-active-y").unwrap();
+    let paths_fx = StatePaths::new(&st, Tool::ClaudeCode, &sid_fx);
+    let paths_fz = StatePaths::new(&st, Tool::ClaudeCode, &sid_fz);
+    let paths_ay = StatePaths::new(&st, Tool::ClaudeCode, &sid_ay);
+    fs::create_dir_all(&paths_ay.tool_dir).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&paths_ay.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let fx_bytes = serde_json::to_vec(&json!({
+        "schema_version": "rsia.memory_ingest.v1",
+        "bank_id": "bank_x",
+        "bank_epoch_id": "bep_x_1",
+        "ingest_id": derive_ingest_id(sid_fx.as_str(), 1),
+        "run_id": "run_foreign_x",
+        "scope_id": "@session",
+        "role_tag": "main",
+        "trace_events": [make_exec_buffer_event("fx1", "echo fx", "ok").into_trace_event(0)],
+        "workspace_diff_attachment": null
+    }))
+    .unwrap();
+    write_mode_0600(&paths_fx.pending(1), &fx_bytes);
+
+    let fz_bytes = serde_json::to_vec(&json!({
+        "schema_version": "rsia.memory_ingest.v1",
+        "bank_id": "bank_z",
+        "bank_epoch_id": "bep_z_1",
+        "ingest_id": derive_ingest_id(sid_fz.as_str(), 1),
+        "run_id": "run_foreign_z",
+        "scope_id": "@session",
+        "role_tag": "main",
+        "trace_events": [make_exec_buffer_event("fz1", "echo fz", "ok").into_trace_event(0)],
+        "workspace_diff_attachment": null
+    }))
+    .unwrap();
+    write_mode_0600(&paths_fz.pending(1), &fz_bytes);
+
+    write_recall_state(&paths_ay.recall_all, "run_active_y");
+    append_buffer_events(
+        &paths_ay,
+        &[make_exec_buffer_event("ay1", "echo ay", "ok")],
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    let opts = CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(CapturePhase::End),
+        endpoint: Some(ep),
+        host_token_file: Some(tok_file),
+        state_dir: st,
+        bank_id: Some("bank_y".to_owned()),
+        scope: Some(evo_bridge::scope::validate_user_scope_id("proj:active-y").unwrap()),
+        no_diff: true,
+        no_trace: true,
+        print_request: false,
+    };
+    let res = run_capture(
+        &opts,
+        json!({"session_id": "sess-r3-active-y", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(res.exit_code, 0);
+
+    let attempts = ingest_attempts.lock().unwrap().clone();
+    let fx_attempts: Vec<_> = attempts
+        .iter()
+        .filter(|(r, _, _)| r == "run_foreign_x")
+        .cloned()
+        .collect();
+    assert_eq!(
+        fx_attempts,
+        vec![
+            (
+                "run_foreign_x".to_owned(),
+                "bank_x".to_owned(),
+                "bep_x_1".to_owned()
+            ),
+            (
+                "run_foreign_x".to_owned(),
+                "bank_x".to_owned(),
+                "bep_x_2".to_owned()
+            ),
+        ],
+        "409 refresh on foreign pending MUST keep payload bank_id=bank_x and only update epoch"
+    );
+    assert!(
+        !paths_fx.pending(1).exists(),
+        "foreign_x pending should be deleted once retried ingest succeeds"
+    );
+
+    let fz_attempts: Vec<_> = attempts
+        .iter()
+        .filter(|(r, _, _)| r == "run_foreign_z")
+        .cloned()
+        .collect();
+    assert_eq!(
+        fz_attempts,
+        vec![(
+            "run_foreign_z".to_owned(),
+            "bank_z".to_owned(),
+            "bep_z_1".to_owned()
+        )],
+        "when payload bank_z is not active on refresh, MUST NOT send a second POST"
+    );
+    assert_eq!(
+        fs::read(paths_fz.pending(1)).unwrap(),
+        fz_bytes,
+        "inactive-bank foreign pending MUST remain untouched on disk"
+    );
+
+    let ay_attempts: Vec<_> = attempts
+        .iter()
+        .filter(|(r, _, _)| r == "run_active_y")
+        .cloned()
+        .collect();
+    assert_eq!(
+        ay_attempts,
+        vec![(
+            "run_active_y".to_owned(),
+            "bank_y".to_owned(),
+            "bep_y_1".to_owned()
+        )],
+        "foreign pending 409 refresh MUST NOT overwrite the active session's selected bank_y"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn rework3_item1_foreign_pending_promote_uses_payload_bank_and_refreshes_own_bank_on_409() {
+    use evo_bridge::capture::append_buffer_events;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type PromoAttemptLog = Arc<Mutex<Vec<(String, String, String, String)>>>;
+    let promo_attempts: PromoAttemptLog = Arc::new(Mutex::new(Vec::new()));
+    let health_calls = Arc::new(AtomicUsize::new(0));
+    let fx_promo_409_done = Arc::new(AtomicUsize::new(0));
+
+    let pa = promo_attempts.clone();
+    let hc = health_calls.clone();
+    let fp = fx_promo_409_done.clone();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let hc = hc.clone();
+                async move {
+                    let n = hc.fetch_add(1, Ordering::SeqCst);
+                    let x_epoch = if n == 0 { "bep_x_1" } else { "bep_x_2" };
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "caller": {"role": "host"},
+                            "memory_banks": [
+                                {"bank_id": "bank_x", "bank_epoch_id": x_epoch, "state": "active"},
+                                {"bank_id": "bank_y", "bank_epoch_id": "bep_y_1", "state": "active"}
+                            ]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/host/memory/ingest_trace",
+            post(|body: Bytes| async move {
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let run_id = v["run_id"].as_str().unwrap_or("");
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "status": "committed",
+                        "records": [{
+                            "record_id": format!("rec_{run_id}"),
+                            "state": "active",
+                            "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        }]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/host/memory/promote_scope",
+            post(move |body: Bytes| {
+                let pa = pa.clone();
+                let fp = fp.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let run_id = v["source_run_id"].as_str().unwrap_or("").to_owned();
+                    let bank_id = v["bank_id"].as_str().unwrap_or("").to_owned();
+                    let bank_epoch_id = v["bank_epoch_id"].as_str().unwrap_or("").to_owned();
+                    let target_scope = v["target_scope"].as_str().unwrap_or("").to_owned();
+                    pa.lock().unwrap().push((
+                        run_id.clone(),
+                        bank_id,
+                        bank_epoch_id,
+                        target_scope,
+                    ));
+                    if run_id == "run_promo_fx" && fp.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({"error_code": "epoch_mismatch"})),
+                        );
+                    }
+                    (StatusCode::OK, Json(json!({"status": "promoted"})))
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let st = dir.path().join("state");
+    let tok_file = dir.path().join("host.tok");
+    write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let runtime = CaptureRuntimeConfig::default();
+
+    let sid_fx = derive_session_id(Tool::ClaudeCode, "sess-r3-promo-fx").unwrap();
+    let sid_ay = derive_session_id(Tool::ClaudeCode, "sess-r3-promo-ay").unwrap();
+    let paths_fx = StatePaths::new(&st, Tool::ClaudeCode, &sid_fx);
+    let paths_ay = StatePaths::new(&st, Tool::ClaudeCode, &sid_ay);
+    fs::create_dir_all(&paths_ay.tool_dir).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&paths_ay.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    write_mode_0600(
+        &paths_fx.capture_state(),
+        json!({
+            "schema": HOOK_CAPTURE_STATE_SCHEMA,
+            "next_batch": 2,
+            "last_trimmed_batch": 1,
+            "ended": false,
+            "worktree_root": null,
+            "checkpoint_state_dir": null,
+            "pre_tree_sha": null,
+            "post_tree_sha": null,
+            "post_worktree_state_sha256": null,
+            "post_gap_reasons": [],
+            "scope_id": "proj:foreign-x"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let fx_bytes = serde_json::to_vec(&json!({
+        "schema_version": "rsia.memory_ingest.v1",
+        "bank_id": "bank_x",
+        "bank_epoch_id": "bep_x_1",
+        "ingest_id": derive_ingest_id(sid_fx.as_str(), 1),
+        "run_id": "run_promo_fx",
+        "scope_id": "@session",
+        "role_tag": "main",
+        "trace_events": [make_exec_buffer_event("pfx1", "echo pfx", "ok").into_trace_event(0)],
+        "workspace_diff_attachment": null
+    }))
+    .unwrap();
+    write_mode_0600(&paths_fx.pending(1), &fx_bytes);
+
+    write_recall_state(&paths_ay.recall_all, "run_promo_ay");
+    append_buffer_events(
+        &paths_ay,
+        &[make_exec_buffer_event("pay1", "echo pay", "ok")],
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    let opts = CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(CapturePhase::End),
+        endpoint: Some(ep),
+        host_token_file: Some(tok_file),
+        state_dir: st,
+        bank_id: Some("bank_y".to_owned()),
+        scope: Some(evo_bridge::scope::validate_user_scope_id("proj:active-y").unwrap()),
+        no_diff: true,
+        no_trace: true,
+        print_request: false,
+    };
+    let res = run_capture(
+        &opts,
+        json!({"session_id": "sess-r3-promo-ay", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(res.exit_code, 0);
+    assert!(
+        !paths_fx.pending(1).exists(),
+        "foreign_x pending should be deleted after promote succeeds"
+    );
+
+    let promos = promo_attempts.lock().unwrap().clone();
+    let fx_promos: Vec<_> = promos
+        .iter()
+        .filter(|(r, _, _, _)| r == "run_promo_fx")
+        .cloned()
+        .collect();
+    assert_eq!(
+        fx_promos,
+        vec![
+            (
+                "run_promo_fx".to_owned(),
+                "bank_x".to_owned(),
+                "bep_x_1".to_owned(),
+                "proj:foreign-x".to_owned()
+            ),
+            (
+                "run_promo_fx".to_owned(),
+                "bank_x".to_owned(),
+                "bep_x_2".to_owned(),
+                "proj:foreign-x".to_owned()
+            ),
+        ],
+        "foreign pending promote and its 409 refresh MUST stay on payload bank_id=bank_x"
+    );
+
+    let ay_promos: Vec<_> = promos
+        .iter()
+        .filter(|(r, _, _, _)| r == "run_promo_ay")
+        .cloned()
+        .collect();
+    assert_eq!(
+        ay_promos,
+        vec![(
+            "run_promo_ay".to_owned(),
+            "bank_y".to_owned(),
+            "bep_y_1".to_owned(),
+            "proj:active-y".to_owned()
+        )],
+        "active session promote MUST remain on bank_y unaffected by foreign pending refresh"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn rework3_item3_end_reloads_next_batch_after_resend_deletes_concurrent_own_pending() {
+    use evo_bridge::capture::append_buffer_events;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let st = dir.path().join("state");
+    let tok_file = dir.path().join("host.tok");
+    write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let runtime = CaptureRuntimeConfig::default();
+
+    let sid_self = derive_session_id(Tool::ClaudeCode, "sess-r3-reload-self").unwrap();
+    let sid_trig = derive_session_id(Tool::ClaudeCode, "sess-r3-reload-trig").unwrap();
+    let paths_self = StatePaths::new(&st, Tool::ClaudeCode, &sid_self);
+    let paths_trig = StatePaths::new(&st, Tool::ClaudeCode, &sid_trig);
+    fs::create_dir_all(&paths_self.tool_dir).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&paths_self.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Foreign pending ensures `has_any_pending == true` while `sid_self` has NO own pending
+    // during Step 0's initial dedup, keeping `finalize_session_end`'s in-memory `next_batch == 1`.
+    write_mode_0600(
+        &paths_trig.pending(1),
+        serde_json::to_vec(&json!({
+            "schema_version": "rsia.memory_ingest.v1",
+            "bank_id": "bank_rl",
+            "bank_epoch_id": "bep_rl",
+            "ingest_id": derive_ingest_id(sid_trig.as_str(), 1),
+            "run_id": "run_trig",
+            "scope_id": "@session",
+            "role_tag": "main",
+            "trace_events": [make_exec_buffer_event("tr1", "echo trig", "ok").into_trace_event(0)],
+            "workspace_diff_attachment": null
+        }))
+        .unwrap()
+        .as_slice(),
+    );
+
+    write_recall_state(&paths_self.recall_all, "run_reload_self");
+    append_buffer_events(
+        &paths_self,
+        &[make_exec_buffer_event("rl-after", "cmd-after", "ok")],
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    type ReloadIngestLog = Arc<Mutex<Vec<(String, String, Vec<String>)>>>;
+    let received: ReloadIngestLog = Arc::new(Mutex::new(Vec::new()));
+    let planted = Arc::new(AtomicBool::new(false));
+    let self_pending_path = paths_self.pending(1);
+    let self_ing1 = derive_ingest_id(sid_self.as_str(), 1);
+    let self_pending_bytes = serde_json::to_vec(&json!({
+        "schema_version": "rsia.memory_ingest.v1",
+        "bank_id": "bank_rl",
+        "bank_epoch_id": "bep_rl",
+        "ingest_id": self_ing1,
+        "run_id": "run_reload_self",
+        "scope_id": "@session",
+        "role_tag": "main",
+        "trace_events": [make_exec_buffer_event("rl-before", "cmd-before", "ok").into_trace_event(0)],
+        "workspace_diff_attachment": null
+    }))
+    .unwrap();
+
+    let rec = received.clone();
+    let pl = planted.clone();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let pl = pl.clone();
+                let path = self_pending_path.clone();
+                let bytes = self_pending_bytes.clone();
+                async move {
+                    if !pl.swap(true, Ordering::SeqCst) {
+                        // Simulate a concurrent flush staging `<sid_self>.1.pending.json`
+                        // between Step 0 and Step 1 resend.
+                        write_mode_0600(&path, &bytes);
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "caller": {"role": "host"},
+                            "memory_banks": [{"bank_id": "bank_rl", "bank_epoch_id": "bep_rl", "state": "active"}]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/host/memory/ingest_trace",
+            post(move |body: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let run_id = v["run_id"].as_str().unwrap_or("").to_owned();
+                    let ing_id = v["ingest_id"].as_str().unwrap_or("").to_owned();
+                    let cmds: Vec<String> = v["trace_events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|e| e["command"].as_str().map(str::to_owned))
+                        .collect();
+                    rec.lock().unwrap().push((run_id, ing_id, cmds));
+                    (
+                        StatusCode::OK,
+                        Json(json!({"status": "no_candidates", "records": []})),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let opts = CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(CapturePhase::End),
+        endpoint: Some(ep),
+        host_token_file: Some(tok_file),
+        state_dir: st,
+        bank_id: None,
+        scope: Some(evo_bridge::scope::validate_user_scope_id("proj:reload").unwrap()),
+        no_diff: true,
+        no_trace: true,
+        print_request: false,
+    };
+    let res = run_capture(
+        &opts,
+        json!({"session_id": "sess-r3-reload-self", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(res.exit_code, 0);
+
+    let own_ingests: Vec<_> = received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(r, _, _)| r == "run_reload_self")
+        .cloned()
+        .collect();
+    assert_eq!(
+        own_ingests,
+        vec![
+            (
+                "run_reload_self".to_owned(),
+                derive_ingest_id(sid_self.as_str(), 1),
+                vec!["cmd-before".to_owned()]
+            ),
+            (
+                "run_reload_self".to_owned(),
+                derive_ingest_id(sid_self.as_str(), 2),
+                vec!["cmd-after".to_owned()]
+            ),
+        ],
+        "after resend deletes sid_self.1.pending.json, finalize_session_end MUST reload next_batch=2 from capture.json"
+    );
+
+    srv.abort();
+}
