@@ -1,0 +1,1110 @@
+//! Integration tests for `rsia serve` routed optimization runtime assembly,
+//! dynamic binding without restart, all five `optimization_backend_unconfigured`
+//! cases, and stopped-root refusal (plan2:D-97, plan2:H2-09, plan2:H2-11).
+//! Loopback fixtures only; zero external network requests or paid calls.
+
+#[path = "support/routed_world.rs"]
+mod routed_world;
+#[path = "support/trusted_compiler_inputs.rs"]
+mod trusted_compiler_inputs;
+
+use evo_core::evaluation::config_precedence_generator::{
+    build_descriptive_catalog, generate_case, parse_case_selector,
+};
+use evo_core::evaluation::config_precedence_oracle::oracle_answer;
+use evo_core::{Context, Role, fingerprint, hash};
+use evo_engine::development::model_projection::{
+    ModelProjectionControlV1, ModelProjectionTaskV1, register_model_projection_control,
+};
+use evo_engine::development::projection::{
+    ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+};
+use evo_engine::dispatch::{
+    ManagementDispatcher, ManagementJobState, ManagementJobV2, VersionedManagementJob,
+};
+use evo_engine::formal_authority::{
+    HOST_SCHEMA_V2, PRINCIPALS_SCHEMA, RegisteredFormalHostV2, RegisteredPrincipal,
+    RegisteredPrincipalSet, content_digest,
+};
+use evo_engine::service_registration::{
+    ServiceRegisterRequest, parse_service_register_request, registration_record,
+    transport_code_digest,
+};
+use evo_storage::budget::RootBudgetAuthorization;
+use evo_storage::routing::{ServiceRegistration, parse_routing_bind_request};
+use evo_storage::{Store, sqlx};
+use routed_world::{
+    PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_world, register_identity_control,
+};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const DEV_PROPOSER: &str = "rsia-engine-worker";
+const DEV_EXECUTOR: &str = "rsia-dev-executor";
+const DEV_GRADER: &str = "rsia-dev-grader";
+const FORMAL_EXECUTOR: &str = "rsia-engine-dev-executor";
+const FORMAL_GRADER: &str = "rsia-engine-dev-grader";
+const FORMAL_WORKER: &str = "formal-worker-actor";
+
+fn dev_selector() -> Value {
+    json!({
+        "template": "F",
+        "layer_count": 2,
+        "key_type": "B",
+        "placement": "E",
+        "seed": 1,
+    })
+}
+
+fn expected_oracle_json() -> String {
+    let case = generate_case(parse_case_selector(&dev_selector()).unwrap()).unwrap();
+    serde_json::to_string(&oracle_answer(&case).unwrap()).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn config_control(
+    id: &str,
+    scope: &str,
+    root_id: &str,
+    env: &str,
+    proposer: &str,
+    executor: &str,
+    grader: &str,
+    sources: Vec<String>,
+) -> ConfigProjectionControlV1 {
+    let selector = dev_selector();
+    let (profile, materials) = build_descriptive_catalog().unwrap();
+    let case = generate_case(parse_case_selector(&selector).unwrap()).unwrap();
+    let cluster_id = profile
+        .registered_cluster_id_against(&materials, case.task_id())
+        .unwrap();
+    ConfigProjectionControlV1::registered(
+        id,
+        "n",
+        scope,
+        root_id,
+        executor,
+        grader,
+        proposer,
+        format!("manifest-{id}"),
+        vec![ConfigProjectionTaskV1::registered(cluster_id, selector).unwrap()],
+        env.into(),
+        hash(b"rules"),
+        hash(b"tools"),
+        sources,
+        1,
+    )
+    .unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn model_control(
+    id: &str,
+    scope: &str,
+    root_id: &str,
+    env: &str,
+    proposer: &str,
+    executor: &str,
+    grader: &str,
+    sources: Vec<String>,
+) -> ModelProjectionControlV1 {
+    let selector = dev_selector();
+    let (profile, materials) = build_descriptive_catalog().unwrap();
+    let case = generate_case(parse_case_selector(&selector).unwrap()).unwrap();
+    let cluster_id = profile
+        .registered_cluster_id_against(&materials, case.task_id())
+        .unwrap();
+    ModelProjectionControlV1::registered(
+        id,
+        "n",
+        scope,
+        root_id,
+        executor,
+        grader,
+        proposer,
+        format!("manifest-{id}"),
+        vec![ModelProjectionTaskV1::registered(cluster_id, selector).unwrap()],
+        env.into(),
+        hash(b"rules"),
+        hash(b"tools"),
+        sources,
+        1,
+    )
+    .unwrap()
+}
+
+struct DevAnswerServer {
+    endpoint: String,
+    count: Arc<Mutex<usize>>,
+}
+
+impl DevAnswerServer {
+    fn spawn(answer: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let count = Arc::new(Mutex::new(0));
+        let counter = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let req: Value = loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..pos]);
+                        let len = head
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if bytes.len() >= pos + 4 + len {
+                            break serde_json::from_slice(&bytes[pos + 4..pos + 4 + len]).unwrap();
+                        }
+                    }
+                };
+                let n = {
+                    let mut c = counter.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                let model = req["model"].as_str().unwrap_or("m");
+                let skill = req["messages"][1]["content"].as_str().unwrap_or("");
+                let reply = if skill.contains("highest_layer_first") {
+                    answer.as_str()
+                } else {
+                    "ANSWER: wrong"
+                };
+                let body = json!({
+                    "id": format!("chatcmpl-dev-{n}"),
+                    "model": model,
+                    "choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { endpoint, count }
+    }
+
+    fn hits(&self) -> usize {
+        *self.count.lock().unwrap()
+    }
+}
+
+fn replace_dev_slot(table: &mut RoutingTable, endpoint: String, model_name: &str) {
+    let service_id = table
+        .registrations
+        .keys()
+        .find(|k| k.ends_with("development-execution"))
+        .cloned()
+        .expect("development-execution slot");
+    let ServiceRegisterRequest::Register(description) = parse_service_register_request(&json!({
+        "request_key": format!("register-{service_id}-custom"),
+        "service_id": service_id,
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": endpoint,
+        "model": model_name,
+        "credential_kind": "local_loopback",
+        "credential_environment_key": null,
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 128,
+        "timeout_ms": 5_000,
+        "price": {
+            "currency": "USD",
+            "input_micros_per_mtok": 1_500_000,
+            "output_micros_per_mtok": 2_000_000,
+        },
+        "sampling_support": ["temperature_zero_v1"],
+        "declared_default_effort": null,
+    }))
+    .unwrap() else {
+        panic!("registration expected")
+    };
+    let record = registration_record("n", &description, &transport_code_digest()).unwrap();
+    table.registrations.insert(
+        service_id,
+        ServiceRegistration {
+            registration_json: record.registration_json,
+            registration_digest: record.registration_digest,
+            model_digest: record.model_digest,
+            retired: false,
+        },
+    );
+}
+
+fn registration_with_build(
+    table: &RoutingTable,
+    namespace: &str,
+    service_id: &str,
+    build: &str,
+) -> (String, String) {
+    let stored: Value =
+        serde_json::from_str(&table.registrations[service_id].registration_json).unwrap();
+    let mut request = stored.as_object().unwrap().clone();
+    for key in [
+        "schema",
+        "model_digest",
+        "pricing_version",
+        "transport_code_digest",
+    ] {
+        request.remove(key);
+    }
+    request.insert(
+        "request_key".into(),
+        json!(format!("reg-stale-{service_id}")),
+    );
+    let ServiceRegisterRequest::Register(description) =
+        parse_service_register_request(&Value::Object(request)).unwrap()
+    else {
+        panic!("registration expected")
+    };
+    let record = registration_record(namespace, &description, build).unwrap();
+    (record.registration_json, record.registration_digest)
+}
+
+async fn install_and_bind(
+    store: &Store,
+    admin: &Context,
+    table: &RoutingTable,
+    build: Option<&str>,
+) {
+    let mut session = store.session().await.unwrap();
+    for (id, registration) in &table.registrations {
+        let (body, digest) = match build {
+            None => (
+                registration.registration_json.clone(),
+                registration.registration_digest.clone(),
+            ),
+            Some(build) => registration_with_build(table, admin.namespace(), id, build),
+        };
+        session
+            .insert_service_registration(admin, id, &body, &digest, id, &hash(id.as_bytes()), 1)
+            .await
+            .unwrap();
+    }
+    let next = session
+        .current_routing_binding(admin)
+        .await
+        .unwrap()
+        .map_or(0, |binding| binding.binding_seq);
+    let request = parse_routing_bind_request(&json!({
+        "request_key": format!("bind-{next}"),
+        "expected_current_binding_seq": next,
+        "policy": serde_json::to_value(&table.policy).unwrap(),
+    }))
+    .unwrap();
+    let bind_build = build.unwrap_or(&transport_code_digest()).to_owned();
+    session
+        .bind_routing_policy(admin, &request, &bind_build, 10)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+async fn seed_formal_host(store: &Store, admin: &Context, worker_actor: &str) {
+    let ns = admin.namespace();
+    let grader = Context::new(ns, "formal-grader-actor", Role::Evaluator).unwrap();
+    let mut host_json = json!({
+        "id": "",
+        "schema_version": HOST_SCHEMA_V2,
+        "namespace": ns,
+        "host_id": "formal-fixture-host",
+        "host_version": "1.0.0",
+        "code_digest": "a".repeat(64),
+        "grader_code_digest": "b".repeat(64),
+        "host_uid": 20001,
+        "grader_uid": 20002,
+        "administrator_uid": 20003,
+        "host_workspace": "/tmp/formal-host-ws",
+        "grader_workspace": "/tmp/formal-grader-ws",
+        "grader_credential_environment_key": "RSIA_FIXTURE_GRADER_KEY",
+        "host_principal": hash(b"host-principal-id"),
+        "grader_principal": hash(b"grader-principal-id"),
+        "administrator_principal": hash(b"admin-principal-id"),
+        "worker_principal": hash(b"worker-principal-id"),
+        "credential_binding_digest": "0".repeat(64),
+        "isolated_workspace_digest": hash(b"/tmp/formal-host-ws"),
+        "grader_workspace_digest": hash(b"/tmp/formal-grader-ws"),
+        "snapshot": {
+            "schema_version": "rsia.system_snapshot.v3",
+            "profile_id": "default",
+            "host_id": "formal-fixture-host",
+            "host_version": "1.0.0",
+            "model_id": "disabled",
+            "mandatory_context_digest": "c".repeat(64),
+            "tools": [],
+            "tool_source": evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+        },
+        "capabilities": { "available": [], "granted": [] },
+        "host_surface_digest": "d".repeat(64),
+        "adapter_digest": "e".repeat(64),
+        "authorized_by": admin.actor(),
+    });
+    let mut host: RegisteredFormalHostV2 = serde_json::from_value(host_json.take()).unwrap();
+    let mut set = RegisteredPrincipalSet {
+        id: String::new(),
+        schema_version: PRINCIPALS_SCHEMA.into(),
+        namespace: ns.into(),
+        host_registration_id: String::new(),
+        version: 1,
+        host: RegisteredPrincipal {
+            uid: host.host_uid,
+            actor: "host-principal-actor".into(),
+            principal: host.host_principal.clone(),
+            credential_digest: hash(b"host-fixture-secret-32-bytes-min!!"),
+        },
+        grader: RegisteredPrincipal {
+            uid: host.grader_uid,
+            actor: grader.actor().into(),
+            principal: host.grader_principal.clone(),
+            credential_digest: hash(b"grader-fixture-secret-32-bytes-m!!"),
+        },
+        administrator: RegisteredPrincipal {
+            uid: host.administrator_uid,
+            actor: admin.actor().into(),
+            principal: host.administrator_principal.clone(),
+            credential_digest: hash(b"admin-fixture-secret-32-bytes-mi!!"),
+        },
+        worker: RegisteredPrincipal {
+            uid: 20004,
+            actor: worker_actor.into(),
+            principal: host.worker_principal.clone(),
+            credential_digest: hash(b"worker-fixture-secret-32-bytes-m!!"),
+        },
+    };
+    host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+    host.id = host.recompute_id().unwrap();
+    set.host_registration_id = host.id.clone();
+    set.id = format!("formal-principals-{}", host.id);
+    set.validate_complete_host(&host).unwrap();
+    let obs = json!({
+        "id": set.id,
+        "schema_version": "rsia.formal_principal_set_observation.v1",
+        "namespace": ns,
+        "host_digest": fingerprint(&host).unwrap(),
+        "principals": set,
+        "grader_pid": 42,
+        "grader_uid": host.grader_uid,
+        "grader_executable_digest": host.grader_code_digest,
+        "grader_workspace": host.grader_workspace,
+    });
+    let mut s = store.session().await.unwrap();
+    s.put(admin, "artifact", &host.id, admin.actor(), &host)
+        .await
+        .unwrap();
+    let host_op = format!(
+        "formal.admin.content.v1.{}",
+        fingerprint(&(ns, "artifact", host.id.as_str())).unwrap()
+    );
+    let host_ent = fingerprint(&(
+        ns,
+        "artifact",
+        host.id.as_str(),
+        content_digest(&host).unwrap(),
+    ))
+    .unwrap();
+    s.audit(admin, &host_op, &host_ent).await.unwrap();
+    s.put(admin, "artifact", &set.id, admin.actor(), &obs)
+        .await
+        .unwrap();
+    let obs_fp = fingerprint(&(ns, "artifact", set.id.as_str())).unwrap();
+    let obs_ent = fingerprint(&(
+        ns,
+        "artifact",
+        set.id.as_str(),
+        content_digest(&obs).unwrap(),
+    ))
+    .unwrap();
+    s.audit(
+        admin,
+        &format!("formal.admin.content.v1.{obs_fp}"),
+        &obs_ent,
+    )
+    .await
+    .unwrap();
+    s.audit(
+        &grader,
+        &format!("formal.evaluator.content.v1.{obs_fp}"),
+        &obs_ent,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+}
+
+async fn run_job(
+    dispatcher: &ManagementDispatcher,
+    admin: &Context,
+    request: Value,
+) -> ManagementJobV2 {
+    let accepted = dispatcher
+        .submit(admin, "optimization.step", request)
+        .await
+        .unwrap();
+    let id = accepted.identity().id.to_owned();
+    let start = Instant::now();
+    loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(admin, &id).await.unwrap() else {
+            panic!("expected v2 job");
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            return job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn total_budget_rows_at(path: &std::path::Path) -> i64 {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    count
+}
+
+async fn formal_world(table: &RoutingTable) -> PaidWorld {
+    let mut world = paid_world(
+        &table.price_version(),
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    world._dir.take_turn();
+    seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+    world
+}
+
+#[tokio::test]
+async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows() {
+    let eval_ctx = Context::new("n", "evaluator-http-user", Role::Evaluator).unwrap();
+
+    // Case 1: no routing binding at job creation -> Blocked/optimization_backend_unconfigured.
+    {
+        let table = RoutingTable::named("n", "svc1", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = formal_world(&table).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-case-1",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        world.request["development_control_id"] = json!("ctl-case-1");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone(), eval_ctx.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, world.request.clone()).await;
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("optimization_backend_unconfigured")
+        );
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // Case 2: reflection = none -> Blocked/optimization_backend_unconfigured.
+    {
+        let table = RoutingTable::named("n", "svc2", "scoring", &["merge"], 200, 1_500_000);
+        let mut world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-case-2",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        world.request["development_control_id"] = json!("ctl-case-2");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone(), eval_ctx.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, world.request.clone()).await;
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("optimization_backend_unconfigured")
+        );
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["merge"].count(), 0);
+    }
+
+    // Case 3: true dev instance (0 formal hosts across all namespaces),
+    // dev_bootstrap_enabled = false, dev-actor control registered ->
+    // Blocked/optimization_backend_unconfigured even with an HTTP Evaluator context.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dev-no-eval.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let table = RoutingTable::named("n", "svc3", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "dev-root-3".into(),
+                    billing_scope: "dev-scope-3".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: table.price_version(),
+                    payment_subject: "dev-fixture".into(),
+                    authorization_receipt_digest: hash(b"dev-receipt-3"),
+                    per_call_cap_micros: ROUTED_CAP,
+                    total_limit_micros: ROUTED_CAP * 20,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        install_and_bind(&store, &admin, &table, None).await;
+        // Borrow a structurally valid optimization.step request template from a separate world.
+        let template_world = paid_world(&table.price_version(), ROUTED_CAP, &["run-failure"]).await;
+        let env = template_world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &admin,
+            &store,
+            config_control(
+                "dev-ctl-3",
+                "dev-scope-3",
+                "dev-root-3",
+                &env,
+                DEV_PROPOSER,
+                DEV_EXECUTOR,
+                DEV_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        // Verify formal host count is strictly 0 across the entire instance.
+        let mut s = store.session().await.unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            0
+        );
+        s.commit().await.unwrap();
+
+        let mut req = template_world.request.clone();
+        req["development_control_id"] = json!("dev-ctl-3");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            store.clone(),
+            vec![admin.clone(), eval_ctx.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &admin, req.clone()).await;
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("optimization_backend_unconfigured")
+        );
+        assert_eq!(total_budget_rows_at(&path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+
+        // Contrast: enabling dev_bootstrap_enabled = true on the same zero-formal-host store
+        // passes built-in dev actor resolution and moves past the actor check (failing on missing
+        // compiler profile in this empty store rather than returning optimization_backend_unconfigured).
+        let mut req_enabled = req;
+        req_enabled["request_key"] = json!("dev-bootstrap-enabled-check");
+        let enabled_dispatcher =
+            ManagementDispatcher::with_serve_optimization_runtime(store, vec![admin.clone()], true)
+                .unwrap();
+        let job_enabled = run_job(&enabled_dispatcher, &admin, req_enabled).await;
+        assert_ne!(
+            job_enabled.error_code.as_deref(),
+            Some("optimization_backend_unconfigured"),
+            "dev_bootstrap_enabled=true must provide built-in dev actors: {job_enabled:?}"
+        );
+        assert_eq!(total_budget_rows_at(&path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // Case 4: development_control_id does not exist -> Blocked/optimization_backend_unconfigured.
+    {
+        let table = RoutingTable::named("n", "svc4", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        world.request["development_control_id"] = json!("absent-control-id");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, world.request.clone()).await;
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("optimization_backend_unconfigured")
+        );
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // Case 5: model-backed control with development_execution = none ->
+    // Blocked/optimization_backend_unconfigured.
+    {
+        let table = RoutingTable::named("n", "svc5", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_model_projection_control(
+            &world.admin,
+            &world.store,
+            model_control(
+                "model-ctl-5",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        world.request["development_control_id"] = json!("model-ctl-5");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, world.request.clone()).await;
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("optimization_backend_unconfigured")
+        );
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn dynamic_binding_without_restart_and_stopped_root_refuses_zero_dispatch() {
+    let table_a = RoutingTable::named(
+        "n",
+        "svca",
+        "scoring",
+        &["reflection", "merge", "consolidation"],
+        200,
+        1_500_000,
+    );
+    let mut world = formal_world(&table_a).await;
+    let env = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    register_config_projection_control(
+        &world.admin,
+        &world.store,
+        config_control(
+            "formal-ctl-a",
+            "management-scope",
+            "management-root",
+            &env,
+            FORMAL_WORKER,
+            FORMAL_EXECUTOR,
+            FORMAL_GRADER,
+            vec!["run-failure".into(), "run-success".into()],
+        ),
+    )
+    .await
+    .unwrap();
+    world.request["development_control_id"] = json!("formal-ctl-a");
+
+    // One dispatcher instance across all transitions, zero restarts.
+    let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        false,
+    )
+    .unwrap();
+
+    // Step 1: before any binding -> Blocked/optimization_backend_unconfigured.
+    let mut req1 = world.request.clone();
+    req1["request_key"] = json!("serve-dyn-1");
+    let job1 = run_job(&dispatcher, &world.admin, req1).await;
+    assert_eq!(job1.state, ManagementJobState::Blocked, "{job1:?}");
+    assert_eq!(
+        job1.error_code.as_deref(),
+        Some("optimization_backend_unconfigured")
+    );
+    assert_eq!(total_budget_rows_at(&world.path).await, 0);
+
+    // Step 2: bind Policy A (ranking = none -> allow_rank_call = false) without restart -> succeeds.
+    install_and_bind(&world.store, &world.admin, &table_a, None).await;
+    let mut req2 = world.request.clone();
+    req2["request_key"] = json!("serve-dyn-2");
+    let job2 = run_job(&dispatcher, &world.admin, req2).await;
+    assert_eq!(job2.state, ManagementJobState::Succeeded, "{job2:?}");
+    assert_eq!(job2.step, "optimization_completed");
+    assert_eq!(
+        job2.routing_policy_digest.as_deref(),
+        Some(table_a.policy.digest().unwrap().as_str())
+    );
+    assert!(table_a.services["reflection"].count() >= 1);
+    let rows_after_a = total_budget_rows_at(&world.path).await;
+    let refl_after_a = table_a.services["reflection"].count();
+
+    // Step 3 (H2-09(6)): stop root budget -> RootStopped pre-dispatch, 0 new calls & 0 new rows.
+    world
+        .store
+        .stop_root_budget(
+            &world.admin,
+            "management-scope",
+            "operator_stop_h2_09_6",
+            evo_core::now().unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut req3 = world.request.clone();
+    req3["request_key"] = json!("serve-dyn-stopped");
+    let job3 = run_job(&dispatcher, &world.admin, req3).await;
+    assert_eq!(job3.state, ManagementJobState::Blocked, "{job3:?}");
+    assert_eq!(
+        job3.error_code.as_deref(),
+        Some("model_rejected_cancelled_before_dispatch")
+    );
+    assert_eq!(table_a.services["reflection"].count(), refl_after_a);
+    assert_eq!(total_budget_rows_at(&world.path).await, rows_after_a);
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", world.path.display()))
+        .await
+        .unwrap();
+    let observed_payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE kind = 'artifact' \
+         AND json_extract(body, '$.kind') = 'dispatch_observed'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert!(
+        observed_payloads.iter().any(|b| {
+            let v: Value = serde_json::from_str(b).unwrap();
+            v["payload"]["status"] == "rejected"
+                && v["payload"]["kind"] == "cancelled_before_dispatch"
+                && v["payload"]["dispatch"]["state"] == "not_dispatched"
+        }),
+        "expected not-dispatched cancelled_before_dispatch observation: {observed_payloads:?}"
+    );
+
+    // Step 4: authorize a fresh billing scope + bind Policy B with development_execution
+    // without restarting dispatcher -> model_projection.v1 runs end-to-end on Policy B.
+    let expected_json = expected_oracle_json();
+    let dev_server = DevAnswerServer::spawn(format!("ANSWER: {expected_json}"));
+    let mut table_b = RoutingTable::named(
+        "n",
+        "svcb",
+        "scoring-b",
+        &[
+            "reflection",
+            "merge",
+            "ranking",
+            "consolidation",
+            "development_execution",
+        ],
+        200,
+        1_500_000,
+    );
+    replace_dev_slot(&mut table_b, dev_server.endpoint.clone(), "scoring-dev-b");
+    world
+        .store
+        .authorize_root_budget(
+            &world.admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "management-root-b".into(),
+                billing_scope: "management-scope-b".into(),
+                allowed_namespaces: vec!["n".into()],
+                currency: "USD".into(),
+                pricing_version: table_b.price_version(),
+                payment_subject: "test-subject-b".into(),
+                authorization_receipt_digest: hash(b"receipt-b"),
+                per_call_cap_micros: ROUTED_CAP,
+                total_limit_micros: ROUTED_CAP * 100,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    install_and_bind(&world.store, &world.admin, &table_b, None).await;
+    register_model_projection_control(
+        &world.admin,
+        &world.store,
+        model_control(
+            "model-ctl-b",
+            "management-scope-b",
+            "management-root-b",
+            &env,
+            FORMAL_WORKER,
+            FORMAL_EXECUTOR,
+            FORMAL_GRADER,
+            vec!["run-failure".into(), "run-success".into()],
+        ),
+    )
+    .await
+    .unwrap();
+    let mut req4 = world.request.clone();
+    req4["request_key"] = json!("serve-dyn-4");
+    req4["development_control_id"] = json!("model-ctl-b");
+    let job4 = run_job(&dispatcher, &world.admin, req4).await;
+    assert_eq!(job4.state, ManagementJobState::Succeeded, "{job4:?}");
+    assert_eq!(
+        job4.routing_policy_digest.as_deref(),
+        Some(table_b.policy.digest().unwrap().as_str())
+    );
+    assert!(table_b.services["reflection"].count() >= 1);
+    assert_eq!(dev_server.hits(), 2);
+}
+
+#[tokio::test]
+async fn formal_instance_preserves_identity_only_actor_mismatch_retired_and_code_changed() {
+    let table = RoutingTable::named("n", "svcf", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+    let world = formal_world(&table).await;
+    install_and_bind(&world.store, &world.admin, &table, None).await;
+    let env = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    register_config_projection_control(
+        &world.admin,
+        &world.store,
+        config_control(
+            "dev-named-on-formal",
+            "management-scope",
+            "management-root",
+            &env,
+            DEV_PROPOSER,
+            DEV_EXECUTOR,
+            DEV_GRADER,
+            vec!["run-failure".into(), "run-success".into()],
+        ),
+    )
+    .await
+    .unwrap();
+    register_config_projection_control(
+        &world.admin,
+        &world.store,
+        config_control(
+            "formal-ctl",
+            "management-scope",
+            "management-root",
+            &env,
+            FORMAL_WORKER,
+            FORMAL_EXECUTOR,
+            FORMAL_GRADER,
+            vec!["run-failure".into(), "run-success".into()],
+        ),
+    )
+    .await
+    .unwrap();
+
+    let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        false,
+    )
+    .unwrap();
+
+    // 1. Dev-named control on formal instance -> Blocked/optimization_backend_unconfigured.
+    let mut r1 = world.request.clone();
+    r1["request_key"] = json!("formal-1");
+    r1["development_control_id"] = json!("dev-named-on-formal");
+    let j1 = run_job(&dispatcher, &world.admin, r1).await;
+    assert_eq!(j1.state, ManagementJobState::Blocked, "{j1:?}");
+    assert_eq!(
+        j1.error_code.as_deref(),
+        Some("optimization_backend_unconfigured")
+    );
+    assert_eq!(total_budget_rows_at(&world.path).await, 0);
+
+    // 2. Identity-only control -> Blocked/development_runner_identity_only.
+    register_identity_control(
+        &world.store,
+        &world.admin,
+        "management",
+        "identity-only-ctl",
+        &env,
+    )
+    .await;
+    let mut r2 = world.request.clone();
+    r2["request_key"] = json!("formal-2");
+    r2["development_control_id"] = json!("identity-only-ctl");
+    let j2 = run_job(&dispatcher, &world.admin, r2).await;
+    assert_eq!(j2.state, ManagementJobState::Blocked, "{j2:?}");
+    assert_eq!(
+        j2.error_code.as_deref(),
+        Some("development_runner_identity_only")
+    );
+    assert_eq!(total_budget_rows_at(&world.path).await, 0);
+
+    // 3. Formal-named control -> Succeeded.
+    let mut r3 = world.request.clone();
+    r3["request_key"] = json!("formal-3");
+    r3["development_control_id"] = json!("formal-ctl");
+    let j3 = run_job(&dispatcher, &world.admin, r3).await;
+    assert_eq!(j3.state, ManagementJobState::Succeeded, "{j3:?}");
+    assert!(table.services["reflection"].count() >= 1);
+    let refl_before = table.services["reflection"].count();
+    let rows_before = total_budget_rows_at(&world.path).await;
+
+    // 4. Retire reflection service -> Failed/routing_service_retired, 0 new calls.
+    let refl_id = table
+        .registrations
+        .keys()
+        .find(|k| k.ends_with("reflection"))
+        .cloned()
+        .unwrap();
+    let mut s = world.store.session().await.unwrap();
+    s.retire_service_registration(
+        &world.admin,
+        &refl_id,
+        "retire-refl-formal",
+        &hash(b"retire-refl-formal"),
+        20,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+    let mut r4 = world.request.clone();
+    r4["request_key"] = json!("formal-4-retired");
+    r4["development_control_id"] = json!("formal-ctl");
+    let j4 = run_job(&dispatcher, &world.admin, r4).await;
+    assert_eq!(j4.state, ManagementJobState::Failed, "{j4:?}");
+    assert_eq!(j4.error_code.as_deref(), Some("routing_service_retired"));
+    assert_eq!(table.services["reflection"].count(), refl_before);
+    assert_eq!(total_budget_rows_at(&world.path).await, rows_before);
+
+    // 5. Stale transport_code_digest -> Failed/routing_service_code_changed, 0 new calls.
+    let stale_table = RoutingTable::named("n", "svcs", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+    let stale_build = "0".repeat(64);
+    install_and_bind(&world.store, &world.admin, &stale_table, Some(&stale_build)).await;
+    let mut r5 = world.request.clone();
+    r5["request_key"] = json!("formal-5-code-changed");
+    r5["development_control_id"] = json!("formal-ctl");
+    let j5 = run_job(&dispatcher, &world.admin, r5).await;
+    assert_eq!(j5.state, ManagementJobState::Failed, "{j5:?}");
+    assert_eq!(
+        j5.error_code.as_deref(),
+        Some("routing_service_code_changed")
+    );
+    assert_eq!(stale_table.services["reflection"].count(), 0);
+    assert_eq!(total_budget_rows_at(&world.path).await, rows_before);
+
+    // 6. Restart recovery of a Running job bound to a stale-build policy transitions
+    // cleanly to Failed/routing_service_code_changed with 0 new calls.
+    let mut running = j5.clone();
+    running.state = ManagementJobState::Running;
+    running.step = "claimed".into();
+    running.error_code = None;
+    running.finished_at = None;
+    running.lease_token = Some("old-lease-token".into());
+    running.lease_until = evo_core::now().unwrap() + 60;
+    running.generation = 1;
+    let mut s = world.store.session().await.unwrap();
+    s.put(
+        &world.admin,
+        "job",
+        &running.id,
+        world.admin.actor(),
+        &running,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+    let recovered = ManagementDispatcher::with_serve_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(recovered.recover_pending().await.unwrap(), 1);
+    let start = Instant::now();
+    let done = loop {
+        let VersionedManagementJob::V2(job) =
+            recovered.status(&world.admin, &running.id).await.unwrap()
+        else {
+            panic!("expected v2 job");
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(done.state, ManagementJobState::Failed, "{done:?}");
+    assert_eq!(
+        done.error_code.as_deref(),
+        Some("routing_service_code_changed")
+    );
+    assert_eq!(stale_table.services["reflection"].count(), 0);
+}

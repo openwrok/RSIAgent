@@ -103,6 +103,59 @@ impl std::fmt::Debug for StageBrokerRouter {
 }
 
 impl StageBrokerRouter {
+    /// Checks stored registrations and active routed services against this
+    /// build's transport code digest without needing a billing scope
+    /// (plan2:H2-09). Returns `Err(Conflict("routing_service_code_changed"))`
+    /// if any non-retired routed service was registered under another build.
+    pub(crate) fn verify_policy_for_build(
+        namespace: &str,
+        policy: &RoutingPolicy,
+        registrations: &BTreeMap<String, ServiceRegistration>,
+    ) -> Result<()> {
+        for (id, registration) in registrations {
+            let stored = verify_stored_registration(namespace, registration)?.0;
+            if &stored.service_id != id {
+                return Err(Error::Invalid("routing_service_invalid".into()));
+            }
+        }
+        let mut prices = BTreeMap::new();
+        for id in policy.service_ids() {
+            let registration = registrations.get(id).ok_or(Error::NotFound)?;
+            let stored = verify_stored_registration(namespace, registration)?.0;
+            let price: Price = serde_json::from_value(stored.price).map_err(|_| Error::Internal)?;
+            prices.insert(
+                id.to_owned(),
+                ServicePrice {
+                    input_micros_per_mtok: price.input_micros_per_mtok,
+                    output_micros_per_mtok: price.output_micros_per_mtok,
+                },
+            );
+        }
+        let pricing_version = price_set_version(policy, &prices)?;
+        for stage in [
+            RoutingStage::Reflection,
+            RoutingStage::Merge,
+            RoutingStage::Ranking,
+            RoutingStage::Consolidation,
+            RoutingStage::DevelopmentExecution,
+        ] {
+            let StageRoute::Service { service_id } = policy.route(stage) else {
+                continue;
+            };
+            let registration = registrations.get(service_id).ok_or(Error::NotFound)?;
+            if registration.retired {
+                continue;
+            }
+            let _ = RoutedServiceTransport::new(
+                namespace,
+                registration,
+                policy.sampling_profile(),
+                &pricing_version,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Builds every slot the policy routes. One service that must not send
     /// refuses the whole router; a retired one only leaves its slot retired.
     pub fn new(

@@ -99,6 +99,7 @@ pub struct PaidWorld {
     pub path: std::path::PathBuf,
     pub store: Store,
     pub admin: Context,
+    #[allow(dead_code)]
     pub journal: Context,
     pub request: Value,
 }
@@ -400,6 +401,7 @@ pub async fn paid_world(
         request,
     }
 }
+#[allow(dead_code)]
 pub fn paid_runner(store: &Store) -> Arc<RegisteredDevelopmentRunner> {
     Arc::new(
         RegisteredDevelopmentRunner::new(
@@ -697,6 +699,7 @@ impl RoutingTable {
         price_set_version(&self.policy, &self.prices).unwrap()
     }
 
+    #[allow(dead_code)]
     pub fn router(&self, store: &Store) -> Arc<StageBrokerRouter> {
         Arc::new(
             StageBrokerRouter::new(

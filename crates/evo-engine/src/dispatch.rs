@@ -824,10 +824,19 @@ pub struct ManagementDispatcher {
     command_config: CommandConfig,
 }
 
+/// Startup configuration for `rsia serve`'s per-job routed optimization
+/// assembly (plan2:D-97, plan2:H2-09).
+#[derive(Debug, Clone, Copy)]
+struct ServeOptimizationConfig {
+    dev_bootstrap_enabled: bool,
+    lease_seconds: i64,
+}
+
 /// Where a claimed step takes its runtime from.
 enum OptimizationSource {
     Fixed(Box<crate::optimization::ManagementOptimizationRuntime>),
     PerJob(Box<crate::optimization::RoutedRuntimeFactory>),
+    Serve(ServeOptimizationConfig),
 }
 
 const JOB_RECORD_LIMIT: usize = 4 * 1024 * 1024;
@@ -897,6 +906,25 @@ impl ManagementDispatcher {
         let mut dispatcher = Self::with_optimization_runtime(store, trusted_contexts, None)?;
         dispatcher.optimization_runtime =
             Some(Arc::new(OptimizationSource::PerJob(Box::new(factory))));
+        Ok(dispatcher)
+    }
+
+    /// Assembles a routed optimization runtime per claimed job from the job's
+    /// bound routing policy, control record, and built-in serve identities
+    /// (`plan2:D-97`, `plan2:H2-09`). New bindings take effect on the next
+    /// submitted job without restarting the process.
+    pub fn with_serve_optimization_runtime(
+        store: Store,
+        trusted_contexts: Vec<Context>,
+        dev_bootstrap_enabled: bool,
+    ) -> Result<Self> {
+        let mut dispatcher = Self::with_optimization_runtime(store, trusted_contexts, None)?;
+        dispatcher.optimization_runtime = Some(Arc::new(OptimizationSource::Serve(
+            ServeOptimizationConfig {
+                dev_bootstrap_enabled,
+                lease_seconds: 180,
+            },
+        )));
         Ok(dispatcher)
     }
 
@@ -3259,6 +3287,143 @@ async fn execute_request(
     execution_outcome(job, result).map(ObservedWorkerExit::Completed)
 }
 
+enum ServeRuntimeResolution {
+    Ready(Box<crate::optimization::ManagementOptimizationRuntime>),
+    Blocked(&'static str),
+}
+
+async fn resolve_serve_optimization_runtime(
+    ctx: &Context,
+    store: &Store,
+    policy_digest: &str,
+    control_id: &str,
+    config: ServeOptimizationConfig,
+) -> Result<ServeRuntimeResolution> {
+    use crate::development_evaluator::{SelectedEvaluator, select_evaluator};
+    use evo_core::routing::{RoutingStage, StageRoute};
+
+    let mut session = store.session().await?;
+    let routed = session
+        .routing_policy_with_services(ctx, policy_digest)
+        .await?
+        .ok_or(Error::Internal)?;
+    let formal_host_count = session.count_formal_host_registrations_instance().await?;
+    let formal_worker_actors = if formal_host_count > 0 {
+        registered_formal_worker_actors_in_session(&mut session, ctx).await?
+    } else {
+        BTreeSet::new()
+    };
+    session.commit().await?;
+
+    let StageRoute::Service {
+        service_id: reflection_service_id,
+    } = routed.policy.route(RoutingStage::Reflection)
+    else {
+        return Ok(ServeRuntimeResolution::Blocked(
+            "optimization_backend_unconfigured",
+        ));
+    };
+
+    // Verify transport build digests and reflection retirement before reading
+    // the control so build/service configuration changes keep their exact codes.
+    crate::stage_router::StageBrokerRouter::verify_policy_for_build(
+        ctx.namespace(),
+        &routed.policy,
+        &routed.services,
+    )?;
+    if routed
+        .services
+        .get(reflection_service_id)
+        .is_some_and(|reg| reg.retired)
+    {
+        return Err(Error::Conflict("routing_service_retired".into()));
+    }
+
+    let selected = match select_evaluator(store, ctx, control_id).await {
+        Ok(selected) => selected,
+        Err(Error::NotFound) => {
+            return Ok(ServeRuntimeResolution::Blocked(
+                "optimization_backend_unconfigured",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(code) = selected.terminal_code() {
+        return Ok(ServeRuntimeResolution::Blocked(code));
+    }
+
+    let (billing_scope, proposer_actor, executor_actor, grader_actor) = match selected {
+        SelectedEvaluator::ConfigProjection(control) => (
+            control.billing_scope,
+            control.proposer_actor,
+            control.executor_actor,
+            control.grader_actor,
+        ),
+        SelectedEvaluator::ModelProjection(control) => (
+            control.billing_scope,
+            control.proposer_actor,
+            control.executor_actor,
+            control.grader_actor,
+        ),
+        SelectedEvaluator::IdentityOnly(_) | SelectedEvaluator::OtherType => {
+            return Ok(ServeRuntimeResolution::Blocked(
+                "development_runner_identity_only",
+            ));
+        }
+    };
+
+    // Built-in evaluator/executor/proposer identities are internal to `serve`
+    // and never depend on HTTP tokens such as `RSIA_EVALUATOR_TOKEN` (plan2:H2-09).
+    let actors_available = if formal_host_count == 0 {
+        config.dev_bootstrap_enabled
+            && proposer_actor == DEV_PROPOSER_ACTOR
+            && executor_actor == DEV_EXECUTOR_ACTOR
+            && grader_actor == DEV_GRADER_ACTOR
+    } else {
+        executor_actor == FORMAL_EXECUTOR_ACTOR
+            && grader_actor == FORMAL_GRADER_ACTOR
+            && formal_worker_actors.contains(&proposer_actor)
+    };
+    if !actors_available {
+        return Ok(ServeRuntimeResolution::Blocked(
+            "optimization_backend_unconfigured",
+        ));
+    }
+
+    let executor_ctx = Context::new(ctx.namespace(), &executor_actor, Role::Worker)?;
+    let grader_ctx = Context::new(ctx.namespace(), &grader_actor, Role::Evaluator)?;
+    let proposer_ctx = Context::new(ctx.namespace(), &proposer_actor, Role::Worker)?;
+    let runner = Arc::new(crate::development::RegisteredDevelopmentRunner::new(
+        store.clone(),
+        executor_ctx,
+        grader_ctx,
+        control_id,
+        config.lease_seconds,
+    )?);
+    let router = Arc::new(crate::stage_router::StageBrokerRouter::new(
+        store.clone(),
+        ctx.namespace(),
+        &routed.policy,
+        &routed.services,
+        crate::stage_router::StageBrokerAccount {
+            billing_scope,
+            actor: proposer_actor,
+            lease_seconds: config.lease_seconds,
+        },
+    )?);
+    let runtime = crate::optimization::ManagementOptimizationRuntime::routed(
+        router,
+        runner,
+        proposer_ctx,
+        crate::optimization::RoutedOptimizationSettings {
+            max_suggestions: evo_core::optimization::MAX_SUGGESTIONS,
+            protected_ranges: Vec::new(),
+            allow_rank_call: true,
+        },
+    )?;
+    Ok(ServeRuntimeResolution::Ready(Box::new(runtime)))
+}
+
 async fn run_optimization_management(
     ctx: &Context,
     store: &Store,
@@ -3286,6 +3451,43 @@ async fn run_optimization_management(
                     built.as_ref()
                 }
                 // These two keep their names as the job's error code.
+                Err(Error::Conflict(code))
+                    if matches!(
+                        code.as_str(),
+                        "routing_service_retired" | "routing_service_code_changed"
+                    ) =>
+                {
+                    job.state = ManagementJobState::Failed;
+                    job.step = "failed".into();
+                    job.error_code = Some(code);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            },
+            None => None,
+        },
+        Some(OptimizationSource::Serve(config)) => match &job.routing_policy_digest {
+            Some(digest) => match crate::boxed(|| {
+                resolve_serve_optimization_runtime(
+                    ctx,
+                    store,
+                    digest,
+                    &request.development_control_id,
+                    *config,
+                )
+            })
+            .await
+            {
+                Ok(ServeRuntimeResolution::Ready(runtime)) => {
+                    built = Some(*runtime);
+                    built.as_ref()
+                }
+                Ok(ServeRuntimeResolution::Blocked(code)) => {
+                    job.state = ManagementJobState::Blocked;
+                    job.step = code.into();
+                    job.error_code = Some(code.into());
+                    return Ok(());
+                }
                 Err(Error::Conflict(code))
                     if matches!(
                         code.as_str(),
@@ -8819,13 +9021,31 @@ impl ManagementDispatcher {
         {
             return Ok(None);
         }
-        let (Some(OptimizationSource::PerJob(factory)), Some(digest)) = (
-            self.optimization_runtime.as_deref(),
-            &claimed.routing_policy_digest,
-        ) else {
+        let Some(digest) = &claimed.routing_policy_digest else {
             return Ok(None);
         };
-        match factory.runtime(ctx, &self.store, digest).await {
+        let checked = match self.optimization_runtime.as_deref() {
+            Some(OptimizationSource::PerJob(factory)) => {
+                factory.runtime(ctx, &self.store, digest).await.map(|_| ())
+            }
+            Some(OptimizationSource::Serve(_)) => {
+                let mut session = self.store.session().await?;
+                let routed = session.routing_policy_with_services(ctx, digest).await?;
+                session.commit().await?;
+                match routed {
+                    Some(routed) => {
+                        crate::stage_router::StageBrokerRouter::verify_policy_for_build(
+                            ctx.namespace(),
+                            &routed.policy,
+                            &routed.services,
+                        )
+                    }
+                    None => Ok(()),
+                }
+            }
+            _ => return Ok(None),
+        };
+        match checked {
             Err(Error::Conflict(code)) if code == "routing_service_code_changed" => {
                 Ok(Some(ObservedWorkerExit::Completed(JobOutcome {
                     state: ManagementJobState::Failed,
