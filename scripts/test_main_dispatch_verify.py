@@ -1436,6 +1436,139 @@ class MainDispatchVerifyTests(unittest.TestCase):
         finally:
             upstream.close()
 
+    def test_series_authorization_refuses_duplicate_current_authorization_files_on_main(self) -> None:
+        """Duplicate current authorization files for the same (budget_line, registration_id, seq) on main MUST refuse."""
+        parts = {"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 5_000_000}
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            lr = tmp / "ledger-root"
+            ldir = lr / "reports" / "gate0" / "reg-dup-cur"
+            cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                authorization_seq=1,
+                registration_id="reg-dup-cur",
+                limit_total_usd_micros=9_000_000,
+                part_limits_usd_micros=parts,
+                dispatches_path=ldir / "dispatches.jsonl",
+                inflight_log_path=ldir / "inflight.jsonl",
+                ledger_root=lr,
+            )
+            ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+            try:
+                auth_json = _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="reg-dup-cur",
+                    attempt=1,
+                    authorization_seq=1,
+                    limit_usd_micros=9_000_000,
+                    part_limits=parts,
+                )
+                repo = tmp / "repo-dup-cur"
+                sha = _init_repo_with_files(
+                    repo,
+                    {
+                        "eval/gate0/reg-dup-cur/budget-auth-gate0-reg-dup-cur.json": auth_json,
+                        "eval/gate0/reg-dup-cur/budget-auth-gate0-reg-dup-cur-dup.json": auth_json,
+                    },
+                )
+                before_bytes = (ldir / "dispatches.jsonl").read_bytes()
+                gate = self.mod.GuardedDispatchGate(ledger, repo_root=repo, expected_main_commit=sha)
+                ctx = self.mp.PreForwardContext(
+                    bound_context=self._make_bound_ctx("reg-dup-cur", part="main"),
+                    reserve_u=50_000,
+                )
+                d1 = gate.before_forward(ctx)
+                self.assertFalse(d1.allowed)
+                self.assertEqual(d1.http_status, 403)
+                self.assertIsInstance(gate.refusal_error, self.mod.MainDispatchMismatchError)
+                self.assertIn("expected exactly 1 authorization file", str(gate.refusal_error))
+                self.assertIn("found 2", str(gate.refusal_error))
+                self.assertEqual((ldir / "dispatches.jsonl").read_bytes(), before_bytes)
+                # Latched closed on retry.
+                d2 = gate.before_forward(ctx)
+                self.assertFalse(d2.allowed)
+                self.assertEqual(d2.http_status, 403)
+            finally:
+                ledger.close()
+
+    def test_series_authorization_refuses_duplicate_prior_authorization_files_on_main(self) -> None:
+        """Duplicate prior authorization files for the same (series, prior_seq) on main MUST refuse."""
+        parts = {"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 5_000_000}
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            lr = tmp / "ledger-root"
+            lr.mkdir()
+            p1_path, p1_lines = self._seed_closed_seq1_ledger(
+                lr, "reg-dup-p1", settled_usd_micros=100_000
+            )
+            cur_dir = lr / "reports" / "gate0" / "reg-dup-p2"
+            cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                authorization_seq=2,
+                registration_id="reg-dup-p2",
+                limit_total_usd_micros=9_000_000,
+                part_limits_usd_micros=parts,
+                dispatches_path=cur_dir / "dispatches.jsonl",
+                inflight_log_path=cur_dir / "inflight.jsonl",
+                ledger_root=lr,
+                prior_authorizations=(
+                    self.dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=p1_path,
+                        part_names=("smoke", "pilot", "canary", "main"),
+                        registration_id="reg-dup-p1",
+                    ),
+                ),
+            )
+            ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+            try:
+                prior_auth = _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="reg-dup-p1",
+                    attempt=1,
+                    authorization_seq=1,
+                    limit_usd_micros=9_000_000,
+                    part_limits=parts,
+                )
+                cur_auth = _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="reg-dup-p2",
+                    attempt=1,
+                    authorization_seq=2,
+                    limit_usd_micros=9_000_000,
+                    part_limits=parts,
+                )
+                repo = tmp / "repo-dup-prior"
+                sha = _init_repo_with_main_dispatches(
+                    repo,
+                    "reports/gate0/reg-dup-p1/dispatches.jsonl",
+                    p1_lines,
+                    extra_files={
+                        "eval/gate0/reg-dup-p1/budget-auth-gate0-reg-dup-p1.json": prior_auth,
+                        "eval/gate0/reg-dup-p1/budget-auth-gate0-reg-dup-p1-dup.json": prior_auth,
+                        "eval/gate0/reg-dup-p2/budget-auth-gate0-reg-dup-p2.json": cur_auth,
+                    },
+                )
+                before_bytes = (cur_dir / "dispatches.jsonl").read_bytes()
+                gate = self.mod.GuardedDispatchGate(ledger, repo_root=repo, expected_main_commit=sha)
+                ctx = self.mp.PreForwardContext(
+                    bound_context=self._make_bound_ctx("reg-dup-p2", part="main"),
+                    reserve_u=50_000,
+                )
+                d1 = gate.before_forward(ctx)
+                self.assertFalse(d1.allowed)
+                self.assertEqual(d1.http_status, 403)
+                self.assertIsInstance(gate.refusal_error, self.mod.MainDispatchMismatchError)
+                self.assertIn("expected exactly 1 prior authorization file for seq=1", str(gate.refusal_error))
+                self.assertIn("found 2", str(gate.refusal_error))
+                self.assertEqual((cur_dir / "dispatches.jsonl").read_bytes(), before_bytes)
+                # Latched closed on retry.
+                d2 = gate.before_forward(ctx)
+                self.assertFalse(d2.allowed)
+                self.assertEqual(d2.http_status, 403)
+            finally:
+                ledger.close()
+
     # ------------------------------------------------------------------
     # Trailing-newline, CR, damaged, pinned-inode, settled-total, SHA-format
     # ------------------------------------------------------------------
