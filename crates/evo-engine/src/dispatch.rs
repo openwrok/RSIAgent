@@ -117,7 +117,9 @@ fn required_management_role(ctx: &Context, operation: &str) -> Result<()> {
         | "cleanup.continue"
         // C_probe_compose enable/disable facts are Admin-only (§6.7.5 Q-46).
         | "development.probe_compose.enable"
-        | "development.probe_compose.disable" => ctx.require(&[Role::Admin]),
+        | "development.probe_compose.disable"
+        // Host surface and certification registration is Admin-only (plan2:D-57, plan2:AM-41).
+        | "host_surface.register" => ctx.require(&[Role::Admin]),
         op if memory_records_archive::OPERATIONS.contains(&op) => {
             memory_records_archive::dispatch(ctx, op)
         }
@@ -133,10 +135,10 @@ pub use evo_storage::{
     ManagementAssetExportResultV2, ManagementAssetExportState, ManagementBackupResultV2,
     ManagementBudgetResultV2, ManagementCancelArrival, ManagementConsolidationClaimState,
     ManagementConsolidationTriggerState, ManagementDiagnostic, ManagementDiagnosticLedger,
-    ManagementForeignLedgerCall, ManagementImportResultState, ManagementImportResultV2,
-    ManagementImportStatusCounts, ManagementJob, ManagementJobState, ManagementJobV2,
-    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMissingLedgerCall,
-    ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
+    ManagementForeignLedgerCall, ManagementHostSurfaceResultV2, ManagementImportResultState,
+    ManagementImportResultV2, ManagementImportStatusCounts, ManagementJob, ManagementJobState,
+    ManagementJobV2, ManagementLedgerAmount, ManagementLedgerCallEvent,
+    ManagementMissingLedgerCall, ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
     ManagementOptimizationCallRef, ManagementOptimizationProgressV2,
     ManagementOptimizationResultV2, ManagementOptimizationStageRef, ManagementPartialResultV2,
     ManagementPendingTerminalState, ManagementProbeComposeResultV2, ManagementResult,
@@ -470,6 +472,53 @@ pub const DEVELOPMENT_PROBE_COMPOSE_ENABLE_SCHEMA: &str =
     "rsia.management.development_probe_compose_enable.v1";
 pub const DEVELOPMENT_PROBE_COMPOSE_DISABLE_SCHEMA: &str =
     "rsia.management.development_probe_compose_disable.v1";
+pub const HOST_SURFACE_REGISTER_SCHEMA: &str = "rsia.host_surface_register.v1";
+
+fn deserialize_optional_non_null_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_optional_non_null_object<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Map::<String, Value>::deserialize(deserializer)
+        .map(Value::Object)
+        .map(Some)
+}
+
+/// `host_surface.register` request wire (`rsia.host_surface_register.v1`,
+/// plan2:D-57, plan2:AM-41, plan2:H2-10, plan2:D-121). `source` is strictly the
+/// five-key JSON object (never a JSON string) and optional fields reject
+/// explicit `null`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSurfaceRegisterManagementRequest {
+    pub schema: String,
+    pub request_key: String,
+    pub surface_id: String,
+    pub source: evo_core::contract::ReviewedHostSourceEnvelopeV1,
+    pub registration: evo_core::contract::HostSurfaceRegistrationV2,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub predecessor_surface_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub certification: Option<Value>,
+}
 
 /// `development.probe_compose.enable` (plan §6.7.5 Q-46, HS01).
 /// Carries the E07 verified record reference, plan digest, projection_consumed
@@ -661,6 +710,7 @@ enum ParsedRequest {
     CleanupContinue(Box<CleanupContinueManagementRequest>),
     DevelopmentProbeComposeEnable(Box<DevelopmentProbeComposeEnableRequest>),
     DevelopmentProbeComposeDisable(Box<DevelopmentProbeComposeDisableRequest>),
+    HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
 }
 
 impl<'de> Deserialize<'de> for ParsedRequest {
@@ -708,6 +758,7 @@ impl<'de> Deserialize<'de> for ParsedRequest {
             CleanupContinue(Box<CleanupContinueManagementRequest>),
             DevelopmentProbeComposeEnable(Box<DevelopmentProbeComposeEnableRequest>),
             DevelopmentProbeComposeDisable(Box<DevelopmentProbeComposeDisableRequest>),
+            HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
         }
         Ok(
             match serde_json::from_value::<Other>(value).map_err(serde::de::Error::custom)? {
@@ -745,10 +796,14 @@ impl<'de> Deserialize<'de> for ParsedRequest {
                 Other::DevelopmentProbeComposeDisable(value) => {
                     Self::DevelopmentProbeComposeDisable(value)
                 }
+                Other::HostSurfaceRegister(value) => Self::HostSurfaceRegister(value),
             },
         )
     }
 }
+
+type ApprovalPresenceProvider =
+    Arc<dyn Fn() -> crate::host_certification::ApprovalPresence + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ManagementDispatcher {
@@ -760,6 +815,10 @@ pub struct ManagementDispatcher {
     /// The largest job record a ledger closing may write: the store's bound.
     record_limit: usize,
     command_config: CommandConfig,
+    /// Single live evaluator for `approval_presence` shared with
+    /// `GET /v2/health` (`self_approval_prevented`) and `host_surface.register`
+    /// condition 8 (plan2:AM-41, plan2:H2-10).
+    approval_presence_provider: ApprovalPresenceProvider,
 }
 
 /// Where a claimed step takes its runtime from.
@@ -784,6 +843,7 @@ mod ledger_mismatch {
 const RECORD_TOO_LARGE_CODE: &str = "management_record_too_large";
 const LEDGER_MISSING_CODE: &str = "ledger_call_missing";
 const FOREIGN_LEDGER_CODE: &str = "foreign_ledger_call";
+const ZERO_SKILL_MISSING_CODE: &str = "zero_skill_bundle_missing";
 
 impl ManagementDispatcher {
     pub fn new(store: Store, trusted_contexts: Vec<Context>) -> Result<Self> {
@@ -821,7 +881,38 @@ impl ManagementDispatcher {
                 .map(|runtime| Arc::new(OptimizationSource::Fixed(Box::new(runtime)))),
             record_limit: JOB_RECORD_LIMIT,
             command_config: CommandConfig::default(),
+            approval_presence_provider: Arc::new(|| {
+                crate::host_certification::ApprovalPresence::Unenforced
+            }),
         })
+    }
+
+    /// Configures the dynamic evaluator used by both `GET /v2/health`
+    /// (`self_approval_prevented`) and `host_surface.register` condition 8
+    /// (plan2:AM-41, plan2:H2-10). Evaluated on demand rather than cached
+    /// outside the startup dispatcher.
+    pub fn with_approval_presence_provider(
+        mut self,
+        provider: impl Fn() -> crate::host_certification::ApprovalPresence + Send + Sync + 'static,
+    ) -> Self {
+        self.approval_presence_provider = Arc::new(provider);
+        self
+    }
+
+    /// Configures a fixed `approval_presence` value shared with
+    /// `GET /v2/health` (`self_approval_prevented`) and verified by
+    /// `host_surface.register` condition 8 (plan2:AM-41, plan2:H2-10).
+    pub fn with_approval_presence(
+        self,
+        approval_presence: crate::host_certification::ApprovalPresence,
+    ) -> Self {
+        self.with_approval_presence_provider(move || approval_presence)
+    }
+
+    /// Single point of truth for the current `approval_presence` shared by
+    /// `host_surface.register` and `GET /v2/health` (plan2:AM-41, plan2:H2-10).
+    pub fn current_approval_presence(&self) -> crate::host_certification::ApprovalPresence {
+        (self.approval_presence_provider)()
     }
 
     /// Each step runs on the routing policy bound when it was accepted, built
@@ -933,7 +1024,14 @@ impl ManagementDispatcher {
         payload: Value,
     ) -> Result<VersionedManagementJob> {
         self.require_trusted(ctx)?;
-        let job = persist_management(ctx, &self.store, operation, payload).await?;
+        let job = persist_management_with_approval_presence(
+            ctx,
+            &self.store,
+            operation,
+            payload,
+            self.current_approval_presence(),
+        )
+        .await?;
         if !is_terminal(job.identity().state) {
             self.spawn_job(job.identity().id.to_owned())?;
         }
@@ -1296,6 +1394,7 @@ impl ManagementDispatcher {
         let control = WorkerControl::new();
         let worker_control = control.clone();
         let optimization_runtime = self.optimization_runtime.clone();
+        let approval_presence_provider = Arc::clone(&self.approval_presence_provider);
         let mut handle = tokio::spawn(async move {
             let request =
                 match crate::boxed(|| load_private_request(&worker_ctx, &store, &worker_job)).await
@@ -1315,13 +1414,14 @@ impl ManagementDispatcher {
                     }
                 };
             match crate::boxed(|| {
-                execute_request(
+                execute_request_with_approval_presence(
                     &worker_ctx,
                     &store,
                     &worker_job,
                     request,
                     &worker_control,
                     optimization_runtime.as_deref(),
+                    &approval_presence_provider,
                 )
             })
             .await
@@ -1733,15 +1833,34 @@ impl ParsedRequest {
             Self::CleanupContinue(request) => &request.request_key,
             Self::DevelopmentProbeComposeEnable(request) => &request.request_key,
             Self::DevelopmentProbeComposeDisable(request) => &request.request_key,
+            Self::HostSurfaceRegister(request) => &request.request_key,
         }
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn persist_management(
     ctx: &Context,
     store: &Store,
     operation: &str,
     payload: Value,
+) -> Result<VersionedManagementJob> {
+    persist_management_with_approval_presence(
+        ctx,
+        store,
+        operation,
+        payload,
+        crate::host_certification::ApprovalPresence::Unenforced,
+    )
+    .await
+}
+
+async fn persist_management_with_approval_presence(
+    ctx: &Context,
+    store: &Store,
+    operation: &str,
+    payload: Value,
+    approval_presence: crate::host_certification::ApprovalPresence,
 ) -> Result<VersionedManagementJob> {
     let entry = evo_core::management_registry::lookup(operation)
         .ok_or_else(|| Error::Invalid("unknown_management_operation".into()))?;
@@ -1831,6 +1950,21 @@ async fn persist_management(
             &mut session,
             ctx,
             &enable.runner_contract_digest,
+        )
+        .await?;
+    }
+    // plan2:D-57, plan2:AM-41, plan2:H2-10, plan2:D-121: host_surface.register
+    // evaluates uncertified / 12-condition certification admission AFTER
+    // same-key replay and BEFORE reserving capacity or creating any job row
+    // (zero writes on refusal).
+    if let ParsedRequest::HostSurfaceRegister(register) = &request {
+        crate::release_store::ReleaseStore::validate_host_surface_register_in_session(
+            ctx,
+            &mut session,
+            &register.source,
+            &register.registration,
+            register.certification.as_ref(),
+            approval_presence,
         )
         .await?;
     }
@@ -2071,6 +2205,9 @@ impl JobOutcome {
             // Probe-compose enable/disable facts commit the persisted
             // terminal management job state and audit record in one transaction.
             Some(ManagementResultV2::ProbeCompose(_)) => true,
+            // Host surface registration commits the surface record, optional
+            // certification record, audit rows, and terminal job state together.
+            Some(ManagementResultV2::HostSurface(_)) => true,
             Some(ManagementResultV2::Original(
                 ManagementResult::EvaluationStatus { .. }
                 | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -2124,6 +2261,8 @@ fn protected_diagnostic_code(code: &str) -> bool {
             | "blocked_partial_commit"
             | "management_worker_exited"
             | "optimization_backend_unconfigured"
+            | "development_runner_identity_only"
+            | ZERO_SKILL_MISSING_CODE
             | "routing_service_code_changed"
             | SOURCE_REVOKED_CODE
             | RECORD_TOO_LARGE_CODE
@@ -2956,6 +3095,7 @@ enum ObservedWorkerExit {
     Restarted,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn execute_request(
     ctx: &Context,
     store: &Store,
@@ -2963,6 +3103,29 @@ async fn execute_request(
     request: ParsedRequest,
     control: &WorkerControl,
     optimization_runtime: Option<&OptimizationSource>,
+) -> Result<ObservedWorkerExit> {
+    let default_provider: ApprovalPresenceProvider =
+        Arc::new(|| crate::host_certification::ApprovalPresence::Unenforced);
+    execute_request_with_approval_presence(
+        ctx,
+        store,
+        claimed,
+        request,
+        control,
+        optimization_runtime,
+        &default_provider,
+    )
+    .await
+}
+
+async fn execute_request_with_approval_presence(
+    ctx: &Context,
+    store: &Store,
+    claimed: &ManagementJobV2,
+    request: ParsedRequest,
+    control: &WorkerControl,
+    optimization_runtime: Option<&OptimizationSource>,
+    approval_presence_provider: &ApprovalPresenceProvider,
 ) -> Result<ObservedWorkerExit> {
     let mut job = claimed.clone();
     let result = match request {
@@ -3136,6 +3299,19 @@ async fn execute_request(
             })
             .await;
         }
+        ParsedRequest::HostSurfaceRegister(request) => {
+            return crate::boxed(|| {
+                run_host_surface_register(
+                    ctx,
+                    store,
+                    claimed.clone(),
+                    *request,
+                    control,
+                    approval_presence_provider,
+                )
+            })
+            .await;
+        }
         ParsedRequest::Blocked(_) => {
             control.admit_step()?;
             job.state = ManagementJobState::Blocked;
@@ -3191,14 +3367,20 @@ async fn run_optimization_management(
         },
         _ => None,
     };
-    let Some(runtime) = runtime else {
-        job.state = ManagementJobState::Blocked;
-        job.step = "optimization_backend_unconfigured".into();
-        job.error_code = Some("optimization_backend_unconfigured".into());
-        return Ok(());
+    let (runtime, evaluator, inputs, budget) = match crate::boxed(|| {
+        prepare_optimization(ctx, store, &job.id, &request, runtime)
+    })
+    .await?
+    {
+        Ok(prepared) => prepared,
+        // Nothing has been reserved or sent.
+        Err(code) => {
+            job.state = ManagementJobState::Blocked;
+            job.step = code.into();
+            job.error_code = Some(code.into());
+            return Ok(());
+        }
     };
-    let (inputs, budget) =
-        crate::boxed(|| runtime.resolve_inputs(ctx, store, &job.id, &request)).await?;
     let claim = Arc::new(ManagementOptimizationClaim {
         caller: ctx.clone(),
         job: job.clone(),
@@ -3209,7 +3391,8 @@ async fn run_optimization_management(
         routing_policy_digest: runtime.routing_policy_digest().map(str::to_owned),
         routing_model_digest: runtime.routing_model_digest().map(str::to_owned),
     });
-    let (completed, compiled) = crate::boxed(|| runtime.run_claimed(store, claim, &inputs)).await?;
+    let (completed, compiled) =
+        crate::boxed(|| runtime.run_claimed(store, claim, &inputs, &evaluator)).await?;
     let outcome = optimization_terminal_outcome(&completed, &compiled)?;
     job.state = outcome.state;
     job.step = outcome.step;
@@ -3217,6 +3400,56 @@ async fn run_optimization_management(
     job.error_code = outcome.error_code;
 
     Ok(())
+}
+
+type PreparedOptimization<'a> = (
+    &'a crate::optimization::ManagementOptimizationRuntime,
+    crate::development::JobEvaluator,
+    crate::optimization::OptimizationStepOwnedInputs,
+    crate::broker::BudgetPortBinding,
+);
+
+/// Everything a step needs before its first reservation, or the code it is
+/// blocked with when it cannot have it.
+async fn prepare_optimization<'a>(
+    ctx: &Context,
+    store: &Store,
+    job_id: &str,
+    request: &OptimizationStepManagementRequest,
+    runtime: Option<&'a crate::optimization::ManagementOptimizationRuntime>,
+) -> Result<std::result::Result<PreparedOptimization<'a>, &'static str>> {
+    let Some(runtime) = runtime else {
+        return Ok(Err("optimization_backend_unconfigured"));
+    };
+    // The route is judged first: it needs nothing beyond the job and its policy.
+    let evaluator =
+        match crate::boxed(|| runtime.job_evaluator(&request.development_control_id)).await? {
+            Ok(evaluator) => evaluator,
+            Err(code) => return Ok(Err(code)),
+        };
+    match crate::boxed(|| runtime.resolve_inputs(ctx, store, job_id, request, &evaluator.control))
+        .await
+    {
+        Err(Error::Conflict(code)) if code == ZERO_SKILL_MISSING_CODE => {
+            Ok(Err(ZERO_SKILL_MISSING_CODE))
+        }
+        resolved => {
+            let (inputs, budget) = resolved?;
+            Ok(Ok((runtime, evaluator, inputs, budget)))
+        }
+    }
+}
+
+/// Whether `job` was blocked before it reserved anything.
+fn blocked_before_reservation(job: &ManagementJobV2) -> bool {
+    job.state == ManagementJobState::Blocked
+        && matches!(
+            job.step.as_str(),
+            "optimization_backend_unconfigured"
+                | "development_runner_identity_only"
+                | ZERO_SKILL_MISSING_CODE
+        )
+        && job.error_code.as_deref() == Some(job.step.as_str())
 }
 
 fn execution_outcome(mut job: ManagementJobV2, result: Result<()>) -> Result<JobOutcome> {
@@ -4883,6 +5116,99 @@ async fn run_probe_compose_disable(
     commit_management_outcome(session, claimed, finished).await
 }
 
+async fn run_host_surface_register(
+    ctx: &Context,
+    store: &Store,
+    claimed: ManagementJobV2,
+    request: HostSurfaceRegisterManagementRequest,
+    control: &WorkerControl,
+    approval_presence_provider: &ApprovalPresenceProvider,
+) -> Result<ObservedWorkerExit> {
+    ctx.require(&[Role::Admin])?;
+    let mut session = store.session().await?;
+    let finished = async {
+        let mut current = begin_management_step(ctx, &mut session, &claimed, control).await?;
+        let (record, certification_id) = match &request.certification {
+            None => {
+                // Re-check uncertified registerability inside the write
+                // transaction before writing (plan2:D-121 item 2).
+                let (manifest, _) = evo_core::contract::host_surface_v2_from_source(
+                    &request.source,
+                    &request.registration,
+                )?;
+                crate::hosts::validate_registerable_host_v2(&manifest.host, &manifest.host_version)
+                    .map_err(|_| {
+                        Error::Conflict(crate::host_certification::HOST_SURFACE_REJECTED.into())
+                    })?;
+                let record =
+                    crate::release_store::ReleaseStore::register_host_surface_from_source_in_session(
+                        ctx,
+                        &mut session,
+                        &request.surface_id,
+                        request.source,
+                        request.registration,
+                        request.predecessor_surface_id,
+                    )
+                    .await?;
+                (record, None)
+            }
+            Some(cert_value) => {
+                let approval_presence = (approval_presence_provider)();
+                let (record, cert) =
+                    crate::release_store::ReleaseStore::register_certified_host_surface_in_session(
+                        ctx,
+                        &mut session,
+                        &request.surface_id,
+                        request.source,
+                        request.registration,
+                        request.predecessor_surface_id,
+                        cert_value,
+                        approval_presence,
+                        false,
+                    )
+                    .await?;
+                (record, Some(cert.id))
+            }
+        };
+        let outcome = JobOutcome {
+            state: ManagementJobState::Succeeded,
+            step: "host_surface_registered".into(),
+            result: Some(ManagementResultV2::HostSurface(
+                ManagementHostSurfaceResultV2::HostSurfaceRegistered {
+                    surface_id: record.id,
+                    host: record.manifest.host,
+                    host_version: record.manifest.host_version,
+                    manifest_digest: record.manifest_digest,
+                    certification_id,
+                },
+            )),
+            error_code: None,
+        };
+        apply_completed_outcome(&mut current, &outcome)?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
+        session
+            .audit(ctx, "management.job.finish", &current.id)
+            .await?;
+        Ok::<JobOutcome, Error>(outcome)
+    }
+    .await;
+    match finished {
+        Err(Error::Conflict(code))
+            if code == crate::host_certification::HOST_SURFACE_REJECTED
+                || code == crate::host_certification::HOST_CERTIFICATION_INVALID =>
+        {
+            drop(session);
+            Ok(ObservedWorkerExit::BeforeCommitFailed(JobOutcome {
+                state: ManagementJobState::Failed,
+                step: "failed".into(),
+                result: None,
+                error_code: Some(code),
+            }))
+        }
+        other => commit_management_outcome(session, claimed, other).await,
+    }
+}
+
 async fn run_source_revoke(
     ctx: &Context,
     store: &Store,
@@ -5478,6 +5804,19 @@ fn validate_request_authority(ctx: &Context, request: &ParsedRequest) -> Result<
                 validate_probe_compose_token(withdrawn_record_id, "withdrawn_record_id", 256)?;
             }
         }
+        ParsedRequest::HostSurfaceRegister(request) => {
+            ctx.require(&[Role::Admin])?;
+            identifier(&request.surface_id)?;
+            if let Some(predecessor) = &request.predecessor_surface_id {
+                identifier(predecessor)?;
+            }
+            // Syntactically validate source envelope + registration shape
+            // before opening a session (400 invalid_input, zero writes).
+            let _ = evo_core::contract::host_surface_v2_from_source(
+                &request.source,
+                &request.registration,
+            )?;
+        }
         ParsedRequest::SeedInstall(request) => {
             ctx.require(&[Role::Admin])?;
             identifier(&request.request_key)?;
@@ -6005,9 +6344,7 @@ async fn optimization_live_accounting_in_session(
                 && job.generation == 0
                 && job.lease_token.is_none()
                 && job.step == "cancelled_before_claim")
-            || (job.state == ManagementJobState::Blocked
-                && job.step == "optimization_backend_unconfigured"
-                && job.error_code.as_deref() == Some("optimization_backend_unconfigured"));
+            || blocked_before_reservation(job);
         return Ok(before.then(|| OptimizationAccounting {
             known_none: true,
             ..unregistered_accounting(rows)
@@ -6993,6 +7330,19 @@ async fn consumer_progress(
         }
         return Ok(ConsumerProgress::NotCommitted);
     }
+    if record.identity().operation == "host_surface.register" {
+        if is_terminal(record.identity().state)
+            && matches!(record.result(), Some(ManagementResultV2::HostSurface(_)))
+        {
+            return Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                state: record.identity().state,
+                step: record.step().into(),
+                result: record.result(),
+                error_code: record.error_code().map(str::to_owned),
+            })));
+        }
+        return Ok(ConsumerProgress::NotCommitted);
+    }
     if matches!(
         record.identity().operation,
         "source.revoke" | "cleanup.continue"
@@ -7668,7 +8018,8 @@ async fn consumer_progress(
         ParsedRequest::SourceRevoke(_)
         | ParsedRequest::CleanupContinue(_)
         | ParsedRequest::DevelopmentProbeComposeEnable(_)
-        | ParsedRequest::DevelopmentProbeComposeDisable(_) => Ok(ConsumerProgress::NotCommitted),
+        | ParsedRequest::DevelopmentProbeComposeDisable(_)
+        | ParsedRequest::HostSurfaceRegister(_) => Ok(ConsumerProgress::NotCommitted),
         ParsedRequest::ExportComplete(request) => {
             // A published tree whose SQL completion did not commit is an
             // exact-effect question, never an empty-failure guess: only the
@@ -8931,6 +9282,7 @@ fn stored_result_has_side_effect(result: Option<&ManagementResultV2>) -> bool {
         Some(ManagementResultV2::Seed(_)) => true,
         Some(ManagementResultV2::Revocation(_)) => true,
         Some(ManagementResultV2::ProbeCompose(_)) => true,
+        Some(ManagementResultV2::HostSurface(_)) => true,
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -9240,6 +9592,16 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
                 ));
             }
         },
+        "host_surface.register" => match payload["schema"].as_str() {
+            Some(HOST_SURFACE_REGISTER_SCHEMA) => ParsedRequest::HostSurfaceRegister(Box::new(
+                serde_json::from_value(payload).map_err(|_| invalid())?,
+            )),
+            _ => {
+                return Err(Error::Invalid(
+                    "unsupported management payload schema".into(),
+                ));
+            }
+        },
         "meta.start" => {
             ParsedRequest::Blocked(serde_json::from_value(payload).map_err(|_| invalid())?)
         }
@@ -9251,6 +9613,7 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         }
         ParsedRequest::TraceExportPrepare(_) => "rsia.management.trace_export.prepare.v1".into(),
         ParsedRequest::TraceExportPublish(_) => "rsia.management.trace_export.publish.v1".into(),
+        ParsedRequest::HostSurfaceRegister(_) => HOST_SURFACE_REGISTER_SCHEMA.into(),
         _ => format!("rsia.management.{}.v1", operation.replace('.', "_")),
     };
     let actual = match &parsed {
@@ -9286,6 +9649,7 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         ParsedRequest::CleanupContinue(request) => &request.schema_version,
         ParsedRequest::DevelopmentProbeComposeEnable(request) => &request.schema_version,
         ParsedRequest::DevelopmentProbeComposeDisable(request) => &request.schema_version,
+        ParsedRequest::HostSurfaceRegister(request) => &request.schema,
     };
     if actual != &expected {
         return Err(Error::Invalid(
@@ -9457,7 +9821,8 @@ async fn private_dependencies(
         | ParsedRequest::SourceRevoke(_)
         | ParsedRequest::CleanupContinue(_)
         | ParsedRequest::DevelopmentProbeComposeEnable(_)
-        | ParsedRequest::DevelopmentProbeComposeDisable(_) => {}
+        | ParsedRequest::DevelopmentProbeComposeDisable(_)
+        | ParsedRequest::HostSurfaceRegister(_) => {}
         ParsedRequest::AssetHandoff(request) => {
             dependencies.push(("artifact".into(), request.staged_asset_id.clone()));
             dependencies.push(("artifact".into(), request.candidate_id.clone()));
@@ -9873,6 +10238,13 @@ pub enum ManagementCommittedEffect {
         ledger_entry: Option<String>,
         withdrawn_record_id: Option<String>,
     },
+    HostSurfaceRegistered {
+        surface_id: String,
+        host: String,
+        host_version: String,
+        manifest_digest: String,
+        certification_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -10198,6 +10570,21 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             reason: reason.clone(),
             ledger_entry: ledger_entry.clone(),
             withdrawn_record_id: withdrawn_record_id.clone(),
+        }],
+        Some(ManagementResultV2::HostSurface(
+            ManagementHostSurfaceResultV2::HostSurfaceRegistered {
+                surface_id,
+                host,
+                host_version,
+                manifest_digest,
+                certification_id,
+            },
+        )) => vec![ManagementCommittedEffect::HostSurfaceRegistered {
+            surface_id: surface_id.clone(),
+            host: host.clone(),
+            host_version: host_version.clone(),
+            manifest_digest: manifest_digest.clone(),
+            certification_id: certification_id.clone(),
         }],
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
@@ -11280,6 +11667,31 @@ print(json.dumps(result,sort_keys=True))
             assert_eq!(reloaded.finished_at, Some(pinned));
         }
         store.close().await;
+    }
+
+    #[test]
+    fn protected_diagnostic_codes_preserve_evaluator_selection_and_zero_skill_codes() {
+        let mut job = ag129_unit_job(ManagementJobState::Blocked);
+        push_diagnostic(&mut job, "development_runner_identity_only", 1);
+        push_diagnostic(&mut job, ZERO_SKILL_MISSING_CODE, 2);
+        for index in 0..DIAGNOSTIC_LIMIT {
+            push_diagnostic(
+                &mut job,
+                &format!("non_protected_probe_{index}"),
+                3 + index as i64,
+            );
+        }
+        assert_eq!(job.diagnostics.len(), DIAGNOSTIC_LIMIT);
+        assert!(
+            job.diagnostics
+                .iter()
+                .any(|entry| entry.code == "development_runner_identity_only")
+        );
+        assert!(
+            job.diagnostics
+                .iter()
+                .any(|entry| entry.code == ZERO_SKILL_MISSING_CODE)
+        );
     }
 }
 

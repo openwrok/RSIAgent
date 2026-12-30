@@ -107,6 +107,9 @@ crates/evo-storage/tests/occurrence_register.rs	/// The twelve millisecond colum
 crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	upgrade_matches_store_open(&[1, 2, 4, 5, 6, 7], &[8, 9, 10]).await;	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/support/memory_substrate_objects.rs	// The schema objects 0009 and 0010 add, by name. Tests that compare a whole database	0009
+crates/evo-storage/tests/zero_watermark_row.rs	// Verify migrations stayed strictly at Phase-1 (0001..0008, no 0009).	0001..0008
+crates/evo-storage/tests/zero_watermark_row.rs	assert_eq!(versions, vec![1, 2, 4, 5, 6, 7, 8]);	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/zero_watermark_row.rs	vec![1, 2, 4, 5, 6, 7, 8]	1, 2, 4, 5, 6, 7
 docs/generated-ledger.md	| Pinned migrations (`0001..0010`, no `0003`; `0009` and `0010` are drafts) | `9` |	0001..0010
 docs/generated-ledger.md	| `0001_runtime.sql` | `a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684` |	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 docs/generated-ledger.md	| `0002_revoke_graph.sql` | `1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057` |	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057

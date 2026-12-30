@@ -420,6 +420,11 @@ reason = "content of model_service_registrations table rows and preimage of the 
 anchor = "plan2:AM-38"
 
 [[not_a_format_added]]
+name = "rsia.restore_receipt.v3"
+reason = "restore receipt file in a data directory; not a stored record"
+anchor = "plan2:D-119"
+
+[[not_a_format_added]]
 name = "rsia.routed_model_identity.v1"
 reason = "preimage of the model digest inside a service registration; nothing stores it"
 anchor = "plan2:RV-134"
@@ -467,6 +472,11 @@ anchor = "plan2:AM-48"
 [[not_a_format_added]]
 name = "rsia.host_capability_surface.v1"
 reason = "the digest input of the host capability surface projection; never stored"
+anchor = "plan2:AM-41"
+
+[[not_a_format_added]]
+name = "rsia.host_surface_register.v1"
+reason = "request payload schema for host_surface.register; stored inside rsia.management_private_input.v1 rather than as a standalone object"
 anchor = "plan2:AM-41"
 
 [[not_a_format_added]]
@@ -551,34 +561,9 @@ occurrence_time = "none"
 schema = "rsia.host_certification.v1"
 kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "host_certifications"
 cleanup = "keep_metadata"
-occurrence_time = ""
-[format.named_only]
-reason = "the record type and its admission checks exist; nothing writes or reads a stored record"
-anchor = "plan2:AM-41"
-pattern = 'rsia\.host_certification\.v1|\bHOST_CERTIFICATION_SCHEMA\b|\bHostCertificationV1\b'
-[format.named_only.sites]
-"crates/evo-engine/src/host_certification.rs::const HOST_CERTIFICATION_SCHEMA" = 1
-"crates/evo-engine/src/host_certification.rs::digests" = 1
-"crates/evo-engine/src/host_certification.rs::exact_version" = 1
-"crates/evo-engine/src/host_certification.rs::first_hand_terms" = 1
-"crates/evo-engine/src/host_certification.rs::host_keys" = 1
-"crates/evo-engine/src/host_certification.rs::impl HostCertificationV1" = 1
-"crates/evo-engine/src/host_certification.rs::manifest_digest" = 1
-"crates/evo-engine/src/host_certification.rs::next_certification_id" = 1
-"crates/evo-engine/src/host_certification.rs::ninety_days" = 1
-"crates/evo-engine/src/host_certification.rs::parse" = 1
-"crates/evo-engine/src/host_certification.rs::renews_same_minor" = 1
-"crates/evo-engine/src/host_certification.rs::same_surface_and_terms" = 1
-"crates/evo-engine/src/host_certification.rs::select_certification" = 2
-"crates/evo-engine/src/host_certification.rs::struct CertificationInput" = 1
-"crates/evo-engine/src/host_certification.rs::struct HostCertificationV1" = 1
-"crates/evo-engine/src/host_certification.rs::struct PriorCertification" = 1
-"crates/evo-engine/src/host_certification.rs::surface_digest" = 1
-"crates/evo-engine/src/host_certification.rs::top" = 1
-"crates/evo-engine/src/host_certification.rs::within_grace" = 1
-"crates/evo-engine/src/host_certification.rs::within_validity" = 1
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.service_run_archive.v1"
@@ -862,12 +847,15 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::bootstrap_complete" = 21
 "crates/evo-engine/src/formal_authority.rs::build_independent_grade_capture" = 29
 "crates/evo-engine/src/formal_authority.rs::capture_episode_cost" = 2
+"crates/evo-engine/src/formal_authority.rs::check_client_self_report_for_host" = 2
 "crates/evo-engine/src/formal_authority.rs::check_provider_source_scope" = 7
 "crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 6
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
+"crates/evo-engine/src/formal_authority.rs::execute_status" = 7
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
 "crates/evo-engine/src/formal_authority.rs::new" = 3
+"crates/evo-engine/src/formal_authority.rs::observe_host_principal" = 3
 "crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 3
 "crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 9
 "crates/evo-engine/src/formal_authority.rs::principal" = 1
@@ -887,8 +875,8 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate" = 8
 "crates/evo-engine/src/formal_authority.rs::validate_content" = 2
 "crates/evo-engine/src/formal_authority.rs::validate_fields" = 8
-"crates/evo-engine/src/formal_authority.rs::validate_in_session" = 2
-"crates/evo-engine/src/formal_authority.rs::validate_optimizer_in_session" = 2
+"crates/evo-engine/src/formal_authority.rs::validate_in_session" = 4
+"crates/evo-engine/src/formal_authority.rs::validate_optimizer_in_session" = 4
 "crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
 "crates/evo-engine/src/formal_authority.rs::validate_serving_socket_parent" = 1
@@ -924,6 +912,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
 "crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
 "crates/evo-storage/src/revocation.rs::valid_tombstone" = 1
+"crates/evo-storage/src/upgrade_scan.rs::check_run_service_run_collisions" = 1
 "scripts/restore_backup.py::verify_delta" = 1
 "scripts/restore_backup.py::verify_delta_event" = 1
 
@@ -996,6 +985,8 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-storage/src/projection.rs::const CANDIDATE_V2" = 1
 "crates/evo-storage/src/projection.rs::parts" = 1
 "crates/evo-storage/src/projection.rs::top" = 1
+"crates/evo-storage/src/upgrade_scan.rs::const AUTHENTICATED_BUNDLE_V3_SCHEMA" = 1
+"crates/evo-storage/src/upgrade_scan.rs::const RELEASE_CANDIDATE_V2_SCHEMA" = 1
 
 # Counts of registered names written into the catalog and its tests (plan2:D-90).
 [[inventory]]
@@ -1022,3 +1013,58 @@ anchor = "plan2:D-115"
 name = "rsia.session_scope.v1"
 reason = "canonical digest preimage schema string used to derive sess: ScopeId values; never stored as a record"
 anchor = "plan2:D-53"
+
+[[not_a_format_added]]
+name = "rsia.capture_ingest_id.v1"
+reason = "canonical digest preimage schema string used to derive client ingest_id values; never stored as a record"
+anchor = "plan2:RV-80"
+
+[[not_a_format_added]]
+name = "rsia.capture_intent_id.v1"
+reason = "canonical digest preimage schema string used to derive client promote_scope intent_id values; never stored as a record"
+anchor = "plan2:RV-80"
+
+[[not_a_format_added]]
+name = "rsia.capture_trace_id.v1"
+reason = "canonical digest preimage schema string used to derive client trusted-trace record.id values; never stored as a record"
+anchor = "plan2:D-97"
+
+[[not_a_format_added]]
+name = "rsia.memory_ingest.v1"
+reason = "HTTP request wire schema version for POST /v1/host/memory/ingest_trace payloads; never stored as a persistent record format"
+anchor = "plan2:AM-11"
+
+[[not_a_format_added]]
+name = "rsia.hook_recall_state.v1"
+reason = "client-local recall gate state file stored under --state-dir/<tool>/<session_id>.<part>.json; never stored in RSIA server storage"
+anchor = "plan2:RV-81"
+
+[[not_a_format_added]]
+name = "rsia.hook_compact_count.v1"
+reason = "client-local compaction counter stored under --state-dir/<tool>/<session_id>.compact.json; never stored in RSIA server storage"
+anchor = "plan2:RV-76"
+
+[[not_a_format_added]]
+name = "rsia.capture_source_header.v1"
+reason = "first-line JCS header embedded inside trusted-trace record.body bytes sent to POST /v1/host/trace; never stored as a separate record format"
+anchor = "plan2:D-120"
+
+[[not_a_format_added]]
+name = "rsia.hook_trace_quota.v1"
+reason = "client-local daily UTC trace submission counter stored under --state-dir/<tool>/trace-quota.json; never stored in RSIA server storage"
+anchor = "plan2:RV-58"
+
+[[not_a_format_added]]
+name = "rsia.hook_capture_state.v1"
+reason = "client-local capture session batch and checkpoint metadata stored under --state-dir/<tool>/<session_id>.capture.json; never stored in RSIA server storage"
+anchor = "plan2:D-115"
+
+[[not_a_format_added]]
+name = "rsia.memory_promote.v1"
+reason = "HTTP request wire schema version for POST /v1/host/memory/promote_scope payloads; never stored as a persistent record format"
+anchor = "plan2:D-83"
+
+[[not_a_format_added]]
+name = "rsia.memory_promotion_payload.v1"
+reason = "canonical digest preimage schema string used to compute promote_scope payload_sha256; never stored as a record"
+anchor = "plan2:RV-67"
