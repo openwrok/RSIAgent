@@ -2653,6 +2653,165 @@ mod pre_dispatch_tests {
         );
     }
 
+    struct CountingFixtureTransport {
+        sends: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelTransport for CountingFixtureTransport {
+        fn provenance(&self) -> Option<ModelExecutionProvenance> {
+            Some(ModelExecutionProvenance::Fixture)
+        }
+
+        async fn execute(
+            &self,
+            request: &ModelRequest,
+            _dispatch_id: &str,
+        ) -> Result<TransportCompletion> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(TransportCompletion {
+                response_id: "resp-mid-read".into(),
+                provider_request_id: "prov-mid-read".into(),
+                usage_record_id: "usage-mid-read".into(),
+                actual_model_digest: request.model_digest.clone(),
+                output: "settled-by-other-worker".into(),
+                actual_cost_micros: 5,
+                currency: "USD".into(),
+                pricing_version: "price".into(),
+            })
+        }
+    }
+
+    struct NeverSendTransport {
+        sends: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelTransport for NeverSendTransport {
+        fn provenance(&self) -> Option<ModelExecutionProvenance> {
+            Some(ModelExecutionProvenance::Fixture)
+        }
+
+        async fn execute(
+            &self,
+            _request: &ModelRequest,
+            _dispatch_id: &str,
+        ) -> Result<TransportCompletion> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            panic!("already-dispatched call must not send again")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unbound_live_cap_keeps_result_when_call_dispatches_and_cap_shrinks_between_reads() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let fixture = GateFixture::new().await;
+        let sibling_sends = Arc::new(AtomicUsize::new(0));
+        let racing_sends = Arc::new(AtomicUsize::new(0));
+        let sibling_response: Arc<Mutex<Option<ModelResponse>>> = Arc::new(Mutex::new(None));
+        let fired = Arc::new(AtomicBool::new(false));
+
+        let handle = tokio::runtime::Handle::current();
+        let hook_store = fixture.broker.store.clone();
+        let hook_request = fixture.request.clone();
+        let hook_sends = sibling_sends.clone();
+        let hook_response = sibling_response.clone();
+        let hook_fired = fired.clone();
+        // `clock` runs right between the first unlocked ledger read and the
+        // second transactional read inside `ModelPort::dispatch`.
+        let clock: Arc<dyn Fn() -> Result<i64> + Send + Sync> = Arc::new(move || {
+            if !hook_fired.swap(true, Ordering::SeqCst) {
+                let handle = handle.clone();
+                let store = hook_store.clone();
+                let request = hook_request.clone();
+                let sends = hook_sends.clone();
+                let response_slot = hook_response.clone();
+                std::thread::spawn(move || {
+                    handle.block_on(async move {
+                        let sibling = PersistentModelBroker {
+                            store: store.clone(),
+                            transport: CountingFixtureTransport { sends },
+                            config: BrokerSettings {
+                                billing_scope: "scope".into(),
+                                actor: "broker".into(),
+                                currency: "USD".into(),
+                                pricing_version: "price".into(),
+                                cap: PerCallCap::Live,
+                                lease_seconds: 60,
+                            },
+                            clock: Arc::new(|| Ok(10)),
+                        };
+                        let settled = sibling.dispatch(request).await.unwrap();
+                        let amend =
+                            evo_storage::budget::parse_root_budget_amend(&serde_json::json!({
+                                "request_key": "shrink-cap-mid-read",
+                                "billing_scope": "scope",
+                                "reason": "tighten",
+                                "new_per_call_cap_micros": 10,
+                            }))
+                            .unwrap();
+                        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+                        let mut session = store.session().await.unwrap();
+                        session.amend_root_budget(&admin, &amend, 11).await.unwrap();
+                        session.commit().await.unwrap();
+                        *response_slot.lock().unwrap() = Some(settled);
+                    });
+                })
+                .join()
+                .unwrap();
+            }
+            Ok(11)
+        });
+
+        let broker = PersistentModelBroker {
+            store: fixture.broker.store.clone(),
+            transport: NeverSendTransport {
+                sends: racing_sends.clone(),
+            },
+            config: BrokerSettings {
+                billing_scope: "scope".into(),
+                actor: "broker".into(),
+                currency: "USD".into(),
+                pricing_version: "price".into(),
+                cap: PerCallCap::Live,
+                lease_seconds: 60,
+            },
+            clock,
+        };
+
+        let replayed = broker.dispatch(fixture.request.clone()).await.unwrap();
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(sibling_sends.load(Ordering::SeqCst), 1);
+        assert_eq!(racing_sends.load(Ordering::SeqCst), 0);
+
+        let expected = sibling_response.lock().unwrap().take().unwrap();
+        assert!(matches!(expected, ModelResponse::Completed { .. }));
+        assert_eq!(
+            serde_json::to_value(&replayed).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+
+        let call = broker
+            .store
+            .budget_call(&fixture.ctx, "scope", "request")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.state, BudgetCallState::Finalized);
+        assert_eq!(call.reserved_micros, 20);
+        assert_eq!(call.actual_cost_micros, Some(5));
+        let root = broker
+            .store
+            .root_budget(&fixture.ctx, "scope")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(root.per_call_cap_micros, 10);
+        assert_eq!((root.reserved_micros, root.spent_micros), (0, 5));
+    }
+
     struct Q03ClockTransport;
 
     #[async_trait::async_trait]
