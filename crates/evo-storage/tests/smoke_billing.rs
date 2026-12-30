@@ -864,3 +864,44 @@ async fn an_undispatched_call_is_not_settled() {
         assert_eq!(fixture.dump().await, before);
     }
 }
+
+#[tokio::test]
+async fn abort_smoke_root_with_fence_conflicts_when_another_unreleased_call_exists() {
+    let fixture = Fixture::new(1_000, 100).await;
+    fixture.open_smoke(&admin(), &smoke(20)).await.unwrap();
+    let c1 = fixture
+        .store
+        .reserve_budget_call(&worker(), &reservation(SMOKE, "call-1", 10))
+        .await
+        .unwrap();
+    let c2 = fixture
+        .store
+        .reserve_budget_call(&worker(), &reservation(SMOKE, "call-2", 10))
+        .await
+        .unwrap();
+    let fence1 = fence(&c1);
+    let before = fixture.dump().await;
+
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        let error = session
+            .abort_smoke_root(&admin(), SMOKE, Some(&fence1), 6)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "conflict");
+    }
+
+    assert_eq!(fixture.dump().await, before);
+    let root = fixture.root(SMOKE).await;
+    assert!(!root.stopped);
+    assert_eq!(root.reserved_micros, 20);
+    for id in [&c1.call_id, &c2.call_id] {
+        let call = fixture
+            .store
+            .budget_call(&admin(), SMOKE, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.state, BudgetCallState::Reserved);
+    }
+}

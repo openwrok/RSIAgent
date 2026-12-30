@@ -845,6 +845,7 @@ pub async fn run_remote_smoke_registration(
     request: &ServiceRegisterRequest,
     transport: &dyn SmokeTransport,
 ) -> Result<()> {
+    let _ = smoke_request_spec(ctx.namespace(), request)?;
     let start_now = store.now()?;
     let root = {
         let mut session = store.session().await?;
@@ -867,7 +868,7 @@ pub(crate) async fn execute_opened_smoke_root(
     root: &RootBudgetRecord,
     transport: &dyn SmokeTransport,
 ) -> Result<RegistrationRecord> {
-    let (description, _) = smoked(request)?;
+    let (description, parent_billing_scope) = smoked(request)?;
     let record = registration_record(ctx.namespace(), description, &transport_code_digest())?;
     let spec = smoke_request_spec(ctx.namespace(), request)?;
     if transport.prepare(&spec).is_err() {
@@ -909,6 +910,15 @@ pub(crate) async fn execute_opened_smoke_root(
                 return Err(Error::Conflict("smoke_failed".into()));
             }
         };
+        let parent_stopped = match session.root_budget(ctx, parent_billing_scope).await? {
+            Some(parent) => parent.stopped,
+            None => true,
+        };
+        if parent_stopped {
+            drop(session);
+            abort_unsent_smoke(store, ctx, request).await?;
+            return Err(Error::Conflict("smoke_parent_exhausted".into()));
+        }
         let fence = BudgetCallFence {
             billing_scope: reserved.billing_scope.clone(),
             call_id: reserved.call_id.clone(),

@@ -9294,21 +9294,31 @@ mod owned_config_workspace {
             }
         }
     }
+    /// The UID of a process that may own a workspace.
+    #[cfg(unix)]
+    fn workspace_uid() -> WsResult<u32> {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return Err(OwnedWorkspaceError::Unsupported("platform"));
+        }
+        let uid = rustix::process::getuid().as_raw();
+        let effective = rustix::process::geteuid().as_raw();
+        #[cfg(test)]
+        let (uid, effective) = test_uids(uid, effective)?;
+        if uid == 0 || uid != effective {
+            return Err(OwnedWorkspaceError::Unsupported(
+                "real/effective UID must match and be nonzero",
+            ));
+        }
+        Ok(uid)
+    }
     #[cfg(unix)]
     impl OwnedConfigWorkspace {
+        /// Whether [`Self::create`] accepts this process's platform and UIDs.
+        pub fn process_is_supported() -> bool {
+            workspace_uid().is_ok()
+        }
         pub fn create(case: GeneratedConfigCase) -> WsResult<Self> {
-            if !cfg!(any(target_os = "macos", target_os = "linux")) {
-                return Err(OwnedWorkspaceError::Unsupported("platform"));
-            }
-            let uid = rustix::process::getuid().as_raw();
-            let effective = rustix::process::geteuid().as_raw();
-            #[cfg(test)]
-            let (uid, effective) = test_uids(uid, effective)?;
-            if uid == 0 || uid != effective {
-                return Err(OwnedWorkspaceError::Unsupported(
-                    "real/effective UID must match and be nonzero",
-                ));
-            }
+            let uid = workspace_uid()?;
             let budget = preflight(&case)?;
             if budget.payload > 262_144
                 || budget.directories > 50
@@ -9376,6 +9386,9 @@ mod owned_config_workspace {
     }
     #[cfg(not(unix))]
     impl OwnedConfigWorkspace {
+        pub fn process_is_supported() -> bool {
+            false
+        }
         pub fn create(_case: GeneratedConfigCase) -> WsResult<Self> {
             Err(OwnedWorkspaceError::Unsupported("platform"))
         }
@@ -10107,6 +10120,58 @@ mod owned_config_workspace {
                 json!({"layout":descriptor,"error":format!("{error:?}"),"production_os_events_added":0,"injected":true,"actual_16_file_FS_creation_claim":false}),
             );
             error
+        }
+
+        #[test]
+        fn the_process_answer_is_the_one_create_gives() {
+            isolated(
+                "owned_config_workspace::tests::the_process_answer_is_the_one_create_gives",
+                &["injected_uid_pairs"],
+                |case| {
+                    complete_health();
+                    let other = rustix::process::getuid().as_raw().max(1);
+                    for (real, effective, accepted) in [
+                        (0, 0, false),
+                        (0, 1000, false),
+                        (1000, 0, false),
+                        (1000, 1001, false),
+                        (1000, 1000, true),
+                        (65534, 65534, true),
+                        (other, other, true),
+                    ] {
+                        let inject = || {
+                            H2_HOOKS.with(|h| {
+                                h.borrow_mut().push_back((
+                                    HookPoint::UidPolicy,
+                                    TestAction::Uids { real, effective },
+                                ))
+                            })
+                        };
+                        inject();
+                        assert_eq!(
+                            OwnedConfigWorkspace::process_is_supported(),
+                            accepted,
+                            "{real} {effective}"
+                        );
+                        inject();
+                        // Past the UID check a foreign UID may still fail on
+                        // the directories it would not own.
+                        let created = OwnedConfigWorkspace::create(generated());
+                        let refused = matches!(
+                            created,
+                            Err(OwnedWorkspaceError::Unsupported(
+                                "real/effective UID must match and be nonzero"
+                            ))
+                        );
+                        assert_eq!(!refused, accepted, "{real} {effective}");
+                        if let Ok(workspace) = created {
+                            workspace.finish().unwrap();
+                        }
+                        H2_HOOKS.with(|h| assert!(h.borrow().is_empty()));
+                    }
+                    report(case, json!({"answers_agree":true}));
+                },
+            );
         }
 
         #[test]

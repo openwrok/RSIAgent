@@ -1566,3 +1566,533 @@ async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopbac
         assert_eq!(reqs.lock().unwrap().len(), 1);
     }
 }
+
+/// A stopped parent root cannot fund or create a one-off smoke sub-authorization:
+/// both `begin_smoke_test` and `run_remote_smoke_registration` refuse with
+/// `smoke_parent_exhausted`, zero writes, zero sub-root rows, and zero sends
+/// (plan2:H2-07, plan2:H2-09).
+#[tokio::test]
+async fn a_stopped_parent_root_cannot_open_a_smoke_sub_authorization() {
+    let (dir, store) = funded().await;
+    store
+        .stop_root_budget(&admin(NS), PARENT, "operator_halt", 3)
+        .await
+        .unwrap();
+    let before = ledger(&dir).await;
+
+    // 1. Direct begin_smoke_test refuses with smoke_parent_exhausted and creates no sub-root.
+    let body_begin = priced("reg-stopped-begin", "svc-stopped-begin", 1_000_000, 500_000);
+    conflict(
+        begin(&store, NS, &body_begin).await.map(|_| ()),
+        "smoke_parent_exhausted",
+    );
+    let scope_begin =
+        smoke_billing_scope(NS, "admin-1", "svc-stopped-begin", "reg-stopped-begin").unwrap();
+    assert!(
+        store
+            .root_budget(&admin(NS), &scope_begin)
+            .await
+            .unwrap()
+            .is_none(),
+        "stopped parent must never create a smoke sub-authorization"
+    );
+    assert_eq!(ledger(&dir).await, before);
+
+    // 2. Full run_remote_smoke_registration refuses before any sub-root, call, or send.
+    let body_run = priced("reg-stopped-run", "svc-stopped-run", 1_000_000, 500_000);
+    let sends = Arc::new(AtomicUsize::new(0));
+    let transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: sends.clone(),
+        handler: Arc::new(|_| panic!("smoke transport must never run for a stopped parent root")),
+    };
+    conflict(
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body_run), &transport).await,
+        "smoke_parent_exhausted",
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    let scope_run =
+        smoke_billing_scope(NS, "admin-1", "svc-stopped-run", "reg-stopped-run").unwrap();
+    assert!(
+        store
+            .root_budget(&admin(NS), &scope_run)
+            .await
+            .unwrap()
+            .is_none(),
+        "stopped parent must never create a smoke sub-authorization"
+    );
+    assert_eq!(ledger(&dir).await, before);
+}
+
+type PrepareHook = Arc<dyn Fn(&SmokeRequestSpec) -> evo_core::Result<()> + Send + Sync>;
+type SendHook = Arc<dyn Fn(&SmokeRequestSpec) -> SmokeOutcome + Send + Sync>;
+
+struct HookedPrepareTransport {
+    on_prepare: PrepareHook,
+    sends: Arc<AtomicUsize>,
+    handler: SendHook,
+}
+
+#[async_trait]
+impl SmokeTransport for HookedPrepareTransport {
+    fn prepare(&self, spec: &SmokeRequestSpec) -> evo_core::Result<()> {
+        (self.on_prepare)(spec)
+    }
+
+    async fn send(&self, spec: &SmokeRequestSpec) -> SmokeOutcome {
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        (self.handler)(spec)
+    }
+}
+
+struct RewriteEndpointSmokeTransport {
+    endpoint: String,
+    inner: BoundedChatSmokeTransport,
+    sends: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl SmokeTransport for RewriteEndpointSmokeTransport {
+    fn prepare(&self, spec: &SmokeRequestSpec) -> evo_core::Result<()> {
+        let mut rewritten = spec.clone();
+        rewritten.endpoint = self.endpoint.clone();
+        self.inner.prepare(&rewritten)
+    }
+
+    async fn send(&self, spec: &SmokeRequestSpec) -> SmokeOutcome {
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        let mut rewritten = spec.clone();
+        rewritten.endpoint = self.endpoint.clone();
+        self.inner.send(&rewritten).await
+    }
+}
+
+/// T1 (Ruling 17): stopping the parent root after TX 1 opens the smoke sub-root
+/// must abort TX 1b before dispatch with `smoke_parent_exhausted`, zero sends,
+/// a stopped sub-root, zero registration rows, and no refund to the parent root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_parent_after_opening_sub_root_aborts_before_dispatch_with_zero_sends() {
+    let (_dir, store) = funded().await;
+    let body = priced("reg-stop-mid", "svc-stop-mid", 1_000_000, 0);
+    let sends = Arc::new(AtomicUsize::new(0));
+    let store_for_hook = store.clone();
+    let transport = HookedPrepareTransport {
+        on_prepare: Arc::new(move |_| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    store_for_hook
+                        .stop_root_budget(&admin(NS), PARENT, "stopped_after_subroot", 5)
+                        .await
+                        .unwrap();
+                })
+            });
+            Ok(())
+        }),
+        sends: sends.clone(),
+        handler: Arc::new(|_| panic!("must not send after parent root was stopped")),
+    };
+
+    conflict(
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+        "smoke_parent_exhausted",
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+
+    let scope = smoke_billing_scope(NS, "admin-1", "svc-stop-mid", "reg-stop-mid").unwrap();
+    let sub_root = store
+        .root_budget(&admin(NS), &scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sub_root.stopped);
+    assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+    assert_eq!((sub_root.spent_micros, sub_root.reserved_micros), (0, 0));
+    assert_eq!(parent_total(&store).await, PARENT_TOTAL - 200);
+
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-stop-mid")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+/// T2 (Ruling 17): empty-string and null `content` responses with complete usage
+/// map to `smoke_uncertain`, write no registration row, hold the full sub-root
+/// reservation with the sub-root stopped, and charge the parent root once.
+// Temporary deviation from the plan2:H2-09 empty-content rule (Ruling 17 A1):
+// under frozen `bounded_chat.rs`, empty or null `content` with complete usage
+// maps to `smoke_uncertain` until the follow-up empty-output switch lands.
+#[tokio::test]
+async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
+    for (tag, content_val) in [("empty", json!("")), ("null", Value::Null)] {
+        let (dir, store) = funded().await;
+        let req_key = format!("reg-empty-{tag}");
+        let svc_id = format!("svc-empty-{tag}");
+        let body = priced(&req_key, &svc_id, 1_000_000, 0);
+        let resp_json = json!({
+            "id": format!("chatcmpl-empty-{tag}"),
+            "model": "example-model",
+            "choices": [{"message": {"content": content_val}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        .to_string();
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+            resp_json.len()
+        );
+        let (endpoint, seen) = one_shot_http(http_resp);
+        let sends = Arc::new(AtomicUsize::new(0));
+        let transport = RewriteEndpointSmokeTransport {
+            endpoint,
+            inner: BoundedChatSmokeTransport::with_credential_lookup(|key| {
+                (key == "EXAMPLE_API_KEY").then(|| "smoke-secret".into())
+            }),
+            sends: sends.clone(),
+        };
+
+        conflict(
+            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+            "smoke_uncertain",
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "{tag}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "{tag}");
+
+        let scope = smoke_billing_scope(NS, "admin-1", &svc_id, &req_key).unwrap();
+        let sub_root = store
+            .root_budget(&admin(NS), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sub_root.stopped, "{tag}");
+        assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+        assert_eq!(sub_root.total_limit_micros, 200, "{tag}");
+        assert_eq!(sub_root.reserved_micros, 200, "{tag}");
+        assert_eq!(sub_root.spent_micros, 0, "{tag}");
+
+        let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+        let call = store
+            .budget_call(&admin(NS), &scope, &call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.state, BudgetCallState::Uncertain, "{tag}");
+        assert!(call.execution_closed, "{tag}");
+
+        assert_eq!(parent_total(&store).await, PARENT_TOTAL - 200, "{tag}");
+        let limit_amend_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM root_budget_events WHERE billing_scope = ? AND event_kind = 'limit_amend'",
+        )
+        .bind(PARENT)
+        .fetch_one(&sql(&dir).await)
+        .await
+        .unwrap();
+        assert_eq!(limit_amend_rows, 1, "{tag}");
+
+        let mut session = store.session().await.unwrap();
+        session
+            .check_service_admissible(&admin(NS), &svc_id)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+}
+
+/// T3 (Ruling 17): a 1,208-micro bill against a 1,000-micro reservation ends
+/// with `smoke_failed`, no registration row, sub-root `spent=1208` stopped with
+/// `cost_overrun`, and parent root `total` lowered by only 1,000.
+#[tokio::test]
+async fn cost_overrun_1208_on_1000_reservation_stops_sub_root_without_over_deducting_parent() {
+    let (_dir, store) = funded().await;
+    // 200 input tokens * 5_000_000 / 1_000_000 = 1_000 micros reservation.
+    let body = priced("reg-ovr-1000", "svc-ovr-1000", 5_000_000, 0);
+    assert_eq!(smoke_cost_micros(5_000_000, 0), 1_000);
+    let sends = Arc::new(AtomicUsize::new(0));
+    let transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: sends.clone(),
+        handler: Arc::new(|spec| {
+            SmokeOutcome::Passed(UsageCharge {
+                amount_micros: 1_208,
+                currency: "USD".into(),
+                pricing_version: spec.pricing_version.clone(),
+                provider_request_id: "prov-ovr-1208".into(),
+                usage_record_id: "usage-ovr-1208".into(),
+                output_digest: Some(hash(b"ok")),
+            })
+        }),
+    };
+
+    conflict(
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+        "smoke_failed",
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+
+    let scope = smoke_billing_scope(NS, "admin-1", "svc-ovr-1000", "reg-ovr-1000").unwrap();
+    let sub_root = store
+        .root_budget(&admin(NS), &scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sub_root.stopped);
+    assert_eq!(sub_root.total_limit_micros, 1_000);
+    assert_eq!(sub_root.spent_micros, 1_208);
+    assert_eq!(sub_root.reserved_micros, 0);
+    assert_eq!(sub_root.stop_reason.as_deref(), Some("cost_overrun"));
+    assert_eq!(parent_total(&store).await, PARENT_TOTAL - 1_000);
+
+    let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+    let call = store
+        .budget_call(&admin(NS), &scope, &call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.state, BudgetCallState::Finalized);
+    assert_eq!(call.actual_cost_micros, Some(1_208));
+    assert_eq!(call.terminal_reason.as_deref(), Some("cost_overrun"));
+    assert!(call.execution_closed);
+
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-ovr-1000")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+/// T5 (Ruling 17): both a reservation refusal and a dispatch refusal inside
+/// TX 1b abort the unsent smoke sub-root (`smoke_complete`), emit zero sends,
+/// and return `smoke_failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserve_refusal_and_dispatch_refusal_stop_sub_root_with_zero_sends() {
+    use evo_storage::budget::parse_root_budget_amend;
+
+    // 5a. Reservation refused (sub-root per_call_cap tightened below total_limit before TX 1b).
+    {
+        let (_dir, store) = funded().await;
+        let body = priced("reg-res-ref", "svc-res-ref", 1_000_000, 0);
+        let scope = smoke_billing_scope(NS, "admin-1", "svc-res-ref", "reg-res-ref").unwrap();
+        let scope_for_hook = scope.clone();
+        let store_for_hook = store.clone();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let transport = HookedPrepareTransport {
+            on_prepare: Arc::new(move |_| {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let req = parse_root_budget_amend(&json!({
+                            "request_key": "shrink-sub-cap",
+                            "billing_scope": scope_for_hook,
+                            "new_per_call_cap_micros": 1,
+                            "reason": "force-reserve-refusal",
+                        }))
+                        .unwrap();
+                        let mut session = store_for_hook.session().await.unwrap();
+                        session
+                            .amend_root_budget(&admin(NS), &req, 5)
+                            .await
+                            .unwrap();
+                        session.commit().await.unwrap();
+                    })
+                });
+                Ok(())
+            }),
+            sends: sends.clone(),
+            handler: Arc::new(|_| panic!("must not send on reservation refusal")),
+        };
+
+        conflict(
+            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+            "smoke_failed",
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        let sub_root = store
+            .root_budget(&admin(NS), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sub_root.stopped);
+        assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+        assert_eq!((sub_root.spent_micros, sub_root.reserved_micros), (0, 0));
+    }
+
+    // 5b. Dispatch refused (reserve succeeds, then dispatch group is marked stopped
+    // inside TX 1b so begin_budget_dispatch_typed returns GroupStopped; TX 1b rolls
+    // back and abort_unsent_smoke stops the sub-root with smoke_complete).
+    {
+        let (dir, store) = funded().await;
+        let body = priced("reg-disp-ref", "svc-disp-ref", 1_000_000, 0);
+        let scope = smoke_billing_scope(NS, "admin-1", "svc-disp-ref", "reg-disp-ref").unwrap();
+        sqlx::query(
+            "CREATE TRIGGER stop_smoke_group_after_reserve AFTER INSERT ON root_budget_calls
+             BEGIN
+               UPDATE root_budget_dispatch_groups
+               SET stopped = 1,
+                   stop_reason = 'injected_dispatch_refusal',
+                   stop_committed_at = 5
+               WHERE billing_scope = NEW.billing_scope
+                 AND dispatch_group_id = NEW.dispatch_group_id;
+             END",
+        )
+        .execute(&sql(&dir).await)
+        .await
+        .unwrap();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let transport = StubSmokeTransport {
+            prepare_err: false,
+            sends: sends.clone(),
+            handler: Arc::new(|_| panic!("must not send on dispatch refusal")),
+        };
+
+        conflict(
+            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+            "smoke_failed",
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        let sub_root = store
+            .root_budget(&admin(NS), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sub_root.stopped);
+        assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+        assert_eq!((sub_root.spent_micros, sub_root.reserved_micros), (0, 0));
+    }
+}
+
+/// T6 (Ruling 17): the minimum valid `timeout_ms` (1,000 ms = 1 s) still enforces
+/// the 60-second minimum lease floor on the smoke budget reservation
+/// (`lease_until - now >= 60`).
+#[tokio::test]
+async fn smoke_reservation_enforces_sixty_second_minimum_lease_floor() {
+    let (dir, store) = funded().await;
+    let mut body = priced("reg-lease-1s", "svc-lease-1s", 1_000_000, 0);
+    body["timeout_ms"] = json!(1_000);
+    let transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: Arc::new(AtomicUsize::new(0)),
+        handler: Arc::new(|spec| {
+            SmokeOutcome::Passed(UsageCharge {
+                amount_micros: 10,
+                currency: "USD".into(),
+                pricing_version: spec.pricing_version.clone(),
+                provider_request_id: "prov-lease-1s".into(),
+                usage_record_id: "usage-lease-1s".into(),
+                output_digest: Some(hash(b"ok")),
+            })
+        }),
+    };
+    run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport)
+        .await
+        .unwrap();
+
+    let scope = smoke_billing_scope(NS, "admin-1", "svc-lease-1s", "reg-lease-1s").unwrap();
+    let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+    let call = store
+        .budget_call(&admin(NS), &scope, &call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let reserved_at: i64 = sqlx::query_scalar(
+        "SELECT event_at FROM root_budget_events WHERE billing_scope = ? AND call_id = ? AND event_kind = 'reserved'",
+    )
+    .bind(&scope)
+    .bind(&call_id)
+    .fetch_one(&sql(&dir).await)
+    .await
+    .unwrap();
+    assert!(
+        call.lease_until - reserved_at >= 60,
+        "expected lease_until ({}) - reserved_at ({}) >= 60",
+        call.lease_until,
+        reserved_at
+    );
+}
+
+/// T7 (Ruling 17): `BoundedChatSmokeTransport::prepare` rejects an unparseable
+/// endpoint URL and a credential containing invalid HTTP header bytes; through
+/// `run_remote_smoke_registration`, both abort with zero sends and a stopped sub-root.
+#[tokio::test]
+async fn prepare_rejects_unparseable_endpoint_and_invalid_credential_header_with_zero_sends() {
+    // 7a. Unparseable endpoint URL: direct prepare error + full flow zero sends & sub-root stopped.
+    {
+        let (_dir, store) = funded().await;
+        let body = priced("reg-bad-url", "svc-bad-url", 1_000_000, 0);
+        let mut bad_spec = smoke_request_spec(NS, &accepted(&body)).unwrap();
+        bad_spec.endpoint = "http://[::1".into();
+        let inner = BoundedChatSmokeTransport::with_credential_lookup(|key| {
+            (key == "EXAMPLE_API_KEY").then(|| "valid-token".into())
+        });
+        assert!(matches!(inner.prepare(&bad_spec), Err(Error::Forbidden)));
+
+        let sends = Arc::new(AtomicUsize::new(0));
+        let transport = RewriteEndpointSmokeTransport {
+            endpoint: "http://[::1".into(),
+            inner,
+            sends: sends.clone(),
+        };
+        conflict(
+            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+            "smoke_failed",
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        let scope = smoke_billing_scope(NS, "admin-1", "svc-bad-url", "reg-bad-url").unwrap();
+        let sub_root = store
+            .root_budget(&admin(NS), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sub_root.stopped);
+        assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+        let mut session = store.session().await.unwrap();
+        session
+            .check_service_admissible(&admin(NS), "svc-bad-url")
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    // 7b. Invalid HTTP header byte in credential: direct prepare error + full flow zero sends & sub-root stopped.
+    for (tag, bad_cred) in [("crlf", "tok\r\nInjected: 1"), ("del", "tok\x7fbad")] {
+        let (_dir, store) = funded().await;
+        let req_key = format!("reg-bad-hdr-{tag}");
+        let svc_id = format!("svc-bad-hdr-{tag}");
+        let body = priced(&req_key, &svc_id, 1_000_000, 0);
+        let spec = smoke_request_spec(NS, &accepted(&body)).unwrap();
+        let cred = bad_cred.to_owned();
+        let transport =
+            BoundedChatSmokeTransport::with_credential_lookup(move |_| Some(cred.clone()));
+        assert!(
+            matches!(transport.prepare(&spec), Err(Error::Forbidden)),
+            "{tag}"
+        );
+
+        conflict(
+            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+            "smoke_failed",
+        );
+        let scope = smoke_billing_scope(NS, "admin-1", &svc_id, &req_key).unwrap();
+        let sub_root = store
+            .root_budget(&admin(NS), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sub_root.stopped, "{tag}");
+        assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+        let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+        assert!(
+            store
+                .budget_call(&admin(NS), &scope, &call_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "{tag}: prepare refusal must not reserve any call"
+        );
+        let mut session = store.session().await.unwrap();
+        session
+            .check_service_admissible(&admin(NS), &svc_id)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+}
