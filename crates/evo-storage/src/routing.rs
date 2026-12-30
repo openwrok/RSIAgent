@@ -103,6 +103,13 @@ pub struct RoutingBinding {
     pub services: BTreeMap<String, ServiceRegistration>,
 }
 
+/// A stored policy with every service it references.
+#[derive(Debug, Clone)]
+pub struct RoutedPolicy {
+    pub policy: RoutingPolicy,
+    pub services: BTreeMap<String, ServiceRegistration>,
+}
+
 /// The stored fields that binding and reading judge.
 #[derive(Debug, Clone, Deserialize)]
 pub struct StoredRegistration {
@@ -277,6 +284,26 @@ async fn load_policy(
     Ok(Some(policy))
 }
 
+/// `Internal` if the policy references a service that is not registered.
+async fn load_routed_policy(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    policy_digest: &str,
+) -> Result<Option<RoutedPolicy>> {
+    let Some(policy) = load_policy(tx, namespace, policy_digest).await? else {
+        return Ok(None);
+    };
+    let services = load_services(tx, namespace, &policy).await?;
+    if services.len() != policy.service_ids().len() {
+        return Err(Error::Internal);
+    }
+    let services = services
+        .into_iter()
+        .map(|(id, service)| (id, service.record))
+        .collect();
+    Ok(Some(RoutedPolicy { policy, services }))
+}
+
 async fn count(
     tx: &mut Transaction<'_, Sqlite>,
     query: &'static str,
@@ -438,24 +465,28 @@ impl Session {
             return Ok(None);
         };
         let policy_digest: String = row.try_get("policy_digest").map_err(internal)?;
-        let policy = load_policy(&mut self.tx, namespace, &policy_digest)
-            .await?
-            .ok_or(Error::Internal)?;
-        let services = load_services(&mut self.tx, namespace, &policy).await?;
-        if services.len() != policy.service_ids().len() {
-            return Err(Error::Internal);
-        }
+        let RoutedPolicy { policy, services } =
+            load_routed_policy(&mut self.tx, namespace, &policy_digest)
+                .await?
+                .ok_or(Error::Internal)?;
         Ok(Some(RoutingBinding {
             binding_seq: row.try_get("binding_seq").map_err(internal)?,
             bound_by: row.try_get("bound_by").map_err(internal)?,
             bound_at_ms: row.try_get("bound_at_ms").map_err(internal)?,
-            services: services
-                .into_iter()
-                .map(|(id, service)| (id, service.record))
-                .collect(),
+            services,
             policy_digest,
             policy,
         }))
+    }
+
+    /// A stored policy of the caller's namespace with its registrations, bound
+    /// now or earlier. Retired services stay listed.
+    pub async fn routing_policy_with_services(
+        &mut self,
+        ctx: &Context,
+        policy_digest: &str,
+    ) -> Result<Option<RoutedPolicy>> {
+        load_routed_policy(&mut self.tx, ctx.namespace(), policy_digest).await
     }
 
     /// A stored policy of the caller's namespace.
