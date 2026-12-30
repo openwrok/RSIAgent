@@ -11,6 +11,8 @@ pub mod replay;
 pub mod revocation;
 pub mod routing;
 pub mod typed_budget;
+pub mod upgrade_scan;
+pub mod upgrade_snapshot;
 pub mod views;
 pub use sqlx;
 
@@ -603,6 +605,22 @@ pub enum ManagementResultV2 {
     Seed(ManagementSeedResultV2),
     Revocation(ManagementRevocationResultV2),
     ProbeCompose(ManagementProbeComposeResultV2),
+    HostSurface(ManagementHostSurfaceResultV2),
+}
+
+/// Closed management result of `host_surface.register` (plan2:D-57,
+/// plan2:AM-41, plan2:H2-10). Carries only committed identifiers and the
+/// manifest digest — never raw source declarations or certification payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementHostSurfaceResultV2 {
+    HostSurfaceRegistered {
+        surface_id: String,
+        host: String,
+        host_version: String,
+        manifest_digest: String,
+        certification_id: Option<String>,
+    },
 }
 
 /// Closed management results of `development.probe_compose.{enable,disable}`
@@ -1576,6 +1594,34 @@ fn probe_compose_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     }
 }
 
+fn host_surface_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    let valid_token = |value: &str, max: usize| {
+        let trimmed = value.trim();
+        !trimmed.is_empty() && trimmed.len() <= max && !trimmed.contains('\0')
+    };
+    match job.result.as_ref() {
+        Some(ManagementResultV2::HostSurface(
+            ManagementHostSurfaceResultV2::HostSurfaceRegistered {
+                surface_id,
+                host,
+                host_version,
+                manifest_digest,
+                certification_id,
+            },
+        )) => {
+            job.operation == "host_surface.register"
+                && valid_token(surface_id, 256)
+                && valid_token(host, 128)
+                && valid_token(host_version, 128)
+                && storage_sha256_is_valid(manifest_digest)
+                && certification_id
+                    .as_deref()
+                    .is_none_or(|value| valid_token(value, 256))
+        }
+        _ => true,
+    }
+}
+
 fn storage_sha256_is_valid(value: &str) -> bool {
     value.len() == 64
         && value
@@ -1687,6 +1733,7 @@ fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
                 || !budget_result_binding_is_valid(&job)
                 || !revocation_result_binding_is_valid(&job)
                 || !probe_compose_result_binding_is_valid(&job)
+                || !host_surface_result_binding_is_valid(&job)
             {
                 return Err(invalid_shape());
             }
@@ -3739,6 +3786,167 @@ pub(crate) async fn upstream_rows_in_tx(
     Ok(Some(nodes))
 }
 
+/// Digest stored in a level-0 revoke watermark row (`seq = 0`, 64 ASCII `'0'`
+/// characters; plan2:D-119, plan2:A1-21).
+pub const ZERO_WATERMARK_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Insert a level-0 revoke watermark row (`seq = 0`, digest = 64 `'0'`s) if
+/// absent (`plan2:D-119`, `plan2:A1-21`). Returns `true` if a row was inserted.
+/// Shared by write-path initialization and offline pre-upgrade backfill
+/// (`rsia upgrade-snapshot`).
+///
+/// # Caller preconditions
+///
+/// This helper performs only `INSERT OR IGNORE` and does **not** check prior
+/// revocation history. Before backfilling an existing namespace that already
+/// holds persisted state without a `revoke_watermark` row, the caller **must**
+/// verify that all three of the following are absent for that namespace
+/// (failing closed if any exist):
+///
+/// 1. Tombstone objects (`objects` rows with `kind = 'tombstone'`).
+/// 2. Cleanup-table rows (`revoke_cleanup_jobs`, `revoke_cleanup_frontier`,
+///    and `revoke_cleanup_events`).
+/// 3. Management/revocation jobs (`objects` rows with `kind = 'job'`, such as
+///    `source.revoke` or `cleanup.continue` jobs).
+pub async fn insert_level0_revoke_watermark(
+    conn: &mut sqlx::SqliteConnection,
+    namespace: &str,
+) -> Result<bool> {
+    let res =
+        sqlx::query("INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES(?,0,?)")
+            .bind(namespace)
+            .bind(ZERO_WATERMARK_DIGEST)
+            .execute(conn)
+            .await
+            .map_err(internal)?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Ensure `namespace` has a `revoke_watermark` row before a real write in the
+/// same write transaction (`plan2:D-119`, `plan2:A1-21`).
+///
+/// - Refuses immediately (never silently returning `Ok(())` or auto-committing)
+///   if `conn` is not inside an active writable transaction (including outside
+///   any transaction, under `PRAGMA query_only = ON`, or on a read-only
+///   connection).
+/// - If a watermark row already exists: returns `Ok(())`.
+/// - If absent and `namespace` has no state in `objects`, `audit`, or
+///   `root_budget_namespaces`: inserts the level-0 row via
+///   [`insert_level0_revoke_watermark`] and returns `Ok(())`.
+/// - If absent while `namespace` already has state in any of those three
+///   tables: refuses with `Error::Conflict("missing source revoke watermark")`
+///   without inserting a row.
+pub async fn ensure_level0_revoke_watermark_for_write(
+    conn: &mut sqlx::SqliteConnection,
+    namespace: &str,
+) -> Result<()> {
+    // Reject autocommit connections (must already be inside an active
+    // transaction; works for both `sqlx::Transaction` and raw `BEGIN`).
+    match sqlx::query("BEGIN").execute(&mut *conn).await {
+        Ok(_) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(Error::Conflict(
+                "level-0 revoke watermark write requires an active write transaction".into(),
+            ));
+        }
+        Err(error) if error.to_string().contains("within a transaction") => {}
+        Err(error) => return Err(internal(error)),
+    }
+    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(internal)?;
+    if query_only != 0 {
+        return Err(Error::Conflict(
+            "level-0 revoke watermark write requires a writable transaction".into(),
+        ));
+    }
+    // Verify write capability (and upgrade a deferred transaction) before any
+    // early-return `SELECT`, so read-only connections fail instead of silently
+    // succeeding when a watermark row already exists.
+    sqlx::query("UPDATE revoke_watermark SET seq = seq WHERE 0")
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM revoke_watermark WHERE namespace=?")
+            .bind(namespace)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    let has_state: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE namespace=?1)
+             OR EXISTS(SELECT 1 FROM audit WHERE namespace=?1)
+             OR EXISTS(SELECT 1 FROM root_budget_namespaces WHERE namespace=?1)",
+    )
+    .bind(namespace)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(internal)?;
+    if has_state != 0 {
+        return Err(Error::Conflict("missing source revoke watermark".into()));
+    }
+    let _ = insert_level0_revoke_watermark(conn, namespace).await?;
+    Ok(())
+}
+
+/// Pre-migration invariant check (`plan2:D-119`, `plan2:A1-21`): every
+/// namespace with state in `objects`, `audit`, or `root_budget_namespaces`
+/// must already have a `revoke_watermark` row before migrations or writes run.
+/// Fresh empty databases and databases whose namespaces have no state pass.
+async fn check_pre_migration_watermarks(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master
+         WHERE type='table'
+           AND name IN ('objects','audit','root_budget_namespaces','revoke_watermark')",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal)?;
+    let mut state_namespaces = std::collections::BTreeSet::<String>::new();
+    for table in ["objects", "audit", "root_budget_namespaces"] {
+        if tables.iter().any(|t| t == table) {
+            // Audited: `table` is from the fixed literal slice above.
+            let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT DISTINCT namespace FROM {table}"
+            )))
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(internal)?;
+            state_namespaces.extend(rows);
+        }
+    }
+    if state_namespaces.is_empty() {
+        return Ok(());
+    }
+    let mut watermarked = std::collections::BTreeSet::<String>::new();
+    if tables.iter().any(|t| t == "revoke_watermark") {
+        let rows: Vec<String> = sqlx::query_scalar("SELECT namespace FROM revoke_watermark")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(internal)?;
+        watermarked.extend(rows);
+    }
+    let missing: Vec<&str> = state_namespaces
+        .difference(&watermarked)
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::Conflict(format!(
+            "missing source revoke watermark before migration for namespace(s): {}; \
+             if the trusted database has not yet backfilled level-0 rows, run `rsia upgrade-snapshot` before upgrading; \
+             if the trusted database already backfilled level-0 rows, such an older backup cannot be restored — \
+             use the snapshot produced by `rsia upgrade-snapshot` instead",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let clock = Clock::process();
@@ -3781,20 +3989,24 @@ impl Store {
     /// the connect options.
     async fn prepare_open(path: &Path, clock: &Clock) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
-        // V110.d: an existing database is held against the clock before
+        // V110.d & plan2:D-119: an existing database is checked against the
+        // clock floor and the revoke_watermark invariant read-only before
         // mkdir, staging cleanup or migration may write anything.
         if path.try_exists().map_err(internal)? {
             let mut conn = SqliteConnectOptions::new()
                 .filename(path)
                 .read_only(true)
+                .immutable(crate::lifecycle::is_unopened_wal_database(path))
                 .connect()
                 .await
                 .map_err(internal)?;
             let floor = occurrence::occurrence_floor_millis(&mut conn).await;
+            let watermark_check = check_pre_migration_watermarks(&mut conn).await;
             sqlx::Connection::close(conn).await.map_err(internal)?;
             if let Some(floor) = floor? {
                 clock.admit_floor(floor)?;
             }
+            watermark_check?;
         }
         if !root.try_exists().map_err(internal)? {
             let mut directory = std::fs::DirBuilder::new();
@@ -5571,6 +5783,84 @@ impl Session {
             .collect()
     }
 
+    /// Reads all live artifacts in `ctx.namespace()` whose physical `id` starts
+    /// with `prefix`, paginated in ascending `id` order without truncation
+    /// (plan2:D-57, plan2:AM-41).
+    pub async fn artifacts_with_id_prefix(
+        &mut self,
+        ctx: &Context,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>> {
+        if prefix.is_empty() || !prefix.is_ascii() {
+            return Err(Error::Invalid("invalid artifact id prefix".into()));
+        }
+        let mut upper = prefix.as_bytes().to_vec();
+        let last = upper
+            .last_mut()
+            .filter(|byte| **byte < 0x7f)
+            .ok_or_else(|| Error::Invalid("invalid artifact id prefix".into()))?;
+        *last += 1;
+        let upper = String::from_utf8(upper).map_err(|_| Error::Internal)?;
+        let mut rows = Vec::new();
+        let mut after_id: Option<String> = None;
+        loop {
+            let page: Vec<(String, String)> = match after_id.as_deref() {
+                None => sqlx::query_as(
+                    "SELECT id, body FROM objects
+                     WHERE namespace=? AND kind='artifact'
+                       AND id >= ? AND id < ?
+                     ORDER BY id LIMIT 256",
+                )
+                .bind(ctx.namespace())
+                .bind(prefix)
+                .bind(&upper)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+                Some(cursor) => sqlx::query_as(
+                    "SELECT id, body FROM objects
+                     WHERE namespace=? AND kind='artifact'
+                       AND id > ? AND id < ?
+                     ORDER BY id LIMIT 256",
+                )
+                .bind(ctx.namespace())
+                .bind(cursor)
+                .bind(&upper)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            };
+            if page.is_empty() {
+                break;
+            }
+            after_id = page.last().map(|(id, _)| id.clone());
+            rows.extend(page);
+        }
+        debug_assert!(rows.iter().all(|(id, _)| id.starts_with(prefix)));
+        Ok(rows)
+    }
+
+    /// Counts persisted artifacts across all namespaces in this instance whose
+    /// JSON body carries `$.schema == schema` (plan2:AM-07, plan2:AM-41).
+    pub async fn count_artifacts_by_schema_field_instance(
+        &mut self,
+        ctx: &Context,
+        schema: &str,
+    ) -> Result<u64> {
+        ctx.require(&[Role::Admin])?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects
+             WHERE kind = 'artifact'
+               AND json_valid(body)
+               AND json_extract(body, '$.schema') = ?",
+        )
+        .bind(schema)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(count.max(0) as u64)
+    }
+
     /// Returns the most recent terminal `Succeeded` management job for
     /// `development.probe_compose.{enable,disable}` in `ctx.namespace()`,
     /// ordered strictly by the monotonic persisted `audit.seq` of its
@@ -5798,6 +6088,7 @@ impl Session {
                     .await?;
             }
         }
+        ensure_level0_revoke_watermark_for_write(&mut self.tx, ctx.namespace()).await?;
         let changed = sqlx::query(
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,?,?,?)
              ON CONFLICT(namespace,kind,id) DO UPDATE SET owner=excluded.owner,
@@ -6037,6 +6328,7 @@ impl Session {
         let prev = prev.unwrap_or_default();
         let payload=json!({"actor":ctx.actor(),"role":ctx.role(),"operation":operation,"entity":entity,"timestamp":timestamp}).to_string();
         let digest = hash(format!("{prev}\n{payload}").as_bytes());
+        ensure_level0_revoke_watermark_for_write(&mut self.tx, ctx.namespace()).await?;
         let inserted = sqlx::query(
             "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES(?,?,?,?)",
         )
@@ -11473,5 +11765,136 @@ mod q03_publication_tests {
         let derived: Value = next.need(&admin, "artifact", "derived").await.unwrap();
         assert_eq!(derived["created_at"], valid_now);
         next.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_surface_prefix_schema_count_and_result_binding_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("host-cert.sqlite3"))
+            .await
+            .unwrap();
+        let admin_a = Context::new("ns-a", "admin", Role::Admin).unwrap();
+        let admin_b = Context::new("ns-b", "admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        session
+            .put(
+                &admin_a,
+                "artifact",
+                "hostcert-claude-code-2.1-1",
+                admin_a.actor(),
+                &json!({"schema": "rsia.host_certification.v1", "id": "hostcert-claude-code-2.1-1"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &admin_a,
+                "artifact",
+                "hostcert-claude-code-2.2-1",
+                admin_a.actor(),
+                &json!({"schema": "rsia.host_certification.v1", "id": "hostcert-claude-code-2.2-1"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &admin_b,
+                "artifact",
+                "hostcert-claude-code-2.1-1",
+                admin_b.actor(),
+                &json!({"schema": "rsia.host_certification.v1", "id": "hostcert-claude-code-2.1-1"}),
+            )
+            .await
+            .unwrap();
+        session
+            .audit(&admin_a, "host_surface.register", "surf-1")
+            .await
+            .unwrap();
+        session
+            .audit(&admin_a, "host_surface.register", "surf-2")
+            .await
+            .unwrap();
+        session
+            .audit(&admin_a, "host_surface.register", "surf-1")
+            .await
+            .unwrap();
+        let matched = session
+            .artifacts_with_id_prefix(&admin_a, "hostcert-claude-code-2.1-")
+            .await
+            .unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].0, "hostcert-claude-code-2.1-1");
+        let total = session
+            .count_artifacts_by_schema_field_instance(&admin_a, "rsia.host_certification.v1")
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        let seqs = session
+            .host_surface_register_first_seqs(&admin_a)
+            .await
+            .unwrap();
+        assert!(seqs["surf-1"] < seqs["surf-2"]);
+        for idx in 1..=1_005usize {
+            let id = format!("hostcert-page-1.0-{idx:04}");
+            session
+                .put(
+                    &admin_a,
+                    "artifact",
+                    &id,
+                    admin_a.actor(),
+                    &json!({"schema": "rsia.host_certification.v1", "id": id}),
+                )
+                .await
+                .unwrap();
+        }
+        let paged = session
+            .artifacts_with_id_prefix(&admin_a, "hostcert-page-1.0-")
+            .await
+            .unwrap();
+        assert_eq!(paged.len(), 1_005);
+        assert_eq!(paged[0].0, "hostcert-page-1.0-0001");
+        assert_eq!(paged[1_004].0, "hostcert-page-1.0-1005");
+        session.commit().await.unwrap();
+
+        let job = ManagementJobV2 {
+            id: "management-job-host-surface".into(),
+            schema_version: MANAGEMENT_JOB_V2_SCHEMA.into(),
+            operation: "host_surface.register".into(),
+            request_key: "req-1".into(),
+            payload_digest: "a".repeat(64),
+            owner_actor: "admin".into(),
+            owner_role: Role::Admin,
+            private_input_ref: "management-input-host-surface".into(),
+            state: ManagementJobState::Succeeded,
+            step: "host_surface_registered".into(),
+            created_at: 1,
+            finished_at: Some(2),
+            generation: 1,
+            lease_token: None,
+            lease_until: 0,
+            cancel_requested: false,
+            cancel_arrival: None,
+            result: Some(ManagementResultV2::HostSurface(
+                ManagementHostSurfaceResultV2::HostSurfaceRegistered {
+                    surface_id: "surf-1".into(),
+                    host: "claude-code".into(),
+                    host_version: "2.1.3".into(),
+                    manifest_digest: "b".repeat(64),
+                    certification_id: Some("hostcert-claude-code-2.1-1".into()),
+                },
+            )),
+            error_code: None,
+            pending_terminal_state: None,
+            diagnostics: Vec::new(),
+            optimization: None,
+            backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
+        };
+        assert!(host_surface_result_binding_is_valid(&job));
+        let mut wrong_op = job.clone();
+        wrong_op.operation = "service.register".into();
+        assert!(!host_surface_result_binding_is_valid(&wrong_op));
     }
 }

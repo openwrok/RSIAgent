@@ -25,7 +25,9 @@ async fn cpp_a_source_revoke_commits_the_revocation_and_names_its_cleanup() {
     let fixture = Fixture::new().await;
     fixture.run("cpp-a-source").await;
     let before = fixture.snapshot();
-    assert_eq!(before["watermark"], json!([]));
+    // plan2:D-119: the first real write (`fixture.run`) initializes the level-0
+    // revoke watermark row; `source.revoke` then advances it from 0 to 1.
+    assert_eq!(before["watermark"], json!([[0]]));
     let status = fixture
         .run_job(
             "source.revoke",

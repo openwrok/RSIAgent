@@ -453,12 +453,13 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         bound_context: Any,
         *,
         margin_bytes: int = 0,
+        profile_max_output_tokens: int = 1_000,
     ) -> Any:
         cfg = self.mp.MeteringProxyConfig(
             model_endpoint=f"{upstream.base_url}/v1/messages",
             network_allowlist=(f"127.0.0.1:{upstream.port}",),
             prices=self.prices,
-            profile_max_output_tokens=1_000,
+            profile_max_output_tokens=profile_max_output_tokens,
             bound_context=bound_context,
             dispatch_gate=ledger,
             expected_model_version="syn-model-v1",
@@ -489,8 +490,12 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         )
         ctx_a = _arm_ctx(self.mp, cluster_id="c-a", part="main", c_cap_usd_micros=10_000)
         ctx_b = _arm_ctx(self.mp, cluster_id="c-b", part="main", c_cap_usd_micros=10_000)
-        proxy_a = self._start_proxy(up, ledger, ctx_a, margin_bytes=100)
-        proxy_b = self._start_proxy(up, ledger, ctx_b, margin_bytes=100)
+        proxy_a = self._start_proxy(
+            up, ledger, ctx_a, margin_bytes=100, profile_max_output_tokens=2_000
+        )
+        proxy_b = self._start_proxy(
+            up, ledger, ctx_b, margin_bytes=100, profile_max_output_tokens=2_000
+        )
 
         body = b'{"model":"syn-model-v1","max_tokens":2000}'
         self.assertEqual(self._post(proxy_a, body)[0], 200)
@@ -567,7 +572,9 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
             )
         )
         smoke_ctx = _cu_ctx(self.mp, budget_line="B-01", kind="smoke", name="s1", part="smoke")
-        p_smoke = self._start_proxy(up, smoke_ledger, smoke_ctx, margin_bytes=0)
+        p_smoke = self._start_proxy(
+            up, smoke_ledger, smoke_ctx, margin_bytes=0, profile_max_output_tokens=600_000
+        )
         s_over, b_over = self._post(p_smoke, b'{"model":"syn-model-v1","max_tokens":500001}')
         self.assertEqual(s_over, 429)
         self.assertEqual(b_over["error"], "smoke_per_call_ceiling")
@@ -591,8 +598,12 @@ class HardStopProxyIntegrationTests(unittest.TestCase):
         gt2 = _cu_ctx(
             self.mp, budget_line="B-05", registration_id=None, kind="golden_trace", name="gt-2", part=None
         )
-        p_gt1 = self._start_proxy(up, b05_ledger, gt1, margin_bytes=0)
-        p_gt2 = self._start_proxy(up, b05_ledger, gt2, margin_bytes=0)
+        p_gt1 = self._start_proxy(
+            up, b05_ledger, gt1, margin_bytes=0, profile_max_output_tokens=100_000
+        )
+        p_gt2 = self._start_proxy(
+            up, b05_ledger, gt2, margin_bytes=0, profile_max_output_tokens=100_000
+        )
         self.assertEqual(self._post(p_gt1, b'{"model":"syn-model-v1","max_tokens":10}')[0], 200)
         s_gt_over, b_gt_over = self._post(p_gt1, b'{"model":"syn-model-v1","max_tokens":50001}')
         self.assertEqual(s_gt_over, 429)
