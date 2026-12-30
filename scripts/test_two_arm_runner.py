@@ -2970,6 +2970,46 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
                     HardStopDispatchLedger(), repo_root=repo, expected_main_commit=main_sha
                 )
 
+    def test_pre_forward_decision_accepts_reloaded_sibling_and_rejects_spoofed_class(
+        self,
+    ) -> None:
+        """Reloaded sibling metering_proxy.py PreForwardDecision is accepted; spoofed class is rejected."""
+        mdv = self.runner.main_dispatch_verify_mod
+        mp = self.runner.metering_proxy
+        pkg_mp = importlib.import_module("eval.runner.metering_proxy")
+        allowed_classes = mp._pre_forward_decision_classes()
+        self.assertIsInstance(mp.PreForwardDecision(allowed=True), allowed_classes)
+        self.assertIsInstance(pkg_mp.PreForwardDecision(allowed=True), allowed_classes)
+
+        # Spoofed class with identical name defined outside metering_proxy.py MUST be rejected.
+        class PreForwardDecision:
+            allowed = True
+            http_status = 200
+            reason = ""
+            layers_hit = ()
+
+        self.assertNotIsInstance(PreForwardDecision(), allowed_classes)
+
+        # Even if sys.modules["rsia_metering_proxy"] is reloaded to a fresh module object,
+        # _active_metering_proxy() resolves to that fresh sibling copy (and ignores unrelated fakes).
+        prev = sys.modules.get("rsia_metering_proxy")
+        try:
+            sys.modules["rsia_metering_proxy"] = pkg_mp
+            self.assertIs(mdv._active_metering_proxy(), pkg_mp)
+            self.assertIsInstance(
+                mdv._active_metering_proxy().PreForwardDecision(allowed=False, http_status=403, reason="x"),
+                pkg_mp._pre_forward_decision_classes(),
+            )
+            fake_mod = type(sys)("rsia_metering_proxy")
+            fake_mod.__file__ = "/tmp/not_metering_proxy.py"
+            sys.modules["rsia_metering_proxy"] = fake_mod
+            self.assertIs(mdv._active_metering_proxy(), mdv.metering_proxy)
+        finally:
+            if prev is not None:
+                sys.modules["rsia_metering_proxy"] = prev
+            else:
+                sys.modules.pop("rsia_metering_proxy", None)
+
 
 if __name__ == "__main__":
     unittest.main()
