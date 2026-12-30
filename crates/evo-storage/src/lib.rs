@@ -605,7 +605,19 @@ pub enum ManagementResultV2 {
     Seed(ManagementSeedResultV2),
     Revocation(ManagementRevocationResultV2),
     ProbeCompose(ManagementProbeComposeResultV2),
+    DevelopmentControl(ManagementDevelopmentControlResultV2),
     HostSurface(ManagementHostSurfaceResultV2),
+}
+
+/// Closed management result of `development.control.register` (plan2:D-58,
+/// plan2:D-123). Stored inside `rsia.management_job.v2`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementDevelopmentControlResultV2 {
+    DevelopmentControlRegistered {
+        control_id: String,
+        control_digest: String,
+    },
 }
 
 /// Closed management result of `host_surface.register` (plan2:D-57,
@@ -1594,6 +1606,23 @@ fn probe_compose_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     }
 }
 
+fn development_control_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    match job.result.as_ref() {
+        Some(ManagementResultV2::DevelopmentControl(
+            ManagementDevelopmentControlResultV2::DevelopmentControlRegistered {
+                control_id,
+                control_digest,
+            },
+        )) => {
+            job.operation == "development.control.register"
+                && job.state == ManagementJobState::Succeeded
+                && evo_core::identifier(control_id).is_ok()
+                && storage_sha256_is_valid(control_digest)
+        }
+        _ => true,
+    }
+}
+
 fn host_surface_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     let valid_token = |value: &str, max: usize| {
         let trimmed = value.trim();
@@ -1733,6 +1762,7 @@ fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
                 || !budget_result_binding_is_valid(&job)
                 || !revocation_result_binding_is_valid(&job)
                 || !probe_compose_result_binding_is_valid(&job)
+                || !development_control_result_binding_is_valid(&job)
                 || !host_surface_result_binding_is_valid(&job)
             {
                 return Err(invalid_shape());
@@ -5781,6 +5811,34 @@ impl Session {
         rows.into_iter()
             .map(|(id, body)| Ok((id, crate::lifecycle::parse_strict_json(&body)?)))
             .collect()
+    }
+
+    /// Counts `rsia.registered_formal_host.v1/v2/v3` objects across all
+    /// namespaces, including rows replaced by `rsia.redacted.v1` whose
+    /// `original_schema` names one of those three schemas (plan2:D-122).
+    pub async fn count_formal_host_registrations_instance(&mut self) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects
+             WHERE json_valid(body) AND (
+                 json_extract(body, '$.schema_version') IN (
+                     'rsia.registered_formal_host.v1',
+                     'rsia.registered_formal_host.v2',
+                     'rsia.registered_formal_host.v3'
+                 )
+                 OR (
+                     json_extract(body, '$.schema_version') = 'rsia.redacted.v1'
+                     AND json_extract(body, '$.original_schema') IN (
+                         'rsia.registered_formal_host.v1',
+                         'rsia.registered_formal_host.v2',
+                         'rsia.registered_formal_host.v3'
+                     )
+                 )
+             )",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        u64::try_from(count).map_err(|_| Error::Internal)
     }
 
     /// Reads all live artifacts in `ctx.namespace()` whose physical `id` starts
@@ -11765,6 +11823,145 @@ mod q03_publication_tests {
         let derived: Value = next.need(&admin, "artifact", "derived").await.unwrap();
         assert_eq!(derived["created_at"], valid_now);
         next.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn development_control_result_validation_and_formal_host_instance_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("dev-ctl.sqlite3"))
+            .await
+            .unwrap();
+        let ns_a = Context::new("ns-a", "admin", Role::Admin).unwrap();
+        let ns_b = Context::new("ns-b", "admin", Role::Admin).unwrap();
+
+        let digest = "a".repeat(64);
+        let base_job = |operation: &str, state: ManagementJobState, control_id: &str, d: &str| {
+            json!({
+                "id": "management-job-000000000000000000000001",
+                "schema_version": MANAGEMENT_JOB_V2_SCHEMA,
+                "operation": operation,
+                "request_key": "rk-1",
+                "payload_digest": "b".repeat(64),
+                "owner_actor": "admin",
+                "owner_role": "admin",
+                "state": state,
+                "step": "development_control_registered",
+                "private_input_ref": "management-input-000000000000000000000001",
+                "result": {
+                    "result": "development_control_registered",
+                    "control_id": control_id,
+                    "control_digest": d
+                },
+                "error_code": null,
+                "cancel_requested": false,
+                "lease_token": null,
+                "lease_until": 0,
+                "generation": 1,
+                "diagnostics": [],
+                "created_at": 1,
+                "finished_at": 2
+            })
+        };
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                &digest
+            ))
+            .is_ok()
+        );
+        // Wrong operation, non-succeeded state, invalid id, invalid digest must fail.
+        assert!(
+            management_job_from_value(base_job(
+                "optimization.step",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Failed,
+                "ctrl-1",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "bad id!",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                "not-a-sha256"
+            ))
+            .is_err()
+        );
+
+        let mut s = store.session().await.unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            0
+        );
+        s.put(
+            &ns_b,
+            "artifact",
+            "host-v1",
+            ns_b.actor(),
+            &json!({"schema_version": "rsia.registered_formal_host.v1", "id": "host-v1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            1
+        );
+        s.put(
+            &ns_a,
+            "artifact",
+            "host-v3-redacted",
+            ns_a.actor(),
+            &json!({
+                "schema_version": "rsia.redacted.v1",
+                "original_schema": "rsia.registered_formal_host.v3",
+                "id": "host-v3-redacted"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            2
+        );
+        s.put(
+            &ns_a,
+            "artifact",
+            "unrelated-redacted",
+            ns_a.actor(),
+            &json!({
+                "schema_version": "rsia.redacted.v1",
+                "original_schema": "rsia.other.v1",
+                "id": "unrelated-redacted"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            2
+        );
+        s.commit().await.unwrap();
     }
 
     #[tokio::test]
