@@ -4287,7 +4287,8 @@ async fn cleanup_node_content(
             "artifact",
             "rsia.monitoring.consolidation_scope.v1"
             | "rsia.monitoring.consolidation_run.v1"
-            | "rsia.monitoring.environment_drift.v1",
+            | "rsia.monitoring.environment_drift.v1"
+            | "rsia.finding_ack.v1",
             _,
         ) => true,
         // E12 curriculum facts that are control registration, scheduling or quota:
@@ -4366,8 +4367,16 @@ async fn cleanup_node_content(
                 value["original_schema"].as_str(),
                 Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
             ) {
+                crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id)
+                    .await?;
                 let digest = value["metadata"]["bundle_digest"].as_str();
                 Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+            } else if value["original_schema"].as_str() == Some("rsia.typed_artifact_envelope.v1")
+                && value["metadata"]["record_kind"].as_str() == Some("formal_evaluation_v2")
+                && let Some(report_id) = value["metadata"]["report_id"].as_str()
+            {
+                crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), report_id)
+                    .await?;
             }
             return Ok(());
         }
@@ -4524,6 +4533,12 @@ async fn cleanup_node_content(
             json!({"kind":node.kind}),
         )
         .await?;
+        if schema == "rsia.typed_artifact_envelope.v1"
+            && let Some(report_id) = crate::projection::report_id_from_envelope(record_kind, &value)
+        {
+            crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id)
+                .await?;
+        }
         return Ok(());
     }
     let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
@@ -4555,6 +4570,7 @@ async fn cleanup_node_content(
         schema,
         "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
     ) {
+        crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
         let digest = value["bundle_digest"].as_str();
         Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
     }
@@ -6647,7 +6663,13 @@ async fn redact_formal_judgment_derived(
         now,
         json!({"known_inner_schema":"rsia.formal_judgment.v1","historical_facts_preserved":true}),
     )
-    .await
+    .await?;
+    if let Some(report_id) =
+        crate::projection::report_id_from_envelope("formal_evaluation_v2", value)
+    {
+        crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id).await?;
+    }
+    Ok(())
 }
 
 // AG163 R6: mirror only the existing Serde shapes of the two optional Common

@@ -636,11 +636,11 @@ occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.finding_ack.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "finding_acks"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.formal_principal_set_observation.v2"
