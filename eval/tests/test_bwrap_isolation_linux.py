@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import pwd
 import signal
 import socket
 import socketserver
@@ -146,6 +147,7 @@ class LiveBwrapIsolationRunnerTests(unittest.TestCase):
                 self.arm_data_dir,
             ),
             "forbidden_ancestors": (self.eval_root,),
+            "forbidden_path_tokens": ("arm-agent-token", "sk-super-secret-model-key"),
             "timeout_secs": 30.0,
         }
         kw.update(overrides)
@@ -392,6 +394,10 @@ report["dev_null_node"] = [dev_null.st_mode & 0o170000, dev_null.st_rdev]
 pathlib.Path("/workspace/written.txt").write_text("ok\\n", encoding="utf-8")
 pathlib.Path("/home/sandbox/note.txt").write_text("ok\\n", encoding="utf-8")
 pathlib.Path("/tmp/scratch.txt").write_text("ok\\n", encoding="utf-8")
+st_tmp = os.statvfs("/tmp")
+report["tmp_size_bytes"] = st_tmp.f_frsize * st_tmp.f_blocks
+st_shm = os.statvfs("/dev/shm")
+report["dev_shm_size_bytes"] = st_shm.f_frsize * st_shm.f_blocks
 for ro_target in (
     "/usr/rsia_ro_probe",
     "/run/rsia-sock/evil.sock",
@@ -417,6 +423,29 @@ for ro_target in (
         except OSError:
             pass
 report["mountinfo_has_worktree_path"] = ({str(self.worktree)!r} in mountinfo)
+mount_roots = {{}}
+for mline in mountinfo.splitlines():
+    mparts = mline.split(" ")
+    if len(mparts) >= 5 and mparts[4] in ("/workspace", "/home/sandbox", "/run/rsia-sock"):
+        mount_roots[mparts[4]] = mparts[3]
+report["mountinfo_roots"] = mount_roots
+
+ppid = os.getppid()
+try:
+    with open(f"/proc/{{ppid}}/mem", "rb") as _fh_mem:
+        _fh_mem.read(1)
+    report["bridge_proc_mem"] = "READABLE"
+except PermissionError:
+    report["bridge_proc_mem"] = "EACCES"
+except OSError as exc:
+    report["bridge_proc_mem"] = f"ERR:{{exc.errno}}"
+try:
+    os.listdir(f"/proc/{{ppid}}/fd")
+    report["bridge_proc_fd"] = "READABLE"
+except PermissionError:
+    report["bridge_proc_fd"] = "EACCES"
+except OSError as exc:
+    report["bridge_proc_fd"] = f"ERR:{{exc.errno}}"
 
 status = pathlib.Path("/proc/self/status").read_text(encoding="utf-8")
 for line in status.splitlines():
@@ -478,6 +507,34 @@ print(json.dumps(report))
         self.assertEqual(rep["no_new_privs"], "1")
         self.assertEqual(rep["cap_eff"], "0000000000000000")
         self.assertTrue(rep["stdin_eof"])
+        self.assertGreater(rep["tmp_size_bytes"], 0)
+        self.assertLessEqual(rep["tmp_size_bytes"], bi.DEFAULT_TMPFS_TMP_SIZE_BYTES)
+        self.assertGreater(rep["dev_shm_size_bytes"], 0)
+        self.assertLessEqual(rep["dev_shm_size_bytes"], bi.DEFAULT_TMPFS_DEV_SHM_SIZE_BYTES)
+        # Bridge process (parent of target) MUST have PR_SET_DUMPABLE=0.
+        self.assertEqual(rep["bridge_proc_mem"], "EACCES")
+        self.assertEqual(rep["bridge_proc_fd"], "EACCES")
+        # Mountinfo column-4 source path segments MUST contain no tokens, usernames, or host HOME.
+        host_home_real = os.path.realpath(os.environ.get("HOME", ""))
+        host_unames = {
+            u
+            for u in (
+                os.environ.get("USER"),
+                os.environ.get("LOGNAME"),
+                pwd.getpwuid(os.getuid()).pw_name,
+            )
+            if u
+        }
+        for target_mp in ("/workspace", "/home/sandbox", "/run/rsia-sock"):
+            self.assertIn(target_mp, rep["mountinfo_roots"])
+            src_root = rep["mountinfo_roots"][target_mp]
+            segs = [s for s in src_root.split("/") if s]
+            for secret_tok in ("arm-agent-token", "sk-super-secret-model-key"):
+                self.assertNotIn(secret_tok, src_root)
+            for uname in host_unames:
+                self.assertNotIn(uname, segs)
+            if host_home_real:
+                self.assertNotIn(host_home_real, src_root)
         self.assertEqual((self.worktree / "written.txt").read_text(encoding="utf-8"), "ok\n")
 
     def test_inside_sandbox_seccomp_blocks_x32_and_32bit_kernel_entries(self) -> None:
@@ -595,6 +652,8 @@ while time.monotonic() < deadline:
     time.sleep(0.005)
 print(json.dumps(alive), flush=True)
 if len(sys.argv) > 2 and sys.argv[2] == "sleep":
+    sys.stderr.write("timeout-stderr-mark\\n")
+    sys.stderr.flush()
     time.sleep(30)
 """
         for idx in range(10):
@@ -618,6 +677,9 @@ if len(sys.argv) > 2 and sys.argv[2] == "sleep":
                 ["/usr/bin/python3", "-I", "-c", orphan_script, mark_to, "sleep"],
             )
         self.assertNotIsInstance(cm_to.exception, bi.BwrapIsolationError)
+        self.assertEqual(cm_to.exception.stdout.decode("utf-8").strip(), "1")
+        self.assertIn("timeout-stderr-mark", cm_to.exception.stderr.decode("utf-8"))
+        self.assertGreaterEqual(cm_to.exception.duration_ms, 500)
         self.assertEqual(
             _host_marked_pids(mark_to),
             [],
