@@ -2671,6 +2671,10 @@ async fn ledger_terminal(
     assert_eq!(done.step, "optimization_ledger_unbalanced");
     assert_eq!(done.pending_terminal_state, None);
     assert_eq!(done.lease_token, None);
+    assert!(
+        done.finished_at.is_some_and(|ts| ts >= done.created_at),
+        "ledger-imbalance terminal job must record finished_at: {done:?}"
+    );
     let Some(ManagementResultV2::Optimization(
         ManagementOptimizationResultV2::OptimizationLedgerUnbalanced {
             foreign_calls,
@@ -3361,6 +3365,11 @@ async fn an_ending_without_ledger_rows_writes_what_it_always_wrote() {
         expected.state = state;
         expected.step = step.into();
         expected.error_code = Some(code.into());
+        assert!(
+            done.finished_at.is_some_and(|at| at >= queued.created_at),
+            "{ending:?}: terminal job must record finished_at >= created_at"
+        );
+        expected.finished_at = done.finished_at;
         match ending {
             Ending::Cancel => {
                 expected.cancel_requested = true;
@@ -4092,7 +4101,25 @@ async fn a_terminal_of_exactly_the_record_limit_is_written_and_one_byte_less_is_
     paid_state(&fx, &queued.id, ManagementJobState::Draining).await;
     let draining = raw_record(&fx.store, &fx.admin, &queued.id).await;
     ledger_terminal(&fx, &queued.id, "foreign_ledger_call").await;
-    let exact = raw_record(&fx.store, &fx.admin, &queued.id).await.len();
+    let exact_body = raw_record(&fx.store, &fx.admin, &queued.id).await;
+    let exact = exact_body.len();
+    let mut without_finished: Value = serde_json::from_str(&exact_body).unwrap();
+    assert!(
+        without_finished
+            .as_object_mut()
+            .unwrap()
+            .remove("finished_at")
+            .is_some(),
+        "ledger-imbalance terminal JSON must include finished_at"
+    );
+    let without_finished_len = serde_json::to_string(&without_finished).unwrap().len();
+    assert!(
+        without_finished_len < exact - 1,
+        "limit exact - 1 ({}) must fit without finished_at ({}) and overflow only with finished_at ({})",
+        exact - 1,
+        without_finished_len,
+        exact
+    );
     for limit in [exact, exact - 1] {
         let done = sqlx::query("UPDATE objects SET body=? WHERE kind='job' AND id=?")
             .bind(&draining)
@@ -4111,12 +4138,17 @@ async fn a_terminal_of_exactly_the_record_limit_is_written_and_one_byte_less_is_
         .await;
         if limit == exact {
             assert_eq!(closed.state, ManagementJobState::Blocked);
+            assert!(
+                closed.finished_at.is_some_and(|ts| ts >= closed.created_at),
+                "terminal record at exact limit must carry finished_at"
+            );
             assert_eq!(
                 raw_record(&fx.store, &fx.admin, &queued.id).await.len(),
                 exact
             );
         } else {
             assert_eq!(closed.state, ManagementJobState::Draining);
+            assert_eq!(closed.finished_at, None);
             assert!(closed.result.is_none());
             assert_eq!(overflow(&closed)[0].limit_bytes, limit as u64);
         }
