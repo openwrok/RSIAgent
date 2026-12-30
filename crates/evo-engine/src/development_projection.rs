@@ -687,6 +687,8 @@ pub(super) async fn management_control_in_session(
         manifest: record.manifest()?,
         id: record.id,
         namespace: record.namespace,
+        executor_actor: record.executor_actor,
+        grader_actor: record.grader_actor,
         proposer_actor: record.proposer_actor,
         billing_scope: record.billing_scope,
         root_budget_id: record.root_budget_id,
@@ -2961,6 +2963,90 @@ mod contract_source_pins {
             target_digest(),
             "955db85e877dc8a763563c96e86998388b0b7fb581cb2bfe5c025177d62bffae"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_skill_bundle_and_watermark_require_empty_root_parent_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("zero-skill-empty-root.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let proposer = Context::new("n", "optimizer", Role::Worker).unwrap();
+        let env = hash(b"zero-skill-env");
+        let mut s = store.session().await.unwrap();
+        s.bump_watermark(&admin, &hash(b"initial")).await.unwrap();
+        s.commit().await.unwrap();
+
+        let zero_digest =
+            crate::dispatch::claim_fixture::root_bundle(&store, &proposer, &env, "", 1).await;
+        let cand_digest = crate::dispatch::claim_fixture::root_bundle(
+            &store,
+            &proposer,
+            &env,
+            "config_precedence.v1: highest_layer_first",
+            1,
+        )
+        .await;
+
+        let mut s = store.session().await.unwrap();
+        let empty_root_record: LoadedAuthenticatedBundleRecord = s
+            .need(&admin, "artifact", &format!("formal-bundle-{zero_digest}"))
+            .await
+            .unwrap();
+        let candidate_record: LoadedAuthenticatedBundleRecord = s
+            .need(&admin, "artifact", &format!("formal-bundle-{cand_digest}"))
+            .await
+            .unwrap();
+        assert!(is_zero_skill_bundle(&empty_root_record));
+        assert!(is_zero_skill_baseline(
+            &empty_root_record,
+            &candidate_record
+        ));
+        assert_eq!(
+            zero_skill_watermark(&mut s, &admin, &zero_digest)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+
+        // Identical five empty skill fields, but backed by an ApprovedRelease
+        // instead of an EmptyRoot: must NOT qualify as a zero-skill baseline
+        // or read at its own watermark.
+        let release_digest = hash(b"approved-release-empty-skill");
+        let mut release_json = serde_json::to_value(&empty_root_record).unwrap();
+        release_json["id"] = serde_json::json!(format!("formal-bundle-{release_digest}"));
+        release_json["bundle"]["digest"] = serde_json::json!(release_digest);
+        let mut release_bundle = empty_root_record.bundle.clone();
+        release_bundle.digest = release_digest.clone();
+        release_json["original_parent"] = serde_json::to_value(
+            crate::formal_authority::CurrentParentMaterial::ApprovedRelease {
+                release_id: "release-empty-skill".into(),
+                bundle: release_bundle,
+            },
+        )
+        .unwrap();
+        let release_backed: LoadedAuthenticatedBundleRecord =
+            serde_json::from_value(release_json).unwrap();
+        assert!(!is_zero_skill_bundle(&release_backed));
+        assert!(!is_zero_skill_baseline(&release_backed, &candidate_record));
+        s.put(
+            &admin,
+            "artifact",
+            &release_backed.id,
+            admin.actor(),
+            &release_backed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            zero_skill_watermark(&mut s, &admin, &release_digest)
+                .await
+                .unwrap(),
+            None
+        );
+        s.commit().await.unwrap();
+        store.close().await;
     }
 }
 
