@@ -593,6 +593,31 @@ impl RunningMock {
         self.mounted.clone()
     }
 
+    #[allow(dead_code)]
+    pub fn has_ingest(&self, bank_id: &str, bank_epoch_id: &str, ingest_id: &str) -> bool {
+        let store = self.store.lock().expect("mock store lock");
+        store
+            .ingests
+            .contains_key(&(bank_id.into(), bank_epoch_id.into(), ingest_id.into()))
+    }
+
+    #[allow(dead_code)]
+    pub fn has_promotion(&self, bank_id: &str, bank_epoch_id: &str, intent_id: &str) -> bool {
+        let store = self.store.lock().expect("mock store lock");
+        store
+            .promotions
+            .contains_key(&(bank_id.into(), bank_epoch_id.into(), intent_id.into()))
+    }
+
+    #[allow(dead_code)]
+    pub fn get_host_trace_json(&self, record_id: &str) -> Option<Value> {
+        let store = self.store.lock().expect("mock store lock");
+        store
+            .host_traces
+            .get(record_id)
+            .map(|(_, auth)| serde_json::to_value(auth).expect("serialize mock trace"))
+    }
+
     /// Transitions a stored candidate's state for testing parent-candidate
     /// status rejections (`Rejected` / `Retired` / `Revoked`) that have no
     /// baseline HTTP state-transition route.
@@ -885,6 +910,12 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
         status: "prepared".into(),
         source: BASELINE_SOURCE.into(),
         created_at: unix_now_secs(),
+        host_class: None,
+        ingress: None,
+        host_registration: None,
+        session_id: None,
+        host_model: None,
+        eval_arm_sha256: None,
     };
     let prepared = Prepared {
         run: run.clone(),

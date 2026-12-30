@@ -69,7 +69,7 @@ pub enum BackupDurability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BackupPhysicalIdentity {
+pub(crate) struct BackupPhysicalIdentity {
     device: u64,
     inode: u64,
     uid: u32,
@@ -630,7 +630,7 @@ fn backup_source_root(store: &Store) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentity> {
+pub(crate) fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -657,7 +657,7 @@ fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentit
     }
 }
 
-fn check_backup_ancestors(path: &Path) -> Result<()> {
+pub(crate) fn check_backup_ancestors(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -681,7 +681,7 @@ fn check_backup_ancestors(path: &Path) -> Result<()> {
     }
 }
 
-fn create_backup_dir(path: &Path) -> Result<()> {
+pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -691,7 +691,7 @@ fn create_backup_dir(path: &Path) -> Result<()> {
     builder.create(path).map_err(internal)
 }
 
-async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -703,7 +703,7 @@ async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all().await.map_err(internal)
 }
 
-async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
+pub(crate) async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
     if manifest.schema_version != BACKUP_SCHEMA
         || !manifest.complete
         || manifest.database.path != "rsia.sqlite3"
@@ -1820,7 +1820,7 @@ fn registered_execution_source_ids(request: &serde_json::Value) -> Option<Vec<St
         .collect()
 }
 
-fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -2036,7 +2036,7 @@ async fn copy_backup_blobs(store: &Store, temp: &Path) -> Result<Vec<BackupFileE
     Ok(entries)
 }
 
-async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
+pub(crate) async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
     let bytes = tokio::fs::read(path).await.map_err(internal)?;
     Ok(BackupFileEntry {
         path: relative.into(),
@@ -2045,7 +2045,7 @@ async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
     })
 }
 
-async fn sync_file(path: &Path) -> Result<()> {
+pub(crate) async fn sync_file(path: &Path) -> Result<()> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
         .open(path)
@@ -2054,14 +2054,14 @@ async fn sync_file(path: &Path) -> Result<()> {
     file.sync_all().await.map_err(internal)
 }
 
-async fn sync_directory(path: PathBuf) -> Result<()> {
+pub(crate) async fn sync_directory(path: PathBuf) -> Result<()> {
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
         .await
         .map_err(internal)?
         .map_err(internal)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -4287,7 +4287,8 @@ async fn cleanup_node_content(
             "artifact",
             "rsia.monitoring.consolidation_scope.v1"
             | "rsia.monitoring.consolidation_run.v1"
-            | "rsia.monitoring.environment_drift.v1",
+            | "rsia.monitoring.environment_drift.v1"
+            | "rsia.finding_ack.v1",
             _,
         ) => true,
         // E12 curriculum facts that are control registration, scheduling or quota:
@@ -4357,6 +4358,17 @@ async fn cleanup_node_content(
             "rsia.registered_formal_host.v3" | "rsia.formal_principal_set_observation.v2",
             _,
         ) => true,
+        // Host certification records (`rsia.host_certification.v1`, plan2:AM-41)
+        // carry `schema` rather than `schema_version` and hold only fixed
+        // attestation digests/metadata (no source-derived text), so revocation
+        // preserves them instead of isolating cleanup as unknown scope.
+        ("artifact", "", _)
+            if value.get("schema").and_then(|v| v.as_str())
+                == Some("rsia.host_certification.v1")
+                && value.get("schema_version").is_none() =>
+        {
+            true
+        }
         _ => false,
     };
     let redact = match (node.kind.as_str(), schema, record_kind) {
@@ -4366,8 +4378,16 @@ async fn cleanup_node_content(
                 value["original_schema"].as_str(),
                 Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
             ) {
+                crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id)
+                    .await?;
                 let digest = value["metadata"]["bundle_digest"].as_str();
                 Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+            } else if value["original_schema"].as_str() == Some("rsia.typed_artifact_envelope.v1")
+                && value["metadata"]["record_kind"].as_str() == Some("formal_evaluation_v2")
+                && let Some(report_id) = value["metadata"]["report_id"].as_str()
+            {
+                crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), report_id)
+                    .await?;
             }
             return Ok(());
         }
@@ -4524,6 +4544,12 @@ async fn cleanup_node_content(
             json!({"kind":node.kind}),
         )
         .await?;
+        if schema == "rsia.typed_artifact_envelope.v1"
+            && let Some(report_id) = crate::projection::report_id_from_envelope(record_kind, &value)
+        {
+            crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id)
+                .await?;
+        }
         return Ok(());
     }
     let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
@@ -4555,6 +4581,7 @@ async fn cleanup_node_content(
         schema,
         "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
     ) {
+        crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
         let digest = value["bundle_digest"].as_str();
         Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
     }
@@ -6647,7 +6674,13 @@ async fn redact_formal_judgment_derived(
         now,
         json!({"known_inner_schema":"rsia.formal_judgment.v1","historical_facts_preserved":true}),
     )
-    .await
+    .await?;
+    if let Some(report_id) =
+        crate::projection::report_id_from_envelope("formal_evaluation_v2", value)
+    {
+        crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id).await?;
+    }
+    Ok(())
 }
 
 // AG163 R6: mirror only the existing Serde shapes of the two optional Common

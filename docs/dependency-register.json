@@ -190,6 +190,49 @@
       "version": "0.4.3"
     },
     {
+      "alternative": "Hand-written scanners for each rule, or the regex crate built on this engine.",
+      "checksum": "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2",
+      "consumers": [
+        {
+          "alias": "regex-automata",
+          "declaration": {
+            "default-features": false,
+            "features": [
+              "std",
+              "syntax",
+              "meta",
+              "nfa-pikevm",
+              "nfa-backtrack",
+              "dfa-onepass",
+              "hybrid",
+              "perf-literal"
+            ],
+            "version": "=0.4.18"
+          },
+          "default_features": false,
+          "features": [
+            "dfa-onepass",
+            "hybrid",
+            "meta",
+            "nfa-backtrack",
+            "nfa-pikevm",
+            "perf-literal",
+            "std",
+            "syntax"
+          ],
+          "kind": "regular",
+          "manifest": "crates/evo-engine/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        }
+      ],
+      "license": "MIT OR Apache-2.0",
+      "name": "regex-automata",
+      "purpose": "Linear-time matching of the memory tripwire rules that redact credentials and grader material before extraction.",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.18"
+    },
+    {
       "alternative": "Use a reviewed lower-level HTTP/TLS client adapter with equivalent stream and timeout rules.",
       "checksum": "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147",
       "consumers": [
@@ -1436,6 +1479,16 @@
           "default_features": true,
           "features": [],
           "kind": "regular",
+          "manifest": "crates/evo-bridge/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
+        {
+          "alias": "unicode-normalization",
+          "declaration": "=0.1.25",
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
           "manifest": "crates/evo-storage/Cargo.toml",
           "target": null,
           "workspace_declaration": null
@@ -1498,14 +1551,14 @@
     }
   ],
   "inputs": {
-    "cargo_lock_sha256": "c15960f01c16abd96a211f08d7c7eb16af62699281a79ec5322ad708a89dda21",
+    "cargo_lock_sha256": "7e7ca587576e07cd1ae589a49ab968c1e84b1eeb26906fd7bda168480f1b6b30",
     "manifests": {
       "Cargo.toml": "2694682937a02cc7b0a76b7ced7a72bf5dcb1a2a61068e9d12b2dd3b8ec97c70",
       "apps/rsia-bench/Cargo.toml": "cdbe6d5a83c9db70671cf446f65779cb400792900aeb9a04415e3bdafe8c4196",
       "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
-      "crates/evo-bridge/Cargo.toml": "86fa8a96f293d7f5a265a6567e600fff8db87203b0150915f3267b2ba4fad775",
+      "crates/evo-bridge/Cargo.toml": "feb75b357bc0142ee65a982b9e42b47257eebadc4c35a68cd7971fcc0fe6105a",
       "crates/evo-core/Cargo.toml": "8590eff19bfdfb84533c5ba625f6878cbea53658ebcac06f78a6370ca6890dbd",
-      "crates/evo-engine/Cargo.toml": "f113680f8179d1b8089df666e6d6aa8b4034cab65575e340ee153b8c9afd7d73",
+      "crates/evo-engine/Cargo.toml": "ce6d51fc5842d3b12bb0f7bdd72250e2ea4818415e3521a17e66b2a9cc7dc6d4",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp-schema/Cargo.toml": "3d410d4f3b0a2c01fa65f3cb5172de9f83612ff3d4a0e78e90588b2fdcc08821",
       "crates/evo-mcp/Cargo.toml": "c2b9950af91ececea3a9ccdc5f051c2308552f7cdc208f5f192a7ed9a7c4c680",
@@ -1845,7 +1898,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "1e4c0e13de53337ca5d10891866cbb185acced3c21dcbb0572150713115bf315",
+  "inventory_sha256": "312171309795d77b807816bb96a8f4a151a04f92eb89f93a6dee6aeb176e17a4",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {

@@ -16,7 +16,9 @@ These can lose data, or block an instance, a namespace or a rollback for good.
 - **Do not issue evaluation tickets you cannot run.** A ticket is the permission to run one evaluation on protected test tasks, and issuing it uses them up. See [What can be evaluated](#what-can-be-evaluated).
 - **Keep the old authority program while you may need to roll back.** A new build cannot roll back releases approved under the old one. See [Registrations and builds](#registrations-and-builds).
 - **Do not activate a release under the `profile_id` `default` in a namespace that `rsia serve` or `rsia mcp` uses.** If the release was registered in the current formats, these programs then refuse every new `evo_prepare` call in that namespace, and no command takes the activation back. See [Delivering a release](#delivering-a-release).
-- **Do not configure two `host` entries with different `host_class` values in one identities file until host scoping is implemented, because one host can read run snapshots belonging to agents of another `host_class`.**
+- **In multi-identity mode, a `host` identity can still read native traces, `feedback`, `candidate`, `job`, `release`, and `improvement` records belonging to other `host_class` values through `/v1/tools/inspect`.** Host `host_class` scoping on `/v1/tools/inspect` applies to service `run` records and application `receipt` records only.
+- **In multi-identity mode, a `host` identity can detect that a record id is already taken by another `host_class` by submitting a native `/v1/host/trace` under that id.** Because revocation tombstones share one id namespace across service runs and traces, colliding with an existing service run id returns `409 Conflict` instead of storing the trace.
+- **Once a `host` identity writes in multi-identity mode, a v1.0.1 binary opening that data directory reports a broken audit chain.** Multi-identity host writes append `actor_host`, `actor_host_class`, and `source_ingress` to audit rows; rolling back to v1.0.1 requires restoring a snapshot taken before upgrading.
 
 ## Who is affected
 
@@ -48,6 +50,26 @@ This has been tested for `backup.create` and restore only; that it also unblocks
 - **Nothing expires.** Each `evo_prepare` stores one run and each skill proposal one skill. A skill cannot be revoked or deleted by itself. Runs stored by `evo_prepare`, runs recorded by the host (`/v1/host/trace`) and imported sources can be revoked; they, and records derived from them, give up their places once cleanup is `complete`. A skill proposal is the exception: cleanup clears its text, but it keeps its skill place. Only a skill proposal does: a proposal of another kind takes no skill place, neither before cleanup nor once it is `complete`. An instance that holds 1,000 runs refuses new ones until a cleanup frees a place; otherwise the only way on is a new instance with a new data directory. Plan for this.
 - **Management jobs run out too.** Every management operation accepted with a new `request_key` stores one job record, including each `cleanup.continue` call, and the record is never released. After 10,000 of them the instance refuses every new management job (`item`: `management_job_records`). Sending an earlier `request_key` again, reading a job and cancelling a job still work. The shipped programs can then no longer revoke a source on this instance: stop the service if the source must not be used, and continue on a new instance. A custom host can still revoke through the library function `LifecycleStore::begin_revoke` and clear the text with `LifecycleStore::cleanup_step`, which store no job record. Do not call `cleanup.continue` or `backup.create` in an unbounded loop.
 - **No automatic retirement of skills.** The runtime computes no usefulness score and does not retire or prune skills.
+- **Admission write-lock latency when cleared rows accumulate.** Cleanup replaces revoked rows in place with `rsia.redacted.v1` markers; those marked rows remain in the capacity partial indexes. As long as occupied rows plus marked rows stay below an item's limit, admission is answered by an index bound in under 1 ms. Once occupied plus marked rows reach the limit **and** marked cleared rows exceed the per-item threshold `K`, every subsequent admission must verify cleanup proofs inside the write lock, which increases write-lock hold time and reduces write throughput. Capacity counts remain exact, and exceeding `K` emits a health warning only (it never refuses admission). **There is no in-place command or cleanup path to remove or shrink marked cleared rows**; starting with zero cleared rows requires a new instance with a new data directory.
+  - **Authoritative threshold `K`:** **TBD** (must be measured on the authoritative reference environment with `rsia-bench capacity` before a threshold value is pinned; do not treat the development-machine measurements below as the authoritative `K`).
+  - **Measured admission latency inside the write lock** (`rsia-bench capacity`, release build, 500 admissions per row, two runs on a shared non-reference machine):
+
+  | Item | Occupied | Cleared | P50 (ms) | P99 (ms) |
+  |---|---:|---:|---:|---:|
+  | runs | 10,000 | 0 | 4.0 / 4.6 | 5.7 / 7.5 |
+  | runs | 10,000 | 1 | 4.2 / 4.7 | 8.1 / 7.2 |
+  | runs | 10,000 | 100 | 6.3 / 7.4 | 10.0 / 11.0 |
+  | runs | 10,000 | 200 | 7.4 / 8.5 | 14.2 / 11.7 |
+  | runs | 10,000 | 500 | 10.6 / 12.0 | 13.9 / 16.2 |
+  | runs | 10,000 | 1,000 | 15.8 / 17.7 | 20.6 / 22.3 |
+  | runs | 10,000 | 2,000 | 27.1 / 28.2 | 35.4 / 36.0 |
+  | runs (bound fits) | 500 | 499 | 0.1 / 0.1 | 0.3 / 0.2 |
+  | skills (bound fits) | 900 | 0 | 0.0 / 0.0 | 0.1 / 0.1 |
+  | skills | 900 | 101 | 2.5 / 2.7 | 3.2 / 3.3 |
+  | skills | 900 | 400 | 6.4 / 6.5 | 7.9 / 8.5 |
+  | skills | 900 | 1,000 | 14.9 / 13.5 | 18.6 / 22.2 |
+  | skills (bound fits) | 500 | 499 | 0.1 / 0.0 | 0.1 / 0.1 |
+
 - **No verified benefit from application records.** The runtime stores which skills the host reports as offered, attached and used. It does not record a verified benefit for them.
 
 ## Revocation cleanup
@@ -123,6 +145,7 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 - **Only `EmptyRoot` parents (shipped programs too).** An `EmptyRoot` candidate is one that starts from no earlier release. A candidate compiled from an approved release can be staged, but no evaluation ticket is issued for it. A custom host gets `unsupported formal dependency record kind`; `rsia manage` shows only `invalid_input`. Nothing is written and the active release is unaffected. The same applies when a dependency reaches a release through a run snapshot (custom hosts). Compile later candidates from `EmptyRoot`.
 - **Monitoring diagnoses (custom hosts).** A candidate that depends on a tool-only monitoring diagnosis cannot be staged for evaluation.
 - **Old provider registrations.** Provider registrations of the old `v1` or `v2` schema cannot run evaluations on any host; register a `v3` provider.
+- **Linux `bwrap` sandbox `/proc/self/mountinfo` exposes bind-mount source path segments (`plan2:P0-5`, `plan2:D-85`).** Inside the unprivileged Linux bubblewrap evaluation sandbox, column 4 of `/proc/self/mountinfo` reflects the host filesystem mount-root path for `/workspace`, `/home/sandbox`, and `/run/rsia-sock`. Under `<eval_root>/<registration_id>/runs/<arm_run_id>/`, a sandboxed process can therefore read the registration identifier, arm-run identifier, and any candidate identifier present in the staging path (while forbidden directories such as `moved-out/`, grader directories, credentials, ledger directories, and arm data directories are never mounted). Stage `eval_root` under a neutral dedicated directory whose path segments contain no tokens, credentials, host usernames, or host home directory paths; `validate_mount_sources` refuses mount paths that overlap `$HOME`, contain the host username, or contain token material.
 
 ### Delivering a release
 
@@ -140,6 +163,7 @@ These items concern the shipped programs too.
   If the service is stopped, this query leaves an empty `rsia.sqlite3-wal` and a `rsia.sqlite3-shm` behind. Start and stop the service once before you copy the directory. Do not run it in a backup directory.
 
 - **A profile in the older `v1` format does not show where its release was evaluated.** The operator commands still accept `rsia.frozen_compiler_profile.v1`. Its `environment_digest` is not compared with the registered host; it is taken on the administrator's word. Such a release can be delivered in an environment in which it was never evaluated, and its evaluation report says nothing about that environment. Register new hosts and profiles in the `v2` formats only.
+- **Upgrading to an identities file changes the active `profile_id` pointer without error.** When `rsia serve` runs with an identities file, callers resolve `<base>:<host_class>:<ingress>` (for example, `default:<host_class>:<ingress>`) rather than `default`. Releases activated earlier under `default` are no longer served and no error is returned; after upgrading, re-activate the release under each new `<base>:<host_class>:<ingress>` pointer.
 
 ### After revocation, activation or rollback
 
@@ -183,3 +207,21 @@ These items concern the shipped programs too.
 - **Backups whose namespaces hold state without a revocation watermark are refused before restore writes anything (`plan2:D-119`, `plan2:A1-21`).** If a backup contains any namespace with persisted state (`objects`, `audit`, or `root_budget_namespaces`) and no `revoke_watermark` row, `scripts/restore_backup.py` refuses before creating the target directory (even if the trusted database already has a level-0 watermark row for that namespace) and lists the affected namespaces, because Phase-2 `Store::open` refuses to start on such a database. Recovery depends on whether the trusted database has already been upgraded:
   - **Un-backfilled pre-upgrade trusted database** (no extra watermark rows in the trusted database beyond the backup): restore the backup with the older script and older program that produced it, start and stop that older service cleanly once, upgrade with `rsia upgrade-snapshot`, and then make a fresh backup.
   - **Already-upgraded instance** (the trusted database already holds backfilled or newly created level-0 watermark rows absent from the backup): this older unwatermarked backup cannot be restored, because the older program's startup gate also refuses extra watermark rows in the trusted anchor. Restore from the snapshot produced by `rsia upgrade-snapshot` or from a fresh post-upgrade backup instead.
+- **Configuring `extraction_enabled = true` on a memory bank does not start memory extraction (`plan2:AM-11`, `plan2:D-64`, `plan2:A1-07`, `plan2:A1-14`).** Administrators can now set `extraction_enabled` to `true` via `memory.bank.configure`, but memory extraction remains turned off globally by `EXTRACTION_RULES_FINAL = false` until the extraction rules pass `plan2:A1-07` and are enabled in a later release.
+
+## Memory extraction
+
+Memory extraction is disabled in this release and has no callers (`EXTRACTION_RULES_FINAL = false`; `extract_if_enabled` always returns `extraction_disabled` with zero work, `plan2:AM-11`, `plan2:D-64`, `plan2:D-39`).
+
+The draft deterministic rules did not pass the sealed `plan2:A1-07` check on 2026-12-30, with four failing totals: raw secrets leaked 3/300, rubric or grader text leaked 6/150, hard-negative false rejections 20/400, and substantive content lost 81/200. The current rules only recognize phrasings seen in the practice corpus and stay disabled until redesigned and verified against a new sealed check.
+
+Known limitations of the current draft rules:
+
+- **Instruction text without a locator.** Plain-English imperative sentences that contain no URL, hostname, email, or IP address are only matched on a best-effort basis by signal phrases.
+- **Multi-line payloads.** Admission inspects one line at a time; an instruction or credential split across multiple lines may not be caught.
+- **Two-label domains ending in a code extension.** Two-label names whose suffix matches a common source or configuration file extension (such as `.rs`, `.py`, `.sh`, `.go`, `.md`) are treated as file names rather than bare hostnames.
+- **Non-ASCII diagnostic lines.** Free-text diagnostic lines containing non-ASCII letters are dropped.
+- **Short bare passwords in prose.** Short passwords written inline without an assignment, flag, secret keyword, or URL structure are not caught.
+- **Short passwords separated from a secret keyword by a non-ordinary word.** Secret-word masking skips up to four ordinary words or pure punctuation tokens in the same clause; when a non-ordinary word (or more than four ordinary words) sits between the secret keyword and the password (for example `password for root is hunter2` or `credentials bob hunter2`), the following short password is not caught.
+- **Short passwords embedded inside filter expressions or call arguments.** Short passwords written inside a non-secret flag's quoted expression or single function-call argument (for example `-k "login('hunter2')"`) are not recognized as credentials unless they match an opaque, hex, or vendor-token rule.
+- **Command gate budget and nesting limits.** Commands that exceed the gate's byte-reading budget or nesting limit (8) are treated as read-only without emitting a gap reason. Arithmetic shifts such as `$((1<<2))` are conservatively treated as here-documents and refused by the gate.
