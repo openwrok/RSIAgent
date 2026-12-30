@@ -132,7 +132,8 @@ fn required_management_role(ctx: &Context, operation: &str) -> Result<()> {
 pub use evo_storage::{
     ManagementAssetExportResultV2, ManagementAssetExportState, ManagementBackupResultV2,
     ManagementBudgetResultV2, ManagementCancelArrival, ManagementConsolidationClaimState,
-    ManagementConsolidationTriggerState, ManagementDiagnostic, ManagementDiagnosticLedger,
+    ManagementConsolidationTriggerState, ManagementDevelopmentControlResultV2,
+    ManagementDiagnostic, ManagementDiagnosticLedger,
     ManagementForeignLedgerCall, ManagementImportResultState, ManagementImportResultV2,
     ManagementImportStatusCounts, ManagementJob, ManagementJobState, ManagementJobV2,
     ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMissingLedgerCall,
@@ -2028,7 +2029,10 @@ struct JobOutcome {
 impl JobOutcome {
     fn has_committed_side_effect(&self) -> bool {
         // Both replays of an already committed business fact write nothing new.
-        if self.step == "experiment_already_registered" || self.step == "call_already_reconciled" {
+        if self.step == "experiment_already_registered"
+            || self.step == "call_already_reconciled"
+            || self.step == "development_control_already_registered"
+        {
             return false;
         }
         match self.result.as_ref() {
@@ -2072,6 +2076,7 @@ impl JobOutcome {
             // Probe-compose enable/disable facts commit the persisted
             // terminal management job state and audit record in one transaction.
             Some(ManagementResultV2::ProbeCompose(_)) => true,
+            Some(ManagementResultV2::DevelopmentControl(_)) => true,
             Some(ManagementResultV2::Original(
                 ManagementResult::EvaluationStatus { .. }
                 | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -8871,7 +8876,12 @@ async fn cancel_job_atomic(
             || (matches!(
                 saved.operation.as_str(),
                 "development.probe_compose.enable" | "development.probe_compose.disable"
-            ) && matches!(saved.result, Some(ManagementResultV2::ProbeCompose(_)))))
+            ) && matches!(saved.result, Some(ManagementResultV2::ProbeCompose(_))))
+            || (saved.operation == "development.control.register"
+                && matches!(
+                    saved.result,
+                    Some(ManagementResultV2::DevelopmentControl(_))
+                )))
     {
         let mut job = saved.clone();
         now()?;
@@ -8989,6 +8999,7 @@ fn stored_result_has_side_effect(result: Option<&ManagementResultV2>) -> bool {
         Some(ManagementResultV2::Seed(_)) => true,
         Some(ManagementResultV2::Revocation(_)) => true,
         Some(ManagementResultV2::ProbeCompose(_)) => true,
+        Some(ManagementResultV2::DevelopmentControl(_)) => true,
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -10256,6 +10267,15 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             reason: reason.clone(),
             ledger_entry: ledger_entry.clone(),
             withdrawn_record_id: withdrawn_record_id.clone(),
+        }],
+        Some(ManagementResultV2::DevelopmentControl(
+            ManagementDevelopmentControlResultV2::DevelopmentControlRegistered {
+                control_id,
+                control_digest,
+            },
+        )) => vec![ManagementCommittedEffect::Control {
+            control_id: control_id.clone(),
+            control_digest: control_digest.clone(),
         }],
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
