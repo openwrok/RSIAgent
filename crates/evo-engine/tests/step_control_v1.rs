@@ -277,3 +277,30 @@ fn step_selection_bounds() {
     assert_eq!(StepSources.as_str(), "step_sources");
     assert_eq!(ReflectionBatchTraces.as_str(), "reflection_batch_traces");
 }
+
+/// The source bound is judged where a stored record admits a step. Reading,
+/// validating and comparing the record have no such bound.
+#[test]
+fn a_stored_record_over_the_source_bound_reads_but_admits_nothing() {
+    let of = |count: usize| {
+        let parts = StepSourceParts {
+            run_ids: (0..count).map(|index| format!("run-{index:03}")).collect(),
+            ..StepSourceParts::default()
+        };
+        (build(&parts).unwrap(), parts)
+    };
+    let (full, _) = of(256);
+    assert_eq!(full.judge_admission(), Ok(()));
+
+    let (record, parts) = of(257);
+    let stored = serde_json::to_string(&record).unwrap();
+    let read: DevelopmentStepControlV1 = serde_json::from_str(&stored).unwrap();
+    read.validate().unwrap();
+    read.require_stored_bytes(&stored).unwrap();
+    read.require_same_sources(&parts).unwrap();
+    assert_eq!(read.source_ids.len(), 257);
+    assert_eq!(
+        read.judge_admission(),
+        Err(refusal(StepLimit::LineageSources, 256, 257))
+    );
+}

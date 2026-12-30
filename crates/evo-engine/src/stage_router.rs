@@ -5,7 +5,7 @@
 //! slot of its own stage unchanged: a stage without a service is refused before
 //! anything is reserved, and no failure is retried or moved to another service.
 use crate::broker::{
-    BrokerConfig, BudgetPortBinding, ManagementOptimizationModelPort, PersistentModelBroker,
+    BudgetPortBinding, LiveCapConfig, ManagementOptimizationModelPort, PersistentModelBroker,
     release_retired_reservation, retired_service_refusal,
 };
 use crate::dispatch::ManagementOptimizationClaim;
@@ -36,7 +36,6 @@ const CURRENCY: &str = "USD";
 pub struct StageBrokerAccount {
     pub billing_scope: String,
     pub actor: String,
-    pub max_cost_micros: i64,
     pub lease_seconds: i64,
 }
 
@@ -158,15 +157,14 @@ impl StageBrokerRouter {
                 Slot::Retired => return Ok(Slot::Retired),
                 Slot::Ready(transport) => transport,
             };
-            let config = BrokerConfig {
+            let config = LiveCapConfig {
                 billing_scope: account.billing_scope.clone(),
                 actor: account.actor.clone(),
                 currency: CURRENCY.into(),
                 pricing_version: pricing_version.clone(),
-                max_cost_micros: account.max_cost_micros,
                 lease_seconds: account.lease_seconds,
             };
-            PersistentModelBroker::new(store.clone(), transport, config)
+            PersistentModelBroker::with_live_cap(store.clone(), transport, config)
                 .map(|broker| Slot::Ready(Arc::new(broker)))
         };
         let reflection = slot(RoutingStage::Reflection)?;
