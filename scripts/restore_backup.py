@@ -634,6 +634,7 @@ NOT_PROTECTED_SCHEMAS = (
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
     "rsia.formal_principal_set_observation.v2",
+    "rsia.host_certification.v1",
 )
 
 def database_namespaces(con):
