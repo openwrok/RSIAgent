@@ -997,6 +997,19 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
         }
         return Ok("rsia.legacy_source_selection.v1".into());
     }
+    if kind == "artifact"
+        && body.get("schema_version").is_none()
+        && body.get("schema").and_then(Value::as_str)
+            == Some(crate::host_certification::HOST_CERTIFICATION_SCHEMA)
+    {
+        let raw = serde_json::to_string(body).map_err(|_| Error::Internal)?;
+        let cert = crate::host_certification::HostCertificationV1::parse(&raw)
+            .map_err(|_| Error::Conflict("invalid host certification dependency".into()))?;
+        if cert.id != id {
+            return Err(Error::Conflict("host certification identity alias".into()));
+        }
+        return Ok(crate::host_certification::HOST_CERTIFICATION_SCHEMA.into());
+    }
     let schema = body
         .get("schema_version")
         .and_then(Value::as_str)
@@ -1380,7 +1393,8 @@ pub async fn read_typed_closure(
             | "rsia.persistent_release.v1"
             | "rsia.profile_pointer.v1"
             | "rsia.host_surface_record.v1"
-            | "rsia.host_surface_record.v2" => Some(Role::Admin),
+            | "rsia.host_surface_record.v2"
+            | crate::host_certification::HOST_CERTIFICATION_SCHEMA => Some(Role::Admin),
             FORMAL_SCHEMA | CURRENT_FORMAL_SCHEMA | "rsia.independent_grade_capture.v1" => {
                 Some(Role::Evaluator)
             }
