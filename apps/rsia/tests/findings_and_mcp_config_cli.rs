@@ -994,10 +994,10 @@ fn operations_doc_scheduling_examples_parse_and_match_contract() {
         .expect("missing rsia findings section");
     let section = &doc[section_start..];
 
-    // Operational guarantees and availability note.
+    // Operational guarantees (temporary unwired note removed once view.findings.list is wired).
     assert!(
-        section.contains("management_operation_not_wired"),
-        "must note current unwired server error until view.findings.list is wired"
+        !section.contains("management_operation_not_wired"),
+        "temporary unwired availability note must be removed once view.findings.list is wired"
     );
     for required in [
         "does not install scheduled tasks",

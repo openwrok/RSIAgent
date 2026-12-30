@@ -236,6 +236,41 @@ impl AuthRegistry {
             .collect()
     }
 
+    /// Returns `true` when loaded from a multi-identity `rsia.identities.v1`
+    /// file (at least one entry carries a `host_class`, plan2:D-59).
+    #[must_use]
+    pub fn is_multi_identity(&self) -> bool {
+        self.identities
+            .values()
+            .any(|identity| identity.host_class.is_some())
+    }
+
+    /// Distinct `(host_class, ingress)` pairs declared on Agent identities
+    /// (plan2:D-59, plan2:MT-20).
+    #[must_use]
+    pub fn agent_host_ingress_pairs(&self) -> BTreeSet<(String, String)> {
+        self.identities
+            .values()
+            .filter(|identity| identity.role == AuthRole::Core(Role::Agent))
+            .filter_map(|identity| {
+                Some((
+                    identity.host_class.as_ref()?.clone(),
+                    identity.ingress.as_ref()?.clone(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Distinct `host_class` labels declared across all identities in this
+    /// registry (plan2:AM-34, plan2:D-51).
+    #[must_use]
+    pub fn identity_host_classes(&self) -> BTreeSet<String> {
+        self.identities
+            .values()
+            .filter_map(|identity| identity.host_class.clone())
+            .collect()
+    }
+
     fn authenticate_identity(
         &self,
         headers: &HeaderMap,
@@ -272,6 +307,146 @@ pub struct HttpState {
     pub prepare_config: CompleteHostPrepareConfig,
     pub auth: AuthRegistry,
     pub management: evo_engine::dispatch::ManagementDispatcher,
+}
+
+/// Cached per-`(host_class, ingress)` prepare configurations computed once at
+/// startup and refreshed only when a new host surface is registered, so the
+/// `prepare` hot path never scans the `audit` table (plan2:D-59, plan2:MT-20,
+/// plan2:MT-21).
+#[derive(Clone, Default)]
+pub struct PrepareConfigTable {
+    entries: Arc<std::sync::RwLock<BTreeMap<(String, String), CompleteHostPrepareConfig>>>,
+}
+
+impl PrepareConfigTable {
+    /// Builds a validated table from pre-constructed `(host_class, ingress)`
+    /// prepare configurations. Every entry must satisfy D-59/MT-20 invariants
+    /// (`ToolOnly`, `{fs_read}`, `model_id = "disabled"`, no `uncertified-` prefix).
+    pub fn from_map(
+        entries: BTreeMap<(String, String), CompleteHostPrepareConfig>,
+    ) -> evo_core::Result<Self> {
+        for ((host_class, ingress), config) in &entries {
+            if !is_valid_host_class(host_class)
+                || !matches!(ingress.as_str(), "http" | "mcp_bridge")
+            {
+                return Err(Error::Invalid(
+                    "invalid (host_class, ingress) key in prepare config table".into(),
+                ));
+            }
+            evo_engine::hosts::validate_v2_prepare_config(config)?;
+        }
+        Ok(Self {
+            entries: Arc::new(std::sync::RwLock::new(entries)),
+        })
+    }
+
+    /// Resolves and caches a [`CompleteHostPrepareConfig`] for every
+    /// `(host_class, ingress)` pair from live storage in a single pass
+    /// (plan2:D-59, plan2:MT-20, plan2:MT-21).
+    pub async fn build_from_store(
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+    ) -> evo_core::Result<Self> {
+        let map = Self::compute_entries(admin, store, base_profile_id, pairs).await?;
+        Self::from_map(map)
+    }
+
+    /// Recomputes and atomically swaps the cached table after a
+    /// `host_surface.register` event (plan2:D-59).
+    pub async fn refresh_from_store(
+        &self,
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+    ) -> evo_core::Result<()> {
+        let map = Self::compute_entries(admin, store, base_profile_id, pairs).await?;
+        for config in map.values() {
+            evo_engine::hosts::validate_v2_prepare_config(config)?;
+        }
+        let mut guard = self.entries.write().expect("prepare config lock poisoned");
+        *guard = map;
+        Ok(())
+    }
+
+    async fn compute_entries(
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+    ) -> evo_core::Result<BTreeMap<(String, String), CompleteHostPrepareConfig>> {
+        let host_classes: BTreeSet<String> = pairs.iter().map(|(hc, _)| hc.clone()).collect();
+        let now = store.now()?;
+        let resolved = evo_engine::hosts::resolve_host_surfaces_for_classes(
+            admin,
+            store,
+            &host_classes,
+            &BTreeMap::new(),
+            now,
+        )
+        .await?;
+        let http_source = typed_route_tool_source()?;
+        let mcp_source = evo_mcp::mcp_tool_source()?;
+        let mut map = BTreeMap::new();
+        for (host_class, ingress) in pairs {
+            let selected = resolved
+                .get(host_class)
+                .ok_or_else(|| Error::Conflict("unresolved host class surface".into()))?;
+            let tool_source = match ingress.as_str() {
+                "http" => http_source.clone(),
+                "mcp_bridge" => mcp_source.clone(),
+                _ => {
+                    return Err(Error::Invalid(
+                        "unsupported ingress for prepare config".into(),
+                    ));
+                }
+            };
+            let config = evo_engine::hosts::build_host_prepare_config_for_ingress(
+                base_profile_id,
+                host_class,
+                ingress,
+                selected,
+                tool_source,
+            )?;
+            map.insert((host_class.clone(), ingress.clone()), config);
+        }
+        Ok(map)
+    }
+
+    /// Pure in-memory lookup used on the `prepare` hot path (zero DB/audit I/O).
+    #[must_use]
+    pub fn get(&self, host_class: &str, ingress: &str) -> Option<CompleteHostPrepareConfig> {
+        let guard = self.entries.read().expect("prepare config lock poisoned");
+        guard
+            .get(&(host_class.to_string(), ingress.to_string()))
+            .cloned()
+    }
+
+    /// Number of cached `(host_class, ingress)` configurations.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+            .read()
+            .expect("prepare config lock poisoned")
+            .len()
+    }
+
+    /// Whether the cached table contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a cloned snapshot of all cached configurations.
+    #[must_use]
+    pub fn entries_snapshot(&self) -> BTreeMap<(String, String), CompleteHostPrepareConfig> {
+        self.entries
+            .read()
+            .expect("prepare config lock poisoned")
+            .clone()
+    }
 }
 
 /// Process-lifetime shutdown signal exposed to `GET /healthz` so loopback
@@ -375,6 +550,14 @@ struct AppState {
     health: HealthControl,
 }
 
+#[derive(Clone)]
+struct ToolRouteContext {
+    typed_routes_match: bool,
+    http_tool_source: Option<evo_core::contract::ToolSourceV1>,
+    mcp_tool_source: Option<evo_core::contract::ToolSourceV1>,
+    prepare_configs: Option<PrepareConfigTable>,
+}
+
 impl FromRef<AppState> for HttpState {
     fn from_ref(state: &AppState) -> Self {
         state.http.clone()
@@ -392,14 +575,33 @@ pub fn router(state: HttpState) -> Router {
 }
 
 pub fn router_with_health(state: HttpState, health: HealthControl) -> Router {
+    router_with_health_and_prepare_configs(state, health, None)
+}
+
+/// Builds the HTTP router with optional multi-identity cached per-`(host_class,
+/// ingress)` prepare configurations (plan2:D-59, plan2:MT-20, plan2:MT-21).
+pub fn router_with_health_and_prepare_configs(
+    state: HttpState,
+    health: HealthControl,
+    prepare_configs: Option<PrepareConfigTable>,
+) -> Router {
     // The typed routes and this state's configuration are fixed once the
     // server is built, so their complete sources are compared once here.
-    let typed_routes_match = typed_route_tool_source()
-        .is_ok_and(|source| source == state.prepare_config.system_snapshot.tool_source);
+    let http_tool_source = typed_route_tool_source().ok();
+    let mcp_tool_source = evo_mcp::mcp_tool_source().ok();
+    let typed_routes_match = http_tool_source
+        .as_ref()
+        .is_some_and(|source| *source == state.prepare_config.system_snapshot.tool_source);
+    let tool_ctx = Arc::new(ToolRouteContext {
+        typed_routes_match,
+        http_tool_source,
+        mcp_tool_source,
+        prepare_configs,
+    });
     let router = Router::new();
     let router = register_health_routes(router);
     let router = register_health_v2_routes(router);
-    let router = register_tool_routes(router, typed_routes_match);
+    let router = register_tool_routes(router, tool_ctx);
     let router = register_host_routes(router);
     let router = register_host_memory_routes(router);
     let router = register_management_routes(router);
@@ -422,13 +624,17 @@ fn register_health_v2_routes(router: Router<AppState>) -> Router<AppState> {
     router.route("/v2/health", get(v2_health))
 }
 
-fn register_tool_routes(router: Router<AppState>, typed_routes_match: bool) -> Router<AppState> {
+fn register_tool_routes(
+    router: Router<AppState>,
+    tool_ctx: Arc<ToolRouteContext>,
+) -> Router<AppState> {
     router
         .route(
             TOOL_ROUTE_PATHS[0],
             post(
                 move |state: State<HttpState>, headers: HeaderMap, body: Bytes| {
-                    prepare(state, headers, body, typed_routes_match)
+                    let tool_ctx = Arc::clone(&tool_ctx);
+                    prepare(state, headers, body, tool_ctx)
                 },
             ),
         )
@@ -634,11 +840,49 @@ async fn prepare(
     State(state): State<HttpState>,
     headers: HeaderMap,
     body: Bytes,
-    typed_routes_match: bool,
+    tool_ctx: Arc<ToolRouteContext>,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let request: Prepare = strict_typed(&body, "invalid_prepare_payload")?;
-    if !typed_routes_match {
+
+    if let Some(table) = &tool_ctx.prepare_configs {
+        caller.require(&[Role::Agent])?;
+        if caller.namespace() != state.service.trusted_namespace() {
+            return Err(Error::Forbidden.into());
+        }
+        request.validate()?;
+        let (Some(host_class), Some(ingress)) =
+            (caller_identity.host_class(), caller_identity.ingress())
+        else {
+            return Err(Error::Conflict(
+                "missing host_class or ingress on multi-identity caller".into(),
+            )
+            .into());
+        };
+        let config = table.get(host_class, ingress).ok_or_else(|| {
+            Error::Conflict("missing prepare config for caller host_class and ingress".into())
+        })?;
+        evo_engine::hosts::validate_v2_prepare_config(&config)?;
+        let expected_source = match ingress {
+            "http" => tool_ctx.http_tool_source.as_ref(),
+            "mcp_bridge" => tool_ctx.mcp_tool_source.as_ref(),
+            _ => None,
+        };
+        if expected_source != Some(&config.system_snapshot.tool_source) {
+            return Err(Error::Conflict(
+                "complete source differs from actual ingress routes".into(),
+            )
+            .into());
+        }
+        let result = state
+            .service
+            .prepare_complete(&caller, request, &config)
+            .await?;
+        return to_json(result);
+    }
+
+    if !tool_ctx.typed_routes_match {
         // The service is never reached; refuse with its caller/request/config
         // priority before reporting the differing actual route source.
         caller.require(&[Role::Agent])?;

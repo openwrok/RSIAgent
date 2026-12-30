@@ -1068,6 +1068,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.monitoring.consolidation_staging.v1"
                 | "rsia.monitoring.consolidation_run.v1"
                 | "rsia.monitoring.environment_drift.v1"
+                | "rsia.finding_ack.v1"
                 | "rsia.authenticated_bundle.v1"
                 | "rsia.authenticated_bundle.v2"
                 | "rsia.authenticated_bundle.v3"
@@ -6013,15 +6014,12 @@ pub async fn resolve_compiler_inputs(
     let profile: LoadedFrozenCompilerProfile =
         attested_read(s, ctx, "artifact", &selection.registration_id, Role::Admin).await?;
     profile.validate(ctx)?;
-    let watermark = s.watermark(ctx).await?;
-    if watermark.is_none() && request.revoke_watermark != 0 {
-        return Err(Error::Conflict("missing source revoke watermark".into()));
-    }
-    let sequence = watermark
-        .as_ref()
-        .map(|w| u64::try_from(w.0).map_err(|_| Error::Conflict("unknown watermark".into())))
-        .transpose()?
-        .unwrap_or(0);
+    let watermark = s
+        .watermark(ctx)
+        .await?
+        .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+    let sequence =
+        u64::try_from(watermark.0).map_err(|_| Error::Conflict("unknown watermark".into()))?;
     if selection.schema_version != "rsia.formal_profile_selection.v1"
         || selection.profile_id != request.profile.id
         || selection.registration_digest != fingerprint(&profile)?
@@ -6142,7 +6140,7 @@ pub async fn resolve_compiler_inputs(
         capabilities_digest: fingerprint(&profile.capabilities)?,
         purpose: request.purpose,
         application_order: profile.application_order.clone(),
-        watermark,
+        watermark: Some(watermark),
         live_profile_pointer_digest,
         closure,
         binding_digest: String::new(),
@@ -8101,6 +8099,10 @@ pub(crate) async fn issue_complete_authority_in_session(
     ];
     roots.append(&mut capture_roots);
     let closure = read_typed_closure(s, ctx, &roots).await?;
+    let watermark = s
+        .watermark(ctx)
+        .await?
+        .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
     let record = ReadIssuedAuthority::from_parts(ReadIssuedAuthorityView {
         id: format!("formal-authority-{}", ticket.id),
         schema_version: if inputs.binding.is_current() {
@@ -8126,7 +8128,7 @@ pub(crate) async fn issue_complete_authority_in_session(
         grader_captures,
         closure_roots: roots,
         closure,
-        watermark: s.watermark(ctx).await?,
+        watermark: Some(watermark),
         issued_by: ctx.actor().into(),
     })?;
     immutable(s, ctx, "artifact", &record.id, &record).await?;
@@ -10962,15 +10964,11 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
         .await?;
         profile.validate(ctx)?;
         crate::boxed(|| require_complete_profile_adapter(s, ctx, &profile)).await?;
-        let watermark = crate::boxed(|| s.watermark(ctx)).await?;
-        if watermark.is_none() && request.revoke_watermark != 0 {
-            return Err(Error::Conflict("missing source revoke watermark".into()));
-        }
-        let sequence = watermark
-            .as_ref()
-            .map(|w| u64::try_from(w.0).map_err(|_| Error::Conflict("unknown watermark".into())))
-            .transpose()?
-            .unwrap_or(0);
+        let watermark = crate::boxed(|| s.watermark(ctx))
+            .await?
+            .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+        let sequence =
+            u64::try_from(watermark.0).map_err(|_| Error::Conflict("unknown watermark".into()))?;
         if selection.schema_version != "rsia.formal_profile_selection.v1"
             || selection.profile_id != request.profile.id
             || selection.registration_digest != fingerprint(&profile)?
@@ -11134,7 +11132,7 @@ pub(crate) async fn resolve_current_compiler_inputs_inner(
             capabilities_digest: fingerprint(&profile.capabilities)?,
             purpose: request.purpose,
             application_order: profile.application_order.clone(),
-            watermark,
+            watermark: Some(watermark),
             live_profile_pointer_digest,
             closure,
             binding_digest: String::new(),
@@ -13109,6 +13107,9 @@ impl PrincipalAuthorityService {
 impl OwnedPrincipalAuthority {
     async fn serve(&self, path: &std::path::Path, connections: u16) -> Result<Value> {
         use std::os::unix::fs::PermissionsExt;
+        if !evo_storage::projection::projections_complete(&self.store).await? {
+            return Err(Error::Conflict("projection_backfill_required".into()));
+        }
         let listener = tokio::net::UnixListener::bind(path).map_err(|_| Error::Forbidden)?;
         let serving = async {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))

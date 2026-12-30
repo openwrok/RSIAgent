@@ -4,12 +4,18 @@
 //! not execution authority. A use result is derived only from the live E06 run
 //! snapshot and its persisted application and execution receipts.
 use crate::release_store::{
-    HOST_APPLICATION_SCHEMA, HostApplicationRecord, ReleaseStore, TrustedHostExecutionReceipt,
+    HOST_APPLICATION_SCHEMA, HostApplicationRecord, HostSurfaceRecordV2, ReleaseStore,
+    TrustedHostExecutionReceipt,
 };
-use evo_core::contract::{HostSurfaceManifest, SurfaceCoverage, SurfaceItem};
-use evo_core::{Context, Error, Result, Role, identifier};
+use evo_core::contract::{
+    CapabilityLevel, HostCapabilities, HostSurfaceManifest, SurfaceCoverage, SurfaceItem,
+    SystemSnapshot, ToolSourceV1,
+};
+use evo_core::prepare_contract::{CompleteHostPrepareConfig, HostPrepareConfig};
+use evo_core::{Context, Error, Result, Role, hash, identifier};
 use evo_storage::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub use crate::config_precedence_target::{
@@ -19,6 +25,19 @@ pub use crate::config_precedence_target::{
 pub const CLAUDE_CODE_TARGET: &str = "claude-code-mcp-tool-only";
 pub const CLAUDE_CODE_ADAPTER_VERSION: &str = "0.2.0";
 pub const CLAUDE_CODE_SOURCE_DIGEST: &str = "claude_code_mcp_tool_only_v1_fixed_spec";
+
+/// Structural HTTP gateway host identity used for unregistered HTTP callers (plan2:D-59).
+pub const HTTP_GATEWAY_HOST_ID: &str = "rsia-http-structural-gateway";
+/// Structural HTTP gateway surface record identifier (plan2:D-59).
+pub const HTTP_GATEWAY_SURFACE_ID: &str = "rsia-http-structural-surface-v3";
+/// Structural MCP gateway host identity used for unregistered MCP bridge callers (plan2:D-59).
+pub const MCP_GATEWAY_HOST_ID: &str = "rsia-mcp-structural-gateway";
+/// Structural MCP gateway surface record identifier (plan2:D-59).
+pub const MCP_GATEWAY_SURFACE_ID: &str = "rsia-mcp-structural-surface-v3";
+/// Fixed host version of both structural gateways (plan2:D-59).
+pub const STRUCTURAL_GATEWAY_HOST_VERSION: &str = "1.0.0";
+/// Mandatory context preimage shared by all v2.x prepare configs (plan2:D-59).
+pub const REFERENCE_MANDATORY_CONTEXT_INPUT: &[u8] = b"reference-host-mandatory-context-v1";
 
 /// Claude Code has no fixed, smoke-tested host version in this repository.
 /// Merely finding a binary is deliberately insufficient.
@@ -529,10 +548,305 @@ pub async fn verify_host_receipt(
     })
 }
 
+/// Pre-validated certification ranking input for D-59 item 2 surface selection
+/// (plan2:D-59, plan2:MT-21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertifiedSurfaceRank {
+    pub surface_id: String,
+    pub certified_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub certification_n: u64,
+}
+
+/// Resolved surface outcome for a `(host_class, ingress)` prepare config (plan2:D-59).
+#[derive(Debug, Clone)]
+pub enum SelectedHostSurface {
+    Registered(Box<HostSurfaceRecordV2>),
+    UnregisteredGateway,
+}
+
+/// Selects the single authoritative surface record `R` among chain-validated
+/// candidates for one `host_class` (plan2:D-59, plan2:MT-21):
+///
+/// 1. Certified, non-expired (`certified_at_unix <= now_unix_seconds < expires_at_unix`)
+///    surfaces take precedence, ordered by max `(certified_at_unix, certification_n)`.
+/// 2. Uncertified registered-only surfaces fall back to the maximum first-seen
+///    `host_surface.register` audit sequence number (`first_register_audit_seq`).
+/// 3. If no candidate is usable, returns `None` so callers use the gateway surface.
+#[must_use]
+pub fn select_latest_host_surface_v2(
+    candidates: &[(&HostSurfaceRecordV2, i64)],
+    certifications: &[CertifiedSurfaceRank],
+    now_unix_seconds: i64,
+) -> Option<HostSurfaceRecordV2> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let by_id: BTreeMap<&str, &HostSurfaceRecordV2> = candidates
+        .iter()
+        .map(|(record, _)| (record.id.as_str(), *record))
+        .collect();
+
+    if let Some(best_certified) = certifications
+        .iter()
+        .filter(|cert| {
+            cert.certified_at_unix <= now_unix_seconds && now_unix_seconds < cert.expires_at_unix
+        })
+        .filter_map(|cert| {
+            let record = by_id.get(cert.surface_id.as_str())?;
+            Some(((cert.certified_at_unix, cert.certification_n), *record))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, record)| record.clone())
+    {
+        return Some(best_certified);
+    }
+
+    candidates
+        .iter()
+        .max_by(|(rec_a, seq_a), (rec_b, seq_b)| {
+            seq_a.cmp(seq_b).then_with(|| rec_a.id.cmp(&rec_b.id))
+        })
+        .map(|(record, _)| (*record).clone())
+}
+
+/// Resolves the latest usable `HostSurfaceRecordV2` (or unregistered gateway
+/// fallback) for every requested `host_class` in a single startup/refresh
+/// pass over storage (plan2:D-59, plan2:MT-20, plan2:MT-21).
+///
+/// Must be called only at startup or upon surface registration refresh, never
+/// on the `prepare` hot path.
+pub async fn resolve_host_surfaces_for_classes(
+    admin: &Context,
+    store: &Store,
+    host_classes: &BTreeSet<String>,
+    certifications_by_class: &BTreeMap<String, Vec<CertifiedSurfaceRank>>,
+    now_unix_seconds: i64,
+) -> Result<BTreeMap<String, SelectedHostSurface>> {
+    admin.require(&[Role::Admin])?;
+    let by_class =
+        ReleaseStore::list_live_host_surfaces_v2_by_class(admin, store, host_classes).await?;
+    let mut resolved = BTreeMap::new();
+    for host_class in host_classes {
+        let selected = match by_class.get(host_class) {
+            Some(entries) if !entries.is_empty() => {
+                let refs: Vec<(&HostSurfaceRecordV2, i64)> =
+                    entries.iter().map(|(record, seq)| (record, *seq)).collect();
+                let certs = certifications_by_class
+                    .get(host_class)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                match select_latest_host_surface_v2(&refs, certs, now_unix_seconds) {
+                    Some(record) => SelectedHostSurface::Registered(Box::new(record)),
+                    None => SelectedHostSurface::UnregisteredGateway,
+                }
+            }
+            _ => SelectedHostSurface::UnregisteredGateway,
+        };
+        resolved.insert(host_class.clone(), selected);
+    }
+    Ok(resolved)
+}
+
+/// Validates that a multi-identity v2.x [`CompleteHostPrepareConfig`] adheres
+/// to D-59, MT-07, and MT-20 invariants: `capability_level == ToolOnly`,
+/// `host_capabilities == {fs_read}/{fs_read}`, `model_id == "disabled"`, and
+/// no `uncertified-` host prefix.
+pub fn validate_v2_prepare_config(config: &CompleteHostPrepareConfig) -> Result<()> {
+    config.validate()?;
+    let expected_caps = BTreeSet::from(["fs_read".to_string()]);
+    if config.capability_level != CapabilityLevel::ToolOnly {
+        return Err(Error::Conflict(
+            "v2 prepare config capability_level must be ToolOnly".into(),
+        ));
+    }
+    if config.host_capabilities.available != expected_caps
+        || config.host_capabilities.granted != expected_caps
+    {
+        return Err(Error::Conflict(
+            "v2 prepare config host_capabilities must be {fs_read}".into(),
+        ));
+    }
+    if config.system_snapshot.model_id != "disabled" {
+        return Err(Error::Conflict(
+            "v2 prepare config model_id must be disabled".into(),
+        ));
+    }
+    if config.system_snapshot.host_id.starts_with("uncertified-") {
+        return Err(Error::Conflict(
+            "host_id must never use the uncertified- prefix".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds a [`CompleteHostPrepareConfig`] for `(host_class, ingress)` using
+/// the exact field mapping for registered vs. unregistered surfaces
+/// (plan2:D-59, plan2:MT-07, plan2:MT-20).
+pub fn build_host_prepare_config_for_ingress(
+    base_profile_id: &str,
+    host_class: &str,
+    ingress: &str,
+    selected: &SelectedHostSurface,
+    tool_source: ToolSourceV1,
+) -> Result<CompleteHostPrepareConfig> {
+    identifier(base_profile_id)?;
+    identifier(host_class)?;
+    let (gateway_host_id, gateway_surface_id) = match ingress {
+        "http" => (HTTP_GATEWAY_HOST_ID, HTTP_GATEWAY_SURFACE_ID),
+        "mcp_bridge" => (MCP_GATEWAY_HOST_ID, MCP_GATEWAY_SURFACE_ID),
+        _ => {
+            return Err(Error::Invalid(
+                "unsupported ingress for prepare config".into(),
+            ));
+        }
+    };
+    let profile_id = format!("{base_profile_id}:{host_class}:{ingress}");
+    identifier(&profile_id)?;
+    let (host_id, host_version, host_surface_id) = match selected {
+        SelectedHostSurface::Registered(record) => (
+            record.manifest.host.clone(),
+            record.manifest.host_version.clone(),
+            record.id.clone(),
+        ),
+        SelectedHostSurface::UnregisteredGateway => (
+            gateway_host_id.to_string(),
+            STRUCTURAL_GATEWAY_HOST_VERSION.to_string(),
+            gateway_surface_id.to_string(),
+        ),
+    };
+    let fs_read = BTreeSet::from(["fs_read".to_string()]);
+    let legacy = HostPrepareConfig {
+        profile_id: profile_id.clone(),
+        system_snapshot: SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v2".into(),
+            profile_id,
+            host_id,
+            host_version,
+            model_id: "disabled".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(REFERENCE_MANDATORY_CONTEXT_INPUT),
+        },
+        host_surface_id,
+        host_capabilities: HostCapabilities {
+            available: fs_read.clone(),
+            granted: fs_read,
+        },
+        evolution_enabled: true,
+        capability_level: CapabilityLevel::ToolOnly,
+    };
+    let complete = CompleteHostPrepareConfig::from_producer(&legacy, tool_source)?;
+    validate_v2_prepare_config(&complete)?;
+    Ok(complete)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_certification::{ApprovalPresence, HostCertificationV1, select_certification};
+    use evo_core::contract::{
+        HostSurfaceClassificationV2, HostSurfaceRegistrationV2, ReviewedHostSourceEnvelopeV1,
+    };
     use std::path::PathBuf;
+
+    fn sample_tool_source(domain: &str) -> ToolSourceV1 {
+        if domain == "http_protocol" {
+            let paths = [
+                "/v1/tools/prepare",
+                "/v1/tools/feedback",
+                "/v1/tools/propose",
+                "/v1/tools/inspect",
+            ];
+            let definitions = evo_core::contract::MODEL_TOOLS
+                .into_iter()
+                .zip(paths)
+                .map(|(name, path)| {
+                    serde_json::json!({
+                        "name": name,
+                        "path": path,
+                        "method": "POST",
+                        "input_schema": {"type": "object"}
+                    })
+                })
+                .collect();
+            ToolSourceV1 {
+                schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+                domain: "http_protocol".into(),
+                producer_id: "evo-http.typed_routes".into(),
+                producer_version: "rsia.http_typed_routes.v1".into(),
+                definitions,
+            }
+        } else {
+            let definitions = evo_core::contract::MODEL_TOOLS
+                .into_iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "name": name,
+                        "description": "test tool",
+                        "inputSchema": {"type": "object"}
+                    })
+                })
+                .collect();
+            ToolSourceV1 {
+                schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+                domain: "mcp_protocol".into(),
+                producer_id: "rmcp.ToolRouter.list_all".into(),
+                producer_version: "rmcp-3.9.0".into(),
+                definitions,
+            }
+        }
+    }
+
+    async fn register_sample_surface(
+        admin: &Context,
+        store: &Store,
+        id: &str,
+        host: &str,
+        version: &str,
+    ) -> HostSurfaceRecordV2 {
+        let original = serde_json::json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": host,
+            "host_version": version,
+            "declarations": [{
+                "name": "model",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "value", "value": "disabled"}
+            }]
+        });
+        let source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&original).unwrap(),
+        };
+        let raw_source = serde_json::to_string(&source).unwrap();
+        register_reviewed_host_surface_json(
+            admin,
+            store,
+            id,
+            &raw_source,
+            HostSurfaceRegistrationV2 {
+                adapter_version: "1.0.0".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::RuntimeOwned,
+                    mapped_field: None,
+                    consumer: None,
+                    reason: "ToolOnly test surface".into(),
+                    renamed_from: None,
+                    test_ref: None,
+                    capability: None,
+                }],
+                retired: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    }
 
     #[test]
     fn claude_code_is_blocked_without_real_smoke() {
@@ -557,5 +871,474 @@ mod tests {
                 if message == "supported item consumer differs from field contract"
         ));
         assert!(manifest.host_version.starts_with("unverified-"));
+    }
+
+    #[tokio::test]
+    async fn select_latest_host_surface_prefers_valid_certification_then_register_audit_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("select.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+        let admin = Context::new("d59-ns", "service-admin", Role::Admin).unwrap();
+        let s1 = register_sample_surface(&admin, &store, "hc-a-surf-1", "hc-a", "1.0.0").await;
+        let s2 = register_sample_surface(&admin, &store, "hc-a-surf-2", "hc-a", "2.0.0").await;
+
+        // Without certifications, higher first-seen audit seq (s2) wins.
+        let picked_uncert =
+            select_latest_host_surface_v2(&[(&s1, 10), (&s2, 20)], &[], 1_700_000_000).unwrap();
+        assert_eq!(picked_uncert.id, "hc-a-surf-2");
+
+        // With valid certifications, higher certified_at wins even if audit seq is lower;
+        // on tie in certified_at, higher certification_n wins; expired certs are ignored.
+        let now = 1_770_000_000i64;
+        let certs = vec![
+            CertifiedSurfaceRank {
+                surface_id: s1.id.clone(),
+                certified_at_unix: now - 100,
+                expires_at_unix: now + 86_400,
+                certification_n: 2,
+            },
+            CertifiedSurfaceRank {
+                surface_id: s2.id.clone(),
+                certified_at_unix: now - 100,
+                expires_at_unix: now + 86_400,
+                certification_n: 1,
+            },
+        ];
+        let picked_cert_tie =
+            select_latest_host_surface_v2(&[(&s1, 10), (&s2, 20)], &certs, now).unwrap();
+        assert_eq!(picked_cert_tie.id, "hc-a-surf-1");
+
+        // Newer certified_at_unix MUST beat an older certification even with smaller certification_n.
+        let certs_newer_wins = vec![
+            CertifiedSurfaceRank {
+                surface_id: s1.id.clone(),
+                certified_at_unix: now - 50,
+                expires_at_unix: now + 86_400,
+                certification_n: 1,
+            },
+            CertifiedSurfaceRank {
+                surface_id: s2.id.clone(),
+                certified_at_unix: now - 500,
+                expires_at_unix: now + 86_400,
+                certification_n: 9,
+            },
+        ];
+        let picked_newer =
+            select_latest_host_surface_v2(&[(&s1, 10), (&s2, 20)], &certs_newer_wins, now).unwrap();
+        assert_eq!(picked_newer.id, "hc-a-surf-1");
+
+        // Cross-check agreement with host_certification::select_certification.
+        let make_cert =
+            |id: &str, certified_at: &str, expires_at: &str, digest: &str| HostCertificationV1 {
+                schema: crate::host_certification::HOST_CERTIFICATION_SCHEMA.into(),
+                id: id.into(),
+                host_id: "hc-a".into(),
+                host_class: "hc-a".into(),
+                semver_exact: "1.0.0".into(),
+                binary_sha256: "a".repeat(64),
+                mcp_protocol_version: "2025-06-18".into(),
+                capability_surface_digest: "b".repeat(64),
+                terms_snapshot: vec![],
+                credential_reachability: "c".repeat(64),
+                certified_at_utc: certified_at.into(),
+                expires_at_utc: expires_at.into(),
+                manifest_digest: digest.into(),
+                smoke_receipts_sha256: "d".repeat(64),
+                approval_presence: ApprovalPresence::Unenforced,
+                renewal_of: None,
+            };
+        let hc1 = make_cert(
+            "hostcert-hc-a-1.0-2",
+            "2026-12-01T00:00:00Z",
+            "2027-03-01T00:00:00Z",
+            &s1.manifest_digest,
+        );
+        let hc2 = make_cert(
+            "hostcert-hc-a-1.0-1",
+            "2026-12-01T00:00:00Z",
+            "2027-03-01T00:00:00Z",
+            &s2.manifest_digest,
+        );
+        assert_eq!(
+            select_certification([&hc1, &hc2]).unwrap().id,
+            "hostcert-hc-a-1.0-2"
+        );
+        let hc_newer_small_n = make_cert(
+            "hostcert-hc-a-1.0-1",
+            "2026-12-10T00:00:00Z",
+            "2027-03-01T00:00:00Z",
+            &s1.manifest_digest,
+        );
+        let hc_older_big_n = make_cert(
+            "hostcert-hc-a-1.0-9",
+            "2026-12-01T00:00:00Z",
+            "2027-03-01T00:00:00Z",
+            &s2.manifest_digest,
+        );
+        assert_eq!(
+            select_certification([&hc_newer_small_n, &hc_older_big_n])
+                .unwrap()
+                .id,
+            "hostcert-hc-a-1.0-1"
+        );
+
+        // When all certifications are expired, falls back to uncertified audit seq order.
+        let expired = vec![CertifiedSurfaceRank {
+            surface_id: s1.id.clone(),
+            certified_at_unix: now - 10_000,
+            expires_at_unix: now, // boundary: now < expires_at_unix is false
+            certification_n: 9,
+        }];
+        let picked_expired =
+            select_latest_host_surface_v2(&[(&s1, 10), (&s2, 20)], &expired, now).unwrap();
+        assert_eq!(picked_expired.id, "hc-a-surf-2");
+
+        // Store-backed resolve_host_surfaces_for_classes picks s2 for hc-a and gateway for hc-b.
+        let classes = BTreeSet::from(["hc-a".to_string(), "hc-b".to_string()]);
+        let resolved =
+            resolve_host_surfaces_for_classes(&admin, &store, &classes, &BTreeMap::new(), now)
+                .await
+                .unwrap();
+        match resolved.get("hc-a").unwrap() {
+            SelectedHostSurface::Registered(rec) => assert_eq!(rec.id, "hc-a-surf-2"),
+            SelectedHostSurface::UnregisteredGateway => panic!("expected hc-a registered"),
+        }
+        assert!(matches!(
+            resolved.get("hc-b").unwrap(),
+            SelectedHostSurface::UnregisteredGateway
+        ));
+        assert_eq!(store.host_surface_audit_scan_count(), 1);
+        store.close().await;
+    }
+
+    #[test]
+    fn build_host_prepare_config_matches_unregistered_table_and_rejects_bad_capabilities() {
+        let http_cfg = build_host_prepare_config_for_ingress(
+            "default",
+            "hc-a",
+            "http",
+            &SelectedHostSurface::UnregisteredGateway,
+            sample_tool_source("http_protocol"),
+        )
+        .unwrap();
+        assert_eq!(http_cfg.profile_id, "default:hc-a:http");
+        assert_eq!(http_cfg.system_snapshot.host_id, HTTP_GATEWAY_HOST_ID);
+        assert_eq!(http_cfg.host_surface_id, HTTP_GATEWAY_SURFACE_ID);
+        assert_eq!(http_cfg.system_snapshot.host_version, "1.0.0");
+        assert_eq!(http_cfg.system_snapshot.model_id, "disabled");
+        assert_eq!(
+            http_cfg.system_snapshot.mandatory_context_digest,
+            hash(REFERENCE_MANDATORY_CONTEXT_INPUT)
+        );
+        assert_eq!(http_cfg.capability_level, CapabilityLevel::ToolOnly);
+        assert!(http_cfg.evolution_enabled);
+
+        let mcp_cfg = build_host_prepare_config_for_ingress(
+            "default",
+            "hc-a",
+            "mcp_bridge",
+            &SelectedHostSurface::UnregisteredGateway,
+            sample_tool_source("mcp_protocol"),
+        )
+        .unwrap();
+        assert_eq!(mcp_cfg.profile_id, "default:hc-a:mcp_bridge");
+        assert_eq!(mcp_cfg.system_snapshot.host_id, MCP_GATEWAY_HOST_ID);
+        assert_eq!(mcp_cfg.host_surface_id, MCP_GATEWAY_SURFACE_ID);
+
+        // Reject capability_level != ToolOnly.
+        let mut bad_level = http_cfg.clone();
+        bad_level.capability_level = CapabilityLevel::Attached;
+        assert!(validate_v2_prepare_config(&bad_level).is_err());
+
+        // Reject host_capabilities != {fs_read}.
+        let mut bad_caps = http_cfg.clone();
+        bad_caps.host_capabilities.available.insert("shell".into());
+        assert!(validate_v2_prepare_config(&bad_caps).is_err());
+
+        // Reject model_id != "disabled".
+        let mut bad_model = http_cfg.clone();
+        bad_model.system_snapshot.model_id = "custom-model".into();
+        assert!(validate_v2_prepare_config(&bad_model).is_err());
+
+        // Reject uncertified- host_id prefix.
+        let mut bad_host = http_cfg;
+        bad_host.system_snapshot.host_id = "uncertified-hc-a".into();
+        assert!(validate_v2_prepare_config(&bad_host).is_err());
+    }
+
+    #[tokio::test]
+    async fn list_live_host_surfaces_enforces_filters_namespace_isolation_and_storage_error_propagation()
+     {
+        use crate::release_store::{HOST_SURFACE_RECORD_SCHEMA_V2, validate_host_record_v2_source};
+        use evo_core::contract::{host_surface_upgrade_diff_v2, host_surface_v2_from_source};
+        use evo_core::{canonical_fingerprint, fingerprint};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("surface-filters.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+
+        let admin_other = Context::new("d59-other-ns", "service-admin", Role::Admin).unwrap();
+        let admin_target = Context::new("d59-target-ns", "service-admin", Role::Admin).unwrap();
+
+        // 1. Cross-namespace audit isolation (plan2:D-59, plan2:MT-21):
+        // Register "hc-a-shared" in d59-other-ns FIRST (earliest audit seq), then
+        // register "hc-a-older" followed by "hc-a-shared" in d59-target-ns.
+        // Without WHERE namespace = ?1, MIN(seq) for "hc-a-shared" would pick the
+        // foreign namespace's lower seq and select "hc-a-older" instead.
+        register_sample_surface(&admin_other, &store, "hc-a-shared", "hc-a", "0.9.0").await;
+        register_sample_surface(&admin_other, &store, "hc-other-only", "hc-a", "0.9.1").await;
+        register_sample_surface(&admin_target, &store, "hc-a-older", "hc-a", "1.0.0").await;
+        register_sample_surface(&admin_target, &store, "hc-a-shared", "hc-a", "2.0.0").await;
+
+        {
+            let mut session = store.session().await.unwrap();
+            let seqs = session
+                .host_surface_register_first_seqs(&admin_target)
+                .await
+                .unwrap();
+            assert!(!seqs.contains_key("hc-other-only"));
+            assert!(seqs["hc-a-shared"] > seqs["hc-a-older"]);
+            session.commit().await.unwrap();
+        }
+
+        // 2. Historical new-use violation (contains RSIA protocol tool "evo_prepare")
+        // seeded with a valid Admin content witness and a HIGHER audit seq must be
+        // filtered out by validate_host_surface_v2_new_use.
+        let proto_original = serde_json::json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "hc-a",
+            "host_version": "3.0.0",
+            "declarations": [{
+                "name": "evo_prepare",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "value", "value": "disabled"}
+            }]
+        });
+        let proto_source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&proto_original).unwrap(),
+        };
+        let proto_reg = HostSurfaceRegistrationV2 {
+            adapter_version: "1.0.0".into(),
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "evo_prepare".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "historical protocol fixture".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+            retired: vec![],
+        };
+        let (proto_manifest, proto_typed) =
+            host_surface_v2_from_source(&proto_source, &proto_reg).unwrap();
+        let proto_diff = host_surface_upgrade_diff_v2(&proto_manifest, None).unwrap();
+        let proto_record = HostSurfaceRecordV2 {
+            id: "hc-a-historical-protocol".into(),
+            schema_version: HOST_SURFACE_RECORD_SCHEMA_V2.into(),
+            manifest_digest: fingerprint(&proto_manifest).unwrap(),
+            manifest: proto_manifest,
+            source: proto_source,
+            extracted: vec!["evo_prepare".into()],
+            extracted_typed: proto_typed,
+            predecessor_surface_id: None,
+            upgrade_diff: proto_diff,
+        };
+        validate_host_record_v2_source(&proto_record).unwrap();
+        {
+            let mut session = store.session().await.unwrap();
+            session
+                .put(
+                    &admin_target,
+                    "artifact",
+                    &proto_record.id,
+                    admin_target.actor(),
+                    &proto_record,
+                )
+                .await
+                .unwrap();
+            let op = format!(
+                "formal.admin.content.v1.{}",
+                fingerprint(&(admin_target.namespace(), "artifact", &proto_record.id)).unwrap()
+            );
+            let entity = fingerprint(&(
+                admin_target.namespace(),
+                "artifact",
+                &proto_record.id,
+                canonical_fingerprint(&proto_record).unwrap(),
+            ))
+            .unwrap();
+            session.audit(&admin_target, &op, &entity).await.unwrap();
+            session
+                .audit(&admin_target, "host_surface.register", &proto_record.id)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+        }
+
+        // 3. Valid Attached/Supported surface registered with an EVEN HIGHER audit seq
+        // must be filtered out by validate_host_capability_level(..., ToolOnly).
+        let attached_original = serde_json::json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "hc-a",
+            "host_version": "4.0.0",
+            "declarations": [{
+                "name": "model",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "value", "value": "disabled"}
+            }]
+        });
+        let attached_source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&attached_original).unwrap(),
+        };
+        register_reviewed_host_surface_json(
+            &admin_target,
+            &store,
+            "hc-a-attached-supported",
+            &serde_json::to_string(&attached_source).unwrap(),
+            HostSurfaceRegistrationV2 {
+                adapter_version: "1.0.0".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::Supported,
+                    mapped_field: Some("host.model".into()),
+                    consumer: Some("runner".into()),
+                    reason: "software attached fixture".into(),
+                    renamed_from: None,
+                    test_ref: Some("software model projection fixture".into()),
+                    capability: Some("fs_read".into()),
+                }],
+                retired: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 4. An unwitnessed surface (deterministic Error::Conflict refusal) with the
+        // highest audit seq must be skipped without aborting resolution.
+        let mut unwitnessed = proto_record.clone();
+        unwitnessed.id = "hc-a-unwitnessed".into();
+        {
+            let mut session = store.session().await.unwrap();
+            session
+                .put(
+                    &admin_target,
+                    "artifact",
+                    &unwitnessed.id,
+                    admin_target.actor(),
+                    &unwitnessed,
+                )
+                .await
+                .unwrap();
+            session
+                .audit(&admin_target, "host_surface.register", &unwitnessed.id)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+        }
+
+        let classes = BTreeSet::from(["hc-a".to_string()]);
+        let resolved = resolve_host_surfaces_for_classes(
+            &admin_target,
+            &store,
+            &classes,
+            &BTreeMap::new(),
+            1_770_000_000,
+        )
+        .await
+        .unwrap();
+        match resolved.get("hc-a").unwrap() {
+            SelectedHostSurface::Registered(rec) => assert_eq!(rec.id, "hc-a-shared"),
+            SelectedHostSurface::UnregisteredGateway => {
+                panic!(
+                    "expected hc-a-shared to win after filtering foreign/protocol/attached/unwitnessed surfaces"
+                )
+            }
+        }
+
+        // 5. Storage / internal error inside validate_host_surface_v2_live_in_session
+        // MUST propagate as Err(Error::Internal) instead of silently falling back.
+        let chain_child_original = serde_json::json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "hc-b",
+            "host_version": "2.0.0",
+            "declarations": [{
+                "name": "model",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "value", "value": "disabled"}
+            }]
+        });
+        let chain_child_source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&chain_child_original).unwrap(),
+        };
+        register_sample_surface(&admin_target, &store, "hc-b-base", "hc-b", "1.0.0").await;
+        register_reviewed_host_surface_json(
+            &admin_target,
+            &store,
+            "hc-b-child",
+            &serde_json::to_string(&chain_child_source).unwrap(),
+            HostSurfaceRegistrationV2 {
+                adapter_version: "1.0.0".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::RuntimeOwned,
+                    mapped_field: None,
+                    consumer: None,
+                    reason: "ToolOnly chained test surface".into(),
+                    renamed_from: None,
+                    test_ref: None,
+                    capability: None,
+                }],
+                retired: vec![],
+            },
+            Some("hc-b-base".to_string()),
+        )
+        .await
+        .unwrap();
+        store.close().await;
+
+        let corrupt_status = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE audit SET previous_hash = X'ff' WHERE namespace = 'd59-target-ns'\"); c.commit(); c.close()",
+            ])
+            .arg(&db)
+            .status()
+            .unwrap();
+        assert!(corrupt_status.success());
+
+        let reopened = Store::open(&db).await.unwrap();
+        let classes_b = BTreeSet::from(["hc-b".to_string()]);
+        let err = resolve_host_surfaces_for_classes(
+            &admin_target,
+            &reopened,
+            &classes_b,
+            &BTreeMap::new(),
+            1_770_000_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Internal),
+            "storage error must propagate instead of falling back to gateway, got: {err:?}"
+        );
+        reopened.close().await;
     }
 }
