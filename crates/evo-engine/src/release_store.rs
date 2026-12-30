@@ -923,16 +923,37 @@ impl ReleaseStore {
         registration: HostSurfaceRegistrationV2,
         predecessor_surface_id: Option<String>,
     ) -> Result<HostSurfaceRecordV2> {
+        let mut session = store.session().await?;
+        let record = Self::register_host_surface_from_source_in_session(
+            ctx,
+            &mut session,
+            id,
+            source,
+            registration,
+            predecessor_surface_id,
+        )
+        .await?;
+        session.commit().await?;
+        Ok(record)
+    }
+
+    pub(crate) async fn register_host_surface_from_source_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        id: &str,
+        source: ReviewedHostSourceEnvelopeV1,
+        registration: HostSurfaceRegistrationV2,
+        predecessor_surface_id: Option<String>,
+    ) -> Result<HostSurfaceRecordV2> {
         ctx.require(&[Role::Admin])?;
         identifier(id)?;
         let (manifest, extracted_typed) = host_surface_v2_from_source(&source, &registration)?;
-        crate::hosts::validate_registerable_host_v2(&manifest.host, &manifest.host_version)?;
+        crate::hosts::validate_registerable_or_certified_host_v2(session, ctx, &manifest).await?;
         if predecessor_surface_id.as_deref() == Some(id) {
             return Err(Error::Conflict("self predecessor".into()));
         }
-        let mut session = store.session().await?;
         let predecessor = match predecessor_surface_id.as_deref() {
-            Some(id) => Some(load_host_surface_predecessor_v2(&mut session, ctx, id).await?),
+            Some(id) => Some(load_host_surface_predecessor_v2(session, ctx, id).await?),
             None => None,
         };
         if predecessor
@@ -980,8 +1001,7 @@ impl ReleaseStore {
                     "host surface id reused with different content".into(),
                 ));
             }
-            let existing = validate_host_surface_v2_live_in_session(&mut session, ctx, id).await?;
-            session.commit().await?;
+            let existing = validate_host_surface_v2_live_in_session(session, ctx, id).await?;
             return Ok(existing);
         }
         validate_host_surface_v2_new_use(&record.manifest)?;
@@ -997,10 +1017,165 @@ impl ReleaseStore {
                 .put_edge(ctx, "artifact", id, "artifact", predecessor_id)
                 .await?;
         }
-        crate::formal_authority::attest_content(&mut session, ctx, "artifact", id, &record).await?;
+        crate::formal_authority::attest_content(session, ctx, "artifact", id, &record).await?;
         session.audit(ctx, "host_surface.register", id).await?;
-        session.commit().await?;
         Ok(record)
+    }
+
+    /// Validates a `host_surface.register` admission request without writing
+    /// any rows (plan2:D-57, plan2:AM-41, plan2:H2-10, plan2:D-121).
+    pub(crate) async fn validate_host_surface_register_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        source: &ReviewedHostSourceEnvelopeV1,
+        registration: &HostSurfaceRegistrationV2,
+        certification: Option<&serde_json::Value>,
+        approval_presence: crate::host_certification::ApprovalPresence,
+    ) -> Result<()> {
+        ctx.require(&[Role::Admin])?;
+        let (manifest, extracted_typed) = host_surface_v2_from_source(source, registration)?;
+        match certification {
+            None => {
+                crate::hosts::validate_registerable_host_v2(&manifest.host, &manifest.host_version)
+                    .map_err(|_| {
+                        Error::Conflict(crate::host_certification::HOST_SURFACE_REJECTED.into())
+                    })?;
+                Ok(())
+            }
+            Some(cert_value) => {
+                let _cert = validate_certification_admission_in_session(
+                    ctx,
+                    session,
+                    &manifest,
+                    &extracted_typed,
+                    cert_value,
+                    approval_presence,
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Atomically validates and writes a `rsia.host_certification.v1` artifact
+    /// and its `HostSurfaceRecordV2` in one SQLite write transaction
+    /// (plan2:D-57, plan2:AM-41, plan2:H2-10).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_certified_host_surface_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        id: &str,
+        source: ReviewedHostSourceEnvelopeV1,
+        registration: HostSurfaceRegistrationV2,
+        predecessor_surface_id: Option<String>,
+        certification_value: &serde_json::Value,
+        approval_presence: crate::host_certification::ApprovalPresence,
+        fail_after_certification: bool,
+    ) -> Result<(
+        HostSurfaceRecordV2,
+        crate::host_certification::HostCertificationV1,
+    )> {
+        ctx.require(&[Role::Admin])?;
+        identifier(id)?;
+        let (manifest, extracted_typed) = host_surface_v2_from_source(&source, &registration)?;
+        let cert = validate_certification_admission_in_session(
+            ctx,
+            session,
+            &manifest,
+            &extracted_typed,
+            certification_value,
+            approval_presence,
+        )
+        .await?;
+        if predecessor_surface_id.as_deref() == Some(id) {
+            return Err(Error::Conflict("self predecessor".into()));
+        }
+        let predecessor = match predecessor_surface_id.as_deref() {
+            Some(pred_id) => Some(load_host_surface_predecessor_v2(session, ctx, pred_id).await?),
+            None => None,
+        };
+        if predecessor
+            .as_ref()
+            .is_some_and(|previous| previous.host() != manifest.host)
+        {
+            return Err(Error::Conflict(
+                "host surface predecessor belongs to another host".into(),
+            ));
+        }
+        let upgrade_diff = host_surface_upgrade_diff_v2(
+            &manifest,
+            predecessor.as_ref().map(|value| value.manifest()),
+        )?;
+        let record = HostSurfaceRecordV2 {
+            id: id.into(),
+            schema_version: HOST_SURFACE_RECORD_SCHEMA_V2.into(),
+            manifest_digest: fingerprint(&manifest)?,
+            source,
+            extracted: extracted_typed
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            extracted_typed,
+            manifest,
+            predecessor_surface_id,
+            upgrade_diff,
+        };
+        validate_host_record_v2_source(&record)?;
+        validate_host_surface_v2_predecessor(&record, predecessor.as_ref())?;
+        let raw = serde_json::to_string(&record).map_err(|_| Error::Internal)?;
+        evo_core::contract::decode_host_surface_record_v2_json(&raw)?;
+        let surface_exists = if let Some(existing) = session
+            .get::<serde_json::Value>(ctx, "artifact", id)
+            .await?
+        {
+            let existing: HostSurfaceRecordV2 = serde_json::from_value(existing).map_err(|_| {
+                Error::Conflict("host surface id reused with different content".into())
+            })?;
+            if fingerprint(&existing)? != fingerprint(&record)? {
+                return Err(Error::Conflict(
+                    "host surface id reused with different content".into(),
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        validate_host_surface_v2_new_use(&record.manifest)?;
+        if !surface_exists {
+            session
+                .admit_capacity(&[(evo_core::capacity::CapacityItem::HostSurface, 1)])
+                .await?;
+        }
+        // Write the immutable Admin-witnessed certification record first, then
+        // the host surface record, inside this single SQLite transaction.
+        session
+            .put(ctx, "artifact", &cert.id, ctx.actor(), &cert)
+            .await?;
+        crate::formal_authority::attest_content(session, ctx, "artifact", &cert.id, &cert).await?;
+        session
+            .audit(ctx, "host_certification.register", &cert.id)
+            .await?;
+        if fail_after_certification {
+            return Err(Error::Conflict(
+                "injected_fault_after_certification_write".into(),
+            ));
+        }
+        if !surface_exists {
+            session
+                .put(ctx, "artifact", id, ctx.actor(), &record)
+                .await?;
+            if let Some(predecessor_id) = &record.predecessor_surface_id {
+                session
+                    .put_edge(ctx, "artifact", id, "artifact", predecessor_id)
+                    .await?;
+            }
+            crate::formal_authority::attest_content(session, ctx, "artifact", id, &record).await?;
+            session.audit(ctx, "host_surface.register", id).await?;
+            Ok((record, cert))
+        } else {
+            let existing = validate_host_surface_v2_live_in_session(session, ctx, id).await?;
+            Ok((existing, cert))
+        }
     }
 
     pub async fn prepare_run(
@@ -2037,6 +2212,101 @@ async fn require_body_witness<T: Serialize>(
     Ok(())
 }
 
+pub(crate) async fn has_admin_body_witness<T: Serialize>(
+    session: &mut Session,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    body: &T,
+) -> Result<bool> {
+    match require_body_witness(session, ctx, kind, id, body, Role::Admin).await {
+        Ok(()) => Ok(true),
+        Err(error @ (Error::ClockRegressed | Error::Internal)) => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
+async fn validate_certification_admission_in_session(
+    ctx: &Context,
+    session: &mut Session,
+    manifest: &HostSurfaceManifestV2,
+    extracted_typed: &[HostSurfaceDeclarationV2],
+    cert_value: &serde_json::Value,
+    approval_presence: crate::host_certification::ApprovalPresence,
+) -> Result<crate::host_certification::HostCertificationV1> {
+    use crate::host_certification::{
+        CertificationInput, HOST_CERTIFICATION_INVALID, HOST_CERTIFICATION_SCHEMA,
+        HostCertificationV1, PriorCertification, capability_surface_from_manifest,
+        check_host_certification, host_certification_prefix,
+    };
+
+    let invalid = || Error::Conflict(HOST_CERTIFICATION_INVALID.into());
+    let raw = serde_json::to_string(cert_value).map_err(|_| invalid())?;
+    let cert = HostCertificationV1::parse(&raw).map_err(|_| invalid())?;
+    let mut prior_owned: Vec<(HostCertificationV1, bool)> = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    if let Some(prefix) = host_certification_prefix(&cert.host_id, &cert.semver_exact) {
+        for (row_id, row_body) in session.artifacts_with_id_prefix(ctx, &prefix).await? {
+            let parsed = HostCertificationV1::parse(&row_body).map_err(|_| invalid())?;
+            if parsed.id != row_id {
+                return Err(invalid());
+            }
+            let admin_witnessed =
+                has_admin_body_witness(session, ctx, "artifact", &row_id, &parsed).await?;
+            seen_ids.insert(row_id);
+            prior_owned.push((parsed, admin_witnessed));
+        }
+    }
+    if let Some(prev_id) = cert.renewal_of.iter().flatten().next()
+        && !prev_id.is_empty()
+        && !seen_ids.contains(prev_id)
+        && identifier(prev_id).is_ok()
+        && let Some(row) = session.object_row(ctx, "artifact", prev_id).await?
+    {
+        let parsed = HostCertificationV1::parse(&row.body).map_err(|_| invalid())?;
+        if parsed.id != row.id {
+            return Err(invalid());
+        }
+        let admin_witnessed =
+            has_admin_body_witness(session, ctx, "artifact", &row.id, &parsed).await?;
+        prior_owned.push((parsed, admin_witnessed));
+    }
+    let prior: Vec<PriorCertification<'_>> = prior_owned
+        .iter()
+        .map(|(record, admin_witnessed)| PriorCertification {
+            record,
+            admin_witnessed: *admin_witnessed,
+        })
+        .collect();
+    let surface = capability_surface_from_manifest(manifest, extracted_typed)?;
+    let now_unix_seconds = session.now()?;
+    check_host_certification(&CertificationInput {
+        certification: &cert,
+        manifest,
+        surface: &surface,
+        now_unix_seconds,
+        approval_presence,
+        prior: &prior,
+    })
+    .map_err(|_| invalid())?;
+    if session
+        .object_row(ctx, "artifact", &cert.id)
+        .await?
+        .is_some()
+    {
+        return Err(invalid());
+    }
+    let cert_count = session
+        .count_artifacts_by_schema_field_instance(ctx, HOST_CERTIFICATION_SCHEMA)
+        .await?;
+    if cert_count >= evo_core::capacity::MAX_HOST_CERTIFICATIONS {
+        return Err(Error::Conflict(
+            "host_certifications capacity exceeded".into(),
+        ));
+    }
+    Ok(cert)
+}
+
 async fn revalidate_release(
     session: &mut Session,
     ctx: &Context,
@@ -2249,10 +2519,12 @@ pub(crate) async fn validate_host_surface_v2_live_in_session(
                     return Err(Error::Conflict("host surface id alias".into()));
                 }
                 validate_host_record_v2_source(&record)?;
-                crate::hosts::validate_registerable_host_v2(
-                    &record.manifest.host,
-                    &record.manifest.host_version,
-                )?;
+                crate::hosts::validate_registerable_or_certified_host_v2(
+                    session,
+                    ctx,
+                    &record.manifest,
+                )
+                .await?;
                 require_body_witness(session, ctx, "artifact", &cursor, &record, Role::Admin)
                     .await?;
                 let next = record.predecessor_surface_id.clone();

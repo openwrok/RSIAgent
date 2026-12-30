@@ -119,6 +119,60 @@ pub(crate) fn validate_registerable_host_v2(host: &str, version: &str) -> Result
     Ok(())
 }
 
+/// Admits a host surface v2 manifest either via the unchanged uncertified gate
+/// [`validate_registerable_host_v2`] or via a stored, Admin-witnessed
+/// `rsia.host_certification.v1` record under prefix
+/// `hostcert-<manifest.host>-<minor>-` whose `manifest_digest` matches
+/// `fingerprint(manifest)` (plan2:D-57, plan2:AM-41, plan2:H2-10).
+pub(crate) async fn validate_registerable_or_certified_host_v2(
+    session: &mut evo_storage::Session,
+    ctx: &Context,
+    manifest: &evo_core::contract::HostSurfaceManifestV2,
+) -> Result<()> {
+    let Err(uncertified_error) =
+        validate_registerable_host_v2(&manifest.host, &manifest.host_version)
+    else {
+        return Ok(());
+    };
+    if manifest
+        .host_version
+        .to_ascii_lowercase()
+        .starts_with("unverified-")
+    {
+        return Err(uncertified_error);
+    }
+    let Some(prefix) = crate::host_certification::host_certification_prefix(
+        &manifest.host,
+        &manifest.host_version,
+    ) else {
+        return Err(uncertified_error);
+    };
+    let expected_manifest_digest = evo_core::fingerprint(manifest)?;
+    let rows = session.artifacts_with_id_prefix(ctx, &prefix).await?;
+    for (cert_id, raw_body) in rows {
+        if crate::host_certification::certification_id_n(&cert_id, &prefix).is_none() {
+            continue;
+        }
+        let Ok(cert) = crate::host_certification::HostCertificationV1::parse(&raw_body) else {
+            continue;
+        };
+        if cert.id != cert_id
+            || cert.host_id != manifest.host
+            || cert.host_class != manifest.host
+            || cert.semver_exact != manifest.host_version
+            || cert.manifest_digest != expected_manifest_digest
+        {
+            continue;
+        }
+        if crate::release_store::has_admin_body_witness(session, ctx, "artifact", &cert_id, &cert)
+            .await?
+        {
+            return Ok(());
+        }
+    }
+    Err(uncertified_error)
+}
+
 /// Exact envelope decoder; classification/role authority remains in the
 /// existing ReleaseStore/Session path, not in the source or this DTO parse.
 pub async fn register_reviewed_host_surface_json(
@@ -140,6 +194,226 @@ pub async fn register_reviewed_host_surface_json(
         predecessor_surface_id,
     )
     .await
+}
+
+/// Registers a host surface together with an Admin-witnessed
+/// `rsia.host_certification.v1` record in a single SQLite write transaction
+/// (plan2:D-57, plan2:AM-41, plan2:H2-10).
+#[allow(clippy::too_many_arguments)]
+pub async fn register_certified_host_surface_json(
+    ctx: &Context,
+    store: &Store,
+    id: &str,
+    source_json: &str,
+    registration: evo_core::contract::HostSurfaceRegistrationV2,
+    predecessor_surface_id: Option<String>,
+    certification_json: &str,
+    approval_presence: crate::host_certification::ApprovalPresence,
+) -> Result<(
+    crate::release_store::HostSurfaceRecordV2,
+    crate::host_certification::HostCertificationV1,
+)> {
+    register_certified_host_surface_json_impl(
+        ctx,
+        store,
+        id,
+        source_json,
+        registration,
+        predecessor_surface_id,
+        certification_json,
+        approval_presence,
+        false,
+    )
+    .await
+}
+
+/// Test-only fault-injection entry point proving that a failure after writing
+/// the certification record rolls back both the certification and the host
+/// surface in the same SQLite transaction (plan2:H2-10).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn register_certified_host_surface_json_with_fault(
+    ctx: &Context,
+    store: &Store,
+    id: &str,
+    source_json: &str,
+    registration: evo_core::contract::HostSurfaceRegistrationV2,
+    predecessor_surface_id: Option<String>,
+    certification_json: &str,
+    approval_presence: crate::host_certification::ApprovalPresence,
+) -> Result<(
+    crate::release_store::HostSurfaceRecordV2,
+    crate::host_certification::HostCertificationV1,
+)> {
+    register_certified_host_surface_json_impl(
+        ctx,
+        store,
+        id,
+        source_json,
+        registration,
+        predecessor_surface_id,
+        certification_json,
+        approval_presence,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_certified_host_surface_json_impl(
+    ctx: &Context,
+    store: &Store,
+    id: &str,
+    source_json: &str,
+    registration: evo_core::contract::HostSurfaceRegistrationV2,
+    predecessor_surface_id: Option<String>,
+    certification_json: &str,
+    approval_presence: crate::host_certification::ApprovalPresence,
+    fail_after_certification: bool,
+) -> Result<(
+    crate::release_store::HostSurfaceRecordV2,
+    crate::host_certification::HostCertificationV1,
+)> {
+    ctx.require(&[Role::Admin])?;
+    let source = evo_core::contract::parse_reviewed_host_source_json(source_json)?.source;
+    let certification_value: serde_json::Value =
+        serde_json::from_str(certification_json).map_err(|_| {
+            Error::Conflict(crate::host_certification::HOST_CERTIFICATION_INVALID.into())
+        })?;
+    let mut session = store.session().await?;
+    let result = ReleaseStore::register_certified_host_surface_in_session(
+        ctx,
+        &mut session,
+        id,
+        source,
+        registration,
+        predecessor_surface_id,
+        &certification_value,
+        approval_presence,
+        fail_after_certification,
+    )
+    .await?;
+    session.commit().await?;
+    Ok(result)
+}
+
+/// Selects the authoritative `HostSurfaceRecordV2` for `host_id` in
+/// `ctx.namespace()` per `plan2:D-59` item 2 and `plan2:H2-10` (6):
+///
+/// 1. Among chain-validated surfaces with a non-expired, Admin-witnessed
+///    certification matching their `manifest_digest`, chooses the one whose
+///    certification has the greatest `(certified_at_utc, n)`.
+/// 2. Otherwise, among chain-validated uncertified surfaces passing
+///    [`validate_registerable_host_v2`], chooses the one with the greatest
+///    first-seen `host_surface.register` audit sequence number.
+pub async fn select_authoritative_host_surface_v2(
+    ctx: &Context,
+    store: &Store,
+    host_id: &str,
+) -> Result<Option<crate::release_store::HostSurfaceRecordV2>> {
+    identifier(host_id)?;
+    let mut session = store.session().await?;
+    let now_unix_seconds = session.now()?;
+    let rows = session
+        .artifacts_by_schema(ctx, crate::release_store::HOST_SURFACE_RECORD_SCHEMA_V2)
+        .await?;
+    let mut valid_surfaces = Vec::new();
+    for (surface_id, value) in rows {
+        if value["manifest"]["host"].as_str() != Some(host_id) {
+            continue;
+        }
+        if let Ok(record) = crate::release_store::validate_host_surface_v2_live_in_session(
+            &mut session,
+            ctx,
+            &surface_id,
+        )
+        .await
+        {
+            valid_surfaces.push(record);
+        }
+    }
+    let mut certified_pairs: Vec<(
+        crate::host_certification::HostCertificationV1,
+        crate::release_store::HostSurfaceRecordV2,
+    )> = Vec::new();
+    for surface in &valid_surfaces {
+        let Some(prefix) = crate::host_certification::host_certification_prefix(
+            &surface.manifest.host,
+            &surface.manifest.host_version,
+        ) else {
+            continue;
+        };
+        let cert_rows = session.artifacts_with_id_prefix(ctx, &prefix).await?;
+        for (cert_id, raw_body) in cert_rows {
+            if crate::host_certification::certification_id_n(&cert_id, &prefix).is_none() {
+                continue;
+            }
+            let Ok(cert) = crate::host_certification::HostCertificationV1::parse(&raw_body) else {
+                continue;
+            };
+            if cert.id != cert_id
+                || cert.host_id != surface.manifest.host
+                || cert.host_class != surface.manifest.host
+                || cert.semver_exact != surface.manifest.host_version
+                || cert.manifest_digest != surface.manifest_digest
+            {
+                continue;
+            }
+            let Some((certified_at, expires_at)) =
+                crate::host_certification::certification_window_seconds(&cert)
+            else {
+                continue;
+            };
+            if !(certified_at <= now_unix_seconds && now_unix_seconds < expires_at) {
+                continue;
+            }
+            if crate::release_store::has_admin_body_witness(
+                &mut session,
+                ctx,
+                "artifact",
+                &cert_id,
+                &cert,
+            )
+            .await?
+            {
+                certified_pairs.push((cert, surface.clone()));
+            }
+        }
+    }
+    let first_seqs = session.first_host_surface_register_audit_seqs(ctx).await?;
+    session.commit().await?;
+    if let Some(winner) =
+        crate::host_certification::select_certification(certified_pairs.iter().map(|(c, _)| c))
+            .cloned()
+    {
+        let selected = certified_pairs
+            .into_iter()
+            .filter(|(cert, _)| cert.id == winner.id)
+            .max_by(|(_, rec_a), (_, rec_b)| {
+                first_seqs
+                    .get(&rec_a.id)
+                    .copied()
+                    .cmp(&first_seqs.get(&rec_b.id).copied())
+                    .then_with(|| rec_a.id.cmp(&rec_b.id))
+            })
+            .map(|(_, surface)| surface);
+        return Ok(selected);
+    }
+    let selected = valid_surfaces
+        .into_iter()
+        .filter(|surface| {
+            validate_registerable_host_v2(&surface.manifest.host, &surface.manifest.host_version)
+                .is_ok()
+        })
+        .filter_map(|surface| {
+            let seq = *first_seqs.get(&surface.id)?;
+            Some((seq, surface))
+        })
+        .max_by(|(seq_a, rec_a), (seq_b, rec_b)| {
+            seq_a.cmp(seq_b).then_with(|| rec_a.id.cmp(&rec_b.id))
+        })
+        .map(|(_, surface)| surface);
+    Ok(selected)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

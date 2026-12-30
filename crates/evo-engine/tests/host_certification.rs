@@ -584,3 +584,255 @@ fn parsing_refuses_anything_outside_the_record_shape() {
         .replacen('{', "{\"host_id\":\"claude-code\",", 1);
     assert!(HostCertificationV1::parse(&duplicate).is_err());
 }
+
+fn utc_from_unix_seconds(unix_seconds: i64) -> String {
+    let days = unix_seconds.div_euclid(DAY);
+    let secs = unix_seconds.rem_euclid(DAY);
+    let hour = secs / 3_600;
+    let minute = (secs % 3_600) / 60;
+    let second = secs % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn reviewed_source_json(host: &str, version: &str) -> String {
+    json!({
+        "schema_version": "rsia.host_source_envelope.v1",
+        "source_kind": "reviewed_fixture",
+        "source_schema": "rsia.host_reviewed_declarations.v1",
+        "extractor_version": "rsia.host_reviewed_declarations.extractor.v1",
+        "original_utf8": json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": host,
+            "host_version": version,
+            "declarations": [{
+                "name": "model_selection",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "none"}
+            }]
+        }).to_string()
+    })
+    .to_string()
+}
+
+fn reviewed_registration() -> evo_core::contract::HostSurfaceRegistrationV2 {
+    evo_core::contract::HostSurfaceRegistrationV2 {
+        adapter_version: "0.2.0".into(),
+        classifications: vec![evo_core::contract::HostSurfaceClassificationV2 {
+            name: "model_selection".into(),
+            coverage: SurfaceCoverage::RuntimeOwned,
+            mapped_field: None,
+            consumer: None,
+            reason: "host controlled".into(),
+            renamed_from: None,
+            test_ref: None,
+            capability: None,
+        }],
+        retired: vec![],
+    }
+}
+
+fn live_certification_for_source(
+    source_json: &str,
+    registration: &evo_core::contract::HostSurfaceRegistrationV2,
+    n: u64,
+    now_unix: i64,
+) -> HostCertificationV1 {
+    let source = evo_core::contract::parse_reviewed_host_source_json(source_json)
+        .unwrap()
+        .source;
+    let (manifest, extracted_typed) =
+        evo_core::contract::host_surface_v2_from_source(&source, registration).unwrap();
+    let cap_surface = capability_surface_from_manifest(&manifest, &extracted_typed).unwrap();
+    let minor = manifest.host_version.rsplit_once('.').unwrap().0;
+    let certified = now_unix - 60;
+    let expires = certified + 90 * DAY;
+    HostCertificationV1 {
+        schema: HOST_CERTIFICATION_SCHEMA.into(),
+        id: format!("hostcert-{}-{minor}-{n}", manifest.host),
+        host_id: manifest.host.clone(),
+        host_class: manifest.host.clone(),
+        semver_exact: manifest.host_version.clone(),
+        binary_sha256: hex('a'),
+        mcp_protocol_version: "2025-06-18".into(),
+        capability_surface_digest: capability_surface_digest(&manifest, &cap_surface).unwrap(),
+        terms_snapshot: vec![term('b')],
+        credential_reachability: hex('d'),
+        certified_at_utc: utc_from_unix_seconds(certified),
+        expires_at_utc: utc_from_unix_seconds(expires),
+        manifest_digest: evo_core::fingerprint(&manifest).unwrap(),
+        smoke_receipts_sha256: hex('e'),
+        approval_presence: ApprovalPresence::Unenforced,
+        renewal_of: None,
+    }
+}
+
+async fn seed_prior_certifications(store: &evo_storage::Store, count: u64, now_unix: i64) {
+    // Seed across two namespaces to verify instance-wide bound (plan2:AM-07).
+    let ns_a = evo_core::Context::new("cert-ns-a", "admin", evo_core::Role::Admin).unwrap();
+    let ns_b = evo_core::Context::new("cert-ns-b", "admin", evo_core::Role::Admin).unwrap();
+    let registration = reviewed_registration();
+    let mut session = store.session().await.unwrap();
+    for index in 1..=count {
+        let ctx = if index % 2 == 0 { &ns_a } else { &ns_b };
+        let version = format!("1.{index}.0");
+        let source_json = reviewed_source_json("other-host", &version);
+        let cert = live_certification_for_source(&source_json, &registration, 1, now_unix);
+        session
+            .put(ctx, "artifact", &cert.id, ctx.actor(), &cert)
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn host_certifications_is_accepted_just_below_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = evo_storage::Store::open(&dir.path().join("cap-below.sqlite3"))
+        .await
+        .unwrap();
+    let now_unix = store.now().unwrap();
+    seed_prior_certifications(
+        &store,
+        evo_core::capacity::MAX_HOST_CERTIFICATIONS - 1,
+        now_unix,
+    )
+    .await;
+    let admin = evo_core::Context::new("cert-ns-target", "admin", evo_core::Role::Admin).unwrap();
+    let source_json = reviewed_source_json("claude-code", "2.1.3");
+    let registration = reviewed_registration();
+    let cert = live_certification_for_source(&source_json, &registration, 1, now_unix);
+    let cert_json = serde_json::to_string(&cert).unwrap();
+    let (record, stored_cert) = evo_engine::hosts::register_certified_host_surface_json(
+        &admin,
+        &store,
+        "claude-surface-100",
+        &source_json,
+        registration,
+        None,
+        &cert_json,
+        ApprovalPresence::Unenforced,
+    )
+    .await
+    .unwrap();
+    assert_eq!(record.id, "claude-surface-100");
+    assert_eq!(stored_cert.id, "hostcert-claude-code-2.1-1");
+    let mut session = store.session().await.unwrap();
+    assert_eq!(
+        session
+            .count_artifacts_by_schema_field_instance(&admin, HOST_CERTIFICATION_SCHEMA)
+            .await
+            .unwrap(),
+        evo_core::capacity::MAX_HOST_CERTIFICATIONS
+    );
+    // Certifications do not consume the host_surfaces bound (100 separate).
+    assert_eq!(
+        session
+            .capacity_used(evo_core::capacity::CapacityItem::HostSurface)
+            .await
+            .unwrap(),
+        1
+    );
+    session.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn host_certifications_is_refused_at_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = evo_storage::Store::open(&dir.path().join("cap-full.sqlite3"))
+        .await
+        .unwrap();
+    let now_unix = store.now().unwrap();
+    seed_prior_certifications(
+        &store,
+        evo_core::capacity::MAX_HOST_CERTIFICATIONS,
+        now_unix,
+    )
+    .await;
+    let admin = evo_core::Context::new("cert-ns-target", "admin", evo_core::Role::Admin).unwrap();
+    let source_json = reviewed_source_json("claude-code", "2.1.3");
+    let registration = reviewed_registration();
+    let cert = live_certification_for_source(&source_json, &registration, 1, now_unix);
+    let cert_json = serde_json::to_string(&cert).unwrap();
+
+    // Direct certified registration refuses with 409 conflict and writes nothing.
+    let err = evo_engine::hosts::register_certified_host_surface_json(
+        &admin,
+        &store,
+        "claude-surface-101",
+        &source_json,
+        registration.clone(),
+        None,
+        &cert_json,
+        ApprovalPresence::Unenforced,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, evo_core::Error::Conflict(_)), "{err:?}");
+
+    // Dispatcher submit also refuses with 409 conflict and writes no job or surface.
+    let dispatcher =
+        evo_engine::dispatch::ManagementDispatcher::new(store.clone(), vec![admin.clone()])
+            .unwrap();
+    let submit_err = dispatcher
+        .submit(
+            &admin,
+            "host_surface.register",
+            json!({
+                "schema": "rsia.host_surface_register.v1",
+                "request_key": "req-over-limit",
+                "surface_id": "claude-surface-101",
+                "source": serde_json::from_str::<Value>(&source_json).unwrap(),
+                "registration": registration,
+                "certification": serde_json::to_value(&cert).unwrap(),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(submit_err, evo_core::Error::Conflict(_)),
+        "{submit_err:?}"
+    );
+
+    let mut session = store.session().await.unwrap();
+    assert_eq!(
+        session
+            .count_artifacts_by_schema_field_instance(&admin, HOST_CERTIFICATION_SCHEMA)
+            .await
+            .unwrap(),
+        evo_core::capacity::MAX_HOST_CERTIFICATIONS
+    );
+    assert!(
+        session
+            .object_row(&admin, "artifact", "claude-surface-101")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        session
+            .object_row(&admin, "artifact", "hostcert-claude-code-2.1-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        session
+            .object_rows_page(&admin, "job", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    session.commit().await.unwrap();
+}
