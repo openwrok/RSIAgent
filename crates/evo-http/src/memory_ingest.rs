@@ -41,7 +41,7 @@ pub(crate) async fn ingest_trace(
     };
     let response = state
         .service
-        .ingest_memory_trace(&caller, &attribution, request, received_at)
+        .ingest_trace(&caller, &attribution, request, received_at)
         .await
         .map_err(ingest_error_to_http)?;
     to_json(response)

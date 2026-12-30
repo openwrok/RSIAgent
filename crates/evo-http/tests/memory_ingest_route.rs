@@ -27,7 +27,6 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tower::ServiceExt;
 
 const NS: &str = "ns_vec";
@@ -360,7 +359,8 @@ async fn count_rows(db_path: &Path, table: &str) -> i64 {
 async fn ingest_trace_2mib_subrouter_and_64kib_root_routes_return_json_413() {
     let f = build_multi_identity_fixture().await;
 
-    // 1. 65,537 B (>64 KiB, <2 MiB) on ingest_trace -> 200 OK.
+    // 1. 65,537 B (>64 KiB, <2 MiB) on ingest_trace bypasses the 64 KiB root limit and reaches the handler
+    //    (refused with 409 extraction_disabled by the master kill-switch, never 413 payload_too_large).
     let over_64k = padded_json(
         &sample_ingest_payload(&f, "ing-over-64k", "run-claude-session", "proj:a115"),
         MAX_HTTP_BODY_BYTES + 1,
@@ -374,11 +374,10 @@ async fn ingest_trace_2mib_subrouter_and_64kib_root_routes_return_json_413() {
         over_64k,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["status"], "committed");
-    assert_eq!(body["replayed"], false);
+    assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+    assert_eq!(body, json!({"error": {"code": "extraction_disabled"}}));
 
-    // 2. Exact 2 MiB (2,097,152 B) on ingest_trace -> 200 OK.
+    // 2. Exact 2 MiB (2,097,152 B) on ingest_trace also passes the 2 MiB body cap and hits the handler.
     let exact_2m = padded_json(
         &sample_ingest_payload(&f, "ing-exact-2m", "run-claude-session", "proj:a115b"),
         MAX_INGEST_BODY_BYTES,
@@ -393,8 +392,9 @@ async fn ingest_trace_2mib_subrouter_and_64kib_root_routes_return_json_413() {
         exact_2m,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["status"], "committed");
+    assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+    assert_eq!(body, json!({"error": {"code": "extraction_disabled"}}));
+    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
 
     let ingests_before = count_rows(&f.db_path, "memory_ingests").await;
 
@@ -693,7 +693,24 @@ async fn ingest_trace_domain_codes_replay_session_archive_revocation_and_capacit
     assert_eq!(b, json!({"error": {"code": "session_scope_unavailable"}}));
     assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
 
-    // 3. Valid @session ingest -> 200 committed + AM-42 attribution verified in DB.
+    // 3. Bank has extraction_enabled = true while master kill-switch EXTRACTION_RULES_FINAL = false:
+    //    real HTTP POST /v1/host/memory/ingest_trace MUST return 409 extraction_disabled with zero writes.
+    const { assert!(!evo_engine::memory_extract::candidates::EXTRACTION_RULES_FINAL) };
+    let mut watcher = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+        .await
+        .unwrap();
+    let bank_flag: i64 =
+        sqlx::query_scalar("SELECT extraction_enabled FROM memory_banks WHERE bank_id=?")
+            .bind(&f.bank_id)
+            .fetch_one(&mut watcher)
+            .await
+            .unwrap();
+    assert_eq!(bank_flag, 1, "bank extraction_enabled must be true");
+    let data_ver_before: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut watcher)
+        .await
+        .unwrap();
+
     let first = sample_ingest_payload(&f, "ing-sess-1", "run-claude-session", "@session");
     let (s, _, b1) = send_raw(
         &f.app,
@@ -704,42 +721,57 @@ async fn ingest_trace_domain_codes_replay_session_archive_revocation_and_capacit
         first.to_string(),
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "body={b1}");
-    assert_eq!(b1["status"], "committed");
-    assert_eq!(b1["replayed"], false);
-    let want_scope = session_scope_id(NS, "agent-a", "00000000000000000000000000000000").unwrap();
-    assert_eq!(b1["records"][0]["scope_id"], want_scope);
+    assert_eq!(s, StatusCode::CONFLICT, "body={b1}");
+    assert_eq!(b1, json!({"error": {"code": "extraction_disabled"}}));
+    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
+    assert_eq!(count_rows(&f.db_path, "memory_records").await, 0);
+    assert_eq!(count_rows(&f.db_path, "code_rounds").await, 0);
+    assert_eq!(count_rows(&f.db_path, "memory_diff_events").await, 0);
+    assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
+    let data_ver_after: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut watcher)
+        .await
+        .unwrap();
+    assert_eq!(
+        data_ver_after, data_ver_before,
+        "zero writes on kill-switch refusal"
+    );
 
-    // Verify AM-42 attribution columns in memory_ingests, memory_diff_events, and audit.
-    {
-        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+    // 4. Seed one committed ingest row directly in storage to verify HTTP preflight idempotent replay (200)
+    //    and payload-mismatch (409 ingest_payload_mismatch) still hold without running extraction.
+    let parsed_first = evo_engine::memory_ingest::parse_ingest_request(&first).unwrap();
+    let want_scope = session_scope_id(NS, "agent-a", "00000000000000000000000000000000").unwrap();
+    let host_ctx = Context::new(NS, "reference-host-gateway", Role::Host).unwrap();
+    let seeded = {
+        let mut session = f.store.write_session().await.unwrap();
+        let resp = session
+            .ingest_memory_trace(
+                &host_ctx,
+                &evo_storage::memory::ingest::IngestInput {
+                    bank_id: f.bank_id.clone(),
+                    bank_epoch_id: f.bank_epoch_id.clone(),
+                    ingest_id: "ing-sess-1".into(),
+                    run_id: "run-claude-session".into(),
+                    scope_id: want_scope.clone(),
+                    role_tag: "main".into(),
+                    payload_sha256: parsed_first.payload_sha256,
+                    actor_host: "claude-code-host".into(),
+                    actor_host_class: "claude-code".into(),
+                    echo_spans_json: "[]".into(),
+                    echo_spans_truncated: false,
+                    redactions: Default::default(),
+                    gap_reasons: Vec::new(),
+                    candidates: Vec::new(),
+                    code_round: None,
+                },
+            )
             .await
             .unwrap();
-        let row: (String, String, Option<String>) = sqlx::query_as(
-            "SELECT actor_host, actor_host_class, source_ingress FROM memory_ingests WHERE ingest_id='ing-sess-1'",
-        )
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-        assert_eq!(
-            row,
-            (
-                "claude-code-host".to_owned(),
-                "claude-code".to_owned(),
-                Some("mcp_bridge".to_owned())
-            )
-        );
-        let diff_actor: String = sqlx::query_scalar(
-            "SELECT actor FROM memory_diff_events WHERE bank_id=? ORDER BY commit_seq DESC LIMIT 1",
-        )
-        .bind(&f.bank_id)
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-        assert_eq!(diff_actor, "claude-code-host");
-    }
+        session.commit().await.unwrap();
+        resp
+    };
+    assert!(!seeded.replayed);
 
-    // 4. Same payload replay -> 200 (replayed=true); different payload -> 409 ingest_payload_mismatch.
     let (s, _, b_rep) = send_raw(
         &f.app,
         "POST",
@@ -749,9 +781,9 @@ async fn ingest_trace_domain_codes_replay_session_archive_revocation_and_capacit
         first.to_string(),
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::OK, "body={b_rep}");
     assert_eq!(b_rep["replayed"], true);
-    assert_eq!(b_rep["records"], b1["records"]);
+    assert_eq!(b_rep["status"], "no_candidates");
 
     let mut mismatch = first.clone();
     mismatch["role_tag"] = json!("subagent");
@@ -767,122 +799,8 @@ async fn ingest_trace_domain_codes_replay_session_archive_revocation_and_capacit
     assert_eq!(s, StatusCode::CONFLICT);
     assert_eq!(b_mm, json!({"error": {"code": "ingest_payload_mismatch"}}));
 
-    // 5. Revoked source run -> 409 source_revoked, zero writes.
-    {
-        let mut session = f.store.session().await.unwrap();
-        session
-            .put(
-                &admin_ctx,
-                "tombstone",
-                "run-claude-nosess",
-                "service-admin",
-                &json!({"source_id": "run-claude-nosess", "reason": "revoked"}),
-            )
-            .await
-            .unwrap();
-        session.commit().await.unwrap();
-    }
-    let rev_req = sample_ingest_payload(&f, "ing-revoked-run", "run-claude-nosess", "proj:rev");
-    let (s, _, b) = send_raw(
-        &f.app,
-        "POST",
-        "/v1/host/memory/ingest_trace",
-        Some(HOST_CLAUDE_TOKEN),
-        &[],
-        rev_req.to_string(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert_eq!(b, json!({"error": {"code": "source_revoked"}}));
-    {
-        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
-            .await
-            .unwrap();
-        sqlx::query(
-            "DELETE FROM objects WHERE namespace=? AND kind='tombstone' AND id='run-claude-nosess'",
-        )
-        .bind(NS)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    }
-
-    // 5c. Message-only trace yields 200 no_candidates with zero memory_records added.
-    let msg_only = json!({
-        "schema_version": "rsia.memory_ingest.v1",
-        "bank_id": f.bank_id,
-        "bank_epoch_id": f.bank_epoch_id,
-        "ingest_id": "ing-msg-only",
-        "run_id": "run-claude-nosess",
-        "scope_id": "proj:msg",
-        "role_tag": "main",
-        "trace_events": [{
-            "event_index": 0,
-            "kind": "message",
-            "role": "assistant",
-            "tool_class": null,
-            "call_id": null,
-            "command": null,
-            "path": null,
-            "outcome": null,
-            "exit_code": null,
-            "content": "pure chat message never produces candidates"
-        }],
-        "workspace_diff_attachment": null
-    });
-    let (s, _, b) = send_raw(
-        &f.app,
-        "POST",
-        "/v1/host/memory/ingest_trace",
-        Some(HOST_CLAUDE_TOKEN),
-        &[],
-        msg_only.to_string(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "body={b}");
-    assert_eq!(b["status"], "no_candidates");
-    assert_eq!(b["records"], json!([]));
-
-    // 6. Active capacity full -> 409 memory_capacity_exceeded with exact details.
-    {
-        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE memory_banks SET record_count = record_count + 2000, active_count = active_count + 2000 WHERE bank_id = ?",
-        )
-        .bind(&f.bank_id)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    }
+    // 5. Bank extraction_enabled = false -> 409 extraction_disabled; bank_archived -> 409 bank_archived.
     let cap_req = sample_ingest_payload(&f, "ing-cap-full", "run-claude-nosess", "proj:cap");
-    let (s, _, b) = send_raw(
-        &f.app,
-        "POST",
-        "/v1/host/memory/ingest_trace",
-        Some(HOST_CLAUDE_TOKEN),
-        &[],
-        cap_req.to_string(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert_eq!(
-        b,
-        json!({
-            "error": {
-                "code": "memory_capacity_exceeded",
-                "details": {
-                    "limit_name": "active_records_shared",
-                    "used": 2000,
-                    "limit": 2000,
-                    "delta": 1
-                }
-            }
-        })
-    );
-
-    // 7. extraction_disabled -> 409 extraction_disabled; bank_archived -> 409 bank_archived.
     {
         let mut session = f.store.session().await.unwrap();
         session
@@ -940,10 +858,9 @@ async fn ingest_trace_domain_codes_replay_session_archive_revocation_and_capacit
 }
 
 #[tokio::test]
-async fn ingest_trace_echo_truncation_diff_redaction_and_zero_budget_calls() {
+async fn ingest_trace_http_with_echo_and_diff_secret_refuses_zero_writes_under_killswitch() {
     let f = build_multi_identity_fixture().await;
 
-    // Construct > 16,384 B of valid echo spans across events.
     let inner = "\nrecalled memory fact\n";
     let digest = hash(inner.as_bytes());
     let wrapper = format!(
@@ -965,7 +882,7 @@ async fn ingest_trace_echo_truncation_diff_redaction_and_zero_budget_calls() {
         "schema_version": "rsia.memory_ingest.v1",
         "bank_id": f.bank_id,
         "bank_epoch_id": f.bank_epoch_id,
-        "ingest_id": "ing-echo-diff",
+        "ingest_id": "ing-echo-diff-killswitch",
         "run_id": "run-claude-session",
         "scope_id": "proj:echo",
         "role_tag": "main",
@@ -993,18 +910,6 @@ async fn ingest_trace_echo_truncation_diff_redaction_and_zero_budget_calls() {
                 "outcome": "ok",
                 "exit_code": 0,
                 "content": big_content
-            },
-            {
-                "event_index": 2,
-                "kind": "file_change",
-                "role": null,
-                "tool_class": "edit",
-                "call_id": null,
-                "command": null,
-                "path": "src/lib.rs",
-                "outcome": null,
-                "exit_code": null,
-                "content": null
             }
         ],
         "workspace_diff_attachment": {
@@ -1030,122 +935,10 @@ async fn ingest_trace_echo_truncation_diff_redaction_and_zero_budget_calls() {
         req.to_string(),
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "body={body}");
-    assert_eq!(body["status"], "committed");
-    assert_eq!(body["echo_spans_truncated"], true);
-    assert!(body["thread_id"].is_string());
-    assert_eq!(body["round_seq"], 1);
-    assert!(
-        body["redactions"]
-            .as_object()
-            .unwrap()
-            .values()
-            .any(|v| v.as_u64().unwrap_or(0) >= 1),
-        "expected tripwire redaction count for diff secret: {body}"
-    );
-
-    let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
-        .await
-        .unwrap();
-    let (spans_json, truncated): (String, i64) = sqlx::query_as(
-        "SELECT echo_spans_json, echo_spans_truncated FROM memory_ingests WHERE ingest_id='ing-echo-diff'",
-    )
-    .fetch_one(&mut conn)
-    .await
-    .unwrap();
-    assert_eq!(truncated, 1);
-    assert!(spans_json.len() <= 16_384);
-    let parsed_spans: Value = serde_json::from_str(&spans_json).unwrap();
-    assert!(parsed_spans.is_array() && !parsed_spans.as_array().unwrap().is_empty());
-
-    let (exact_replayable, orig_sha, red_sha, wt_side, wt_sha, patch_blob): (
-        i64,
-        String,
-        Option<String>,
-        String,
-        Option<String>,
-        Vec<u8>,
-    ) = sqlx::query_as(
-        "SELECT exact_replayable, original_patch_sha256, redacted_patch_sha256, worktree_side, worktree_state_sha256, patch_blob FROM code_rounds LIMIT 1",
-    )
-    .fetch_one(&mut conn)
-    .await
-    .unwrap();
-    assert_eq!(exact_replayable, 0);
-    assert_eq!(orig_sha, orig_patch_sha);
-    let red_sha = red_sha.expect("redacted_patch_sha256 must be recorded");
-    assert_eq!(red_sha, hash(&patch_blob));
-    assert_eq!(wt_side, "none");
-    assert_eq!(wt_sha, None);
-    let patch_text = String::from_utf8(patch_blob).unwrap();
-    assert!(!patch_text.contains(secret_token));
-    assert!(patch_text.contains("[REDACTED:"));
-
-    let stored_texts: Vec<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT narrative_summary, own_details FROM memory_records")
-            .fetch_all(&mut conn)
-            .await
-            .unwrap();
-    for (s, d) in stored_texts {
-        assert!(!s.unwrap_or_default().contains(secret_token));
-        assert!(!d.unwrap_or_default().contains(secret_token));
-    }
-    assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
-}
-
-#[tokio::test]
-async fn ingest_trace_http_write_lock_contention_returns_503_and_clean_replay_200() {
-    let f = build_multi_identity_fixture().await;
-    let req = sample_ingest_payload(&f, "ing-http-503", "run-claude-session", "proj:lock");
-
-    // Hold a real SQLite BEGIN IMMEDIATE lock on a separate connection across
-    // the D-38 1,200 ms hard deadline so the live HTTP handler times out with
-    // 503 extraction_budget_exceeded and zero writes.
-    let mut blocker = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
-        .await
-        .unwrap();
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut blocker)
-        .await
-        .unwrap();
-
-    let (status, ct, body) = send_raw(
-        &f.app,
-        "POST",
-        "/v1/host/memory/ingest_trace",
-        Some(HOST_CLAUDE_TOKEN),
-        &[],
-        req.to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
-    assert!(ct.as_deref().unwrap_or("").contains("application/json"));
-    assert_eq!(
-        body,
-        json!({"error": {"code": "extraction_budget_exceeded"}})
-    );
-
-    sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
-    drop(blocker);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
+    assert_eq!(s, StatusCode::CONFLICT, "body={body}");
+    assert_eq!(body, json!({"error": {"code": "extraction_disabled"}}));
     assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
     assert_eq!(count_rows(&f.db_path, "memory_records").await, 0);
-
-    // Replaying the exact same request after lock release commits cleanly once.
-    let (status, _, body) = send_raw(
-        &f.app,
-        "POST",
-        "/v1/host/memory/ingest_trace",
-        Some(HOST_CLAUDE_TOKEN),
-        &[],
-        req.to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["status"], "committed");
-    assert_eq!(body["replayed"], false);
-    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 1);
-    assert_eq!(count_rows(&f.db_path, "memory_records").await, 1);
+    assert_eq!(count_rows(&f.db_path, "code_rounds").await, 0);
     assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
 }

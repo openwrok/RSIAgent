@@ -4059,6 +4059,7 @@ impl Store {
                 .map_err(internal)?,
             blob_write: None,
             audit_chain: self.audit_chain.clone(),
+            host_surface_audit_scans: self.host_surface_audit_scans.clone(),
             clock: self.clock.clone(),
             limits: self.limits,
         })

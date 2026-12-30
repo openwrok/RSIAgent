@@ -8,7 +8,7 @@
 //! inside `Session::ingest_memory_trace` under `min(1,000 ms, D - t_write)`.
 //! Once `COMMIT` returns, a 503 timeout is never returned.
 
-use crate::memory_extract::candidates::{Extraction, extract};
+use crate::memory_extract::candidates::{Extraction, extract_if_enabled};
 use crate::memory_extract::echo::echo_spans_json;
 use crate::memory_extract::prepare::{DiffInput, EventKind, Outcome, ToolClass, TraceEvent};
 use evo_core::{Context, Error, canonical_fingerprint, hash, identifier};
@@ -511,6 +511,36 @@ pub(crate) async fn execute_ingest_trace(
     config: IngestDeadlineConfig,
     #[cfg(test)] hooks: IngestDelayHooks,
 ) -> Result<IngestResponse, IngestError> {
+    execute_ingest_trace_with(
+        store,
+        caller,
+        attribution,
+        request,
+        t0,
+        config,
+        #[cfg(test)]
+        hooks,
+        |events, diff| extract_if_enabled(true, events, diff),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_ingest_trace_with<F>(
+    store: &Store,
+    caller: &Context,
+    attribution: &HostAttribution,
+    request: ParsedIngestRequest,
+    t0: Instant,
+    config: IngestDeadlineConfig,
+    #[cfg(test)] hooks: IngestDelayHooks,
+    extractor: F,
+) -> Result<IngestResponse, IngestError>
+where
+    F: FnOnce(&[TraceEvent], Option<DiffInput<'_>>) -> evo_core::Result<Extraction>
+        + Send
+        + 'static,
+{
     let deadline = t0 + config.hard_deadline;
 
     // 1. Read-only preflight (zero write lock, zero writes).
@@ -541,6 +571,9 @@ pub(crate) async fn execute_ingest_trace(
     };
 
     // 2. Off-lock deterministic extraction under hard 500 ms timeout (plan2:D-38).
+    // Production callers always pass `extract_if_enabled`, which enforces
+    // `EXTRACTION_RULES_FINAL` and returns `extraction_disabled` with zero work
+    // and zero writes before `Session::ingest_memory_trace` can be entered.
     let extract_budget = config
         .extract_timeout
         .min(deadline.saturating_duration_since(Instant::now()));
@@ -563,12 +596,21 @@ pub(crate) async fn execute_ingest_trace(
                 diff: diff.as_str(),
                 exact_replayable: *exact_replayable,
             });
-        extract(&events_for_extract, diff_input)
+        extractor(&events_for_extract, diff_input)
     });
     let extraction = tokio::time::timeout(extract_budget, extract_handle)
         .await
         .map_err(|_| IngestError::BudgetExceeded)?
-        .map_err(|_| Error::Internal)??;
+        .map_err(|_| Error::Internal)?
+        .map_err(|err| match err {
+            Error::Conflict(code) if code == "extraction_disabled" => {
+                IngestError::Refused(MemoryRefusal {
+                    code: "extraction_disabled",
+                    details: None,
+                })
+            }
+            other => IngestError::Store(other),
+        })?;
 
     let ingest_input = build_ingest_input(&request, attribution, resolved_scope_id, extraction)?;
 
@@ -880,11 +922,25 @@ mod tests {
         ));
     }
 
+    fn prepare_only_extractor(
+        events: &[TraceEvent],
+        diff: Option<DiffInput<'_>>,
+    ) -> evo_core::Result<Extraction> {
+        let prepared = crate::memory_extract::prepare::prepare(events, diff)?;
+        let gap_reasons = prepared.gap_reasons.clone();
+        Ok(Extraction {
+            candidates: Vec::new(),
+            gap_reasons,
+            prepared,
+        })
+    }
+
     #[tokio::test]
-    async fn session_scope_resolves_from_run_and_rejects_missing_session_id() {
+    async fn production_execute_ingest_trace_refuses_when_master_killswitch_false_even_if_bank_enabled()
+     {
         let env = setup().await;
-        let missing_sid = sample_payload(&env, "ing-no-sid", "run-without-session", "@session");
-        let parsed = parse_ingest_request(&missing_sid).unwrap();
+        let payload = sample_payload(&env, "ing-killswitch", "run-with-session", "@session");
+        let parsed = parse_ingest_request(&payload).unwrap();
         let err = execute_ingest_trace(
             env.service.store(),
             &env.host,
@@ -896,6 +952,34 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert!(matches!(
+            err,
+            IngestError::Refused(ref r) if r.code == "extraction_disabled" && r.details.is_none()
+        ));
+        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
+        assert_eq!(count_rows(&env.db_path, "memory_records").await, 0);
+        assert_eq!(count_rows(&env.db_path, "code_rounds").await, 0);
+        assert_eq!(count_rows(&env.db_path, "memory_diff_events").await, 0);
+        assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+    }
+
+    #[tokio::test]
+    async fn session_scope_resolves_from_run_and_rejects_missing_session_id() {
+        let env = setup().await;
+        let missing_sid = sample_payload(&env, "ing-no-sid", "run-without-session", "@session");
+        let parsed = parse_ingest_request(&missing_sid).unwrap();
+        let err = execute_ingest_trace_with(
+            env.service.store(),
+            &env.host,
+            &env.attribution,
+            parsed,
+            Instant::now(),
+            IngestDeadlineConfig::PRODUCTION,
+            IngestDelayHooks::default(),
+            prepare_only_extractor,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, IngestError::Refused(ref r) if r.code == "session_scope_unavailable")
         );
@@ -904,7 +988,7 @@ mod tests {
 
         let with_sid = sample_payload(&env, "ing-with-sid", "run-with-session", "@session");
         let parsed = parse_ingest_request(&with_sid).unwrap();
-        let resp = execute_ingest_trace(
+        let resp = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -912,14 +996,24 @@ mod tests {
             Instant::now(),
             IngestDeadlineConfig::PRODUCTION,
             IngestDelayHooks::default(),
+            prepare_only_extractor,
         )
         .await
         .unwrap();
-        assert_eq!(resp.status, IngestStatus::Committed);
+        assert_eq!(resp.status, IngestStatus::NoCandidates);
         let expected_scope =
             session_scope_id("ns_vec", "agent-a", "00000000000000000000000000000000").unwrap();
         assert_eq!(expected_scope, "sess:e3889dd150b1af1be523f48386a6aff5");
-        assert_eq!(resp.records[0].scope_id, expected_scope);
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", env.db_path.display()))
+            .await
+            .unwrap();
+        let stored_scope: String = sqlx::query_scalar(
+            "SELECT scope_id FROM memory_ingests WHERE ingest_id = 'ing-with-sid'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(stored_scope, expected_scope);
         assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
     }
 
@@ -941,7 +1035,7 @@ mod tests {
             "proj:demo",
         ))
         .unwrap();
-        let err1 = execute_ingest_trace(
+        let err1 = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -952,6 +1046,7 @@ mod tests {
                 extract_delay: Duration::from_millis(90),
                 ..Default::default()
             },
+            prepare_only_extractor,
         )
         .await
         .unwrap_err();
@@ -967,7 +1062,7 @@ mod tests {
             "proj:demo",
         ))
         .unwrap();
-        let err2 = execute_ingest_trace(
+        let err2 = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -978,6 +1073,7 @@ mod tests {
                 before_write_delay: Duration::from_millis(280),
                 ..Default::default()
             },
+            prepare_only_extractor,
         )
         .await
         .unwrap_err();
@@ -988,7 +1084,7 @@ mod tests {
         // 3. Timeout after write tx starts, before COMMIT -> 503, SQLite rolls back;
         //    replaying once executes cleanly -> 200 (replayed=false), zero duplicates.
         let raw3 = sample_payload(&env, "ing-d38-uncommitted", "run-with-session", "proj:demo");
-        let err3 = execute_ingest_trace(
+        let err3 = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -999,6 +1095,7 @@ mod tests {
                 before_commit_delay: Duration::from_millis(150),
                 ..Default::default()
             },
+            prepare_only_extractor,
         )
         .await
         .unwrap_err();
@@ -1006,7 +1103,7 @@ mod tests {
         assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
         assert_eq!(count_rows(&env.db_path, "memory_records").await, 0);
 
-        let replay3 = execute_ingest_trace(
+        let replay3 = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -1014,13 +1111,13 @@ mod tests {
             Instant::now(),
             IngestDeadlineConfig::PRODUCTION,
             IngestDelayHooks::default(),
+            prepare_only_extractor,
         )
         .await
         .unwrap();
-        assert_eq!(replay3.status, IngestStatus::Committed);
+        assert_eq!(replay3.status, IngestStatus::NoCandidates);
         assert!(!replay3.replayed);
         assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
-        assert_eq!(count_rows(&env.db_path, "memory_records").await, 1);
 
         // 4. Timeout after COMMIT lands in SQLite but before COMMIT returns to waiter -> 503;
         //    replaying once checks epoch_mismatch first, then returns original 200 (replayed=true) with zero duplicates.
@@ -1030,7 +1127,7 @@ mod tests {
             "run-with-session",
             "proj:committed",
         );
-        let err4 = execute_ingest_trace(
+        let err4 = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -1041,6 +1138,7 @@ mod tests {
                 before_commit_return_delay: Duration::from_millis(150),
                 ..Default::default()
             },
+            prepare_only_extractor,
         )
         .await
         .unwrap_err();
@@ -1048,12 +1146,11 @@ mod tests {
         // Let the detached commit task finish its sleep before replaying.
         tokio::time::sleep(Duration::from_millis(180)).await;
         assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 2);
-        assert_eq!(count_rows(&env.db_path, "memory_records").await, 2);
 
         // Stale epoch on replay still returns 409 epoch_mismatch before idempotency.
         let mut stale4 = raw4.clone();
         stale4["bank_epoch_id"] = json!("bep_stale");
-        let stale_err = execute_ingest_trace(
+        let stale_err = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -1061,12 +1158,13 @@ mod tests {
             Instant::now(),
             IngestDeadlineConfig::PRODUCTION,
             IngestDelayHooks::default(),
+            prepare_only_extractor,
         )
         .await
         .unwrap_err();
         assert!(matches!(stale_err, IngestError::Refused(ref r) if r.code == "epoch_mismatch"));
 
-        let replay4 = execute_ingest_trace(
+        let replay4 = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -1074,18 +1172,17 @@ mod tests {
             Instant::now(),
             IngestDeadlineConfig::PRODUCTION,
             IngestDelayHooks::default(),
+            prepare_only_extractor,
         )
         .await
         .unwrap();
-        assert_eq!(replay4.status, IngestStatus::Committed);
-        assert_eq!(replay4.records.len(), 1);
+        assert_eq!(replay4.status, IngestStatus::NoCandidates);
         assert!(replay4.replayed);
         assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 2);
-        assert_eq!(count_rows(&env.db_path, "memory_records").await, 2);
 
         // 5. Delay AFTER COMMIT returns (exceeding hard_deadline) STILL returns 200, never 503.
         let raw5 = sample_payload(&env, "ing-d38-postcommit", "run-with-session", "proj:other");
-        let ok5 = execute_ingest_trace(
+        let ok5 = execute_ingest_trace_with(
             env.service.store(),
             &env.host,
             &env.attribution,
@@ -1096,12 +1193,166 @@ mod tests {
                 after_commit_return_delay: Duration::from_millis(280),
                 ..Default::default()
             },
+            prepare_only_extractor,
         )
         .await
         .unwrap();
-        assert_eq!(ok5.status, IngestStatus::Committed);
+        assert_eq!(ok5.status, IngestStatus::NoCandidates);
         assert!(!ok5.replayed);
         assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 3);
+        assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+    }
+
+    #[tokio::test]
+    async fn echo_truncation_diff_redaction_and_write_lock_503_hold_in_pipeline() {
+        let env = setup().await;
+
+        // 1. Echo spans over 16,384 B truncate deterministically and diff secret is redacted.
+        let inner = "\nrecalled memory fact\n";
+        let digest = hash(inner.as_bytes());
+        let wrapper = format!(
+            "<rsia_memory_context watermark=\"rsia-derived:{digest}\">{inner}</rsia_memory_context>"
+        );
+        let mut big_content = String::new();
+        for _ in 0..160 {
+            big_content.push_str(&wrapper);
+        }
+        big_content.push_str("test result: ok. 5 passed; 0 failed");
+        let secret_token = "ghp_1234567890abcdef1234567890abcdef1234";
+        let raw_diff = format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn ok() {{}}\n+// token={secret_token}\n+fn added() {{}}\n"
+        );
+        let orig_patch_sha = hash(raw_diff.as_bytes());
+        let req = json!({
+            "schema_version": "rsia.memory_ingest.v1",
+            "bank_id": env.bank_id,
+            "bank_epoch_id": env.bank_epoch_id,
+            "ingest_id": "ing-echo-diff",
+            "run_id": "run-with-session",
+            "scope_id": "proj:echo",
+            "role_tag": "main",
+            "trace_events": [
+                {
+                    "event_index": 0,
+                    "kind": "tool_call",
+                    "role": "assistant",
+                    "tool_class": "exec",
+                    "call_id": "c1",
+                    "command": "cargo test -p demo",
+                    "path": null,
+                    "outcome": null,
+                    "exit_code": null,
+                    "content": null
+                },
+                {
+                    "event_index": 1,
+                    "kind": "tool_result",
+                    "role": null,
+                    "tool_class": "exec",
+                    "call_id": "c1",
+                    "command": null,
+                    "path": null,
+                    "outcome": "ok",
+                    "exit_code": 0,
+                    "content": big_content
+                }
+            ],
+            "workspace_diff_attachment": {
+                "step_key": "step-1",
+                "turn": 0,
+                "pre_tree_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "post_tree_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "worktree_side": "none",
+                "worktree_state_sha256": null,
+                "diff": raw_diff,
+                "patch_sha256": orig_patch_sha,
+                "exact_replayable": true,
+                "gap_reasons": []
+            }
+        });
+        let resp = execute_ingest_trace_with(
+            env.service.store(),
+            &env.host,
+            &env.attribution,
+            parse_ingest_request(&req).unwrap(),
+            Instant::now(),
+            IngestDeadlineConfig::PRODUCTION,
+            IngestDelayHooks::default(),
+            prepare_only_extractor,
+        )
+        .await
+        .unwrap();
+        assert!(resp.echo_spans_truncated);
+        assert!(resp.thread_id.is_some());
+        assert_eq!(resp.round_seq, Some(1));
+        assert!(resp.redactions.values().any(|&v| v >= 1));
+
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", env.db_path.display()))
+            .await
+            .unwrap();
+        let (exact_replayable, orig_sha, red_sha, patch_blob): (
+            i64,
+            String,
+            Option<String>,
+            Vec<u8>,
+        ) = sqlx::query_as(
+            "SELECT exact_replayable, original_patch_sha256, redacted_patch_sha256, patch_blob FROM code_rounds LIMIT 1",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(exact_replayable, 0);
+        assert_eq!(orig_sha, orig_patch_sha);
+        assert_eq!(red_sha.as_deref(), Some(hash(&patch_blob).as_str()));
+        let patch_text = String::from_utf8(patch_blob).unwrap();
+        assert!(!patch_text.contains(secret_token));
+        assert!(patch_text.contains("[REDACTED:"));
+
+        // 2. Real SQLite BEGIN IMMEDIATE write lock triggers 503 BudgetExceeded with zero writes,
+        //    and replaying once lock releases commits cleanly.
+        let lock_req = sample_payload(&env, "ing-write-lock", "run-with-session", "proj:lock");
+        let mut blocker = SqliteConnection::connect(&format!("sqlite://{}", env.db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        let lock_err = execute_ingest_trace_with(
+            env.service.store(),
+            &env.host,
+            &env.attribution,
+            parse_ingest_request(&lock_req).unwrap(),
+            Instant::now(),
+            IngestDeadlineConfig {
+                hard_deadline: Duration::from_millis(300),
+                extract_timeout: Duration::from_millis(100),
+                write_timeout: Duration::from_millis(200),
+            },
+            IngestDelayHooks::default(),
+            prepare_only_extractor,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(lock_err, IngestError::BudgetExceeded));
+        sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+        drop(blocker);
+        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
+
+        let after_unlock = execute_ingest_trace_with(
+            env.service.store(),
+            &env.host,
+            &env.attribution,
+            parse_ingest_request(&lock_req).unwrap(),
+            Instant::now(),
+            IngestDeadlineConfig::PRODUCTION,
+            IngestDelayHooks::default(),
+            prepare_only_extractor,
+        )
+        .await
+        .unwrap();
+        assert!(!after_unlock.replayed);
+        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 2);
         assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
     }
 }
