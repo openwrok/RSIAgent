@@ -546,7 +546,7 @@
       "asserts": [
         "with the count one below 200000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -558,7 +558,7 @@
         "at 200000 the submit answers 409 service_run_archive_capacity_exceeded with zero writes",
         "a job reaching the bound midway archives only the remaining room and ends blocked"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -1610,7 +1610,7 @@
         "after archiving one more run is admitted",
         "an unarchived run still counts"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     }
   ]

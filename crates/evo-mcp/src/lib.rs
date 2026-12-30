@@ -378,6 +378,7 @@ fn structured_error(error: Error) -> CallToolResult {
         Error::Invalid(_) => "invalid_input",
         Error::Forbidden => "forbidden",
         Error::NotFound => "not_found",
+        Error::Conflict(code) if code == "run_archived" => "run_archived",
         Error::Conflict(_) | Error::Capacity(_) => "conflict",
         Error::Budget => "budget_unavailable",
         Error::Cancelled => "cancelled",
@@ -436,6 +437,12 @@ mod tests {
         assert_eq!(
             old.structured_content.unwrap(),
             json!({"error":{"code":"conflict"}})
+        );
+        let archived = structured_error(Error::Conflict("run_archived".into()));
+        assert_eq!(archived.is_error, Some(true));
+        assert_eq!(
+            archived.structured_content.unwrap(),
+            json!({"error":{"code":"run_archived"}})
         );
     }
 }

@@ -1089,6 +1089,13 @@ impl From<Error> for HttpError {
             Error::Invalid(_) => Self::new(StatusCode::BAD_REQUEST, "invalid_input"),
             Error::Forbidden => Self::new(StatusCode::FORBIDDEN, "forbidden"),
             Error::NotFound => Self::new(StatusCode::NOT_FOUND, "not_found"),
+            Error::Conflict(code) if code == "run_archived" => {
+                Self::new(StatusCode::GONE, "run_archived")
+            }
+            Error::Conflict(code) if code == "service_run_archive_capacity_exceeded" => Self::new(
+                StatusCode::CONFLICT,
+                "service_run_archive_capacity_exceeded",
+            ),
             Error::Conflict(_) => Self::new(StatusCode::CONFLICT, "conflict"),
             Error::Capacity(details) => Self {
                 status: StatusCode::CONFLICT,

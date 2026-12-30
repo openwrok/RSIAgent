@@ -19,6 +19,7 @@ use evo_core::{
     Improvement, Inspect, Job, Prepared, Proposal, Receipt, Release, Result, Role, Run, Skill,
     Validate, fingerprint, hash, identifier,
 };
+use evo_storage::memory::run_archive::SERVICE_RUN_ARCHIVE_SCHEMA;
 use evo_storage::{Session, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -161,9 +162,14 @@ impl HostService {
         );
         {
             let mut session = self.store.session().await?;
-            if let Some(existing) = session
-                .cached::<Prepared, _>(caller, "service.prepare", &request.request_key, &operation)
-                .await?
+            if let Some(existing) = cached_prepare_or_archived(
+                &mut session,
+                caller,
+                &request.request_key,
+                &operation,
+                &run_id,
+            )
+            .await?
             {
                 let live = ReleaseStore::validate_run_snapshot_live_in_session(
                     &self.trusted_host,
@@ -258,9 +264,14 @@ impl HostService {
         };
 
         let mut session = self.store.session().await?;
-        if let Some(existing) = session
-            .cached::<Prepared, _>(caller, "service.prepare", &request.request_key, &operation)
-            .await?
+        if let Some(existing) = cached_prepare_or_archived(
+            &mut session,
+            caller,
+            &request.request_key,
+            &operation,
+            &run_id,
+        )
+        .await?
         {
             let live = ReleaseStore::validate_run_snapshot_live_in_session(
                 &self.trusted_host,
@@ -353,6 +364,7 @@ impl HostService {
             &request.run_id,
         )
         .await?;
+        refuse_archived_service_run(&mut session, caller, &request.run_id).await?;
         if let Some(existing) = session
             .cached::<FeedbackRecord, _>(caller, "service.feedback", &request.request_key, &request)
             .await?
@@ -417,6 +429,7 @@ impl HostService {
             &request.run_id,
         )
         .await?;
+        refuse_archived_service_run(&mut session, caller, &request.run_id).await?;
         if let Some(existing) = session
             .cached::<Candidate, _>(caller, "service.propose", &request.request_key, &request)
             .await?
@@ -1047,6 +1060,54 @@ impl OwnedRecord for Receipt {
 impl OwnedRecord for Improvement {
     fn owner(&self) -> &str {
         &self.owner
+    }
+}
+
+/// Returns `Err(Error::Conflict("run_archived"))` (410) when `run_id` has been
+/// archived in place to `rsia.service_run_archive.v1` (plan2:A1-17, plan2:D-84,
+/// plan2:RV-61). Cross-agent callers still get `NotFound` without leaking existence.
+async fn refuse_archived_service_run(
+    session: &mut Session,
+    caller: &Context,
+    run_id: &str,
+) -> Result<()> {
+    let Some(raw) = session
+        .get::<Value>(caller, SERVICE_RUN_KIND, run_id)
+        .await?
+    else {
+        return Ok(());
+    };
+    if raw["schema_version"] == SERVICE_RUN_ARCHIVE_SCHEMA {
+        if let Some(owner) = raw["owner"].as_str() {
+            caller.owns(owner)?;
+        }
+        return Err(Error::Conflict("run_archived".into()));
+    }
+    Ok(())
+}
+
+/// Checks `service.prepare` idempotency using the existing payload-first order
+/// (plan2:RV-60). When a matching-payload replay hits a redacted entry whose
+/// service run was archived (rather than revoked), returns `run_archived` (410).
+async fn cached_prepare_or_archived<A: Serialize>(
+    session: &mut Session,
+    caller: &Context,
+    request_key: &str,
+    operation: &A,
+    run_id: &str,
+) -> Result<Option<Prepared>> {
+    match session
+        .cached::<Prepared, _>(caller, "service.prepare", request_key, operation)
+        .await
+    {
+        Ok(cached) => Ok(cached),
+        Err(Error::Conflict(message))
+            if message == "subject was deleted; request cannot be replayed" =>
+        {
+            refuse_archived_service_run(session, caller, run_id).await?;
+            Err(Error::Conflict(message))
+        }
+        Err(error) => Err(error),
     }
 }
 
