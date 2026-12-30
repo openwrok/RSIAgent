@@ -12,6 +12,7 @@ pub mod curriculum;
 pub mod direction_hint;
 pub mod evaluation;
 pub mod evidence;
+pub mod extraction_permit;
 pub mod features;
 pub mod holdout;
 pub mod import_fixture;

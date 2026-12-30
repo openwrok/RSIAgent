@@ -62,10 +62,7 @@ pub struct Extraction {
     pub prepared: Prepared,
 }
 
-/// Master kill-switch for deterministic memory extraction (plan2:D-39, plan2:A1-07).
-/// Must remain `false` until the sealed `plan2:A1-07` check passes and enabling
-/// extraction is explicitly approved.
-pub const EXTRACTION_RULES_FINAL: bool = false;
+pub use evo_core::extraction_permit::EXTRACTION_RULES_FINAL;
 
 /// Gate extraction behind both `EXTRACTION_RULES_FINAL` and the bank's
 /// `extraction_enabled` switch (plan2:D-39, plan2:A1-07). When either is
