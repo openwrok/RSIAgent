@@ -770,7 +770,7 @@
       "asserts": [
         "with the count one below 10000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -781,7 +781,7 @@
         "at 10000 serve starts and host_surface.register succeeds while nothing new is written",
         "a pointer whose content already has a record is unaffected"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -791,7 +791,7 @@
       "asserts": [
         "a pointer gets its selection"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -801,7 +801,7 @@
       "asserts": [
         "a changed surface replaces the selection instead of adding one"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
