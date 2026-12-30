@@ -479,6 +479,16 @@ name = "rsia.management.development_control_register.v1"
 reason = "management request payload schema for development.control.register; wrapped inside management private input and never stored as a top-level record format"
 anchor = "plan2:D-123"
 
+[[not_a_format_added]]
+name = "rsia.management.optimization_step.v1"
+reason = "legacy management request payload schema for optimization.step retained only for pre-upgrade job replay; wrapped inside management private input and never stored as a top-level record format"
+anchor = "plan2:D-122"
+
+[[not_a_format_added]]
+name = "rsia.management.optimization_step.v2"
+reason = "management request payload schema for optimization.step v2; wrapped inside rsia.management_private_input.v2 and never stored as a top-level record format"
+anchor = "plan2:D-122"
+
 [[format]]
 schema = "rsia.release_candidate.v3"
 kind = "artifact"
