@@ -606,11 +606,11 @@ occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.environment_signature.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "none"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.meta_trial.v2"
@@ -867,6 +867,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
 "crates/evo-engine/src/formal_authority.rs::execute_commit_grade_at" = 1
+"crates/evo-engine/src/formal_authority.rs::execute_finalize_at" = 1
 "crates/evo-engine/src/formal_authority.rs::execute_prepare_grade" = 1
 "crates/evo-engine/src/formal_authority.rs::execute_status" = 7
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
@@ -1036,3 +1037,8 @@ anchor = "plan2:D-53"
 name = "rsia.stage_by_reference.v1"
 reason = "formal-socket stage-by-reference wire request; never stored as a record"
 anchor = "plan2:D-107"
+
+[[not_a_format_added]]
+name = "rsia.environment_signature_id.v1"
+reason = "canonical digest preimage schema string used to derive envsig- subject ids; never stored as a record"
+anchor = "plan2:AM-52"

@@ -172,6 +172,13 @@ pub const OCCURRENCE_TIME_COLUMNS: &[OccurrenceTimeColumn] = &[
         OccurrenceFormat::UnixSeconds,
         true,
     ),
+    body_with(
+        "artifact",
+        "rsia.environment_signature.v1",
+        "$.created_at_ms",
+        OccurrenceFormat::UnixMillis,
+        false,
+    ),
 ];
 
 /// Highest registered occurrence time in Unix ms, read whole. Any registered
@@ -245,6 +252,6 @@ mod tests {
 
     #[test]
     fn registered_time_column_count_follows_the_migration_set() {
-        assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 37);
+        assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 38);
     }
 }
