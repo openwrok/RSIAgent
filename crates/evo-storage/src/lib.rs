@@ -5779,10 +5779,9 @@ impl Session {
             .collect()
     }
 
-    /// Reads live artifacts in `ctx.namespace()` whose physical `id` starts
-    /// with `prefix`, returning `(id, raw_body)` in ascending `id` order
-    /// (plan2:D-57, plan2:AM-41). Fails closed if the prefix is empty or
-    /// exceeds the bounded scan limit (1,000 rows).
+    /// Reads all live artifacts in `ctx.namespace()` whose physical `id` starts
+    /// with `prefix`, paginated in ascending `id` order without truncation
+    /// (plan2:D-57, plan2:AM-41).
     pub async fn artifacts_with_id_prefix(
         &mut self,
         ctx: &Context,
@@ -5798,22 +5797,40 @@ impl Session {
             .ok_or_else(|| Error::Invalid("invalid artifact id prefix".into()))?;
         *last += 1;
         let upper = String::from_utf8(upper).map_err(|_| Error::Internal)?;
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, body FROM objects
-             WHERE namespace=? AND kind='artifact'
-               AND id >= ? AND id < ?
-             ORDER BY id LIMIT 1001",
-        )
-        .bind(ctx.namespace())
-        .bind(prefix)
-        .bind(&upper)
-        .fetch_all(&mut *self.tx)
-        .await
-        .map_err(internal)?;
-        if rows.len() > 1000 {
-            return Err(Error::Conflict(
-                "prefix artifact scan exceeds bounded limit".into(),
-            ));
+        let mut rows = Vec::new();
+        let mut after_id: Option<String> = None;
+        loop {
+            let page: Vec<(String, String)> = match after_id.as_deref() {
+                None => sqlx::query_as(
+                    "SELECT id, body FROM objects
+                     WHERE namespace=? AND kind='artifact'
+                       AND id >= ? AND id < ?
+                     ORDER BY id LIMIT 256",
+                )
+                .bind(ctx.namespace())
+                .bind(prefix)
+                .bind(&upper)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+                Some(cursor) => sqlx::query_as(
+                    "SELECT id, body FROM objects
+                     WHERE namespace=? AND kind='artifact'
+                       AND id > ? AND id < ?
+                     ORDER BY id LIMIT 256",
+                )
+                .bind(ctx.namespace())
+                .bind(cursor)
+                .bind(&upper)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            };
+            if page.is_empty() {
+                break;
+            }
+            after_id = page.last().map(|(id, _)| id.clone());
+            rows.extend(page);
         }
         debug_assert!(rows.iter().all(|(id, _)| id.starts_with(prefix)));
         Ok(rows)
@@ -5838,28 +5855,6 @@ impl Session {
         .await
         .map_err(internal)?;
         Ok(count.max(0) as u64)
-    }
-
-    /// Returns the first `audit.seq` for each `entity` recorded under
-    /// `operation = 'host_surface.register'` in `ctx.namespace()` (plan2:D-59).
-    pub async fn first_host_surface_register_audit_seqs(
-        &mut self,
-        ctx: &Context,
-    ) -> Result<std::collections::BTreeMap<String, i64>> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT json_extract(payload, '$.entity') AS entity, MIN(seq) AS first_seq
-             FROM audit
-             WHERE namespace = ?
-               AND json_valid(payload)
-               AND json_extract(payload, '$.operation') = 'host_surface.register'
-               AND json_type(payload, '$.entity') = 'text'
-             GROUP BY entity",
-        )
-        .bind(ctx.namespace())
-        .fetch_all(&mut *self.tx)
-        .await
-        .map_err(internal)?;
-        Ok(rows.into_iter().collect())
     }
 
     /// Returns the most recent terminal `Succeeded` management job for
@@ -11831,10 +11826,30 @@ mod q03_publication_tests {
             .unwrap();
         assert_eq!(total, 3);
         let seqs = session
-            .first_host_surface_register_audit_seqs(&admin_a)
+            .host_surface_register_first_seqs(&admin_a)
             .await
             .unwrap();
         assert!(seqs["surf-1"] < seqs["surf-2"]);
+        for idx in 1..=1_005usize {
+            let id = format!("hostcert-page-1.0-{idx:04}");
+            session
+                .put(
+                    &admin_a,
+                    "artifact",
+                    &id,
+                    admin_a.actor(),
+                    &json!({"schema": "rsia.host_certification.v1", "id": id}),
+                )
+                .await
+                .unwrap();
+        }
+        let paged = session
+            .artifacts_with_id_prefix(&admin_a, "hostcert-page-1.0-")
+            .await
+            .unwrap();
+        assert_eq!(paged.len(), 1_005);
+        assert_eq!(paged[0].0, "hostcert-page-1.0-0001");
+        assert_eq!(paged[1_004].0, "hostcert-page-1.0-1005");
         session.commit().await.unwrap();
 
         let job = ManagementJobV2 {

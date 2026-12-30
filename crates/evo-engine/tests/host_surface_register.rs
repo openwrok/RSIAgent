@@ -15,8 +15,9 @@ use evo_engine::host_certification::{
     capability_surface_from_manifest,
 };
 use evo_engine::hosts::{
+    SelectedHostSurface, collect_certified_surface_ranks_for_classes,
     register_certified_host_surface_json, register_certified_host_surface_json_with_fault,
-    select_authoritative_host_surface_v2,
+    register_reviewed_host_surface_json, resolve_host_surfaces_for_classes,
 };
 use evo_engine::release_store::{PrepareRunRequest, ReleaseStore};
 use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
@@ -1372,10 +1373,28 @@ async fn patch_renewal_and_d59_item2_selection_both_cases() {
     };
     assert_eq!(cert_1_raw_after, cert_1_raw_before);
 
+    let select_for = |host_class: &'static str| {
+        let admin = admin.clone();
+        let store = store.clone();
+        async move {
+            let classes = BTreeSet::from([host_class.to_string()]);
+            let now = store.now().unwrap();
+            let certs = collect_certified_surface_ranks_for_classes(&admin, &store, &classes, now)
+                .await
+                .unwrap();
+            let resolved = resolve_host_surfaces_for_classes(&admin, &store, &classes, &certs, now)
+                .await
+                .unwrap();
+            match resolved.get(host_class).unwrap() {
+                SelectedHostSurface::Registered(surface) => Some((**surface).clone()),
+                SelectedHostSurface::UnregisteredGateway => None,
+            }
+        }
+    };
+
     // D-59 item 2 tie-break: same certified_at_utc -> larger n (2) wins.
-    let selected_tie = select_authoritative_host_surface_v2(&admin, &store, "claude-code")
+    let selected_tie = select_for("claude-code")
         .await
-        .unwrap()
         .expect("certified surface selected");
     assert_eq!(selected_tie.id, "claude-2-1-4");
 
@@ -1411,9 +1430,8 @@ async fn patch_renewal_and_d59_item2_selection_both_cases() {
             .state,
         ManagementJobState::Succeeded
     );
-    let selected_latest = select_authoritative_host_surface_v2(&admin, &store, "claude-code")
+    let selected_latest = select_for("claude-code")
         .await
-        .unwrap()
         .expect("latest certified surface selected");
     assert_eq!(selected_latest.id, "claude-2-1-5");
 
@@ -1443,9 +1461,8 @@ async fn patch_renewal_and_d59_item2_selection_both_cases() {
             ManagementJobState::Succeeded
         );
     }
-    let selected_uncert = select_authoritative_host_surface_v2(&admin, &store, "reference-host")
+    let selected_uncert = select_for("reference-host")
         .await
-        .unwrap()
         .expect("uncertified surface selected");
     assert_eq!(selected_uncert.id, "ref-surf-2");
 }
@@ -1555,4 +1572,271 @@ async fn revocation_cleanup_preserves_host_certification_without_unknown_scope()
     let reparsed = HostCertificationV1::parse(&preserved.body).unwrap();
     assert_eq!(reparsed, stored_cert);
     session.commit().await.unwrap();
+}
+
+/// Formal dependency closure (`read_typed_closure`) recognizes a valid,
+/// Admin-witnessed `rsia.host_certification.v1` artifact, and refuses aliased,
+/// malformed, or unwitnessed ones (plan2:D-57, plan2:AM-41).
+#[tokio::test]
+async fn formal_dependency_closure_recognizes_host_certification_v1_and_refuses_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("formal-dep-cert.sqlite3"))
+        .await
+        .unwrap();
+    let admin = admin_ctx();
+    let now_unix = store.now().unwrap();
+    let source = source_envelope("claude-code", "2.1.3");
+    let reg = registration();
+    let cert = build_cert(
+        &source,
+        &reg,
+        1,
+        now_unix - 60,
+        ApprovalPresence::Unenforced,
+        None,
+    );
+    let (_, stored_cert) = register_certified_host_surface_json(
+        &admin,
+        &store,
+        "claude-formal-dep-surface",
+        &serde_json::to_string(&source).unwrap(),
+        reg,
+        None,
+        &serde_json::to_string(&cert).unwrap(),
+        ApprovalPresence::Unenforced,
+    )
+    .await
+    .unwrap();
+
+    // 1. Valid Admin-witnessed host certification is recognized in formal closure.
+    let mut session = store.session().await.unwrap();
+    let closure = evo_engine::formal_authority::read_typed_closure(
+        &mut session,
+        &admin,
+        &[("artifact".into(), stored_cert.id.clone())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(closure.nodes.len(), 1);
+    assert_eq!(closure.nodes[0].id, stored_cert.id);
+    assert_eq!(closure.nodes[0].schema_version, HOST_CERTIFICATION_SCHEMA);
+
+    // 2. Malformed certification JSON with `schema == rsia.host_certification.v1` is refused.
+    session
+        .put(
+            &admin,
+            "artifact",
+            "hostcert-malformed-1",
+            admin.actor(),
+            &json!({"schema": HOST_CERTIFICATION_SCHEMA, "id": "hostcert-malformed-1"}),
+        )
+        .await
+        .unwrap();
+    let malformed_err = evo_engine::formal_authority::read_typed_closure(
+        &mut session,
+        &admin,
+        &[("artifact".into(), "hostcert-malformed-1".into())],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&malformed_err, Error::Conflict(msg) if msg == "invalid host certification dependency"),
+        "expected invalid certification refusal, got: {malformed_err:?}"
+    );
+
+    // 3. Valid certification shape WITHOUT Admin witness is refused.
+    let mut unwitnessed = stored_cert.clone();
+    unwitnessed.id = "hostcert-claude-code-2.1-99".into();
+    session
+        .put(
+            &admin,
+            "artifact",
+            &unwitnessed.id,
+            admin.actor(),
+            &unwitnessed,
+        )
+        .await
+        .unwrap();
+    let unwitnessed_err = evo_engine::formal_authority::read_typed_closure(
+        &mut session,
+        &admin,
+        &[("artifact".into(), unwitnessed.id.clone())],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(unwitnessed_err, Error::Conflict(_)),
+        "expected unwitnessed certification refusal, got: {unwitnessed_err:?}"
+    );
+    session.commit().await.unwrap();
+}
+
+/// MT-07: `host_surface.register` and direct registration helpers must refuse
+/// any `uncertified-` host prefix (case-insensitive) at admission with
+/// `host_surface_rejected` and zero database writes.
+#[tokio::test]
+async fn host_surface_register_rejects_uncertified_host_prefix_with_zero_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("uncertified-prefix.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = admin_ctx();
+    let now_unix = store.now().unwrap();
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    let reg = registration();
+    let before = sqlite_snapshot(&db_path).await;
+
+    for (idx, host) in ["uncertified-host", "Uncertified-Host"]
+        .into_iter()
+        .enumerate()
+    {
+        let source = source_envelope(host, "1.0.0");
+
+        // Uncertified submit -> Conflict(host_surface_rejected), zero writes.
+        let err = dispatcher
+            .submit(
+                &admin,
+                "host_surface.register",
+                register_payload(
+                    &format!("req-uncert-prefix-{idx}"),
+                    &format!("surf-uncert-{idx}"),
+                    &source,
+                    &reg,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Conflict(code) if code == HOST_SURFACE_REJECTED),
+            "expected host_surface_rejected for {host}, got: {err:?}"
+        );
+
+        // Direct uncertified registration -> Conflict(host_surface_rejected).
+        let direct_err = register_reviewed_host_surface_json(
+            &admin,
+            &store,
+            &format!("surf-direct-uncert-{idx}"),
+            &serde_json::to_string(&source).unwrap(),
+            reg.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&direct_err, Error::Conflict(code) if code == HOST_SURFACE_REJECTED),
+            "expected direct host_surface_rejected for {host}, got: {direct_err:?}"
+        );
+
+        // Certified submit -> Conflict(host_surface_rejected), zero writes.
+        let cert = build_cert(
+            &source,
+            &reg,
+            1,
+            now_unix - 60,
+            ApprovalPresence::Unenforced,
+            None,
+        );
+        let cert_err = dispatcher
+            .submit(
+                &admin,
+                "host_surface.register",
+                register_payload(
+                    &format!("req-cert-prefix-{idx}"),
+                    &format!("surf-cert-uncert-{idx}"),
+                    &source,
+                    &reg,
+                    None,
+                    Some(&cert),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&cert_err, Error::Conflict(code) if code == HOST_SURFACE_REJECTED),
+            "expected certified host_surface_rejected for {host}, got: {cert_err:?}"
+        );
+
+        // Direct certified registration -> Conflict(host_surface_rejected).
+        let direct_cert_err = register_certified_host_surface_json(
+            &admin,
+            &store,
+            &format!("surf-direct-cert-uncert-{idx}"),
+            &serde_json::to_string(&source).unwrap(),
+            reg.clone(),
+            None,
+            &serde_json::to_string(&cert).unwrap(),
+            ApprovalPresence::Unenforced,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&direct_cert_err, Error::Conflict(code) if code == HOST_SURFACE_REJECTED),
+            "expected direct certified host_surface_rejected for {host}, got: {direct_cert_err:?}"
+        );
+    }
+
+    let after = sqlite_snapshot(&db_path).await;
+    assert_eq!(
+        before, after,
+        "uncertified- prefix refusal must make zero writes"
+    );
+}
+
+/// Audit-chain corruption (`audit chain or payload mismatch`) must propagate
+/// out of `collect_certified_surface_ranks_for_classes` rather than being
+/// swallowed into an empty certification map (plan2:D-59).
+#[tokio::test]
+async fn certification_collection_propagates_audit_chain_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("cert-audit-corrupt.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = admin_ctx();
+    let now_unix = store.now().unwrap();
+    let source = source_envelope("claude-code", "2.1.3");
+    let reg = registration();
+    let cert = build_cert(
+        &source,
+        &reg,
+        1,
+        now_unix - 60,
+        ApprovalPresence::Unenforced,
+        None,
+    );
+    register_certified_host_surface_json(
+        &admin,
+        &store,
+        "claude-audit-surf",
+        &serde_json::to_string(&source).unwrap(),
+        reg,
+        None,
+        &serde_json::to_string(&cert).unwrap(),
+        ApprovalPresence::Unenforced,
+    )
+    .await
+    .unwrap();
+    store.close().await;
+
+    // Tamper audit digest so walk_audit_in_tx returns
+    // Error::Conflict("audit chain or payload mismatch") inside has_admin_body_witness.
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path);
+    let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+    sqlx::query("UPDATE audit SET digest = ? WHERE namespace = ?")
+        .bind(hex('0'))
+        .bind(admin.namespace())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let reopened = Store::open(&db_path).await.unwrap();
+    let classes = BTreeSet::from(["claude-code".to_string()]);
+    let err = collect_certified_surface_ranks_for_classes(&admin, &reopened, &classes, now_unix)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(msg) if msg == "audit chain or payload mismatch"),
+        "audit chain corruption must propagate out of certification collection, got: {err:?}"
+    );
+    reopened.close().await;
 }

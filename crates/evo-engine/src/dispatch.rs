@@ -802,6 +802,9 @@ impl<'de> Deserialize<'de> for ParsedRequest {
     }
 }
 
+type ApprovalPresenceProvider =
+    Arc<dyn Fn() -> crate::host_certification::ApprovalPresence + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ManagementDispatcher {
     store: Store,
@@ -812,9 +815,10 @@ pub struct ManagementDispatcher {
     /// The largest job record a ledger closing may write: the store's bound.
     record_limit: usize,
     command_config: CommandConfig,
-    /// Mirrors `GET /v2/health`'s `self_approval_prevented` for
-    /// `host_surface.register` condition 8 (plan2:AM-41, plan2:H2-10).
-    approval_presence: crate::host_certification::ApprovalPresence,
+    /// Single live evaluator for `approval_presence` shared with
+    /// `GET /v2/health` (`self_approval_prevented`) and `host_surface.register`
+    /// condition 8 (plan2:AM-41, plan2:H2-10).
+    approval_presence_provider: ApprovalPresenceProvider,
 }
 
 /// Where a claimed step takes its runtime from.
@@ -877,24 +881,38 @@ impl ManagementDispatcher {
                 .map(|runtime| Arc::new(OptimizationSource::Fixed(Box::new(runtime)))),
             record_limit: JOB_RECORD_LIMIT,
             command_config: CommandConfig::default(),
-            approval_presence: crate::host_certification::ApprovalPresence::Unenforced,
+            approval_presence_provider: Arc::new(|| {
+                crate::host_certification::ApprovalPresence::Unenforced
+            }),
         })
     }
 
-    /// Configures the `approval_presence` value shared with `GET /v2/health`
-    /// (`self_approval_prevented`) and verified by `host_surface.register`
-    /// condition 8 (plan2:AM-41, plan2:H2-10).
-    pub fn with_approval_presence(
+    /// Configures the dynamic evaluator used by both `GET /v2/health`
+    /// (`self_approval_prevented`) and `host_surface.register` condition 8
+    /// (plan2:AM-41, plan2:H2-10). Evaluated on demand rather than cached
+    /// outside the startup dispatcher.
+    pub fn with_approval_presence_provider(
         mut self,
-        approval_presence: crate::host_certification::ApprovalPresence,
+        provider: impl Fn() -> crate::host_certification::ApprovalPresence + Send + Sync + 'static,
     ) -> Self {
-        self.approval_presence = approval_presence;
+        self.approval_presence_provider = Arc::new(provider);
         self
     }
 
-    /// Returns the configured `approval_presence` shared with `GET /v2/health`.
-    pub fn approval_presence(&self) -> crate::host_certification::ApprovalPresence {
-        self.approval_presence
+    /// Configures a fixed `approval_presence` value shared with
+    /// `GET /v2/health` (`self_approval_prevented`) and verified by
+    /// `host_surface.register` condition 8 (plan2:AM-41, plan2:H2-10).
+    pub fn with_approval_presence(
+        self,
+        approval_presence: crate::host_certification::ApprovalPresence,
+    ) -> Self {
+        self.with_approval_presence_provider(move || approval_presence)
+    }
+
+    /// Single point of truth for the current `approval_presence` shared by
+    /// `host_surface.register` and `GET /v2/health` (plan2:AM-41, plan2:H2-10).
+    pub fn current_approval_presence(&self) -> crate::host_certification::ApprovalPresence {
+        (self.approval_presence_provider)()
     }
 
     /// Each step runs on the routing policy bound when it was accepted, built
@@ -1011,7 +1029,7 @@ impl ManagementDispatcher {
             &self.store,
             operation,
             payload,
-            self.approval_presence,
+            self.current_approval_presence(),
         )
         .await?;
         if !is_terminal(job.identity().state) {
@@ -1376,7 +1394,7 @@ impl ManagementDispatcher {
         let control = WorkerControl::new();
         let worker_control = control.clone();
         let optimization_runtime = self.optimization_runtime.clone();
-        let approval_presence = self.approval_presence;
+        let approval_presence_provider = Arc::clone(&self.approval_presence_provider);
         let mut handle = tokio::spawn(async move {
             let request =
                 match crate::boxed(|| load_private_request(&worker_ctx, &store, &worker_job)).await
@@ -1403,7 +1421,7 @@ impl ManagementDispatcher {
                     request,
                     &worker_control,
                     optimization_runtime.as_deref(),
-                    approval_presence,
+                    &approval_presence_provider,
                 )
             })
             .await
@@ -3086,6 +3104,8 @@ async fn execute_request(
     control: &WorkerControl,
     optimization_runtime: Option<&OptimizationSource>,
 ) -> Result<ObservedWorkerExit> {
+    let default_provider: ApprovalPresenceProvider =
+        Arc::new(|| crate::host_certification::ApprovalPresence::Unenforced);
     execute_request_with_approval_presence(
         ctx,
         store,
@@ -3093,7 +3113,7 @@ async fn execute_request(
         request,
         control,
         optimization_runtime,
-        crate::host_certification::ApprovalPresence::Unenforced,
+        &default_provider,
     )
     .await
 }
@@ -3105,7 +3125,7 @@ async fn execute_request_with_approval_presence(
     request: ParsedRequest,
     control: &WorkerControl,
     optimization_runtime: Option<&OptimizationSource>,
-    approval_presence: crate::host_certification::ApprovalPresence,
+    approval_presence_provider: &ApprovalPresenceProvider,
 ) -> Result<ObservedWorkerExit> {
     let mut job = claimed.clone();
     let result = match request {
@@ -3287,7 +3307,7 @@ async fn execute_request_with_approval_presence(
                     claimed.clone(),
                     *request,
                     control,
-                    approval_presence,
+                    approval_presence_provider,
                 )
             })
             .await;
@@ -5102,7 +5122,7 @@ async fn run_host_surface_register(
     claimed: ManagementJobV2,
     request: HostSurfaceRegisterManagementRequest,
     control: &WorkerControl,
-    approval_presence: crate::host_certification::ApprovalPresence,
+    approval_presence_provider: &ApprovalPresenceProvider,
 ) -> Result<ObservedWorkerExit> {
     ctx.require(&[Role::Admin])?;
     let mut session = store.session().await?;
@@ -5133,6 +5153,7 @@ async fn run_host_surface_register(
                 (record, None)
             }
             Some(cert_value) => {
+                let approval_presence = (approval_presence_provider)();
                 let (record, cert) =
                     crate::release_store::ReleaseStore::register_certified_host_surface_in_session(
                         ctx,

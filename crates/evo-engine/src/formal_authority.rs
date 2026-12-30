@@ -1385,7 +1385,8 @@ pub async fn read_typed_closure(
             | "rsia.persistent_release.v1"
             | "rsia.profile_pointer.v1"
             | "rsia.host_surface_record.v1"
-            | "rsia.host_surface_record.v2" => Some(Role::Admin),
+            | "rsia.host_surface_record.v2"
+            | crate::host_certification::HOST_CERTIFICATION_SCHEMA => Some(Role::Admin),
             FORMAL_SCHEMA | CURRENT_FORMAL_SCHEMA | "rsia.independent_grade_capture.v1" => {
                 Some(Role::Evaluator)
             }

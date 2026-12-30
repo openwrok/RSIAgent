@@ -958,6 +958,7 @@ impl ReleaseStore {
         ctx.require(&[Role::Admin])?;
         identifier(id)?;
         let (manifest, extracted_typed) = host_surface_v2_from_source(&source, &registration)?;
+        reject_uncertified_host_prefix(&manifest.host)?;
         crate::hosts::validate_registerable_or_certified_host_v2(session, ctx, &manifest).await?;
         if predecessor_surface_id.as_deref() == Some(id) {
             return Err(Error::Conflict("self predecessor".into()));
@@ -1033,7 +1034,7 @@ impl ReleaseStore {
     }
 
     /// Validates a `host_surface.register` admission request without writing
-    /// any rows (plan2:D-57, plan2:AM-41, plan2:H2-10, plan2:D-121).
+    /// any rows (plan2:D-57, plan2:AM-41, plan2:H2-10, plan2:D-121, plan2:MT-07).
     pub(crate) async fn validate_host_surface_register_in_session(
         ctx: &Context,
         session: &mut Session,
@@ -1044,6 +1045,7 @@ impl ReleaseStore {
     ) -> Result<()> {
         ctx.require(&[Role::Admin])?;
         let (manifest, extracted_typed) = host_surface_v2_from_source(source, registration)?;
+        reject_uncertified_host_prefix(&manifest.host)?;
         match certification {
             None => {
                 crate::hosts::validate_registerable_host_v2(&manifest.host, &manifest.host_version)
@@ -1069,7 +1071,7 @@ impl ReleaseStore {
 
     /// Atomically validates and writes a `rsia.host_certification.v1` artifact
     /// and its `HostSurfaceRecordV2` in one SQLite write transaction
-    /// (plan2:D-57, plan2:AM-41, plan2:H2-10).
+    /// (plan2:D-57, plan2:AM-41, plan2:H2-10, plan2:MT-07).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn register_certified_host_surface_in_session(
         ctx: &Context,
@@ -1088,6 +1090,7 @@ impl ReleaseStore {
         ctx.require(&[Role::Admin])?;
         identifier(id)?;
         let (manifest, extracted_typed) = host_surface_v2_from_source(&source, &registration)?;
+        reject_uncertified_host_prefix(&manifest.host)?;
         let cert = validate_certification_admission_in_session(
             ctx,
             session,
@@ -1272,6 +1275,146 @@ impl ReleaseStore {
                     .entry(record.manifest.host.clone())
                     .or_default()
                     .push((record, first_seq));
+            }
+        }
+        session.commit().await?;
+        Ok(by_class)
+    }
+
+    /// Collects Admin-witnessed, non-expired `rsia.host_certification.v1`
+    /// rankings keyed by `host_class` for every chain-validated, `ToolOnly`-
+    /// admissible `HostSurfaceRecordV2` in `ctx.namespace()` (plan2:D-57,
+    /// plan2:D-59, plan2:AM-41, plan2:H2-10).
+    ///
+    /// Paginates both surface and certification reads completely without a
+    /// 1,000-row cap, skips only deterministic per-surface refusals via
+    /// [`is_skippable_surface_refusal`], and propagates storage, clock, and
+    /// audit-chain integrity errors. Never scans the `host_surface.register`
+    /// audit log.
+    pub async fn list_certified_surface_ranks_by_class(
+        ctx: &Context,
+        store: &Store,
+        host_classes: &BTreeSet<String>,
+        now_unix_seconds: i64,
+    ) -> Result<std::collections::BTreeMap<String, Vec<crate::hosts::CertifiedSurfaceRank>>> {
+        ctx.require(&[Role::Admin])?;
+        let mut by_class: std::collections::BTreeMap<
+            String,
+            Vec<crate::hosts::CertifiedSurfaceRank>,
+        > = std::collections::BTreeMap::new();
+        if host_classes.is_empty() {
+            return Ok(by_class);
+        }
+        let fs_read_caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".to_string()]),
+            granted: BTreeSet::from(["fs_read".to_string()]),
+        };
+        let mut session = store.session().await?;
+        let mut after_rowid = None;
+        let mut candidate_ids = Vec::new();
+        loop {
+            let page = session
+                .object_rows_page(ctx, "artifact", after_rowid)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                after_rowid = Some(row.rowid);
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.body) else {
+                    continue;
+                };
+                if value
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(HOST_SURFACE_RECORD_SCHEMA_V2)
+                {
+                    continue;
+                }
+                let Some(host) = value
+                    .get("manifest")
+                    .and_then(|manifest| manifest.get("host"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                if host_classes.contains(host) {
+                    candidate_ids.push(row.id);
+                }
+            }
+        }
+        let mut cert_cache: std::collections::BTreeMap<String, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for id in candidate_ids {
+            let record =
+                match validate_host_surface_v2_live_in_session(&mut session, ctx, &id).await {
+                    Ok(record) => record,
+                    Err(err) if is_skippable_surface_refusal(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+            if validate_host_surface_v2_new_use(&record.manifest).is_err() {
+                continue;
+            }
+            if validate_host_capability_level(
+                &record.manifest,
+                &fs_read_caps,
+                CapabilityLevel::ToolOnly,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if !host_classes.contains(&record.manifest.host) {
+                continue;
+            }
+            let Some(prefix) = crate::host_certification::host_certification_prefix(
+                &record.manifest.host,
+                &record.manifest.host_version,
+            ) else {
+                continue;
+            };
+            if !cert_cache.contains_key(&prefix) {
+                let rows = session.artifacts_with_id_prefix(ctx, &prefix).await?;
+                cert_cache.insert(prefix.clone(), rows);
+            }
+            let cert_rows = cert_cache.get(&prefix).expect("cached prefix rows");
+            for (cert_id, raw_body) in cert_rows {
+                let Some(certification_n) =
+                    crate::host_certification::certification_id_n(cert_id, &prefix)
+                else {
+                    continue;
+                };
+                let Ok(cert) = crate::host_certification::HostCertificationV1::parse(raw_body)
+                else {
+                    continue;
+                };
+                if cert.id != *cert_id
+                    || cert.host_id != record.manifest.host
+                    || cert.host_class != record.manifest.host
+                    || cert.semver_exact != record.manifest.host_version
+                    || cert.manifest_digest != record.manifest_digest
+                {
+                    continue;
+                }
+                let Some((certified_at_unix, expires_at_unix)) =
+                    crate::host_certification::certification_window_seconds(&cert)
+                else {
+                    continue;
+                };
+                if !(certified_at_unix <= now_unix_seconds && now_unix_seconds < expires_at_unix) {
+                    continue;
+                }
+                if has_admin_body_witness(&mut session, ctx, "artifact", cert_id, &cert).await? {
+                    by_class
+                        .entry(record.manifest.host.clone())
+                        .or_default()
+                        .push(crate::hosts::CertifiedSurfaceRank {
+                            surface_id: record.id.clone(),
+                            certified_at_unix,
+                            expires_at_unix,
+                            certification_n,
+                        });
+                }
             }
         }
         session.commit().await?;
@@ -2315,6 +2458,15 @@ async fn require_body_witness<T: Serialize>(
     Ok(())
 }
 
+fn reject_uncertified_host_prefix(host: &str) -> Result<()> {
+    if host.to_ascii_lowercase().starts_with("uncertified-") {
+        return Err(Error::Conflict(
+            crate::host_certification::HOST_SURFACE_REJECTED.into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn has_admin_body_witness<T: Serialize>(
     session: &mut Session,
     ctx: &Context,
@@ -2324,8 +2476,8 @@ pub(crate) async fn has_admin_body_witness<T: Serialize>(
 ) -> Result<bool> {
     match require_body_witness(session, ctx, kind, id, body, Role::Admin).await {
         Ok(()) => Ok(true),
-        Err(error @ (Error::ClockRegressed | Error::Internal)) => Err(error),
-        Err(_) => Ok(false),
+        Err(err) if is_skippable_surface_refusal(&err) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 

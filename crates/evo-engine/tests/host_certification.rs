@@ -836,3 +836,154 @@ async fn host_certifications_is_refused_at_the_limit() {
     );
     session.commit().await.unwrap();
 }
+
+/// Certified registration enforces the separate 100-entry `host_surfaces`
+/// capacity limit without leaving a partial certification or surface record
+/// behind (plan2:AM-07, plan2:H2-10).
+#[tokio::test]
+async fn certified_path_enforces_host_surfaces_100_limit_without_partial_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = evo_storage::Store::open(&dir.path().join("cap-surfaces.sqlite3"))
+        .await
+        .unwrap();
+    let now_unix = store.now().unwrap();
+    let admin = evo_core::Context::new("cert-ns-surf", "admin", evo_core::Role::Admin).unwrap();
+    let max_host_surfaces = evo_core::capacity::CapacityItem::HostSurface.limit();
+    assert_eq!(max_host_surfaces, 100);
+    // Seed 99 real `rsia.host_surface_record.v2` artifacts across two namespaces
+    // (admit_capacity counts live host surface artifacts across the instance).
+    {
+        let ns_a = evo_core::Context::new("surf-ns-a", "admin", evo_core::Role::Admin).unwrap();
+        let ns_b = evo_core::Context::new("surf-ns-b", "admin", evo_core::Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        for index in 1..max_host_surfaces {
+            let ctx = if index % 2 == 0 { &ns_a } else { &ns_b };
+            let id = format!("seeded-host-surface-{index}");
+            session
+                .put(
+                    ctx,
+                    "artifact",
+                    &id,
+                    ctx.actor(),
+                    &json!({
+                        "id": id,
+                        "schema_version": evo_engine::release_store::HOST_SURFACE_RECORD_SCHEMA_V2
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+    }
+
+    // 100th host surface succeeds through the certified path.
+    let reg = reviewed_registration();
+    let src_100 = reviewed_source_json("claude-code", "2.1.3");
+    let cert_100 = live_certification_for_source(&src_100, &reg, 1, now_unix);
+    let (rec_100, stored_100) = evo_engine::hosts::register_certified_host_surface_json(
+        &admin,
+        &store,
+        "claude-surface-100",
+        &src_100,
+        reg.clone(),
+        None,
+        &serde_json::to_string(&cert_100).unwrap(),
+        ApprovalPresence::Unenforced,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rec_100.id, "claude-surface-100");
+    assert_eq!(stored_100.id, "hostcert-claude-code-2.1-1");
+
+    // 101st host surface (while host_certifications is only 1 / 100) must fail
+    // with Capacity and write neither the surface nor the certification.
+    let src_101 = reviewed_source_json("claude-code", "2.2.0");
+    let cert_101 = live_certification_for_source(&src_101, &reg, 1, now_unix);
+    let err = evo_engine::hosts::register_certified_host_surface_json(
+        &admin,
+        &store,
+        "claude-surface-101",
+        &src_101,
+        reg.clone(),
+        None,
+        &serde_json::to_string(&cert_101).unwrap(),
+        ApprovalPresence::Unenforced,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, evo_core::Error::Capacity(_)),
+        "expected HostSurface capacity refusal, got: {err:?}"
+    );
+
+    let mut session = store.session().await.unwrap();
+    assert_eq!(
+        session
+            .capacity_used(evo_core::capacity::CapacityItem::HostSurface)
+            .await
+            .unwrap(),
+        max_host_surfaces
+    );
+    assert_eq!(
+        session
+            .count_artifacts_by_schema_field_instance(&admin, HOST_CERTIFICATION_SCHEMA)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        session
+            .object_row(&admin, "artifact", "claude-surface-101")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        session
+            .object_row(&admin, "artifact", "hostcert-claude-code-2.2-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    session.commit().await.unwrap();
+}
+
+/// `capability_surface_from_manifest` must bind `extracted_typed` into the
+/// projected `tools` field so dropping or ignoring `tools` changes both the
+/// field value and `capability_surface_digest` even for an identical manifest
+/// (plan2:D-57, plan2:AM-41).
+#[test]
+fn capability_surface_projection_binds_extracted_typed_tools() {
+    use evo_core::contract::HostSurfaceDeclarationV2;
+
+    let base_manifest = manifest("2.1.3");
+    let tools_a = vec![HostSurfaceDeclarationV2 {
+        name: "model_selection".into(),
+        value_type: HostSurfaceValueTypeV2::String,
+        enum_values: vec!["fast".into(), "deep".into()],
+        default: HostSurfaceDefaultV2::None,
+    }];
+    let tools_b = vec![HostSurfaceDeclarationV2 {
+        name: "model_selection".into(),
+        value_type: HostSurfaceValueTypeV2::String,
+        enum_values: vec!["fast".into()],
+        default: HostSurfaceDefaultV2::None,
+    }];
+
+    let proj_a = capability_surface_from_manifest(&base_manifest, &tools_a).unwrap();
+    let proj_b = capability_surface_from_manifest(&base_manifest, &tools_b).unwrap();
+
+    assert_eq!(proj_a.tools, serde_json::to_value(&tools_a).unwrap());
+    assert_eq!(proj_b.tools, serde_json::to_value(&tools_b).unwrap());
+    assert_ne!(proj_a.tools, proj_b.tools);
+    assert_eq!(proj_a.protocol, proj_b.protocol);
+    assert_eq!(proj_a.capabilities, proj_b.capabilities);
+    assert_eq!(proj_a.hooks, proj_b.hooks);
+
+    let digest_a = capability_surface_digest(&base_manifest, &proj_a).unwrap();
+    let digest_b = capability_surface_digest(&base_manifest, &proj_b).unwrap();
+    assert_ne!(
+        digest_a, digest_b,
+        "capability_surface_digest must change when projected tools change"
+    );
+}
