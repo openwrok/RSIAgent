@@ -634,6 +634,25 @@ mod tests {
             select_latest_host_surface_v2(&[(&s1, 10), (&s2, 20)], &certs, now).unwrap();
         assert_eq!(picked_cert_tie.id, "hc-a-surf-1");
 
+        // Newer certified_at_unix MUST beat an older certification even with smaller certification_n.
+        let certs_newer_wins = vec![
+            CertifiedSurfaceRank {
+                surface_id: s1.id.clone(),
+                certified_at_unix: now - 50,
+                expires_at_unix: now + 86_400,
+                certification_n: 1,
+            },
+            CertifiedSurfaceRank {
+                surface_id: s2.id.clone(),
+                certified_at_unix: now - 500,
+                expires_at_unix: now + 86_400,
+                certification_n: 9,
+            },
+        ];
+        let picked_newer =
+            select_latest_host_surface_v2(&[(&s1, 10), (&s2, 20)], &certs_newer_wins, now).unwrap();
+        assert_eq!(picked_newer.id, "hc-a-surf-1");
+
         // Cross-check agreement with host_certification::select_certification.
         let make_cert =
             |id: &str, certified_at: &str, expires_at: &str, digest: &str| HostCertificationV1 {
@@ -669,6 +688,24 @@ mod tests {
         assert_eq!(
             select_certification([&hc1, &hc2]).unwrap().id,
             "hostcert-hc-a-1.0-2"
+        );
+        let hc_newer_small_n = make_cert(
+            "hostcert-hc-a-1.0-1",
+            "2026-12-10T00:00:00Z",
+            "2027-03-01T00:00:00Z",
+            &s1.manifest_digest,
+        );
+        let hc_older_big_n = make_cert(
+            "hostcert-hc-a-1.0-9",
+            "2026-12-01T00:00:00Z",
+            "2027-03-01T00:00:00Z",
+            &s2.manifest_digest,
+        );
+        assert_eq!(
+            select_certification([&hc_newer_small_n, &hc_older_big_n])
+                .unwrap()
+                .id,
+            "hostcert-hc-a-1.0-1"
         );
 
         // When all certifications are expired, falls back to uncertified audit seq order.
@@ -744,9 +781,290 @@ mod tests {
         bad_caps.host_capabilities.available.insert("shell".into());
         assert!(validate_v2_prepare_config(&bad_caps).is_err());
 
+        // Reject model_id != "disabled".
+        let mut bad_model = http_cfg.clone();
+        bad_model.system_snapshot.model_id = "custom-model".into();
+        assert!(validate_v2_prepare_config(&bad_model).is_err());
+
         // Reject uncertified- host_id prefix.
         let mut bad_host = http_cfg;
         bad_host.system_snapshot.host_id = "uncertified-hc-a".into();
         assert!(validate_v2_prepare_config(&bad_host).is_err());
+    }
+
+    #[tokio::test]
+    async fn list_live_host_surfaces_enforces_filters_namespace_isolation_and_storage_error_propagation()
+     {
+        use crate::release_store::{HOST_SURFACE_RECORD_SCHEMA_V2, validate_host_record_v2_source};
+        use evo_core::contract::{host_surface_upgrade_diff_v2, host_surface_v2_from_source};
+        use evo_core::{canonical_fingerprint, fingerprint};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("surface-filters.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+
+        let admin_other = Context::new("d59-other-ns", "service-admin", Role::Admin).unwrap();
+        let admin_target = Context::new("d59-target-ns", "service-admin", Role::Admin).unwrap();
+
+        // 1. Cross-namespace audit isolation (plan2:D-59, plan2:MT-21):
+        // Register "hc-a-shared" in d59-other-ns FIRST (earliest audit seq), then
+        // register "hc-a-older" followed by "hc-a-shared" in d59-target-ns.
+        // Without WHERE namespace = ?1, MIN(seq) for "hc-a-shared" would pick the
+        // foreign namespace's lower seq and select "hc-a-older" instead.
+        register_sample_surface(&admin_other, &store, "hc-a-shared", "hc-a", "0.9.0").await;
+        register_sample_surface(&admin_other, &store, "hc-other-only", "hc-a", "0.9.1").await;
+        register_sample_surface(&admin_target, &store, "hc-a-older", "hc-a", "1.0.0").await;
+        register_sample_surface(&admin_target, &store, "hc-a-shared", "hc-a", "2.0.0").await;
+
+        {
+            let mut session = store.session().await.unwrap();
+            let seqs = session
+                .host_surface_register_first_seqs(&admin_target)
+                .await
+                .unwrap();
+            assert!(!seqs.contains_key("hc-other-only"));
+            assert!(seqs["hc-a-shared"] > seqs["hc-a-older"]);
+            session.commit().await.unwrap();
+        }
+
+        // 2. Historical new-use violation (contains RSIA protocol tool "evo_prepare")
+        // seeded with a valid Admin content witness and a HIGHER audit seq must be
+        // filtered out by validate_host_surface_v2_new_use.
+        let proto_original = serde_json::json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "hc-a",
+            "host_version": "3.0.0",
+            "declarations": [{
+                "name": "evo_prepare",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "value", "value": "disabled"}
+            }]
+        });
+        let proto_source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&proto_original).unwrap(),
+        };
+        let proto_reg = HostSurfaceRegistrationV2 {
+            adapter_version: "1.0.0".into(),
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "evo_prepare".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "historical protocol fixture".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+            retired: vec![],
+        };
+        let (proto_manifest, proto_typed) =
+            host_surface_v2_from_source(&proto_source, &proto_reg).unwrap();
+        let proto_diff = host_surface_upgrade_diff_v2(&proto_manifest, None).unwrap();
+        let proto_record = HostSurfaceRecordV2 {
+            id: "hc-a-historical-protocol".into(),
+            schema_version: HOST_SURFACE_RECORD_SCHEMA_V2.into(),
+            manifest_digest: fingerprint(&proto_manifest).unwrap(),
+            manifest: proto_manifest,
+            source: proto_source,
+            extracted: vec!["evo_prepare".into()],
+            extracted_typed: proto_typed,
+            predecessor_surface_id: None,
+            upgrade_diff: proto_diff,
+        };
+        validate_host_record_v2_source(&proto_record).unwrap();
+        {
+            let mut session = store.session().await.unwrap();
+            session
+                .put(
+                    &admin_target,
+                    "artifact",
+                    &proto_record.id,
+                    admin_target.actor(),
+                    &proto_record,
+                )
+                .await
+                .unwrap();
+            let op = format!(
+                "formal.admin.content.v1.{}",
+                fingerprint(&(admin_target.namespace(), "artifact", &proto_record.id)).unwrap()
+            );
+            let entity = fingerprint(&(
+                admin_target.namespace(),
+                "artifact",
+                &proto_record.id,
+                canonical_fingerprint(&proto_record).unwrap(),
+            ))
+            .unwrap();
+            session.audit(&admin_target, &op, &entity).await.unwrap();
+            session
+                .audit(&admin_target, "host_surface.register", &proto_record.id)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+        }
+
+        // 3. Valid Attached/Supported surface registered with an EVEN HIGHER audit seq
+        // must be filtered out by validate_host_capability_level(..., ToolOnly).
+        let attached_original = serde_json::json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "hc-a",
+            "host_version": "4.0.0",
+            "declarations": [{
+                "name": "model",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "value", "value": "disabled"}
+            }]
+        });
+        let attached_source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&attached_original).unwrap(),
+        };
+        register_reviewed_host_surface_json(
+            &admin_target,
+            &store,
+            "hc-a-attached-supported",
+            &serde_json::to_string(&attached_source).unwrap(),
+            HostSurfaceRegistrationV2 {
+                adapter_version: "1.0.0".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::Supported,
+                    mapped_field: Some("host.model".into()),
+                    consumer: Some("runner".into()),
+                    reason: "software attached fixture".into(),
+                    renamed_from: None,
+                    test_ref: Some("software model projection fixture".into()),
+                    capability: Some("fs_read".into()),
+                }],
+                retired: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 4. An unwitnessed surface (deterministic Error::Conflict refusal) with the
+        // highest audit seq must be skipped without aborting resolution.
+        let mut unwitnessed = proto_record.clone();
+        unwitnessed.id = "hc-a-unwitnessed".into();
+        {
+            let mut session = store.session().await.unwrap();
+            session
+                .put(
+                    &admin_target,
+                    "artifact",
+                    &unwitnessed.id,
+                    admin_target.actor(),
+                    &unwitnessed,
+                )
+                .await
+                .unwrap();
+            session
+                .audit(&admin_target, "host_surface.register", &unwitnessed.id)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+        }
+
+        let classes = BTreeSet::from(["hc-a".to_string()]);
+        let resolved = resolve_host_surfaces_for_classes(
+            &admin_target,
+            &store,
+            &classes,
+            &BTreeMap::new(),
+            1_770_000_000,
+        )
+        .await
+        .unwrap();
+        match resolved.get("hc-a").unwrap() {
+            SelectedHostSurface::Registered(rec) => assert_eq!(rec.id, "hc-a-shared"),
+            SelectedHostSurface::UnregisteredGateway => {
+                panic!(
+                    "expected hc-a-shared to win after filtering foreign/protocol/attached/unwitnessed surfaces"
+                )
+            }
+        }
+
+        // 5. Storage / internal error inside validate_host_surface_v2_live_in_session
+        // MUST propagate as Err(Error::Internal) instead of silently falling back.
+        let chain_child_original = serde_json::json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "hc-b",
+            "host_version": "2.0.0",
+            "declarations": [{
+                "name": "model",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "value", "value": "disabled"}
+            }]
+        });
+        let chain_child_source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&chain_child_original).unwrap(),
+        };
+        register_sample_surface(&admin_target, &store, "hc-b-base", "hc-b", "1.0.0").await;
+        register_reviewed_host_surface_json(
+            &admin_target,
+            &store,
+            "hc-b-child",
+            &serde_json::to_string(&chain_child_source).unwrap(),
+            HostSurfaceRegistrationV2 {
+                adapter_version: "1.0.0".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::RuntimeOwned,
+                    mapped_field: None,
+                    consumer: None,
+                    reason: "ToolOnly chained test surface".into(),
+                    renamed_from: None,
+                    test_ref: None,
+                    capability: None,
+                }],
+                retired: vec![],
+            },
+            Some("hc-b-base".to_string()),
+        )
+        .await
+        .unwrap();
+        store.close().await;
+
+        let corrupt_status = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE audit SET previous_hash = X'ff' WHERE namespace = 'd59-target-ns'\"); c.commit(); c.close()",
+            ])
+            .arg(&db)
+            .status()
+            .unwrap();
+        assert!(corrupt_status.success());
+
+        let reopened = Store::open(&db).await.unwrap();
+        let classes_b = BTreeSet::from(["hc-b".to_string()]);
+        let err = resolve_host_surfaces_for_classes(
+            &admin_target,
+            &reopened,
+            &classes_b,
+            &BTreeMap::new(),
+            1_770_000_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Internal),
+            "storage error must propagate instead of falling back to gateway, got: {err:?}"
+        );
+        reopened.close().await;
     }
 }
