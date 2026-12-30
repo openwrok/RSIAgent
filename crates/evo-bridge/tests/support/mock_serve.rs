@@ -910,6 +910,12 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
         status: "prepared".into(),
         source: BASELINE_SOURCE.into(),
         created_at: unix_now_secs(),
+        host_class: None,
+        ingress: None,
+        host_registration: None,
+        session_id: None,
+        host_model: None,
+        eval_arm_sha256: None,
     };
     let prepared = Prepared {
         run: run.clone(),
