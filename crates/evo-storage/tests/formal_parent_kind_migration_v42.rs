@@ -319,6 +319,7 @@ async fn seed_historical_facts(connection: &mut SqliteConnection) {
         INSERT INTO audit(seq,namespace,payload,previous_hash,digest) VALUES(27,'legacy-a',' { "event" : "old" , "timestamp" : 1 } ','previous','digest');
         INSERT INTO dependencies VALUES('legacy-a','artifact','last','run','shared');
         INSERT INTO revoke_watermark VALUES('legacy-a',9,'watermark');
+        INSERT INTO revoke_watermark VALUES('legacy-b',0,'0000000000000000000000000000000000000000000000000000000000000000');
         INSERT INTO replay_worlds VALUES('legacy-a','world',1,' { "sealed" : true } ');
         INSERT INTO skill_fts(namespace,candidate_id,tokens) VALUES('legacy-a','shared','old tokens');
         INSERT INTO root_budgets(billing_scope,root_budget_id,authorizing_namespace,currency,pricing_version,payment_subject,authorization_receipt_digest,per_call_cap_micros,total_limit_micros,spent_micros,reserved_micros,created_at)
