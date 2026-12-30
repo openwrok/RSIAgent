@@ -190,6 +190,19 @@ enum Command {
         #[arg(long)]
         trusted_revocations_db: Option<PathBuf>,
     },
+    /// Bridge MCP stdio to a running `rsia serve` over loopback HTTP (plan2:MT-05, plan2:MT-06).
+    McpBridge {
+        #[arg(long)]
+        tool: String,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        bank_id: Option<String>,
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+    },
     /// Submit or inspect authenticated management jobs through the HTTP service.
     Manage {
         operation: String,
@@ -480,6 +493,31 @@ async fn async_main(command: Command) -> Result<()> {
             .await;
             mounted_store.close().await;
             serving?;
+        }
+        Command::McpBridge {
+            tool,
+            endpoint,
+            token_file,
+            bank_id,
+            scopes,
+        } => {
+            let expected_http = evo_http::expected_health_identity();
+            let expected = evo_bridge::bridge::ExpectedHealthIdentity {
+                version: expected_http.version,
+                git_sha: expected_http.git_sha,
+                schema_digests: expected_http.schema_digests,
+            };
+            let config = evo_bridge::bridge::BridgeConfig {
+                tool: Some(tool),
+                endpoint,
+                token_file,
+                bank_id,
+                scopes,
+            };
+            if let Err(error) = evo_bridge::bridge::run_bridge_stdio(&config, &expected).await {
+                eprintln!("{}", error.diagnostic());
+                std::process::exit(error.exit_code());
+            }
         }
         Command::Manage {
             operation,
@@ -996,6 +1034,7 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
+                | Command::McpBridge { .. }
                 | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(anchor, Some(PathBuf::from("/anchor/rsia.sqlite3")));
@@ -1013,6 +1052,7 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
+                | Command::McpBridge { .. }
                 | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             }
         }
@@ -1077,6 +1117,7 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
+                | Command::McpBridge { .. }
                 | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(data, Path::new("rsia.sqlite3"), "{command}");
@@ -1355,6 +1396,37 @@ mod ag168_complete_binding_tests {
                 parse_shutdown_timeout_ms(Some(bad)).is_err(),
                 "expected invalid timeout {bad:?} to fail"
             );
+        }
+    }
+
+    #[test]
+    fn cli_defines_zero_token_value_arguments() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let mut stack = vec![cmd];
+        while let Some(current) = stack.pop() {
+            for arg in current.get_arguments() {
+                let id = arg.get_id().as_str();
+                if id.contains("token") {
+                    assert!(
+                        id.ends_with("token_file"),
+                        "subcommand `{}` arg `{id}` must accept only a token file path (plan2:MT-08)",
+                        current.get_name()
+                    );
+                }
+                if let Some(long) = arg.get_long()
+                    && long.contains("token")
+                {
+                    assert!(
+                        long.ends_with("token-file"),
+                        "subcommand `{}` flag `--{long}` must accept only a token file path (plan2:MT-08)",
+                        current.get_name()
+                    );
+                }
+            }
+            for sub in current.get_subcommands() {
+                stack.push(sub.clone());
+            }
         }
     }
 }
