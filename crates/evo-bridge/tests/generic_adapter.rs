@@ -64,10 +64,27 @@ fn empty_tripwire() -> TripwireSet {
 }
 
 fn locate_rsia_bin() -> PathBuf {
-    let bin = repo_root().join("target/debug/rsia");
+    if let Some(exe) = std::env::var_os("CARGO_BIN_EXE_rsia") {
+        let p = PathBuf::from(exe);
+        if p.is_file() {
+            return p;
+        }
+    }
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let p = PathBuf::from(dir);
+            if p.is_relative() {
+                repo_root().join(p)
+            } else {
+                p
+            }
+        }
+        _ => repo_root().join("target"),
+    };
+    let bin = target_dir.join("debug").join("rsia");
     assert!(
         bin.is_file(),
-        "rsia binary missing at {}; run `cargo build --locked -p rsia` first",
+        "rsia binary missing at {}; run `cargo build --locked -p rsia --bin rsia` first",
         bin.display()
     );
     bin
