@@ -60,6 +60,10 @@ PROXY_SOCK_NAME = "proxy.sock"
 ARM_SOCK_NAME = "arm.sock"
 MAX_UNIX_SOCK_PATH_BYTES = 100
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+DEFAULT_TMPFS_TMP_SIZE_BYTES = 512 * 1024 * 1024
+DEFAULT_TMPFS_DEV_SHM_SIZE_BYTES = 64 * 1024 * 1024
+DEFAULT_BRIDGE_MAX_CONNS = 64
+MAX_BRIDGE_MAX_CONNS = 256
 DEFAULT_PATH_ENV = "/usr/bin:/bin"
 DEFAULT_SANDBOX_TIMEOUT_SECS = 600.0
 MAX_SANDBOX_TIMEOUT_SECS = 3600.0
@@ -576,6 +580,7 @@ proxy_sock_path = str(cfg["proxy_sock"])
 arm_sock_path = str(cfg["arm_sock"])
 cmd_argv = list(cfg["argv"])
 cwd = str(cfg["cwd"])
+max_conns = max(1, int(cfg.get("max_conns", 64)))
 status_fd = cfg.get("status_fd")
 if status_fd is not None:
     status_fd = int(status_fd)
@@ -584,6 +589,7 @@ if status_fd is not None:
     except OSError:
         pass
 stop_event = threading.Event()
+conn_sem = threading.BoundedSemaphore(max_conns)
 listeners = []
 
 
@@ -621,27 +627,30 @@ def _pump(src, dst):
             pass
 
 def _handle_conn(client, unix_path):
-    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    upstream = None
     try:
-        upstream.connect(unix_path)
-    except OSError:
-        client.close()
-        upstream.close()
-        return
-    t1 = threading.Thread(target=_pump, args=(client, upstream), daemon=True)
-    t2 = threading.Thread(target=_pump, args=(upstream, client), daemon=True)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-    try:
-        client.close()
-    except OSError:
-        pass
-    try:
-        upstream.close()
-    except OSError:
-        pass
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            upstream.connect(unix_path)
+        except OSError:
+            return
+        t1 = threading.Thread(target=_pump, args=(client, upstream), daemon=True)
+        t2 = threading.Thread(target=_pump, args=(upstream, client), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+    finally:
+        try:
+            client.close()
+        except OSError:
+            pass
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+        conn_sem.release()
 
 def _accept_loop(srv, unix_path):
     while not stop_event.is_set():
@@ -649,7 +658,20 @@ def _accept_loop(srv, unix_path):
             conn, _ = srv.accept()
         except OSError:
             break
-        threading.Thread(target=_handle_conn, args=(conn, unix_path), daemon=True).start()
+        if not conn_sem.acquire(blocking=False):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            continue
+        try:
+            threading.Thread(target=_handle_conn, args=(conn, unix_path), daemon=True).start()
+        except Exception:
+            conn_sem.release()
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 def _start_listener(port, unix_path):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1110,8 +1132,14 @@ def build_base_bwrap_args(
             "/proc/sysrq-trigger",
             "--dev",
             "/dev",
+            "--size",
+            str(DEFAULT_TMPFS_TMP_SIZE_BYTES),
             "--tmpfs",
             "/tmp",
+            "--size",
+            str(DEFAULT_TMPFS_DEV_SHM_SIZE_BYTES),
+            "--tmpfs",
+            "/dev/shm",
         ]
     )
     return argv
@@ -1570,13 +1598,24 @@ class HostTwoPortSocketBridge:
     Never parses or reads target addresses from sandbox traffic.
     """
 
-    def __init__(self, *, sock_dir: Path, proxy_port: int, arm_port: int) -> None:
+    def __init__(
+        self,
+        *,
+        sock_dir: Path,
+        proxy_port: int,
+        arm_port: int,
+        max_conns: int = DEFAULT_BRIDGE_MAX_CONNS,
+    ) -> None:
         if type(proxy_port) is not int or not (1 <= proxy_port <= 65535):
             raise BwrapIsolationError(f"proxy_port must be 1..65535, got {proxy_port!r}")
         if type(arm_port) is not int or not (1 <= arm_port <= 65535):
             raise BwrapIsolationError(f"arm_port must be 1..65535, got {arm_port!r}")
         if proxy_port == arm_port:
             raise BwrapIsolationError("proxy_port and arm_port must be distinct")
+        if type(max_conns) is not int or not (1 <= max_conns <= MAX_BRIDGE_MAX_CONNS):
+            raise BwrapIsolationError(
+                f"max_conns must be an integer in 1..{MAX_BRIDGE_MAX_CONNS}, got {max_conns!r}"
+            )
         if sock_dir.is_symlink() or not sock_dir.is_dir():
             raise BwrapIsolationError(f"sock_dir must be an existing real directory: {sock_dir}")
         os.chmod(sock_dir, 0o700)
@@ -1584,6 +1623,7 @@ class HostTwoPortSocketBridge:
         self.sock_dir = Path(os.path.realpath(sock_dir))
         self.proxy_port = proxy_port
         self.arm_port = arm_port
+        self.max_conns = max_conns
         self.proxy_sock_path = self.sock_dir / PROXY_SOCK_NAME
         self.arm_sock_path = self.sock_dir / ARM_SOCK_NAME
 
@@ -1597,6 +1637,7 @@ class HostTwoPortSocketBridge:
                 raise BwrapIsolationError(f"socket path already exists: {sp}")
 
         self._stop = threading.Event()
+        self._conn_sem = threading.BoundedSemaphore(max_conns)
         self._servers: list[tuple[socket.socket, int]] = []
         self._loop_thread: threading.Thread | None = None
         self._threads: list[threading.Thread] = []
@@ -1651,26 +1692,31 @@ class HostTwoPortSocketBridge:
                 pass
 
     def _handle_client(self, client: socket.socket, target_port: int) -> None:
-        upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._track(client)
-        self._track(upstream)
+        upstream: socket.socket | None = None
         try:
-            upstream.settimeout(10.0)
-            upstream.connect(("127.0.0.1", target_port))
-            upstream.settimeout(None)
-            client.settimeout(None)
-        except OSError:
+            upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            with self._active_lock:
+                if self._stop.is_set():
+                    return
+                self._active_sockets.add(upstream)
+            try:
+                upstream.settimeout(10.0)
+                upstream.connect(("127.0.0.1", target_port))
+                upstream.settimeout(None)
+                client.settimeout(None)
+            except OSError:
+                return
+            t1 = threading.Thread(target=self._pump, args=(client, upstream), daemon=True)
+            t2 = threading.Thread(target=self._pump, args=(upstream, client), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        finally:
             self._untrack_close(client)
-            self._untrack_close(upstream)
-            return
-        t1 = threading.Thread(target=self._pump, args=(client, upstream), daemon=True)
-        t2 = threading.Thread(target=self._pump, args=(upstream, client), daemon=True)
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-        self._untrack_close(client)
-        self._untrack_close(upstream)
+            if upstream is not None:
+                self._untrack_close(upstream)
+            self._conn_sem.release()
 
     def _serve(self) -> None:
         sel = selectors.DefaultSelector()
@@ -1695,14 +1741,34 @@ class HostTwoPortSocketBridge:
                         conn, _ = srv.accept()
                     except OSError:
                         continue
+                    if not self._conn_sem.acquire(blocking=False):
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        continue
                     t = threading.Thread(
                         target=self._handle_client,
                         args=(conn, target_port),
                         daemon=True,
                     )
                     with self._active_lock:
+                        if self._stop.is_set():
+                            self._conn_sem.release()
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                            return
+                        self._active_sockets.add(conn)
+                        self._threads = [th for th in self._threads if th.is_alive()]
                         self._threads.append(t)
-                    t.start()
+                    try:
+                        t.start()
+                    except Exception:
+                        self._untrack_close(conn)
+                        self._conn_sem.release()
+                        raise
         finally:
             sel.close()
 
@@ -1818,6 +1884,7 @@ def build_bwrap_argv(
             "arm_sock": f"{CONTAINER_SOCK_DIR}/{ARM_SOCK_NAME}",
             "argv": resolved_cmd,
             "cwd": CONTAINER_WORKSPACE,
+            "max_conns": DEFAULT_BRIDGE_MAX_CONNS,
             "status_fd": None,
         },
         separators=(",", ":"),

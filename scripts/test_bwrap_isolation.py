@@ -1452,6 +1452,129 @@ time.sleep(60)
                         )
                         self.assertEqual(raw.returncode, 1)
 
+    def test_tmpfs_size_quotas_bridge_permissions_conn_cap_and_close_disconnects_live(
+        self,
+    ) -> None:
+        import time as _time
+
+        # 1) /tmp and /dev/shm both receive explicit --size tmpfs quotas in build_base_bwrap_args.
+        base_argv = self.bi.build_base_bwrap_args(Path("/usr/bin/bwrap"))
+        joined = " ".join(base_argv)
+        self.assertIn(
+            f"--size {self.bi.DEFAULT_TMPFS_TMP_SIZE_BYTES} --tmpfs /tmp",
+            joined,
+        )
+        self.assertIn(
+            f"--size {self.bi.DEFAULT_TMPFS_DEV_SHM_SIZE_BYTES} --tmpfs /dev/shm",
+            joined,
+        )
+        self.assertIn("BoundedSemaphore", self.bi._SANDBOX_PID1_BRIDGE_SCRIPT)
+
+        # 2) HostTwoPortSocketBridge validates max_conns bounds.
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-br-")
+        self.addCleanup(tmp.cleanup)
+        sock_dir = Path(tmp.name) / "socks"
+        sock_dir.mkdir()
+        os.chmod(sock_dir, 0o755)
+
+        for bad_max in (0, -1, True, self.bi.MAX_BRIDGE_MAX_CONNS + 1):
+            with self.subTest(bad_max_conns=bad_max):
+                with self.assertRaises(self.bi.BwrapIsolationError):
+                    self.bi.HostTwoPortSocketBridge(
+                        sock_dir=sock_dir,
+                        proxy_port=18080,
+                        arm_port=19090,
+                        max_conns=bad_max,
+                    )
+
+        # 3) Holding TCP server that accepts connections and keeps them open until released.
+        release_event = threading.Event()
+        accepted_conns: list[socket.socket] = []
+        accepted_lock = threading.Lock()
+        accepted_ready = threading.Event()
+        hold_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hold_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        hold_srv.bind(("127.0.0.1", 0))
+        hold_port = int(hold_srv.getsockname()[1])
+        hold_srv.listen(16)
+        hold_srv.settimeout(0.1)
+
+        def _hold_loop() -> None:
+            while not release_event.is_set():
+                try:
+                    c, _ = hold_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with accepted_lock:
+                    accepted_conns.append(c)
+                    if len(accepted_conns) >= 2:
+                        accepted_ready.set()
+
+        hold_t = threading.Thread(target=_hold_loop, daemon=True)
+        hold_t.start()
+
+        def _cleanup_hold() -> None:
+            release_event.set()
+            try:
+                hold_srv.close()
+            except OSError:
+                pass
+            hold_t.join(timeout=2.0)
+            with accepted_lock:
+                for c in accepted_conns:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+
+        self.addCleanup(_cleanup_hold)
+
+        bridge = self.bi.HostTwoPortSocketBridge(
+            sock_dir=sock_dir,
+            proxy_port=hold_port,
+            arm_port=hold_port + 1 if hold_port < 65535 else hold_port - 1,
+            max_conns=2,
+        )
+        bridge.start()
+        c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c3 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            # Verify sock_dir 0700 and both socket files 0600.
+            self.assertEqual(stat.S_IMODE(os.stat(sock_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(bridge.proxy_sock_path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(bridge.arm_sock_path).st_mode), 0o600)
+
+            # Open 2 live connections up to max_conns=2.
+            c1.settimeout(2.0)
+            c2.settimeout(2.0)
+            c1.connect(str(bridge.proxy_sock_path))
+            c2.connect(str(bridge.proxy_sock_path))
+            self.assertTrue(accepted_ready.wait(timeout=3.0), "2 live connections did not reach upstream")
+
+            # 3rd concurrent connection MUST be rejected/closed immediately without spawning extra worker.
+            c3.settimeout(2.0)
+            c3.connect(str(bridge.proxy_sock_path))
+            self.assertEqual(c3.recv(16), b"")
+
+            # Closing the bridge while c1 and c2 are active MUST disconnect both immediately!
+            t_close0 = _time.monotonic()
+            bridge.close()
+            self.assertEqual(c1.recv(16), b"")
+            self.assertEqual(c2.recv(16), b"")
+            self.assertLess(_time.monotonic() - t_close0, 2.5)
+            self.assertFalse(bridge.proxy_sock_path.exists())
+            self.assertFalse(bridge.arm_sock_path.exists())
+        finally:
+            bridge.close()
+            for c in (c1, c2, c3):
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

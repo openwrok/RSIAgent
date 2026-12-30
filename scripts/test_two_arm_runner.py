@@ -1813,6 +1813,28 @@ class RunnerAuditContractTests(unittest.TestCase):
                     self.assertEqual(summary["stopped_reason"], "cleanup_unconfirmed")
                     self.assertEqual(arms_seen, ["No-Mem-Matched"])
                     self.assertFalse(grade_called)
+
+                    # 3) run_in_bwrap passes extra_env via BwrapSandboxConfig.env (matching run_in_bwrap_sandbox).
+                    fake_sb = mock.MagicMock()
+                    fake_sb.worktree_dir = tmp / "wt-call"
+                    fake_sb.home_dir = tmp / "hm-call"
+                    fake_sb.moved_out_dir = tmp / "mv-call"
+                    fake_sb.proxy_url = "http://127.0.0.1:18123"
+                    fake_sb.arm_loopback_port = 18988
+                    captured_call: list[tuple[Any, Any]] = []
+                    with mock.patch.object(
+                        self.runner.bwrap_mod,
+                        "run_in_bwrap_sandbox",
+                        side_effect=lambda cfg, argv: (captured_call.append((cfg, list(argv))), "OK")[1],
+                    ):
+                        res_bw = runner_ok.run_in_bwrap(
+                            fake_sb, ["/usr/bin/true"], extra_env={"TZ": "UTC"}, timeout_secs=15.0
+                        )
+                    self.assertEqual(res_bw, "OK")
+                    self.assertEqual(len(captured_call), 1)
+                    self.assertEqual(captured_call[0][0].env, {"TZ": "UTC"})
+                    self.assertEqual(captured_call[0][0].timeout_secs, 15.0)
+                    self.assertEqual(captured_call[0][1], ["/usr/bin/true"])
                 finally:
                     ledger.close()
         finally:
