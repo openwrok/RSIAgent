@@ -100,6 +100,7 @@ PYTHON_PATHS = (
     'scripts/test_gate0_validate.py',
     'scripts/test_gen_anchor_index.py',
     'scripts/test_gen_ledger.py',
+    'scripts/test_grader_bwrap_isolation.py',
     'scripts/test_kernel_fixture.py',
     'scripts/test_lc02b_budget.py',
     'scripts/test_lc02b_registrations.py',
