@@ -199,12 +199,16 @@ These items concern the shipped programs too.
 
 ## Memory extraction
 
-Deterministic memory extraction runs without a model and gates every emitted byte through the admission rules (plan2:AM-11, plan2:D-64, plan2:D-39). Known limitations of these rules:
+Memory extraction is disabled in this release and has no callers (`EXTRACTION_RULES_FINAL = false`; `extract_if_enabled` always returns `extraction_disabled` with zero work, `plan2:AM-11`, `plan2:D-64`, `plan2:D-39`).
 
-- **Instruction text without a locator.** Plain-English imperative sentences that contain no URL, hostname, email, or IP address are rejected on a best-effort basis by signal phrases and can still reach stored candidates.
+The draft deterministic rules did not pass the sealed `plan2:A1-07` check on 2026-12-30, with four failing totals: raw secrets leaked 3/300, rubric or grader text leaked 6/150, hard-negative false rejections 20/400, and substantive content lost 81/200. The current rules only recognize phrasings seen in the practice corpus and stay disabled until redesigned and verified against a new sealed check.
+
+Known limitations of the current draft rules:
+
+- **Instruction text without a locator.** Plain-English imperative sentences that contain no URL, hostname, email, or IP address are only matched on a best-effort basis by signal phrases.
 - **Multi-line payloads.** Admission inspects one line at a time; an instruction or credential split across multiple lines may not be caught.
 - **Two-label domains ending in a code extension.** Two-label names whose suffix matches a common source or configuration file extension (such as `.rs`, `.py`, `.sh`, `.go`, `.md`) are treated as file names rather than bare hostnames.
-- **Non-ASCII diagnostic lines.** Free-text diagnostic lines containing non-ASCII letters are dropped rather than stored.
+- **Non-ASCII diagnostic lines.** Free-text diagnostic lines containing non-ASCII letters are dropped.
 - **Short bare passwords in prose.** Short passwords written inline without an assignment, flag, secret keyword, or URL structure are not caught.
 - **Short passwords separated from a secret keyword by a non-ordinary word.** Secret-word masking skips up to four ordinary words or pure punctuation tokens in the same clause; when a non-ordinary word (or more than four ordinary words) sits between the secret keyword and the password (for example `password for root is hunter2` or `credentials bob hunter2`), the following short password is not caught.
 - **Short passwords embedded inside filter expressions or call arguments.** Short passwords written inside a non-secret flag's quoted expression or single function-call argument (for example `-k "login('hunter2')"`) are not recognized as credentials unless they match an opaque, hex, or vendor-token rule.

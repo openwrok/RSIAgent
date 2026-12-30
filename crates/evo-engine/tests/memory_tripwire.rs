@@ -1173,12 +1173,20 @@ fn a_merged_range_reaches_the_furthest_end_of_its_hits() {
     assert_eq!(hits[0].range, 6..text.len());
 }
 
+/// Verifies the draft header is present and no unintended bytes changed in
+/// `governance/memory-tripwire.toml` (unit test only, not a frozen guard;
+/// expected to update when draft rules change while extraction stays disabled).
 #[test]
 fn the_rule_file_is_the_reviewed_one() {
     let bytes = include_bytes!("../../../governance/memory-tripwire.toml");
+    let text = std::str::from_utf8(bytes).unwrap();
+    assert!(
+        text.starts_with("# DRAFT / NOT FINAL:"),
+        "tripwire rules file must start with the draft notice"
+    );
     assert_eq!(
         evo_core::hash(bytes),
-        "ad7fbdf8210dde2b896de2bf85c586a9dddc4108511efb8b0c02f51a78c5e65d"
+        "eae72d90d7c98ecfc724e6e70fa8df25bd28d6521a857c68699b55d9a24dab61"
     );
 }
 
