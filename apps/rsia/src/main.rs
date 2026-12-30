@@ -18,6 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod findings_cli;
+mod mcp_config_cli;
+
 const GATEWAY_HOST_ACTOR: &str = "reference-host-gateway";
 #[derive(Debug, Clone, Copy)]
 enum StructuralProtocol {
@@ -190,6 +193,10 @@ enum Command {
         #[arg(long)]
         job_id: Option<String>,
     },
+    /// Poll out-of-session findings over loopback HTTP without opening a data directory.
+    Findings(findings_cli::FindingsArgs),
+    /// Render host MCP or hook configuration snippets to stdout without opening a data directory.
+    McpConfig(mcp_config_cli::McpConfigArgs),
 }
 
 // These names are fixed by the trusted entry point, never selected by argv.
@@ -214,11 +221,6 @@ fn required_management_token() -> Result<String> {
 
 fn main() -> Result<()> {
     evo_storage::initialize_private_process_umask()?;
-    async_main()
-}
-
-#[tokio::main]
-async fn async_main() -> Result<()> {
     // Parse diagnostics can contain arbitrary argv values, including a rejected
     // credential. Help/version contain only the fixed argument model.
     let cli = match Cli::try_parse() {
@@ -230,6 +232,30 @@ async fn async_main() -> Result<()> {
         }
     };
     match cli.command {
+        Command::Findings(args) => {
+            let code = findings_cli::run(args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::McpConfig(args) => {
+            let code = mcp_config_cli::run(args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        command => async_main(command),
+    }
+}
+
+#[tokio::main]
+async fn async_main(command: Command) -> Result<()> {
+    match command {
+        Command::Findings(_) | Command::McpConfig(_) => {
+            unreachable!("pure client subcommands are handled before entering the async runtime")
+        }
         Command::Review {
             kind,
             id,
@@ -247,13 +273,37 @@ async fn async_main() -> Result<()> {
             evaluator_actor,
             trusted_revocations_db,
         } => {
+            let auth_env = evo_http::ServeAuthEnv::from_process_env();
+            let preloaded_auth = if auth_env.uses_phase2_auth() {
+                match evo_http::load_serve_auth_registry(
+                    &auth_env,
+                    &namespace,
+                    &actor,
+                    &evaluator_actor,
+                ) {
+                    Ok(registry) => Some(registry),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
             if !evo_storage::PLAN2_MIGRATIONS_FROZEN {
                 eprintln!(r#"{{"warning":"draft_migrations_not_frozen"}}"#);
             }
-            let auth_token = environment_token("RSIA_HTTP_TOKEN")?;
-            let host_token = environment_token("RSIA_HOST_TOKEN")?;
-            let admin_token = environment_token("RSIA_ADMIN_TOKEN")?;
-            let evaluator_token = environment_token("RSIA_EVALUATOR_TOKEN")?;
+            let (auth_token, host_token, admin_token, evaluator_token) = if preloaded_auth.is_some()
+            {
+                (None, None, None, None)
+            } else {
+                (
+                    environment_token("RSIA_HTTP_TOKEN")?,
+                    environment_token("RSIA_HOST_TOKEN")?,
+                    environment_token("RSIA_ADMIN_TOKEN")?,
+                    environment_token("RSIA_EVALUATOR_TOKEN")?,
+                )
+            };
             let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db.as_deref()).await?;
             let (service, prepare_config) =
                 bootstrap(&data, &namespace, StructuralProtocol::Http).await?;
@@ -271,29 +321,33 @@ async fn async_main() -> Result<()> {
                     interrupted.len()
                 );
                 let prepare_config = http_prepare_config(&prepare_config)?;
-                let mut entries = Vec::new();
-                if let Some(token) = auth_token {
-                    entries.push((token, AuthIdentity::new(&namespace, &actor, Role::Agent)?));
-                }
-                if let Some(token) = host_token {
-                    entries.push((
-                        token,
-                        AuthIdentity::new(&namespace, GATEWAY_HOST_ACTOR, Role::Host)?,
-                    ));
-                }
-                if let Some(token) = admin_token {
-                    entries.push((
-                        token,
-                        AuthIdentity::new(&namespace, "service-admin", Role::Admin)?,
-                    ));
-                }
-                if let Some(token) = evaluator_token {
-                    entries.push((
-                        token,
-                        AuthIdentity::new(&namespace, &evaluator_actor, Role::Evaluator)?,
-                    ));
-                }
-                let auth = AuthRegistry::from_plaintext(entries)?;
+                let auth = if let Some(auth) = preloaded_auth {
+                    auth
+                } else {
+                    let mut entries = Vec::new();
+                    if let Some(token) = auth_token {
+                        entries.push((token, AuthIdentity::new(&namespace, &actor, Role::Agent)?));
+                    }
+                    if let Some(token) = host_token {
+                        entries.push((
+                            token,
+                            AuthIdentity::new(&namespace, GATEWAY_HOST_ACTOR, Role::Host)?,
+                        ));
+                    }
+                    if let Some(token) = admin_token {
+                        entries.push((
+                            token,
+                            AuthIdentity::new(&namespace, "service-admin", Role::Admin)?,
+                        ));
+                    }
+                    if let Some(token) = evaluator_token {
+                        entries.push((
+                            token,
+                            AuthIdentity::new(&namespace, &evaluator_actor, Role::Evaluator)?,
+                        ));
+                    }
+                    AuthRegistry::from_plaintext(entries)?
+                };
                 // This reference Serve has no configured paid backends. The
                 // wired handler returns its fixed blocked state; bootstrap's
                 // model_id=disabled is not runtime authority.
@@ -663,6 +717,36 @@ mod tests {
     }
 
     #[test]
+    fn no_cli_argument_accepts_a_token_value() {
+        fn check_command(cmd: &clap::Command, checked: &mut usize) {
+            for argument in cmd.get_arguments() {
+                *checked += 1;
+                let id = argument.get_id().as_str().to_ascii_lowercase();
+                let long = argument.get_long().unwrap_or_default().to_ascii_lowercase();
+                for name in [id, long] {
+                    if name.contains("token")
+                        || name.contains("secret")
+                        || name.contains("password")
+                    {
+                        assert!(
+                            name.ends_with("token-file") || name.ends_with("token_file"),
+                            "command `{}` exposes forbidden token-value argument `{name}`",
+                            cmd.get_name()
+                        );
+                    }
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                check_command(sub, checked);
+            }
+        }
+        let command = Cli::command();
+        let mut checked = 0;
+        check_command(&command, &mut checked);
+        assert!(checked > 10, "CLI arguments were inspected");
+    }
+
+    #[test]
     fn trusted_revocations_db_is_a_serve_and_mcp_option_only() {
         for command in ["serve", "mcp"] {
             let parsed = Cli::try_parse_from([
@@ -681,7 +765,10 @@ mod tests {
                     trusted_revocations_db,
                     ..
                 } => trusted_revocations_db,
-                Command::Manage { .. } | Command::Review { .. } => panic!("unexpected subcommand"),
+                Command::Manage { .. }
+                | Command::Review { .. }
+                | Command::Findings(_)
+                | Command::McpConfig(_) => panic!("unexpected subcommand"),
             };
             assert_eq!(anchor, Some(PathBuf::from("/anchor/rsia.sqlite3")));
             // absent by default
@@ -694,7 +781,10 @@ mod tests {
                     trusted_revocations_db,
                     ..
                 } => assert_eq!(trusted_revocations_db, None),
-                Command::Manage { .. } | Command::Review { .. } => panic!("unexpected subcommand"),
+                Command::Manage { .. }
+                | Command::Review { .. }
+                | Command::Findings(_)
+                | Command::McpConfig(_) => panic!("unexpected subcommand"),
             }
         }
         let manage = ["rsia", "manage", "job.status"];
@@ -754,7 +844,10 @@ mod tests {
         for command in ["serve", "mcp"] {
             let data = match Cli::try_parse_from(["rsia", command]).unwrap().command {
                 Command::Serve { data, .. } | Command::Mcp { data, .. } => data,
-                Command::Manage { .. } | Command::Review { .. } => panic!("unexpected subcommand"),
+                Command::Manage { .. }
+                | Command::Review { .. }
+                | Command::Findings(_)
+                | Command::McpConfig(_) => panic!("unexpected subcommand"),
             };
             assert_eq!(data, Path::new("rsia.sqlite3"), "{command}");
             assert_eq!(lock_directory(&data), Path::new("."), "{command}");

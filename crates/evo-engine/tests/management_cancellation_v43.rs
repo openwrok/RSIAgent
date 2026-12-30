@@ -37,7 +37,7 @@ use evo_engine::evidence::{
     StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
 };
 use evo_engine::formal_authority::CompilerInputRequest;
-use evo_engine::model::ModelExecutionProvenance;
+use evo_engine::model::{ModelExecutionProvenance, ModelPort};
 use evo_engine::optimization::{
     ManagementOptimizationRuntime, ManagementOptimizationSettings, RoutedOptimizationSettings,
 };
@@ -51,12 +51,16 @@ use evo_engine::streaming_evaluator::{
     RegisteredEvaluationControlV3,
 };
 use evo_storage::budget::{
-    BudgetCallRecord, BudgetCallState, BudgetStage, RootBudgetAuthorization,
-    RootStagePlanBindRequest, UsageCharge,
+    BudgetCallFence, BudgetCallRecord, BudgetCallReservation, BudgetCallState, BudgetStage,
+    RootBudgetAuthorization, RootStagePlanBindRequest, UsageCharge,
 };
 use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
 use evo_storage::routing::ServiceRegistration;
-use evo_storage::{Store, decode_management_job, sqlx};
+use evo_storage::{
+    ManagementDiagnosticLedger, ManagementForeignLedgerCall, ManagementLedgerAmount,
+    ManagementLedgerCallEvent, ManagementMissingLedgerCall, ManagementOptimizationResultV2,
+    ManagementResultV2, Store, decode_management_job, sqlx,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -930,10 +934,11 @@ impl ModelTransport for Gate {
         dispatch_id: &str,
     ) -> Result<TransportCompletion> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let output = if self.mode == 0 {
-            fixture_suggestion(request)?
-        } else {
-            "measured fixture work completed before link loss".into()
+        let output = match self.mode {
+            0 | 3 => fixture_suggestion(request)?,
+            // Nothing to edit: the step ends without a candidate and succeeds.
+            4 => "[]".into(),
+            _ => "measured fixture work completed before link loss".into(),
         };
         let charge = UsageCharge {
             amount_micros: 10,
@@ -950,7 +955,12 @@ impl ModelTransport for Gate {
             charge: charge.clone(),
         });
         self.entered.notify_one();
-        if self.mode != 0 {
+        if self.mode == 3 {
+            // Held until the test has written its rows, then answered.
+            let permit = self.release.acquire().await.map_err(|_| Error::Internal)?;
+            permit.forget();
+        }
+        if self.mode == 1 || self.mode == 2 {
             let permit = self.release.acquire().await.map_err(|_| Error::Internal)?;
             permit.forget();
             if self.mode == 2 {
@@ -1840,7 +1850,9 @@ async fn partial_with_unknown_pending_stays_draining_before_blocked() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("CREATE TRIGGER lose_one_owned_call AFTER UPDATE OF body ON objects WHEN NEW.kind='job' AND NOT EXISTS(SELECT 1 FROM owned_compile_fault) AND EXISTS(SELECT 1 FROM json_each(NEW.body,'$.optimization.stages') s WHERE json_extract(s.value,'$.kind')='edit_compiled') BEGIN INSERT INTO owned_compile_fault VALUES(NEW.body); UPDATE objects SET body=json_remove(json_set(NEW.body,'$.cancel_requested',json('true')),'$.optimization.calls[0]') WHERE namespace=NEW.namespace AND kind=NEW.kind AND id=NEW.id; END").execute(&pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER lose_one_owned_call AFTER UPDATE OF body ON objects WHEN NEW.kind='job' AND NOT EXISTS(SELECT 1 FROM owned_compile_fault) AND EXISTS(SELECT 1 FROM json_each(NEW.body,'$.optimization.stages') s WHERE json_extract(s.value,'$.kind')='edit_compiled') BEGIN INSERT INTO owned_compile_fault VALUES(NEW.body); UPDATE objects SET body=json_set(NEW.body,'$.cancel_requested',json('true'),'$.optimization.calls[0].generation',0) WHERE namespace=NEW.namespace AND kind=NEW.kind AND id=NEW.id; END").execute(&pool).await.unwrap();
+    // A damaged registration is unreadable, not a different ledger: a call
+    // dropped from it would instead end the job as foreign (plan2:D-122).
     let accepted = fx
         .dispatcher
         .submit(&fx.admin, "optimization.step", fx.request.clone())
@@ -2736,6 +2748,1719 @@ async fn an_optimization_status_answers_from_the_job_it_moved_to_while_it_was_re
         matches!(&refused, Err(Error::Conflict(reason)) if reason.contains("was redacted because its source was revoked")),
         "{refused:?}"
     );
+}
+
+// ---- Closing a step whose ledger is not its own (plan2:D-122, plan2:H2-11 (10)) ----
+
+const FOREIGN_SCOPE: &str = "foreign-scope";
+const FOREIGN_CHARGE: i64 = 1;
+
+fn foreign_charge(call_id: &str) -> UsageCharge {
+    UsageCharge {
+        amount_micros: FOREIGN_CHARGE,
+        currency: "USD".into(),
+        pricing_version: "price-v1".into(),
+        provider_request_id: format!("foreign-provider-{call_id}"),
+        usage_record_id: format!("foreign-usage-{call_id}"),
+        output_digest: Some(hash(b"foreign")),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Foreign {
+    Reserved { lease_seconds: i64 },
+    ExpiredReserved,
+    Uncertain,
+    Finalized,
+}
+
+/// A row under the job's group that no claim wrote, on a root of its own so that
+/// it takes none of the job root's concurrency.
+async fn foreign_row(fx: &PaidFixture, group: &str, call_id: &str, kind: Foreign) {
+    foreign_row_in(&fx.store, &fx.admin, group, call_id, kind).await;
+}
+
+async fn foreign_row_in(store: &Store, admin: &Context, group: &str, call_id: &str, kind: Foreign) {
+    store
+        .authorize_root_budget(
+            admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "foreign-root".into(),
+                billing_scope: FOREIGN_SCOPE.into(),
+                allowed_namespaces: vec!["n".into()],
+                currency: "USD".into(),
+                pricing_version: "price-v1".into(),
+                payment_subject: "software-fixture".into(),
+                authorization_receipt_digest: hash(b"foreign-budget"),
+                per_call_cap_micros: 2,
+                total_limit_micros: 100,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let at = now().unwrap();
+    let (reserved_at, lease_until) = match kind {
+        Foreign::ExpiredReserved => (1000, 1001),
+        Foreign::Reserved { lease_seconds } => (at, at + lease_seconds),
+        _ => (at, at + 600),
+    };
+    let reservation = BudgetCallReservation {
+        billing_scope: FOREIGN_SCOPE.into(),
+        call_id: call_id.into(),
+        dispatch_group_id: group.into(),
+        stage: BudgetStage::Reflection,
+        actual_input_digest: hash(call_id.as_bytes()),
+        request_artifact: None,
+        max_cost_micros: 2,
+        lease_token: "foreign-lease".into(),
+        lease_until,
+        now: reserved_at,
+    };
+    store
+        .reserve_budget_call(admin, &reservation)
+        .await
+        .unwrap();
+    if !matches!(kind, Foreign::Uncertain | Foreign::Finalized) {
+        return;
+    }
+    let fence = BudgetCallFence {
+        billing_scope: FOREIGN_SCOPE.into(),
+        call_id: call_id.into(),
+        actual_input_digest: reservation.actual_input_digest.clone(),
+        lease_token: reservation.lease_token.clone(),
+        lease_epoch: 1,
+        now: now().unwrap(),
+    };
+    let dispatch_id = store
+        .begin_budget_dispatch(admin, &fence)
+        .await
+        .unwrap()
+        .call
+        .dispatch_id
+        .unwrap();
+    if kind == Foreign::Uncertain {
+        store
+            .mark_budget_call_uncertain(admin, &fence, "foreign_link_lost")
+            .await
+            .unwrap();
+    } else {
+        store
+            .finalize_budget_call(admin, &fence, &foreign_charge(call_id))
+            .await
+            .unwrap();
+    }
+    store
+        .close_budget_call_execution(
+            admin,
+            FOREIGN_SCOPE,
+            call_id,
+            &dispatch_id,
+            "foreign_worker_exited",
+            now().unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+fn group_of(fx: &PaidFixture) -> String {
+    fx.gate.witnesses.lock().unwrap()[0].group.clone()
+}
+
+async fn sql(fx: &PaidFixture) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
+        .await
+        .unwrap()
+}
+
+async fn count(fx: &PaidFixture, query: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
+        .fetch_one(&sql(fx).await)
+        .await
+        .unwrap()
+}
+
+async fn audits(fx: &PaidFixture, operation: &str) -> i64 {
+    count(
+        fx,
+        &format!(
+            "SELECT COUNT(*) FROM audit WHERE json_extract(payload,'$.operation')='{operation}'"
+        ),
+    )
+    .await
+}
+
+async fn root_stop(fx: &PaidFixture, scope: &str) -> Option<String> {
+    let root = fx
+        .store
+        .root_budget(&fx.admin, scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.stopped, root.stop_reason.is_some());
+    root.stop_reason
+}
+
+async fn dispatch_slots(fx: &PaidFixture) -> usize {
+    let mut session = fx.store.session().await.unwrap();
+    let usage = session
+        .capacity_usage_v41(now().unwrap() as u64)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    usage.concurrent_dispatches as usize
+}
+
+async fn raw_job(fx: &PaidFixture, id: &str) -> ManagementJobV2 {
+    current(decode_management_job(&raw_record(&fx.store, &fx.admin, id).await).unwrap())
+}
+
+/// The terminal of an unbalanced step, with every claim that does not depend on
+/// which rows differ.
+async fn ledger_terminal(
+    fx: &PaidFixture,
+    id: &str,
+    code: &str,
+) -> (
+    Vec<ManagementForeignLedgerCall>,
+    Vec<ManagementMissingLedgerCall>,
+) {
+    let done = paid_state(fx, id, ManagementJobState::Blocked).await;
+    assert_eq!(done.error_code.as_deref(), Some(code), "{done:?}");
+    assert_eq!(done.step, "optimization_ledger_unbalanced");
+    assert_eq!(done.pending_terminal_state, None);
+    assert_eq!(done.lease_token, None);
+    let Some(ManagementResultV2::Optimization(
+        ManagementOptimizationResultV2::OptimizationLedgerUnbalanced {
+            foreign_calls,
+            missing_calls,
+        },
+    )) = done.result
+    else {
+        panic!("expected the two call lists: {done:?}");
+    };
+    assert_eq!(
+        audits(fx, &format!("management.optimization.{code}")).await,
+        1
+    );
+    assert_eq!(dispatch_slots(fx).await, 0);
+    assert_eq!(
+        count(fx, "SELECT COUNT(*) FROM view_candidate_index").await,
+        0
+    );
+    // The status read serves the new result and claims no closed account.
+    let view = fx.dispatcher.status_view(&fx.admin, id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&view.fee_knowledge).unwrap()["state"],
+        "unknown_provenance"
+    );
+    assert!(view.pending_fees.is_none());
+    assert_eq!(
+        serde_json::to_value(&view).unwrap()["result"]["result"],
+        "optimization_ledger_unbalanced"
+    );
+    (foreign_calls, missing_calls)
+}
+
+#[tokio::test]
+async fn a_step_without_edits_still_succeeds_on_its_own_ledger() {
+    let fx = paid_fixture(4).await;
+    let claimed = paid_start(&fx).await;
+    let done = paid_state(&fx, &claimed.id, ManagementJobState::Succeeded).await;
+    assert_eq!(done.error_code, None);
+    assert_eq!(root_stop(&fx, "management-scope").await, None);
+    assert_eq!(
+        audits(&fx, "management.optimization.candidate_ledger_unequal").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_broker_without_a_claim_refuses_a_job_group() {
+    let fx = paid_fixture(4).await;
+    let claimed = paid_start(&fx).await;
+    let done = paid_state(&fx, &claimed.id, ManagementJobState::Succeeded).await;
+    let prepared = done
+        .optimization
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.kind == "dispatch_prepared")
+        .unwrap();
+    let mut session = fx.store.session().await.unwrap();
+    let fact: evo_engine::optimization::StageFact = session
+        .need(&fx.admin, "artifact", &prepared.artifact_id)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let bound: evo_engine::model::ReadBoundModelRequest =
+        serde_json::from_value(fact.payload).unwrap();
+    let mut request = bound.request.clone();
+    request.request_id = "claimless-request".into();
+    let broker = PersistentModelBroker::new(
+        fx.store.clone(),
+        fx.gate.clone(),
+        BrokerConfig {
+            billing_scope: "management-scope".into(),
+            actor: "optimizer".into(),
+            currency: "USD".into(),
+            pricing_version: "price-v1".into(),
+            max_cost_micros: 20,
+            lease_seconds: 180,
+        },
+    )
+    .unwrap();
+    let before = call_rows(&fx).await.len();
+    let calls = fx.gate.calls.load(Ordering::SeqCst);
+    let refused = |result: Result<evo_engine::model::ModelResponse>| {
+        matches!(result, Err(Error::Conflict(code))
+            if code == "management_job_group_requires_claim")
+    };
+    assert!(refused(broker.dispatch(request.clone()).await));
+    assert!(refused(broker.dispatch_compiler_bound(bound.clone()).await));
+    // The job's own settled request is refused before its row is looked at.
+    assert!(refused(broker.dispatch(bound.request.clone()).await));
+    assert_eq!(call_rows(&fx).await.len(), before);
+    assert_eq!(fx.gate.calls.load(Ordering::SeqCst), calls);
+    // Same prefix, not a job identity: the guard lets it through.
+    request.episode_id = "management-episode-of-another-kind".into();
+    assert!(!refused(broker.dispatch(request).await));
+}
+
+#[tokio::test]
+async fn foreign_rows_that_are_closed_or_releasable_end_the_step() {
+    for (kind, state, actual) in [
+        (Foreign::ExpiredReserved, BudgetCallState::Released, None),
+        (
+            Foreign::Finalized,
+            BudgetCallState::Finalized,
+            Some(FOREIGN_CHARGE),
+        ),
+    ] {
+        let fx = paid_fixture(3).await;
+        let claimed = paid_start(&fx).await;
+        foreign_row(&fx, &group_of(&fx), "foreign-call", kind).await;
+        fx.gate.release.add_permits(100);
+        let (foreign, missing) = ledger_terminal(&fx, &claimed.id, "foreign_ledger_call").await;
+        assert_eq!(missing, []);
+        assert_eq!(
+            foreign,
+            [ManagementForeignLedgerCall {
+                billing_scope: FOREIGN_SCOPE.into(),
+                call_id: "foreign-call".into(),
+                state,
+                reserved_micros: 2,
+                actual_cost_micros: actual,
+                mismatch: None,
+            }]
+        );
+        assert_eq!(root_stop(&fx, "management-scope").await, None);
+        assert_eq!(root_stop(&fx, FOREIGN_SCOPE).await, None);
+        let root = fx
+            .store
+            .root_budget(&fx.admin, FOREIGN_SCOPE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(root.reserved_micros, 0);
+        assert_eq!(root.spent_micros, actual.unwrap_or(0));
+    }
+}
+
+#[tokio::test]
+async fn a_live_foreign_reservation_is_waited_for_and_an_uncertain_row_is_reconciled() {
+    for uncertain in [false, true] {
+        let fx = paid_fixture(3).await;
+        let claimed = paid_start(&fx).await;
+        let kind = if uncertain {
+            Foreign::Uncertain
+        } else {
+            Foreign::Reserved { lease_seconds: 25 }
+        };
+        foreign_row(&fx, &group_of(&fx), "foreign-call", kind).await;
+        fx.gate.release.add_permits(100);
+        let waiting = paid_state(&fx, &claimed.id, ManagementJobState::Draining).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let row = fx
+            .store
+            .budget_call(&fx.admin, FOREIGN_SCOPE, "foreign-call")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.state,
+            if uncertain {
+                BudgetCallState::Uncertain
+            } else {
+                BudgetCallState::Reserved
+            }
+        );
+        assert_eq!(
+            raw_job(&fx, &waiting.id).await.state,
+            ManagementJobState::Draining
+        );
+        if !uncertain {
+            // A cancelled job ends with the same code.
+            fx.dispatcher.cancel(&fx.admin, &claimed.id).await.unwrap();
+        }
+        if uncertain {
+            let charge = foreign_charge("foreign-call");
+            let reconcile = fx
+                .dispatcher
+                .submit(
+                    &fx.admin,
+                    "budget.call.reconcile",
+                    json!({
+                        "schema_version": "rsia.management.budget_call_reconcile.v1",
+                        "request_key": "reconcile-foreign",
+                        "billing_scope": FOREIGN_SCOPE,
+                        "call_id": "foreign-call",
+                        "provider_request_id": charge.provider_request_id,
+                        "usage_record_id": charge.usage_record_id,
+                        "output_digest": charge.output_digest,
+                        "amount_micros": charge.amount_micros,
+                        "currency": charge.currency,
+                        "pricing_version": charge.pricing_version,
+                    }),
+                )
+                .await
+                .unwrap();
+            paid_state(&fx, reconcile.identity().id, ManagementJobState::Succeeded).await;
+        }
+        let (foreign, missing) = ledger_terminal(&fx, &claimed.id, "foreign_ledger_call").await;
+        assert_eq!(missing, []);
+        assert_eq!(foreign.len(), 1);
+        let done = raw_job(&fx, &claimed.id).await;
+        if uncertain {
+            assert_eq!(foreign[0].state, BudgetCallState::Finalized);
+        } else {
+            assert_eq!(foreign[0].state, BudgetCallState::Released);
+            assert_eq!(
+                done.cancel_arrival,
+                Some(evo_storage::ManagementCancelArrival::AfterSideEffect)
+            );
+        }
+    }
+}
+
+/// A step drained behind its one uncertain call.
+async fn drained(fx: &PaidFixture) -> (ManagementJobV2, BudgetCallRecord) {
+    let claimed = paid_start(fx).await;
+    fx.gate.release.add_permits(1);
+    let waiting = loop {
+        let job = paid_state(fx, &claimed.id, ManagementJobState::Draining).await;
+        if job.pending_terminal_state.is_some() {
+            break job;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let mut rows = call_rows(fx).await;
+    assert_eq!(rows.len(), 1);
+    (waiting, rows.remove(0))
+}
+
+async fn delete_row(fx: &PaidFixture, call_id: &str) {
+    let done = sqlx::query("DELETE FROM root_budget_calls WHERE billing_scope=? AND call_id=?")
+        .bind("management-scope")
+        .bind(call_id)
+        .execute(&sql(fx).await)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+}
+
+/// Gives the row another request, with a digest that fits its new body.
+async fn rewrite_request(fx: &PaidFixture, call_id: &str) {
+    let body = r#"{"rewritten":true}"#;
+    let done = sqlx::query(
+        "UPDATE root_budget_calls SET request_artifact_body=?,request_artifact_digest=?
+         WHERE billing_scope=? AND call_id=?",
+    )
+    .bind(body)
+    .bind(hash(body.as_bytes()))
+    .bind("management-scope")
+    .bind(call_id)
+    .execute(&sql(fx).await)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+}
+
+async fn last_event(fx: &PaidFixture, call_id: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT event_kind FROM root_budget_events WHERE billing_scope='management-scope'
+         AND call_id=? ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(call_id)
+    .fetch_one(&sql(fx).await)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_missing_call_stops_the_root_with_and_without_a_foreign_row() {
+    for with_foreign in [false, true] {
+        let fx = paid_fixture(1).await;
+        let (waiting, call) = drained(&fx).await;
+        let registered = waiting.optimization.as_ref().unwrap().calls[0].clone();
+        if with_foreign {
+            foreign_row(
+                &fx,
+                &group_of(&fx),
+                "foreign-call",
+                Foreign::ExpiredReserved,
+            )
+            .await;
+        }
+        let kind = last_event(&fx, &call.call_id).await;
+        let before = fx
+            .store
+            .root_budget(&fx.admin, "management-scope")
+            .await
+            .unwrap()
+            .unwrap();
+        delete_row(&fx, &call.call_id).await;
+        let (foreign, missing) = ledger_terminal(&fx, &waiting.id, "ledger_call_missing").await;
+        assert_eq!(foreign.len(), usize::from(with_foreign));
+        assert_eq!(
+            missing,
+            [ManagementMissingLedgerCall {
+                billing_scope: "management-scope".into(),
+                call_id: call.call_id.clone(),
+                root_budget_id: registered.root_budget_id.clone(),
+                request_digest: registered.request_digest.clone(),
+                producer: registered.producer,
+                amount: ManagementLedgerAmount::Unknown,
+                last_event: Some(ManagementLedgerCallEvent {
+                    kind,
+                    amount_micros: None,
+                }),
+                mismatch: None,
+            }]
+        );
+        assert_eq!(
+            root_stop(&fx, "management-scope").await.as_deref(),
+            Some("ledger_call_missing")
+        );
+        let after = fx
+            .store
+            .root_budget(&fx.admin, "management-scope")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.spent_micros, before.spent_micros);
+        assert_eq!(after.reserved_micros, before.reserved_micros);
+    }
+}
+
+#[tokio::test]
+async fn a_changed_request_is_listed_twice_and_waits_for_its_row() {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    rewrite_request(&fx, &call.call_id).await;
+    // Still uncertain: the rewritten row is waited for like a foreign one.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(
+        raw_job(&fx, &waiting.id).await.state,
+        ManagementJobState::Draining
+    );
+    assert_eq!(root_stop(&fx, "management-scope").await, None);
+    reconcile(&fx).await;
+    let (foreign, missing) = ledger_terminal(&fx, &waiting.id, "ledger_call_missing").await;
+    assert_eq!(foreign.len(), 1);
+    assert_eq!(missing.len(), 1);
+    assert_eq!(foreign[0].call_id, call.call_id);
+    assert_eq!(missing[0].call_id, call.call_id);
+    assert_eq!(foreign[0].actual_cost_micros, Some(10));
+    assert_eq!(foreign[0].mismatch, Some(vec!["request_digest".into()]));
+    assert_eq!(missing[0].mismatch, foreign[0].mismatch);
+    assert_eq!(
+        root_stop(&fx, "management-scope").await.as_deref(),
+        Some("ledger_call_missing")
+    );
+}
+
+#[tokio::test]
+async fn a_renewed_lease_is_not_a_difference_after_redaction() {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    sqlx::query(
+        "UPDATE root_budget_calls SET lease_token='renewed-lease',lease_epoch=lease_epoch+1
+         WHERE billing_scope='management-scope' AND call_id=?",
+    )
+    .bind(&call.call_id)
+    .execute(&sql(&fx).await)
+    .await
+    .unwrap();
+    let mut cleanup = LifecycleStore::begin_revoke(
+        &fx.admin,
+        &fx.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-failure".into(),
+        },
+        "after real paid dispatch",
+        now().unwrap(),
+    )
+    .await
+    .unwrap();
+    while cleanup.state != CleanupState::Complete {
+        cleanup =
+            LifecycleStore::cleanup_step(&fx.admin, &fx.store, &cleanup.job_id, 8, now().unwrap())
+                .await
+                .unwrap();
+    }
+    reconcile(&fx).await;
+    let done = paid_state(&fx, &waiting.id, ManagementJobState::Blocked).await;
+    assert_eq!(done.error_code, waiting.error_code);
+    assert_eq!(done.step, waiting.step);
+}
+
+#[tokio::test]
+async fn a_failure_in_any_closing_write_leaves_nothing_and_can_be_redone() {
+    let triggers = [
+        "CREATE TRIGGER fault BEFORE UPDATE ON root_budgets WHEN NEW.stopped=1
+         BEGIN SELECT RAISE(ABORT,'injected'); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON audit
+         WHEN json_extract(NEW.payload,'$.operation')='management.optimization.ledger_call_missing'
+         BEGIN SELECT RAISE(ABORT,'injected'); END",
+        "CREATE TRIGGER fault BEFORE UPDATE ON objects
+         WHEN NEW.kind='job' AND json_extract(NEW.body,'$.state')='blocked'
+         BEGIN SELECT RAISE(ABORT,'injected'); END",
+    ];
+    let runs = triggers.map(|trigger| async move {
+        let fx = paid_fixture(1).await;
+        let (waiting, call) = drained(&fx).await;
+        sqlx::query(trigger).execute(&sql(&fx).await).await.unwrap();
+        delete_row(&fx, &call.call_id).await;
+        // Longer than the supervisor's period: the closing has been tried.
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        assert_eq!(
+            raw_job(&fx, &waiting.id).await.state,
+            ManagementJobState::Draining
+        );
+        assert_eq!(root_stop(&fx, "management-scope").await, None);
+        assert_eq!(
+            audits(&fx, "management.optimization.ledger_call_missing").await,
+            0
+        );
+        sqlx::query("DROP TRIGGER fault")
+            .execute(&sql(&fx).await)
+            .await
+            .unwrap();
+        ledger_terminal(&fx, &waiting.id, "ledger_call_missing").await;
+    });
+    let [a, b, c] = runs;
+    tokio::join!(a, b, c);
+}
+
+#[tokio::test]
+async fn an_oversized_terminal_keeps_the_job_draining_with_the_root_stopped() {
+    for missing in [false, true] {
+        let mut fx = paid_fixture(1).await;
+        fx.dispatcher = fx.dispatcher.clone().with_management_record_limit(1);
+        let (waiting, call) = drained(&fx).await;
+        if missing {
+            delete_row(&fx, &call.call_id).await;
+        } else {
+            foreign_row(&fx, &group_of(&fx), "foreign-call", Foreign::Finalized).await;
+            reconcile(&fx).await;
+        }
+        let diagnosed = |job: &ManagementJobV2| {
+            job.diagnostics
+                .iter()
+                .filter(|d| d.code == "management_record_too_large")
+                .count()
+        };
+        let started = Instant::now();
+        let held = loop {
+            let job = raw_job(&fx, &waiting.id).await;
+            if diagnosed(&job) > 0 {
+                break job;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{job:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(held.state, ManagementJobState::Draining);
+        assert_eq!(held.result.is_none(), waiting.result.is_none());
+        let stop = missing.then(|| "ledger_call_missing".to_owned());
+        let expected = i64::from(missing);
+        for round in 0..2 {
+            assert_eq!(root_stop(&fx, "management-scope").await, stop);
+            assert_eq!(
+                audits(&fx, "management.optimization.ledger_call_missing").await,
+                expected
+            );
+            if round == 0 {
+                // The supervisor closes again on its period.
+                tokio::time::sleep(Duration::from_secs(25)).await;
+                let again = raw_job(&fx, &waiting.id).await;
+                assert_eq!(
+                    serde_json::to_value(&again).unwrap(),
+                    serde_json::to_value(&held).unwrap()
+                );
+            }
+        }
+    }
+}
+
+/// An overflow raised by a foreign row must not count as the record of a call
+/// that goes missing afterwards.
+#[tokio::test]
+async fn a_call_missing_after_an_oversized_foreign_terminal_is_still_audited() {
+    let mut fx = paid_fixture(1).await;
+    fx.dispatcher = fx.dispatcher.clone().with_management_record_limit(1);
+    let (waiting, call) = drained(&fx).await;
+    foreign_row(&fx, &group_of(&fx), "foreign-call", Foreign::Finalized).await;
+    reconcile(&fx).await;
+    let diagnosed = async |code: &str| {
+        let started = Instant::now();
+        loop {
+            let job = raw_job(&fx, &waiting.id).await;
+            if job.diagnostics.iter().any(|d| d.code == code) {
+                break job;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{job:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    diagnosed("management_record_too_large").await;
+    let audit = "management.optimization.ledger_call_missing";
+    assert_eq!(audits(&fx, audit).await, 0);
+    delete_row(&fx, &call.call_id).await;
+    let held = diagnosed("ledger_call_missing").await;
+    assert_eq!(held.state, ManagementJobState::Draining);
+    for code in ["management_record_too_large", "ledger_call_missing"] {
+        assert_eq!(
+            held.diagnostics.iter().filter(|d| d.code == code).count(),
+            1
+        );
+    }
+    let stop = Some("ledger_call_missing".to_owned());
+    assert_eq!(root_stop(&fx, "management-scope").await, stop);
+    assert_eq!(audits(&fx, audit).await, 1);
+    // The supervisor closes again on its period.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    let again = raw_job(&fx, &waiting.id).await;
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::to_value(&held).unwrap()
+    );
+    assert_eq!(audits(&fx, audit).await, 1);
+}
+
+/// How a step that no worker ran to its own end comes to be closed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ending {
+    Cancel,
+    InvalidInput,
+    RevokedInput,
+    BackgroundFailure,
+    Unconfigured,
+}
+
+async fn accepted(fx: &PaidFixture) -> ManagementJobV2 {
+    current(
+        unclaimed(
+            fx.store.clone(),
+            fx.admin.clone(),
+            "optimization.step",
+            fx.request.clone(),
+        )
+        .await,
+    )
+}
+
+fn job_group(ctx: &Context, id: &str) -> String {
+    let identity = fingerprint(&(ctx.namespace(), ctx.actor(), id)).unwrap();
+    format!("management-episode-{identity}")
+}
+
+/// The audit operations written after `watermark`.
+async fn audits_after(fx: &PaidFixture, watermark: i64) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT json_extract(payload,'$.operation') FROM audit
+         WHERE namespace='n' AND seq>? ORDER BY seq",
+    )
+    .bind(watermark)
+    .fetch_all(&sql(fx).await)
+    .await
+    .unwrap()
+}
+
+/// Drives an accepted job into `ending`; returns the audit watermark before it.
+async fn end(fx: &PaidFixture, id: &str, ending: Ending) -> i64 {
+    match ending {
+        Ending::InvalidInput => {
+            let done = sqlx::query(
+                "UPDATE objects SET body=json_set(body,'$.payload_digest','other')
+                 WHERE kind='artifact' AND id=(SELECT json_extract(body,'$.private_input_ref')
+                 FROM objects WHERE kind='job' AND id=?)",
+            )
+            .bind(id)
+            .execute(&sql(fx).await)
+            .await
+            .unwrap();
+            assert_eq!(done.rows_affected(), 1);
+        }
+        // Revoked but not yet cleaned up: the input is readable, its sources are not.
+        Ending::RevokedInput => {
+            LifecycleStore::begin_revoke(
+                &fx.admin,
+                &fx.store,
+                TypedObjectRef {
+                    kind: "run".into(),
+                    id: "run-failure".into(),
+                },
+                "before the claim",
+                now().unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        // A job row the capacity count refuses fails the claim itself.
+        Ending::BackgroundFailure => {
+            sqlx::query(
+                "INSERT INTO objects(namespace,kind,id,owner,body)
+                 SELECT 'other',kind,'management-job-broken','someone-else',
+                        json_set(body,'$.id','management-job-broken')
+                 FROM objects WHERE kind='job' AND id=?",
+            )
+            .bind(id)
+            .execute(&sql(fx).await)
+            .await
+            .unwrap();
+        }
+        Ending::Cancel | Ending::Unconfigured => {}
+    }
+    let watermark = count(fx, "SELECT MAX(seq) FROM audit").await;
+    match ending {
+        // No restart and no recovery: the cancel itself has to see it through.
+        Ending::Cancel => {
+            fx.dispatcher.cancel(&fx.admin, id).await.unwrap();
+        }
+        Ending::Unconfigured => {
+            let none = ManagementDispatcher::new(fx.store.clone(), vec![fx.admin.clone()]).unwrap();
+            none.recover_pending().await.unwrap();
+        }
+        _ => {
+            fx.dispatcher.recover_pending().await.unwrap();
+        }
+    }
+    watermark
+}
+
+const ENDINGS: [Ending; 5] = [
+    Ending::Cancel,
+    Ending::InvalidInput,
+    Ending::RevokedInput,
+    Ending::BackgroundFailure,
+    Ending::Unconfigured,
+];
+
+#[tokio::test]
+async fn an_ending_without_ledger_rows_writes_what_it_always_wrote() {
+    for ending in ENDINGS {
+        let fx = paid_fixture(4).await;
+        let queued = accepted(&fx).await;
+        let watermark = end(&fx, &queued.id, ending).await;
+        let start = Instant::now();
+        let done = loop {
+            let job = raw_job(&fx, &queued.id).await;
+            if !matches!(
+                job.state,
+                ManagementJobState::Queued | ManagementJobState::Running
+            ) {
+                break job;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{ending:?} {job:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut expected = queued.clone();
+        let (state, step, code, operations): (_, _, _, &[&str]) = match ending {
+            Ending::Cancel => (
+                ManagementJobState::Cancelled,
+                "cancelled_before_claim",
+                "cancelled",
+                &["management.job.cancel"],
+            ),
+            Ending::InvalidInput => (
+                ManagementJobState::Failed,
+                "private_input_invalid",
+                "conflict",
+                &["management.job.private_input_failed"],
+            ),
+            Ending::RevokedInput => (
+                ManagementJobState::Failed,
+                "failed",
+                "conflict",
+                &["management.job.admission_failed"],
+            ),
+            Ending::BackgroundFailure => (
+                ManagementJobState::Failed,
+                "background_failed",
+                "conflict",
+                &["management.job.background_failed"],
+            ),
+            Ending::Unconfigured => (
+                ManagementJobState::Blocked,
+                "optimization_backend_unconfigured",
+                "optimization_backend_unconfigured",
+                &[
+                    "management.job.claim",
+                    "management.job.checkpoint",
+                    "management.job.finish",
+                ],
+            ),
+        };
+        expected.state = state;
+        expected.step = step.into();
+        expected.error_code = Some(code.into());
+        match ending {
+            Ending::Cancel => {
+                expected.cancel_requested = true;
+                expected.cancel_arrival =
+                    Some(evo_storage::ManagementCancelArrival::BeforeSideEffect);
+            }
+            Ending::BackgroundFailure => expected.diagnostics = done.diagnostics.clone(),
+            Ending::Unconfigured => expected.generation = 1,
+            _ => {}
+        }
+        assert_eq!(
+            raw_record(&fx.store, &fx.admin, &queued.id).await,
+            serde_json::to_string(&expected).unwrap(),
+            "{ending:?}"
+        );
+        assert_eq!(audits_after(&fx, watermark).await, operations, "{ending:?}");
+    }
+}
+
+/// The diagnostic codes the status read serves for a job.
+async fn shown_codes(fx: &PaidFixture, id: &str) -> Vec<String> {
+    let view = fx.dispatcher.status_view(&fx.admin, id).await.unwrap();
+    serde_json::to_value(&view).unwrap()["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["code"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The code each ending would have written had the ledger balanced.
+fn own_code(ending: Ending) -> &'static str {
+    match ending {
+        Ending::Cancel => "cancelled",
+        Ending::InvalidInput | Ending::RevokedInput | Ending::BackgroundFailure => "conflict",
+        Ending::Unconfigured => "optimization_backend_unconfigured",
+    }
+}
+
+async fn ends_on_its_foreign_row(ending: Ending) {
+    let fx = paid_fixture(4).await;
+    let queued = accepted(&fx).await;
+    let group = job_group(&fx.admin, &queued.id);
+    foreign_row(
+        &fx,
+        &group,
+        "foreign-call",
+        Foreign::Reserved { lease_seconds: 4 },
+    )
+    .await;
+    let watermark = end(&fx, &queued.id, ending).await;
+    let waiting = paid_state(&fx, &queued.id, ManagementJobState::Draining).await;
+    assert!(waiting.result.is_none(), "{ending:?}");
+    // The write that drained it kept the reason.
+    assert_eq!(
+        shown_codes(&fx, &queued.id).await,
+        [own_code(ending)],
+        "{ending:?}"
+    );
+    // The row that broke the claim would break the capacity read below too.
+    sqlx::query("DELETE FROM objects WHERE id='management-job-broken'")
+        .execute(&sql(&fx).await)
+        .await
+        .unwrap();
+    let (foreign, missing) = ledger_terminal(&fx, &queued.id, "foreign_ledger_call").await;
+    assert_eq!(missing, [], "{ending:?}");
+    assert_eq!(foreign.len(), 1, "{ending:?}");
+    assert_eq!(foreign[0].state, BudgetCallState::Released, "{ending:?}");
+    assert_eq!(root_stop(&fx, "management-scope").await, None);
+    let done = raw_job(&fx, &queued.id).await;
+    assert_eq!(done.cancel_requested, ending == Ending::Cancel);
+    assert_eq!(
+        shown_codes(&fx, &queued.id).await,
+        [own_code(ending)],
+        "{ending:?}"
+    );
+    let operations = audits_after(&fx, watermark).await;
+    for operation in [
+        "management.optimization.foreign_ledger_call",
+        "management.job.finish",
+    ] {
+        assert_eq!(
+            operations.iter().filter(|one| *one == operation).count(),
+            1,
+            "{ending:?} {operations:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ending_with_a_foreign_reservation_drains_until_it_is_closed() {
+    let [a, b, c, d, e] = ENDINGS.map(|ending| Box::pin(ends_on_its_foreign_row(ending)));
+    tokio::join!(a, b, c, d, e);
+}
+
+async fn keeps_its_reason_through_a_cancel_and_a_restart(ending: Ending) {
+    let fx = paid_fixture(4).await;
+    let queued = accepted(&fx).await;
+    let group = job_group(&fx.admin, &queued.id);
+    foreign_row(
+        &fx,
+        &group,
+        "foreign-call",
+        Foreign::Reserved { lease_seconds: 4 },
+    )
+    .await;
+    end(&fx, &queued.id, ending).await;
+    paid_state(&fx, &queued.id, ManagementJobState::Draining).await;
+    sqlx::query("DELETE FROM objects WHERE id='management-job-broken'")
+        .execute(&sql(&fx).await)
+        .await
+        .unwrap();
+    fx.dispatcher.cancel(&fx.admin, &queued.id).await.unwrap();
+    let restarted = ManagementDispatcher::new(fx.store.clone(), vec![fx.admin.clone()]).unwrap();
+    restarted.recover_pending().await.unwrap();
+    ledger_terminal(&fx, &queued.id, "foreign_ledger_call").await;
+    fx.dispatcher.cancel(&fx.admin, &queued.id).await.unwrap();
+    assert_eq!(
+        shown_codes(&fx, &queued.id).await,
+        [own_code(ending)],
+        "{ending:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_ending_reason_is_recorded_once_over_cancels_and_restarts() {
+    let [a, b, c, d, e] =
+        ENDINGS.map(|ending| Box::pin(keeps_its_reason_through_a_cancel_and_a_restart(ending)));
+    tokio::join!(a, b, c, d, e);
+}
+
+#[tokio::test]
+async fn a_full_diagnostic_list_keeps_the_reason_and_the_ledger_entry() {
+    let mut fx = paid_fixture(4).await;
+    fx.dispatcher = fx.dispatcher.clone().with_management_record_limit(1);
+    let queued = accepted(&fx).await;
+    let noise: Vec<Value> = (0..32)
+        .map(|at| json!({"code": "noise", "observed_generation": 0, "recorded_at": at}))
+        .collect();
+    sqlx::query(
+        "UPDATE objects SET body=json_set(body,'$.diagnostics',json(?)) WHERE kind='job' AND id=?",
+    )
+    .bind(serde_json::to_string(&noise).unwrap())
+    .bind(&queued.id)
+    .execute(&sql(&fx).await)
+    .await
+    .unwrap();
+    let group = job_group(&fx.admin, &queued.id);
+    foreign_row(&fx, &group, "foreign-call", Foreign::ExpiredReserved).await;
+    end(&fx, &queued.id, Ending::InvalidInput).await;
+    let held = held_when(&fx, &queued.id, |job| !overflow(job).is_empty()).await;
+    assert_eq!(held.diagnostics.len(), 32);
+    let codes = shown_codes(&fx, &queued.id).await;
+    assert_eq!(
+        codes[30..],
+        ["conflict", "management_record_too_large"],
+        "{codes:?}"
+    );
+}
+
+async fn restart(fx: &PaidFixture) {
+    let restarted = ManagementDispatcher::new(fx.store.clone(), vec![fx.admin.clone()]).unwrap();
+    restarted.recover_pending().await.unwrap();
+}
+
+/// What the process held before its worker could be heard from: the call is
+/// dispatched, no terminal fact exists.
+async fn dies_in_the_call(cancelled: bool, recorded: Option<&str>) -> Vec<String> {
+    let fx = paid_fixture(3).await;
+    let claimed = paid_start(&fx).await;
+    foreign_row(&fx, &group_of(&fx), "foreign-call", Foreign::Uncertain).await;
+    if let Some(code) = recorded {
+        let entry = json!([{"code": code, "observed_generation": 1, "recorded_at": 1}]);
+        sqlx::query("UPDATE objects SET body=json_set(body,'$.diagnostics',json(?)) WHERE id=?")
+            .bind(entry.to_string())
+            .bind(&claimed.id)
+            .execute(&sql(&fx).await)
+            .await
+            .unwrap();
+    }
+    if cancelled {
+        fx.dispatcher.cancel(&fx.admin, &claimed.id).await.unwrap();
+    }
+    restart(&fx).await;
+    held_when(&fx, &claimed.id, |job| {
+        job.state == ManagementJobState::Draining
+    })
+    .await;
+    // The recovery's own write, not the cancel's, is what is read.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    shown_codes(&fx, &claimed.id).await
+}
+
+#[tokio::test]
+async fn a_restart_without_a_terminal_fact_records_how_the_worker_was_lost() {
+    let (plain, cancelled, recorded) = tokio::join!(
+        Box::pin(dies_in_the_call(false, None)),
+        Box::pin(dies_in_the_call(true, None)),
+        Box::pin(dies_in_the_call(false, Some("not_found"))),
+    );
+    assert_eq!(plain, ["management_worker_exited"]);
+    assert_eq!(cancelled, ["cancelled"]);
+    assert_eq!(recorded, ["not_found"]);
+}
+
+/// The step commits its terminal fact, the job row is left as if the process
+/// had died before taking its outcome, and the group also holds a row the job did not register.
+async fn dies_after_its_terminal_fact(mode: u8) -> Vec<String> {
+    let fx = paid_fixture(mode).await;
+    let pool = sql(&fx).await;
+    sqlx::query(
+        "CREATE TRIGGER lost BEFORE UPDATE ON objects
+         WHEN NEW.kind='job' AND json_extract(NEW.body,'$.state')
+         IN ('succeeded','failed','blocked','cancelled')
+         BEGIN SELECT RAISE(ABORT,'injected'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claimed = paid_start(&fx).await;
+    let started = Instant::now();
+    while count(
+        &fx,
+        "SELECT COUNT(*) FROM objects WHERE kind='artifact'
+         AND json_extract(body,'$.kind')='step_completed'",
+    )
+    .await
+        == 0
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The worker has returned and its own closing has been refused.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The row as it was before it took the outcome.
+    let done = sqlx::query(
+        "UPDATE objects SET body=json_set(json_remove(body,'$.pending_terminal_state'),
+         '$.state','running','$.error_code',NULL,'$.result',NULL) WHERE kind='job' AND id=?",
+    )
+    .bind(&claimed.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    foreign_row(&fx, &group_of(&fx), "foreign-call", Foreign::Uncertain).await;
+    sqlx::query("DROP TRIGGER lost")
+        .execute(&pool)
+        .await
+        .unwrap();
+    restart(&fx).await;
+    held_when(&fx, &claimed.id, |job| {
+        job.state == ManagementJobState::Draining
+    })
+    .await;
+    let first = shown_codes(&fx, &claimed.id).await;
+    restart(&fx).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(shown_codes(&fx, &claimed.id).await, first);
+    first
+}
+
+#[tokio::test]
+async fn a_restart_after_a_terminal_fact_records_what_the_fact_ends_with() {
+    let (rejected, succeeded) = tokio::join!(
+        Box::pin(dies_after_its_terminal_fact(5)),
+        Box::pin(dies_after_its_terminal_fact(4)),
+    );
+    assert_eq!(rejected, ["suggestion_shape_invalid"]);
+    assert!(succeeded.is_empty(), "{succeeded:?}");
+}
+
+/// One change to a drained step's row, reference or root, and the names both
+/// entries of the call are then listed with.
+async fn differs_in(name: &'static str) {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    let pool = sql(&fx).await;
+    let other = hash(b"something else");
+    let row = async |assignment: &str, value: &str| {
+        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE root_budget_calls SET {assignment}=? WHERE call_id=?"
+        )))
+        .bind(value)
+        .bind(&call.call_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(done.rows_affected(), 1, "{name}");
+    };
+    let registered = async |field: &str, value: &str| {
+        let done = sqlx::query(
+            "UPDATE objects SET body=json_set(body,'$.optimization.calls[0].'||?,?)
+             WHERE kind='job' AND id=?",
+        )
+        .bind(field)
+        .bind(value)
+        .bind(&waiting.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(done.rows_affected(), 1, "{name}");
+    };
+    // The row a change hides from the group, so that the group stays listed.
+    let mut beside = 0;
+    match name {
+        "root_budget_id" => registered("root_budget_id", "another-root").await,
+        "namespace" => {
+            foreign_row_in(
+                &fx.store,
+                &fx.admin,
+                &group_of(&fx),
+                "foreign-call",
+                Foreign::Finalized,
+            )
+            .await;
+            sqlx::query(
+                "UPDATE root_budget_calls SET billing_scope='management-scope'
+                 WHERE call_id='foreign-call'",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            row("namespace", "other").await;
+            beside = 1;
+        }
+        "actual_input_digest" => row("actual_input_digest", &other).await,
+        "request_schema" => row("request_artifact_schema", "rsia.another_schema.v1").await,
+        "request_digest" => rewrite_request(&fx, &call.call_id).await,
+        // Row and registration agree; the prepared stage says otherwise.
+        "prepared_stage" => {
+            row("actual_input_digest", &other).await;
+            registered("actual_input_digest", &other).await;
+        }
+        "budget_ref_owner" => registered("producer_actor", "another-producer").await,
+        "budget_ref_digest" => registered("budget_ref_digest", &other).await,
+        "dispatch_group_id" => {
+            add_group(&fx, "another-group").await;
+            row("dispatch_group_id", "another-group").await;
+        }
+        _ => unreachable!(),
+    }
+    // Only now can the step close: until here its own row was open.
+    reconcile(&fx).await;
+    let (foreign, missing) = ledger_terminal(&fx, &waiting.id, "ledger_call_missing").await;
+    let listed = Some(vec![name.to_owned()]);
+    assert_eq!(missing.len(), 1, "{name}");
+    assert_eq!(missing[0].mismatch, listed, "{name}");
+    assert_eq!(foreign.len(), 1 + beside, "{name} {foreign:?}");
+    for entry in &foreign {
+        let expected = (entry.call_id == call.call_id).then(|| listed.clone());
+        assert_eq!(entry.mismatch, expected.flatten(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn each_difference_of_a_registered_call_is_listed_under_its_own_name() {
+    tokio::join!(
+        Box::pin(differs_in("root_budget_id")),
+        Box::pin(differs_in("namespace")),
+        Box::pin(differs_in("actual_input_digest")),
+        Box::pin(differs_in("request_schema")),
+        Box::pin(differs_in("request_digest")),
+        Box::pin(differs_in("prepared_stage")),
+        Box::pin(differs_in("budget_ref_owner")),
+        Box::pin(differs_in("budget_ref_digest")),
+        Box::pin(differs_in("dispatch_group_id")),
+    );
+}
+
+async fn add_group(fx: &PaidFixture, group: &str) {
+    sqlx::query(
+        "INSERT INTO root_budget_dispatch_groups(billing_scope,dispatch_group_id,
+         owner_namespace,created_at) VALUES('management-scope',?,'n',1)",
+    )
+    .bind(group)
+    .execute(&sql(fx).await)
+    .await
+    .unwrap();
+}
+
+/// The job's only row under its root is changed so that reading the group no
+/// longer finds it. It is still the registered call, so it is waited for and
+/// listed as one that differs, not as one that is gone.
+async fn leaves_the_group_listing(column: &'static str, value: &'static str, name: &'static str) {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    // The groups a row can be moved to must exist.
+    for group in ["a-different-group", "another-group"] {
+        add_group(&fx, group).await;
+    }
+    let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE root_budget_calls SET {column}=? WHERE billing_scope='management-scope'
+         AND call_id=?"
+    )))
+    .bind(value)
+    .bind(&call.call_id)
+    .execute(&sql(&fx).await)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    // Past the closing's period, with the row still uncertain.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(
+        raw_job(&fx, &waiting.id).await.state,
+        ManagementJobState::Draining,
+        "{name}"
+    );
+    assert_eq!(root_stop(&fx, "management-scope").await, None, "{name}");
+    reconcile(&fx).await;
+    listed_twice_under(&fx, &waiting.id, &call.call_id, name).await;
+}
+
+async fn listed_twice_under(fx: &PaidFixture, id: &str, call_id: &str, name: &str) {
+    let (foreign, missing) = ledger_terminal(fx, id, "ledger_call_missing").await;
+    assert_eq!(foreign.len(), 1, "{name} {foreign:?}");
+    assert_eq!(missing.len(), 1, "{name} {missing:?}");
+    assert_eq!(foreign[0].call_id, call_id);
+    assert_eq!(missing[0].call_id, call_id);
+    assert_eq!(foreign[0].mismatch, Some(vec![name.to_owned()]));
+    assert_eq!(missing[0].mismatch, foreign[0].mismatch);
+    assert_eq!(
+        root_stop(fx, "management-scope").await.as_deref(),
+        Some("ledger_call_missing")
+    );
+}
+
+#[tokio::test]
+async fn a_registered_row_that_left_its_namespace_or_group_is_found_by_its_key() {
+    tokio::join!(
+        Box::pin(leaves_the_group_listing(
+            "namespace",
+            "elsewhere",
+            "namespace"
+        )),
+        Box::pin(leaves_the_group_listing(
+            "dispatch_group_id",
+            "a-different-group",
+            "dispatch_group_id"
+        )),
+    );
+}
+
+/// What is left of a row or its reference cannot be read at all.
+async fn cannot_be_read(statement: &'static str, name: &'static str) {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    let done = sqlx::query(statement)
+        .execute(&sql(&fx).await)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "{name}");
+    reconcile(&fx).await;
+    listed_twice_under(&fx, &waiting.id, &call.call_id, name).await;
+}
+
+#[tokio::test]
+async fn ledger_content_that_cannot_be_read_counts_as_different() {
+    tokio::join!(
+        Box::pin(cannot_be_read(
+            "UPDATE root_budget_calls SET request_artifact_schema=NULL,
+             request_artifact_digest=NULL,request_artifact_body=NULL
+             WHERE billing_scope='management-scope'",
+            "request_digest"
+        )),
+        Box::pin(cannot_be_read(
+            "DELETE FROM objects WHERE kind='artifact' AND id LIKE 'budget-ref-%'",
+            "budget_ref_digest"
+        )),
+    );
+}
+
+fn list_summary(
+    foreign: &[ManagementForeignLedgerCall],
+    missing: usize,
+) -> ManagementDiagnosticLedger {
+    assert_eq!(missing, 0);
+    let bytes =
+        serde_json::to_vec(&json!({"foreign_calls": foreign, "missing_calls": []})).unwrap();
+    ManagementDiagnosticLedger {
+        foreign_calls: foreign.len() as u64,
+        missing_calls: 0,
+        list_bytes: bytes.len() as u64,
+        list_sha256: hash(&bytes),
+        limit_bytes: 1,
+        terminal_list: false,
+    }
+}
+
+fn overflow(job: &ManagementJobV2) -> Vec<&ManagementDiagnosticLedger> {
+    job.diagnostics
+        .iter()
+        .filter(|one| one.code == "management_record_too_large")
+        .map(|one| one.ledger.as_ref().expect("a ledger summary"))
+        .collect()
+}
+
+async fn held_when(
+    fx: &PaidFixture,
+    id: &str,
+    wanted: impl Fn(&ManagementJobV2) -> bool,
+) -> ManagementJobV2 {
+    let start = Instant::now();
+    loop {
+        let job = raw_job(fx, id).await;
+        if wanted(&job) {
+            return job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_list_is_summarised_in_one_diagnostic_that_follows_it() {
+    let mut fx = paid_fixture(1).await;
+    fx.dispatcher = fx.dispatcher.clone().with_management_record_limit(1);
+    let (waiting, _call) = drained(&fx).await;
+    let group = group_of(&fx);
+    // The expired reservation is released although its list cannot be written.
+    foreign_row(&fx, &group, "foreign-a", Foreign::ExpiredReserved).await;
+    reconcile(&fx).await;
+    let entry = |call_id: &str| ManagementForeignLedgerCall {
+        billing_scope: FOREIGN_SCOPE.into(),
+        call_id: call_id.into(),
+        state: BudgetCallState::Released,
+        reserved_micros: 2,
+        actual_cost_micros: None,
+        mismatch: None,
+    };
+    let held = held_when(&fx, &waiting.id, |job| !overflow(job).is_empty()).await;
+    assert_eq!(held.state, ManagementJobState::Draining);
+    assert_eq!(overflow(&held), [&list_summary(&[entry("foreign-a")], 0)]);
+    let row = fx
+        .store
+        .budget_call(&fx.admin, FOREIGN_SCOPE, "foreign-a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, BudgetCallState::Released);
+
+    foreign_row(&fx, &group, "foreign-b", Foreign::ExpiredReserved).await;
+    let grown = list_summary(&[entry("foreign-a"), entry("foreign-b")], 0);
+    let held = held_when(&fx, &waiting.id, |job| overflow(job) == [&grown]).await;
+    assert_eq!(overflow(&held), [&grown]);
+    assert_eq!(root_stop(&fx, "management-scope").await, None);
+
+    // The status view hands the diagnostic on whole.
+    let view = fx
+        .dispatcher
+        .status_view(&fx.admin, &waiting.id)
+        .await
+        .unwrap();
+    let view = serde_json::to_value(&view).unwrap();
+    let shown: Vec<&Value> = view["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|one| one.get("ledger"))
+        .collect();
+    assert_eq!(shown, [&serde_json::to_value(&grown).unwrap()]);
+}
+
+#[tokio::test]
+async fn an_oversized_missing_call_is_stopped_and_audited_once_over_two_recoveries() {
+    let mut fx = paid_fixture(1).await;
+    fx.dispatcher = fx.dispatcher.clone().with_management_record_limit(1);
+    let (waiting, call) = drained(&fx).await;
+    delete_row(&fx, &call.call_id).await;
+    held_when(&fx, &waiting.id, |job| !overflow(job).is_empty()).await;
+    let held = raw_record(&fx.store, &fx.admin, &waiting.id).await;
+    for _ in 0..2 {
+        let restarted = ManagementDispatcher::new(fx.store.clone(), vec![fx.admin.clone()])
+            .unwrap()
+            .with_management_record_limit(1);
+        assert_eq!(restarted.recover_pending().await.unwrap(), 1);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert_eq!(raw_record(&fx.store, &fx.admin, &waiting.id).await, held);
+    assert_eq!(
+        audits(&fx, "management.optimization.ledger_call_missing").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &fx,
+            "SELECT COUNT(*) FROM root_budget_events
+             WHERE billing_scope='management-scope' AND event_kind='root_stopped'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_missing_call_stops_its_root_only_once_every_other_row_is_closed() {
+    let run = async |limit: Option<usize>| {
+        let mut fx = paid_fixture(1).await;
+        if let Some(limit) = limit {
+            fx.dispatcher = fx.dispatcher.clone().with_management_record_limit(limit);
+        }
+        let (waiting, call) = drained(&fx).await;
+        foreign_row(
+            &fx,
+            &group_of(&fx),
+            "foreign-call",
+            Foreign::Reserved { lease_seconds: 25 },
+        )
+        .await;
+        delete_row(&fx, &call.call_id).await;
+        tokio::time::sleep(Duration::from_secs(21)).await;
+        let open = raw_job(&fx, &waiting.id).await;
+        assert_eq!(open.state, ManagementJobState::Draining);
+        assert_eq!(root_stop(&fx, "management-scope").await, None);
+        let stopped = Some("ledger_call_missing".to_owned());
+        if limit.is_some() {
+            held_when(&fx, &waiting.id, |job| !overflow(job).is_empty()).await;
+        } else {
+            ledger_terminal(&fx, &waiting.id, "ledger_call_missing").await;
+        }
+        assert_eq!(root_stop(&fx, "management-scope").await, stopped);
+    };
+    tokio::join!(Box::pin(run(None)), Box::pin(run(Some(1))));
+}
+
+/// Revokes a source and finishes the cleanup, so that the step's private input
+/// is redacted and its account can only be read historically.
+async fn redact_private_input(fx: &PaidFixture, job: &ManagementJobV2) {
+    let mut cleanup = LifecycleStore::begin_revoke(
+        &fx.admin,
+        &fx.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-failure".into(),
+        },
+        "after real paid dispatch",
+        now().unwrap(),
+    )
+    .await
+    .unwrap();
+    while cleanup.state != CleanupState::Complete {
+        cleanup =
+            LifecycleStore::cleanup_step(&fx.admin, &fx.store, &cleanup.job_id, 8, now().unwrap())
+                .await
+                .unwrap();
+    }
+    let body: String =
+        sqlx::query_scalar("SELECT body FROM objects WHERE kind='artifact' AND id=?")
+            .bind(&job.private_input_ref)
+            .fetch_one(&sql(fx).await)
+            .await
+            .unwrap();
+    assert!(!body.contains("paid-management"), "{body}");
+}
+
+async fn differs_after_redaction(name: &'static str) {
+    let fx = paid_fixture(1).await;
+    let (waiting, call) = drained(&fx).await;
+    redact_private_input(&fx, &waiting).await;
+    let pool = sql(&fx).await;
+    let done =
+        match name {
+            "root_budget_id" => sqlx::query(
+                "UPDATE objects SET body=json_set(body,'$.optimization.calls[0].root_budget_id',
+                 'another-root') WHERE kind='job' AND id=?",
+            )
+            .bind(&waiting.id)
+            .execute(&pool)
+            .await,
+            // Either change also takes the row out of its group's listing, so it
+            // is found by its key.
+            "namespace" => {
+                sqlx::query("UPDATE root_budget_calls SET namespace='elsewhere' WHERE call_id=?")
+                    .bind(&call.call_id)
+                    .execute(&pool)
+                    .await
+            }
+            "dispatch_group_id" => {
+                add_group(&fx, "another-group").await;
+                sqlx::query(
+                "UPDATE root_budget_calls SET dispatch_group_id='another-group' WHERE call_id=?",
+            )
+            .bind(&call.call_id)
+            .execute(&pool)
+            .await
+            }
+            // The row stays, but no longer says what it was asked.
+            "request_digest" => {
+                sqlx::query(
+                    "UPDATE root_budget_calls SET request_artifact_schema=NULL,
+                 request_artifact_digest=NULL,request_artifact_body=NULL WHERE call_id=?",
+                )
+                .bind(&call.call_id)
+                .execute(&pool)
+                .await
+            }
+            _ => unreachable!(),
+        }
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "{name}");
+    reconcile(&fx).await;
+    listed_twice_under(&fx, &waiting.id, &call.call_id, name).await;
+}
+
+#[tokio::test]
+async fn a_redacted_step_still_lists_how_its_registered_call_differs() {
+    tokio::join!(
+        Box::pin(differs_after_redaction("root_budget_id")),
+        Box::pin(differs_after_redaction("namespace")),
+        Box::pin(differs_after_redaction("dispatch_group_id")),
+        Box::pin(differs_after_redaction("request_digest")),
+    );
+}
+
+/// The same closing is redone from the same draining row, once with a bound of
+/// exactly the terminal record's size and once with one byte less.
+#[tokio::test]
+async fn a_terminal_of_exactly_the_record_limit_is_written_and_one_byte_less_is_not() {
+    let fx = paid_fixture(4).await;
+    let queued = accepted(&fx).await;
+    let group = job_group(&fx.admin, &queued.id);
+    foreign_row(
+        &fx,
+        &group,
+        "foreign-call",
+        Foreign::Reserved { lease_seconds: 4 },
+    )
+    .await;
+    end(&fx, &queued.id, Ending::Cancel).await;
+    paid_state(&fx, &queued.id, ManagementJobState::Draining).await;
+    let draining = raw_record(&fx.store, &fx.admin, &queued.id).await;
+    ledger_terminal(&fx, &queued.id, "foreign_ledger_call").await;
+    let exact = raw_record(&fx.store, &fx.admin, &queued.id).await.len();
+    for limit in [exact, exact - 1] {
+        let done = sqlx::query("UPDATE objects SET body=? WHERE kind='job' AND id=?")
+            .bind(&draining)
+            .bind(&queued.id)
+            .execute(&sql(&fx).await)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        let restarted = ManagementDispatcher::new(fx.store.clone(), vec![fx.admin.clone()])
+            .unwrap()
+            .with_management_record_limit(limit);
+        assert_eq!(restarted.recover_pending().await.unwrap(), 1);
+        let closed = held_when(&fx, &queued.id, |job| {
+            job.state == ManagementJobState::Blocked || !overflow(job).is_empty()
+        })
+        .await;
+        if limit == exact {
+            assert_eq!(closed.state, ManagementJobState::Blocked);
+            assert_eq!(
+                raw_record(&fx.store, &fx.admin, &queued.id).await.len(),
+                exact
+            );
+        } else {
+            assert_eq!(closed.state, ManagementJobState::Draining);
+            assert!(closed.result.is_none());
+            assert_eq!(overflow(&closed)[0].limit_bytes, limit as u64);
+        }
+    }
+}
+
+/// The audit of a missing call is written when it is first seen, also when the
+/// lists only fit later.
+#[tokio::test]
+async fn a_missing_call_audited_while_oversized_is_not_audited_again_when_it_fits() {
+    let mut fx = paid_fixture(1).await;
+    fx.dispatcher = fx.dispatcher.clone().with_management_record_limit(1);
+    let (waiting, call) = drained(&fx).await;
+    delete_row(&fx, &call.call_id).await;
+    held_when(&fx, &waiting.id, |job| !overflow(job).is_empty()).await;
+    let audit = "management.optimization.ledger_call_missing";
+    assert_eq!(audits(&fx, audit).await, 1);
+    restart(&fx).await;
+    let (_, missing) = ledger_terminal(&fx, &waiting.id, "ledger_call_missing").await;
+    assert_eq!(missing.len(), 1);
+    assert_eq!(audits(&fx, audit).await, 1);
+}
+
+/// The terminal fact is committed but the job row never took its outcome, and
+/// the registered rows no longer keep their requests. The historical account
+/// cannot read such a step, so the live one has to list the rows and end it.
+#[tokio::test]
+async fn an_unreadable_request_still_ends_a_step_that_lost_its_outcome() {
+    let fx = paid_fixture(4).await;
+    let pool = sql(&fx).await;
+    sqlx::query(
+        "CREATE TRIGGER lost BEFORE UPDATE ON objects
+         WHEN NEW.kind='job' AND json_extract(NEW.body,'$.state')
+         IN ('succeeded','failed','blocked','cancelled')
+         BEGIN SELECT RAISE(ABORT,'injected'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claimed = paid_start(&fx).await;
+    let started = Instant::now();
+    while count(
+        &fx,
+        "SELECT COUNT(*) FROM objects WHERE kind='artifact'
+         AND json_extract(body,'$.kind')='step_completed'",
+    )
+    .await
+        == 0
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The worker has returned and its own closing has been refused.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let done = sqlx::query(
+        "UPDATE objects SET body=json_set(json_remove(body,'$.pending_terminal_state'),
+         '$.state','running','$.error_code',NULL,'$.result',NULL) WHERE kind='job' AND id=?",
+    )
+    .bind(&claimed.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let emptied = sqlx::query(
+        "UPDATE root_budget_calls SET request_artifact_schema=NULL,
+         request_artifact_digest=NULL,request_artifact_body=NULL
+         WHERE billing_scope='management-scope'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert!(emptied > 0);
+    sqlx::query("DROP TRIGGER lost")
+        .execute(&pool)
+        .await
+        .unwrap();
+    restart(&fx).await;
+    let (foreign, missing) = ledger_terminal(&fx, &claimed.id, "ledger_call_missing").await;
+    assert_eq!(foreign.len() as u64, emptied);
+    assert_eq!(missing.len() as u64, emptied);
+    let listed = Some(vec!["request_digest".to_owned()]);
+    assert!(missing.iter().all(|call| call.mismatch == listed));
+    // Listed by the recovery's first closing: nothing had to drain first.
+    assert_eq!(audits(&fx, "management.job.draining").await, 0);
 }
 
 // ---------------------------------------------------------------------------
