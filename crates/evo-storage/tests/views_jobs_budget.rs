@@ -11,6 +11,7 @@ use evo_core::routing::POLICY_SCHEMA;
 use evo_core::{Context, Error, Role, hash};
 use evo_storage::budget::{BudgetCallReservation, BudgetStage, RootBudgetAuthorization};
 use evo_storage::routing::{model_identity_digest, parse_routing_bind_request};
+use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use evo_storage::views::{ReadOnlyStore, ViewBudgetSummaryPage, ViewJobRow};
 use evo_storage::{
     MANAGEMENT_JOB_V1_SCHEMA, MANAGEMENT_JOB_V2_SCHEMA, ManagementJob, ManagementJobState,
@@ -384,26 +385,28 @@ async fn budget_summary_covering_index_stage_plan_amend_count_and_routing_bindin
             .await
             .unwrap();
     }
-    for i in 0..5usize {
-        let scope = format!("other-scope-{i:02}");
-        store
-            .authorize_root_budget(
-                &other,
-                &RootBudgetAuthorization {
-                    billing_scope: scope.clone(),
-                    root_budget_id: format!("rb-other-{i:02}"),
-                    currency: "USD".into(),
-                    pricing_version: "pricing-v1".into(),
-                    payment_subject: "payer-2".into(),
-                    authorization_receipt_digest: hash(scope.as_bytes()),
-                    per_call_cap_micros: 100_000,
-                    total_limit_micros: 1_000_000,
-                    allowed_namespaces: vec!["ns_other".into()],
-                    created_at: 1_700_000_000,
-                },
-            )
-            .await
-            .unwrap();
+    for prefix in ["other-scope", "zz-other-scope"] {
+        for i in 0..5usize {
+            let scope = format!("{prefix}-{i:02}");
+            store
+                .authorize_root_budget(
+                    &other,
+                    &RootBudgetAuthorization {
+                        billing_scope: scope.clone(),
+                        root_budget_id: format!("rb-{prefix}-{i:02}"),
+                        currency: "USD".into(),
+                        pricing_version: "pricing-v1".into(),
+                        payment_subject: "payer-2".into(),
+                        authorization_receipt_digest: hash(scope.as_bytes()),
+                        per_call_cap_micros: 100_000,
+                        total_limit_micros: 1_000_000,
+                        allowed_namespaces: vec!["ns_other".into()],
+                        created_at: 1_700_000_000,
+                    },
+                )
+                .await
+                .unwrap();
+        }
     }
 
     // Amend scope-000 twice so `limit_amend_count == 2`.
@@ -628,6 +631,17 @@ async fn budget_summary_covering_index_stage_plan_amend_count_and_routing_bindin
     assert!(binding.ranking_routed);
     assert_eq!(binding.policy_digest.len(), 64);
 
+    // Exact lookup for a scope belonging to another namespace that sorts after
+    // `ns_budget`'s scopes must return empty (and must exist when queried under `ns_other`).
+    let foreign_exact = tx
+        .list_budget_summaries(Some("zz-other-scope-00"), None, 25)
+        .await
+        .unwrap();
+    assert!(
+        foreign_exact.rows.is_empty(),
+        "exact budget lookup must isolate by namespace"
+    );
+
     let mut all_scopes = Vec::new();
     let mut after: Option<String> = None;
     let mut page_count = 0usize;
@@ -687,7 +701,9 @@ async fn budget_summary_covering_index_stage_plan_amend_count_and_routing_bindin
 
     // Verify EXPLAIN QUERY PLAN for all budget summary queries!
     let plans = tx.explain_budget_summary_plans().await.unwrap();
-    let mut hit_ns_covering = false;
+    assert_eq!(plans.len(), 10);
+    let mut ns_covering_count = 0usize;
+    let mut total_covering_count = 0usize;
     for (label, detail) in &plans {
         assert!(
             !detail.contains("SCAN root_budget")
@@ -697,15 +713,229 @@ async fn budget_summary_covering_index_stage_plan_amend_count_and_routing_bindin
                 && !detail.contains("AUTOMATIC"),
             "disallowed query plan for {label}: {detail}"
         );
+        if detail.contains("COVERING INDEX") {
+            total_covering_count += 1;
+        }
         if detail.contains("COVERING INDEX root_budget_namespaces_ns") {
-            hit_ns_covering = true;
+            ns_covering_count += 1;
         }
     }
-    assert!(
-        hit_ns_covering,
-        "root_budget_namespaces_ns covering index was not hit: {plans:?}"
+    assert_eq!(
+        ns_covering_count, 2,
+        "expected first/after scope queries to hit COVERING INDEX root_budget_namespaces_ns: {plans:?}"
+    );
+    assert_eq!(
+        total_covering_count, 3,
+        "expected 3 covering-index plans (first/after/exact scope queries): {plans:?}"
     );
 
+    tx.close().await.unwrap();
+
+    // Confirm the foreign scope really exists under `ns_other` so the empty exact lookup above is non-vacuous.
+    let mut other_tx = ro.begin_read("ns_other").await.unwrap();
+    let own_exact = other_tx
+        .list_budget_summaries(Some("zz-other-scope-00"), None, 25)
+        .await
+        .unwrap();
+    assert_eq!(own_exact.rows.len(), 1);
+    assert_eq!(own_exact.rows[0].billing_scope, "zz-other-scope-00");
+    other_tx.close().await.unwrap();
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn budget_summary_occupied_micros_covers_all_call_states_and_mismatch_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("budget-occ.sqlite3");
+    let store = Store::open(&db).await.unwrap();
+    let admin = ctx("ns_occ", "admin-1", Role::Admin);
+
+    store
+        .authorize_root_budget(
+            &admin,
+            &RootBudgetAuthorization {
+                billing_scope: "scope-occ".into(),
+                root_budget_id: "rb-occ".into(),
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                payment_subject: "payer-1".into(),
+                authorization_receipt_digest: hash(b"scope-occ"),
+                per_call_cap_micros: 100_000,
+                total_limit_micros: 1_000_000,
+                allowed_namespaces: vec!["ns_occ".into()],
+                created_at: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
+
+    let money = |amount: &str| Money {
+        currency: "USD".into(),
+        pricing_version: "pricing-v1".into(),
+        amount: amount.into(),
+    };
+    let all_opt_stages = [
+        OptimizationStage::HistoryCollection,
+        OptimizationStage::Reflection,
+        OptimizationStage::Merge,
+        OptimizationStage::Ranking,
+        OptimizationStage::DevelopmentExecution,
+        OptimizationStage::DevelopmentScoring,
+        OptimizationStage::Practice,
+        OptimizationStage::Consolidation,
+        OptimizationStage::Guidance,
+        OptimizationStage::HumanReview,
+        OptimizationStage::StorageCpu,
+    ];
+    let stage_entries: Vec<StageMoneyBudget> = all_opt_stages
+        .into_iter()
+        .map(|stage| match stage {
+            OptimizationStage::Reflection => StageMoneyBudget {
+                stage,
+                per_call_limit: money("0.1"),
+                experiment_total: money("0.5"),
+            },
+            other => StageMoneyBudget {
+                stage: other,
+                per_call_limit: money("0"),
+                experiment_total: money("0"),
+            },
+        })
+        .collect();
+    let plan = RootStageBudgetPlanV1 {
+        schema_version: ROOT_STAGE_BUDGET_PLAN_SCHEMA.into(),
+        optimization_budget: OptimizationBudgetPlan {
+            schema_version: OPTIMIZATION_BUDGET_SCHEMA.into(),
+            root_budget_scope_id: "scope-occ".into(),
+            payer_id: "payer-1".into(),
+            root_total: money("1"),
+            admin_authorization_receipt_digest: Some(hash(b"scope-occ")),
+            stages: stage_entries,
+        },
+        curriculum: None,
+        candidate_generation: None,
+        meta_evaluation: None,
+        gray_operations: None,
+    };
+    let mut session = store.session().await.unwrap();
+    session
+        .bind_root_stage_plan(
+            &admin,
+            &evo_storage::budget::RootStagePlanBindRequest {
+                billing_scope: "scope-occ".into(),
+                expected_seq: 0,
+                plan,
+            },
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    // Seed one dispatch group and one call per occupied_micros branch directly
+    // into `root_budget_calls` while satisfying every table constraint.
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO root_budget_dispatch_groups \
+         (billing_scope, dispatch_group_id, owner_namespace, created_at) \
+         VALUES ('scope-occ', 'grp-occ', 'ns_occ', 1700000001)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // (call_id, state, reserved_micros, actual_cost_micros, actual_currency, actual_pricing_version)
+    type CallCase<'a> = (
+        &'a str,
+        &'a str,
+        i64,
+        Option<i64>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    let cases: [CallCase<'_>; 9] = [
+        ("c-01-reserved", "reserved", 10_000, None, None, None),
+        ("c-02-dispatched", "dispatched", 20_000, None, None, None),
+        ("c-03-uncertain", "uncertain", 30_000, None, None, None),
+        (
+            "c-04-finalized-match",
+            "finalized",
+            40_000,
+            Some(15_000),
+            Some("USD"),
+            Some("pricing-v1"),
+        ),
+        (
+            "c-05-finalized-bad-currency",
+            "finalized",
+            50_000,
+            Some(5_000),
+            Some("EUR"),
+            Some("pricing-v1"),
+        ),
+        (
+            "c-06-finalized-bad-pricing",
+            "finalized",
+            60_000,
+            Some(6_000),
+            Some("USD"),
+            Some("pricing-v2"),
+        ),
+        (
+            "c-07-finalized-no-actual",
+            "finalized",
+            7_000,
+            None,
+            Some("USD"),
+            Some("pricing-v1"),
+        ),
+        ("c-08-released", "released", 70_000, None, None, None),
+        ("c-09-cancelled", "cancelled", 80_000, None, None, None),
+    ];
+    for (idx, (call_id, state, reserved, actual, currency, pricing)) in
+        cases.into_iter().enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO root_budget_calls \
+             (billing_scope, call_id, dispatch_group_id, namespace, stage, actual_input_digest, \
+              reserved_micros, state, lease_token, lease_epoch, lease_until, \
+              actual_cost_micros, actual_currency, actual_pricing_version, \
+              execution_closed, created_at) \
+             VALUES ('scope-occ', ?, 'grp-occ', 'ns_occ', 'reflection', ?, ?, ?, ?, 1, 2000000000, ?, ?, ?, 1, ?)",
+        )
+        .bind(call_id)
+        .bind(hash(call_id.as_bytes()))
+        .bind(reserved)
+        .bind(state)
+        .bind(format!("lease-{idx}"))
+        .bind(actual)
+        .bind(currency)
+        .bind(pricing)
+        .bind(1_700_000_010 + idx as i64)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    conn.close().await.unwrap();
+
+    // Expected occupied_micros on Reflection:
+    //   reserved(10_000) + dispatched(20_000) + uncertain(30_000)
+    //   + finalized match(actual 15_000) + finalized currency mismatch(reserved 50_000)
+    //   + finalized pricing mismatch(reserved 60_000) + finalized missing actual(reserved 7_000)
+    //   + released(0) + cancelled(0) = 192_000.
+    let ro = ReadOnlyStore::from_store(&store);
+    let mut tx = ro.begin_read("ns_occ").await.unwrap();
+    let page = tx
+        .list_budget_summaries(Some("scope-occ"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    let sp = page.rows[0].stage_plan.as_ref().expect("stage plan");
+    assert_eq!(sp.stages.len(), 1);
+    assert_eq!(sp.stages[0].stage, "reflection");
+    assert_eq!(sp.stages[0].occupied_micros, 192_000);
     tx.close().await.unwrap();
     store.close().await;
 }

@@ -1,10 +1,14 @@
-//! Loopback HTTP benchmark runner for synchronous read-only views and mixed
-//! Phase-1 workloads (`plan2:D-45`, `plan2:H1-07`, `plan2:H3-03`).
+//! Benchmark runner for RSIAgent workloads (`plan2:A1-20`, `plan2:D-45`,
+//! `plan2:H1-07`, `plan2:H3-03`).
 //!
-//! Communicates strictly over HTTP against a running `rsia serve` instance and
-//! never opens the SQLite data directory (`plan2:AM-43`).
+//! `views` and `mixed` communicate strictly over loopback HTTP against a
+//! running `rsia serve` instance and never open a SQLite data directory
+//! (`plan2:AM-43`). `capacity` benchmarks exact capacity counts on ephemeral
+//! temporary stores.
 
 #![forbid(unsafe_code)]
+
+mod capacity;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -876,12 +880,16 @@ fn run_mixed_cmd(args: &[String]) -> Result<ExitCode, String> {
     })
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("capacity")) {
+        return capacity::run().await;
+    }
     let result = match args.first().map(String::as_str) {
         Some("views") => run_views_cmd(&args[1..]),
         Some("mixed") => run_mixed_cmd(&args[1..]),
-        _ => Err("usage: rsia-bench <views|mixed> [flags]".to_owned()),
+        _ => Err("usage: rsia-bench <capacity|views|mixed> [flags]".to_owned()),
     };
     match result {
         Ok(code) => code,
