@@ -124,6 +124,7 @@ CI_PATHS = (
     '.github/workflows/dependency-audit.yml',
     '.github/workflows/non-rust-delivery.yml',
     '.github/workflows/offline-build-kit.yml',
+    '.github/workflows/target-decoupling-manual.yml',
     'docs/ci-egress-register.json',
     'docs/non-rust-delivery-register.json',
 )

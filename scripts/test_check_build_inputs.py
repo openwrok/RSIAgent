@@ -602,6 +602,102 @@ class BuildInputsTest(unittest.TestCase):
             path.write_text(original + extra)
             self.assertTrue(self.errors())
 
+    def test_target_decoupling_manual_workflow_contract_and_mutations(self) -> None:
+        from check_build_inputs import BUILD_WORKFLOWS
+        self.assertNotIn("target-decoupling-manual.yml", BUILD_WORKFLOWS)
+        self.assertEqual(self.errors(), [])
+        path = self.root / ".github/workflows/target-decoupling-manual.yml"
+        original = path.read_text()
+        uses, runs = workflow_inputs(original)
+        self.assertEqual(
+            uses,
+            [
+                "actions/checkout@" + ACTIONS["actions/checkout"],
+                "actions/setup-python@" + ACTIONS["actions/setup-python"],
+                "actions/upload-artifact@" + ACTIONS["actions/upload-artifact"],
+            ],
+        )
+        joined_runs = "\n".join(runs)
+        self.assertIn("scripts/check_target_decoupling.py", joined_runs)
+        self.assertIn("cargo fetch --locked", joined_runs)
+        self.assertNotIn("\n  push:", original)
+        self.assertNotIn("\n  pull_request:", original)
+
+        mutations = [
+            ("on:\n  workflow_dispatch:", "on:\n  push:\n  workflow_dispatch:", "workflow_dispatch"),
+            ("on:\n  workflow_dispatch:", "on:\n  pull_request:\n  workflow_dispatch:", "workflow_dispatch"),
+            ("  contents: read", "  contents: write", "read-only contents"),
+            ("    timeout-minutes: 120", "    timeout-minutes: 15", "header"),
+            ("  target_decoupling:", "  other_job:", "unsupported job structure"),
+            ("          fetch-depth: 0", "          fetch-depth: 1", "manual workflow steps differ"),
+            ("        run: cargo fetch --locked", "        run: cargo fetch", "manual workflow steps differ"),
+            ("actions/checkout@" + ACTIONS["actions/checkout"], "actions/checkout@v4", "unapproved or mutable Action"),
+            ("actions/upload-artifact@" + ACTIONS["actions/upload-artifact"], "actions/upload-artifact@v4", "unapproved or mutable Action"),
+            ("          path: decoupling-evidence/", "          path: target/", "manual workflow steps differ"),
+            ("        run: test \"$DECOUPLING_OUTCOME\" = success", "        run: true", "manual workflow steps differ"),
+        ]
+        for old, new, expected_msg in mutations:
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new, 1))
+                errs = self.errors()
+                self.assertTrue(any(expected_msg in e for e in errs), f"expected {expected_msg!r} in {errs}")
+        path.write_text(original + "      - run: cargo check --locked\n")
+        errs = self.errors()
+        self.assertTrue(any("manual workflow steps differ" in e for e in errs), errs)
+        path.unlink()
+        errs = self.errors()
+        self.assertTrue(any("required manual workflow missing" in e for e in errs), errs)
+        path.write_text(original)
+        self.assertEqual(self.errors(), [])
+
+    def test_target_decoupling_manual_workflow_shell_syntax_and_manifest_extraction(self) -> None:
+        path = ROOT / ".github/workflows/target-decoupling-manual.yml"
+        original = path.read_text()
+        _, runs = workflow_inputs(original)
+        for i, run in enumerate(runs):
+            with self.subTest(step=i):
+                res = subprocess.run(["bash", "-n"], input=run, text=True, capture_output=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+        check_run = next(r for r in runs if "scripts/check_target_decoupling.py" in r)
+        py_start = check_run.index("<<'PY'\n") + len("<<'PY'\n")
+        py_end = check_run.index("\nPY\n", py_start)
+        snippet = check_run[py_start:py_end]
+        with tempfile.TemporaryDirectory(prefix="rsia-decoupling-wf-test-") as td:
+            work = Path(td)
+            ev = work / "decoupling-evidence"
+            ev.mkdir()
+            (work / "scripts").mkdir()
+            shutil.copyfile(ROOT / "scripts/check_target_decoupling.py", work / "scripts/check_target_decoupling.py")
+            results_bytes = b"ok: build\nok: hosts\n"
+            stderr_bytes = b"== build: export\n"
+            (ev / "results.txt").write_bytes(results_bytes)
+            stderr_file = work / "stderr.log"
+            stderr_file.write_bytes(stderr_bytes)
+            env = {
+                **os.environ,
+                "TARGET_COMMIT": "a" * 40,
+                "REV_INPUT": "HEAD",
+                "CASE_INPUT": "",
+                "EXIT_CODE": "0",
+                "DURATION_SECONDS": "12",
+                "STDERR_PATH": str(stderr_file),
+            }
+            res = subprocess.run(
+                [sys.executable, "-c", snippet], cwd=work, env=env, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            manifest = json.loads(res.stdout)
+            self.assertEqual(manifest["source_commit"], "a" * 40)
+            self.assertEqual(manifest["exit_code"], 0)
+            self.assertEqual(manifest["case_results"], ["ok: build", "ok: hosts"])
+            self.assertEqual(manifest["results_sha256"], hashlib.sha256(results_bytes).hexdigest())
+            self.assertEqual(manifest["stderr_sha256"], hashlib.sha256(stderr_bytes).hexdigest())
+            self.assertEqual(
+                manifest["script_sha256"],
+                hashlib.sha256((ROOT / "scripts/check_target_decoupling.py").read_bytes()).hexdigest(),
+            )
+
 
 # Exact edits derived from independently frozen full R2 YAML inputs.
 R3_FIXED_INPUTS = {'conditional_first_gate': {'sha256': '89da62fbc429911a151905054f94e0b7a46964abc7c4a95693aaa100e7ef317c', 'kind': 'new_supported_shape', 'edits': [('after', '      - name: Require committed lock\n', '        if: false\n')]}, 'dynamic_constant_executable': {'sha256': 'b555049533441060f73c02028cda26cb67cd32d04cd5aa09c4da270f3d84996f', 'kind': 'new_supported_shape', 'edits': [('append', "      - run: ${{ 'cargo' }} +stable check --locked\n", '')]}, 'dynamic_event_run': {'sha256': '68d49d8c31540fea969e0ee20acbb393cdd41c63bc6f0a70877e447f69258ced', 'kind': 'unsupported_dynamic_unexecuted', 'edits': [('append', '      - run: ${{ github.event.inputs.command }}\n', '')]}, 'explicit_run_key': {'sha256': 'bb6bd4ad1c2f8f7aa0cc2b22b213bd6e984cda054995c99edf5c55f191a374b9', 'kind': 'unsupported_structural_unexecuted', 'edits': [('append', '      - ? run\n        : cargo check\n', '')]}, 'explicit_uses_key': {'sha256': 'caa09808bcbeeb4019746ca1bbc446d31319a967979f63d475d705e54d186bbb', 'kind': 'unsupported_structural_unexecuted', 'edits': [('append', '      - ? uses\n        : actions/checkout@v4\n', '')]}, 'fake_locked_substitution': {'sha256': 'dc48782cc3ca857751f3bc2ba6009c9a667094d889555afb0e96df29227edefc', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: cargo check $(echo --locked >/dev/null)\n', '')]}, 'input_shell_python': {'sha256': '743b853c1e1bf5ea3efb32002b321ccb58b13b903ff793dca629d32801b86eee', 'kind': 'new_supported_shape', 'edits': [('after', '        id: build_inputs\n', '        shell: python\n')]}, 'line_continued_unlocked': {'sha256': '2b774e4ef6469aa5ada2b83319518b077be6e73f10c374ac758f8f26c0109fd0', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: |\n          cargo \\\n            check\n', '')]}, 'multi_job_alternative_indent': {'sha256': '7119f191e5ece99fc83e5e1d9fb583190fc367a89fb49570abb4123ff4d4d887', 'kind': 'new_supported_shape', 'edits': [('append', '\n  hidden:\n      runs-on: ubuntu-latest\n      steps:\n          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n          - run: cargo check --locked\n', '')]}, 'nonblocking_lock_and_input': {'sha256': '2241c784255abe2f70707093446966a286a517f641b27b0a23d3f30c3e5a7ed7', 'kind': 'new_supported_shape', 'edits': [('after', '      - name: Require committed lock\n', '        continue-on-error: true\n'), ('after', '        id: build_inputs\n', '        continue-on-error: true\n')]}, 'python_precondition_wrong': {'sha256': '6d2088391f6f0cc082bc38c69d186a38d556d5c8889d1b7c4d012fe361d33259', 'kind': 'new_supported_shape', 'edits': [('replace', "          python-version: '3.12'\n", "          python-version: '3.9'\n")]}, 'quoted_cargo_stable_block': {'sha256': 'bb581c4d7b5203fce0a968612fcd67f1a6929ef0556aa26480239a5ce1fe5c89', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: |\n          "cargo" +stable check --locked\n', '')]}, 'quoted_cargo_unlocked_block': {'sha256': '9b3a786e72c1874957acbdae632fbd7798cd6f7d08eca197de378ca2150aab97', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: |\n          "cargo" check\n', '')]}, 'quoted_rustup_stable_block': {'sha256': '8451a3a2ae66f70bfbd4d655fc73ac556a1c301dc3bbfd81f3a557f0b2aa9316', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: |\n          "rustup" run stable cargo check --locked\n', '')]}, 'run_key_space_before_colon': {'sha256': 'c3ec00c0fc07a8f579c713dca3b4e7c4a9acf58e1bb8f433ed3894623d9a1e27', 'kind': 'new_supported_shape', 'edits': [('append', '      - run : cargo check\n', '')]}, 'skipped_toolchain_install': {'sha256': '22a25406c3a6cdc2d88e965cc0e27d4c42ddce6fcd6e8e3e9343116bf41db437', 'kind': 'new_supported_shape', 'edits': [('after', '      - name: Exact Rust toolchain\n', '        if: false\n')]}, 'valid_outer_yaml_quote_cargo': {'sha256': '7e253302342f9ba4635fb6508c40f5a31f02b86ba0e1ad0052f07c25f131bb25', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: \'"cargo" +stable check --locked\'\n', '')]}, 'valid_outer_yaml_quote_rustup': {'sha256': '4a15ae9c309e255abac9228d295a04042c6cb03c422947475e96570c29750d44', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: \'"rustup" run stable cargo check --locked\'\n', '')]}}
