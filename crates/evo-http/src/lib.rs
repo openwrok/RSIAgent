@@ -379,11 +379,19 @@ impl PrepareConfigTable {
     ) -> evo_core::Result<BTreeMap<(String, String), CompleteHostPrepareConfig>> {
         let host_classes: BTreeSet<String> = pairs.iter().map(|(hc, _)| hc.clone()).collect();
         let now = store.now()?;
+        let certifications_by_class =
+            evo_engine::hosts::collect_certified_surface_ranks_for_classes(
+                admin,
+                store,
+                &host_classes,
+                now,
+            )
+            .await?;
         let resolved = evo_engine::hosts::resolve_host_surfaces_for_classes(
             admin,
             store,
             &host_classes,
-            &BTreeMap::new(),
+            &certifications_by_class,
             now,
         )
         .await?;
@@ -777,7 +785,8 @@ async fn v2_health(
             ingress: caller.ingress().map(str::to_owned),
         }),
         credential_isolation: "attribution_only".to_string(),
-        self_approval_prevented: false,
+        self_approval_prevented: state.management.current_approval_presence()
+            == evo_engine::host_certification::ApprovalPresence::Enforced,
         credential_reachability: CredentialReachability {
             status: "unmeasured".to_string(),
         },
@@ -1141,6 +1150,21 @@ fn management_response(
         }
         Err(Error::Invalid(message)) if message == "management_operation_not_wired" => {
             HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
+        }
+        Err(Error::Conflict(message))
+            if operation == "host_surface.register"
+                && matches!(
+                    message.as_str(),
+                    evo_engine::host_certification::HOST_SURFACE_REJECTED
+                        | evo_engine::host_certification::HOST_CERTIFICATION_INVALID
+                ) =>
+        {
+            let code = if message == evo_engine::host_certification::HOST_SURFACE_REJECTED {
+                evo_engine::host_certification::HOST_SURFACE_REJECTED
+            } else {
+                evo_engine::host_certification::HOST_CERTIFICATION_INVALID
+            };
+            HttpError::new(StatusCode::CONFLICT, code)
         }
         Err(error) => error.into(),
     })?;
