@@ -2627,6 +2627,80 @@ pub struct ManagementOptimizationRuntime {
     routing_model_digest: Option<String>,
 }
 
+/// What a dispatcher needs to build the routed runtime of each job from the
+/// policy that job is bound to.
+pub struct RoutedRuntimeFactory {
+    runner: std::sync::Arc<crate::development::RegisteredDevelopmentRunner>,
+    journal_context: Context,
+    settings: RoutedOptimizationSettings,
+    account: crate::stage_router::StageBrokerAccount,
+}
+
+impl RoutedRuntimeFactory {
+    pub fn new(
+        runner: std::sync::Arc<crate::development::RegisteredDevelopmentRunner>,
+        journal_context: Context,
+        settings: RoutedOptimizationSettings,
+        account: crate::stage_router::StageBrokerAccount,
+    ) -> Result<Self> {
+        journal_context.require(&[Role::Worker, Role::Admin])?;
+        require_suggestion_bound(settings.max_suggestions)?;
+        Ok(Self {
+            runner,
+            journal_context,
+            settings,
+            account,
+        })
+    }
+
+    /// The runtime of the stored policy `policy_digest`, whatever is bound now.
+    /// `None` if that policy names no reflection service.
+    pub(crate) async fn runtime(
+        &self,
+        caller: &Context,
+        store: &Store,
+        policy_digest: &str,
+    ) -> Result<Option<ManagementOptimizationRuntime>> {
+        let mut session = store.session().await?;
+        let routed = session
+            .routing_policy_with_services(caller, policy_digest)
+            .await?
+            .ok_or(Error::Internal)?;
+        session.commit().await?;
+        if matches!(
+            routed
+                .policy
+                .route(evo_core::routing::RoutingStage::Reflection),
+            evo_core::routing::StageRoute::None
+        ) {
+            return Ok(None);
+        }
+        let router = crate::stage_router::StageBrokerRouter::new(
+            store.clone(),
+            caller.namespace(),
+            &routed.policy,
+            &routed.services,
+            self.account.clone(),
+        )?;
+        ManagementOptimizationRuntime::routed(
+            std::sync::Arc::new(router),
+            self.runner.clone(),
+            self.journal_context.clone(),
+            self.settings.clone(),
+        )
+        .map(Some)
+    }
+}
+
+fn require_suggestion_bound(max_suggestions: usize) -> Result<()> {
+    if max_suggestions == 0 || max_suggestions > MAX_SUGGESTIONS {
+        return Err(Error::Invalid(
+            "management optimization suggestion bound differs".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 trait ManagementOptimizationBackend: Send + Sync {
     async fn budget_binding(&self, namespace: &str) -> Result<crate::broker::BudgetPortBinding>;
@@ -2721,11 +2795,7 @@ impl ManagementOptimizationRuntime {
         journal_context.require(&[Role::Worker, Role::Admin])?;
         validate_digest(&settings.model_digest, "management model digest")?;
         validate_digest(&settings.sampling_digest, "management sampling digest")?;
-        if settings.max_suggestions == 0 || settings.max_suggestions > MAX_SUGGESTIONS {
-            return Err(Error::Invalid(
-                "management optimization suggestion bound differs".into(),
-            ));
-        }
+        require_suggestion_bound(settings.max_suggestions)?;
         Ok(Self {
             backend,
             journal_context,
