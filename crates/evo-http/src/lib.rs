@@ -571,7 +571,8 @@ async fn v2_health(
             ingress: caller.ingress().map(str::to_owned),
         }),
         credential_isolation: "attribution_only".to_string(),
-        self_approval_prevented: false,
+        self_approval_prevented: state.management.approval_presence()
+            == evo_engine::host_certification::ApprovalPresence::Enforced,
         credential_reachability: CredentialReachability {
             status: "unmeasured".to_string(),
         },
@@ -897,6 +898,21 @@ fn management_response(
         }
         Err(Error::Invalid(message)) if message == "management_operation_not_wired" => {
             HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
+        }
+        Err(Error::Conflict(message))
+            if operation == "host_surface.register"
+                && matches!(
+                    message.as_str(),
+                    evo_engine::host_certification::HOST_SURFACE_REJECTED
+                        | evo_engine::host_certification::HOST_CERTIFICATION_INVALID
+                ) =>
+        {
+            let code = if message == evo_engine::host_certification::HOST_SURFACE_REJECTED {
+                evo_engine::host_certification::HOST_SURFACE_REJECTED
+            } else {
+                evo_engine::host_certification::HOST_CERTIFICATION_INVALID
+            };
+            HttpError::new(StatusCode::CONFLICT, code)
         }
         Err(error) => error.into(),
     })?;
