@@ -357,7 +357,8 @@ def evaluate_validity_conditions(
     w5_ok: bool | None = None,
     cal2_ok: bool | None = None,
     require_cal2: bool = False,
-    b0x_donor_map_ok: bool = True,
+    b0x_donor_map_ok: bool | None = None,
+    require_b0x_donor_map: bool | None = None,
     extra_truncated_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Evaluate W1..W5, CAL-2, B0x donor map, and budget_stopped fail-closed.
@@ -370,8 +371,11 @@ def evaluate_validity_conditions(
       - W1: for every arm in arms, among valid-cluster runs only,
         (truncated_cost_cap + truncated_wall_clock + extra_truncated_ids) / valid_runs <= 10%
         (token_cap_exceeded is NOT truncation and is excluded).
-      - Caller-supplied W3, W4, W5, and (when require_cal2=True) CAL-2 fail closed
-        unless explicitly passed as literal True.
+      - Caller-supplied W3, W4, W5, (when require_cal2=True) CAL-2, and
+        (when B0x donor map applies) b0x_donor_map_ok fail closed unless
+        explicitly passed as literal True; when B0x donor map does not apply
+        (e.g. A-3 or Gate 0), b0x_donor_map_status is explicitly 'not_applicable'
+        and b0x_donor_map_ok is None.
     """
     all_cluster_ids: set[str] = set()
     invalid_cluster_ids: set[str] = set()
@@ -439,7 +443,17 @@ def evaluate_validity_conditions(
     w4_passed = w4_ok is True
     w5_passed = w5_ok is True
     cal2_passed: bool | None = (cal2_ok is True) if require_cal2 else None
-    b0x_passed = b0x_donor_map_ok is True
+    b0x_required = (
+        ("B0x" in arms)
+        if require_b0x_donor_map is None
+        else (require_b0x_donor_map is True)
+    )
+    b0x_passed: bool | None = (b0x_donor_map_ok is True) if b0x_required else None
+    b0x_status = (
+        ("pass" if b0x_passed else "fail")
+        if b0x_required
+        else "not_applicable"
+    )
 
     failed_conditions: list[str] = []
     if budget_stopped:
@@ -456,7 +470,7 @@ def evaluate_validity_conditions(
         failed_conditions.append("W5")
     if require_cal2 and not cal2_passed:
         failed_conditions.append("CAL-2")
-    if not b0x_passed:
+    if b0x_required and not b0x_passed:
         failed_conditions.append("B0x_donor_map")
 
     return {
@@ -468,6 +482,7 @@ def evaluate_validity_conditions(
         "w5_ok": w5_passed,
         "cal2_ok": cal2_passed,
         "b0x_donor_map_ok": b0x_passed,
+        "b0x_donor_map_status": b0x_status,
         "budget_stopped": budget_stopped,
         "total_clusters": total_clusters,
         "valid_clusters": valid_clusters,
@@ -504,6 +519,8 @@ def evaluate_gate0_outcomes(
         w4_ok=w4_ok,
         w5_ok=w5_ok,
         require_cal2=False,
+        b0x_donor_map_ok=None,
+        require_b0x_donor_map=False,
         extra_truncated_ids=extra_truncated_ids,
     )
     recomp: dict[str, Any] | None = None
@@ -555,12 +572,13 @@ def evaluate_a2_l2_outcomes(
     w4_ok: bool | None = None,
     w5_ok: bool | None = None,
     cal2_ok: bool | None = None,
-    b0x_donor_map_ok: bool = True,
+    b0x_donor_map_ok: bool | None = None,
 ) -> dict[str, Any]:
-    """Evaluate A-2 L2 outcomes with fail-closed W1..W5 + CAL-2 gating (plan2:A2-06, plan2:D-55).
+    """Evaluate A-2 L2 outcomes with fail-closed W1..W5 + CAL-2 + B0x donor map gating (plan2:A2-06, plan2:D-55).
 
     Computes validity BEFORE any hypothesis rejection: if invalid, returns
     status='invalid', effect_eligible=False, and never rejects any step.
+    b0x_donor_map_ok fails closed unless explicitly passed as literal True.
     B0 vs Mem-Min is strictly descriptive (NO p-value, NO non-inferiority gate).
     """
     validity = evaluate_validity_conditions(
@@ -572,6 +590,7 @@ def evaluate_a2_l2_outcomes(
         cal2_ok=cal2_ok,
         require_cal2=True,
         b0x_donor_map_ok=b0x_donor_map_ok,
+        require_b0x_donor_map=True,
     )
 
     descriptive_only: dict[str, Any] | None = None
@@ -673,7 +692,8 @@ def evaluate_a3_six_step_sequence(
 
     Computes validity (W1..W5 + CAL-2) BEFORE any hypothesis rejection: if invalid,
     returns status='invalid', effect_eligible=False, and every step as tested=False,
-    rejected=False, status='invalid'.
+    rejected=False, status='invalid'. B0x donor mapping does not apply to A-3 and is
+    explicitly reported as b0x_donor_map_status='not_applicable'.
     When valid and B1 < A, step 4 is NOT tested (tested=False, no p-value computed),
     carries status='static_scaffold_below_baseline' with STATIC_SCAFFOLD_BELOW_BASELINE_STATEMENT,
     stops steps 5 and 6, and leaves steps 1..3 effect_eligible unaffected.
@@ -686,6 +706,8 @@ def evaluate_a3_six_step_sequence(
         w5_ok=w5_ok,
         cal2_ok=cal2_ok,
         require_cal2=True,
+        b0x_donor_map_ok=None,
+        require_b0x_donor_map=False,
     )
 
     if not validity["valid"]:
@@ -705,6 +727,7 @@ def evaluate_a3_six_step_sequence(
             "ok": True,
             "status": "invalid",
             "validity": validity,
+            "b0x_donor_map_status": validity["b0x_donor_map_status"],
             "b1_baseline_premise_met": None,
             "b1_vs_a_point_estimate": None,
             "premise_statement": None,
@@ -815,6 +838,7 @@ def evaluate_a3_six_step_sequence(
         "ok": True,
         "status": "pass" if effect_eligible else "fail",
         "validity": validity,
+        "b0x_donor_map_status": validity["b0x_donor_map_status"],
         "b1_baseline_premise_met": b1_premise_met,
         "b1_vs_a_point_estimate": b1_vs_a["signflip"]["point_estimate"],
         "premise_statement": premise_statement,
@@ -934,18 +958,20 @@ def evaluate_l2_hypothesis_backfill_worst_case(
     w4_ok: bool | None = None,
     w5_ok: bool | None = None,
     cal2_ok: bool | None = None,
-    b0x_donor_map_ok: bool = True,
+    b0x_donor_map_ok: bool | None = None,
 ) -> dict[str, Any]:
     """L2 per-hypothesis X > Y post-backfill dual evaluation (invalid > not_rejected > rejected).
 
     Only runs belonging to treatment_arm (X) in backfill_cap_hit_arm_run_ids have y set to 0;
-    control_arm (Y) outcomes remain unchanged. Validity (W1..W5 + CAL-2) checks all arms in the
-    table with hit_set counted in counterfactual W1 over valid-cluster runs.
+    control_arm (Y) outcomes remain unchanged. Validity (W1..W5 + CAL-2, plus fail-closed
+    B0x donor map whenever B0x is present, or explicitly 'not_applicable' otherwise) checks
+    all arms in the table with hit_set counted in counterfactual W1 over valid-cluster runs.
     """
     hit_set = frozenset(backfill_cap_hit_arm_run_ids)
     all_arms = tuple(
         sorted({str(r["arm"]) for r in outcomes if r.get("arm")} | {treatment_arm, control_arm})
     )
+    require_b0x = "B0x" in all_arms
 
     orig_validity = evaluate_validity_conditions(
         outcomes,
@@ -956,6 +982,7 @@ def evaluate_l2_hypothesis_backfill_worst_case(
         cal2_ok=cal2_ok,
         require_cal2=True,
         b0x_donor_map_ok=b0x_donor_map_ok,
+        require_b0x_donor_map=require_b0x,
         extra_truncated_ids=frozenset(),
     )
     orig_recomp: dict[str, Any] | None = None
@@ -995,6 +1022,7 @@ def evaluate_l2_hypothesis_backfill_worst_case(
         cal2_ok=cal2_ok,
         require_cal2=True,
         b0x_donor_map_ok=b0x_donor_map_ok,
+        require_b0x_donor_map=require_b0x,
         extra_truncated_ids=hit_set,
     )
     cf_recomp: dict[str, Any] | None = None
@@ -1045,6 +1073,7 @@ def run_lc02b_statistics_suite() -> dict[str, Any]:
         w4_ok=True,
         w5_ok=True,
         cal2_ok=True,
+        b0x_donor_map_ok=True,
     )
 
     a3_rows = build_synthetic_l2_outcomes(
