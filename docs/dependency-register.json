@@ -688,6 +688,18 @@
           "default_features": true,
           "features": [],
           "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": "1"
+        },
+        {
+          "alias": "serde_json",
+          "declaration": {
+            "workspace": true
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": "1"
@@ -916,6 +928,18 @@
           },
           "default_features": true,
           "features": [],
+          "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": "3"
+        },
+        {
+          "alias": "tempfile",
+          "declaration": {
+            "workspace": true
+          },
+          "default_features": true,
+          "features": [],
           "kind": "dev",
           "manifest": "crates/evo-bridge/Cargo.toml",
           "target": null,
@@ -1003,6 +1027,25 @@
       "alternative": "Use bounded std threads/channels plus reviewed I/O adapters after a separate behavior audit.",
       "checksum": "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed",
       "consumers": [
+        {
+          "alias": "tokio",
+          "declaration": {
+            "workspace": true
+          },
+          "default_features": true,
+          "features": [
+            "full"
+          ],
+          "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": {
+            "features": [
+              "full"
+            ],
+            "version": "1"
+          }
+        },
         {
           "alias": "tokio",
           "declaration": {
@@ -1465,10 +1508,10 @@
     }
   ],
   "inputs": {
-    "cargo_lock_sha256": "535ba78515c932f0d02e1b2be1e8615830a3115513224f708e273d23213f0e47",
+    "cargo_lock_sha256": "293496500abd018f9cb4c24c90dc3b14eda2086713b87415853a785f427064d6",
     "manifests": {
       "Cargo.toml": "2694682937a02cc7b0a76b7ced7a72bf5dcb1a2a61068e9d12b2dd3b8ec97c70",
-      "apps/rsia-bench/Cargo.toml": "0f0ff9fc6c7f04520412f21621f518e9fe1a2826c076c91a04800e1d35a8124d",
+      "apps/rsia-bench/Cargo.toml": "cdbe6d5a83c9db70671cf446f65779cb400792900aeb9a04415e3bdafe8c4196",
       "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
       "crates/evo-bridge/Cargo.toml": "feb75b357bc0142ee65a982b9e42b47257eebadc4c35a68cd7971fcc0fe6105a",
       "crates/evo-core/Cargo.toml": "8590eff19bfdfb84533c5ba625f6878cbea53658ebcac06f78a6370ca6890dbd",
@@ -1502,6 +1545,18 @@
     },
     {
       "consumers": [
+        {
+          "alias": "evo-core",
+          "declaration": {
+            "path": "../../crates/evo-core"
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
         {
           "alias": "evo-core",
           "declaration": {
@@ -1725,6 +1780,18 @@
           "default_features": true,
           "features": [],
           "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
+        {
+          "alias": "evo-storage",
+          "declaration": {
+            "path": "../../crates/evo-storage"
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": null
@@ -1788,7 +1855,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "e2e4dd99aee8757fdac2261eb31a9ed55572db97fe4f88c2ce4e718307478553",
+  "inventory_sha256": "8da15163f77671ddf50e740ea8af2398e5208da94e70c5fd53da8f60f1c8cf75",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {
