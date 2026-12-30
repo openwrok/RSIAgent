@@ -1259,3 +1259,516 @@ async fn corrupt_db_invalid_occurrence_time_and_collect_all_blockers() {
         );
     }
 }
+
+#[tokio::test]
+async fn db_read_errors_and_invalid_utf8_never_swallow_blockers_or_leak_body() {
+    // 1. Exact review repro: a running management job PLUS a kind='job' row
+    //    whose body passes json_valid() but is invalid UTF-8 must STILL report
+    //    NonTerminalManagementJob AND emit a scan-read-failure hard blocker
+    //    naming the check and table without leaking raw body bytes.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+            .await;
+        fix.insert_object(
+            &mut conn,
+            "ns_a",
+            "job",
+            "j-running",
+            &valid_management_job("j-running", "meta.start", "running"),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO objects(namespace, kind, id, owner, body)
+             VALUES('ns_a', 'job', 'zz', 'admin', CAST(X'7b226964223a227a7a222c2278223a22ff227d' AS TEXT))",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("insert invalid utf8 job body");
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::NonTerminalManagementJob { namespace, job_id, state, .. }
+                if namespace == "ns_a" && job_id == "j-running" && state == "running"
+            )),
+            "running job must not vanish when another job row has invalid UTF-8: {report:?}"
+        );
+        let serialized = serde_json::to_value(&report).expect("serialize report");
+        let blockers = serialized["hard_blockers"].as_array().expect("blockers");
+        assert!(
+            blockers.iter().any(|b| {
+                b["code"] == "scan_read_failed"
+                    && b["table"] == "objects"
+                    && b["check"].as_str().is_some_and(|s| !s.is_empty())
+            }),
+            "invalid UTF-8 body must record scan_read_failed: {serialized}"
+        );
+        let json_text = serialized.to_string();
+        assert!(
+            !json_text.contains("\"x\":"),
+            "scan_read_failed must never include raw body content: {json_text}"
+        );
+    }
+
+    // 2. Invalid UTF-8 in objects.body or idempotency.response in a
+    //    missing-watermark namespace must record scan_read_failed and exclude
+    //    that namespace from level-0 watermark backfill.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        sqlx::query(
+            "INSERT INTO objects(namespace, kind, id, owner, body)
+             VALUES('ns_bad_obj', 'artifact', 'a1', 'admin', CAST(X'7b226964223a226131222c2278223a22ff227d' AS TEXT))",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("insert invalid utf8 artifact");
+        fix.insert_object(
+            &mut conn,
+            "ns_bad_idem",
+            "artifact",
+            "ok1",
+            &json!({"id": "ok1"}),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO idempotency(namespace, actor, operation, request_key, payload_hash, subject_id, response, redacted)
+             VALUES('ns_bad_idem', 'admin', 'op', 'rk1', ?, 's1', CAST(X'7b2278223a22ff227d' AS TEXT), 0)",
+        )
+        .bind("a".repeat(64))
+        .execute(&mut conn)
+        .await
+        .expect("insert invalid utf8 idempotency");
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            !report
+                .namespaces_needing_level0_watermark
+                .iter()
+                .any(|ns| ns == "ns_bad_obj" || ns == "ns_bad_idem"),
+            "unreadable namespaces must not be cleared for level-0 backfill: {report:?}"
+        );
+        let serialized = serde_json::to_value(&report).expect("serialize");
+        let blockers = serialized["hard_blockers"].as_array().expect("blockers");
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b["code"] == "scan_read_failed" && b["table"] == "objects"),
+            "{serialized}"
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b["code"] == "scan_read_failed" && b["table"] == "idempotency"),
+            "{serialized}"
+        );
+    }
+
+    // 3. Invalid UTF-8 in root_budget_calls (open budget execution query) must
+    //    produce scan_read_failed instead of silently returning empty.
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+            .await;
+        fix.insert_budget_root(&mut conn, "scope-utf8", "ns_a")
+            .await;
+        sqlx::query(
+            "INSERT INTO root_budget_calls(
+                billing_scope, call_id, dispatch_group_id, namespace, stage,
+                actual_input_digest, reserved_micros, state, lease_token,
+                lease_epoch, lease_until, dispatch_id, execution_closed, created_at
+             ) VALUES('scope-utf8', CAST(X'63ff' AS TEXT), 'dg-1', 'ns_a', 'search',
+                ?, 100, 'dispatched', 'lt-1', 1, 0, 'd1', 0, ?)",
+        )
+        .bind("0".repeat(64))
+        .bind(FIXED_TS_S)
+        .execute(&mut conn)
+        .await
+        .expect("insert invalid utf8 call_id");
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        let serialized = serde_json::to_value(&report).expect("serialize");
+        let blockers = serialized["hard_blockers"].as_array().expect("blockers");
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b["code"] == "scan_read_failed" && b["table"] == "root_budget_calls"),
+            "root_budget_calls read failure must emit scan_read_failed: {serialized}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_json_parse_failures_and_unknown_job_shapes_are_hard_blockers() {
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+    fix.insert_watermark(&mut conn, "ns_a", 0, &"0".repeat(64))
+        .await;
+
+    // Duplicate-key JSON on a management job (passes SQLite json_valid, fails strict JSON)
+    sqlx::query(
+        "INSERT INTO objects(namespace, kind, id, owner, body)
+         VALUES('ns_a', 'job', 'j-dup', 'admin',
+           '{\"id\":\"j-dup\",\"schema_version\":\"rsia.management_job.v2\",\"operation\":\"meta.start\",\"state\":\"succeeded\",\"state\":\"running\",\"created_at\":1790000000}')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert duplicate-key job");
+
+    // Job row missing schema_version (where parse_management_job_op_and_state previously returned None)
+    sqlx::query(
+        "INSERT INTO objects(namespace, kind, id, owner, body)
+         VALUES('ns_a', 'job', 'j-noschema', 'admin',
+           '{\"id\":\"j-noschema\",\"operation\":\"meta.start\",\"state\":\"running\"}')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert unknown-shape job");
+
+    // Positive control: genuine Phase-1 evo_core::Job validation job must NOT hard-block
+    let legacy_job = evo_core::Job {
+        id: "j-legacy-ok".into(),
+        owner: "agent-a".into(),
+        run_id: "run-1".into(),
+        state: evo_core::JobState::Succeeded,
+        lease_token: None,
+        lease_until: 0,
+        deadline: FIXED_TS_S,
+        attempts: 1,
+        improver_version: "0.2.0".into(),
+        task_snapshot: "snap-1".into(),
+        result_ids: vec![],
+        error_code: None,
+    };
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "job",
+        "j-legacy-ok",
+        &serde_json::to_value(&legacy_job).unwrap(),
+    )
+    .await;
+
+    // Positive control: redacted job in watermarked namespace must NOT hard-block
+    fix.insert_object(
+        &mut conn,
+        "ns_a",
+        "job",
+        "j-redacted-ok",
+        &json!({"id": "j-redacted-ok", "schema_version": "rsia.redacted.v1"}),
+    )
+    .await;
+
+    // Missing-watermark namespace with a duplicate-key job must NOT be cleared for backfill
+    sqlx::query(
+        "INSERT INTO objects(namespace, kind, id, owner, body)
+         VALUES('ns_bad_job', 'job', 'j-mw-dup', 'admin',
+           '{\"id\":\"j-mw-dup\",\"schema_version\":\"rsia.management_job.v2\",\"operation\":\"source.revoke\",\"state\":\"succeeded\",\"state\":\"succeeded\",\"created_at\":1790000000}')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert missing-watermark duplicate-key job");
+
+    fix.close_clean(conn).await;
+
+    let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+    let serialized = serde_json::to_value(&report).expect("serialize");
+    let blockers = serialized["hard_blockers"].as_array().expect("blockers");
+
+    for (ns, id) in [
+        ("ns_a", "j-dup"),
+        ("ns_a", "j-noschema"),
+        ("ns_bad_job", "j-mw-dup"),
+    ] {
+        assert!(
+            blockers.iter().any(|b| {
+                b["code"] == "unparseable_object_record"
+                    && b["namespace"] == ns
+                    && b["kind"] == "job"
+                    && b["id"] == id
+            }),
+            "missing unparseable_object_record for {ns}/job/{id}: {serialized}"
+        );
+    }
+    for ok_id in ["j-legacy-ok", "j-redacted-ok"] {
+        assert!(
+            !blockers.iter().any(|b| b["id"] == ok_id),
+            "valid job {ok_id} must not hard-block: {serialized}"
+        );
+    }
+    assert!(
+        !report
+            .namespaces_needing_level0_watermark
+            .iter()
+            .any(|ns| ns == "ns_bad_job"),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn mutation_guards_cover_audit_prev_actor_ts_failed_migration_admission_fields_and_wal_ro() {
+    // 1. Audit chain previous_hash mismatch with self-consistent digest (:1086)
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        let _d1 = fix
+            .append_valid_audit(&mut conn, "ns_prev", 1, "", "host.register", "e1")
+            .await;
+        let wrong_prev = "e".repeat(64);
+        let payload2 = serde_json::to_string(&json!({
+            "actor": "service-admin",
+            "role": "admin",
+            "operation": "host.register",
+            "entity": "e2",
+            "timestamp": FIXED_TS_S + 1,
+        }))
+        .unwrap();
+        let digest2 = hash(format!("{wrong_prev}\n{payload2}").as_bytes());
+        sqlx::query(
+            "INSERT INTO audit(namespace, seq, payload, previous_hash, digest)
+             VALUES('ns_prev', 2, ?, ?, ?)",
+        )
+        .bind(&payload2)
+        .bind(&wrong_prev)
+        .bind(&digest2)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::MissingWatermarkAuditChainInvalid { namespace, detail }
+                if namespace == "ns_prev" && detail.contains("previous_hash")
+            )),
+            "{report:?}"
+        );
+        assert!(report.namespaces_needing_level0_watermark.is_empty());
+    }
+
+    // 2. Audit payload invalid actor (:1105 branch 1) and negative timestamp (:1105 branch 2)
+    //    both with valid hash chain digests
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        let bad_actor_payload = serde_json::to_string(&json!({
+            "actor": "bad actor!",
+            "role": "admin",
+            "operation": "host.register",
+            "entity": "e1",
+            "timestamp": FIXED_TS_S,
+        }))
+        .unwrap();
+        let bad_actor_digest = hash(format!("\n{bad_actor_payload}").as_bytes());
+        sqlx::query(
+            "INSERT INTO audit(namespace, seq, payload, previous_hash, digest)
+             VALUES('ns_bad_actor', 1, ?, '', ?)",
+        )
+        .bind(&bad_actor_payload)
+        .bind(&bad_actor_digest)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        let neg_ts_payload = serde_json::to_string(&json!({
+            "actor": "service-admin",
+            "role": "admin",
+            "operation": "host.register",
+            "entity": "e2",
+            "timestamp": -1,
+        }))
+        .unwrap();
+        let neg_ts_digest = hash(format!("\n{neg_ts_payload}").as_bytes());
+        sqlx::query(
+            "INSERT INTO audit(namespace, seq, payload, previous_hash, digest)
+             VALUES('ns_neg_ts', 2, ?, '', ?)",
+        )
+        .bind(&neg_ts_payload)
+        .bind(&neg_ts_digest)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        for ns in ["ns_bad_actor", "ns_neg_ts"] {
+            assert!(
+                report.hard_blockers.iter().any(|b| matches!(
+                    b,
+                    UpgradeHardBlocker::MissingWatermarkAuditChainInvalid { namespace, detail }
+                    if namespace == ns && detail.contains("actor or timestamp")
+                )),
+                "missing audit actor/timestamp failure for {ns}: {report:?}"
+            );
+            assert!(
+                !report
+                    .namespaces_needing_level0_watermark
+                    .iter()
+                    .any(|item| item == ns),
+                "{report:?}"
+            );
+        }
+    }
+
+    // 3. Failed migration row (success = 0, :816) with intact versions & checksums
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        sqlx::query("UPDATE _sqlx_migrations SET success = 0 WHERE version = 8")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        fix.close_clean(conn).await;
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::MigrationLedgerMismatch { detail, .. }
+                if detail.contains("failed migrations")
+            )),
+            "{report:?}"
+        );
+    }
+
+    // 4. Restore admission wrong scope (:653) and wrong receipt_sha256 (:659)
+    for (label, scope, sha_override, expected_substr) in [
+        ("bad_scope", "exportable_wrong_scope", None, "scope"),
+        (
+            "bad_receipt_sha256",
+            "local_only_not_for_export",
+            Some("e".repeat(64)),
+            "receipt_sha256",
+        ),
+    ] {
+        let fix = Phase1Fixture::new().await;
+        let receipt = br#"{"schema_version":"rsia.restore_receipt.v2"}"#;
+        let receipt_path = fix.path().join("restore.json");
+        fs::write(&receipt_path, receipt).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let admission = serde_json::to_vec(&json!({
+            "schema_version": "rsia.restore_admission.v1",
+            "receipt_sha256": sha_override.unwrap_or_else(|| hash(receipt)),
+            "anchor_path_local_only": "/tmp/anchor.sqlite3",
+            "verified_facts_digest": "0".repeat(64),
+            "namespaces": [],
+            "admitted_at": FIXED_TS_S,
+            "scope": scope,
+        }))
+        .unwrap();
+        let adm_path = fix.path().join("restore.admission.json");
+        fs::write(&adm_path, admission).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&adm_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = scan_upgrade_directory_at(fix.path(), FIXED_NOW_MS).await;
+        assert!(
+            report.hard_blockers.iter().any(|b| matches!(
+                b,
+                UpgradeHardBlocker::RestoreNotAdmitted { detail }
+                if detail.contains(expected_substr)
+            )),
+            "case={label} report={report:?}"
+        );
+    }
+
+    // 5. read_only(true) (:467): standalone directory with uncheckpointed -wal
+    //    must keep both main db and -wal bytes AND mtimes strictly unchanged.
+    {
+        let src = Phase1Fixture::new().await;
+        let mut conn = src.open_rw().await;
+        sqlx::query("PRAGMA wal_autocheckpoint = 0")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        src.insert_object(
+            &mut conn,
+            "ns_unmerged_wal",
+            "artifact",
+            "wal-row-1",
+            &json!({"id": "wal-row-1", "from": "uncheckpointed-wal"}),
+        )
+        .await;
+        let src_db = src.db_path();
+        let src_wal = src.path().join("rsia.sqlite3-wal");
+        assert!(
+            fs::metadata(&src_wal).expect("src wal").len() > 0,
+            "source fixture must have non-empty -wal"
+        );
+
+        // Copy db + -wal into an isolated directory with NO open writer connection
+        // so that an accidental read-write open would checkpoint and mutate both files.
+        let isolated = TempDir::new().expect("isolated dir");
+        #[cfg(unix)]
+        fs::set_permissions(isolated.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let iso_db = isolated.path().join("rsia.sqlite3");
+        let iso_wal = isolated.path().join("rsia.sqlite3-wal");
+        fs::copy(&src_db, &iso_db).expect("copy db");
+        fs::copy(&src_wal, &iso_wal).expect("copy wal");
+        conn.close().await.unwrap();
+
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&iso_db, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&iso_wal, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let pinned_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&iso_db)
+            .unwrap()
+            .set_modified(pinned_mtime)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&iso_wal)
+            .unwrap()
+            .set_modified(pinned_mtime)
+            .unwrap();
+
+        let db_bytes_before = fs::read(&iso_db).unwrap();
+        let wal_bytes_before = fs::read(&iso_wal).unwrap();
+        let db_mtime_before = fs::metadata(&iso_db).unwrap().modified().unwrap();
+        let wal_mtime_before = fs::metadata(&iso_wal).unwrap().modified().unwrap();
+
+        let report = scan_upgrade_directory_at(isolated.path(), FIXED_NOW_MS).await;
+        assert!(report.hard_blockers.is_empty(), "{report:?}");
+        assert_eq!(
+            report.namespaces_needing_level0_watermark,
+            vec!["ns_unmerged_wal"]
+        );
+
+        assert_eq!(
+            fs::read(&iso_db).unwrap(),
+            db_bytes_before,
+            "main db bytes changed during read-only WAL scan"
+        );
+        assert_eq!(
+            fs::read(&iso_wal).unwrap(),
+            wal_bytes_before,
+            "-wal bytes changed during read-only WAL scan"
+        );
+        assert_eq!(
+            fs::metadata(&iso_db).unwrap().modified().unwrap(),
+            db_mtime_before,
+            "main db mtime changed during read-only WAL scan"
+        );
+        assert_eq!(
+            fs::metadata(&iso_wal).unwrap().modified().unwrap(),
+            wal_mtime_before,
+            "-wal mtime changed during read-only WAL scan"
+        );
+    }
+}
