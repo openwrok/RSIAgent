@@ -38,6 +38,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -1574,6 +1575,7 @@ class TwoArmRunner:
         pre_first_dispatch_check: Callable[[], None] | None = None,
         on_arm_complete: Callable[[dict[str, Any]], bool] | None = None,
         require_bwrap_isolation: bool = False,
+        require_grader_bwrap_isolation: bool | None = None,
         bwrap_path: Path = bwrap_mod.DEFAULT_BWRAP_PATH,
         bwrap_env_record_path: Path | None = None,
         bwrap_forbidden_paths: Sequence[Path] = (),
@@ -1655,7 +1657,11 @@ class TwoArmRunner:
         self.pre_first_dispatch_check = pre_first_dispatch_check
         self.on_arm_complete = on_arm_complete
         self.require_bwrap_isolation = bool(require_bwrap_isolation)
-        self._grader_isolation_enabled = False
+        self._grader_isolation_enabled = (
+            bool(require_bwrap_isolation)
+            if require_grader_bwrap_isolation is None
+            else bool(require_grader_bwrap_isolation)
+        )
         self.bwrap_path = Path(bwrap_path)
         self.bwrap_env_record_path = (
             Path(bwrap_env_record_path) if bwrap_env_record_path is not None else None
@@ -1669,6 +1675,7 @@ class TwoArmRunner:
         )
         self.bwrap_env_record: dict[str, Any] | None = None
         self._first_dispatch_checked = False
+        self._plan_grader_forbidden_paths: tuple[Path, ...] = ()
         _, self.host_config_paths_sha256 = sandbox_mod.load_host_config_paths_from_git(
             self.registration_repo_root,
             self.registration_commit,
@@ -1849,22 +1856,87 @@ class TwoArmRunner:
                         f"{overlap}; resume is not enabled"
                     )
 
+    def _parse_test_command_argv(
+        self, subtask_id: str, test_command: str | Sequence[str]
+    ) -> list[str]:
+        if isinstance(test_command, str):
+            try:
+                argv = shlex.split(test_command)
+            except ValueError as exc:
+                raise PreDispatchCheckError(
+                    f"subtask {subtask_id!r} has invalid test_command syntax: {exc}"
+                ) from exc
+        else:
+            argv = list(test_command)
+        if not argv or not all(type(arg) is str and bool(arg) and "\x00" not in arg for arg in argv):
+            raise PreDispatchCheckError(
+                f"subtask {subtask_id!r} test_command must be a non-empty sequence of non-empty strings"
+            )
+        return argv
+
     def _verify_hidden_paths_disjoint_from_mounts(
         self, plan: Sequence[ArmRunSpec]
     ) -> None:
-        """Refuse run_all if any hidden test or expected answer overlaps any sandbox mount source."""
+        """Preflight grader test_command[0] availability/mounts and refuse hidden-path mount overlaps."""
         mount_sources: list[tuple[str, Path]] = [
             ("eval_root", self.eval_root),
             ("shared_host_config_dir", self.shared_host_config_dir),
             *bwrap_mod.collect_sandbox_ro_mount_sources(
                 self.bwrap_extra_ro_paths,
                 python_executable=None,
+                command_argv=self.bwrap_executor_argv,
             ),
         ]
         if self.bwrap_executor_argv is not None:
             mount_sources.append(("bwrap_executor_argv[0]", Path(self.bwrap_executor_argv[0])))
+
+        seen_cmd0s: set[str] = set()
         for spec_idx, spec in enumerate(plan):
             mount_sources.append((f"plan[{spec_idx}].repo_source", Path(spec.repo_source)))
+            for subtask in spec.subtasks:
+                if subtask.test_command is None:
+                    continue
+                cmd_argv = self._parse_test_command_argv(
+                    subtask.subtask_id, subtask.test_command
+                )
+                cmd0 = cmd_argv[0]
+                if cmd0 in seen_cmd0s:
+                    continue
+                seen_cmd0s.add(cmd0)
+                if grader_mod._is_in_tree_relative_command(cmd0):
+                    # In-tree relative script belongs to submission or hidden tests inside /workspace.
+                    continue
+                if os.path.isabs(cmd0):
+                    resolved_cmd0 = bwrap_mod.resolve_sandbox_executable(cmd0)
+                    if not os.path.isfile(resolved_cmd0):
+                        raise PreDispatchCheckError(
+                            f"subtask {subtask.subtask_id!r} test_command[0] does not exist on host: "
+                            f"{cmd0!r} (resolved={resolved_cmd0!r})"
+                        )
+                    for m_label, mp in bwrap_mod.collect_sandbox_ro_mount_sources(
+                        self.bwrap_extra_ro_paths,
+                        python_executable=None,
+                        command_argv=[cmd0],
+                    ):
+                        mount_sources.append((f"test_command({cmd0}):{m_label}", mp))
+                elif "/" not in cmd0 and cmd0 not in (".", ".."):
+                    found_bare = shutil.which(cmd0, path=bwrap_mod.DEFAULT_PATH_ENV)
+                    if found_bare is None:
+                        raise PreDispatchCheckError(
+                            f"subtask {subtask.subtask_id!r} bare test_command[0] {cmd0!r} not found "
+                            f"in sandbox PATH ({bwrap_mod.DEFAULT_PATH_ENV})"
+                        )
+                    for m_label, mp in bwrap_mod.collect_sandbox_ro_mount_sources(
+                        self.bwrap_extra_ro_paths,
+                        python_executable=None,
+                        command_argv=[cmd0],
+                    ):
+                        mount_sources.append((f"test_command({cmd0}):{m_label}", mp))
+                else:
+                    raise PreDispatchCheckError(
+                        f"subtask {subtask.subtask_id!r} test_command[0] is not a valid absolute, "
+                        f"bare, or in-tree relative command: {cmd0!r}"
+                    )
 
         for spec in plan:
             for subtask in spec.subtasks:
@@ -2012,6 +2084,48 @@ class TwoArmRunner:
                 raise PreDispatchCheckError(str(exc)) from exc
         self._first_dispatch_checked = True
 
+    def _collect_grader_forbidden_paths(
+        self, proxy: Any | None = None
+    ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+        forb: list[Path] = [
+            self.eval_root,
+            self.outcomes_path,
+            self.outcomes_path.parent,
+            self.shared_host_config_dir,
+            self.agent_token_source,
+            *self.bwrap_forbidden_paths,
+            *self._plan_grader_forbidden_paths,
+        ]
+        if self.exposure_ledger is not None:
+            exp_path = getattr(self.exposure_ledger, "path", None)
+            if exp_path is not None:
+                forb.append(Path(exp_path))
+        if proxy is not None:
+            p_cfg = getattr(proxy, "config", None)
+            for attr_holder in (proxy, p_cfg, getattr(p_cfg, "dispatch_gate", None)):
+                if attr_holder is None:
+                    continue
+                for attr_name in ("ledger_path", "wal_path"):
+                    val = getattr(attr_holder, attr_name, None)
+                    if val is not None:
+                        forb.append(Path(val))
+                inner_gate = getattr(attr_holder, "_inner_gate", None)
+                if inner_gate is not None:
+                    icfg = getattr(inner_gate, "config", None)
+                    if icfg is not None:
+                        for attr_name in ("ledger_path", "wal_path"):
+                            val = getattr(icfg, attr_name, None)
+                            if val is not None:
+                                forb.append(Path(val))
+        dedup: list[Path] = []
+        seen: set[Path] = set()
+        for p in forb:
+            if p not in seen:
+                seen.add(p)
+                dedup.append(p)
+        ancestors = (self.eval_root, self.outcomes_path.parent, self.shared_host_config_dir)
+        return tuple(dedup), ancestors
+
     def _grade_subtask(
         self,
         worktree_dir: Path,
@@ -2019,9 +2133,20 @@ class TwoArmRunner:
         *,
         repo_source: Path | str,
         base_commit: str,
+        proxy: Any | None = None,
     ) -> tuple[bool, str]:
         if subtask.test_command is not None:
             outcome: Any = None
+            grader_extra_kwargs: dict[str, Any] = {}
+            if self._grader_isolation_enabled:
+                forb_paths, forb_ancestors = self._collect_grader_forbidden_paths(proxy)
+                grader_extra_kwargs = {
+                    "use_bwrap": True,
+                    "bwrap_path": self.bwrap_path,
+                    "bwrap_extra_ro_paths": self.bwrap_extra_ro_paths,
+                    "bwrap_forbidden_paths": forb_paths,
+                    "bwrap_forbidden_ancestors": forb_ancestors,
+                }
             for grade_try in range(self.max_grader_retries + 1):
                 try:
                     outcome = grader_mod.grade_worktree_copy(
@@ -2032,6 +2157,7 @@ class TwoArmRunner:
                         timeout_secs=subtask.grader_timeout_secs,
                         hidden_test_file=subtask.hidden_test_file,
                         hidden_tests_dir=subtask.hidden_tests_dir,
+                        **grader_extra_kwargs,
                     )
                     break
                 except grader_mod.GraderCleanupError as exc:
@@ -2486,6 +2612,7 @@ class TwoArmRunner:
                             subtask,
                             repo_source=spec.repo_source,
                             base_commit=spec.base_commit,
+                            proxy=proxy,
                         )
                     except _GraderRetriesExhaustedError:
                         invalid_reason = "infra_failure"
@@ -2588,12 +2715,19 @@ class TwoArmRunner:
     def run_all(self, plan: Sequence[ArmRunSpec]) -> dict[str, Any]:
         """Execute scheduled arm runs strictly serially and persist final outcomes."""
         self._verify_hidden_paths_disjoint_from_mounts(plan)
+        plan_hidden: list[Path] = []
+        for sp in plan:
+            for st in sp.subtasks:
+                for p in (st.hidden_test_file, st.hidden_tests_dir, st.expected_answer_path):
+                    if p is not None:
+                        plan_hidden.append(Path(p))
+        self._plan_grader_forbidden_paths = tuple(plan_hidden)
         planned_arm_run_ids = self._preflight_no_resume_and_outcome_keys(plan)
         plan_has_test_command = any(
             subtask.test_command is not None for spec in plan for subtask in spec.subtasks
         )
 
-        if self.require_bwrap_isolation:
+        if self.require_bwrap_isolation or self._grader_isolation_enabled:
             rec = bwrap_mod.self_check_bwrap(self.bwrap_path)
             self.bwrap_env_record = rec.to_dict() if hasattr(rec, "to_dict") else dict(rec)
             if self.bwrap_env_record_path is not None:
