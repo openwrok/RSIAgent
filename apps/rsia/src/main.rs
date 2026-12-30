@@ -183,6 +183,19 @@ enum Command {
         #[arg(long)]
         trusted_revocations_db: Option<PathBuf>,
     },
+    /// Bridge MCP stdio to a running `rsia serve` over loopback HTTP (plan2:MT-05, plan2:MT-06).
+    McpBridge {
+        #[arg(long)]
+        tool: String,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        bank_id: Option<String>,
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+    },
     /// Submit or inspect authenticated management jobs through the HTTP service.
     Manage {
         operation: String,
@@ -310,6 +323,17 @@ async fn async_main(command: Command) -> Result<()> {
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
                 gate.admit()?;
+                // Backfill projection tables before recovering or binding the HTTP port
+                // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
+                let backfill = evo_storage::projection::backfill_projections(service.store())
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                for line in backfill
+                    .log_lines()
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                {
+                    eprintln!("{line}");
+                }
                 // The lock proves the previous process and its executions ended; only
                 // here, before anything dispatches, may its calls be closed as such.
                 // Formal task executions run in the Host process, so those still
@@ -426,6 +450,31 @@ async fn async_main(command: Command) -> Result<()> {
             .await;
             mounted_store.close().await;
             serving?;
+        }
+        Command::McpBridge {
+            tool,
+            endpoint,
+            token_file,
+            bank_id,
+            scopes,
+        } => {
+            let expected_http = evo_http::expected_health_identity();
+            let expected = evo_bridge::bridge::ExpectedHealthIdentity {
+                version: expected_http.version,
+                git_sha: expected_http.git_sha,
+                schema_digests: expected_http.schema_digests,
+            };
+            let config = evo_bridge::bridge::BridgeConfig {
+                tool: Some(tool),
+                endpoint,
+                token_file,
+                bank_id,
+                scopes,
+            };
+            if let Err(error) = evo_bridge::bridge::run_bridge_stdio(&config, &expected).await {
+                eprintln!("{}", error.diagnostic());
+                std::process::exit(error.exit_code());
+            }
         }
         Command::Manage {
             operation,
@@ -770,7 +819,8 @@ mod tests {
                 Command::Manage { .. }
                 | Command::Review { .. }
                 | Command::Findings(_)
-                | Command::McpConfig(_) => panic!("unexpected subcommand"),
+                | Command::McpConfig(_)
+                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(anchor, Some(PathBuf::from("/anchor/rsia.sqlite3")));
             // absent by default
@@ -786,7 +836,8 @@ mod tests {
                 Command::Manage { .. }
                 | Command::Review { .. }
                 | Command::Findings(_)
-                | Command::McpConfig(_) => panic!("unexpected subcommand"),
+                | Command::McpConfig(_)
+                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
             }
         }
         let manage = ["rsia", "manage", "job.status"];
@@ -849,7 +900,8 @@ mod tests {
                 Command::Manage { .. }
                 | Command::Review { .. }
                 | Command::Findings(_)
-                | Command::McpConfig(_) => panic!("unexpected subcommand"),
+                | Command::McpConfig(_)
+                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(data, Path::new("rsia.sqlite3"), "{command}");
             assert_eq!(lock_directory(&data), Path::new("."), "{command}");
@@ -1106,5 +1158,36 @@ mod ag168_complete_binding_tests {
         assert_eq!(GATEWAY_HOST_ACTOR, "reference-host-gateway");
         drop(actual_mcp);
         mcp_service.store().close().await;
+    }
+
+    #[test]
+    fn cli_defines_zero_token_value_arguments() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let mut stack = vec![cmd];
+        while let Some(current) = stack.pop() {
+            for arg in current.get_arguments() {
+                let id = arg.get_id().as_str();
+                if id.contains("token") {
+                    assert!(
+                        id.ends_with("token_file"),
+                        "subcommand `{}` arg `{id}` must accept only a token file path (plan2:MT-08)",
+                        current.get_name()
+                    );
+                }
+                if let Some(long) = arg.get_long()
+                    && long.contains("token")
+                {
+                    assert!(
+                        long.ends_with("token-file"),
+                        "subcommand `{}` flag `--{long}` must accept only a token file path (plan2:MT-08)",
+                        current.get_name()
+                    );
+                }
+            }
+            for sub in current.get_subcommands() {
+                stack.push(sub.clone());
+            }
+        }
     }
 }
