@@ -2725,6 +2725,12 @@ trait ManagementOptimizationBackend: Send + Sync {
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
     ) -> std::sync::Arc<dyn ModelPort>;
+    /// The routed `development_execution` transport for model-backed evaluators.
+    fn development_transport(
+        &self,
+    ) -> Result<Option<std::sync::Arc<crate::routed_transport::RoutedServiceTransport>>> {
+        Ok(None)
+    }
 }
 
 struct ManagementOptimizationBackends<T> {
@@ -2768,6 +2774,13 @@ impl ManagementOptimizationBackend for RoutedOptimizationBackends {
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
     ) -> std::sync::Arc<dyn ModelPort> {
         std::sync::Arc::new(self.router.for_management(claim))
+    }
+    fn development_transport(
+        &self,
+    ) -> Result<Option<std::sync::Arc<crate::routed_transport::RoutedServiceTransport>>> {
+        self.router
+            .development_transport()
+            .map(|transport| transport.cloned())
     }
 }
 
@@ -2861,7 +2874,7 @@ impl ManagementOptimizationRuntime {
     ) -> Result<std::result::Result<crate::development::JobEvaluator, &'static str>> {
         self.backend
             .evaluator_host()
-            .job_evaluator(control_id)
+            .job_evaluator(control_id, self.backend.development_transport())
             .await
     }
 

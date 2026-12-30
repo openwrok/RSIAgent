@@ -273,4 +273,73 @@ async fn http_development_control_register_enforces_role_field_details_and_compl
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body, json!({"error":{"code":"conflict"}}));
+
+    // task_pool on model_projection.v1 is refused with 400 invalid_input (details.field = "task_pool") and zero writes.
+    let before_pool = data_version(&mut watcher).await;
+    let mut pool_req = valid_payload("rk-http-pool", "ctrl-http-pool");
+    pool_req["control"]["evaluator"] = json!("model_projection.v1");
+    pool_req["control"]
+        .as_object_mut()
+        .unwrap()
+        .remove("task_selectors");
+    pool_req["control"]["task_pool"] = json!({
+        "pool_id": "dev-pool-1",
+        "pool_sha256": "4".repeat(64),
+        "tasks": [{"cluster_id": "c1", "subtask_id": "s1"}]
+    });
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/v1/manage/development.control.register",
+        Some(ADMIN_TOKEN),
+        Some(pool_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({"error":{"code":"invalid_input","details":{"field":"task_pool"}}})
+    );
+    assert_eq!(data_version(&mut watcher).await, before_pool);
+
+    // Valid model_projection.v1 control with task_selectors succeeds over HTTP.
+    let mut model_req = valid_payload("rk-http-model-1", "ctrl-http-model-1");
+    model_req["control"]["evaluator"] = json!("model_projection.v1");
+    let (status, accepted) = send(
+        &app,
+        Method::POST,
+        "/v1/manage/development.control.register",
+        Some(ADMIN_TOKEN),
+        Some(model_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let model_job_id = accepted["id"].as_str().unwrap().to_owned();
+
+    let mut model_terminal = None;
+    for _ in 0..200 {
+        let (st, view) = send(
+            &app,
+            Method::GET,
+            &format!("/v1/manage/jobs/{model_job_id}"),
+            Some(ADMIN_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if view["state"] == "succeeded" {
+            model_terminal = Some(view);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let model_terminal = model_terminal.expect("model_projection control job did not succeed");
+    assert_eq!(
+        model_terminal["result"]["result"],
+        json!("development_control_registered")
+    );
+    assert_eq!(
+        model_terminal["result"]["control_id"],
+        json!("ctrl-http-model-1")
+    );
 }

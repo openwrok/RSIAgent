@@ -53,6 +53,7 @@ static WORKSPACE: (Mutex<Option<(ThreadId, usize)>>, Condvar) = (Mutex::new(None
 pub struct WorkspaceTurn(ThreadId);
 
 impl WorkspaceTurn {
+    #[allow(dead_code)]
     pub fn take() -> Self {
         let (holder, free) = &WORKSPACE;
         let me = std::thread::current().id();
@@ -81,11 +82,13 @@ impl Drop for WorkspaceTurn {
 /// The directory of a world, and its turn at the workspace if it takes one.
 pub struct WorldDir {
     _dir: tempfile::TempDir,
+    #[allow(dead_code)]
     turn: Option<WorkspaceTurn>,
 }
 
 impl WorldDir {
     /// Held as long as the world is.
+    #[allow(dead_code)]
     pub fn take_turn(&mut self) {
         self.turn.get_or_insert_with(WorkspaceTurn::take);
     }

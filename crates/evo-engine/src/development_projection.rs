@@ -176,6 +176,54 @@ pub(crate) async fn verify_registered_projection_runner_control(
                     Err(_) => {}
                 }
             }
+            Some(super::model_projection::MODEL_PROJECTION_CONTROL_SCHEMA) => {
+                let Ok(record) = serde_json::from_value::<
+                    super::model_projection::ModelProjectionControlV1,
+                >(payload.clone()) else {
+                    continue;
+                };
+                if record.namespace != ctx.namespace()
+                    || record.runner_digest != runner_contract_digest
+                {
+                    continue;
+                }
+                if super::model_projection::validate_control_envelope(
+                    &artifact_id,
+                    CONTROL_KIND,
+                    payload.clone(),
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let closure = session
+                    .upstream_closure(ctx, &[("artifact", artifact_id.as_str())], 256)
+                    .await?;
+                if closure
+                    .iter()
+                    .any(|node| node.tombstone.is_some() || node.redacted)
+                {
+                    saw_revoked = true;
+                    continue;
+                }
+                let live = if record.source_ids.is_empty() {
+                    Ok(())
+                } else {
+                    let watermark = session
+                        .watermark(ctx)
+                        .await?
+                        .and_then(|(seq, _)| u64::try_from(seq).ok())
+                        .unwrap_or(0);
+                    require_live_sources(session, ctx, &record.source_ids, watermark).await
+                };
+                match live {
+                    Ok(()) => return Ok(record.id),
+                    Err(Error::Forbidden) => {
+                        saw_revoked = true;
+                    }
+                    Err(_) => {}
+                }
+            }
             Some(super::DEVELOPMENT_CONTROL_SCHEMA)
                 if payload["runner_digest"].as_str() == Some(runner_contract_digest) =>
             {
