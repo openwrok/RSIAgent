@@ -622,9 +622,14 @@ def verify_manifest(backup):
             raise IsolationError("manifest/database watermark mismatch")
     return manifest,raw,watermarks
 
-# The restore knows these formats. The revocation cleanup clears their content, so
-# protected_facts does not compare them for equality.
-NOT_PROTECTED_SCHEMAS = ("rsia.management_private_input.v2",)
+# The restore knows these formats. The revocation cleanup clears their content or
+# keeps them outside consumed-accounting comparisons, so protected_facts does not
+# compare them for equality.
+NOT_PROTECTED_SCHEMAS = (
+    "rsia.management_private_input.v2",
+    "rsia.delivery_surface.v1",
+    "rsia.delivery_surface_selection.v1",
+)
 # These formats are restored with the database and are not compared item-by-item against the trusted store.
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
