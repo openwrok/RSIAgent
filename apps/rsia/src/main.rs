@@ -341,6 +341,17 @@ async fn async_main(command: Command) -> Result<()> {
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
                 gate.admit()?;
+                // Backfill projection tables before recovering or binding the HTTP port
+                // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
+                let backfill = evo_storage::projection::backfill_projections(service.store())
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                for line in backfill
+                    .log_lines()
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                {
+                    eprintln!("{line}");
+                }
                 // The lock proves the previous process and its executions ended; only
                 // here, before anything dispatches, may its calls be closed as such.
                 // Formal task executions run in the Host process, so those still
@@ -409,6 +420,27 @@ async fn async_main(command: Command) -> Result<()> {
                 if !auth.is_configured() {
                     eprintln!("authentication is not configured; sensitive routes will return 503");
                 }
+                let prepare_configs = if auth.is_multi_identity() {
+                    let admin = Context::new(&namespace, "service-admin", Role::Admin)?;
+                    register_structural_gateway_surface(
+                        &admin,
+                        service.store(),
+                        StructuralProtocol::Mcp,
+                    )
+                    .await?;
+                    let pairs = auth.agent_host_ingress_pairs();
+                    Some(
+                        evo_http::PrepareConfigTable::build_from_store(
+                            &admin,
+                            service.store(),
+                            &prepare_config.profile_id,
+                            &pairs,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 let listener = tokio::net::TcpListener::bind(bind)
                     .await
                     .with_context(|| format!("failed to bind {bind}"))?;
@@ -416,7 +448,7 @@ async fn async_main(command: Command) -> Result<()> {
                 let health = evo_http::HealthControl::new();
                 axum::serve(
                     listener,
-                    evo_http::router_with_health(
+                    evo_http::router_with_health_and_prepare_configs(
                         HttpState {
                             service,
                             prepare_config,
@@ -424,6 +456,7 @@ async fn async_main(command: Command) -> Result<()> {
                             management,
                         },
                         health.clone(),
+                        prepare_configs,
                     )
                     .into_make_service_with_connect_info::<SocketAddr>(),
                 )
@@ -604,6 +637,45 @@ fn lock_directory(data: &Path) -> PathBuf {
     data_directory(data)
 }
 
+async fn register_structural_gateway_surface(
+    admin: &Context,
+    store: &Store,
+    protocol: StructuralProtocol,
+) -> Result<()> {
+    let original = serde_json::json!({"schema_version":"rsia.host_reviewed_declarations.v1","host":protocol.host_id(),"host_version":"1.0.0","declarations":[{"name":"model","value_type":"string","enum_values":[],"default":{"kind":"value","value":"disabled"}}]});
+    let source = ReviewedHostSourceEnvelopeV1 {
+        schema_version: "rsia.host_source_envelope.v1".into(),
+        source_kind: "reviewed_fixture".into(),
+        source_schema: "rsia.host_reviewed_declarations.v1".into(),
+        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+        original_utf8: serde_json::to_string(&original)?,
+    };
+    let raw_source = serde_json::to_string(&source)?;
+    evo_engine::hosts::register_reviewed_host_surface_json(
+        admin,
+        store,
+        protocol.surface_id(),
+        &raw_source,
+        HostSurfaceRegistrationV2 {
+            adapter_version: "1.0.0".into(),
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "model".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "Structural ToolOnly gateway supplies protocol materials; model execution remains runtime-owned".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+            retired: vec![],
+        },
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn bootstrap(
     data: &Path,
     namespace: &str,
@@ -613,30 +685,7 @@ async fn bootstrap(
     let initialized: Result<(HostService, HostPrepareConfig)> = async {
         let host = Context::new(namespace, GATEWAY_HOST_ACTOR, Role::Host)?;
         let admin = Context::new(namespace, "service-admin", Role::Admin)?;
-        let original = serde_json::json!({"schema_version":"rsia.host_reviewed_declarations.v1","host":protocol.host_id(),"host_version":"1.0.0","declarations":[{"name":"model","value_type":"string","enum_values":[],"default":{"kind":"value","value":"disabled"}}]});
-        let source = ReviewedHostSourceEnvelopeV1 {
-            schema_version: "rsia.host_source_envelope.v1".into(),
-            source_kind: "reviewed_fixture".into(),
-            source_schema: "rsia.host_reviewed_declarations.v1".into(),
-            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
-            original_utf8: serde_json::to_string(&original)?,
-        };
-        let raw_source = serde_json::to_string(&source)?;
-        evo_engine::hosts::register_reviewed_host_surface_json(
-            &admin, &store, protocol.surface_id(), &raw_source,
-            HostSurfaceRegistrationV2 {
-                adapter_version: "1.0.0".into(),
-                classifications: vec![HostSurfaceClassificationV2 {
-                    name: "model".into(), coverage: SurfaceCoverage::RuntimeOwned,
-                    mapped_field: None, consumer: None,
-                    reason: "Structural ToolOnly gateway supplies protocol materials; model execution remains runtime-owned".into(),
-                    renamed_from: None,
-                    test_ref: None,
-                    capability: None,
-                }],
-                retired: vec![],
-            }, None,
-        ).await?;
+        register_structural_gateway_surface(&admin, &store, protocol).await?;
         let prepare_config = HostPrepareConfig {
             profile_id: "default".into(),
             system_snapshot: SystemSnapshot {

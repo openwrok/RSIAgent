@@ -91,7 +91,7 @@ crates/evo-storage/src/lib.rs	const FROZEN_MIGRATIONS: [(&str, &[u8]); 9] = [	FR
 crates/evo-storage/src/lib.rs	include_bytes!("../migrations/0009_memory_substrate.sql"),	0009
 crates/evo-storage/src/lib.rs	include_bytes!("../migrations/0010_model_routing.sql"),	0010
 crates/evo-storage/src/lib.rs	pub const PLAN2_MIGRATIONS_FROZEN: bool = false;	PLAN2_MIGRATIONS_FROZEN
-crates/evo-storage/src/occurrence.rs	assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 37);	37
+crates/evo-storage/src/occurrence.rs	assert_eq!(OCCURRENCE_TIME_COLUMNS.len(), 38);	38
 crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	// 0009 adds exactly its seven indexes on `objects`, and its new tables are empty.	0009
 crates/evo-storage/tests/formal_parent_kind_migration_v42.rs	const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/memory_schema.rs	if PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
@@ -107,6 +107,9 @@ crates/evo-storage/tests/occurrence_register.rs	/// The twelve millisecond colum
 crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	const CURRENT_VERSIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/restore_prefix_upgrade_v42.rs	upgrade_matches_store_open(&[1, 2, 4, 5, 6, 7], &[8, 9, 10]).await;	1, 2, 4, 5, 6, 7
 crates/evo-storage/tests/support/memory_substrate_objects.rs	// The schema objects 0009 and 0010 add, by name. Tests that compare a whole database	0009
+crates/evo-storage/tests/zero_watermark_row.rs	// Verify migrations stayed strictly at Phase-1 (0001..0008, no 0009).	0001..0008
+crates/evo-storage/tests/zero_watermark_row.rs	assert_eq!(versions, vec![1, 2, 4, 5, 6, 7, 8]);	1, 2, 4, 5, 6, 7
+crates/evo-storage/tests/zero_watermark_row.rs	vec![1, 2, 4, 5, 6, 7, 8]	1, 2, 4, 5, 6, 7
 docs/generated-ledger.md	| Pinned migrations (`0001..0010`, no `0003`; `0009` and `0010` are drafts) | `9` |	0001..0010
 docs/generated-ledger.md	| `0001_runtime.sql` | `a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684` |	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 docs/generated-ledger.md	| `0002_revoke_graph.sql` | `1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057` |	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
