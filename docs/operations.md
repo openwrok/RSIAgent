@@ -11,6 +11,11 @@ CI and every working environment use the same versions.
 | Rust | 1.98.1 (pinned in `rust-toolchain.toml`) | `rustc --version` |
 | `gh` | GitHub CLI | `gh --version` |
 
+Tests run with the profile in the root `Cargo.toml` and nothing else: this workspace's own
+crates without optimization, third-party crates with `opt-level = 2`, line tables as the only
+debug information of Rust code. Do not set `CARGO_PROFILE_*` or `RUST_MIN_STACK`: smaller stack
+frames or a larger stack would hide an overflow.
+
 ## Clones carry full history and tags
 
 Every clone used for implementation or verification holds the full history and all tags. Shallow clones are not allowed: ancestry checks do not hold on them.
@@ -59,6 +64,29 @@ While `PLAN2_MIGRATIONS_FROZEN` is `false`, do not use a build of this tree on r
 Every entry point that opens the database moves a phase-1 database to the draft migrations
 `0009` and `0010`, one way: the phase-1 kernel no longer opens it, and a later build
 whose draft has changed refuses it too. Only `rsia serve` warns about this, on stderr.
+
+## Stopping the service
+
+Stop `rsia serve` with SIGTERM or Ctrl-C. It takes no new connections, finishes the
+requests it has begun, and exits with code 0. There is no time limit of its own: a client
+that has sent only part of a request (its headers or its body) and then stays silent keeps
+the process waiting until that client disconnects. Code 0 says that the requests are
+finished, not that every background management job is; the next start takes up what is left.
+Whoever stops the service has to set the limit:
+
+1. Send SIGTERM and wait up to 30 seconds.
+2. If the process is still there, send SIGKILL.
+3. After a SIGKILL, `rsia.sqlite3-wal` still holds the latest data. Do not delete it. Start
+   the service once on the same data directory, with the same version of the program, wait
+   until `GET /v1/health` answers, and stop it normally; the file is then gone. A signal sent
+   before the service answers can end it at once and leave the file there.
+
+Before a copy of the data directory or an upgrade, the last stop must have been a normal
+one: exit code 0, and no `rsia.sqlite3-wal`, or an empty one.
+
+Measured on a development build of this tree, three times: 27 answered writes, a request body
+sent halfway, SIGTERM, 30 seconds, SIGKILL. After a restart all 27 results were there and
+the integrity check passed. Not measured: a kill in the middle of a write, and a power loss.
 
 ## Provider registrations after an upgrade
 
@@ -177,13 +205,26 @@ What an approval does not prove:
 
 ## Polling findings outside a session (`rsia findings`)
 
-`rsia findings` queries `view.findings.list` over the loopback management endpoint using an Observer token file (`0600`, non-symlink), writes `items` as JSON to stdout, and exits `0` when no matching unacknowledged findings exist, `1` when matching unacknowledged `warn`/`critical` findings exist, and `3` when the server is unreachable (plan2:H3-05, plan2:AM-56).
+> **Availability note:** `view.findings.list` is not yet wired on `rsia serve`. Until the server wires `view.findings.list`, running `rsia findings` against a live `rsia serve` receives `400 management_operation_not_wired` and exits with code `2`.
+
+`rsia findings` queries `view.findings.list` over the loopback management endpoint using an Observer token file, writes `items` as JSON to stdout, and returns one of four exit codes (plan2:H3-05, plan2:AM-56):
+
+- `0`: query succeeded and no matching unacknowledged `warn`/`critical` findings exist.
+- `1`: query succeeded and one or more matching unacknowledged `warn`/`critical` findings exist.
+- `2`: invalid arguments, token/state-file/handler configuration or I/O error (including `state_lock_failed` or `state_lock_timeout`), or non-200 / malformed server response (including `400 management_operation_not_wired` while the server view is unwired, or `401`/`403` authentication failures).
+- `3`: server endpoint is unreachable or timed out.
+
+File and concurrency requirements:
+
+- **Observer token file (`--observer-token-file`):** must be a regular file (non-symlink), mode `0600`, and owned by the exact OS user running `rsia findings`.
+- **State file directory (`--state-file`):** the parent directory (for example `/var/lib/rsia`) must already exist and be writable by the polling OS user; if the parent directory is missing or unwritable, `rsia findings` fails with `state_lock_failed` and exits `2`.
+- **Overlapping runs:** schedulers such as `cron` can start a new poll before an earlier invocation finishes (for example while `--on-new` is still running). When `--state-file` is set, the later invocation waits up to 60 seconds for the state lock before failing with `state_lock_timeout` and exiting `2`.
 
 RSIA does not install scheduled tasks and does not send any network traffic outside the local machine. If you want periodic polling or notifications, configure your host scheduler yourself and supply your own `--on-new` handler command.
 
 ### cron (Linux / macOS)
 
-Poll every 15 minutes and invoke a user-supplied notification script only when new findings appear:
+Poll every 15 minutes under the user that owns `/etc/rsia/observer.token` and `/var/lib/rsia`, invoking a user-supplied notification script only when new findings appear:
 
 ```cron
 */15 * * * * /usr/local/bin/rsia findings --endpoint http://127.0.0.1:7788 --observer-token-file /etc/rsia/observer.token --state-file /var/lib/rsia/findings-state.json --on-new /usr/local/bin/notify-findings >/dev/null
@@ -191,7 +232,7 @@ Poll every 15 minutes and invoke a user-supplied notification script only when n
 
 ### launchd (macOS)
 
-Save a user LaunchAgent plist (replace the placeholder paths with your own locations) and load it with `launchctl`:
+Save a user LaunchAgent plist (replace the placeholder paths with locations owned by the polling user, with an existing writable parent directory for `--state-file`) and load it with `launchctl`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -223,7 +264,7 @@ Save a user LaunchAgent plist (replace the placeholder paths with your own locat
 
 ### systemd (Linux)
 
-Pair a oneshot service unit with a timer unit (adjust paths and user to match your deployment):
+Pair a oneshot service unit with a timer unit. Always set `User=` to the dedicated non-root user that owns `/etc/rsia/observer.token` and `/var/lib/rsia`; omitting `User=` runs the service as `root`, which mismatches non-root token ownership:
 
 `rsia-findings.service`:
 
@@ -234,6 +275,7 @@ After=network.target
 
 [Service]
 Type=oneshot
+User=rsia-observer
 ExecStart=/usr/local/bin/rsia findings --endpoint http://127.0.0.1:7788 --observer-token-file /etc/rsia/observer.token --state-file /var/lib/rsia/findings-state.json --on-new /usr/local/bin/notify-findings
 SuccessExitStatus=0 1
 ```
@@ -247,7 +289,6 @@ Description=Run RSIA findings poll every 15 minutes
 [Timer]
 OnBootSec=2m
 OnUnitActiveSec=15m
-Persistent=true
 
 [Install]
 WantedBy=timers.target

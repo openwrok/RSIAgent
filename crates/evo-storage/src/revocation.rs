@@ -425,33 +425,7 @@ impl Session {
         kind: &str,
         id: &str,
     ) -> Result<Option<RevocationFinding>> {
-        identifier(id)?;
-        let row = sqlx::query(
-            "SELECT t.body AS tombstone,
-                    CASE WHEN ?1='memory_record' THEN EXISTS(
-                           SELECT 1 FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
-                            WHERE m.record_id=?3 AND b.namespace=?2 AND m.state='revoked')
-                         ELSE COALESCE(json_extract(o.body,'$.schema_version')=?4,0)
-                    END AS redacted
-             FROM (SELECT 1) LEFT JOIN objects t
-               ON ?1 IN ('run','artifact','memory_record')
-              AND t.namespace=?2 AND t.kind='tombstone' AND t.id=?3
-             LEFT JOIN objects o
-               ON ?1 NOT IN ('run','memory_record') AND o.namespace=?2 AND o.kind=?1 AND o.id=?3",
-        )
-        .bind(kind)
-        .bind(ctx.namespace())
-        .bind(id)
-        .bind(REDACTED_SCHEMA)
-        .fetch_one(&mut *self.tx)
-        .await
-        .map_err(internal)?;
-        Ok(judge(
-            kind.into(),
-            id.into(),
-            row.try_get("tombstone").map_err(internal)?,
-            row.try_get::<i64, _>("redacted").map_err(internal)? != 0,
-        ))
+        revocation_dependency(&mut self.tx, ctx.namespace(), kind, id).await
     }
 
     /// Complete raw closure; intermediate kinds count and cycles/diamonds dedupe.
@@ -463,21 +437,69 @@ impl Session {
         roots: &[(String, String)],
         limit: usize,
     ) -> Result<Option<RevocationFinding>> {
-        self.ensure_revocation_namespace_live(ctx).await?;
-        let mut seeds = Vec::with_capacity(roots.len());
-        for (kind, id) in roots {
-            identifier(id)?;
-            seeds.push((kind.as_str(), id.as_str()));
-        }
-        let nodes = upstream_rows_in_tx(&mut self.tx, ctx.namespace(), &seeds, limit, false)
-            .await?
-            .ok_or_else(|| Error::Conflict(format!(
-                "upstream dependency closure exceeds {limit} nodes; it is refused, not truncated"
-            )))?;
-        Ok(nodes
-            .into_iter()
-            .find_map(|node| judge(node.kind, node.id, node.tombstone, node.redacted)))
+        revocation_upstream_in_tx(&mut self.tx, ctx.namespace(), roots, limit).await
     }
+}
+
+pub(crate) async fn revocation_dependency(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    kind: &str,
+    id: &str,
+) -> Result<Option<RevocationFinding>> {
+    identifier(id)?;
+    let row = sqlx::query(
+        "SELECT t.body AS tombstone,
+                CASE WHEN ?1='memory_record' THEN EXISTS(
+                       SELECT 1 FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
+                        WHERE m.record_id=?3 AND b.namespace=?2 AND m.state='revoked')
+                     ELSE COALESCE(json_extract(o.body,'$.schema_version')=?4,0)
+                END AS redacted
+         FROM (SELECT 1) LEFT JOIN objects t
+           ON ?1 IN ('run','artifact','memory_record')
+          AND t.namespace=?2 AND t.kind='tombstone' AND t.id=?3
+         LEFT JOIN objects o
+           ON ?1 NOT IN ('run','memory_record') AND o.namespace=?2 AND o.kind=?1 AND o.id=?3",
+    )
+    .bind(kind)
+    .bind(namespace)
+    .bind(id)
+    .bind(REDACTED_SCHEMA)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    Ok(judge(
+        kind.into(),
+        id.into(),
+        row.try_get("tombstone").map_err(internal)?,
+        row.try_get::<i64, _>("redacted").map_err(internal)? != 0,
+    ))
+}
+
+pub(crate) async fn revocation_upstream_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    roots: &[(String, String)],
+    limit: usize,
+) -> Result<Option<RevocationFinding>> {
+    if let Some(id) = namespace_collision_in_tx(tx, namespace).await? {
+        return Err(namespace_conflict(namespace, &id));
+    }
+    let mut seeds = Vec::with_capacity(roots.len());
+    for (kind, id) in roots {
+        identifier(id)?;
+        seeds.push((kind.as_str(), id.as_str()));
+    }
+    let nodes = upstream_rows_in_tx(tx, namespace, &seeds, limit, false)
+        .await?
+        .ok_or_else(|| {
+            Error::Conflict(format!(
+                "upstream dependency closure exceeds {limit} nodes; it is refused, not truncated"
+            ))
+        })?;
+    Ok(nodes
+        .into_iter()
+        .find_map(|node| judge(node.kind, node.id, node.tombstone, node.redacted)))
 }
 
 #[cfg(test)]

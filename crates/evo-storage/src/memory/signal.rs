@@ -64,6 +64,26 @@ impl MemorySignal {
         ))
     }
 
+    /// `fix` for a command subject that was already normalized by
+    /// `normalize_command`, avoiding re-normalizing the command on every fix.
+    pub fn fix_sha256_for_subject(
+        normalized_command: &str,
+        error_line: &str,
+    ) -> Result<Option<String>> {
+        if normalized_command.is_empty() {
+            return Ok(None);
+        }
+        let Some(qualifier) = normalize_error_line(error_line) else {
+            return Ok(None);
+        };
+        let signal = Self::new(
+            SignalFamily::Fix,
+            normalized_command.to_owned(),
+            Some(qualifier),
+        );
+        signal.sha256().map(Some)
+    }
+
     /// A change to one file.
     pub fn path(path: &str) -> Option<Self> {
         Some(Self::new(SignalFamily::Path, normalize_path(path)?, None))
@@ -85,6 +105,11 @@ impl MemorySignal {
     pub fn sha256(&self) -> Result<String> {
         canonical_fingerprint(self)
     }
+}
+
+/// Unicode NFKC normalization as a String.
+pub fn nfkc(text: &str) -> String {
+    text.nfkc().collect()
 }
 
 /// NFKC, then case folding, one character at a time on demand. Lowercasing
