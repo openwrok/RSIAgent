@@ -1038,3 +1038,283 @@ fn a_claimed_evaluation_fits_a_two_mebibyte_stack() {
             .unwrap();
     }
 }
+
+/// Fault injected after `stage_step_candidate_in_session` inside the
+/// `TerminalCandidate` transaction must roll back BOTH the stage fact AND the
+/// candidate record, compiler binding, `view_candidate_index` row, and
+/// `job -> candidate` edge. Without the fault, all artifacts land atomically
+/// with no formal principal binding (plan2:D-122, plan2:RV-32).
+#[tokio::test]
+async fn terminal_candidate_staging_fault_rolls_back_atomically_and_clean_commit_stages_all_artifacts()
+ {
+    // Compute the exact job_id / episode_id / step_request expected by
+    // `optimization_live_accounting_in_session` for request_key = "claim-step".
+    let mut job_preimage = Vec::new();
+    for (index, part) in [NS, "admin", "optimization.step", "claim-step"]
+        .iter()
+        .enumerate()
+    {
+        if index > 0 {
+            job_preimage.push(0);
+        }
+        job_preimage.extend_from_slice(part.as_bytes());
+    }
+    let expected_job_id = format!("management-job-{}", &hash(&job_preimage)[..24]);
+    let producer = fingerprint(&(NS, "admin", &expected_job_id)).unwrap();
+    let expected_episode = crate::optimization::management_episode_id(&producer);
+    let step_request = format!("management-opt-{producer}");
+
+    let world = World::in_group(Evaluator::Registered, &expected_episode).await;
+    assert_eq!(world.job.claim.job_id(), expected_job_id);
+    let proposer = Context::new(NS, "optimizer", Role::Worker).unwrap();
+    let base_journal =
+        StoreOptimizationJournal::new(world.store.clone(), proposer.clone(), "optimizer").unwrap();
+    let step_prepared = StageFact {
+        schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+        artifact_id: String::new(),
+        namespace: NS.into(),
+        episode_id: expected_episode.clone(),
+        step: world.request.step,
+        attempt: world.request.attempt,
+        stage: OptimizationJournalStage::Development,
+        kind: StageFactKind::StepPrepared,
+        request_id: step_request.clone(),
+        input_digest: hash(b"claim-step-input"),
+        output_digest: None,
+        dependencies: vec![],
+        payload: serde_json::json!({}),
+    }
+    .seal()
+    .unwrap();
+    world.job.forget_progress(&world.store).await;
+    let managed_journal = base_journal.clone().for_management(world.job.claim.clone());
+    managed_journal.commit(step_prepared).await.unwrap();
+
+    // Commit DevelopmentRequestPrepared + DispatchPrepared under the real
+    // management claim and execute one RegisteredDevelopmentRunner call so the
+    // job ledger holds a balanced, non-empty set of registered calls.
+    let mut session = world.store.session().await.unwrap();
+    let compiled = crate::compiler::verify_current_bundle_in_session(
+        &mut session,
+        &proposer,
+        &world.request.candidate_bundle_digest,
+        &world.request.environment_digest,
+        1,
+    )
+    .await
+    .unwrap();
+    session.commit().await.unwrap();
+    let compiler_use = crate::model::CurrentCompilerInputUse::new(
+        compiled.input.clone(),
+        compiled.binding.clone(),
+    );
+    let mut dev_req = world.request.clone();
+    dev_req.request_id = "claim-atomic-dev".into();
+    dev_req.idempotency_key = "claim-atomic-dev-key".into();
+    for (kind, input_digest) in [
+        (
+            StageFactKind::DevelopmentRequestPrepared,
+            dev_req.manifest.digest.clone(),
+        ),
+        (
+            StageFactKind::DispatchPrepared,
+            fingerprint(&dev_req).unwrap(),
+        ),
+    ] {
+        let mut named = vec![("run", "claim-source"), ("revoke_watermark", "1")];
+        if kind == StageFactKind::DevelopmentRequestPrepared {
+            named.extend([
+                ("bundle", dev_req.parent_bundle_digest.as_str()),
+                ("bundle", dev_req.candidate_bundle_digest.as_str()),
+                ("environment", dev_req.environment_digest.as_str()),
+                ("grader", dev_req.grader_digest.as_str()),
+            ]);
+        }
+        let dependencies = named
+            .into_iter()
+            .map(|(k, id)| StageDependency {
+                kind: k.into(),
+                id: id.into(),
+            })
+            .collect();
+        let prep_fact = StageFact {
+            schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+            artifact_id: String::new(),
+            namespace: NS.into(),
+            episode_id: expected_episode.clone(),
+            step: dev_req.step,
+            attempt: dev_req.attempt,
+            stage: OptimizationJournalStage::Development,
+            kind,
+            request_id: dev_req.request_id.clone(),
+            input_digest,
+            output_digest: None,
+            dependencies,
+            payload: serde_json::to_value(&dev_req).unwrap(),
+        }
+        .seal()
+        .unwrap();
+        managed_journal
+            .commit_source_bound(prep_fact, &compiler_use)
+            .await
+            .unwrap();
+    }
+    world.runner(true).run(dev_req).await.unwrap();
+    let bundle_digest = compiled.bundle.digest.clone();
+    let expected_candidate_id = crate::candidate_id::derive_candidate_id(
+        NS,
+        &world.request.episode_id,
+        u64::from(world.request.step),
+        &bundle_digest,
+    )
+    .unwrap();
+    let expected_binding_id = format!(
+        "compiler-binding-{}",
+        fingerprint(&(&expected_candidate_id, &bundle_digest)).unwrap()
+    );
+    let skill_digest = evo_core::skill_edit::skill_snapshot_digest(&compiled.bundle.skill).unwrap();
+    let candidate_fact = StageFact {
+        schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+        artifact_id: String::new(),
+        namespace: NS.into(),
+        episode_id: world.request.episode_id.clone(),
+        step: world.request.step,
+        attempt: world.request.attempt,
+        stage: OptimizationJournalStage::Development,
+        kind: StageFactKind::TerminalCandidate,
+        request_id: "claim-model".into(),
+        input_digest: hash(b"claim-step-input"),
+        output_digest: None,
+        dependencies: vec![],
+        payload: serde_json::json!({
+            "status": "candidate",
+            "output": compiled.bundle.skill,
+            "patch": evo_core::contract::SkillPatch::default(),
+            "report": evo_core::skill_edit::EditApplyReport {
+                schema_version: evo_core::skill_edit::SKILL_EDIT_SCHEMA.into(),
+                compiler_version: evo_core::skill_edit::SKILL_EDIT_COMPILER_VERSION.into(),
+                namespace: NS.into(),
+                profile_id: compiled.bundle.profile_id.clone(),
+                skill_id: "skill-a".into(),
+                skill_version: "v1".into(),
+                status: evo_core::skill_edit::EditApplyStatus::Applied,
+                input_digest: skill_digest.clone(),
+                output_digest: skill_digest,
+                approved_parent_digest: compiled.bundle.parent_digest.clone(),
+                safe_baseline_digest: compiled.bundle.baseline_digest.clone(),
+                evidence: evo_core::skill_edit::EvidenceClosure {
+                    support: vec![],
+                    counterexamples: vec![],
+                    dependencies: vec![],
+                },
+                changed_bytes: 0,
+                edits: vec![],
+            },
+            "bundle": compiled.bundle,
+            "selection": crate::optimization::DevelopmentSelection {
+                request_id: world.request.request_id.clone(),
+                manifest_digest: world.request.manifest.digest.clone(),
+                parent_bundle_digest: world.request.parent_bundle_digest.clone(),
+                candidate_bundle_digest: bundle_digest.clone(),
+                decision: crate::optimization::DevelopmentSelectionDecision::AcceptCandidate,
+                parent_total_micros: 0,
+                candidate_total_micros: 1_000_000,
+                reason: "improved".into(),
+            },
+        }),
+    }
+    .seal()
+    .unwrap();
+    let staging = crate::optimization::TerminalCandidateStaging {
+        job_id: world.job.claim.job_id().to_owned(),
+        environment_digest: world.request.environment_digest.clone(),
+        revoke_watermark: world.request.revoke_watermark,
+        source_run_ids: vec!["claim-source".into()],
+    };
+
+    let before = written(&world).await;
+    let fault_journal = base_journal
+        .clone()
+        .for_management_with_staging(world.job.claim.clone(), staging.clone())
+        .with_fail_after_terminal_stage();
+    let fault_res = fault_journal.commit(candidate_fact.clone()).await;
+    assert!(
+        matches!(fault_res, Err(Error::Internal)),
+        "expected injected Err(Error::Internal), got {fault_res:?}"
+    );
+    // Every single table (StageFact, candidate, binding, view_candidate_index,
+    // job -> candidate edge, audit) rolled back to before.
+    assert_eq!(written(&world).await, before);
+    let path = world._directory.path().join("claim.sqlite3");
+    let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let proj_after_fault: i64 =
+        evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM view_candidate_index")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(proj_after_fault, 0);
+    let job_edge_after_fault: i64 = evo_storage::sqlx::query_scalar(
+        "SELECT COUNT(*) FROM dependencies WHERE src_kind='job' AND dst_kind='artifact' AND dst_id=?",
+    )
+    .bind(&expected_candidate_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(job_edge_after_fault, 0);
+
+    // Without the fault, StageFact + candidate + binding + projection + job edge commit atomically.
+    let clean_journal = base_journal.for_management_with_staging(world.job.claim.clone(), staging);
+    clean_journal.commit(candidate_fact.clone()).await.unwrap();
+    let mut s = world.store.session().await.unwrap();
+    assert!(
+        s.get::<crate::optimization::StageFact>(&proposer, "artifact", &candidate_fact.artifact_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let stored_cand: crate::release_store::CurrentReleaseCandidateRecord = s
+        .need(&proposer, "artifact", &expected_candidate_id)
+        .await
+        .unwrap();
+    assert_eq!(stored_cand.id, expected_candidate_id);
+    assert_eq!(stored_cand.bundle_digest, bundle_digest);
+    assert!(
+        s.get::<serde_json::Value>(&proposer, "artifact", &expected_binding_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let dependents = s
+        .dependents(&proposer, "artifact", &expected_candidate_id)
+        .await
+        .unwrap();
+    assert!(dependents.contains(&("job".into(), world.job.claim.job_id().to_owned())));
+    // Principal binding was intentionally skipped on step terminal staging.
+    let principal_id = format!(
+        "principal-action-{}",
+        fingerprint(&("artifact", &expected_candidate_id, "worker")).unwrap()
+    );
+    assert!(
+        s.get::<serde_json::Value>(&proposer, "artifact", &principal_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    s.commit().await.unwrap();
+    let row: (String, Option<String>, Option<String>, String) = evo_storage::sqlx::query_as(
+        "SELECT state, report_id, report_digest, bundle_digest
+         FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+    )
+    .bind(NS)
+    .bind(&expected_candidate_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "pending");
+    assert_eq!(row.1, None);
+    assert_eq!(row.2, None);
+    assert_eq!(row.3, bundle_digest);
+    pool.close().await;
+}

@@ -3097,6 +3097,10 @@ pub(crate) enum ManagementOptimizationCallSource<'a> {
 }
 
 impl ManagementOptimizationClaim {
+    pub(crate) fn job_id(&self) -> &str {
+        &self.job.id
+    }
+
     pub(crate) async fn admit_new(&self, session: &mut Session) -> Result<ManagementJobV2> {
         self.caller.require(&[Role::Admin])?;
         let current =

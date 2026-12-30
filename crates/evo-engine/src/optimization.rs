@@ -1061,11 +1061,24 @@ pub trait OptimizationJournal: Send + Sync {
 }
 
 #[derive(Clone)]
+pub(crate) struct TerminalCandidateStaging {
+    pub(crate) job_id: String,
+    pub(crate) environment_digest: String,
+    pub(crate) revoke_watermark: u64,
+    /// Union of `source_selection.run_ids` and `step_control.in_use_source_ids`
+    /// frozen before terminal staging (never recomputed along edges at terminal).
+    pub(crate) source_run_ids: Vec<String>,
+}
+
+#[derive(Clone)]
 pub struct StoreOptimizationJournal {
     store: Store,
     context: Context,
     owner: String,
     management: Option<std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>>,
+    terminal_staging: Option<TerminalCandidateStaging>,
+    #[cfg(test)]
+    fail_after_terminal_stage: bool,
 }
 
 pub use crate::development::VerifiedDevelopmentTaskOutcome;
@@ -1587,14 +1600,34 @@ impl StoreOptimizationJournal {
             context,
             owner,
             management: None,
+            terminal_staging: None,
+            #[cfg(test)]
+            fail_after_terminal_stage: false,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_management(
         mut self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
     ) -> Self {
         self.management = Some(claim);
+        self
+    }
+
+    pub(crate) fn for_management_with_staging(
+        mut self,
+        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        staging: TerminalCandidateStaging,
+    ) -> Self {
+        self.management = Some(claim);
+        self.terminal_staging = Some(staging);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fail_after_terminal_stage(mut self) -> Self {
+        self.fail_after_terminal_stage = true;
         self
     }
 
@@ -2226,14 +2259,6 @@ impl StoreOptimizationJournal {
                         .await?
                 }
             }
-            if fact.kind == StageFactKind::TerminalCandidate {
-                match crate::boxed(|| claim.check_candidate_ledger(&mut session)).await? {
-                    crate::dispatch::CandidateLedger::Equal => {}
-                    // Nothing stages a candidate yet, so withholding one writes
-                    // no record here.
-                    crate::dispatch::CandidateLedger::DoNotStage => {}
-                }
-            }
         }
         if session
             .cached::<StageFact, _>(&self.context, "optimization.stage", &key, &fact)
@@ -2304,8 +2329,83 @@ impl StoreOptimizationJournal {
                 &fact.artifact_id,
             )
             .await?;
+        // Check the job's ledger AFTER persisting `fact` into `objects` so
+        // `optimization_live_accounting_in_session` can read the registered
+        // `TerminalCandidate` stage reference in the same uncommitted
+        // transaction, then stage the candidate atomically before commit
+        // (plan2:D-122, plan2:H2-11).
+        if fact.kind == StageFactKind::TerminalCandidate
+            && let Some(claim) = &self.management
+        {
+            match crate::boxed(|| claim.check_candidate_ledger(&mut session)).await? {
+                crate::dispatch::CandidateLedger::Equal => {
+                    if let Some(staging) = &self.terminal_staging {
+                        crate::boxed(|| {
+                            stage_terminal_candidate_in_session(
+                                &mut session,
+                                &self.context,
+                                &fact,
+                                staging,
+                            )
+                        })
+                        .await?;
+                        #[cfg(test)]
+                        if self.fail_after_terminal_stage {
+                            return Err(Error::Internal);
+                        }
+                    }
+                }
+                crate::dispatch::CandidateLedger::DoNotStage => {}
+            }
+        }
         session.commit().await
     }
+}
+
+async fn stage_terminal_candidate_in_session(
+    session: &mut Session,
+    context: &Context,
+    fact: &StageFact,
+    staging: &TerminalCandidateStaging,
+) -> Result<()> {
+    let OptimizationStepOutcome::CurrentCandidate { bundle, .. } =
+        decode_current_outcome(fact.payload.clone())?
+    else {
+        return Err(Error::Conflict(
+            "terminal candidate fact does not contain a current candidate".into(),
+        ));
+    };
+    let candidate_id = crate::candidate_id::derive_candidate_id(
+        &fact.namespace,
+        &fact.episode_id,
+        u64::from(fact.step),
+        &bundle.digest,
+    )?;
+    let mut sources = Vec::with_capacity(staging.source_run_ids.len());
+    for run_id in &staging.source_run_ids {
+        let authority = crate::evidence::load_stored_source(session, context, run_id).await?;
+        sources.push(crate::release_store::TypedSourceRef {
+            kind: "run".into(),
+            id: run_id.clone(),
+            content_digest: authority.trace.source_digest,
+        });
+    }
+    let request = crate::release_store::CurrentStageBundleRequest {
+        candidate_id,
+        bundle: *bundle,
+        environment_digest: staging.environment_digest.clone(),
+        proposer_actor: context.actor().into(),
+        sources,
+        revoke_watermark: staging.revoke_watermark,
+    };
+    crate::release_store::ReleaseStore::stage_step_candidate_in_session(
+        context,
+        session,
+        &staging.job_id,
+        request,
+    )
+    .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -3145,12 +3245,23 @@ impl ManagementOptimizationRuntime {
         };
         let model = self.backend.model(claim.clone(), step_registration);
         let runner = evaluator.runner.for_management(claim.clone());
+        let mut source_run_ids: BTreeSet<String> =
+            inputs.source_selection.run_ids.iter().cloned().collect();
+        if let Some(step) = &evaluator.control.step_control {
+            source_run_ids.extend(step.in_use_source_ids.iter().cloned());
+        }
+        let staging = TerminalCandidateStaging {
+            job_id: claim.job_id().to_owned(),
+            environment_digest: inputs.development_request.environment_digest.clone(),
+            revoke_watermark: inputs.model_context.revoke_watermark,
+            source_run_ids: source_run_ids.into_iter().collect(),
+        };
         let journal = StoreOptimizationJournal::new(
             store.clone(),
             self.journal_context.clone(),
             self.journal_context.actor(),
         )?
-        .for_management(claim.clone());
+        .for_management_with_staging(claim.clone(), staging);
         let outcome = run_optimization_step_with_stage_models(
             Some(model.as_ref()),
             Some(&runner),

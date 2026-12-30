@@ -3,6 +3,7 @@ pub const DEFAULT_WORKER_CONCURRENCY: usize = 1;
 
 mod bounded_chat;
 pub mod broker;
+pub mod candidate_id;
 pub mod capacity;
 pub mod closed_loop;
 pub mod compiler;
