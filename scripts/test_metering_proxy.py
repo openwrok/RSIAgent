@@ -681,7 +681,7 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
         pilot_cap_in: int = 3_000_000,
         pilot_cap_out: int = 80_000,
         margin_bytes: int = 4_096,
-        max_request_body_bytes: int = 16 * 1024 * 1024,
+        max_request_body_bytes: int | None = None,
         max_response_body_bytes: int = 32 * 1024 * 1024,
         dispatch_gate: Any = None,
         expected_model_version: str = "example-model-v1",
@@ -712,7 +712,11 @@ class LoopbackMeteringProxyTests(unittest.TestCase):
             pilot_cap_in=pilot_cap_in,
             pilot_cap_out=pilot_cap_out,
             margin_bytes=margin_bytes,
-            max_request_body_bytes=max_request_body_bytes,
+            max_request_body_bytes=(
+                self.mp.MAX_REQUEST_BODY_BYTES
+                if max_request_body_bytes is None
+                else max_request_body_bytes
+            ),
             max_response_body_bytes=max_response_body_bytes,
             **kwargs,
         )
@@ -3398,6 +3402,82 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
         self.assertEqual(join_calls, 2)
         self.assertIsNone(p_jn._thread)
         self.assertEqual(unreg_join, 1)
+
+    def test_declared_output_cap_and_two_mib_default_rejected_pre_gate(self) -> None:
+        """Declared output cap > profile_max_output_tokens (400) and >2 MiB body (413) reject pre-gate."""
+        self.assertEqual(self.mp.MAX_REQUEST_BODY_BYTES, 2 * 1024 * 1024)
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+        gate = _SpyGate(budget_line="B-01")
+        cfg = self.mp.MeteringProxyConfig(
+            model_endpoint=f"{up.base_url}/v1/messages",
+            network_allowlist=(f"127.0.0.1:{up.port}",),
+            prices=self.prices,
+            profile_max_output_tokens=2_000,
+            bound_context=_arm_context(self.mp),
+            dispatch_gate=gate,
+            expected_model_version=self.reg_model,
+            allowed_request_body_keys=_TEST_BODY_KEYS,
+            allowed_request_headers=_TEST_REQ_HEADERS,
+        )
+        proxy = self.mp.MeteringProxyServer(cfg)
+        proxy.start()
+        self.addCleanup(proxy.close)
+
+        def _post_raw(raw: bytes) -> tuple[int, bytes]:
+            conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/messages",
+                    body=raw,
+                    headers={"Host": f"127.0.0.1:{up.port}", "Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+            payload = {"model": self.reg_model, "max_tokens": 100, key: 2_001}
+            st, body = _post_raw(json.dumps(payload).encode("utf-8"))
+            self.assertEqual(st, 400, f"{key} should return 400")
+            self.assertEqual(json.loads(body.decode("utf-8"))["error"], "declared_output_exceeds_profile")
+
+        conn413 = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+        try:
+            conn413.putrequest("POST", "/v1/messages")
+            conn413.putheader("Host", f"127.0.0.1:{up.port}")
+            conn413.putheader("Content-Type", "application/json")
+            conn413.putheader("Content-Length", str(2 * 1024 * 1024 + 1))
+            conn413.endheaders()
+            r413 = conn413.getresponse()
+            body_413 = r413.read()
+            self.assertEqual(r413.status, 413)
+            self.assertEqual(json.loads(body_413.decode("utf-8"))["error"], "payload_too_large")
+        finally:
+            conn413.close()
+
+        # Zero gate calls, zero gate_refusals, zero upstream requests so far!
+        self.assertEqual(gate.before_calls, [])
+        self.assertEqual(proxy.dispatch_stop_status()["gate_refusals"], [])
+        self.assertEqual(len(up.requests), 0)
+
+        # Exact-boundary normal requests (declared == 2000 AND exact 2 MiB body) succeed!
+        prefix = (
+            f'{{"model":"{self.reg_model}","max_tokens":2000,"messages":[{{"role":"user","content":"'
+        ).encode("utf-8")
+        suffix = b'"}]}'
+        exact_2mib = prefix + (b"y" * (2 * 1024 * 1024 - len(prefix) - len(suffix))) + suffix
+        self.assertEqual(len(exact_2mib), 2 * 1024 * 1024)
+        st_ok, _ = _post_raw(exact_2mib)
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(len(gate.before_calls), 1)
+        self.assertEqual(len(up.requests), 1)
 
 
 if __name__ == "__main__":

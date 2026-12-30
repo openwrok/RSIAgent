@@ -41,7 +41,7 @@ DEFAULT_CANARY_PROBE_OUT_TOKENS = 2_000  # plan2:D-105, plan2:D-121
 DEFAULT_WALL_CLOCK_LIMIT_MS = 3_600_000  # plan2:RV-104 (provisional 60 min)
 DEFAULT_PILOT_INPUT_TOKEN_CAP = 3_000_000  # plan2:P0-6
 DEFAULT_PILOT_OUTPUT_TOKEN_CAP = 80_000  # plan2:P0-6
-MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB (initial value)
 MAX_RESPONSE_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
 CLIENT_SOCKET_TIMEOUT_SECS = 30.0
 
@@ -2523,6 +2523,21 @@ class MeteringProxyServer:
                         handler,
                         400,
                         {"error": "invalid_request_body", "detail": str(exc)},
+                        close_conn=True,
+                    )
+                    return
+                if (
+                    declared_max_out is not None
+                    and declared_max_out > self.config.profile_max_output_tokens
+                ):
+                    self._write_json(
+                        handler,
+                        400,
+                        {
+                            "error": "declared_output_exceeds_profile",
+                            "declared_max_output_tokens": declared_max_out,
+                            "profile_max_output_tokens": self.config.profile_max_output_tokens,
+                        },
                         close_conn=True,
                     )
                     return

@@ -1324,21 +1324,10 @@ def run_canary_checkpoint(
 
             post_stop_st = _read_proxy_stop_status(proxy, cu_id)
             post_stopped, _, post_reason = _classify_stop_status(post_stop_st)
-            if post_stopped:
-                return {
-                    "checkpoint_id": checkpoint_id,
-                    "status": "budget_stopped",
-                    "completed": False,
-                    "stopped_reason": post_reason or "budget_stopped",
-                    "total_runs": len(outcomes),
-                    "passed_runs": passed_runs,
-                    "model_mismatch_count": model_mismatch_count,
-                    "outcomes": outcomes,
-                }
 
             usage = resp_obj.get("usage") if isinstance(resp_obj, Mapping) else None
             in_tok = usage.get("input_tokens") if isinstance(usage, Mapping) else None
-            if type(in_tok) is int and in_tok > CANARY_MAX_INPUT_TOKENS:
+            if not post_stopped and type(in_tok) is int and in_tok > CANARY_MAX_INPUT_TOKENS:
                 return {
                     "checkpoint_id": checkpoint_id,
                     "status": CANARY_OVERSIZE_CODE,
@@ -1370,6 +1359,18 @@ def run_canary_checkpoint(
                     "passed": bool(model_ok and answer_ok),
                 }
             )
+
+            if post_stopped:
+                return {
+                    "checkpoint_id": checkpoint_id,
+                    "status": "budget_stopped",
+                    "completed": False,
+                    "stopped_reason": post_reason or "budget_stopped",
+                    "total_runs": len(outcomes),
+                    "passed_runs": passed_runs,
+                    "model_mismatch_count": model_mismatch_count,
+                    "outcomes": outcomes,
+                }
 
     return {
         "checkpoint_id": checkpoint_id,
@@ -1855,10 +1856,11 @@ class TwoArmRunner:
         mount_sources: list[tuple[str, Path]] = [
             ("eval_root", self.eval_root),
             ("shared_host_config_dir", self.shared_host_config_dir),
-            ("system_usr", Path("/usr")),
+            *bwrap_mod.collect_sandbox_ro_mount_sources(
+                self.bwrap_extra_ro_paths,
+                python_executable=None,
+            ),
         ]
-        for idx, ro_p in enumerate(self.bwrap_extra_ro_paths):
-            mount_sources.append((f"bwrap_extra_ro_paths[{idx}]", Path(ro_p)))
         if self.bwrap_executor_argv is not None:
             mount_sources.append(("bwrap_executor_argv[0]", Path(self.bwrap_executor_argv[0])))
         for spec_idx, spec in enumerate(plan):
@@ -2411,11 +2413,6 @@ class TwoArmRunner:
                             cumulative_exec_ms += max(0, int(elapsed))
                             invalid_reason = "model_mismatch"
                             break
-                        if isinstance(exec_exc, ProxyHardStopSignal):
-                            # Hint only: authoritative classification came from proxy.dispatch_stop_status above.
-                            elapsed = (time.monotonic_ns() - t0) // 1_000_000
-                            cumulative_exec_ms += max(0, int(elapsed))
-                            break
                         raise exec_exc
 
                     assert exec_res is not None
@@ -2542,8 +2539,13 @@ class TwoArmRunner:
         elif truncation_reason != "none":
             y_val = 0
         else:
+            if len(subtask_results) != len(spec.subtasks) or not subtask_results:
+                raise RunnerError(
+                    f"arm run {arm_run_id!r} completed without truncation or invalid_reason "
+                    f"but graded {len(subtask_results)} of {len(spec.subtasks)} planned subtasks"
+                )
             # Primary outcome y = 1 iff final (3rd) subtask passed (plan2:D-32).
-            y_val = 1 if (subtask_results and subtask_results[-1]["passed"]) else 0
+            y_val = 1 if subtask_results[-1]["passed"] else 0
 
         row = self._build_outcome_row(
             spec,
