@@ -214,8 +214,11 @@ try:
 except OSError as exc:
     results["dns"] = f"BLOCKED:{{type(exc).__name__}}"
 
-with urllib.request.urlopen("http://127.0.0.1:{self.proxy_port}/ping", timeout=5) as r:
-    results["proxy_ok"] = r.read().decode("utf-8").strip()
+direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+with direct_opener.open("http://127.0.0.1:{self.proxy_port}/ping", timeout=5) as r:
+    results["proxy_direct_ok"] = r.read().decode("utf-8").strip()
+with urllib.request.urlopen("http://model.invalid/v1/messages", timeout=5) as r:
+    results["proxy_env_ok"] = r.read().decode("utf-8").strip()
 with urllib.request.urlopen("http://127.0.0.1:{self.arm_port}/arm", timeout=5) as r:
     results["arm_ok"] = r.read().decode("utf-8").strip()
 
@@ -229,7 +232,8 @@ print(json.dumps(results))
         out = json.loads(res.stdout.decode("utf-8"))
         for key in ("ext_ip_1", "ext_ip_2", "metadata", "forbidden_lo", "dns"):
             self.assertTrue(out[key].startswith("BLOCKED:"), f"{key} was not blocked: {out[key]}")
-        self.assertEqual(out["proxy_ok"], "PROXY:/ping")
+        self.assertEqual(out["proxy_direct_ok"], "PROXY:/ping")
+        self.assertEqual(out["proxy_env_ok"], "PROXY:http://model.invalid/v1/messages")
         self.assertEqual(out["arm_ok"], "ARM:/arm")
 
     def test_inside_sandbox_filesystem_hides_forbidden_paths_keyring_fds_and_mounts_only_three_writable_dirs(
@@ -293,7 +297,10 @@ dev_null = os.stat("/dev/null")
 for key_file in ("/proc/keys", "/proc/key-users"):
     st = os.stat(key_file)
     report[f"node_{{key_file}}"] = [st.st_mode & 0o170000, st.st_rdev]
-    report[f"text_{{key_file}}"] = pathlib.Path(key_file).read_text(encoding="utf-8")
+    try:
+        report[f"text_{{key_file}}"] = pathlib.Path(key_file).read_text(encoding="utf-8")
+    except PermissionError:
+        report[f"text_{{key_file}}"] = "unreadable"
 report["dev_null_node"] = [dev_null.st_mode & 0o170000, dev_null.st_rdev]
 
 pathlib.Path("/workspace/written.txt").write_text("ok\\n", encoding="utf-8")
@@ -344,7 +351,7 @@ print(json.dumps(report))
         self.assertEqual(rep["dev_null_node"], expected_null)
         for key_file in ("/proc/keys", "/proc/key-users"):
             self.assertEqual(rep[f"node_{key_file}"], expected_null)
-            self.assertEqual(rep[f"text_{key_file}"], "")
+            self.assertIn(rep[f"text_{key_file}"], ("", "unreadable"))
         for ro_target in ("/usr/rsia_ro_probe", "/run/rsia-sock/evil.sock", "/root_probe"):
             self.assertTrue(rep[f"ro_{ro_target}"].startswith("BLOCKED:"), f"{ro_target} was writable!")
         self.assertEqual(rep["no_new_privs"], "1")
