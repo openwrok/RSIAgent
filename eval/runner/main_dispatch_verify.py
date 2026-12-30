@@ -93,6 +93,27 @@ dispatch_ledger = _load_sibling("rsia_dispatch_ledger", "dispatch_ledger.py")
 metering_proxy = _load_sibling("rsia_metering_proxy", "metering_proxy.py")
 
 
+def _dispatch_ledger_classes(attr_name: str) -> tuple[type, ...]:
+    """Return all loaded classes named attr_name from sibling dispatch_ledger.py."""
+    target = (Path(__file__).resolve().parent / "dispatch_ledger.py").resolve()
+    classes: list[type] = []
+    base_cls = getattr(dispatch_ledger, attr_name, None)
+    if isinstance(base_cls, type):
+        classes.append(base_cls)
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, attr_name, None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    return tuple(classes)
+
+
 class MainDispatchVerifyError(Exception):
     """Base error refusing dispatch before any paid call."""
 
@@ -479,7 +500,7 @@ def targets_from_ledger_config(
     Validates canonical paths, zero symlinks, and complete 1..k-1 prior sequence
     coverage so callers cannot omit a prior directory or substitute non-canonical paths.
     """
-    if not isinstance(config, dispatch_ledger.HardStopConfig):
+    if not isinstance(config, _dispatch_ledger_classes("HardStopConfig")):
         raise ValueError("config must be a dispatch_ledger.HardStopConfig instance")
     if not isinstance(repo_root, Path) or not repo_root.is_absolute():
         raise ValueError(f"repo_root must be an absolute Path: {repo_root!r}")
@@ -489,7 +510,7 @@ def targets_from_ledger_config(
     expected_prior_seqs = set(range(1, config.authorization_seq))
     seen_prior_seqs: set[int] = set()
     for spec in config.prior_authorizations:
-        if not isinstance(spec, dispatch_ledger.PriorAuthorizationSpec):
+        if not isinstance(spec, _dispatch_ledger_classes("PriorAuthorizationSpec")):
             raise ValueError("prior_authorizations entries must be PriorAuthorizationSpec")
         if spec.authorization_seq in seen_prior_seqs:
             raise ValueError(f"duplicate prior authorization_seq {spec.authorization_seq}")
@@ -913,7 +934,7 @@ class GuardedDispatchGate:
         repo_root: Path,
         expected_main_commit: str,
     ) -> None:
-        if not isinstance(inner_gate, dispatch_ledger.HardStopDispatchLedger):
+        if not isinstance(inner_gate, _dispatch_ledger_classes("HardStopDispatchLedger")):
             raise TypeError(
                 "inner_gate must be a dispatch_ledger.HardStopDispatchLedger instance"
             )
@@ -972,7 +993,7 @@ class GuardedDispatchGate:
                 )
             try:
                 inner._verify_pinned_locked(inner._pinned_dispatches, "dispatches.jsonl")
-            except dispatch_ledger.LedgerError as exc:
+            except _dispatch_ledger_classes("LedgerError") as exc:
                 raise MainDispatchMismatchError(
                     f"inner ledger pinned dispatches.jsonl changed on disk: {exc}"
                 ) from exc

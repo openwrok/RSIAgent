@@ -1511,6 +1511,37 @@ def _is_loopback_ip_literal(host: str) -> bool:
         return False
 
 
+def _guarded_dispatch_gate_classes() -> tuple[type, ...]:
+    """Return all loaded GuardedDispatchGate classes originating from sibling main_dispatch_verify.py."""
+    target = (Path(__file__).resolve().parent / "main_dispatch_verify.py").resolve()
+    classes: list[type] = []
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "GuardedDispatchGate", None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    if not classes:
+        spec = importlib.util.spec_from_file_location("rsia_main_dispatch_verify", target)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+            try:
+                sys.modules["rsia_main_dispatch_verify"] = mod
+                spec.loader.exec_module(mod)
+            finally:
+                sys.dont_write_bytecode = prev
+            cls = getattr(mod, "GuardedDispatchGate", None)
+            if isinstance(cls, type):
+                classes.append(cls)
+    return tuple(classes)
+
+
 def _parse_host_header(raw_host: str, *, default_port: int) -> tuple[str, int]:
     cleaned = raw_host.strip().lower()
     if not cleaned or "/" in cleaned or "@" in cleaned or " " in cleaned:
@@ -1635,10 +1666,16 @@ class MeteringProxyServer:
         self._model_scheme, self._model_host, self._model_port, self._model_path = (
             _parse_http_url(config.model_endpoint)
         )
-        if self._model_scheme == "http" and not _is_loopback_ip_literal(self._model_host):
-            raise ValueError(
-                "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
-            )
+        if not _is_loopback_ip_literal(self._model_host):
+            if self._model_scheme == "http":
+                raise ValueError(
+                    "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
+                )
+            gate_classes = _guarded_dispatch_gate_classes()
+            if not gate_classes or not isinstance(config.dispatch_gate, gate_classes):
+                raise ValueError(
+                    "non-loopback model_endpoint requires dispatch_gate to be a GuardedDispatchGate"
+                )
         self._allow_hosts, self._allow_host_ports = _normalize_allowlist(
             config.network_allowlist
         )

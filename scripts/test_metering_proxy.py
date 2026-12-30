@@ -547,21 +547,75 @@ class CredentialAndBindGuardTests(unittest.TestCase):
                     allowed_request_headers=_TEST_REQ_HEADERS,
                 )
             )
-        # Non-loopback https:// model_endpoint is allowed to construct.
-        https_proxy = self.mp.MeteringProxyServer(
-            self.mp.MeteringProxyConfig(
-                model_endpoint="https://api.example.invalid/v1/messages",
-                network_allowlist=("api.example.invalid",),
-                prices=prices,
-                profile_max_output_tokens=32_000,
-                bound_context=ctx,
-                dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
-                expected_model_version="example-model-v1",
-                allowed_request_body_keys=_TEST_BODY_KEYS,
-                allowed_request_headers=_TEST_REQ_HEADERS,
+        # Non-loopback https:// model_endpoint MUST refuse unguarded dispatch_gate...
+        with self.assertRaisesRegex(ValueError, "GuardedDispatchGate"):
+            self.mp.MeteringProxyServer(
+                self.mp.MeteringProxyConfig(
+                    model_endpoint="https://api.example.invalid/v1/messages",
+                    network_allowlist=("api.example.invalid",),
+                    prices=prices,
+                    profile_max_output_tokens=32_000,
+                    bound_context=ctx,
+                    dispatch_gate=_SpyGate(budget_line=ctx.budget_line),
+                    expected_model_version="example-model-v1",
+                    allowed_request_body_keys=_TEST_BODY_KEYS,
+                    allowed_request_headers=_TEST_REQ_HEADERS,
+                )
             )
-        )
-        self.assertEqual(https_proxy.bound_context, ctx)
+        # ...and is allowed to construct when wrapped in GuardedDispatchGate.
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            dl_path = ROOT / "eval" / "runner" / "dispatch_ledger.py"
+            mdv_path = ROOT / "eval" / "runner" / "main_dispatch_verify.py"
+            dl_spec = importlib.util.spec_from_file_location("rsia_dispatch_ledger", dl_path)
+            assert dl_spec is not None and dl_spec.loader is not None
+            dl_mod = sys.modules.get("rsia_dispatch_ledger")
+            if dl_mod is None:
+                dl_mod = importlib.util.module_from_spec(dl_spec)
+                sys.modules["rsia_dispatch_ledger"] = dl_mod
+                dl_spec.loader.exec_module(dl_mod)
+            mdv_spec = importlib.util.spec_from_file_location("rsia_main_dispatch_verify", mdv_path)
+            assert mdv_spec is not None and mdv_spec.loader is not None
+            mdv_mod = sys.modules.get("rsia_main_dispatch_verify")
+            if mdv_mod is None:
+                mdv_mod = importlib.util.module_from_spec(mdv_spec)
+                sys.modules["rsia_main_dispatch_verify"] = mdv_mod
+                mdv_spec.loader.exec_module(mdv_mod)
+            ledger_dir = tmp_path / "reports" / "gate0" / ctx.registration_id
+            ledger = dl_mod.HardStopDispatchLedger.initialize_new(
+                dl_mod.HardStopConfig(
+                    budget_line=ctx.budget_line,
+                    registration_id=ctx.registration_id,
+                    authorization_seq=1,
+                    limit_total_usd_micros=1_000_000,
+                    part_limits_usd_micros={"main": 1_000_000},
+                    dispatches_path=ledger_dir / "dispatches.jsonl",
+                    inflight_log_path=ledger_dir / "inflight.jsonl",
+                    ledger_root=tmp_path,
+                )
+            )
+            try:
+                guarded = mdv_mod.GuardedDispatchGate(
+                    ledger,
+                    repo_root=tmp_path,
+                    expected_main_commit="a" * 40,
+                )
+                https_proxy = self.mp.MeteringProxyServer(
+                    self.mp.MeteringProxyConfig(
+                        model_endpoint="https://api.example.invalid/v1/messages",
+                        network_allowlist=("api.example.invalid",),
+                        prices=prices,
+                        profile_max_output_tokens=32_000,
+                        bound_context=ctx,
+                        dispatch_gate=guarded,
+                        expected_model_version="example-model-v1",
+                        allowed_request_body_keys=_TEST_BODY_KEYS,
+                        allowed_request_headers=_TEST_REQ_HEADERS,
+                    )
+                )
+                self.assertEqual(https_proxy.bound_context, ctx)
+            finally:
+                ledger.close()
 
         # BoundDispatchContext validation: missing part, missing c_cap, bad kind, unhashable budget_line.
         with self.assertRaises(ValueError):
