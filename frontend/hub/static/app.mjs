@@ -5,16 +5,14 @@
 export const PAGES = Object.freeze([
   { view: 'view.candidates.pending', title: 'Pending candidates', fields: [] },
   { view: 'view.candidates.list', title: 'Candidates', fields: ['state'] },
-  { view: 'view.candidate.diff', title: 'Candidate diff', fields: ['candidate_id'], required: ['candidate_id'], unfixed: true },
+  { view: 'view.candidate.diff', title: 'Candidate diff', fields: ['candidate_id'], required: ['candidate_id'] },
   { view: 'view.releases.chain', title: 'Release chain', fields: ['profile_id'], required: ['profile_id'] },
   { view: 'view.reports.list', title: 'Reports', fields: ['kind'] },
   { view: 'view.skills.list', title: 'Skills', fields: ['profile_id'], required: ['profile_id'] },
-  { view: 'view.skills.search', title: 'Skill search', fields: ['profile_id', 'query'], required: ['profile_id', 'query'], unfixed: true },
-  { view: 'view.jobs.list', title: 'Jobs', fields: ['state', 'operation'], unfixed: true },
+  { view: 'view.skills.search', title: 'Skill search', fields: ['profile_id', 'query'], required: ['profile_id', 'query'] },
+  { view: 'view.jobs.list', title: 'Jobs', fields: ['state', 'operation'] },
   { view: 'view.budget.summary', title: 'Budgets', fields: ['billing_scope'] },
 ]);
-
-const UNFIXED_NOTE = 'Some field names of this view are not fixed yet; fields are shown as the server names them.';
 
 // Characters that a page or a terminal does not show as they are.
 const UNSEEN = /[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
@@ -231,7 +229,7 @@ export function start({ document, fetch }) {
       else tab.removeAttribute('aria-current');
     }
     byId('title').textContent = page.title;
-    byId('note').textContent = page.unfixed ? UNFIXED_NOTE : '';
+    byId('note').textContent = '';
     for (const id of ['summary', 'items', 'pager']) byId(id).replaceChildren();
     status('');
 

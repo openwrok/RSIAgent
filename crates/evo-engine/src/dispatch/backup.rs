@@ -128,9 +128,7 @@ pub(super) async fn execute(
     let receipt = async {
         let mut current = begin_management_step(ctx, &mut session, claimed, control).await?;
         current.backup = Some(preparing.progress());
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.backup.preparing", &current.id)
             .await?;
@@ -175,9 +173,7 @@ pub(super) async fn execute(
     let receipt = async {
         let mut current = begin_management_step(ctx, &mut session, claimed, control).await?;
         current.backup = Some(progress.clone());
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.backup.prepared", &current.id)
             .await
@@ -218,9 +214,7 @@ pub(super) async fn execute(
     apply_completed_outcome(&mut current, &completed)?;
     // Any failure after rename leaves Prepared or Published provenance and the
     // real destination for the observed-exit reader; it never deletes output.
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.backup.published", &current.id)
         .await?;
@@ -337,9 +331,7 @@ pub(super) async fn finish_observed(
         }
     }
     let state = current.state;
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.backup.finish", &current.id)
         .await?;
@@ -577,6 +569,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(terminal, ManagementJobState::Failed);
+        let actual = load_job_record(&fixture.admin, &fixture.store, &claimed.id)
+            .await
+            .unwrap();
+        assert!(
+            actual
+                .finished_at()
+                .is_some_and(|ts| ts >= claimed.created_at),
+            "backup finish_observed Failed must record finished_at"
+        );
         assert!(!fixture.root.join("backups/actual").exists());
         assert_eq!(
             std::fs::read_dir(fixture.root.join("backups"))
@@ -621,6 +622,12 @@ mod tests {
         let actual = load_job_record(&fixture.admin, &fixture.store, &claimed.id)
             .await
             .unwrap();
+        assert!(
+            actual
+                .finished_at()
+                .is_some_and(|ts| ts >= claimed.created_at),
+            "backup finish_observed Blocked (pre-publish) must record finished_at"
+        );
         assert_eq!(actual.error_code(), Some(UNVERIFIED));
         assert!(actual.result().is_none());
         assert_eq!(
@@ -656,6 +663,12 @@ mod tests {
         let actual = load_job_record(&fixture.admin, &fixture.store, &claimed.id)
             .await
             .unwrap();
+        assert!(
+            actual
+                .finished_at()
+                .is_some_and(|ts| ts >= claimed.created_at),
+            "backup finish_observed Blocked (post-publish) must record finished_at"
+        );
         assert!(
             matches!(actual.result(), Some(ManagementResultV2::Backup(ManagementBackupResultV2::BackupCreated {
             relative_name, manifest_sha256, durability: BackupDurability::Unverified,
@@ -699,6 +712,12 @@ mod tests {
         let actual = load_job_record(&fixture.admin, &fixture.store, &claimed.id)
             .await
             .unwrap();
+        assert!(
+            actual
+                .finished_at()
+                .is_some_and(|ts| ts >= claimed.created_at),
+            "backup finish_observed Blocked (unknown proof) must record finished_at"
+        );
         assert_eq!(actual.error_code(), Some(UNVERIFIED));
         assert!(
             matches!(actual.result(), Some(ManagementResultV2::Backup(ManagementBackupResultV2::BackupCreated {
