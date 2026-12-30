@@ -3990,19 +3990,20 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     };
     let m_diag = send_case(&client, &mock.base_url, &diag_spec).await;
     let r_diag = send_case(&client, &real.base_url, &diag_spec).await;
-    // Host-submitted diagnosis is rejected with 400 invalid_input on BOTH mock and real serve.
     assert_eq!(m_diag.status, 400, "mock must reject host diagnosis");
     assert_eq!(m_diag.error_code.as_deref(), Some("invalid_input"));
-    assert_eq!(r_diag.status, 400, "real must reject host diagnosis");
-    assert_eq!(r_diag.error_code.as_deref(), Some("invalid_input"));
     errors
         .validate_error("POST /v1/host/trace", m_diag.status, &m_diag.body, &schemas)
         .unwrap();
-    errors
-        .validate_error("POST /v1/host/trace", r_diag.status, &r_diag.body, &schemas)
-        .unwrap();
+    assert_eq!(
+        r_diag.status, 400,
+        "real server must reject diagnosis on /v1/host/trace ({})",
+        r_diag.body
+    );
+    assert_eq!(r_diag.error_code.as_deref(), Some("invalid_input"));
+    assert_eq!(r_diag.body, m_diag.body);
 
-    // Blank excerpt matching record.body: 400 invalid_input on BOTH mock and real serve.
+    // Blank excerpt matching record.body: exact parity 400 invalid_input.
     let trace_blank =
         make_trace_authority_json("trace-diff-blank", "fam-diff", b"   ", None, Value::Null, 1);
     let blank_spec = CaseSpec {
@@ -4020,8 +4021,6 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     let r_blank = send_case(&client, &real.base_url, &blank_spec).await;
     assert_eq!(m_blank.status, 400);
     assert_eq!(m_blank.error_code.as_deref(), Some("invalid_input"));
-    assert_eq!(r_blank.status, 400);
-    assert_eq!(r_blank.error_code.as_deref(), Some("invalid_input"));
     errors
         .validate_error(
             "POST /v1/host/trace",
@@ -4030,17 +4029,16 @@ async fn known_divergences_pin_current_real_serve_gaps() {
             &schemas,
         )
         .unwrap();
-    errors
-        .validate_error(
-            "POST /v1/host/trace",
-            r_blank.status,
-            &r_blank.body,
-            &schemas,
-        )
-        .unwrap();
+    assert_eq!(
+        r_blank.status, 400,
+        "real server must reject blank excerpt ({})",
+        r_blank.body
+    );
+    assert_eq!(r_blank.error_code.as_deref(), Some("invalid_input"));
+    assert_eq!(r_blank.body, m_blank.body);
 
     // Oversized excerpt (16,385 bytes, under 64 KiB total HTTP body):
-    // BOTH mock and real check request_constraints before existing_validate -> 400 invalid_input.
+    // both mock and real enforce 16 KiB excerpt limit before existing_validate -> 400 invalid_input.
     let huge_excerpt = "a".repeat(16 * 1024 + 1);
     let trace_oversized_excerpt = make_trace_authority_json(
         "trace-diff-oversized-excerpt",
@@ -4070,8 +4068,6 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     let r_over_ex = send_case(&client, &real.base_url, &over_ex_spec).await;
     assert_eq!(m_over_ex.status, 400);
     assert_eq!(m_over_ex.error_code.as_deref(), Some("invalid_input"));
-    assert_eq!(r_over_ex.status, 400);
-    assert_eq!(r_over_ex.error_code.as_deref(), Some("invalid_input"));
     errors
         .validate_error(
             "POST /v1/host/trace",
@@ -4080,16 +4076,15 @@ async fn known_divergences_pin_current_real_serve_gaps() {
             &schemas,
         )
         .unwrap();
-    errors
-        .validate_error(
-            "POST /v1/host/trace",
-            r_over_ex.status,
-            &r_over_ex.body,
-            &schemas,
-        )
-        .unwrap();
+    assert_eq!(
+        r_over_ex.status, 400,
+        "real server must enforce 16 KiB excerpt limit before existing_validate ({})",
+        r_over_ex.body
+    );
+    assert_eq!(r_over_ex.error_code.as_deref(), Some("invalid_input"));
+    assert_eq!(r_over_ex.body, m_over_ex.body);
 
-    // Capture-family echo tag in excerpt: 400 invalid_input on BOTH mock and real serve.
+    // Capture-family echo tag in excerpt: exact parity 400 invalid_input.
     let trace_echo = make_trace_authority_json(
         "trace-diff-echo",
         "rsia-capture-sessions",
@@ -4113,13 +4108,15 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     let r_echo = send_case(&client, &real.base_url, &echo_spec).await;
     assert_eq!(m_echo.status, 400);
     assert_eq!(m_echo.error_code.as_deref(), Some("invalid_input"));
-    assert_eq!(r_echo.status, 400);
+    assert_eq!(
+        r_echo.status, 400,
+        "real server must reject capture echo tags ({})",
+        r_echo.body
+    );
     assert_eq!(r_echo.error_code.as_deref(), Some("invalid_input"));
-    errors
-        .validate_error("POST /v1/host/trace", r_echo.status, &r_echo.body, &schemas)
-        .unwrap();
+    assert_eq!(r_echo.body, m_echo.body);
 
-    // NUL byte in excerpt: 400 invalid_input on BOTH mock and real serve (plan2:AM-57).
+    // NUL byte in excerpt: exact parity 400 invalid_input (plan2:AM-57).
     let trace_nul = make_trace_authority_json(
         "trace-diff-nul",
         "fam-diff",
@@ -4143,11 +4140,13 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     let r_nul = send_case(&client, &real.base_url, &nul_spec).await;
     assert_eq!(m_nul.status, 400);
     assert_eq!(m_nul.error_code.as_deref(), Some("invalid_input"));
-    assert_eq!(r_nul.status, 400);
+    assert_eq!(
+        r_nul.status, 400,
+        "real server must reject NUL excerpt ({})",
+        r_nul.body
+    );
     assert_eq!(r_nul.error_code.as_deref(), Some("invalid_input"));
-    errors
-        .validate_error("POST /v1/host/trace", r_nul.status, &r_nul.body, &schemas)
-        .unwrap();
+    assert_eq!(r_nul.body, m_nul.body);
 
     // >64 KiB body on POST /v1/host/trace: mock 413 JSON, real 413 plain text.
     let m_trace_over = send_case(

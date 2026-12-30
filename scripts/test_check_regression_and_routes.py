@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -274,29 +277,43 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
             self.assertNotEqual(res.model_proxy_hits, [])
             self.assertNotEqual(res.errors, [])
 
+        # Missing bridge server.rs or missing frontend/hub/bff.mjs must fail closed.
+        for missing_rel in ("crates/evo-bridge/src/bridge/server.rs", "frontend/hub/bff.mjs"):
+            with self.subTest(missing=missing_rel):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt19_repo(Path(tmp))
+                    (repo / missing_rel).unlink()
+                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    self.assertTrue(any(missing_rel in e for e in res.errors), res.errors)
+
     def test_mt17_registered_host_path_exceptions_are_per_file_bounded_and_never_exempt_training_terms(self):
         checker = self._import_checker()
-        self.assertEqual(checker.EXPECTED_HOST_PATH_EXCEPTION_COUNT, 1)
+        self.assertEqual(checker.EXPECTED_HOST_PATH_EXCEPTION_COUNT, 2)
         self.assertEqual(len(checker.HOST_PATH_SCAN_EXCEPTIONS), checker.EXPECTED_HOST_PATH_EXCEPTION_COUNT)
-        sole = checker.HOST_PATH_SCAN_EXCEPTIONS[0]
-        self.assertEqual(sole.path, "scripts/test_runner_sandbox.py")
-        self.assertTrue(sole.reason.strip())
-        self.assertIsNotNone(checker.HOST_PATH_EXCEPTION_PATH_RE.fullmatch(sole.path))
-        self.assertTrue((ROOT / sole.path).is_file())
+        registered_paths = tuple(e.path for e in checker.HOST_PATH_SCAN_EXCEPTIONS)
+        self.assertEqual(
+            registered_paths,
+            ("scripts/test_runner_sandbox.py", "scripts/test_two_arm_runner.py"),
+        )
+        for entry in checker.HOST_PATH_SCAN_EXCEPTIONS:
+            self.assertTrue(entry.reason.strip())
+            self.assertIsNotNone(checker.HOST_PATH_EXCEPTION_PATH_RE.fullmatch(entry.path))
+            self.assertTrue((ROOT / entry.path).is_file())
 
         dot_mcp = _make_term(".", "mcp", ".json")
         dot_codex = _make_term(".", "co", "dex/")
         train_term = _make_term("fine", "_", "tun")
 
-        # 1) Registered sandbox test file may hold host-config path fixture strings.
+        # 1) Registered sandbox test files may hold host-config path fixture strings.
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._minimal_mt17_repo(Path(tmp))
             scripts_dir = repo / "scripts"
             scripts_dir.mkdir(parents=True, exist_ok=True)
-            (scripts_dir / "test_runner_sandbox.py").write_text(
-                f'FIXTURES = ("{dot_mcp}", "{dot_codex}")\n',
-                encoding="utf-8",
-            )
+            for rel_path in registered_paths:
+                (repo / rel_path).write_text(
+                    f'FIXTURES = ("{dot_mcp}", "{dot_codex}")\n',
+                    encoding="utf-8",
+                )
             ok = checker.check_mt17_regression_scan(repo)
             self.assertEqual(ok.hits, [], ok.hits)
             self.assertEqual(ok.errors, [], ok.errors)
@@ -311,19 +328,21 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
             self.assertEqual(unreg.hits[0].path, "scripts/test_unregistered.py")
             self.assertNotEqual(unreg.errors, [])
 
-        # 3) Registered host-path exception NEVER exempts training substrings from vendor-path-denylist.txt.
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self._minimal_mt17_repo(Path(tmp))
-            scripts_dir = repo / "scripts"
-            scripts_dir.mkdir(parents=True, exist_ok=True)
-            (scripts_dir / "test_runner_sandbox.py").write_text(
-                f'BAD = "{train_term}"\n',
-                encoding="utf-8",
-            )
-            bad_train = checker.check_mt17_regression_scan(repo)
-            self.assertEqual(len(bad_train.hits), 1, bad_train.hits)
-            self.assertEqual(bad_train.hits[0].source, "vendor-path-denylist.txt")
-            self.assertNotEqual(bad_train.errors, [])
+        # 3) Registered host-path exceptions NEVER exempt training substrings from vendor-path-denylist.txt.
+        for rel_path in registered_paths:
+            with self.subTest(training_in=rel_path):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt17_repo(Path(tmp))
+                    scripts_dir = repo / "scripts"
+                    scripts_dir.mkdir(parents=True, exist_ok=True)
+                    (repo / rel_path).write_text(
+                        f'BAD = "{train_term}"\n',
+                        encoding="utf-8",
+                    )
+                    bad_train = checker.check_mt17_regression_scan(repo)
+                    self.assertEqual(len(bad_train.hits), 1, bad_train.hits)
+                    self.assertEqual(bad_train.hits[0].source, "vendor-path-denylist.txt")
+                    self.assertNotEqual(bad_train.errors, [])
 
         # 4) Exceptions outside scripts/test_*.py MUST be rejected even when count matches.
         for bad_path in (
@@ -340,6 +359,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                         host_path_exceptions=(
                             checker.HostPathScanException(path=bad_path, reason="invalid scope"),
                         ),
+                        expected_exception_count=1,
                     )
                     self.assertTrue(any("scripts/test_" in e for e in res.errors), res.errors)
 
@@ -354,6 +374,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 host_path_exceptions=(
                     checker.HostPathScanException(path="scripts/test_runner_sandbox.py", reason="   "),
                 ),
+                expected_exception_count=1,
             )
             self.assertTrue(any("reason" in e.lower() for e in blank_reason.errors), blank_reason.errors)
 

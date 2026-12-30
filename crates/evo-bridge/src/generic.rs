@@ -483,11 +483,14 @@ pub fn materialize_vector_stdin(
                 .and_then(Value::as_str)
                 .ok_or(GenericContractError::InvalidVectorGenerator("suffix_utf8"))?
                 .replace("${WORKSPACE}", &ws_escaped);
-            let total_bytes = generator
+            let total_bytes_u64 = generator
                 .get("total_bytes")
                 .and_then(Value::as_u64)
-                .ok_or(GenericContractError::InvalidVectorGenerator("total_bytes"))?
-                as usize;
+                .ok_or(GenericContractError::InvalidVectorGenerator("total_bytes"))?;
+            let total_bytes = usize::try_from(total_bytes_u64)
+                .ok()
+                .filter(|&n| n <= 16 * 1024 * 1024)
+                .ok_or(GenericContractError::InvalidVectorGenerator("total_bytes"))?;
             let fill_hex = generator
                 .get("fill_byte_hex")
                 .and_then(Value::as_str)

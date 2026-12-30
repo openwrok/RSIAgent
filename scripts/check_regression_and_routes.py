@@ -29,13 +29,20 @@ class HostPathScanException:
 
 # Per-file registered exceptions for host-config-paths.txt matches only (plan2:MT-17).
 # Never loosens directory/extension scan rules and never exempts vendor-path-denylist.txt.
-EXPECTED_HOST_PATH_EXCEPTION_COUNT = 1
+EXPECTED_HOST_PATH_EXCEPTION_COUNT = 2
 HOST_PATH_SCAN_EXCEPTIONS: tuple[HostPathScanException, ...] = (
     HostPathScanException(
         path="scripts/test_runner_sandbox.py",
         reason=(
             "Unit test fixture strings verifying that eval/runner/sandbox.py moves listed "
             "host-configuration paths out of evaluation worktrees rather than reading host config."
+        ),
+    ),
+    HostPathScanException(
+        path="scripts/test_two_arm_runner.py",
+        reason=(
+            "Unit test fixture strings verifying that two-arm runner sandbox enforcement moves "
+            "listed host-configuration paths out of worktrees and rejects reappearance."
         ),
     ),
 )
@@ -403,13 +410,15 @@ def _check_bridge_tools(repo_root: Path, res: Mt19Result) -> None:
         )
 
     bridge_server = repo_root / "crates/evo-bridge/src/bridge/server.rs"
-    if bridge_server.is_file():
-        bcode = _strip_rust_comments_and_tests(bridge_server.read_text(encoding="utf-8"))
-        if "v1_model_tools" not in bcode:
-            res.errors.append("evo-bridge server.rs must consume evo_mcp_schema::v1_model_tools")
-        for pat in MODEL_PROXY_PATTERNS:
-            if pat in bcode:
-                res.model_proxy_hits.append(f"crates/evo-bridge/src/bridge/server.rs:{pat}")
+    if not bridge_server.is_file():
+        res.errors.append("missing crates/evo-bridge/src/bridge/server.rs")
+        return
+    bcode = _strip_rust_comments_and_tests(bridge_server.read_text(encoding="utf-8"))
+    if "v1_model_tools" not in bcode:
+        res.errors.append("evo-bridge server.rs must consume evo_mcp_schema::v1_model_tools")
+    for pat in MODEL_PROXY_PATTERNS:
+        if pat in bcode:
+            res.model_proxy_hits.append(f"crates/evo-bridge/src/bridge/server.rs:{pat}")
 
 
 def _extract_balanced_brace_body(source: str, open_brace_idx: int) -> str:
@@ -441,6 +450,7 @@ def _extract_balanced_brace_body(source: str, open_brace_idx: int) -> str:
 def _check_bff_routes(repo_root: Path, res: Mt19Result) -> None:
     bff_path = repo_root / "frontend/hub/bff.mjs"
     if not bff_path.is_file():
+        res.errors.append("missing frontend/hub/bff.mjs")
         return
     text = bff_path.read_text(encoding="utf-8")
     for pat in MODEL_PROXY_PATTERNS:

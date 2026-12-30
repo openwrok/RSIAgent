@@ -679,4 +679,38 @@ impl ReachabilityState {
             item2_ok,
         )
     }
+
+    /// Evaluates live `ApprovalPresence` against the current clock using
+    /// `PRESENCE_VERIFIED_PLATFORMS` and condition 2 from this startup-loaded
+    /// reachability state so `GET /v2/health` and `host_surface.register`
+    /// share one authoritative source (plan2:AM-34, plan2:D-49, plan2:H2-10,
+    /// plan2:MT-11).
+    #[must_use]
+    pub fn evaluate_approval_presence(
+        &self,
+        identity_host_classes: &BTreeSet<String>,
+    ) -> evo_engine::host_certification::ApprovalPresence {
+        let (_, item2_ok) = self.evaluate(identity_host_classes);
+        let prevented =
+            evaluate_self_approval_prevented(false, item2_ok, false, current_supported_platform());
+        evo_engine::host_certification::approval_presence_from_health(prevented)
+    }
+
+    /// Evaluates live `ApprovalPresence` combining caller-supplied
+    /// non-reachability controls with live condition-2 reachability freshness
+    /// from this `ReachabilityState` (plan2:AM-34, plan2:D-49, plan2:H2-10,
+    /// plan2:MT-11).
+    #[must_use]
+    pub fn evaluate_approval_presence_with_controls(
+        &self,
+        identity_host_classes: &BTreeSet<String>,
+        admin_digest_only: bool,
+        startup_selfcheck_passed: bool,
+        platform_verified: bool,
+    ) -> evo_engine::host_certification::ApprovalPresence {
+        let (_, item2_ok) = self.evaluate(identity_host_classes);
+        let prevented =
+            admin_digest_only && item2_ok && startup_selfcheck_passed && platform_verified;
+        evo_engine::host_certification::approval_presence_from_health(prevented)
+    }
 }
