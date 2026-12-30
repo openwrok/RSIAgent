@@ -375,3 +375,102 @@ async fn source_selection_grant_enforces_http_status_codes_watermark_and_zero_wr
     assert_eq!(body, json!({"error": {"code": "already_exists"}}));
     assert_eq!(data_version(&mut watcher).await, after_corrupt_v);
 }
+
+#[tokio::test]
+async fn http_untrusted_run_returns_400_not_403_and_deleted_watermark_replay_returns_409() {
+    let (_dir, path, store, app) = setup().await;
+    let host = Context::new(NS, "gateway-host", Role::Host).unwrap();
+    store_run(&store, &host, "run_vec_1", None).await;
+
+    // Seed a structurally valid StoredTraceAuthority whose origin/attestation
+    // are untrusted so `load_stored_source` returns `Error::Forbidden`. Over
+    // HTTP, `optimization.source_selection.grant` must map that to 400
+    // `invalid_input` (never 403 `forbidden`) with zero writes.
+    let untrusted_body = b"structurally valid untrusted run body".to_vec();
+    let untrusted_excerpt = String::from_utf8(untrusted_body.clone()).unwrap();
+    let untrusted_end = untrusted_body.len();
+    let untrusted = StoredTraceAuthority {
+        schema_version: "rsia.optimization.source.v1".into(),
+        record: StoredRunRecord {
+            id: "run_untrusted".into(),
+            body: untrusted_body.clone(),
+            parent_family: "fam-http".into(),
+            task_origin: TaskOrigin::ImportedHistory,
+            execution_attestation: ExecutionAttestation::UnverifiedImport,
+            purpose: Purpose::Development,
+        },
+        trace: OptimizationTrace {
+            run_id: "run_untrusted".into(),
+            parent_family: "fam-http".into(),
+            source_digest: hash(&untrusted_body),
+            purpose: Purpose::Development,
+            outcome: TraceOutcome::Success,
+            diagnosis: None,
+            excerpt: untrusted_excerpt,
+            seed: 1,
+        },
+        excerpt_start: 0,
+        excerpt_end: untrusted_end,
+    };
+    {
+        let mut session = store.session().await.unwrap();
+        session
+            .put(&host, "run", "run_untrusted", host.actor(), &untrusted)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let (mut watcher, before_untrusted_v) = watch(&path).await;
+    let (status, body) = post_grant(
+        &app,
+        ADMIN_TOKEN,
+        json!({
+            "request_key": "http-untrusted-run",
+            "selection": {
+                "roots": [],
+                "run_ids": ["run_untrusted"],
+                "purpose": "development",
+                "allow_model_excerpts": true
+            }
+        }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": {"code": "invalid_input"}}));
+    assert_eq!(data_version(&mut watcher).await, before_untrusted_v);
+
+    // First grant succeeds at watermark 0.
+    let replay_payload = json!({
+        "request_key": "http-wm-delete-replay",
+        "selection": {
+            "roots": [],
+            "run_ids": ["run_vec_1"],
+            "purpose": "development",
+            "allow_model_excerpts": true
+        }
+    });
+    let (status, body) = post_grant(&app, ADMIN_TOKEN, replay_payload.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["replayed"], false);
+    assert_eq!(body["revoke_watermark"], 0);
+
+    // Delete the watermark row, then replay with the exact same request_key:
+    // must return 409 conflict with zero writes (plan2:D-119).
+    {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let mut conn = sqlx::ConnectOptions::connect(&options).await.unwrap();
+        sqlx::query("DELETE FROM revoke_watermark WHERE namespace = ?")
+            .bind(NS)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::Connection::close(conn).await.unwrap();
+    }
+    let before_replay_v = data_version(&mut watcher).await;
+    let (status, body) = post_grant(&app, ADMIN_TOKEN, replay_payload).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body, json!({"error": {"code": "conflict"}}));
+    assert_eq!(data_version(&mut watcher).await, before_replay_v);
+}
