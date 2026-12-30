@@ -1366,6 +1366,39 @@ class Gate0ValidatorTests(unittest.TestCase):
         res = self._validate(first_reg)
         self.assertTrue(res["valid"], res["errors"])
 
+        # Lightweight main tag (lacking taggerdate) fails closed (R-9) -- never falls back to commit timestamp.
+        # Note: commit timestamp is later than own_ts (1700000350 > 1700000200), so falling back to
+        # creatordate would falsely classify it as a later tag and let attempt2 pass!
+        _git(
+            self.repo,
+            ["tag", "eval-config-gate0-g0-20270201-lw-main"],
+            timestamp="1700000050 +0000",
+        )
+        lw_res = self._assert_single_class_hit("R-9", attempt2)
+        self.assertTrue(
+            any("taggerdate" in err["message"] for err in lw_res["errors"]),
+            lw_res["errors"],
+        )
+        _git(self.repo, ["tag", "-d", "eval-config-gate0-g0-20270201-lw-main"])
+
+        # Lightweight main tag also fails closed when own main tag does not yet exist!
+        no_own_reg = copy.deepcopy(self.template)
+        no_own_reg["registration_id"] = "g0-20270401-new"
+        no_own_reg["attempt_index"] = 5
+        no_own_reg["exploratory"] = True
+        _git(
+            self.repo,
+            ["tag", "eval-config-gate0-g0-20270201-lw2-main"],
+            timestamp="1700000050 +0000",
+        )
+        lw2_res = self._validate(no_own_reg)
+        self.assertFalse(lw2_res["valid"])
+        self.assertTrue(
+            any(err["class"] == "R-9" and "taggerdate" in err["message"] for err in lw2_res["errors"]),
+            lw2_res["errors"],
+        )
+        _git(self.repo, ["tag", "-d", "eval-config-gate0-g0-20270201-lw2-main"])
+
         # Same-second timestamp tie between own main tag and another main tag fails closed (R-9).
         _git(
             self.repo,

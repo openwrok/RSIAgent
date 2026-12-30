@@ -744,7 +744,9 @@ class _GitCommitReader:
             return None
         return res.stdout
 
-    def _list_gate0_tags(self, suffix: str) -> list[tuple[int, str]] | None:
+    def _list_gate0_tags(
+        self, suffix: str, *, allow_creator_fallback: bool = True
+    ) -> list[tuple[int | None, str]] | None:
         """Return sorted list of ``(timestamp_unix, tag_name)`` for Gate 0 tags with suffix."""
         res = _run_git(
             self.repo_root,
@@ -756,7 +758,7 @@ class _GitCommitReader:
         )
         if res.returncode != 0:
             return None
-        tags: list[tuple[int, str]] = []
+        tags: list[tuple[int | None, str]] = []
         text = res.stdout.decode("utf-8", errors="replace")
         for line in text.splitlines():
             if not line:
@@ -770,24 +772,36 @@ class _GitCommitReader:
                 and tag_name.endswith(suffix)
             ):
                 continue
-            ts_str = tagger_ts.strip() or creator_ts.strip()
-            if not ts_str:
-                return None
-            try:
-                ts = int(ts_str)
-            except ValueError:
-                return None
+            tagger_clean = tagger_ts.strip()
+            if tagger_clean:
+                try:
+                    ts: int | None = int(tagger_clean)
+                except ValueError:
+                    return None
+            elif allow_creator_fallback:
+                creator_clean = creator_ts.strip()
+                if not creator_clean:
+                    return None
+                try:
+                    ts = int(creator_clean)
+                except ValueError:
+                    return None
+            else:
+                ts = None
             tags.append((ts, tag_name))
-        tags.sort(key=lambda item: (item[0], item[1]))
+        tags.sort(key=lambda item: (-1 if item[0] is None else item[0], item[1]))
         return tags
 
     def list_pilot_tags(self) -> list[tuple[int, str]] | None:
         """Return sorted list of ``(timestamp_unix, tag_name)`` for Gate 0 pilot tags."""
-        return self._list_gate0_tags(PILOT_TAG_SUFFIX)
+        tags = self._list_gate0_tags(PILOT_TAG_SUFFIX, allow_creator_fallback=True)
+        if tags is None:
+            return None
+        return [(int(ts), name) for ts, name in tags if ts is not None]
 
-    def list_main_tags(self) -> list[tuple[int, str]] | None:
-        """Return sorted list of ``(timestamp_unix, tag_name)`` for Gate 0 main tags."""
-        return self._list_gate0_tags(MAIN_TAG_SUFFIX)
+    def list_main_tags(self) -> list[tuple[int | None, str]] | None:
+        """Return sorted list of ``(taggerdate_unix_or_None, tag_name)`` for Gate 0 main tags."""
+        return self._list_gate0_tags(MAIN_TAG_SUFFIX, allow_creator_fallback=False)
 
     def resolve_tag_tree(self, tag_name: str) -> str | None:
         commit_res = _run_git(
@@ -1731,6 +1745,14 @@ def _check_r9_main_tag_attempt_index(
                 "R-9",
                 "attempt_index",
                 f"main tag {tag_name!r} has invalid registration_id",
+            )
+            return
+        if ts is None:
+            _add_error(
+                errors,
+                "R-9",
+                "attempt_index",
+                f"main tag {tag_name!r} has no taggerdate (lightweight tag); cannot determine creation order",
             )
             return
         parsed_tags.append((ts, tag_name))
