@@ -354,10 +354,9 @@ mod tests {
 
     /// The families whose `run` still refuses. Wiring one takes it out of this
     /// list, and the register check then asks for all of its codes.
-    const UNWIRED: [&[&str]; 7] = [
+    const UNWIRED: [&[&str]; 6] = [
         &memory_bank::OPERATIONS,
         &memory_records_correct::OPERATIONS,
-        &budget_amend::OPERATIONS,
         &["optimization.source_selection.grant"],
         &memory_policy::OPERATIONS,
         &dev_channel::OPERATIONS,
