@@ -419,6 +419,19 @@ impl FormalOperatorRefusal {
         })
         .expect("closed client refusal always serializes")
     }
+
+    pub fn authority_unavailable_client_refusal() -> Value {
+        serde_json::to_value(ClientOperatorRefusal {
+            status: OperatorRefusalStatus::Refused,
+            reason: ClientRefusalReason::Conflict,
+            details: ClientRefusalDetails::BareCode(ClientBareCodeDetails {
+                error_code: ClientBareCode::ClientOnly(
+                    ClientOnlyRefusalCode::FormalAuthorityUnavailable,
+                ),
+            }),
+        })
+        .expect("closed client refusal always serializes")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5758,7 +5771,7 @@ impl FormalOperatorCommand {
         );
         roles[0]
     }
-    fn max_request_frame_bytes(&self) -> usize {
+    pub fn max_request_frame_bytes(&self) -> usize {
         match self {
             Self::CommitExecution { .. } => MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES,
             Self::RecordCost { .. } => MAX_RECORD_COST_REQUEST_FRAME_BYTES,
@@ -13004,11 +13017,77 @@ pub fn observe_formal_client_self(
     code_digest: &str,
     workspace: &str,
 ) -> Result<ClientSelfReport> {
-    let observed = crate::executor::observe_registered_process(uid, code_digest, workspace)?;
+    let process = crate::executor::observe_registered_process(uid, code_digest, workspace)?;
     Ok(ClientSelfReport {
-        code_digest: observed.executable_digest,
-        workspace: observed.workspace,
+        code_digest: process.executable_digest,
+        workspace: process.workspace,
     })
+}
+
+/// Self-observes the current formal client process (UID, canonical private 0700
+/// workspace, and executable SHA-256) using `observe_registered_process` without
+/// copying registered values from configuration (plan2:D-113).
+pub fn observe_current_formal_client_self() -> Result<ClientSelfReport> {
+    let id_output = std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .env_clear()
+        .output()
+        .map_err(|_| Error::Internal)?;
+    if !id_output.status.success() {
+        return Err(Error::Forbidden);
+    }
+    let current_uid: u32 = std::str::from_utf8(&id_output.stdout)
+        .map_err(|_| Error::Internal)?
+        .trim()
+        .parse()
+        .map_err(|_| Error::Internal)?;
+    let cwd = std::env::current_dir().map_err(|_| Error::Internal)?;
+    let cwd_str = cwd.to_str().ok_or(Error::Forbidden)?;
+    let executable = std::env::current_exe().map_err(|_| Error::Internal)?;
+    let exe_bytes = std::fs::read(executable).map_err(|_| Error::Internal)?;
+    let actual_digest = hash(&exe_bytes);
+    observe_formal_client_self(current_uid, &actual_digest, cwd_str)
+}
+
+/// Formats a sanitized single-line local reconciliation summary when
+/// `CommitExecution` returns `formal_state_conflict(call_uncertain)`, reporting
+/// provider request id, token counts, and registered-price cost without raw
+/// response text or credentials (plan2:D-113).
+pub fn format_call_uncertain_reconciliation_line(
+    ticket_id: &str,
+    dispatch_id: &str,
+    response_utf8: &str,
+    provider: &RegisteredExternalProviderV3,
+) -> Option<String> {
+    let value: Value = serde_json::from_str(response_utf8).ok()?;
+    let provider_request_id = value.get("id")?.as_str()?;
+    identifier(provider_request_id).ok()?;
+    let usage = value.get("usage")?;
+    let input_tokens = usage.get("prompt_tokens")?.as_u64()?;
+    let output_tokens = usage.get("completion_tokens")?.as_u64()?;
+    let micros = u128::from(input_tokens)
+        .checked_mul(u128::from(provider.input_micros_per_million_tokens))
+        .and_then(|n| {
+            n.checked_add(
+                u128::from(output_tokens)
+                    .checked_mul(u128::from(provider.output_micros_per_million_tokens))?,
+            )
+        })
+        .and_then(|n| n.checked_add(999_999))?
+        / 1_000_000;
+    let registered_cost_micros = i64::try_from(micros).ok()?;
+    serde_json::to_string(&serde_json::json!({
+        "event": "formal_call_uncertain_reconcile",
+        "ticket_id": ticket_id,
+        "dispatch_id": dispatch_id,
+        "provider_request_id": provider_request_id,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "registered_cost_micros": registered_cost_micros,
+        "currency": provider.currency,
+        "pricing_version": provider.pricing_version,
+    }))
+    .ok()
 }
 
 fn json_contains_any_secret(value: &Value, forbidden_secrets: &[&str]) -> bool {
