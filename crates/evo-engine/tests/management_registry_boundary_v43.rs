@@ -231,6 +231,7 @@ async fn submit_stays_fail_closed_with_zero_writes_for_registered_but_unimplemen
                 ("development.probe_compose.enable" | "development.probe_compose.disable", _) => {
                     "invalid management payload"
                 }
+                ("memory.records.archive" | "memory.cleanup.run", _) => "invalid_input",
                 // monitoring.environment.record stays unwired in this
                 // drift-only range: its Host entry and same-session registered
                 // control source are not implemented here.

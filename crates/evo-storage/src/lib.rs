@@ -603,6 +603,26 @@ pub enum ManagementResultV2 {
     Seed(ManagementSeedResultV2),
     Revocation(ManagementRevocationResultV2),
     ProbeCompose(ManagementProbeComposeResultV2),
+    Memory(ManagementMemoryResultV2),
+}
+
+/// Closed management results of memory record archival and cleanup jobs
+/// (plan2:AM-16, plan2:AM-07, plan2:D-84, plan2:A1-14).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementMemoryResultV2 {
+    MemoryRecordsArchived {
+        archived: u64,
+        not_active: Vec<String>,
+    },
+    MemoryCleanupCompleted {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
 }
 
 /// Closed management results of `development.probe_compose.{enable,disable}`
@@ -1507,6 +1527,24 @@ fn monitoring_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     }
 }
 
+fn memory_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    match job.result.as_ref() {
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryRecordsArchived {
+            ..
+        })) => job.operation == "memory.records.archive",
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryCleanupCompleted {
+            export_file,
+            ..
+        })) => {
+            job.operation == "memory.cleanup.run"
+                && export_file
+                    .as_deref()
+                    .is_none_or(|path| !path.is_empty() && !path.contains('\0'))
+        }
+        _ => true,
+    }
+}
+
 fn revocation_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     match job.result.as_ref() {
         Some(ManagementResultV2::Revocation(ManagementRevocationResultV2::SourceRevoked {
@@ -1688,6 +1726,7 @@ fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
                 || !budget_result_binding_is_valid(&job)
                 || !revocation_result_binding_is_valid(&job)
                 || !probe_compose_result_binding_is_valid(&job)
+                || !memory_result_binding_is_valid(&job)
             {
                 return Err(invalid_shape());
             }
@@ -3751,7 +3790,7 @@ impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let clock = Clock::process();
         let limits = CapacityLimits::default();
-        let (root, opts) = Self::prepare_open(path, &clock).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, true).await?;
         // One connection serializes state transitions, including read/modify/write budget transactions.
         // Production entry points hold a shared data-directory OS lock until close.
         let pool = SqlitePoolOptions::new()
@@ -3774,7 +3813,27 @@ impl Store {
         clock: Clock,
         limits: CapacityLimits,
     ) -> Result<Self> {
-        let (root, opts) = Self::prepare_open(path, &clock).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, true).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts);
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(internal(error));
+        }
+        Self::finish_open(pool, root, clock, limits).await
+    }
+
+    /// A test-only store that leaves SQLite statement logging enabled on the
+    /// `sqlx::query` tracing target so query-log assertions can inspect every
+    /// statement run inside a write transaction (plan2:A1-13).
+    #[cfg(feature = "test-seams")]
+    pub async fn open_with_seams_and_query_log(
+        path: &Path,
+        clock: Clock,
+        limits: CapacityLimits,
+    ) -> Result<Self> {
+        let (root, opts) = Self::prepare_open(path, &clock, false).await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(opts);
@@ -3787,7 +3846,11 @@ impl Store {
 
     /// Everything that precedes the pool: the floor check, the data files and
     /// the connect options.
-    async fn prepare_open(path: &Path, clock: &Clock) -> Result<(PathBuf, SqliteConnectOptions)> {
+    async fn prepare_open(
+        path: &Path,
+        clock: &Clock,
+        disable_statement_logging: bool,
+    ) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
         // V110.d: an existing database is held against the clock before
         // mkdir, staging cleanup or migration may write anything.
@@ -3819,14 +3882,16 @@ impl Store {
         }
         cleanup_private_blob_staging(&root).await?;
         cleanup_private_export_staging(&root).await?;
-        let opts = SqliteConnectOptions::new()
+        let mut opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(Duration::from_secs(5))
-            .disable_statement_logging();
+            .busy_timeout(Duration::from_secs(5));
+        if disable_statement_logging {
+            opts = opts.disable_statement_logging();
+        }
         Ok((root, opts))
     }
 
@@ -4161,6 +4226,86 @@ impl Store {
             .join("exports")
             .join(hash(ctx.namespace().as_bytes()))
             .join(export_id))
+    }
+
+    /// Appends one page of deleted recall receipts as JSONL lines to
+    /// `<data_dir>/exports/cleanup-<job_id>.jsonl` and durably fsyncs both the
+    /// file and the `exports` directory before returning the relative path
+    /// (plan2:AM-16, plan2:D-84, plan2:A1-14).
+    ///
+    /// Callers must invoke this **before** committing the SQLite transaction
+    /// that deletes the receipts so no deleted receipt can vanish without a
+    /// durable export on disk.
+    pub async fn append_cleanup_receipts_jsonl(
+        &self,
+        ctx: &Context,
+        job_id: &str,
+        receipts: &[memory::cleanup::DeletedReceipt],
+    ) -> Result<String> {
+        ctx.require(&[evo_core::Role::Admin])?;
+        identifier(job_id)?;
+        if receipts.is_empty() {
+            return Err(Error::Invalid(
+                "cleanup receipt export requires at least one receipt".into(),
+            ));
+        }
+        let mut buffer = Vec::new();
+        for receipt in receipts {
+            serde_json::to_writer(&mut buffer, receipt).map_err(internal)?;
+            buffer.push(b'\n');
+        }
+        let exports_dir = self.root.join("exports");
+        let file_name = format!("cleanup-{job_id}.jsonl");
+        let target = exports_dir.join(&file_name);
+        let dir_for_write = exports_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            use std::io::Write;
+            if let Ok(meta) = std::fs::symlink_metadata(&dir_for_write) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(Error::Invalid(
+                        "cleanup exports path is not a regular directory".into(),
+                    ));
+                }
+            } else {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(&dir_for_write).map_err(internal)?;
+            }
+            let mut file = {
+                #[cfg(unix)]
+                {
+                    use rustix::fs::{CWD, Mode, OFlags, openat};
+                    let fd = openat(
+                        CWD,
+                        &target,
+                        OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::NOFOLLOW,
+                        Mode::RUSR | Mode::WUSR,
+                    )
+                    .map_err(internal)?;
+                    File::from(fd)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&target)
+                        .map_err(internal)?
+                }
+            };
+            file.write_all(&buffer).map_err(internal)?;
+            file.flush().map_err(internal)?;
+            file.sync_all().map_err(internal)?;
+            Ok(())
+        })
+        .await
+        .map_err(internal)??;
+        sync_directory(&exports_dir).await?;
+        Ok(format!("exports/{file_name}"))
     }
 
     /// Trace export trees live under their own root,

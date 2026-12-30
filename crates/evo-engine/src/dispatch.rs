@@ -30,6 +30,7 @@ use evo_core::curriculum::ProbeTerminal;
 use evo_core::replay::{ReplaySimulationProfile, WorldPartition};
 use evo_core::strategy::{ElasticPolicyV1, ExplorationCapsV1};
 use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, now};
+pub use evo_storage::memory::banks::InstanceKind;
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,8 +136,8 @@ pub use evo_storage::{
     ManagementConsolidationTriggerState, ManagementDiagnostic, ManagementDiagnosticLedger,
     ManagementForeignLedgerCall, ManagementImportResultState, ManagementImportResultV2,
     ManagementImportStatusCounts, ManagementJob, ManagementJobState, ManagementJobV2,
-    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMissingLedgerCall,
-    ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
+    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMemoryResultV2,
+    ManagementMissingLedgerCall, ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
     ManagementOptimizationCallRef, ManagementOptimizationProgressV2,
     ManagementOptimizationResultV2, ManagementOptimizationStageRef, ManagementPartialResultV2,
     ManagementPendingTerminalState, ManagementProbeComposeResultV2, ManagementResult,
@@ -661,6 +662,8 @@ enum ParsedRequest {
     CleanupContinue(Box<CleanupContinueManagementRequest>),
     DevelopmentProbeComposeEnable(Box<DevelopmentProbeComposeEnableRequest>),
     DevelopmentProbeComposeDisable(Box<DevelopmentProbeComposeDisableRequest>),
+    MemoryRecordsArchive(Box<memory_records_archive::MemoryRecordsArchiveRequest>),
+    MemoryCleanupRun(Box<memory_cleanup::MemoryCleanupRunRequest>),
 }
 
 impl<'de> Deserialize<'de> for ParsedRequest {
@@ -708,6 +711,8 @@ impl<'de> Deserialize<'de> for ParsedRequest {
             CleanupContinue(Box<CleanupContinueManagementRequest>),
             DevelopmentProbeComposeEnable(Box<DevelopmentProbeComposeEnableRequest>),
             DevelopmentProbeComposeDisable(Box<DevelopmentProbeComposeDisableRequest>),
+            MemoryRecordsArchive(Box<memory_records_archive::MemoryRecordsArchiveRequest>),
+            MemoryCleanupRun(Box<memory_cleanup::MemoryCleanupRunRequest>),
         }
         Ok(
             match serde_json::from_value::<Other>(value).map_err(serde::de::Error::custom)? {
@@ -745,6 +750,8 @@ impl<'de> Deserialize<'de> for ParsedRequest {
                 Other::DevelopmentProbeComposeDisable(value) => {
                     Self::DevelopmentProbeComposeDisable(value)
                 }
+                Other::MemoryRecordsArchive(value) => Self::MemoryRecordsArchive(value),
+                Other::MemoryCleanupRun(value) => Self::MemoryCleanupRun(value),
             },
         )
     }
@@ -835,6 +842,12 @@ impl ManagementDispatcher {
         dispatcher.optimization_runtime =
             Some(Arc::new(OptimizationSource::PerJob(Box::new(factory))));
         Ok(dispatcher)
+    }
+
+    /// Applies process-level configuration for synchronous management commands.
+    pub fn with_command_config(mut self, config: CommandConfig) -> Self {
+        self.command_config = config;
+        self
     }
 
     /// Lets a test reach the oversized closing without millions of ledger rows.
@@ -1733,6 +1746,8 @@ impl ParsedRequest {
             Self::CleanupContinue(request) => &request.request_key,
             Self::DevelopmentProbeComposeEnable(request) => &request.request_key,
             Self::DevelopmentProbeComposeDisable(request) => &request.request_key,
+            Self::MemoryRecordsArchive(request) => &request.request_key,
+            Self::MemoryCleanupRun(request) => &request.request_key,
         }
     }
 }
@@ -1752,7 +1767,9 @@ async fn persist_management(
     // before payload parsing or any write. The views check the role first, so
     // that Agent and Host get `forbidden` (plan2:AM-27); wired views require
     // the synchronous read-only entry rather than async job submission.
-    if entry.plan2_clause.is_some() {
+    let wired_phase2_async = memory_records_archive::OPERATIONS.contains(&entry.name)
+        || memory_cleanup::OPERATIONS.contains(&entry.name);
+    if entry.plan2_clause.is_some() && !wired_phase2_async {
         if entry.role == evo_core::management_registry::RoleRequirement::ViewReader {
             ctx.require(&[Role::Admin, Role::Evaluator])?;
             if views::is_view_wired(entry.name) {
@@ -1833,6 +1850,12 @@ async fn persist_management(
             &enable.runner_contract_digest,
         )
         .await?;
+    }
+    if let ParsedRequest::MemoryRecordsArchive(archive) = &request {
+        memory_records_archive::precheck_submit(ctx, &mut session, archive).await?;
+    }
+    if let ParsedRequest::MemoryCleanupRun(cleanup) = &request {
+        memory_cleanup::precheck_submit(ctx, &mut session, cleanup).await?;
     }
     session
         .admit_capacity(&[(evo_core::capacity::CapacityItem::ManagementJobRecord, 1)])
@@ -2071,6 +2094,9 @@ impl JobOutcome {
             // Probe-compose enable/disable facts commit the persisted
             // terminal management job state and audit record in one transaction.
             Some(ManagementResultV2::ProbeCompose(_)) => true,
+            // Memory record archival and cleanup commit paged memory updates
+            // and their terminal management job state and audit record.
+            Some(ManagementResultV2::Memory(_)) => true,
             Some(ManagementResultV2::Original(
                 ManagementResult::EvaluationStatus { .. }
                 | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -3133,6 +3159,18 @@ async fn execute_request(
         ParsedRequest::DevelopmentProbeComposeDisable(request) => {
             return crate::boxed(|| {
                 run_probe_compose_disable(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
+        }
+        ParsedRequest::MemoryRecordsArchive(request) => {
+            return crate::boxed(|| {
+                memory_records_archive::execute(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
+        }
+        ParsedRequest::MemoryCleanupRun(request) => {
+            return crate::boxed(|| {
+                memory_cleanup::execute(ctx, store, claimed.clone(), *request, control)
             })
             .await;
         }
@@ -5480,6 +5518,12 @@ fn validate_request_authority(ctx: &Context, request: &ParsedRequest) -> Result<
                 validate_probe_compose_token(withdrawn_record_id, "withdrawn_record_id", 256)?;
             }
         }
+        ParsedRequest::MemoryRecordsArchive(request) => {
+            memory_records_archive::validate(ctx, request)?;
+        }
+        ParsedRequest::MemoryCleanupRun(request) => {
+            memory_cleanup::validate(ctx, request)?;
+        }
         ParsedRequest::SeedInstall(request) => {
             ctx.require(&[Role::Admin])?;
             identifier(&request.request_key)?;
@@ -6997,6 +7041,22 @@ async fn consumer_progress(
     }
     if matches!(
         record.identity().operation,
+        "memory.records.archive" | "memory.cleanup.run"
+    ) {
+        if is_terminal(record.identity().state)
+            && matches!(record.result(), Some(ManagementResultV2::Memory(_)))
+        {
+            return Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                state: record.identity().state,
+                step: record.step().into(),
+                result: record.result(),
+                error_code: record.error_code().map(str::to_owned),
+            })));
+        }
+        return Ok(ConsumerProgress::NotCommitted);
+    }
+    if matches!(
+        record.identity().operation,
         "source.revoke" | "cleanup.continue"
     ) {
         // Each handler writes the revocation (watermark, tombstone, cleanup
@@ -7670,7 +7730,9 @@ async fn consumer_progress(
         ParsedRequest::SourceRevoke(_)
         | ParsedRequest::CleanupContinue(_)
         | ParsedRequest::DevelopmentProbeComposeEnable(_)
-        | ParsedRequest::DevelopmentProbeComposeDisable(_) => Ok(ConsumerProgress::NotCommitted),
+        | ParsedRequest::DevelopmentProbeComposeDisable(_)
+        | ParsedRequest::MemoryRecordsArchive(_)
+        | ParsedRequest::MemoryCleanupRun(_) => Ok(ConsumerProgress::NotCommitted),
         ParsedRequest::ExportComplete(request) => {
             // A published tree whose SQL completion did not commit is an
             // exact-effect question, never an empty-failure guess: only the
@@ -8815,7 +8877,11 @@ async fn cancel_job_atomic(
             || (matches!(
                 saved.operation.as_str(),
                 "development.probe_compose.enable" | "development.probe_compose.disable"
-            ) && matches!(saved.result, Some(ManagementResultV2::ProbeCompose(_)))))
+            ) && matches!(saved.result, Some(ManagementResultV2::ProbeCompose(_))))
+            || (matches!(
+                saved.operation.as_str(),
+                "memory.records.archive" | "memory.cleanup.run"
+            ) && matches!(saved.result, Some(ManagementResultV2::Memory(_)))))
     {
         let mut job = saved.clone();
         now()?;
@@ -8933,6 +8999,7 @@ fn stored_result_has_side_effect(result: Option<&ManagementResultV2>) -> bool {
         Some(ManagementResultV2::Seed(_)) => true,
         Some(ManagementResultV2::Revocation(_)) => true,
         Some(ManagementResultV2::ProbeCompose(_)) => true,
+        Some(ManagementResultV2::Memory(_)) => true,
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -9245,6 +9312,18 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         "meta.start" => {
             ParsedRequest::Blocked(serde_json::from_value(payload).map_err(|_| invalid())?)
         }
+        "memory.records.archive" => {
+            return Ok(ParsedRequest::MemoryRecordsArchive(Box::new(
+                serde_json::from_value(payload)
+                    .map_err(|_| Error::Invalid("invalid_input".into()))?,
+            )));
+        }
+        "memory.cleanup.run" => {
+            return Ok(ParsedRequest::MemoryCleanupRun(Box::new(
+                serde_json::from_value(payload)
+                    .map_err(|_| Error::Invalid("invalid_input".into()))?,
+            )));
+        }
         _ => return Err(Error::Invalid("unknown management operation".into())),
     };
     let expected = match &parsed {
@@ -9288,6 +9367,9 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         ParsedRequest::CleanupContinue(request) => &request.schema_version,
         ParsedRequest::DevelopmentProbeComposeEnable(request) => &request.schema_version,
         ParsedRequest::DevelopmentProbeComposeDisable(request) => &request.schema_version,
+        ParsedRequest::MemoryRecordsArchive(_) | ParsedRequest::MemoryCleanupRun(_) => {
+            return Ok(parsed);
+        }
     };
     if actual != &expected {
         return Err(Error::Invalid(
@@ -9459,7 +9541,9 @@ async fn private_dependencies(
         | ParsedRequest::SourceRevoke(_)
         | ParsedRequest::CleanupContinue(_)
         | ParsedRequest::DevelopmentProbeComposeEnable(_)
-        | ParsedRequest::DevelopmentProbeComposeDisable(_) => {}
+        | ParsedRequest::DevelopmentProbeComposeDisable(_)
+        | ParsedRequest::MemoryRecordsArchive(_)
+        | ParsedRequest::MemoryCleanupRun(_) => {}
         ParsedRequest::AssetHandoff(request) => {
             dependencies.push(("artifact".into(), request.staged_asset_id.clone()));
             dependencies.push(("artifact".into(), request.candidate_id.clone()));
@@ -9875,6 +9959,18 @@ pub enum ManagementCommittedEffect {
         ledger_entry: Option<String>,
         withdrawn_record_id: Option<String>,
     },
+    MemoryRecordsArchived {
+        archived: u64,
+        not_active_count: u64,
+    },
+    MemoryCleanupCompleted {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -10201,6 +10297,28 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             ledger_entry: ledger_entry.clone(),
             withdrawn_record_id: withdrawn_record_id.clone(),
         }],
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryRecordsArchived {
+            archived,
+            not_active,
+        })) => vec![ManagementCommittedEffect::MemoryRecordsArchived {
+            archived: *archived,
+            not_active_count: not_active.len() as u64,
+        }],
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryCleanupCompleted {
+            snapshots_deleted,
+            receipts_deleted,
+            postings_deleted,
+            runs_archived,
+            records_archived,
+            export_file,
+        })) => vec![ManagementCommittedEffect::MemoryCleanupCompleted {
+            snapshots_deleted: *snapshots_deleted,
+            receipts_deleted: *receipts_deleted,
+            postings_deleted: *postings_deleted,
+            runs_archived: *runs_archived,
+            records_archived: *records_archived,
+            export_file: export_file.clone(),
+        }],
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -10453,11 +10571,27 @@ mod tests {
         assert_eq!(names.len(), 30);
         assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 30);
         let admin = Context::new("admin", "namespace", Role::Admin).unwrap();
+        let wired_async = [
+            memory_records_archive::OPERATIONS[0],
+            memory_cleanup::OPERATIONS[0],
+        ];
         for name in names {
-            assert!(matches!(
-                required_management_role(&admin, name),
-                Err(Error::Invalid(code)) if code == "management_operation_not_wired"
-            ));
+            if wired_async.contains(&name) {
+                assert!(required_management_role(&admin, name).is_ok(), "{name}");
+                let agent = Context::new("agent", "namespace", Role::Agent).unwrap();
+                assert!(matches!(
+                    required_management_role(&agent, name),
+                    Err(Error::Forbidden)
+                ));
+            } else {
+                assert!(
+                    matches!(
+                        required_management_role(&admin, name),
+                        Err(Error::Invalid(code)) if code == "management_operation_not_wired"
+                    ),
+                    "{name}"
+                );
+            }
         }
     }
 
