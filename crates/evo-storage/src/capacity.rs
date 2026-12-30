@@ -604,8 +604,21 @@ fn skill_bound_query() -> String {
     )
 }
 
+/// Exact SQL statements used by [`runs`], [`events`], and [`skills`] so
+/// `EXPLAIN QUERY PLAN` tests verify every capacity count uses its index
+/// (`plan2:H3-03`).
+pub(crate) fn instance_capacity_explain_sqls() -> [(&'static str, String); 5] {
+    [
+        ("capacity_runs_count", run_count_query()),
+        ("capacity_runs_marked", run_marked_query()),
+        ("capacity_events_count", event_count_query()),
+        ("capacity_events_read", event_read_query()),
+        ("capacity_skills", skill_query()),
+    ]
+}
+
 /// Service and source runs, one per identity.
-async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+pub(crate) async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     let mut used = count(tx, run_count_query()).await?;
     let marked: BTreeSet<_> = read_indexed(tx, run_marked_query())
         .await?
@@ -703,7 +716,7 @@ async fn events_with_queries(
     Ok(used)
 }
 
-async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+pub(crate) async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     events_with_queries(tx, event_count_query(), event_read_query()).await
 }
 
@@ -845,7 +858,7 @@ async fn skills_with_query(tx: &mut Transaction<'_, Sqlite>, base: String) -> Re
     Ok(ids.len() as u64)
 }
 
-async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+pub(crate) async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     skills_with_query(tx, skill_query()).await
 }
 
