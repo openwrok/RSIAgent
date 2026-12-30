@@ -77,14 +77,14 @@ fn judge(
 
 const SERVICE_RUN_SOURCE: &str = "trusted_host_snapshot";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceRunIngress {
     Http,
     McpBridge,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostRegistration {
     Registered,
@@ -170,6 +170,11 @@ pub(crate) async fn registered_memory_record_in_tx(
     .map_err(internal)
 }
 
+/// Digest input schema for formal dependency pinning of a `memory_records` row
+/// (excludes mutable `state` and `ended_seq`, pins all 15 immutable identity
+/// columns and the recomputed `content_sha256`).
+pub const MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA: &str = "rsia.memory_record_formal_identity.v1";
+
 /// What pins a memory record where it is read as a dependency: it is a row of
 /// `memory_records`, not an object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -178,6 +183,20 @@ pub struct MemoryRecordWitness {
     pub bank_id: String,
     pub state: String,
     pub content_sha256: String,
+}
+
+/// Complete immutable formal identity of a live (`state != 'revoked'`) memory
+/// record row, verified against `memory_banks` for namespace ownership and
+/// against recomputed `content_sha256` from the three stored text columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryRecordFormalIdentity {
+    pub schema_version: String,
+    pub record_id: String,
+    pub bank_id: String,
+    pub state: String,
+    pub content_sha256: String,
+    pub content_digest: String,
+    pub canonical_body: serde_json::Value,
 }
 
 impl Session {
@@ -220,6 +239,181 @@ impl Session {
             return Err(Error::Conflict("memory record content differs".into()));
         }
         Ok(Some(witness))
+    }
+
+    /// Formal dependency identity of one `memory_records` row in `ctx.namespace()`.
+    ///
+    /// Pins all immutable columns (`record_id`, `bank_id`, `lineage_id`,
+    /// `signal_sha256`, `parent_record_id`, `scope_id`, `kind`, `origin`,
+    /// `content_sha256`, `run_id`, `ingest_id`, `promoted_from`,
+    /// `promotion_intent_id`, `commit_seq`, `created_at_ms`), excluding only
+    /// mutable `state` (`active` -> `superseded` -> `archived`) and `ended_seq`.
+    /// Refuses `revoked` rows with `Error::Forbidden` and body/digest mismatches
+    /// with `Error::Conflict`.
+    #[doc(hidden)]
+    pub async fn memory_record_formal_identity(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+    ) -> Result<Option<MemoryRecordFormalIdentity>> {
+        identifier(id)?;
+        let Some(row) = sqlx::query(
+            "SELECT m.bank_id,m.lineage_id,m.signal_sha256,m.parent_record_id,m.scope_id,\
+                    m.kind,m.origin,m.state,m.narrative_summary,m.own_details,\
+                    m.inherited_details_block,m.content_sha256,m.run_id,m.ingest_id,\
+                    m.promoted_from,m.promotion_intent_id,m.commit_seq,m.created_at_ms
+               FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
+              WHERE m.record_id=? AND b.namespace=?",
+        )
+        .bind(id)
+        .bind(ctx.namespace())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?
+        else {
+            return Ok(None);
+        };
+        let state: String = row.try_get("state").map_err(internal)?;
+        if state == "revoked" {
+            return Err(Error::Forbidden);
+        }
+        let narrative_summary: Option<String> =
+            row.try_get("narrative_summary").map_err(internal)?;
+        let own_details: Option<String> = row.try_get("own_details").map_err(internal)?;
+        let inherited_details_block: Option<String> =
+            row.try_get("inherited_details_block").map_err(internal)?;
+        let stored_content_sha256: String = row.try_get("content_sha256").map_err(internal)?;
+        if content_sha256(
+            narrative_summary.as_deref(),
+            own_details.as_deref(),
+            inherited_details_block.as_deref(),
+        )? != stored_content_sha256
+        {
+            return Err(Error::Conflict("memory record content differs".into()));
+        }
+        let bank_id: String = row.try_get("bank_id").map_err(internal)?;
+        let lineage_id: String = row.try_get("lineage_id").map_err(internal)?;
+        let signal_sha256: String = row.try_get("signal_sha256").map_err(internal)?;
+        let parent_record_id: Option<String> = row.try_get("parent_record_id").map_err(internal)?;
+        let scope_id: String = row.try_get("scope_id").map_err(internal)?;
+        let kind: String = row.try_get("kind").map_err(internal)?;
+        let origin: String = row.try_get("origin").map_err(internal)?;
+        let run_id: Option<String> = row.try_get("run_id").map_err(internal)?;
+        let ingest_id: Option<String> = row.try_get("ingest_id").map_err(internal)?;
+        let promoted_from: Option<String> = row.try_get("promoted_from").map_err(internal)?;
+        let promotion_intent_id: Option<String> =
+            row.try_get("promotion_intent_id").map_err(internal)?;
+        let commit_seq: i64 = row.try_get("commit_seq").map_err(internal)?;
+        let created_at_ms: i64 = row.try_get("created_at_ms").map_err(internal)?;
+
+        let canonical_body = serde_json::json!({
+            "schema": MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA,
+            "record_id": id,
+            "bank_id": bank_id,
+            "lineage_id": lineage_id,
+            "signal_sha256": signal_sha256,
+            "parent_record_id": parent_record_id,
+            "scope_id": scope_id,
+            "kind": kind,
+            "origin": origin,
+            "content_sha256": stored_content_sha256,
+            "run_id": run_id,
+            "ingest_id": ingest_id,
+            "promoted_from": promoted_from,
+            "promotion_intent_id": promotion_intent_id,
+            "commit_seq": commit_seq,
+            "created_at_ms": created_at_ms,
+        });
+        let content_digest = evo_core::canonical_fingerprint(&canonical_body)?;
+        Ok(Some(MemoryRecordFormalIdentity {
+            schema_version: MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA.into(),
+            record_id: id.into(),
+            bank_id,
+            state,
+            content_sha256: stored_content_sha256,
+            content_digest,
+            canonical_body,
+        }))
+    }
+
+    /// Bank-scoped formal identity lookup: returns `None` if the record does
+    /// not exist in `ctx.namespace()` or belongs to a different `bank_id`.
+    #[doc(hidden)]
+    pub async fn memory_record_formal_identity_in_bank(
+        &mut self,
+        ctx: &Context,
+        bank_id: &str,
+        id: &str,
+    ) -> Result<Option<MemoryRecordFormalIdentity>> {
+        identifier(bank_id)?;
+        Ok(self
+            .memory_record_formal_identity(ctx, id)
+            .await?
+            .filter(|identity| identity.bank_id == bank_id))
+    }
+
+    /// The owning `bank_id` of a `memory_records` row in `ctx.namespace()`, if any.
+    #[doc(hidden)]
+    pub async fn memory_record_bank_id(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+    ) -> Result<Option<String>> {
+        identifier(id)?;
+        sqlx::query_scalar(
+            "SELECT m.bank_id FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
+              WHERE m.record_id=? AND b.namespace=?",
+        )
+        .bind(id)
+        .bind(ctx.namespace())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)
+    }
+
+    /// Whether the physical dependency edge `('artifact', run_id) -> ('artifact', snapshot_id)`
+    /// exists in `ctx.namespace()`.
+    #[doc(hidden)]
+    pub async fn has_service_run_snapshot_edge(
+        &mut self,
+        ctx: &Context,
+        run_id: &str,
+        snapshot_id: &str,
+    ) -> Result<bool> {
+        identifier(run_id)?;
+        identifier(snapshot_id)?;
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM dependencies WHERE namespace=?
+               AND src_kind='artifact' AND src_id=? AND dst_kind='artifact' AND dst_id=?)",
+        )
+        .bind(ctx.namespace())
+        .bind(run_id)
+        .bind(snapshot_id)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)
+    }
+
+    /// Whether `('artifact', id)` in `ctx.namespace()` is a valid service run
+    /// (present or archived form, with its physical edge to `snapshot_id`).
+    #[doc(hidden)]
+    pub async fn is_service_run_source(&mut self, ctx: &Context, id: &str) -> Result<bool> {
+        identifier(id)?;
+        let Some(body): Option<String> = sqlx::query_scalar(
+            "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(ctx.namespace())
+        .bind(id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?
+        else {
+            return Ok(false);
+        };
+        let Ok(value) = parse_strict_json(&body) else {
+            return Ok(false);
+        };
+        valid_service_run_source(&mut self.tx, ctx.namespace(), id, &value).await
     }
 }
 

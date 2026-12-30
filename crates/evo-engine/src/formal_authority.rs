@@ -382,6 +382,182 @@ pub struct TypedContentClosure {
     pub edges: Vec<TypedContentEdge>,
     pub digest: String,
 }
+pub use evo_storage::memory::run_archive::SERVICE_RUN_FORMAL_IDENTITY_SCHEMA;
+pub use evo_storage::revocation::MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA;
+
+/// Named refusal code when a service run's application snapshot references a
+/// release (remains refused with zero writes until release-as-closure-boundary
+/// lands).
+pub const SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED: &str =
+    "service_run_release_snapshot_unsupported";
+
+/// Normalized formal dependency identity returned by the single shared resolver
+/// for `memory_record` and service-run `artifact` nodes.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedFormalIdentity {
+    pub schema_version: String,
+    pub content_digest: String,
+    pub body: Value,
+}
+
+async fn verify_service_run_application_snapshot(
+    s: &mut Session,
+    ctx: &Context,
+    run_id: &str,
+    snapshot_id: &str,
+) -> Result<()> {
+    if !s
+        .has_service_run_snapshot_edge(ctx, run_id, snapshot_id)
+        .await?
+    {
+        return Err(Error::Conflict(
+            "service run missing snapshot dependency edge".into(),
+        ));
+    }
+    let snapshot_row = s
+        .object_row(ctx, "artifact", snapshot_id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let snapshot_body = evo_storage::lifecycle::parse_strict_json(&snapshot_row.body)
+        .map_err(|_| Error::Conflict("service run snapshot body is unreadable".into()))?;
+    let snapshot_schema = snapshot_body
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Conflict("service run snapshot missing schema_version".into()))?;
+    let release_id = match snapshot_schema {
+        "rsia.run_application.v1" => {
+            let snap: crate::release_store::RunApplicationSnapshot = decode(snapshot_body.clone())?;
+            if snap.id != snapshot_id {
+                return Err(Error::Conflict("service run snapshot id alias".into()));
+            }
+            if snap.run_id != run_id {
+                return Err(Error::Conflict(
+                    "service run snapshot run_id differs".into(),
+                ));
+            }
+            snap.release_id
+        }
+        "rsia.run_application.v2" => {
+            let snap: crate::release_store::RunApplicationSnapshotV2 =
+                decode(snapshot_body.clone())?;
+            crate::release_store::validate_run_application_v2_binding(&snap)?;
+            if snap.id != snapshot_id {
+                return Err(Error::Conflict("service run snapshot id alias".into()));
+            }
+            if snap.run_id != run_id {
+                return Err(Error::Conflict(
+                    "service run snapshot run_id differs".into(),
+                ));
+            }
+            snap.release_id
+        }
+        "rsia.run_application.v3" => {
+            let snap: crate::release_store::RunApplicationSnapshotV3 =
+                decode(snapshot_body.clone())?;
+            crate::release_store::validate_run_application_v3_binding(&snap)?;
+            if snap.id != snapshot_id {
+                return Err(Error::Conflict("service run snapshot id alias".into()));
+            }
+            if snap.run_id != run_id {
+                return Err(Error::Conflict(
+                    "service run snapshot run_id differs".into(),
+                ));
+            }
+            snap.release_id
+        }
+        _ => {
+            return Err(Error::Conflict(
+                "service run snapshot has unsupported schema".into(),
+            ));
+        }
+    };
+    crate::boxed(|| {
+        require_content_witness(s, ctx, "artifact", snapshot_id, &snapshot_body, Role::Host)
+    })
+    .await?;
+    let snap_edges = crate::boxed(|| s.dependency_edges(ctx, "artifact", snapshot_id)).await?;
+    if release_id.is_some() || snap_edges.iter().any(|(to_kind, _)| to_kind == "release") {
+        return Err(Error::Conflict(
+            SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED.into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Single shared formal identity resolver for `memory_record` and service-run
+/// (`artifact` present or `rsia.service_run_archive.v1`) nodes across
+/// `read_typed_closure`, `verify_refs`, `streaming_evaluator::dependency_node_identity`,
+/// and `streaming_evaluator::ga18_candidate_binding`.
+///
+/// Authorized witness relaxation: accepting `memory_record` and service-run
+/// `artifact` nodes relaxes the prior refusal of witness-free nodes for these
+/// two node kinds only. Service runs remain anchored to their `Role::Host`
+/// content-witnessed `rsia.run_application.v1/v2/v3` snapshot (which refuses
+/// release-bearing snapshots with `service_run_release_snapshot_unsupported`)
+/// and live revocation gates; memory records are verified against
+/// `memory_records` + `memory_banks`, recomputed `content_sha256`, same-bank
+/// `memory_record` edges, and live revocation gates.
+///
+/// Archived service-run trust boundary: for `rsia.service_run_archive.v1`,
+/// `goal` and `capabilities` were removed on archive so `original_sha256` is
+/// trusted only via equality with the already-pinned formal identity digest.
+pub(crate) async fn resolve_memory_or_service_run_identity(
+    s: &mut Session,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+) -> Result<Option<ResolvedFormalIdentity>> {
+    if kind == "memory_record" {
+        let record = s
+            .memory_record_formal_identity(ctx, id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let outgoing = crate::boxed(|| s.dependency_edges(ctx, "memory_record", id)).await?;
+        for (to_kind, to_id) in outgoing {
+            if to_kind == "memory_record" {
+                let target_bank = s
+                    .memory_record_bank_id(ctx, &to_id)
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                if target_bank != record.bank_id {
+                    return Err(Error::Conflict(
+                        "cross-bank memory record dependency is forbidden".into(),
+                    ));
+                }
+            }
+        }
+        return Ok(Some(ResolvedFormalIdentity {
+            schema_version: record.schema_version,
+            content_digest: record.content_digest,
+            body: record.canonical_body,
+        }));
+    }
+    if kind == "artifact" {
+        let Some(row) = s.object_row(ctx, "artifact", id).await? else {
+            return Ok(None);
+        };
+        if row.body.len() > 4 * 1024 * 1024 {
+            return Err(Error::Conflict(
+                "typed dependency exceeds byte bound".into(),
+            ));
+        }
+        let value = evo_storage::lifecycle::parse_strict_json(&row.body)?;
+        let Some(sr) = evo_storage::memory::run_archive::service_run_formal_identity_from_raw(
+            id, &row.body, &value,
+        )?
+        else {
+            return Ok(None);
+        };
+        verify_service_run_application_snapshot(s, ctx, id, &sr.snapshot_id).await?;
+        return Ok(Some(ResolvedFormalIdentity {
+            schema_version: sr.schema_version,
+            content_digest: sr.content_digest,
+            body: sr.canonical_body,
+        }));
+    }
+    Ok(None)
+}
+
 /// An explicit wire registry. A namespace prefix is never a version or kind
 /// check: the same id stored under another kind has a different identity.
 pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
@@ -390,6 +566,7 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
         "release" => schema == "rsia.persistent_release.v1",
         "pointer" => schema == "rsia.profile_pointer.v1",
         "receipt" => schema == "rsia.host_application.v1",
+        "memory_record" => schema == MEMORY_RECORD_FORMAL_IDENTITY_SCHEMA,
         "artifact" => matches!(
             schema,
             PROFILE_SCHEMA
@@ -442,6 +619,7 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
                 | "rsia.monitoring.consolidation_run.v1"
                 | "rsia.monitoring.environment_drift.v1"
                 | "rsia.legacy_source_selection.v1"
+                | SERVICE_RUN_FORMAL_IDENTITY_SCHEMA
         ),
         _ => false,
     }
@@ -759,6 +937,12 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 return Err(Error::Conflict("compiled bundle alias".into()));
             }
         }
+        "rsia.service_run_archive.v1" => {
+            if evo_storage::memory::run_archive::service_run_archive_body(body).is_none() {
+                return Err(Error::Conflict("invalid archived service run".into()));
+            }
+            return Ok(SERVICE_RUN_FORMAL_IDENTITY_SCHEMA.into());
+        }
         "rsia.optimization.source.v1" => {
             let source: crate::evidence::StoredTraceAuthority = decode(body.clone())?;
             source.validate()?;
@@ -803,6 +987,45 @@ pub async fn read_typed_closure(
             return Err(Error::Conflict(
                 "typed content closure exceeds bound".into(),
             ));
+        }
+        if let Some(resolved) =
+            crate::boxed(|| resolve_memory_or_service_run_identity(s, ctx, &kind, &id)).await?
+        {
+            let body_bytes = serde_json::to_vec(&resolved.body)
+                .map_err(|_| Error::Internal)?
+                .len();
+            total_bytes = total_bytes
+                .checked_add(body_bytes)
+                .ok_or(Error::Forbidden)?;
+            if body_bytes > 4 * 1024 * 1024 || total_bytes > 64 * 1024 * 1024 {
+                return Err(Error::Conflict(
+                    "typed dependency exceeds byte bound".into(),
+                ));
+            }
+            let outgoing = crate::boxed(|| s.dependency_edges(ctx, &kind, &id)).await?;
+            for (to_kind, to_id) in outgoing {
+                edges.insert(TypedContentEdge {
+                    from_kind: kind.clone(),
+                    from_id: id.clone(),
+                    to_kind: to_kind.clone(),
+                    to_id: to_id.clone(),
+                });
+                if edges.len() > 100_000 {
+                    return Err(Error::Conflict("typed closure exceeds edge bound".into()));
+                }
+                pending.push((to_kind, to_id));
+            }
+            bodies.insert((kind.clone(), id.clone()), resolved.body);
+            nodes.insert(
+                (kind.clone(), id.clone()),
+                TypedContentRef {
+                    kind,
+                    id,
+                    schema_version: resolved.schema_version,
+                    content_digest: resolved.content_digest,
+                },
+            );
+            continue;
         }
         let body = crate::boxed(|| s.need::<evo_core::contract::StrictJsonValue>(ctx, &kind, &id))
             .await?
@@ -4345,6 +4568,18 @@ async fn verify_refs(s: &mut Session, ctx: &Context, refs: &[TypedContentRef]) -
     for r in refs {
         if !keys.insert((&r.kind, &r.id)) {
             return Err(Error::Conflict("duplicate typed input".into()));
+        }
+        if let Some(resolved) =
+            resolve_memory_or_service_run_identity(s, ctx, &r.kind, &r.id).await?
+        {
+            if resolved.schema_version != r.schema_version
+                || resolved.content_digest != r.content_digest
+            {
+                return Err(Error::Conflict(
+                    "typed input content/schema mismatch".into(),
+                ));
+            }
+            continue;
         }
         let body = s
             .need::<evo_core::contract::StrictJsonValue>(ctx, &r.kind, &r.id)

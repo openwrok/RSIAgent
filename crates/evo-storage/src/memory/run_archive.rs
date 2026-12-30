@@ -8,10 +8,14 @@ use crate::revocation::{HostRegistration, ServiceRunIngress, service_run_body};
 use crate::{Session, internal};
 use evo_core::capacity::MAX_ARCHIVED_SERVICE_RUNS;
 use evo_core::{Context, Error, Result, Role, canonical_fingerprint, hash};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const SERVICE_RUN_ARCHIVE_SCHEMA: &str = "rsia.service_run_archive.v1";
+/// Digest input schema for formal dependency pinning of a service run across
+/// its present form (unversioned `trusted_host_snapshot` artifact) and its
+/// archived form (`rsia.service_run_archive.v1`).
+pub const SERVICE_RUN_FORMAL_IDENTITY_SCHEMA: &str = "rsia.service_run_formal_identity.v1";
 /// The name of the instance bound in governance/capacity-limits.json.
 pub const ARCHIVE_CAPACITY_NAME: &str = "archived_service_runs";
 /// The most runs one page archives.
@@ -48,7 +52,7 @@ pub struct ServiceRunArchive {
     pub eval_arm_sha256: Option<String>,
 }
 
-pub(crate) fn service_run_archive_body(value: &Value) -> Option<ServiceRunArchive> {
+pub fn service_run_archive_body(value: &Value) -> Option<ServiceRunArchive> {
     ServiceRunArchive::deserialize(value).ok().filter(|run| {
         value.is_object()
             && run.schema_version == SERVICE_RUN_ARCHIVE_SCHEMA
@@ -58,6 +62,130 @@ pub(crate) fn service_run_archive_body(value: &Value) -> Option<ServiceRunArchiv
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+/// Canonical formal identity of a service run, invariant across archiving.
+///
+/// For the archived form (`rsia.service_run_archive.v1`), `goal` and
+/// `capabilities` were removed on archive so `original_sha256` cannot be
+/// recomputed from the archived body; it is trusted only via equality with the
+/// already-pinned formal identity digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceRunFormalIdentity {
+    pub schema_version: String,
+    pub content_digest: String,
+    pub snapshot_id: String,
+    pub archived: bool,
+    pub canonical_body: Value,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn service_run_formal_identity_body(
+    id: &str,
+    owner: &str,
+    snapshot_id: &str,
+    created_at: i64,
+    original_sha256: &str,
+    host_class: &Option<String>,
+    ingress: &Option<ServiceRunIngress>,
+    host_registration: &Option<HostRegistration>,
+    session_id: &Option<String>,
+    host_model: &Option<String>,
+    eval_arm_sha256: &Option<String>,
+) -> Value {
+    json!({
+        "schema": SERVICE_RUN_FORMAL_IDENTITY_SCHEMA,
+        "id": id,
+        "owner": owner,
+        "snapshot_id": snapshot_id,
+        "created_at": created_at,
+        "original_sha256": original_sha256,
+        "host_class": host_class,
+        "ingress": ingress,
+        "host_registration": host_registration,
+        "session_id": session_id,
+        "host_model": host_model,
+        "eval_arm_sha256": eval_arm_sha256,
+    })
+}
+
+/// Computes the normalized formal identity of a service run directly from the
+/// untouched `objects.body` string (`raw_body`) and its strict-parsed `value`.
+///
+/// - Present form: hashes `raw_body.as_bytes()` directly (never parse-then-re-serialize),
+///   matching `archived_body` byte-for-byte.
+/// - Archived form: uses `archive.original_sha256` and excludes `archived_at_ms`.
+///   `original_sha256` is trusted only via equality with the already-pinned digest.
+/// - Returns `Ok(None)` if `value` is neither a present nor archived service run.
+pub fn service_run_formal_identity_from_raw(
+    id: &str,
+    raw_body: &str,
+    value: &Value,
+) -> Result<Option<ServiceRunFormalIdentity>> {
+    if !value.is_object() {
+        return Ok(None);
+    }
+    if value.get("schema_version").is_none() {
+        if value.get("source").and_then(Value::as_str) != Some("trusted_host_snapshot") {
+            return Ok(None);
+        }
+        let run = service_run_body(value)
+            .ok_or_else(|| Error::Conflict("invalid service run body".into()))?;
+        if run.id != id {
+            return Err(Error::Conflict("service run identity alias".into()));
+        }
+        let original_sha256 = hash(raw_body.as_bytes());
+        let canonical_body = service_run_formal_identity_body(
+            &run.id,
+            &run.owner,
+            &run.snapshot_id,
+            run.created_at,
+            &original_sha256,
+            &run.host_class,
+            &run.ingress,
+            &run.host_registration,
+            &run.session_id,
+            &run.host_model,
+            &run.eval_arm_sha256,
+        );
+        let content_digest = canonical_fingerprint(&canonical_body)?;
+        return Ok(Some(ServiceRunFormalIdentity {
+            schema_version: SERVICE_RUN_FORMAL_IDENTITY_SCHEMA.into(),
+            content_digest,
+            snapshot_id: run.snapshot_id,
+            archived: false,
+            canonical_body,
+        }));
+    }
+    if value.get("schema_version").and_then(Value::as_str) == Some(SERVICE_RUN_ARCHIVE_SCHEMA) {
+        let run = service_run_archive_body(value)
+            .ok_or_else(|| Error::Conflict("invalid archived service run body".into()))?;
+        if run.id != id {
+            return Err(Error::Conflict("service run archive identity alias".into()));
+        }
+        let canonical_body = service_run_formal_identity_body(
+            &run.id,
+            &run.owner,
+            &run.snapshot_id,
+            run.created_at,
+            &run.original_sha256,
+            &run.host_class,
+            &run.ingress,
+            &run.host_registration,
+            &run.session_id,
+            &run.host_model,
+            &run.eval_arm_sha256,
+        );
+        let content_digest = canonical_fingerprint(&canonical_body)?;
+        return Ok(Some(ServiceRunFormalIdentity {
+            schema_version: SERVICE_RUN_FORMAL_IDENTITY_SCHEMA.into(),
+            content_digest,
+            snapshot_id: run.snapshot_id,
+            archived: true,
+            canonical_body,
+        }));
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
