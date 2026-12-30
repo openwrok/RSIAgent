@@ -1118,10 +1118,12 @@ impl ReleaseStore {
             let Some(&first_seq) = first_seqs.get(&id) else {
                 continue;
             };
-            let Ok(record) = validate_host_surface_v2_live_in_session(&mut session, ctx, &id).await
-            else {
-                continue;
-            };
+            let record =
+                match validate_host_surface_v2_live_in_session(&mut session, ctx, &id).await {
+                    Ok(record) => record,
+                    Err(err) if is_skippable_surface_refusal(&err) => continue,
+                    Err(err) => return Err(err),
+                };
             if validate_host_surface_v2_new_use(&record.manifest).is_err() {
                 continue;
             }
@@ -2479,6 +2481,19 @@ fn validate_host_surface_v2_predecessor(
         ));
     }
     Ok(())
+}
+
+fn is_skippable_surface_refusal(err: &Error) -> bool {
+    match err {
+        Error::Invalid(_) | Error::Forbidden | Error::NotFound => true,
+        Error::Conflict(msg) => msg != "audit chain or payload mismatch",
+        Error::Capacity(_)
+        | Error::Budget
+        | Error::Cancelled
+        | Error::ClockRegressed
+        | Error::OccurrenceTimeColumnInvalid
+        | Error::Internal => false,
+    }
 }
 
 /// Iterative exact-id chain re-read: no fabricated predecessor or depth quota.

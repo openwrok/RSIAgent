@@ -139,6 +139,7 @@ These items concern the shipped programs too.
   If the service is stopped, this query leaves an empty `rsia.sqlite3-wal` and a `rsia.sqlite3-shm` behind. Start and stop the service once before you copy the directory. Do not run it in a backup directory.
 
 - **A profile in the older `v1` format does not show where its release was evaluated.** The operator commands still accept `rsia.frozen_compiler_profile.v1`. Its `environment_digest` is not compared with the registered host; it is taken on the administrator's word. Such a release can be delivered in an environment in which it was never evaluated, and its evaluation report says nothing about that environment. Register new hosts and profiles in the `v2` formats only.
+- **Upgrading to an identities file changes the active `profile_id` pointer without error.** When `rsia serve` runs with an identities file, callers resolve `<base>:<host_class>:<ingress>` (for example, `default:<host_class>:<ingress>`) rather than `default`. Releases activated earlier under `default` are no longer served and no error is returned; after upgrading, re-activate the release under each new `<base>:<host_class>:<ingress>` pointer.
 
 ### After revocation, activation or rollback
 
