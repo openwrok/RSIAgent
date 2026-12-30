@@ -3,13 +3,29 @@ from __future__ import annotations
 
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from eval.lc02b import budget as lc02b_budget
+
+
+def _accept_repo_at_call(real_fn: Any, force_accept_call_index: int) -> Any:
+    """Wrap validate_repo so call #force_accept_call_index (0-based) falsely returns valid=True."""
+    counter = {"n": 0}
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        idx = counter["n"]
+        counter["n"] += 1
+        if idx == force_accept_call_index:
+            return {"valid": True, "files": [], "collection_errors": []}
+        return real_fn(*args, **kwargs)
+
+    return _wrapped
 
 
 class SyntheticBudgetVerificationTests(unittest.TestCase):
@@ -129,7 +145,7 @@ class SyntheticBudgetVerificationTests(unittest.TestCase):
                 flagship_lines=(),
             )
 
-    def test_reauthorization_and_remaining_values(self) -> None:
+    def test_reauthorization_remaining_values_negative_remainder_and_first_zero_part(self) -> None:
         report = lc02b_budget.verify_reauthorization_and_remaining_values()
         self.assertEqual(report["status"], "ok")
         for key in ("attempt_1_B01", "attempt_2_B12"):
@@ -145,10 +161,12 @@ class SyntheticBudgetVerificationTests(unittest.TestCase):
         self.assertEqual(rem["b01_fixed_part_delta_codes"], ["part_formula_mismatch", "part_formula_mismatch"])
         self.assertIn("part_formula_mismatch", rem["b01_missing_reserve_codes"])
         self.assertIn("renewal_used_amounts_unavailable", rem["b01_missing_records_codes"])
+        self.assertIn("renewal_remainder_negative", rem["b01_negative_remainder_codes"])
         self.assertTrue(rem["b01_main_started_accepted"])
         self.assertEqual(rem["b01_main_started_c_cap_status"], "not_checked_main_started")
 
         b02 = report["b02_renewal"]
+        self.assertIn("part_limit_non_positive", b02["first_auth_zero_part_codes"])
         self.assertTrue(b02["remaining_70_50_accepted"])
         self.assertIn("cumulative_cap", b02["stale_100_50_codes"])
         self.assertIn("part_formula_mismatch", b02["delta_1_micro_codes"])
@@ -168,6 +186,141 @@ class SyntheticBudgetVerificationTests(unittest.TestCase):
         self.assertEqual(report["series_count"], 3)
         self.assertIn("cumulative_cap", report["within_attempt2_over_cap_codes"])
 
+    def test_exact_boundaries_line_cap_plus1_canary_ceil_and_480_c_cap_vs_main(self) -> None:
+        report = lc02b_budget.verify_exact_budget_boundaries()
+        self.assertEqual(report["status"], "ok")
+        # 1) Line cap exact vs +1 micro-USD (parted B-01 and non-parted B-03).
+        self.assertTrue(report["line_cap"]["b01_exact_accepted"])
+        self.assertIn("limit_exceeds_line_cap", report["line_cap"]["b01_plus1_codes"])
+        self.assertTrue(report["line_cap"]["b03_exact_accepted"])
+        self.assertIn("limit_exceeds_line_cap", report["line_cap"]["b03_plus1_codes"])
+
+        # 2) Canary integer ceiling rounding (non-divisible < .5 rounds UP, exact divisible stays exact).
+        self.assertEqual(report["canary_ceiling"]["ceil_1_1"], 2)
+        self.assertEqual(report["canary_ceiling"]["exact_125_250"], 240)
+        self.assertEqual(report["canary_ceiling"]["ceil_2m_10m_plus1"], 6_720_001)
+        self.assertTrue(report["canary_ceiling"]["doc_ceil_no_canary_fault"])
+        self.assertIn("canary_part_mismatch", report["canary_ceiling"]["doc_floor_codes"])
+        self.assertIn("part_formula_mismatch", report["canary_ceiling"]["doc_floor_codes"])
+        self.assertTrue(report["canary_ceiling"]["expected_canary_exact_accepted"])
+        self.assertIn("canary_part_mismatch", report["canary_ceiling"]["expected_canary_plus1_codes"])
+
+        # 3) 480 * C_cap == main (accepted) vs 480 * C_cap == main + 1 (rejected).
+        self.assertEqual(report["main_vs_480_c_cap"]["c_cap_usd_micros"], 1_200_000)
+        self.assertEqual(report["main_vs_480_c_cap"]["main_exact_usd_micros"], 576_000_000)
+        self.assertTrue(report["main_vs_480_c_cap"]["exact_equal_accepted"])
+        self.assertIn("c_cap_exceeds_main", report["main_vs_480_c_cap"]["short_by_1_micro_codes"])
+
+    def test_every_budget_group_fails_closed_when_validator_wrongly_accepts(self) -> None:
+        real_validate_repo = lc02b_budget.vba.validate_repo
+        real_validate_doc = lc02b_budget.vba.validate_authorization_document
+
+        # Group 1: verify_thirteen_monetary_lines - non-parted wrongly accepted AND B-11-only wrongly accepted.
+        with mock.patch.object(
+            lc02b_budget.vba,
+            "validate_repo",
+            side_effect=_accept_repo_at_call(real_validate_repo, 1),
+        ):
+            with self.assertRaises(AssertionError):
+                lc02b_budget.verify_thirteen_monetary_lines()
+
+        def _accept_b11_only(doc: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(doc, dict) and doc.get("budget_line") == "B-11":
+                return []
+            return real_validate_doc(doc, *args, **kwargs)
+
+        with mock.patch.object(
+            lc02b_budget.vba,
+            "validate_authorization_document",
+            side_effect=_accept_b11_only,
+        ):
+            with self.assertRaises(AssertionError):
+                lc02b_budget.verify_thirteen_monetary_lines()
+
+        # Group 2: verify_d79_item6_seven_counterexamples - EVERY one of the 7 cases MUST raise!
+        for case_idx in range(7):
+            with self.subTest(group="d79_item6", case_idx=case_idx):
+                with mock.patch.object(
+                    lc02b_budget.vba,
+                    "validate_repo",
+                    side_effect=_accept_repo_at_call(real_validate_repo, case_idx),
+                ):
+                    with self.assertRaises(AssertionError):
+                        lc02b_budget.verify_d79_item6_seven_counterexamples()
+
+        # Group 3: verify_f2b_g007_assertions - wrongly accepting flagship $724 without manifest
+        # AND wrongly marking subsequent B-07/B-09 $1,080 feasible both raise!
+        with mock.patch.object(
+            lc02b_budget.vba,
+            "validate_repo",
+            return_value={"valid": True, "files": [], "collection_errors": []},
+        ):
+            with self.assertRaises(AssertionError):
+                lc02b_budget.verify_f2b_g007_assertions()
+        with mock.patch.object(
+            lc02b_budget.vba,
+            "L2_ARM_RUNS",
+            {"B-07": 1, "B-09": 1},
+        ):
+            with self.assertRaises(AssertionError):
+                lc02b_budget.verify_f2b_g007_assertions()
+
+        # Group 4: verify_reauthorization_and_remaining_values - wrongly accepting fails closed,
+        # including selectively on renewal_remainder_negative and first-auth zero-part!
+        with mock.patch.object(
+            lc02b_budget.vba,
+            "validate_repo",
+            return_value={"valid": True, "files": [], "collection_errors": []},
+        ):
+            with self.assertRaises(AssertionError):
+                lc02b_budget.verify_reauthorization_and_remaining_values()
+        # Selective check on negative-remainder call (#11) and first-auth zero-part call (#13):
+        for neg_call_idx in (11, 13):
+            with self.subTest(group="reauth_renewal", neg_call_idx=neg_call_idx):
+                with mock.patch.object(
+                    lc02b_budget.vba,
+                    "validate_repo",
+                    side_effect=_accept_repo_at_call(real_validate_repo, neg_call_idx),
+                ):
+                    with self.assertRaises(AssertionError):
+                        lc02b_budget.verify_reauthorization_and_remaining_values()
+
+        # Group 5: verify_bc4_series_scoped_cumulative_cap - wrongly accepting over-cap series raises!
+        with mock.patch.object(
+            lc02b_budget.vba,
+            "validate_repo",
+            side_effect=_accept_repo_at_call(real_validate_repo, 1),
+        ):
+            with self.assertRaises(AssertionError):
+                lc02b_budget.verify_bc4_series_scoped_cumulative_cap()
+
+        # Group 6: verify_exact_budget_boundaries - every negative boundary call MUST raise!
+        for neg_call_idx in (1, 3, 5, 7):
+            with self.subTest(group="exact_boundaries", neg_call_idx=neg_call_idx):
+                with mock.patch.object(
+                    lc02b_budget.vba,
+                    "validate_repo",
+                    side_effect=_accept_repo_at_call(real_validate_repo, neg_call_idx),
+                ):
+                    with self.assertRaises(AssertionError):
+                        lc02b_budget.verify_exact_budget_boundaries()
+
+        def _accept_canary_floor_doc_only(doc: Any, *args: Any, **kwargs: Any) -> Any:
+            snaps = kwargs.get("price_snapshots") or {}
+            if (2_000_000, 10_000_001) in snaps.values() and isinstance(doc, dict):
+                parts = doc.get("parts") or ()
+                if any(p.get("part") == "canary" and p.get("limit_usd_micros") == 6_720_000 for p in parts):
+                    return []
+            return real_validate_doc(doc, *args, **kwargs)
+
+        with mock.patch.object(
+            lc02b_budget.vba,
+            "validate_authorization_document",
+            side_effect=_accept_canary_floor_doc_only,
+        ):
+            with self.assertRaises(AssertionError):
+                lc02b_budget.verify_exact_budget_boundaries()
+
     def test_run_all_budget_checks_end_to_end(self) -> None:
         report = lc02b_budget.run_all_budget_checks()
         self.assertEqual(report["status"], "ok")
@@ -176,6 +329,7 @@ class SyntheticBudgetVerificationTests(unittest.TestCase):
             [
                 "bc4_series_scoped_cumulative_cap",
                 "d79_item6_seven_counterexamples",
+                "exact_budget_boundaries",
                 "f2b_g007_assertions",
                 "reauthorization_and_remaining_values",
                 "thirteen_monetary_lines",
