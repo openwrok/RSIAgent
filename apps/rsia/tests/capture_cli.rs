@@ -23,7 +23,15 @@ fn run_rsia_capture(
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn rsia capture");
-    child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(stdin_bytes)
+    {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "unexpected stdin write error: {err}"
+        );
+    }
     let out = child.wait_with_output().expect("wait rsia capture");
     (
         out.status.code().unwrap_or(-1),
