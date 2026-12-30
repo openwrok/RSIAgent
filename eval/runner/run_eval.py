@@ -40,11 +40,40 @@ def _load_sibling(name: str, filename: str) -> Any:
 
 
 runner_mod = _load_sibling("rsia_two_arm_runner", "runner.py")
+gate0_report_mod = _load_sibling("rsia_gate0_report", "gate0_report.py")
 metering_proxy = runner_mod.metering_proxy
 dispatch_ledger = runner_mod.dispatch_ledger
 grader_mod = runner_mod.grader_mod
 bwrap_mod = runner_mod.bwrap_mod
 main_dispatch_verify_mod = runner_mod.main_dispatch_verify_mod
+
+
+def _resolve_gate0_main_arms(
+    plan: Sequence[Any],
+    *,
+    treatment_arm: str | None,
+    control_arm: str | None,
+) -> tuple[str, str]:
+    if treatment_arm is not None or control_arm is not None:
+        if (
+            type(treatment_arm) is not str
+            or not treatment_arm.strip()
+            or type(control_arm) is not str
+            or not control_arm.strip()
+            or treatment_arm == control_arm
+        ):
+            raise runner_mod.PreDispatchCheckError(
+                "gate0 main requires distinct non-empty treatment_arm and control_arm"
+            )
+        return treatment_arm, control_arm
+    plan_arms = {str(spec.arm) for spec in plan}
+    if plan_arms <= {"Mem-Min", "No-Mem-Matched"}:
+        return "Mem-Min", "No-Mem-Matched"
+    if plan_arms <= {"mem_min", "no_mem_matched"}:
+        return "mem_min", "no_mem_matched"
+    raise runner_mod.PreDispatchCheckError(
+        "gate0 main requires explicit treatment_arm and control_arm for non-canonical arm names"
+    )
 
 
 def grader_bwrap_isolation_supported() -> bool:
@@ -98,6 +127,11 @@ def run_production_evaluation(
     forbidden_arm_names: Sequence[str] = (),
     bait_credential: str | None = None,
     on_arm_complete: Callable[[dict[str, Any]], bool] | None = None,
+    expected_runs_per_arm: int | None = None,
+    interim_seed: int | None = None,
+    interim_valid_clusters: int = gate0_report_mod.DEFAULT_INTERIM_VALID_CLUSTERS,
+    treatment_arm: str | None = None,
+    control_arm: str | None = None,
     allow_resume: bool = True,
     require_bwrap_isolation: bool = True,
     require_grader_bwrap_isolation: bool = True,
@@ -162,6 +196,45 @@ def run_production_evaluation(
                 "non-loopback production runs require pinned bwrap_executor_argv"
             )
 
+    effective_on_arm_complete = on_arm_complete
+    if level == "gate0" and part == "main":
+        if on_arm_complete is not None:
+            raise runner_mod.PreDispatchCheckError(
+                "gate0 main automatically wires InterimStopMonitor; external on_arm_complete is forbidden"
+            )
+        if type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1:
+            raise runner_mod.PreDispatchCheckError(
+                "gate0 main requires integer expected_runs_per_arm >= 1"
+            )
+        if type(interim_seed) is not int:
+            raise runner_mod.PreDispatchCheckError(
+                "gate0 main requires integer interim_seed"
+            )
+        if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
+            raise runner_mod.PreDispatchCheckError(
+                "gate0 main requires integer interim_valid_clusters >= 1"
+            )
+        cluster_order: list[str] = []
+        seen_clusters: set[str] = set()
+        for spec in plan:
+            cid = str(spec.cluster_id)
+            if cid not in seen_clusters:
+                seen_clusters.add(cid)
+                cluster_order.append(cid)
+        if not cluster_order:
+            raise runner_mod.PreDispatchCheckError("gate0 main requires a non-empty plan")
+        eff_treat, eff_ctrl = _resolve_gate0_main_arms(
+            plan, treatment_arm=treatment_arm, control_arm=control_arm
+        )
+        effective_on_arm_complete = gate0_report_mod.InterimStopMonitor(
+            cluster_order=cluster_order,
+            treatment_arm=eff_treat,
+            control_arm=eff_ctrl,
+            expected_runs_per_arm=expected_runs_per_arm,
+            interim_valid_clusters=interim_valid_clusters,
+            seed=interim_seed,
+        )
+
     factory, verified_main_commit = runner_mod.make_verified_bound_proxy_factory(
         ledger=ledger,
         repo_root=Path(repo_root),
@@ -215,7 +288,7 @@ def run_production_evaluation(
         pilot_cap_out=pilot_cap_out,
         wall_clock_limit_ms=wall_clock_limit_ms,
         per_arm_auth_check=factory.reverify_authorization,
-        on_arm_complete=on_arm_complete,
+        on_arm_complete=effective_on_arm_complete,
         allow_resume=bool(allow_resume),
         require_bwrap_isolation=bool(require_bwrap_isolation),
         require_grader_bwrap_isolation=bool(require_grader_bwrap_isolation),
@@ -330,6 +403,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             exposure_ledger_path=(
                 Path(cfg["exposure_ledger_path"]) if cfg.get("exposure_ledger_path") else None
             ),
+            expected_runs_per_arm=cfg.get("expected_runs_per_arm"),
+            interim_seed=cfg.get("interim_seed"),
+            interim_valid_clusters=int(
+                cfg.get("interim_valid_clusters", gate0_report_mod.DEFAULT_INTERIM_VALID_CLUSTERS)
+            ),
+            treatment_arm=cfg.get("treatment_arm"),
+            control_arm=cfg.get("control_arm"),
             allow_resume=bool(cfg.get("allow_resume", True)),
             require_bwrap_isolation=bool(cfg.get("require_bwrap_isolation", True)),
             require_grader_bwrap_isolation=bool(cfg.get("require_grader_bwrap_isolation", True)),
