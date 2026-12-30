@@ -30,6 +30,7 @@ use evo_core::curriculum::ProbeTerminal;
 use evo_core::replay::{ReplaySimulationProfile, WorldPartition};
 use evo_core::strategy::{ElasticPolicyV1, ExplorationCapsV1};
 use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, now};
+pub use evo_storage::memory::banks::InstanceKind;
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -120,6 +121,9 @@ fn required_management_role(ctx: &Context, operation: &str) -> Result<()> {
         | "development.probe_compose.disable"
         // Model service registration/retirement is Admin-only (plan2:AM-38).
         | "service.register"
+        // Basic development control registration is Admin-only and additionally
+        // forbids the Admin actor from acting as executor or grader (plan2:D-58).
+        | "development.control.register"
         // Host surface and certification registration is Admin-only (plan2:D-57, plan2:AM-41).
         | "host_surface.register" => ctx.require(&[Role::Admin]),
         op if memory_records_archive::OPERATIONS.contains(&op) => {
@@ -136,11 +140,12 @@ fn required_management_role(ctx: &Context, operation: &str) -> Result<()> {
 pub use evo_storage::{
     ManagementAssetExportResultV2, ManagementAssetExportState, ManagementBackupResultV2,
     ManagementBudgetResultV2, ManagementCancelArrival, ManagementConsolidationClaimState,
-    ManagementConsolidationTriggerState, ManagementDiagnostic, ManagementDiagnosticLedger,
-    ManagementForeignLedgerCall, ManagementHostSurfaceResultV2, ManagementImportResultState,
-    ManagementImportResultV2, ManagementImportStatusCounts, ManagementJob, ManagementJobState,
-    ManagementJobV2, ManagementLedgerAmount, ManagementLedgerCallEvent,
-    ManagementMissingLedgerCall, ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
+    ManagementConsolidationTriggerState, ManagementDevelopmentControlResultV2,
+    ManagementDiagnostic, ManagementDiagnosticLedger, ManagementForeignLedgerCall,
+    ManagementHostSurfaceResultV2, ManagementImportResultState, ManagementImportResultV2,
+    ManagementImportStatusCounts, ManagementJob, ManagementJobState, ManagementJobV2,
+    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMissingLedgerCall,
+    ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
     ManagementOptimizationCallRef, ManagementOptimizationProgressV2,
     ManagementOptimizationResultV2, ManagementOptimizationStageRef, ManagementPartialResultV2,
     ManagementPendingTerminalState, ManagementProbeComposeResultV2, ManagementResult,
@@ -474,7 +479,25 @@ pub const DEVELOPMENT_PROBE_COMPOSE_ENABLE_SCHEMA: &str =
     "rsia.management.development_probe_compose_enable.v1";
 pub const DEVELOPMENT_PROBE_COMPOSE_DISABLE_SCHEMA: &str =
     "rsia.management.development_probe_compose_disable.v1";
+pub const DEVELOPMENT_CONTROL_REGISTER_SCHEMA: &str =
+    "rsia.management.development_control_register.v1";
 pub const HOST_SURFACE_REGISTER_SCHEMA: &str = "rsia.host_surface_register.v1";
+
+const DEV_CONTROL_MAX_TASKS: usize = 64;
+const DEV_PROPOSER_ACTOR: &str = "rsia-engine-worker";
+const DEV_EXECUTOR_ACTOR: &str = "rsia-dev-executor";
+const DEV_GRADER_ACTOR: &str = "rsia-dev-grader";
+const FORMAL_EXECUTOR_ACTOR: &str = "rsia-engine-dev-executor";
+const FORMAL_GRADER_ACTOR: &str = "rsia-engine-dev-grader";
+
+fn deserialize_present_value<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
 
 fn deserialize_optional_non_null_string<'de, D>(
     deserializer: D,
@@ -494,6 +517,44 @@ where
     serde_json::Map::<String, Value>::deserialize(deserializer)
         .map(Value::Object)
         .map(Some)
+}
+
+/// `development.control.register` basic control payload (plan2:D-58, plan2:D-123).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopmentControlSpec {
+    pub evaluator: String,
+    pub id: String,
+    pub billing_scope: String,
+    pub root_budget_id: String,
+    pub executor_actor: String,
+    pub grader_actor: String,
+    pub proposer_actor: String,
+    pub manifest_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_value"
+    )]
+    pub task_selectors: Option<Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_value"
+    )]
+    pub task_pool: Option<Value>,
+    pub environment_digest: String,
+    pub rules_digest: String,
+    pub tools_digest: String,
+}
+
+/// `development.control.register` management request (plan2:D-58, plan2:D-123).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopmentControlRegisterRequest {
+    pub schema_version: String,
+    pub request_key: String,
+    pub control: DevelopmentControlSpec,
 }
 
 /// `host_surface.register` request wire (`rsia.host_surface_register.v1`,
@@ -720,6 +781,7 @@ enum ParsedRequest {
     DevelopmentProbeComposeEnable(Box<DevelopmentProbeComposeEnableRequest>),
     DevelopmentProbeComposeDisable(Box<DevelopmentProbeComposeDisableRequest>),
     ServiceRegister(Box<ServiceRegisterManagementRequest>),
+    DevelopmentControlRegister(Box<DevelopmentControlRegisterRequest>),
     HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
 }
 
@@ -769,6 +831,7 @@ impl<'de> Deserialize<'de> for ParsedRequest {
             DevelopmentProbeComposeEnable(Box<DevelopmentProbeComposeEnableRequest>),
             DevelopmentProbeComposeDisable(Box<DevelopmentProbeComposeDisableRequest>),
             ServiceRegister(Box<ServiceRegisterManagementRequest>),
+            DevelopmentControlRegister(Box<DevelopmentControlRegisterRequest>),
             HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
         }
         Ok(
@@ -818,6 +881,7 @@ impl<'de> Deserialize<'de> for ParsedRequest {
                     }
                     Self::ServiceRegister(value)
                 }
+                Other::DevelopmentControlRegister(value) => Self::DevelopmentControlRegister(value),
                 Other::HostSurfaceRegister(value) => Self::HostSurfaceRegister(value),
             },
         )
@@ -961,6 +1025,12 @@ impl ManagementDispatcher {
         Ok(dispatcher)
     }
 
+    /// Applies process-level configuration for synchronous management commands.
+    pub fn with_command_config(mut self, config: CommandConfig) -> Self {
+        self.command_config = config;
+        self
+    }
+
     /// Lets a test reach the oversized closing without millions of ledger rows.
     /// It only lowers the bound.
     #[doc(hidden)]
@@ -1056,6 +1126,17 @@ impl ManagementDispatcher {
         operation: &str,
         payload: Value,
     ) -> Result<VersionedManagementJob> {
+        self.submit_detailed(ctx, operation, payload)
+            .await
+            .map_err(command_error_to_engine)
+    }
+
+    async fn submit_detailed(
+        &self,
+        ctx: &Context,
+        operation: &str,
+        payload: Value,
+    ) -> std::result::Result<VersionedManagementJob, CommandError> {
         self.require_trusted(ctx)?;
         let job = persist_management_with_approval_presence(
             ctx,
@@ -1871,8 +1952,16 @@ impl ParsedRequest {
             Self::DevelopmentProbeComposeEnable(request) => &request.request_key,
             Self::DevelopmentProbeComposeDisable(request) => &request.request_key,
             Self::ServiceRegister(request) => &request.request_key,
+            Self::DevelopmentControlRegister(request) => &request.request_key,
             Self::HostSurfaceRegister(request) => &request.request_key,
         }
+    }
+}
+
+fn command_error_to_engine(error: CommandError) -> Error {
+    match error {
+        CommandError::Engine(error) => error,
+        CommandError::Refusal { code, .. } => Error::Invalid(code.into()),
     }
 }
 
@@ -1891,6 +1980,7 @@ async fn persist_management(
         crate::host_certification::ApprovalPresence::Unenforced,
     )
     .await
+    .map_err(command_error_to_engine)
 }
 
 async fn persist_management_with_approval_presence(
@@ -1899,11 +1989,11 @@ async fn persist_management_with_approval_presence(
     operation: &str,
     payload: Value,
     approval_presence: crate::host_certification::ApprovalPresence,
-) -> Result<VersionedManagementJob> {
+) -> std::result::Result<VersionedManagementJob, CommandError> {
     let entry = evo_core::management_registry::lookup(operation)
         .ok_or_else(|| Error::Invalid("unknown_management_operation".into()))?;
     if entry.plane != evo_core::management_registry::Plane::Dispatch {
-        return Err(Error::Invalid("management_operation_plane_mismatch".into()));
+        return Err(Error::Invalid("management_operation_plane_mismatch".into()).into());
     }
     // Phase-2 names are registered and not yet wired (plan2:A0A-10): refused
     // before payload parsing or any write. The views check the role first, so
@@ -1913,21 +2003,23 @@ async fn persist_management_with_approval_presence(
         if entry.role == evo_core::management_registry::RoleRequirement::ViewReader {
             ctx.require(&[Role::Admin, Role::Evaluator])?;
             if views::is_view_wired(entry.name) {
-                return Err(Error::Invalid(
-                    "management operation requires dedicated route".into(),
-                ));
+                return Err(
+                    Error::Invalid("management operation requires dedicated route".into()).into(),
+                );
             }
         }
-        return Err(Error::Invalid("management_operation_not_wired".into()));
+        return Err(Error::Invalid("management_operation_not_wired".into()).into());
     }
     if entry.execution != evo_core::management_registry::ExecutionKind::AsyncJob {
-        return Err(Error::Invalid(
-            "management operation requires dedicated route".into(),
-        ));
+        return Err(Error::Invalid("management operation requires dedicated route".into()).into());
     }
     required_management_role(ctx, operation)?;
     let request = parse_request(operation, payload)?;
-    validate_request_authority(ctx, &request)?;
+    if let ParsedRequest::DevelopmentControlRegister(register) = &request {
+        validate_development_control_submit_stateless(ctx, register)?;
+    } else {
+        validate_request_authority(ctx, &request)?;
+    }
     identifier(request.request_key())?;
     let payload_digest = fingerprint(&request)?;
     let job_id = stable_id("management-job", ctx, operation, request.request_key());
@@ -1942,9 +2034,9 @@ async fn persist_management_with_approval_presence(
             || old.private_input_ref != private_id
             || old.payload_digest != payload_digest
         {
-            return Err(Error::Conflict(
-                "cached management job differs from its request".into(),
-            ));
+            return Err(
+                Error::Conflict("cached management job differs from its request".into()).into(),
+            );
         }
         let current = load_job_record_in_session(ctx, &mut session, &job_id).await?;
         let actual = current.identity();
@@ -1953,13 +2045,17 @@ async fn persist_management_with_approval_presence(
             || actual.payload_digest != payload_digest
             || actual.private_input_ref != private_id
         {
-            return Err(Error::Conflict(
-                "persisted management payload digest changed".into(),
-            ));
+            return Err(
+                Error::Conflict("persisted management payload digest changed".into()).into(),
+            );
         }
         // Never rewrite an old terminal, its cached v1 response or its input.
         session.commit().await?;
         return Ok(current);
+    }
+    if let ParsedRequest::DevelopmentControlRegister(register) = &request {
+        validate_development_control_actors_in_session(&mut session, ctx, &register.control)
+            .await?;
     }
     let dependencies = private_dependencies(ctx, &mut session, &request).await?;
     ensure_dependencies_live(ctx, &mut session, &dependencies).await?;
@@ -1974,9 +2070,9 @@ async fn persist_management_with_approval_presence(
             .any(|(kind, source)| kind == "artifact" && source == &id)
             && !session.seed_reset_closure_live(ctx, &id).await?
         {
-            return Err(Error::Conflict(
-                "seed reset stage source closure is unavailable".into(),
-            ));
+            return Err(
+                Error::Conflict("seed reset stage source closure is unavailable".into()).into(),
+            );
         }
     }
     // §6.7.5 Q-46: invalid probe_compose.enable must fail closed BEFORE
@@ -2199,7 +2295,10 @@ struct JobOutcome {
 impl JobOutcome {
     fn has_committed_side_effect(&self) -> bool {
         // Both replays of an already committed business fact write nothing new.
-        if self.step == "experiment_already_registered" || self.step == "call_already_reconciled" {
+        if self.step == "experiment_already_registered"
+            || self.step == "call_already_reconciled"
+            || self.step == "development_control_already_registered"
+        {
             return false;
         }
         match self.result.as_ref() {
@@ -2245,6 +2344,7 @@ impl JobOutcome {
             Some(ManagementResultV2::ProbeCompose(_)) => true,
             // Service registration/retirement commits a registration row and audit.
             Some(ManagementResultV2::ServiceRegistration(_)) => true,
+            Some(ManagementResultV2::DevelopmentControl(_)) => true,
             // Host surface registration commits the surface record, optional
             // certification record, audit rows, and terminal job state together.
             Some(ManagementResultV2::HostSurface(_)) => true,
@@ -3363,6 +3463,12 @@ async fn execute_request_with_smoke_and_approval(
                     control,
                     smoke_transport,
                 )
+            })
+            .await;
+        }
+        ParsedRequest::DevelopmentControlRegister(request) => {
+            return crate::boxed(|| {
+                run_development_control_register(ctx, store, claimed.clone(), *request, control)
             })
             .await;
         }
@@ -5368,6 +5474,432 @@ async fn run_probe_compose_disable(
     commit_management_outcome(session, claimed, finished).await
 }
 
+fn invalid_field(field: &'static str) -> CommandError {
+    CommandError::detailed("invalid_input", [("field", serde_json::json!(field))])
+}
+
+fn validate_development_control_selectors_with<T, K, F>(
+    value: &Value,
+    mut parse_and_validate: F,
+) -> std::result::Result<Vec<T>, CommandError>
+where
+    K: Ord,
+    F: FnMut(&Value) -> std::result::Result<(K, T), CommandError>,
+{
+    let Some(items) = value.as_array() else {
+        return Err(invalid_field("task_selectors"));
+    };
+    if items.is_empty() || items.len() > DEV_CONTROL_MAX_TASKS {
+        return Err(invalid_field("task_selectors"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::with_capacity(items.len());
+    for item in items {
+        let (key, parsed) = parse_and_validate(item)?;
+        if !seen.insert(key) {
+            return Err(invalid_field("task_selectors"));
+        }
+        resolved.push(parsed);
+    }
+    Ok(resolved)
+}
+
+fn validate_development_control_selectors(
+    value: &Value,
+) -> std::result::Result<
+    Vec<(
+        evo_core::evaluation::config_precedence_generator::ClosedCaseSelector,
+        Value,
+    )>,
+    CommandError,
+> {
+    use evo_core::evaluation::DataUse;
+    use evo_core::evaluation::config_precedence_generator::{
+        ClosedCaseSelector, Layers, generate_case, parse_case_selector,
+    };
+    validate_development_control_selectors_with(value, |item| {
+        let parsed = parse_case_selector(item).map_err(|_| invalid_field("task_selectors"))?;
+        let ClosedCaseSelector::Task {
+            template,
+            layer_count,
+            key_type,
+            placement,
+            seed,
+        } = parsed
+        else {
+            return Err(invalid_field("task_selectors"));
+        };
+        let key = (
+            template.code(),
+            layer_count.code(),
+            key_type.code(),
+            placement.code(),
+            seed.number(),
+        );
+        let case = generate_case(parsed).map_err(|_| invalid_field("task_selectors"))?;
+        if case.data_use() != DataUse::Development {
+            return Err(invalid_field("task_selectors"));
+        }
+        let layers_num: u64 = match layer_count {
+            Layers::L2 => 2,
+            Layers::L3 => 3,
+        };
+        let canonical = serde_json::json!({
+            "template": template.code(),
+            "layer_count": layers_num,
+            "key_type": key_type.code(),
+            "placement": placement.code(),
+            "seed": seed.number(),
+        });
+        Ok((key, (parsed, canonical)))
+    })
+}
+
+fn validate_development_control_submit_stateless(
+    ctx: &Context,
+    request: &DevelopmentControlRegisterRequest,
+) -> std::result::Result<(), CommandError> {
+    ctx.require(&[Role::Admin])?;
+    if request.schema_version != DEVELOPMENT_CONTROL_REGISTER_SCHEMA {
+        return Err(CommandError::refusal("invalid_input"));
+    }
+    let c = &request.control;
+    identifier(&request.request_key)?;
+    for value in [&c.id, &c.billing_scope, &c.root_budget_id, &c.manifest_id] {
+        identifier(value)?;
+    }
+    for (field, actor) in [
+        ("executor_actor", &c.executor_actor),
+        ("grader_actor", &c.grader_actor),
+        ("proposer_actor", &c.proposer_actor),
+    ] {
+        if identifier(actor).is_err() {
+            return Err(invalid_field(field));
+        }
+    }
+    if ctx.actor() == c.executor_actor || ctx.actor() == c.grader_actor {
+        return Err(Error::Forbidden.into());
+    }
+    validate_sha256_hex(&c.environment_digest, "environment_digest")?;
+    validate_sha256_hex(&c.rules_digest, "rules_digest")?;
+    validate_sha256_hex(&c.tools_digest, "tools_digest")?;
+
+    let Some(evaluator) = crate::development_evaluator::evaluator_by_name(&c.evaluator) else {
+        return Err(invalid_field("evaluator"));
+    };
+    if evaluator.consumption != crate::development::CandidateConsumption::ProjectionConsumed {
+        return Err(invalid_field("evaluator"));
+    }
+    if c.executor_actor == c.grader_actor {
+        return Err(invalid_field("grader_actor"));
+    }
+    if c.proposer_actor == c.executor_actor || c.proposer_actor == c.grader_actor {
+        return Err(invalid_field("proposer_actor"));
+    }
+    match (&c.task_selectors, &c.task_pool) {
+        (Some(selectors), None) => {
+            validate_development_control_selectors(selectors)?;
+        }
+        (None, Some(_)) => {
+            return Err(invalid_field("task_pool"));
+        }
+        _ => {
+            return Err(CommandError::refusal("invalid_input"));
+        }
+    }
+    Ok(())
+}
+
+/// Collects verified `principals.worker.actor` values from formal hosts and
+/// their witnessed principal-set observations in `ctx.namespace()` (plan2:D-98,
+/// plan2:D-123). Unwitnessed or tampered observations are ignored (fail-closed).
+async fn registered_formal_worker_actors_in_session(
+    session: &mut Session,
+    ctx: &Context,
+) -> Result<BTreeSet<String>> {
+    use crate::formal_authority::{
+        HOST_SCHEMA, HOST_SCHEMA_V2, HOST_SCHEMA_V3, LoadedRegisteredFormalHost,
+        PRINCIPAL_SET_OBSERVATION_SCHEMA_V2, PRINCIPALS_SCHEMA, RegisteredPrincipalSet,
+        content_digest, require_content_witness,
+    };
+
+    let mut actors = BTreeSet::new();
+    for schema in [HOST_SCHEMA, HOST_SCHEMA_V2, HOST_SCHEMA_V3] {
+        for (host_id, host_body) in session.artifacts_by_schema(ctx, schema).await? {
+            if require_content_witness(session, ctx, "artifact", &host_id, &host_body, Role::Admin)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(host) = serde_json::from_value::<LoadedRegisteredFormalHost>(host_body) else {
+                continue;
+            };
+            if host.id != host_id || host.namespace != ctx.namespace() {
+                continue;
+            }
+            let obs_id = format!("formal-principals-{}", host.id);
+            let Some(obs_body) = session.get::<Value>(ctx, "artifact", &obs_id).await? else {
+                continue;
+            };
+            if require_content_witness(session, ctx, "artifact", &obs_id, &obs_body, Role::Admin)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(host_digest) = fingerprint(&host) else {
+                continue;
+            };
+            if obs_body.get("id").and_then(Value::as_str) != Some(obs_id.as_str())
+                || obs_body.get("namespace").and_then(Value::as_str) != Some(ctx.namespace())
+                || obs_body.get("host_digest").and_then(Value::as_str) != Some(host_digest.as_str())
+            {
+                continue;
+            }
+            let Some(principals_val) = obs_body.get("principals").cloned() else {
+                continue;
+            };
+            let Ok(principals) = serde_json::from_value::<RegisteredPrincipalSet>(principals_val)
+            else {
+                continue;
+            };
+            if principals.schema_version != PRINCIPALS_SCHEMA {
+                continue;
+            }
+            if let Some(serving_host) = host.serving() {
+                if obs_body.get("schema_version").and_then(Value::as_str)
+                    != Some(PRINCIPAL_SET_OBSERVATION_SCHEMA_V2)
+                {
+                    continue;
+                }
+                let serving = &serving_host.serving_principal;
+                let Some(row) = session.object_row(ctx, "artifact", &obs_id).await? else {
+                    continue;
+                };
+                if row.owner != serving.actor {
+                    continue;
+                }
+                let Ok(obs_op) = fingerprint(&(ctx.namespace(), "artifact", obs_id.as_str()))
+                    .map(|fp| format!("formal.serving.content.v1.{fp}"))
+                else {
+                    continue;
+                };
+                let Ok(obs_digest) = content_digest(&obs_body) else {
+                    continue;
+                };
+                let Ok(obs_ent) =
+                    fingerprint(&(ctx.namespace(), "artifact", obs_id.as_str(), obs_digest))
+                else {
+                    continue;
+                };
+                if !session
+                    .has_role_audit_witness(ctx, Role::Worker, &obs_op, &obs_ent)
+                    .await?
+                {
+                    continue;
+                }
+                if obs_body.get("serving_uid").and_then(Value::as_u64)
+                    != Some(u64::from(serving.uid))
+                    || obs_body
+                        .get("serving_executable_digest")
+                        .and_then(Value::as_str)
+                        != Some(serving.code_digest.as_str())
+                    || obs_body.get("serving_workspace").and_then(Value::as_str)
+                        != Some(serving.workspace.as_str())
+                    || obs_body
+                        .get("serving_pid")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
+                {
+                    continue;
+                }
+                if principals.validate_serving_host(serving_host).is_err() {
+                    continue;
+                }
+                actors.insert(principals.worker.actor);
+            } else {
+                if obs_body.get("schema_version").and_then(Value::as_str)
+                    != Some("rsia.formal_principal_set_observation.v1")
+                {
+                    continue;
+                }
+                if require_content_witness(
+                    session,
+                    ctx,
+                    "artifact",
+                    &obs_id,
+                    &obs_body,
+                    Role::Evaluator,
+                )
+                .await
+                .is_err()
+                {
+                    continue;
+                }
+                if obs_body.get("grader_uid").and_then(Value::as_u64)
+                    != Some(u64::from(host.grader_uid))
+                    || obs_body
+                        .get("grader_executable_digest")
+                        .and_then(Value::as_str)
+                        != Some(host.grader_code_digest.as_str())
+                    || obs_body.get("grader_workspace").and_then(Value::as_str)
+                        != Some(host.grader_workspace.as_str())
+                    || obs_body
+                        .get("grader_pid")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
+                {
+                    continue;
+                }
+                let valid = if let Some(v2) = host.complete() {
+                    principals.validate_complete_host(v2).is_ok()
+                } else if let Some(v1) = host.legacy() {
+                    principals.validate(v1).is_ok()
+                } else {
+                    false
+                };
+                if valid {
+                    actors.insert(principals.worker.actor);
+                }
+            }
+        }
+    }
+    Ok(actors)
+}
+
+async fn validate_development_control_actors_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    control: &DevelopmentControlSpec,
+) -> std::result::Result<(), CommandError> {
+    let formal_host_count = session.count_formal_host_registrations_instance().await?;
+    if formal_host_count == 0 {
+        if control.executor_actor != DEV_EXECUTOR_ACTOR {
+            return Err(invalid_field("executor_actor"));
+        }
+        if control.grader_actor != DEV_GRADER_ACTOR {
+            return Err(invalid_field("grader_actor"));
+        }
+        if control.proposer_actor != DEV_PROPOSER_ACTOR {
+            return Err(invalid_field("proposer_actor"));
+        }
+        return Ok(());
+    }
+    if control.executor_actor != FORMAL_EXECUTOR_ACTOR {
+        return Err(invalid_field("executor_actor"));
+    }
+    if control.grader_actor != FORMAL_GRADER_ACTOR {
+        return Err(invalid_field("grader_actor"));
+    }
+    let worker_actors = registered_formal_worker_actors_in_session(session, ctx).await?;
+    if !worker_actors.contains(&control.proposer_actor) {
+        return Err(invalid_field("proposer_actor"));
+    }
+    Ok(())
+}
+
+async fn run_development_control_register(
+    ctx: &Context,
+    store: &Store,
+    claimed: ManagementJobV2,
+    request: DevelopmentControlRegisterRequest,
+    control: &WorkerControl,
+) -> Result<ObservedWorkerExit> {
+    use crate::development::projection::{
+        CONFIG_PROJECTION_TARGET, ConfigProjectionControlV1, ConfigProjectionTaskV1,
+        register_config_projection_control_from_management_in_session,
+    };
+    use evo_core::evaluation::config_precedence_generator::{
+        build_descriptive_catalog, generate_case,
+    };
+
+    ctx.require(&[Role::Admin])?;
+    let mut session = store.session().await?;
+    let finished = async {
+        let mut current = begin_management_step(ctx, &mut session, &claimed, control).await?;
+        validate_development_control_submit_stateless(ctx, &request)
+            .map_err(command_error_to_engine)?;
+        validate_development_control_actors_in_session(&mut session, ctx, &request.control)
+            .await
+            .map_err(|err| match err {
+                CommandError::Refusal { .. } => Error::Conflict(
+                    "development control actors no longer match instance formal host state".into(),
+                ),
+                CommandError::Engine(e) => e,
+            })?;
+        let spec = &request.control;
+        if spec.evaluator != CONFIG_PROJECTION_TARGET {
+            return Err(Error::Invalid("unsupported development evaluator".into()));
+        }
+        let selectors = spec
+            .task_selectors
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("missing task_selectors".into()))?;
+        let parsed_selectors =
+            validate_development_control_selectors(selectors).map_err(command_error_to_engine)?;
+        let (profile, materials) = build_descriptive_catalog()?;
+        let mut tasks = Vec::with_capacity(parsed_selectors.len());
+        for (parsed, canonical_selector) in parsed_selectors {
+            let case = generate_case(parsed)?;
+            let cluster_id = profile.registered_cluster_id_against(&materials, case.task_id())?;
+            tasks.push(ConfigProjectionTaskV1::registered(
+                cluster_id,
+                canonical_selector,
+            )?);
+        }
+        let record = ConfigProjectionControlV1::registered(
+            spec.id.clone(),
+            ctx.namespace().to_owned(),
+            spec.billing_scope.clone(),
+            spec.root_budget_id.clone(),
+            spec.executor_actor.clone(),
+            spec.grader_actor.clone(),
+            spec.proposer_actor.clone(),
+            spec.manifest_id.clone(),
+            tasks,
+            spec.environment_digest.clone(),
+            spec.rules_digest.clone(),
+            spec.tools_digest.clone(),
+            Vec::new(),
+            now()?,
+        )?;
+        let (control_digest, already_registered) =
+            register_config_projection_control_from_management_in_session(
+                &mut session,
+                ctx,
+                record,
+            )
+            .await?;
+        let step = if already_registered {
+            "development_control_already_registered"
+        } else {
+            "development_control_registered"
+        };
+        let outcome = JobOutcome {
+            state: ManagementJobState::Succeeded,
+            step: step.into(),
+            result: Some(ManagementResultV2::DevelopmentControl(
+                ManagementDevelopmentControlResultV2::DevelopmentControlRegistered {
+                    control_id: spec.id.clone(),
+                    control_digest,
+                },
+            )),
+            error_code: None,
+        };
+        apply_completed_outcome(&mut current, &outcome)?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
+        session
+            .audit(ctx, "management.job.finish", &current.id)
+            .await?;
+        Ok::<JobOutcome, Error>(outcome)
+    }
+    .await;
+    commit_management_outcome(session, claimed, finished).await
+}
+
 async fn run_host_surface_register(
     ctx: &Context,
     store: &Store,
@@ -6055,6 +6587,10 @@ fn validate_request_authority(ctx: &Context, request: &ParsedRequest) -> Result<
             if let Some(withdrawn_record_id) = &request.withdrawn_record_id {
                 validate_probe_compose_token(withdrawn_record_id, "withdrawn_record_id", 256)?;
             }
+        }
+        ParsedRequest::DevelopmentControlRegister(request) => {
+            validate_development_control_submit_stateless(ctx, request)
+                .map_err(command_error_to_engine)?;
         }
         ParsedRequest::HostSurfaceRegister(request) => {
             ctx.require(&[Role::Admin])?;
@@ -7590,6 +8126,22 @@ async fn consumer_progress(
         }
         return Ok(ConsumerProgress::NotCommitted);
     }
+    if record.identity().operation == "development.control.register" {
+        if is_terminal(record.identity().state)
+            && matches!(
+                record.result(),
+                Some(ManagementResultV2::DevelopmentControl(_))
+            )
+        {
+            return Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                state: record.identity().state,
+                step: record.step().into(),
+                result: record.result(),
+                error_code: record.error_code().map(str::to_owned),
+            })));
+        }
+        return Ok(ConsumerProgress::NotCommitted);
+    }
     if record.identity().operation == "host_surface.register" {
         if is_terminal(record.identity().state)
             && matches!(record.result(), Some(ManagementResultV2::HostSurface(_)))
@@ -8306,7 +8858,9 @@ async fn consumer_progress(
                 }
             }
         }
-        ParsedRequest::OptimizationStep(_) | ParsedRequest::BackupCreate(_) => Err(Error::Internal),
+        ParsedRequest::OptimizationStep(_)
+        | ParsedRequest::BackupCreate(_)
+        | ParsedRequest::DevelopmentControlRegister(_) => Err(Error::Internal),
         ParsedRequest::ServiceRegister(request) => {
             use crate::service_registration::{
                 ServiceRegisterRequest, parse_service_register_request, registration_record,
@@ -9815,6 +10369,11 @@ async fn cancel_job_atomic(
                 && matches!(
                     saved.result,
                     Some(ManagementResultV2::ServiceRegistration(_))
+                ))
+            || (saved.operation == "development.control.register"
+                && matches!(
+                    saved.result,
+                    Some(ManagementResultV2::DevelopmentControl(_))
                 )))
     {
         let mut job = saved.clone();
@@ -9934,6 +10493,7 @@ fn stored_result_has_side_effect(result: Option<&ManagementResultV2>) -> bool {
         Some(ManagementResultV2::Revocation(_)) => true,
         Some(ManagementResultV2::ProbeCompose(_)) => true,
         Some(ManagementResultV2::ServiceRegistration(_)) => true,
+        Some(ManagementResultV2::DevelopmentControl(_)) => true,
         Some(ManagementResultV2::HostSurface(_)) => true,
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
@@ -10253,6 +10813,16 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
                 },
             )));
         }
+        "development.control.register" => match payload["schema_version"].as_str() {
+            Some(DEVELOPMENT_CONTROL_REGISTER_SCHEMA) => ParsedRequest::DevelopmentControlRegister(
+                Box::new(serde_json::from_value(payload).map_err(|_| invalid())?),
+            ),
+            _ => {
+                return Err(Error::Invalid(
+                    "unsupported management payload schema".into(),
+                ));
+            }
+        },
         "host_surface.register" => match payload["schema"].as_str() {
             Some(HOST_SURFACE_REGISTER_SCHEMA) => ParsedRequest::HostSurfaceRegister(Box::new(
                 serde_json::from_value(payload).map_err(|_| invalid())?,
@@ -10311,6 +10881,7 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         ParsedRequest::DevelopmentProbeComposeEnable(request) => &request.schema_version,
         ParsedRequest::DevelopmentProbeComposeDisable(request) => &request.schema_version,
         ParsedRequest::ServiceRegister(_) => unreachable!("service.register returns early"),
+        ParsedRequest::DevelopmentControlRegister(request) => &request.schema_version,
         ParsedRequest::HostSurfaceRegister(request) => &request.schema,
     };
     if actual != &expected {
@@ -10559,7 +11130,7 @@ async fn private_dependencies(
                 crate::trace_export::trace_export_record_id(&request.export_id)?,
             ));
         }
-        ParsedRequest::ServiceRegister(_) => {}
+        ParsedRequest::ServiceRegister(_) | ParsedRequest::DevelopmentControlRegister(_) => {}
     }
     dependencies.sort();
     dependencies.dedup();
@@ -11276,6 +11847,15 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             revision: *revision,
             registration_digest: registration_digest.clone(),
         }],
+        Some(ManagementResultV2::DevelopmentControl(
+            ManagementDevelopmentControlResultV2::DevelopmentControlRegistered {
+                control_id,
+                control_digest,
+            },
+        )) => vec![ManagementCommittedEffect::Control {
+            control_id: control_id.clone(),
+            control_digest: control_digest.clone(),
+        }],
         Some(ManagementResultV2::HostSurface(
             ManagementHostSurfaceResultV2::HostSurfaceRegistered {
                 surface_id,
@@ -11357,7 +11937,18 @@ impl ManagementDispatcher {
         operation: &str,
         payload: Value,
     ) -> Result<ManagementJobStatusV1> {
-        let record = self.submit(ctx, operation, payload).await?;
+        self.submit_status_view_detailed(ctx, operation, payload)
+            .await
+            .map_err(command_error_to_engine)
+    }
+
+    pub(super) async fn submit_status_view_detailed(
+        &self,
+        ctx: &Context,
+        operation: &str,
+        payload: Value,
+    ) -> std::result::Result<ManagementJobStatusV1, CommandError> {
+        let record = self.submit_detailed(ctx, operation, payload).await?;
         let identity = record.identity();
         if identity.state == ManagementJobState::Queued
             && record.generation() == 0
@@ -11373,7 +11964,7 @@ impl ManagementDispatcher {
                 None,
             ));
         }
-        self.status_view(ctx, identity.id).await
+        Ok(self.status_view(ctx, identity.id).await?)
     }
 
     /// Shared projection of actual store-backed lifecycle reads. Never renews,
@@ -11564,6 +12155,35 @@ impl ManagementDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_control_selector_limit_accepts_64_distinct_and_refuses_65_distinct() {
+        let parse_id = |item: &Value| {
+            let id = item
+                .as_u64()
+                .ok_or_else(|| invalid_field("task_selectors"))?;
+            Ok((id, id))
+        };
+        assert!(matches!(
+            validate_development_control_selectors_with(&serde_json::json!([]), parse_id),
+            Err(CommandError::Refusal {
+                code: "invalid_input",
+                details: Some(map),
+            }) if map.get("field") == Some(&serde_json::json!("task_selectors"))
+        ));
+        let sixty_four = Value::Array((0u64..64).map(|i| serde_json::json!(i)).collect());
+        let ok = validate_development_control_selectors_with(&sixty_four, parse_id).unwrap();
+        assert_eq!(ok.len(), 64);
+
+        let sixty_five = Value::Array((0u64..65).map(|i| serde_json::json!(i)).collect());
+        assert!(matches!(
+            validate_development_control_selectors_with(&sixty_five, parse_id),
+            Err(CommandError::Refusal {
+                code: "invalid_input",
+                details: Some(map),
+            }) if map.get("field") == Some(&serde_json::json!("task_selectors"))
+        ));
+    }
 
     #[test]
     fn new_operation_families_are_disjoint_stubs() {

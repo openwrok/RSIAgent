@@ -606,11 +606,15 @@ impl SmokeTransport for BoundedChatSmokeTransport {
             expected_model: &spec.model,
             input_micros_per_million_tokens: spec.input_micros_per_mtok,
             output_micros_per_million_tokens: spec.output_micros_per_mtok,
+            allow_empty_output: true,
         })
         .await
         else {
             return SmokeOutcome::Uncertain;
         };
+        if response.input_tokens == 0 {
+            return SmokeOutcome::Uncertain;
+        }
         let Ok(usage) = fingerprint(&(response.id.as_str(), &response.usage)) else {
             return SmokeOutcome::Uncertain;
         };

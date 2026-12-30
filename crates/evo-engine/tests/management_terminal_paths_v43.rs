@@ -220,6 +220,12 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
+        "run_development_control_register",
+        3,
+        Unrelated("development.control.register only"),
+    ),
+    (
+        "dispatch.rs",
         "run_source_revoke",
         3,
         Unrelated("source.revoke only"),
