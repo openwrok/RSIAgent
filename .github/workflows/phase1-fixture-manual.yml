@@ -1,0 +1,119 @@
+name: Phase-1 release fixture (manual)
+on:
+  workflow_dispatch:
+    inputs:
+      candidates:
+        description: 'Number of candidates with a report (at least 3; default 20)'
+        required: false
+        default: '20'
+        type: string
+permissions:
+  contents: read
+jobs:
+  phase1_fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Require committed lock
+        run: |
+          test -f Cargo.lock
+          test ! -L Cargo.lock
+          git cat-file -e HEAD:Cargo.lock
+          git diff --exit-code HEAD -- Cargo.lock
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build input contract
+        id: build_inputs
+        run: python3 scripts/check_build_inputs.py
+      - name: Exact Rust toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustc --version --verbose
+          cargo --version
+          python3 scripts/check_build_inputs.py --check-runtime
+      - name: Verify kernel tag, root access, and fixture uids
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse --verify refs/tags/rsia-v1.0.1-kernel
+          test "$(git rev-parse refs/tags/rsia-v1.0.1-kernel)" = "f6f46229e2067334383351199476c664627c2589"
+          test "$(git rev-parse 'refs/tags/rsia-v1.0.1-kernel^{commit}')" = "e96a11bf66333f7a8c9c839571ef38033e375813"
+          test "$(sudo id -u)" = "0"
+          for uid in 61001 61002 61003 61004; do
+            ! getent passwd "$uid" >/dev/null
+            sudo python3 -c "import os, sys; u = int(sys.argv[1]); os.setgid(u); os.setuid(u); assert os.getuid() == u and os.geteuid() == u" "$uid"
+          done
+      - name: Generate phase-1 release fixture as root and collect manifest and digests only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_CANDIDATES: ${{ inputs.candidates }}
+        run: |
+          set -euo pipefail
+          CANDIDATES="${FIXTURE_CANDIDATES:-20}"
+          case "$CANDIDATES" in
+            ''|*[!0-9]*)
+              echo "invalid candidates input: $CANDIDATES" >&2
+              exit 2
+              ;;
+          esac
+          test "$CANDIDATES" -ge 3
+          OUT_DIR="/tmp/rsia-fixture-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          test "${#OUT_DIR}" -le 80
+          test ! -e "$OUT_DIR"
+          cleanup() {
+            sudo rm -rf "$OUT_DIR"
+          }
+          trap cleanup EXIT
+          PYTHON_BIN="$(command -v python3)"
+          sudo env \
+            -u CARGO_TARGET_DIR \
+            PATH="$PATH" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            RUSTUP_TOOLCHAIN="1.98.1" \
+            GH_TOKEN="$GH_TOKEN" \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0=safe.directory \
+            GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
+            "$PYTHON_BIN" fixtures/kernel-v1.0.1/generate.py --out "$OUT_DIR" --candidates "$CANDIDATES"
+          rm -rf fixture-evidence
+          mkdir -p fixture-evidence
+          sudo cp "$OUT_DIR/manifest.json" fixture-evidence/manifest.json
+          sudo chown "$(id -u):$(id -g)" fixture-evidence/manifest.json
+          chmod 0644 fixture-evidence/manifest.json
+          python3 - > fixture-evidence/digests.json <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          manifest_bytes = Path("fixture-evidence/manifest.json").read_bytes()
+          manifest = json.loads(manifest_bytes)
+          summary = {
+              "tag": manifest["tag"],
+              "tag_object": manifest["tag_object"],
+              "commit": manifest["commit"],
+              "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+              "generator_sha256": manifest["generator_sha256"],
+              "data_directory_digest": manifest["data_directory_digest"],
+              "candidates": manifest["candidates"],
+              "releases": manifest["releases"],
+              "generated_at": manifest["generated_at"],
+              "duration_seconds": manifest["duration_seconds"],
+          }
+          print(json.dumps(summary, indent=2, sort_keys=True))
+          PY
+          sha256sum fixture-evidence/manifest.json fixture-evidence/digests.json > fixture-evidence/SHA256SUMS
+          test "$(find fixture-evidence -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')" = "fixture-evidence/SHA256SUMS fixture-evidence/digests.json fixture-evidence/manifest.json "
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: phase1-fixture-manifest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: fixture-evidence/
+          retention-days: 14
