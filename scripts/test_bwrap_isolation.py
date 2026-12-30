@@ -180,15 +180,19 @@ class BwrapBinaryAndSelfCheckTests(unittest.TestCase):
         self.assertNotIn("/etc/ld.so.cache", base_argv)
         self.assertEqual(sc_argv[: len(base_argv)], base_argv)
 
-        # Seccomp BPF filter builds exact 13-instruction program for x86_64 & aarch64:
+        # Seccomp BPF filter builds exact 20-instruction program for x86_64 & aarch64:
         #   - foreign arch -> SECCOMP_RET_KILL_PROCESS (0x80000000)
         #   - x32 (>= 0x40000000), add_key, request_key, keyctl, io_uring_setup (425) -> EPERM (0x00050001)
         #   - clone3 (435) -> ENOSYS (0x00050026) so modern glibc pthread_create falls back to clone
+        #   - socket / socketpair -> allowlist {AF_UNIX(1), AF_INET(2), AF_INET6(10)} -> ALLOW;
+        #     any other address family (e.g. AF_VSOCK(40), AF_NETLINK(16), AF_PACKET(17)) -> EAFNOSUPPORT (0x00050061)
         #   - normal syscalls (read, write, getpid, clone) -> ALLOW (0x7FFF0000)
         # and refuses unsupported architectures fail-closed.
         import struct as _struct
 
-        def _eval_bpf(program_bytes: bytes, *, arch_val: int, nr_val: int) -> int:
+        def _eval_bpf(
+            program_bytes: bytes, *, arch_val: int, nr_val: int, arg0_val: int = 0
+        ) -> int:
             insns = [
                 _struct.unpack_from("=HBBI", program_bytes, i * 8)
                 for i in range(len(program_bytes) // 8)
@@ -202,6 +206,8 @@ class BwrapBinaryAndSelfCheckTests(unittest.TestCase):
                         acc = arch_val
                     elif k == 0:
                         acc = nr_val
+                    elif k == 16:
+                        acc = arg0_val & 0xFFFFFFFF
                     else:
                         raise AssertionError(f"unexpected seccomp_data offset {k}")
                     pc += 1
@@ -214,13 +220,14 @@ class BwrapBinaryAndSelfCheckTests(unittest.TestCase):
                 else:
                     raise AssertionError(f"unexpected BPF opcode {code:#x}")
 
-        for arch_name, (arch_id, add_nr, req_nr, ctl_nr) in (
-            ("x86_64", (0xC000003E, 248, 249, 250)),
-            ("aarch64", (0xC00000B7, 217, 218, 219)),
+        for arch_name, (arch_id, add_nr, req_nr, ctl_nr), (sock_nr, spair_nr) in (
+            ("x86_64", (0xC000003E, 248, 249, 250), (41, 53)),
+            ("aarch64", (0xC00000B7, 217, 218, 219), (198, 199)),
         ):
             self.assertEqual(self.bi.key_syscalls(arch_name), (arch_id, add_nr, req_nr, ctl_nr))
+            self.assertEqual(self.bi.socket_syscalls(arch_name), (sock_nr, spair_nr))
             bpf = self.bi.key_filter(arch_name)
-            self.assertEqual(len(bpf), 13 * _struct.calcsize("=HBBI"))
+            self.assertEqual(len(bpf), 20 * _struct.calcsize("=HBBI"))
             # Foreign architecture (e.g., i386 0x40000003) killed.
             self.assertEqual(_eval_bpf(bpf, arch_val=0x40000003, nr_val=20), 0x80000000)
             # x32 syscall, keyring syscalls, and io_uring_setup (425) -> EPERM (0x00050001).
@@ -236,6 +243,20 @@ class BwrapBinaryAndSelfCheckTests(unittest.TestCase):
                 0x00050026,
                 f"expected ENOSYS for clone3 (435) on {arch_name}",
             )
+            # socket and socketpair allowlist: ONLY AF_UNIX(1), AF_INET(2), AF_INET6(10) allowed.
+            for sys_nr in (sock_nr, spair_nr):
+                for allowed_af in (1, 2, 10):
+                    self.assertEqual(
+                        _eval_bpf(bpf, arch_val=arch_id, nr_val=sys_nr, arg0_val=allowed_af),
+                        0x7FFF0000,
+                        f"expected ALLOW for syscall {sys_nr} af={allowed_af} on {arch_name}",
+                    )
+                for blocked_af in (0, 16, 17, 31, 40, 999):
+                    self.assertEqual(
+                        _eval_bpf(bpf, arch_val=arch_id, nr_val=sys_nr, arg0_val=blocked_af),
+                        0x00050061,
+                        f"expected EAFNOSUPPORT for syscall {sys_nr} af={blocked_af} on {arch_name}",
+                    )
             # Normal syscalls (read, write, getpid, clone) -> ALLOW (0x7FFF0000).
             for allowed_nr in (0, 1, 39, 56, 220):
                 self.assertEqual(
@@ -740,27 +761,35 @@ class BwrapMountEnvAndBridgeTests(unittest.TestCase):
     def test_key_filter_seccomp_bpf_and_base_bwrap_args_invariants(self) -> None:
         import struct
 
-        for machine, expected_arch, expected_calls in (
-            ("x86_64", 0xC000003E, (248, 249, 250)),
-            ("aarch64", 0xC00000B7, (217, 218, 219)),
+        for machine, expected_arch, expected_calls, (sock_nr, spair_nr) in (
+            ("x86_64", 0xC000003E, (248, 249, 250), (41, 53)),
+            ("aarch64", 0xC00000B7, (217, 218, 219), (198, 199)),
         ):
             raw = self.bi.key_filter(machine)
             self.assertEqual(len(raw) % 8, 0)
             insns = [struct.unpack("=HBBI", raw[i : i + 8]) for i in range(0, len(raw), 8)]
-            self.assertEqual(len(insns), 13)
+            self.assertEqual(len(insns), 20)
             # Load arch (offset 4), verify expected_arch else KILL_PROCESS (0x80000000).
             self.assertEqual(insns[0], (0x20, 0, 0, 4))
             self.assertEqual(insns[1], (0x15, 1, 0, expected_arch))
             self.assertEqual(insns[2], (0x06, 0, 0, 0x80000000))
             # Load syscall nr (offset 0): EPERM for x32/keyring/io_uring_setup(425); ENOSYS for clone3(435).
             self.assertEqual(insns[3], (0x20, 0, 0, 0))
-            self.assertEqual(insns[4], (0x35, 7, 0, 0x40000000))
+            self.assertEqual(insns[4], (0x35, 14, 0, 0x40000000))
             self.assertEqual([insns[5][3], insns[6][3], insns[7][3]], list(expected_calls))
-            self.assertEqual(insns[8], (0x15, 3, 0, 425))
-            self.assertEqual(insns[9], (0x15, 1, 0, 435))
-            self.assertEqual(insns[10], (0x06, 0, 0, 0x7FFF0000))
-            self.assertEqual(insns[11], (0x06, 0, 0, 0x00050026))
-            self.assertEqual(insns[12], (0x06, 0, 0, 0x00050001))
+            self.assertEqual(insns[8], (0x15, 10, 0, 425))
+            self.assertEqual(insns[9], (0x15, 8, 0, 435))
+            # socket / socketpair -> load args[0] (offset 16), allow only AF_UNIX(1)/AF_INET(2)/AF_INET6(10).
+            self.assertEqual(insns[10], (0x15, 1, 0, sock_nr))
+            self.assertEqual(insns[11], (0x15, 0, 5, spair_nr))
+            self.assertEqual(insns[12], (0x20, 0, 0, 16))
+            self.assertEqual(insns[13], (0x15, 3, 0, 1))
+            self.assertEqual(insns[14], (0x15, 2, 0, 2))
+            self.assertEqual(insns[15], (0x15, 1, 0, 10))
+            self.assertEqual(insns[16], (0x06, 0, 0, 0x00050061))
+            self.assertEqual(insns[17], (0x06, 0, 0, 0x7FFF0000))
+            self.assertEqual(insns[18], (0x06, 0, 0, 0x00050026))
+            self.assertEqual(insns[19], (0x06, 0, 0, 0x00050001))
 
         with self.assertRaisesRegex(self.bi.BwrapIsolationError, "unsupported machine"):
             self.bi.key_filter("riscv64")
@@ -783,6 +812,10 @@ class BwrapMountEnvAndBridgeTests(unittest.TestCase):
         self.assertIn("--cap-drop ALL", joined)
         self.assertIn("--ro-bind /dev/null /proc/keys", joined)
         self.assertIn("--ro-bind /dev/null /proc/key-users", joined)
+        self.assertIn("--tmpfs /proc/sys --remount-ro /proc/sys", joined)
+        self.assertIn("--tmpfs /proc/irq --remount-ro /proc/irq", joined)
+        self.assertIn("--tmpfs /proc/bus --remount-ro /proc/bus", joined)
+        self.assertIn("--ro-bind-try /proc/sysrq-trigger /proc/sysrq-trigger", joined)
         self.assertIn("--dev /dev", joined)
         self.assertIn("--tmpfs /tmp", joined)
 
@@ -867,6 +900,557 @@ class BwrapMountEnvAndBridgeTests(unittest.TestCase):
                         )
                 self.assertEqual(cm.exception.code, expected_exit)
                 self.assertEqual(kill_calls, [(-1, _signal.SIGKILL)])
+
+    def test_refuses_root_uid_0_and_enforces_self_check_fail_closed(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        wt = root / "wt"
+        hm = root / "hm"
+        sk = root / "sk"
+        for d in (wt, hm, sk):
+            d.mkdir()
+        cfg = self.bi.BwrapSandboxConfig(
+            worktree_dir=wt,
+            home_dir=hm,
+            sock_dir=sk,
+            proxy_port=18080,
+            arm_port=19090,
+            bwrap_path=Path("/usr/bin/bwrap"),
+            timeout_secs=30.0,
+        )
+
+        # 1) Refuses uid 0 or euid 0 in self_check_bwrap, run_raw_bwrap_supervised, and run_in_bwrap_sandbox.
+        for fn_name in ("getuid", "geteuid"):
+            with (
+                mock.patch.object(self.bi.sys, "platform", "linux"),
+                mock.patch.object(self.bi.os, fn_name, return_value=0),
+            ):
+                with self.assertRaisesRegex(self.bi.BwrapIsolationError, "root"):
+                    self.bi.self_check_bwrap(Path("/usr/bin/bwrap"))
+                with self.assertRaisesRegex(self.bi.BwrapIsolationError, "root"):
+                    self.bi.run_raw_bwrap_supervised(
+                        ["/usr/bin/bwrap", "--", "/usr/bin/true"],
+                        timeout_secs=10.0,
+                        seccomp_bpf=self.bi.key_filter("x86_64"),
+                    )
+                with self.assertRaisesRegex(self.bi.BwrapIsolationError, "root"):
+                    self.bi.run_in_bwrap_sandbox(cfg, ["/usr/bin/true"])
+
+        # 2) self_check_bwrap MUST raise BwrapIsolationError whenever supervised self-check exits non-zero,
+        #    and return BwrapEnvironmentRecord(self_check_ok=True) only on returncode == 0.
+        for bad_rc, stderr_b, needle in (
+            (1, b"bwrap: setting up uid map: Permission denied\n", "/etc/apparmor.d/bwrap"),
+            (11, b"self-check failed: writable proc path /proc/sys/kernel/core_pattern\n", "core_pattern"),
+            (13, b"self-check failed: AF_VSOCK unexpectedly succeeded\n", "AF_VSOCK"),
+        ):
+            with self.subTest(bad_rc=bad_rc):
+                with (
+                    mock.patch.object(self.bi.sys, "platform", "linux"),
+                    mock.patch.object(self.bi.os, "getuid", return_value=1000),
+                    mock.patch.object(self.bi.os, "geteuid", return_value=1000),
+                    mock.patch.object(
+                        self.bi,
+                        "validate_bwrap_binary",
+                        return_value=(Path("/usr/bin/bwrap"), "bubblewrap 0.9.0", "a" * 64),
+                    ),
+                    mock.patch.object(
+                        self.bi,
+                        "run_raw_bwrap_supervised",
+                        return_value=self.bi.BwrapRawResult(
+                            returncode=bad_rc, stdout=b"", stderr=stderr_b, duration_ms=4
+                        ),
+                    ),
+                ):
+                    with self.assertRaisesRegex(self.bi.BwrapIsolationError, needle):
+                        self.bi.self_check_bwrap(Path("/usr/bin/bwrap"))
+
+        with (
+            mock.patch.object(self.bi.sys, "platform", "linux"),
+            mock.patch.object(self.bi.os, "getuid", return_value=1000),
+            mock.patch.object(self.bi.os, "geteuid", return_value=1000),
+            mock.patch.object(
+                self.bi,
+                "validate_bwrap_binary",
+                return_value=(Path("/usr/bin/bwrap"), "bubblewrap 0.9.0", "a" * 64),
+            ),
+            mock.patch.object(
+                self.bi,
+                "run_raw_bwrap_supervised",
+                return_value=self.bi.BwrapRawResult(returncode=0, stdout=b"", stderr=b"", duration_ms=4),
+            ),
+        ):
+            rec = self.bi.self_check_bwrap(Path("/usr/bin/bwrap"))
+        self.assertTrue(rec.self_check_ok)
+        self.assertEqual(rec.bwrap_sha256, "a" * 64)
+
+        # 3) run_in_bwrap_sandbox MUST execute self_check_bwrap before run_raw_bwrap_supervised;
+        #    when self_check_bwrap fails, run_raw_bwrap_supervised is never invoked and sock_dir stays empty.
+        with (
+            mock.patch.object(
+                self.bi,
+                "self_check_bwrap",
+                side_effect=self.bi.BwrapIsolationError("simulated self-check failure"),
+            ) as mock_sc,
+            mock.patch.object(self.bi, "run_raw_bwrap_supervised") as mock_raw,
+        ):
+            with self.assertRaisesRegex(self.bi.BwrapIsolationError, "simulated self-check failure"):
+                self.bi.run_in_bwrap_sandbox(cfg, ["/usr/bin/true"])
+        mock_sc.assert_called_once_with(Path("/usr/bin/bwrap"))
+        mock_raw.assert_not_called()
+        self.assertEqual(list(sk.iterdir()), [])
+
+        # 4) build_self_check_argv embeds /proc/sys write-refusal and AF_VSOCK EAFNOSUPPORT probes.
+        sc_argv = self.bi.build_self_check_argv(Path("/usr/bin/bwrap"))
+        probe_src = sc_argv[-1]
+        for needle in (
+            "/proc/sys/kernel/core_pattern",
+            "/proc/sys/vm/drop_caches",
+            "/proc/sysrq-trigger",
+            "/proc/irq",
+            "/proc/bus",
+            "AF_VSOCK",
+            "EAFNOSUPPORT",
+        ):
+            self.assertIn(needle, probe_src)
+
+    def test_timeout_bounds_and_runner_death_kills_supervised_child(self) -> None:
+        import json as _json
+        import signal as _signal
+        import subprocess as _subprocess
+        import time as _time
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        wt = root / "wt"
+        hm = root / "hm"
+        wt.mkdir()
+        hm.mkdir()
+
+        # 1) Default timeout_secs is positive and bounded (never None); bad values raise ValueError.
+        default_cfg = self.bi.BwrapSandboxConfig(
+            worktree_dir=wt, home_dir=hm, proxy_port=18080, arm_port=19090
+        )
+        self.assertIsNotNone(default_cfg.timeout_secs)
+        self.assertGreater(default_cfg.timeout_secs, 0)
+        self.assertLessEqual(default_cfg.timeout_secs, self.bi.MAX_SANDBOX_TIMEOUT_SECS)
+
+        bad_timeouts: list[Any] = [
+            None,
+            0,
+            -1.0,
+            True,
+            False,
+            float("inf"),
+            float("nan"),
+            self.bi.MAX_SANDBOX_TIMEOUT_SECS + 1.0,
+        ]
+        x86_bpf = self.bi.key_filter("x86_64")
+        for bad_to in bad_timeouts:
+            with self.subTest(bad_timeout=bad_to):
+                with self.assertRaises(ValueError):
+                    self.bi.BwrapSandboxConfig(
+                        worktree_dir=wt,
+                        home_dir=hm,
+                        proxy_port=18080,
+                        arm_port=19090,
+                        timeout_secs=bad_to,
+                    )
+                with (
+                    mock.patch.object(self.bi.sys, "platform", "linux"),
+                    mock.patch.object(self.bi.os, "getuid", return_value=1000),
+                    mock.patch.object(self.bi.os, "geteuid", return_value=1000),
+                ):
+                    with self.assertRaises(ValueError):
+                        self.bi.run_raw_bwrap_supervised(
+                            ["/usr/bin/bwrap", "--", "/usr/bin/true"],
+                            timeout_secs=bad_to,
+                            seccomp_bpf=x86_bpf,
+                        )
+
+        # 2) Supervisor script wires PR_SET_PDEATHSIG + getppid() race check + parent_watch_fd watcher.
+        sup_src = self.bi._HOST_BWRAP_SUPERVISOR_SCRIPT
+        for needle in ("prctl(1,", "getppid()", "parent_watch_fd"):
+            self.assertIn(needle, sup_src)
+
+        # 3) Live parent-death test: spawn a runner subprocess that launches _HOST_BWRAP_SUPERVISOR_SCRIPT
+        #    with a long-sleeping marked child; SIGKILL the runner and confirm both supervisor and child
+        #    terminate within 5 seconds.
+        marker = f"rsia-runner-kill-{os.getpid()}-{os.urandom(6).hex()}"
+        pid_file = root / "child.pid"
+        sup_out = root / "sup_out.bin"
+        sup_err = root / "sup_err.bin"
+        runner_code = f"""
+import json, os, subprocess, sys, time
+r_fd, w_fd = os.pipe()
+child_script = (
+    "import os, pathlib, time; "
+    f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='ascii'); "
+    "time.sleep(60)"
+)
+spec = json.dumps({{
+    "argv": [sys.executable, "-I", "-c", child_script, {marker!r}],
+    "env": {{}},
+    "seccomp_bpf_b64": None,
+    "stdout_path": {str(sup_out)!r},
+    "stderr_path": {str(sup_err)!r},
+    "max_capture_bytes": 1024,
+    "timeout_secs": 60.0,
+    "cleanup_deadline_secs": 5.0,
+    "parent_pid": os.getpid(),
+    "parent_watch_fd": r_fd,
+    "require_bridge_status": False,
+}}).encode("utf-8")
+sup = subprocess.Popen(
+    [sys.executable, "-I", "-B", "-c", {self.bi._HOST_BWRAP_SUPERVISOR_SCRIPT!r}],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+    pass_fds=(r_fd,),
+)
+os.close(r_fd)
+assert sup.stdin is not None
+sup.stdin.write(spec)
+sup.stdin.close()
+print(json.dumps({{"runner_pid": os.getpid(), "sup_pid": sup.pid}}), flush=True)
+time.sleep(60)
+"""
+        runner_proc = _subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", runner_code],
+            stdout=_subprocess.PIPE,
+            stderr=_subprocess.PIPE,
+            text=True,
+        )
+        sup_pid = -1
+        child_pid = -1
+        try:
+            assert runner_proc.stdout is not None
+            info_line = runner_proc.stdout.readline()
+            info = _json.loads(info_line)
+            sup_pid = int(info["sup_pid"])
+            wait_start = _time.monotonic()
+            while not pid_file.exists() and (_time.monotonic() - wait_start) < 5.0:
+                _time.sleep(0.02)
+            self.assertTrue(pid_file.exists(), "supervised child never started")
+            child_pid = int(pid_file.read_text(encoding="ascii").strip())
+
+            # Kill the runner abruptly with SIGKILL!
+            os.kill(runner_proc.pid, _signal.SIGKILL)
+            runner_proc.wait(timeout=5.0)
+
+            def _pid_alive(pid: int) -> bool:
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+
+            deadline = _time.monotonic() + 5.0
+            while _time.monotonic() < deadline:
+                if not _pid_alive(child_pid) and not _pid_alive(sup_pid):
+                    break
+                _time.sleep(0.05)
+            self.assertFalse(_pid_alive(child_pid), f"child pid {child_pid} still alive after runner SIGKILL")
+            self.assertFalse(_pid_alive(sup_pid), f"supervisor pid {sup_pid} still alive after runner SIGKILL")
+        finally:
+            if runner_proc.poll() is None:
+                runner_proc.kill()
+                runner_proc.wait(timeout=5.0)
+            if runner_proc.stdout is not None:
+                runner_proc.stdout.close()
+            if runner_proc.stderr is not None:
+                runner_proc.stderr.close()
+            for p in (child_pid, sup_pid):
+                if p > 0:
+                    try:
+                        os.kill(p, _signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    def test_validate_mount_sources_fail_closed_sensitive_home_and_ro_overlaps(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        wt = root / "work" / "wt"
+        wt_sub = wt / "sub"
+        hm = root / "work" / "hm"
+        sk = root / "work" / "sk"
+        fake_home = root / "user_home_parent" / "fake_home"
+        for d in (wt_sub, hm, sk, fake_home):
+            d.mkdir(parents=True)
+
+        # 1) Every sensitive host HOME subdirectory/file MUST be refused even with empty forbidden_paths.
+        sensitives = (".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config")
+        for s_name in sensitives:
+            p = fake_home / s_name
+            if s_name in (".netrc", ".git-credentials"):
+                p.write_text("secret\n", encoding="utf-8")
+            else:
+                p.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            for s_name in sensitives:
+                target = fake_home / s_name
+                with self.subTest(sensitive=s_name):
+                    with self.assertRaisesRegex(self.bi.BwrapIsolationError, "forbidden"):
+                        self.bi.validate_mount_sources(
+                            worktree_dir=wt,
+                            home_dir=hm,
+                            sock_dir=sk,
+                            ro_bind_paths=(target,),
+                            forbidden_paths=(),
+                            forbidden_ancestors=(),
+                        )
+                    if target.is_dir():
+                        with self.assertRaisesRegex(self.bi.BwrapIsolationError, "forbidden"):
+                            self.bi.validate_mount_sources(
+                                worktree_dir=target,
+                                home_dir=hm,
+                                sock_dir=sk,
+                                ro_bind_paths=(),
+                                forbidden_paths=(),
+                                forbidden_ancestors=(),
+                            )
+
+        # 2) Host HOME itself and its parent MUST be refused independently of the sensitive-dir list
+        #    (even when all 6 sensitive entries are symlinks pointing outside fake_home).
+        home2 = root / "isolated_parent" / "home2"
+        outside = root / "outside_sens"
+        home2.mkdir(parents=True)
+        outside.mkdir(parents=True)
+        for s_name in sensitives:
+            ext = outside / s_name
+            ext.mkdir()
+            (home2 / s_name).symlink_to(ext)
+        with mock.patch.dict(os.environ, {"HOME": str(home2)}):
+            for bad_home_src in (home2, home2.parent):
+                with self.subTest(bad_home_src=bad_home_src.name):
+                    with self.assertRaisesRegex(self.bi.BwrapIsolationError, "host HOME"):
+                        self.bi.validate_mount_sources(
+                            worktree_dir=wt,
+                            home_dir=hm,
+                            sock_dir=sk,
+                            ro_bind_paths=(bad_home_src,),
+                            forbidden_paths=(),
+                            forbidden_ancestors=(),
+                        )
+                    with self.assertRaisesRegex(self.bi.BwrapIsolationError, "host HOME"):
+                        self.bi.validate_mount_sources(
+                            worktree_dir=bad_home_src,
+                            home_dir=hm,
+                            sock_dir=sk,
+                            ro_bind_paths=(),
+                            forbidden_paths=(),
+                            forbidden_ancestors=(),
+                        )
+
+        # 3) ro_bind_paths overlapping worktree_dir (exact, child, or parent), home_dir, or sock_dir
+        #    MUST be refused even with empty forbidden_paths and forbidden_ancestors.
+        with mock.patch.dict(os.environ, {"HOME": str(home2)}):
+            for overlap_label, bad_ro in (
+                ("wt_exact", wt),
+                ("wt_child", wt_sub),
+                ("wt_parent", wt.parent),
+                ("home_exact", hm),
+                ("sock_exact", sk),
+            ):
+                with self.subTest(overlap=overlap_label):
+                    with self.assertRaisesRegex(self.bi.BwrapIsolationError, "overlaps"):
+                        self.bi.validate_mount_sources(
+                            worktree_dir=wt,
+                            home_dir=hm,
+                            sock_dir=sk,
+                            ro_bind_paths=(bad_ro,),
+                            forbidden_paths=(),
+                            forbidden_ancestors=(),
+                        )
+
+    def test_bridge_status_pipe_distinguishes_startup_failure_from_command_exit_1(self) -> None:
+        import json as _json
+        import socket as _socket
+        import subprocess as _subprocess
+        import threading as _threading
+
+        class _FakeSrv:
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                self._closed = _threading.Event()
+
+            def setsockopt(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            def bind(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            def listen(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            def accept(self) -> tuple[Any, Any]:
+                self._closed.wait(timeout=2.0)
+                raise OSError("closed")
+
+            def close(self) -> None:
+                self._closed.set()
+
+        # 1) _SANDBOX_PID1_BRIDGE_SCRIPT emits {"started":true} when Popen succeeds (even if child exits 1),
+        #    and emits {"started":false,"error":...} when Popen fails with FileNotFoundError.
+        for label, popen_side_effect, expected_started in (
+            ("started_exit_1", None, True),
+            ("missing_command", FileNotFoundError("No such file"), False),
+        ):
+            with self.subTest(bridge_case=label):
+                r_fd, w_fd = os.pipe()
+                try:
+                    cfg_arg = _json.dumps(
+                        {
+                            "proxy_port": 18080,
+                            "arm_port": 19090,
+                            "proxy_sock": "/run/rsia-sock/proxy.sock",
+                            "arm_sock": "/run/rsia-sock/arm.sock",
+                            "argv": ["/usr/bin/missing"],
+                            "cwd": "/workspace",
+                            "status_fd": w_fd,
+                        }
+                    )
+                    fake_proc = mock.MagicMock()
+                    fake_proc.wait.return_value = 1
+                    popen_patch = (
+                        mock.patch.object(_subprocess, "Popen", side_effect=popen_side_effect)
+                        if popen_side_effect is not None
+                        else mock.patch.object(_subprocess, "Popen", return_value=fake_proc)
+                    )
+                    with (
+                        mock.patch.object(_socket, "socket", _FakeSrv),
+                        popen_patch,
+                        mock.patch.object(os, "kill"),
+                        mock.patch.object(os, "waitpid", side_effect=ChildProcessError),
+                        mock.patch.object(sys, "argv", ["bridge", cfg_arg]),
+                    ):
+                        with self.assertRaises(SystemExit) as cm:
+                            exec(
+                                compile(self.bi._SANDBOX_PID1_BRIDGE_SCRIPT, "<bridge>", "exec"),
+                                {},
+                            )
+                    self.assertEqual(cm.exception.code, 1)
+                    import select as _select
+
+                    ready, _, _ = _select.select([r_fd], [], [], 0.5)
+                    self.assertTrue(ready, "bridge did not write startup status to status_fd")
+                    raw_status = os.read(r_fd, 4096).decode("utf-8")
+                    st_obj = _json.loads(raw_status)
+                    self.assertEqual(st_obj["started"], expected_started)
+                    if not expected_started:
+                        self.assertIn("FileNotFoundError", st_obj["error"])
+                finally:
+                    os.close(r_fd)
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+
+        # 2) End-to-end host supervisor + run_raw_bwrap_supervised with require_bridge_status=True:
+        #    (a) bridge never writes to status_fd (e.g. bwrap execvp fails) -> BwrapIsolationError (NOT rc=1!)
+        #    (b) bridge writes started=false -> BwrapIsolationError
+        #    (c) bridge writes started=true and exits 1 -> BwrapRawResult(returncode=1)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for case_label, child_code, expect_error in (
+            (
+                "bwrap_never_started_bridge",
+                "import sys; sys.stderr.write('bwrap: execvp failed\\n'); raise SystemExit(1)",
+                True,
+            ),
+            (
+                "bridge_reported_spawn_failure",
+                (
+                    "import json, os, sys; cfg = json.loads(sys.argv[1]); "
+                    "os.write(cfg['status_fd'], b'{\"started\":false,\"error\":\"FileNotFoundError: missing\"}\\n'); "
+                    "os.close(cfg['status_fd']); raise SystemExit(1)"
+                ),
+                True,
+            ),
+            (
+                "command_started_then_exited_1",
+                (
+                    "import json, os, sys; cfg = json.loads(sys.argv[1]); "
+                    "os.write(cfg['status_fd'], b'{\"started\":true}\\n'); "
+                    "os.close(cfg['status_fd']); raise SystemExit(1)"
+                ),
+                False,
+            ),
+        ):
+            with self.subTest(sup_case=case_label):
+                sup_out = root / f"{case_label}.out"
+                sup_err = root / f"{case_label}.err"
+                bridge_cfg_str = _json.dumps({"status_fd": None})
+                spec = _json.dumps(
+                    {
+                        "argv": [sys.executable, "-I", "-B", "-c", child_code, bridge_cfg_str],
+                        "env": {},
+                        "seccomp_bpf_b64": None,
+                        "stdout_path": str(sup_out),
+                        "stderr_path": str(sup_err),
+                        "max_capture_bytes": 1024,
+                        "timeout_secs": 10.0,
+                        "cleanup_deadline_secs": 5.0,
+                        "require_bridge_status": True,
+                    }
+                ).encode("utf-8")
+                run_res = _subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", self.bi._HOST_BWRAP_SUPERVISOR_SCRIPT],
+                    input=spec,
+                    capture_output=True,
+                    check=False,
+                    timeout=15.0,
+                )
+                self.assertEqual(run_res.returncode, 0, run_res.stderr.decode("utf-8", errors="replace"))
+                parsed = self.bi._parse_supervisor_result(run_res.returncode, run_res.stdout)
+                self.assertEqual(parsed["bridge_started"], not expect_error)
+
+                # Verify run_raw_bwrap_supervised translates bridge_started=False into BwrapIsolationError
+                # and bridge_started=True + returncode=1 into BwrapRawResult(returncode=1).
+                class _FakeSup:
+                    pid = 99999
+                    returncode = 0
+
+                    def __init__(self, out_bytes: bytes) -> None:
+                        self._out = out_bytes
+
+                    def __enter__(self) -> _FakeSup:
+                        return self
+
+                    def __exit__(self, *_a: Any) -> None:
+                        return None
+
+                    def communicate(self, input: bytes, timeout: float | None = None) -> tuple[bytes, None]:
+                        return self._out, None
+
+                with (
+                    mock.patch.object(self.bi.sys, "platform", "linux"),
+                    mock.patch.object(self.bi.os, "getuid", return_value=1000),
+                    mock.patch.object(self.bi.os, "geteuid", return_value=1000),
+                    mock.patch.object(self.bi, "key_filter", return_value=self.bi.key_filter("x86_64")),
+                    mock.patch.object(self.bi.subprocess, "Popen", return_value=_FakeSup(run_res.stdout)),
+                ):
+                    if expect_error:
+                        with self.assertRaises(self.bi.BwrapIsolationError) as cm_err:
+                            self.bi.run_raw_bwrap_supervised(
+                                ["/usr/bin/bwrap", "--", "/usr/bin/python3", "-c", "pass", bridge_cfg_str],
+                                timeout_secs=10.0,
+                                require_bridge_status=True,
+                            )
+                        self.assertNotIsInstance(cm_err.exception, self.bi.BwrapCleanupError)
+                    else:
+                        raw = self.bi.run_raw_bwrap_supervised(
+                            ["/usr/bin/bwrap", "--", "/usr/bin/python3", "-c", "pass", bridge_cfg_str],
+                            timeout_secs=10.0,
+                            require_bridge_status=True,
+                        )
+                        self.assertEqual(raw.returncode, 1)
 
 
 if __name__ == "__main__":
