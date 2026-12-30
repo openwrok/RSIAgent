@@ -2745,11 +2745,28 @@ class TwoArmRunner:
             )
         return [dict(item) for item in doc["entries"] if isinstance(item, Mapping)]
 
-    def _write_transcript_manifest(self, entries: Sequence[Mapping[str, Any]]) -> None:
+    @staticmethod
+    def _manifest_total_cost_all_attempts(entries: Sequence[Mapping[str, Any]]) -> int:
+        total = 0
+        for entry in entries:
+            attempts = entry.get("attempts")
+            if isinstance(attempts, list):
+                total += sum(
+                    int(a.get("cost_usd_micros", 0) or 0)
+                    for a in attempts
+                    if isinstance(a, Mapping)
+                )
+            elif "total_attempts_cost_usd_micros" in entry:
+                total += int(entry["total_attempts_cost_usd_micros"] or 0)
+        return total
+
+    def _write_transcript_manifest(self, entries: Sequence[Mapping[str, Any]]) -> int:
         self.transcript_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        total_all = self._manifest_total_cost_all_attempts(entries)
         payload = {
             "schema": "rsia.transcript_manifest.v1",
             "registration_id": self.registration_id,
+            "total_cost_usd_micros_all_attempts": total_all,
             "entries": list(entries),
         }
         tmp_path = self.transcript_manifest_path.with_suffix(".json.tmp")
@@ -2759,6 +2776,7 @@ class TwoArmRunner:
         with tmp_path.open("rb") as handle:
             os.fsync(handle.fileno())
         os.replace(tmp_path, self.transcript_manifest_path)
+        return total_all
 
     def _acquire_outcomes_dir_lock(self) -> tuple[int, str]:
         """Acquire a non-blocking exclusive lock on outcomes_path.parent (.rsia-outcomes.lock)."""
@@ -2917,6 +2935,9 @@ class TwoArmRunner:
                             "result": result_label,
                             "halted_unconfirmed_cleanup": halted_unconfirmed_cleanup,
                             "bwrap_env_record": self.bwrap_env_record,
+                            "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
+                                manifest_entries
+                            ),
                         }
 
             for spec in plan:
@@ -2924,10 +2945,11 @@ class TwoArmRunner:
                     continue
 
                 start_attempt = 0
+                used_attempts: list[int] = []
                 used_arm_ids: list[str] = []
+                attempt_records: list[dict[str, Any]] = []
                 if self.allow_resume:
                     max_att = self.max_infra_reruns
-                    used_attempts: list[int] = []
                     for att in range(max_att + 1):
                         aid = dispatch_ledger.derive_arm_run_id(
                             registration_id=self.registration_id,
@@ -2944,6 +2966,23 @@ class TwoArmRunner:
                         ):
                             used_attempts.append(att)
                             used_arm_ids.append(aid)
+                            prior_m = self._ledger_metrics_for_exhausted_attempts([aid])
+                            attempt_records.append(
+                                {
+                                    "attempt_no": att,
+                                    "arm_run_id": aid,
+                                    "status": "prior_used_attempt",
+                                    "cost_usd_micros": int(prior_m["cost_usd_micros"]),
+                                    "input_tokens": int(prior_m["input_tokens"]),
+                                    "output_tokens": int(prior_m["output_tokens"]),
+                                    "usage_incomplete_requests": int(
+                                        prior_m["usage_incomplete_requests"]
+                                    ),
+                                    "over_reserve_requests": 0,
+                                    "unclassified_usage_requests": 0,
+                                    "latency_ms": None,
+                                }
+                            )
                     start_attempt = (max(used_attempts) + 1) if used_attempts else 0
 
                 if start_attempt > self.max_infra_reruns:
@@ -2968,6 +3007,10 @@ class TwoArmRunner:
                             "arm": spec.arm,
                             "run_index": spec.run_index,
                             "subtasks": [],
+                            "attempts": attempt_records,
+                            "total_attempts_cost_usd_micros": sum(
+                                int(a["cost_usd_micros"]) for a in attempt_records
+                            ),
                         }
                     )
                     self._write_transcript_manifest(manifest_entries)
@@ -2999,6 +3042,36 @@ class TwoArmRunner:
                             ),
                         )
                         first_proxy_ledger_checked = True
+                        attempt_status = (
+                            "budget_stopped"
+                            if budget_stopped
+                            else (
+                                row["invalid_reason"]
+                                or (
+                                    row["truncation_reason"]
+                                    if row["truncation_reason"] != "none"
+                                    else "completed"
+                                )
+                            )
+                        )
+                        attempt_records.append(
+                            {
+                                "attempt_no": attempt_no,
+                                "arm_run_id": row["arm_run_id"],
+                                "status": attempt_status,
+                                "cost_usd_micros": int(row["cost_usd_micros"]),
+                                "input_tokens": int(row["input_tokens"]),
+                                "output_tokens": int(row["output_tokens"]),
+                                "usage_incomplete_requests": int(
+                                    row["usage_incomplete_requests"]
+                                ),
+                                "over_reserve_requests": int(row["over_reserve_requests"]),
+                                "unclassified_usage_requests": int(
+                                    row["unclassified_usage_requests"]
+                                ),
+                                "latency_ms": row["latency_ms"],
+                            }
+                        )
                         final_row = row
                         final_hashes = hashes
                         break
@@ -3012,6 +3085,28 @@ class TwoArmRunner:
                             run_index=spec.run_index,
                             attempt_no=attempt_no,
                         )
+                        settled_m = getattr(exc, "_settled_metrics", None)
+                        m_dict = settled_m if isinstance(settled_m, Mapping) else {}
+                        attempt_records.append(
+                            {
+                                "attempt_no": attempt_no,
+                                "arm_run_id": arm_run_id,
+                                "status": "cleanup_unconfirmed",
+                                "cost_usd_micros": int(m_dict.get("cost_usd_micros", 0) or 0),
+                                "input_tokens": int(m_dict.get("input_tokens", 0) or 0),
+                                "output_tokens": int(m_dict.get("output_tokens", 0) or 0),
+                                "usage_incomplete_requests": int(
+                                    m_dict.get("usage_incomplete_requests", 0) or 0
+                                ),
+                                "over_reserve_requests": int(
+                                    m_dict.get("over_reserve_requests", 0) or 0
+                                ),
+                                "unclassified_usage_requests": int(
+                                    m_dict.get("unclassified_usage_requests", 0) or 0
+                                ),
+                                "latency_ms": getattr(exc, "_latency_ms", None),
+                            }
+                        )
                         final_row = self._build_outcome_row(
                             spec,
                             arm_run_id=arm_run_id,
@@ -3021,22 +3116,44 @@ class TwoArmRunner:
                             moved_paths=getattr(exc, "_moved_paths", ()),
                             latency_ms=getattr(exc, "_latency_ms", None),
                             subtasks=None,
-                            metrics=getattr(exc, "_settled_metrics", None),
+                            metrics=settled_m,
                         )
                         final_hashes = []
                         cleanup_halted = True
                         break
                     except InfraFailureError as exc:
                         first_proxy_ledger_checked = True
+                        arm_run_id = dispatch_ledger.derive_arm_run_id(
+                            registration_id=self.registration_id,
+                            cluster_id=spec.cluster_id,
+                            arm=spec.arm,
+                            candidate_id=spec.candidate_id if self.level == "l1" else None,
+                            run_index=spec.run_index,
+                            attempt_no=attempt_no,
+                        )
+                        settled_m = getattr(exc, "_settled_metrics", None)
+                        m_dict = settled_m if isinstance(settled_m, Mapping) else {}
+                        attempt_records.append(
+                            {
+                                "attempt_no": attempt_no,
+                                "arm_run_id": arm_run_id,
+                                "status": "infra_failure",
+                                "cost_usd_micros": int(m_dict.get("cost_usd_micros", 0) or 0),
+                                "input_tokens": int(m_dict.get("input_tokens", 0) or 0),
+                                "output_tokens": int(m_dict.get("output_tokens", 0) or 0),
+                                "usage_incomplete_requests": int(
+                                    m_dict.get("usage_incomplete_requests", 0) or 0
+                                ),
+                                "over_reserve_requests": int(
+                                    m_dict.get("over_reserve_requests", 0) or 0
+                                ),
+                                "unclassified_usage_requests": int(
+                                    m_dict.get("unclassified_usage_requests", 0) or 0
+                                ),
+                                "latency_ms": getattr(exc, "_latency_ms", None),
+                            }
+                        )
                         if attempt_no >= self.max_infra_reruns:
-                            arm_run_id = dispatch_ledger.derive_arm_run_id(
-                                registration_id=self.registration_id,
-                                cluster_id=spec.cluster_id,
-                                arm=spec.arm,
-                                candidate_id=spec.candidate_id if self.level == "l1" else None,
-                                run_index=spec.run_index,
-                                attempt_no=attempt_no,
-                            )
                             final_row = self._build_outcome_row(
                                 spec,
                                 arm_run_id=arm_run_id,
@@ -3046,7 +3163,7 @@ class TwoArmRunner:
                                 moved_paths=getattr(exc, "_moved_paths", ()),
                                 latency_ms=getattr(exc, "_latency_ms", None),
                                 subtasks=None,
-                                metrics=getattr(exc, "_settled_metrics", None),
+                                metrics=settled_m,
                             )
                             final_hashes = []
                             break
@@ -3061,6 +3178,10 @@ class TwoArmRunner:
                         "arm": spec.arm,
                         "run_index": spec.run_index,
                         "subtasks": final_hashes,
+                        "attempts": attempt_records,
+                        "total_attempts_cost_usd_micros": sum(
+                            int(a["cost_usd_micros"]) for a in attempt_records
+                        ),
                     }
                 )
                 self._write_transcript_manifest(manifest_entries)
@@ -3088,6 +3209,110 @@ class TwoArmRunner:
                 "result": result_label,
                 "halted_unconfirmed_cleanup": halted_unconfirmed_cleanup,
                 "bwrap_env_record": self.bwrap_env_record,
+                "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
+                    manifest_entries
+                ),
             }
         finally:
             self._release_outcomes_dir_lock(lock_fd, lock_key)
+
+
+def reconcile_manifest_spend_with_ledger(
+    manifest_path: Path,
+    dispatches_path: Path,
+) -> dict[str, int]:
+    """Verify per-attempt spend in transcript_manifest.json reconciles 1:1 with dispatches.jsonl."""
+    m_path = Path(manifest_path)
+    d_path = Path(dispatches_path)
+    try:
+        doc = json.loads(m_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise RunnerError(f"failed to load manifest {m_path}: {exc}") from exc
+    if (
+        not isinstance(doc, Mapping)
+        or doc.get("schema") != "rsia.transcript_manifest.v1"
+        or not isinstance(doc.get("entries"), list)
+    ):
+        raise RunnerError(f"invalid transcript manifest schema in {m_path}")
+
+    manifest_by_aid: dict[str, int] = {}
+    for idx, entry in enumerate(doc["entries"]):
+        if not isinstance(entry, Mapping):
+            raise RunnerError(f"manifest entry[{idx}] is not a mapping")
+        attempts = entry.get("attempts")
+        if not isinstance(attempts, list) or not attempts:
+            raise RunnerError(f"manifest entry[{idx}] missing non-empty attempts breakdown")
+        entry_sum = 0
+        for a_idx, att in enumerate(attempts):
+            if not isinstance(att, Mapping):
+                raise RunnerError(f"manifest entry[{idx}].attempts[{a_idx}] is not a mapping")
+            aid = att.get("arm_run_id")
+            cost = att.get("cost_usd_micros")
+            if type(aid) is not str or not aid:
+                raise RunnerError(f"manifest entry[{idx}].attempts[{a_idx}] missing arm_run_id")
+            if not _is_nonneg_int(cost):
+                raise RunnerError(
+                    f"manifest entry[{idx}].attempts[{a_idx}] has invalid cost_usd_micros: {cost!r}"
+                )
+            if aid in manifest_by_aid:
+                raise RunnerError(f"duplicate arm_run_id {aid!r} in manifest attempts")
+            manifest_by_aid[aid] = cost
+            entry_sum += cost
+        if entry.get("total_attempts_cost_usd_micros") != entry_sum:
+            raise RunnerError(
+                f"manifest entry[{idx}] total_attempts_cost_usd_micros "
+                f"({entry.get('total_attempts_cost_usd_micros')!r}) != sum(attempts) ({entry_sum})"
+            )
+
+    manifest_total = sum(manifest_by_aid.values())
+    if doc.get("total_cost_usd_micros_all_attempts") != manifest_total:
+        raise RunnerError(
+            f"manifest total_cost_usd_micros_all_attempts "
+            f"({doc.get('total_cost_usd_micros_all_attempts')!r}) != {manifest_total}"
+        )
+
+    ledger_by_aid: dict[str, int] = {}
+    if d_path.exists():
+        for line_no, raw_line in enumerate(d_path.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise RunnerError(f"corrupt dispatches.jsonl line {line_no}: {exc}") from exc
+            if not isinstance(row, Mapping):
+                raise RunnerError(f"non-object dispatches.jsonl line {line_no}")
+            aid = row.get("arm_run_id")
+            if type(aid) is not str or not aid or aid.startswith("cu-"):
+                continue
+            settled = row.get("settled_usd_micros")
+            if not _is_nonneg_int(settled):
+                raise RunnerError(
+                    f"dispatches.jsonl line {line_no} has invalid settled_usd_micros: {settled!r}"
+                )
+            ledger_by_aid[aid] = ledger_by_aid.get(aid, 0) + settled
+
+    for aid in sorted(ledger_by_aid):
+        if aid not in manifest_by_aid:
+            raise RunnerError(
+                f"ledger arm_run_id {aid!r} (settled={ledger_by_aid[aid]} micros) is missing from manifest attempts"
+            )
+    for aid in sorted(set(manifest_by_aid) | set(ledger_by_aid)):
+        m_cost = manifest_by_aid[aid]
+        l_cost = ledger_by_aid.get(aid, 0)
+        if m_cost != l_cost:
+            raise RunnerError(
+                f"spend mismatch for arm_run_id {aid!r}: manifest={m_cost} vs ledger={l_cost}"
+            )
+
+    ledger_total = sum(ledger_by_aid.values())
+    if manifest_total != ledger_total:
+        raise RunnerError(
+            f"total spend mismatch: manifest={manifest_total} vs ledger={ledger_total}"
+        )
+    return {
+        "manifest_total_usd_micros": manifest_total,
+        "ledger_total_usd_micros": ledger_total,
+        "attempts_reconciled": len(manifest_by_aid),
+    }

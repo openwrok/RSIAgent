@@ -1071,6 +1071,270 @@ raise SystemExit(int(st["rc"]))
         self.assertEqual(prod_sum["outcomes"][0]["y"], 1)
         self.assertEqual(up_lp.call_count, 1)
 
+    def test_whole_arm_rerun_and_crash_resume_per_attempt_spend_reconciles_with_ledger(
+        self,
+    ) -> None:
+        """Every whole-arm rerun and crashed prior attempt's spend is persisted in manifest and reconciles 1:1 with dispatches.jsonl."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-15c-spend-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        auth_repo, main_sha, _auth_rel = _make_git_auth_repo(root, registration_id="g0-spend-1")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        # Prices: input=3_000_000/Mtok, output=15_000_000/Mtok.
+        # Call cost = 2000*3 + 1000*15 = 21_000 micros for attempt 0 (2 calls = 42_000);
+        # Call cost = 1000*3 + 500*15 = 10_500 micros for attempt 1 & arm 2 (3 calls each = 31_500 each).
+        # Total ledger spend = 42_000 + 31_500 + 31_500 = 105_000; outcome rows sum = 31_500 + 31_500 = 63_000!
+        responses = [
+            # Arm 1 attempt 0: 2 calls of 21_000 = 42_000, then InfraFailureError on s3!
+            {
+                "mode": "json",
+                "status": 200,
+                "body": {
+                    "id": "m0a",
+                    "model": "syn-model-v1",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 2_000, "output_tokens": 1_000},
+                },
+            },
+            {
+                "mode": "json",
+                "status": 200,
+                "body": {
+                    "id": "m0b",
+                    "model": "syn-model-v1",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 2_000, "output_tokens": 1_000},
+                },
+            },
+            # Remaining calls (Arm 1 attempt 1 x3, Arm 2 attempt 0 x3): 10_500 micros each -> 31_500 per arm!
+            {
+                "mode": "json",
+                "status": 200,
+                "body": {
+                    "id": "m1",
+                    "model": "syn-model-v1",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 1_000, "output_tokens": 500},
+                },
+            },
+        ]
+        up = _ScriptedUpstream(responses)
+        self.addCleanup(up.close)
+        ledger = self._make_ledger(root / "inrun", reg_id="g0-spend-1")
+        pf = self.runner.make_loopback_test_proxy_factory(
+            model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+            network_allowlist=(f"{up.host}:{up.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            ledger=ledger,
+            repo_root=auth_repo,
+            expected_main_commit=main_sha,
+            expected_model_version=up.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        subtasks = tuple(
+            self.runner.SubtaskSpec(
+                subtask_id=f"s{i}",
+                prompt=f"p{i}",
+                answer_file=Path(f"ans_{i}.txt"),
+                expected_answer_path=exp_ans,
+            )
+            for i in (1, 2, 3)
+        )
+        plan = [
+            self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, subtasks),
+            self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, task_repo, base_commit, subtasks),
+        ]
+
+        def _exec_rerun(ctx: Any) -> Any:
+            if ctx.arm == "No-Mem-Matched" and ctx.attempt_no == 0 and ctx.subtask.subtask_id == "s3":
+                raise self.runner.InfraFailureError("transient host failure after 2 billable calls")
+            st = _post_model_call(ctx.proxy_url, f"{up.host}:{up.port}", up.model)
+            self.assertEqual(st, 200)
+            (ctx.sandbox.worktree_dir / f"ans_{ctx.subtask.subtask_id[1:]}.txt").write_text(
+                "ANSWER: ok\n", encoding="utf-8"
+            )
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        out_path = root / "out-inrun" / "outcomes.jsonl"
+        man_path = root / "out-inrun" / "manifest.json"
+        r = self.runner.TwoArmRunner(
+            registration_id="g0-spend-1",
+            level="gate0",
+            eval_root=root / "eval-inrun",
+            outcomes_path=out_path,
+            transcript_manifest_path=man_path,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf,
+            arm_loopback_port=18993,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up.model,
+            executor_fn=_exec_rerun,
+        )
+        summary = r.run_all(plan)
+        self.assertIsNone(summary["result"])
+        # Outcome rows record only the final attempt per arm (31_500 + 31_500 = 63_000).
+        self.assertEqual(sum(o["cost_usd_micros"] for o in summary["outcomes"]), 63_000)
+        self.assertEqual(summary["total_cost_usd_micros_all_attempts"], 105_000)
+
+        manifest = json.loads(man_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["total_cost_usd_micros_all_attempts"], 105_000)
+        self.assertEqual(len(manifest["entries"]), 2)
+        e0, e1 = manifest["entries"]
+        self.assertEqual(len(e0["attempts"]), 2)
+        self.assertEqual(e0["attempts"][0]["attempt_no"], 0)
+        self.assertEqual(e0["attempts"][0]["status"], "infra_failure")
+        self.assertEqual(e0["attempts"][0]["cost_usd_micros"], 42_000)
+        self.assertEqual(e0["attempts"][1]["attempt_no"], 1)
+        self.assertEqual(e0["attempts"][1]["status"], "completed")
+        self.assertEqual(e0["attempts"][1]["cost_usd_micros"], 31_500)
+        self.assertEqual(e0["total_attempts_cost_usd_micros"], 73_500)
+        self.assertEqual(len(e1["attempts"]), 1)
+        self.assertEqual(e1["attempts"][0]["cost_usd_micros"], 31_500)
+        self.assertEqual(e1["total_attempts_cost_usd_micros"], 31_500)
+
+        dispatches_path = (
+            root / "inrun" / "ledger" / "reports" / "gate0" / "g0-spend-1" / "dispatches.jsonl"
+        )
+        rec = self.runner.reconcile_manifest_spend_with_ledger(man_path, dispatches_path)
+        self.assertEqual(rec["manifest_total_usd_micros"], 105_000)
+        self.assertEqual(rec["ledger_total_usd_micros"], 105_000)
+        self.assertEqual(rec["attempts_reconciled"], 3)
+
+        # Tampering 1 (missing attempt even when total spend is preserved by shifting 42_000 onto attempt 1)
+        # MUST fail on missing ledger arm_run_id (kills skipping m_cost is None check)!
+        bad_man_missing = root / "out-inrun" / "manifest-tampered-missing.json"
+        tampered_missing = json.loads(man_path.read_text(encoding="utf-8"))
+        att1_inflated = dict(tampered_missing["entries"][0]["attempts"][1])
+        att1_inflated["cost_usd_micros"] = 73_500
+        tampered_missing["entries"][0]["attempts"] = [att1_inflated]
+        tampered_missing["entries"][0]["total_attempts_cost_usd_micros"] = 73_500
+        tampered_missing["total_cost_usd_micros_all_attempts"] = 105_000
+        bad_man_missing.write_text(json.dumps(tampered_missing), encoding="utf-8")
+        with self.assertRaisesRegex(self.runner.RunnerError, "missing from manifest attempts"):
+            self.runner.reconcile_manifest_spend_with_ledger(bad_man_missing, dispatches_path)
+
+        # Tampering 2 (all arm_run_ids present and total still 105_000, but 1_000 shifted between attempt 0 and 1)
+        # MUST fail on per-attempt spend mismatch (kills skipping m_cost != l_cost check)!
+        bad_man_shift = root / "out-inrun" / "manifest-tampered-shift.json"
+        tampered_shift = json.loads(man_path.read_text(encoding="utf-8"))
+        tampered_shift["entries"][0]["attempts"][0]["cost_usd_micros"] = 41_000
+        tampered_shift["entries"][0]["attempts"][1]["cost_usd_micros"] = 32_500
+        bad_man_shift.write_text(json.dumps(tampered_shift), encoding="utf-8")
+        with self.assertRaisesRegex(self.runner.RunnerError, "spend mismatch for arm_run_id"):
+            self.runner.reconcile_manifest_spend_with_ledger(bad_man_shift, dispatches_path)
+
+        # Crash-resume case: attempt 0 spent 42_000 in ledger BEFORE crash (no outcome row yet),
+        # then resumed runner skips attempt 0, runs attempt 1 (31_500) + arm 2 (31_500),
+        # and manifest STILL reconciles 100% (105_000 == 105_000)!
+        up2 = _ScriptedUpstream(responses)
+        self.addCleanup(up2.close)
+        ledger2 = self._make_ledger(root / "crashres", reg_id="g0-spend-1")
+        pf2 = self.runner.make_loopback_test_proxy_factory(
+            model_endpoint=f"http://{up2.host}:{up2.port}/v1/messages",
+            network_allowlist=(f"{up2.host}:{up2.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            ledger=ledger2,
+            repo_root=auth_repo,
+            expected_main_commit=main_sha,
+            expected_model_version=up2.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        aid0 = self.dl.derive_arm_run_id(
+            registration_id="g0-spend-1",
+            cluster_id="c1",
+            arm="No-Mem-Matched",
+            candidate_id=None,
+            run_index=0,
+            attempt_no=0,
+        )
+        pre0 = self.mp.ArmRunPreimage(
+            registration_id="g0-spend-1",
+            cluster_id="c1",
+            arm="No-Mem-Matched",
+            candidate_id=None,
+            run_index=0,
+            attempt_no=0,
+        )
+        ctx0 = self.mp.BoundDispatchContext(
+            budget_line="B-01",
+            registration_id="g0-spend-1",
+            preimage=pre0,
+            part="main",
+            attempt_no=0,
+            c_cap_usd_micros=10_000_000,
+        )
+        self.assertEqual(ctx0.unit_id, aid0)
+        p0 = pf2(ctx0)
+        try:
+            self.assertEqual(_post_model_call(p0.base_url, f"{up2.host}:{up2.port}", up2.model), 200)
+            self.assertEqual(_post_model_call(p0.base_url, f"{up2.host}:{up2.port}", up2.model), 200)
+        finally:
+            p0.close()
+
+        out_res = root / "out-crashres" / "outcomes.jsonl"
+        man_res = root / "out-crashres" / "manifest.json"
+        r_res = self.runner.TwoArmRunner(
+            registration_id="g0-spend-1",
+            level="gate0",
+            eval_root=root / "eval-crashres",
+            outcomes_path=out_res,
+            transcript_manifest_path=man_res,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf2,
+            arm_loopback_port=18994,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up2.model,
+            executor_fn=lambda ctx: (
+                self.assertEqual(_post_model_call(ctx.proxy_url, f"{up2.host}:{up2.port}", up2.model), 200),
+                (ctx.sandbox.worktree_dir / f"ans_{ctx.subtask.subtask_id[1:]}.txt").write_text(
+                    "ANSWER: ok\n", encoding="utf-8"
+                ),
+                self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10),
+            )[-1],
+            allow_resume=True,
+        )
+        sum_res = r_res.run_all(plan)
+        self.assertEqual(sum_res["total_cost_usd_micros_all_attempts"], 105_000)
+        man_res_doc = json.loads(man_res.read_text(encoding="utf-8"))
+        self.assertEqual(man_res_doc["entries"][0]["attempts"][0]["arm_run_id"], aid0)
+        self.assertEqual(man_res_doc["entries"][0]["attempts"][0]["status"], "prior_used_attempt")
+        self.assertEqual(man_res_doc["entries"][0]["attempts"][0]["cost_usd_micros"], 42_000)
+        self.assertEqual(man_res_doc["entries"][0]["attempts"][1]["attempt_no"], 1)
+        self.assertEqual(man_res_doc["entries"][0]["attempts"][1]["cost_usd_micros"], 31_500)
+        dispatches_res = (
+            root / "crashres" / "ledger" / "reports" / "gate0" / "g0-spend-1" / "dispatches.jsonl"
+        )
+        rec_res = self.runner.reconcile_manifest_spend_with_ledger(man_res, dispatches_res)
+        self.assertEqual(rec_res["manifest_total_usd_micros"], 105_000)
+        self.assertEqual(rec_res["ledger_total_usd_micros"], 105_000)
+        self.assertEqual(rec_res["attempts_reconciled"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
