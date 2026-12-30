@@ -124,6 +124,41 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
             self.assertEqual(len(bad.hits), 1)
             self.assertEqual(bad.hits[0].term, dot_mcp)
 
+    def test_mt17_dotfile_left_boundary_hits_real_paths_and_allows_fixture_filename(self):
+        checker = self._import_checker()
+        dot_mcp = _make_term(".", "mcp", ".json")
+        slash_dot_mcp = _make_term("/", ".", "mcp", ".json")
+        dot_claude = _make_term(".", "cla", "ude/")
+        home_dot_claude = _make_term("~/", ".", "cla", "ude/")
+        fixture_filename = _make_term("cla", "ude-code", ".", "mcp", ".json")
+
+        for sample, expected_term in (
+            (dot_mcp, dot_mcp),
+            (slash_dot_mcp, dot_mcp),
+            (home_dot_claude, dot_claude),
+        ):
+            with self.subTest(must_hit=sample):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt17_repo(Path(tmp))
+                    (repo / "crates/sample/src/hit.rs").write_text(
+                        f'pub const P: &str = "{sample}";\n',
+                        encoding="utf-8",
+                    )
+                    res = checker.check_mt17_regression_scan(repo)
+                    self.assertEqual(len(res.hits), 1, res.hits)
+                    self.assertEqual(res.hits[0].term, expected_term)
+                    self.assertNotEqual(res.errors, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt17_repo(Path(tmp))
+            (repo / "crates/sample/src/ok.rs").write_text(
+                f'pub const FIXTURE: &str = "{fixture_filename}";\n',
+                encoding="utf-8",
+            )
+            res = checker.check_mt17_regression_scan(repo)
+            self.assertEqual(res.hits, [], res.hits)
+            self.assertEqual(res.errors, [], res.errors)
+
     def test_mt17_rejects_duplicate_entries_across_and_within_denylists(self):
         checker = self._import_checker()
         with tempfile.TemporaryDirectory() as tmp:
