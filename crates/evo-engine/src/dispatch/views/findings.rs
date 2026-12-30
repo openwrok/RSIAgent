@@ -716,7 +716,7 @@ mod tests {
                     authorization_receipt_digest: d("000"),
                     per_call_cap_micros: 100_000,
                     total_limit_micros: 1_000_000,
-                    allowed_namespaces: vec![NS.into()],
+                    allowed_namespaces: vec![NS.into(), "findings-unit-other-ns".into()],
                     created_at: 1_700_000_000,
                 },
             )
@@ -864,7 +864,12 @@ mod tests {
         }
 
         assert!(by_tag["findings_budget_scopes"].contains("root_budget_namespaces_ns"));
-        assert!(by_tag["findings_budget_unreconciled"].contains("root_budget_calls_active"));
+        assert!(
+            by_tag["findings_budget_unreconciled"]
+                .contains("SEARCH root_budget_calls USING INDEX root_budget_calls_active"),
+            "unexpected findings_budget_unreconciled plan: {}",
+            by_tag["findings_budget_unreconciled"]
+        );
         assert!(by_tag["findings_candidate_pending_stale"].contains("view_candidate_index_state"));
         assert!(by_tag["findings_job_blocked_latest"].contains("objects_view_job_operation"));
         assert!(by_tag["findings_backup_stale_recent"].contains("objects_view_job_operation"));

@@ -887,3 +887,206 @@ async fn releases_chain_truncates_at_200_nodes_and_1000_rows_and_passes_explain_
 
     store.close().await;
 }
+
+#[tokio::test]
+async fn releases_chain_isolates_namespaces_trims_at_448_kib_and_flags_unparseable_releases() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("releases_ns_448k_unparseable.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = ctx("admin-1", Role::Admin);
+    let other_ns = "releases-other-ns";
+    let admin_other = Context::new(other_ns, "admin-other", Role::Admin).unwrap();
+    let dispatcher =
+        ManagementDispatcher::new(store.clone(), vec![admin.clone(), admin_other]).unwrap();
+
+    // 1. Namespace isolation on RELEASES_CHAIN_SCAN_SQL: insert a release in other_ns
+    // for profile_id="prof-iso" while NS has none.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    let other_body = json!({
+        "id": "rel-other-ns-1",
+        "schema_version": PERSISTENT_RELEASE_SCHEMA,
+        "profile_id": "prof-iso",
+        "expected_pointer_epoch": 7,
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+         VALUES (?1, 'release', 'rel-other-ns-1', 'admin-other', ?2, 1)",
+    )
+    .bind(other_ns)
+    .bind(&other_body)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let resp_iso = call_view(
+        &dispatcher,
+        "view.releases.chain",
+        json!({"profile_id": "prof-iso"}),
+    )
+    .await
+    .unwrap();
+    assert_releases_chain_schema(&resp_iso);
+    assert_eq!(
+        resp_iso["items"],
+        json!([]),
+        "other-namespace release must never leak into NS: {resp_iso}"
+    );
+    assert_eq!(resp_iso["truncated"], false);
+
+    // 2. Unparseable release record (corrupt JSON or persistent_release without string profile_id)
+    // is NOT listed as an item, and MUST signal the gap via existing `truncated: true`.
+    let clean_body = json!({
+        "id": "rel-clean-1",
+        "schema_version": PERSISTENT_RELEASE_SCHEMA,
+        "profile_id": "prof-unparse",
+        "expected_pointer_epoch": 2,
+    })
+    .to_string();
+    let unrelated_body = json!({
+        "id": "rel-unrelated-prof",
+        "schema_version": PERSISTENT_RELEASE_SCHEMA,
+        "profile_id": "prof-different",
+        "expected_pointer_epoch": 3,
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+         VALUES (?1, 'release', 'rel-clean-1', 'admin-1', ?2, 1),
+                (?1, 'release', 'rel-unrelated-prof', 'admin-1', ?3, 1)",
+    )
+    .bind(NS)
+    .bind(&clean_body)
+    .bind(&unrelated_body)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let before_corrupt = call_view(
+        &dispatcher,
+        "view.releases.chain",
+        json!({"profile_id": "prof-unparse"}),
+    )
+    .await
+    .unwrap();
+    assert_releases_chain_schema(&before_corrupt);
+    assert_eq!(before_corrupt["items"].as_array().unwrap().len(), 1);
+    assert_eq!(before_corrupt["truncated"], false);
+
+    // Duplicate-key JSON row in objects(NS, 'release') passes SQLite json_valid(body)
+    // but fails parse_strict_json -> not listed, truncated=true.
+    sqlx::query(
+        "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+         VALUES (?1, 'release', 'rel-corrupt-json', 'admin-1', '{\"id\":\"rel-corrupt-json\",\"id\":\"rel-corrupt-json\",\"schema_version\":\"rsia.persistent_release.v1\",\"profile_id\":\"prof-unparse\"}', 1)",
+    )
+    .bind(NS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let with_corrupt = call_view(
+        &dispatcher,
+        "view.releases.chain",
+        json!({"profile_id": "prof-unparse"}),
+    )
+    .await
+    .unwrap();
+    assert_releases_chain_schema(&with_corrupt);
+    assert_eq!(with_corrupt["items"].as_array().unwrap().len(), 1);
+    assert_eq!(with_corrupt["items"][0]["id"], "rel-clean-1");
+    assert_eq!(
+        with_corrupt["truncated"], true,
+        "unparseable release body must set truncated=true: {with_corrupt}"
+    );
+
+    // Replace corrupt JSON with persistent_release missing profile_id -> still not listed, truncated=true.
+    sqlx::query(
+        "UPDATE objects SET body = ?2
+         WHERE namespace = ?1 AND kind = 'release' AND id = 'rel-corrupt-json'",
+    )
+    .bind(NS)
+    .bind(
+        json!({"id": "rel-corrupt-json", "schema_version": PERSISTENT_RELEASE_SCHEMA}).to_string(),
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let with_missing_prof = call_view(
+        &dispatcher,
+        "view.releases.chain",
+        json!({"profile_id": "prof-unparse"}),
+    )
+    .await
+    .unwrap();
+    assert_releases_chain_schema(&with_missing_prof);
+    assert_eq!(with_missing_prof["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        with_missing_prof["truncated"], true,
+        "persistent_release with missing profile_id must set truncated=true: {with_missing_prof}"
+    );
+    sqlx::query(
+        "DELETE FROM objects WHERE namespace = ?1 AND kind = 'release' AND id = 'rel-corrupt-json'",
+    )
+    .bind(NS)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3. 448 KiB response trimming with < 200 items: insert 100 release rows for prof-448k,
+    // each with a 5,000-byte id (~503 KiB total > 458,752 B). Must trim trailing items
+    // so canonical response fits within 448 KiB and mark truncated=true.
+    let mut tx = pool.begin().await.unwrap();
+    let pad = "x".repeat(5_000);
+    for i in 1..=100usize {
+        let id = format!("rel-big-{i:03}-{pad}");
+        let body = json!({
+            "id": id,
+            "schema_version": PERSISTENT_RELEASE_SCHEMA,
+            "profile_id": "prof-448k",
+            "expected_pointer_epoch": i,
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+             VALUES (?1, 'release', ?2, 'admin-1', ?3, 1)",
+        )
+        .bind(NS)
+        .bind(&id)
+        .bind(&body)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    pool.close().await;
+
+    let resp_448k = call_view(
+        &dispatcher,
+        "view.releases.chain",
+        json!({"profile_id": "prof-448k"}),
+    )
+    .await
+    .unwrap();
+    assert_releases_chain_schema(&resp_448k);
+    let trimmed_items = resp_448k["items"].as_array().unwrap();
+    assert!(
+        trimmed_items.len() < 100 && trimmed_items.len() >= 80,
+        "448 KiB cap must trim trailing items (got {})",
+        trimmed_items.len()
+    );
+    assert_eq!(
+        resp_448k["truncated"], true,
+        "448 KiB trimming must set truncated=true"
+    );
+    assert!(
+        trimmed_items[0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("rel-big-100-"),
+        "highest epoch must remain first after trimming: {}",
+        trimmed_items[0]["id"]
+    );
+
+    store.close().await;
+}
