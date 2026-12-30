@@ -864,7 +864,10 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
                     | "service.routing.bind"
                     | "development.edit_template.register"
                     | "development.improver_patch.register"
-                    | "optimization.source_selection.grant" => "invalid_input",
+                    | "optimization.source_selection.grant"
+                    | "memory.bank.create"
+                    | "memory.bank.configure"
+                    | "memory.bank.archive" => "invalid_input",
                     _ => "management_operation_not_wired",
                 }
             } else {

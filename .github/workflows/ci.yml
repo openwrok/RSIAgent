@@ -77,6 +77,10 @@ jobs:
         id: tests
         continue-on-error: true
         run: cargo test --workspace --locked --no-fail-fast > out/tests.txt 2>&1
+      - name: Memory extraction feature tests
+        id: memory_extract_tests
+        continue-on-error: true
+        run: cargo test --locked -p evo-engine --features test-admit-policy --test memory_admit --test memory_candidates --no-fail-fast > out/memory-extract-tests.txt 2>&1
       - name: Clippy
         id: clippy
         continue-on-error: true
@@ -213,6 +217,7 @@ jobs:
           FORMAT: ${{ steps.format.outcome }}
           CHECK: ${{ steps.check.outcome }}
           TESTS: ${{ steps.tests.outcome }}
+          MEMORY_EXTRACT_TESTS: ${{ steps.memory_extract_tests.outcome }}
           CLIPPY: ${{ steps.clippy.outcome }}
           SMOKE_WORKSPACE: ${{ steps.smoke_workspace.outcome }}
           SMOKE: ${{ steps.smoke.outcome }}
@@ -236,6 +241,7 @@ jobs:
           test "$FORMAT" = success
           test "$CHECK" = success
           test "$TESTS" = success
+          test "$MEMORY_EXTRACT_TESTS" = success
           test "$CLIPPY" = success
           test "$SMOKE_WORKSPACE" = success
           test "$SMOKE" = success
