@@ -1881,4 +1881,192 @@ fn secret_word_connector_matrix_masks_short_passwords_and_preserves_ordinary_wor
         ordinary_checks += 1;
     }
     assert!(ordinary_checks >= 800, "ordinary_checks={ordinary_checks}");
+
+    // 0..=4 intervening ordinary-word / pure-punctuation bridges dimension:
+    // every secret word x bridge count (0..=4) x short password x both sides
+    // masks the first non-ordinary token in the same clause.
+    let bridges: &[(&str, &str)] = &[
+        ("0_direct", ""),
+        ("1_ordinary", "value"),
+        ("1_colon", "value:"),
+        ("1_punct", "->"),
+        ("2_ordinary", "changed to"),
+        ("3_ordinary", "is not set"),
+        ("4_ordinary", "has been changed to"),
+    ];
+    let mut bridge_checks = 0usize;
+    for &word in &secret_words {
+        for &(bridge_name, bridge) in bridges {
+            for &pw in &short_passwords {
+                let expr = if bridge.is_empty() {
+                    format!("{word} {pw}")
+                } else {
+                    format!("{word} {bridge} {pw}")
+                };
+                let report_line = format!("error: {expr}");
+                if let Some(got) = admit_line(&report_line) {
+                    assert!(
+                        !got.as_str().contains(pw),
+                        "REPORT BRIDGE LEAK word={word:?} bridge={bridge_name} pw={pw:?}: {report_line:?} => {:?}",
+                        got.as_str()
+                    );
+                }
+                bridge_checks += 1;
+
+                let cmd_line = format!("tool {expr}");
+                if let Some(got) = admit_command(&cmd_line) {
+                    assert!(
+                        !got.as_str().contains(pw),
+                        "COMMAND BRIDGE LEAK word={word:?} bridge={bridge_name} pw={pw:?}: {cmd_line:?} => {:?}",
+                        got.as_str()
+                    );
+                }
+                bridge_checks += 1;
+            }
+        }
+    }
+    assert_eq!(
+        bridge_checks,
+        secret_words.len() * bridges.len() * short_passwords.len() * 2
+    );
+
+    // Concrete multi-word bridge regressions on report lines and commands.
+    for (line, leak, expected) in [
+        (
+            "error: password changed to hunter2",
+            "hunter2",
+            "error: password changed to <opaque>",
+        ),
+        (
+            "error: password set to hunter2",
+            "hunter2",
+            "error: password set to <opaque>",
+        ),
+        (
+            "error: token value hunter2 rejected",
+            "hunter2",
+            "error: token value <opaque> rejected",
+        ),
+        (
+            "error: password is not hunter2",
+            "hunter2",
+            "error: password is not <opaque>",
+        ),
+        (
+            "error: token received abc123",
+            "abc123",
+            "error: token received <opaque>",
+        ),
+        ("error: otp to 492817", "492817", "error: otp to <opaque>"),
+        ("error: pin for 4921", "4921", "error: pin for <opaque>"),
+        (
+            "error: password value: hunter2",
+            "hunter2",
+            "error: password value: <opaque>",
+        ),
+        (
+            "error: password set: hunter2",
+            "hunter2",
+            "error: password set: <opaque>",
+        ),
+        (
+            "error: password -> hunter2",
+            "hunter2",
+            "error: password -> <opaque>",
+        ),
+    ] {
+        let got = admit_line(line).unwrap_or_else(|| panic!("dropped: {line:?}"));
+        assert!(
+            !got.as_str().contains(leak),
+            "{line:?} => {:?}",
+            got.as_str()
+        );
+        assert_eq!(got.as_str(), expected, "unexpected masking for {line:?}");
+    }
+
+    for (cmd, leak) in [
+        ("login password to hunter2", "hunter2"),
+        ("tool token value hunter2", "hunter2"),
+        ("tool password value: hunter2", "hunter2"),
+        ("tool password set: hunter2", "hunter2"),
+        ("tool password -> hunter2", "hunter2"),
+        ("tool password has been changed to hunter2", "hunter2"),
+    ] {
+        let got = admit_command(cmd).unwrap_or_else(|| panic!("dropped: {cmd:?}"));
+        assert!(
+            !got.as_str().contains(leak),
+            "{cmd:?} => {:?}",
+            got.as_str()
+        );
+    }
+
+    // Ordinary-only status lines and clause boundaries stay intact.
+    for keep in [
+        "error: token is valid",
+        "error: password is required",
+        "error: token refresh failed",
+        "error: password is required, retry check",
+        "error: token refresh failed; check status",
+        "error: password has not been changed to hunter2",
+    ] {
+        let got = admit_line(keep).unwrap_or_else(|| panic!("dropped: {keep:?}"));
+        assert_eq!(got.as_str(), keep, "over-masked report line: {keep:?}");
+    }
+    for keep_cmd in [
+        "tool token is valid",
+        "tool password is required",
+        "tool token refresh failed",
+    ] {
+        let got = admit_command(keep_cmd).unwrap_or_else(|| panic!("dropped: {keep_cmd:?}"));
+        assert_eq!(got.as_str(), keep_cmd, "over-masked command: {keep_cmd:?}");
+    }
+}
+
+#[test]
+fn example_substring_does_not_bypass_vendor_or_opaque_secret_masking() {
+    let fake_ghp = format!("{}_{}", "ghp", "EXAMPLE9aB3dXy9Qk2LmZq81TtUuVvWw00xx");
+    let fake_ghp_plain = format!("{}_{}", "ghp", "EXAMPLE_demo");
+    let fake_stripe = format!("{}_{}", "sk_live", "EXAMPLE9aB3dXy9Qk2LmZq81");
+    let fake_aws = format!("{}{}", "AKIA", "9X8Y7Z6WEXAMPLE1");
+    let fake_opaque = format!("{}{}", "EXAMPLE", "9aB3dXy9Qk2LmZq81");
+    let fake_b64 = format!("{}{}/{}", "aB3d", "EXAMPLE", "Xy9Qk2Lm");
+    for tok in [
+        &fake_ghp,
+        &fake_ghp_plain,
+        &fake_stripe,
+        &fake_aws,
+        &fake_opaque,
+        &fake_b64,
+    ] {
+        let line = format!("error: invalid {tok}");
+        let got = admit_line(&line).unwrap_or_else(|| panic!("dropped: {line:?}"));
+        assert!(
+            !got.as_str().contains(tok.as_str()),
+            "EXAMPLE bypass leaked in report line: {line:?} => {:?}",
+            got.as_str()
+        );
+        assert!(got.as_str().contains("<opaque>"), "{got:?}");
+
+        let cmd = format!("tool {tok}");
+        let got_cmd = admit_command(&cmd).unwrap_or_else(|| panic!("dropped: {cmd:?}"));
+        assert!(
+            !got_cmd.as_str().contains(tok.as_str()),
+            "EXAMPLE bypass leaked in command: {cmd:?} => {:?}",
+            got_cmd.as_str()
+        );
+    }
+
+    // Exact AWS vendor documentation constants remain preserved.
+    for exact in [
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    ] {
+        let line = format!("error: placeholder {exact} not active");
+        let got = admit_line(&line).unwrap_or_else(|| panic!("dropped: {line:?}"));
+        assert!(
+            got.as_str().contains(exact),
+            "exact vendor example constant masked: {line:?} => {:?}",
+            got.as_str()
+        );
+    }
 }

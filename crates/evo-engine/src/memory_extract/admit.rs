@@ -908,12 +908,34 @@ fn ordinary_secret_followers() -> &'static BTreeSet<&'static str> {
     })
 }
 
+const SECRET_WORD_MAX_BRIDGES: usize = 4;
+
 fn is_ordinary_secret_follower(word: &str) -> bool {
     if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
         return false;
     }
     let lower = word.to_ascii_lowercase();
     ordinary_secret_followers().contains(lower.as_str())
+}
+
+fn is_ordinary_secret_follower_token(tok: &str) -> bool {
+    let bare = tok.strip_suffix(':').unwrap_or(tok);
+    is_ordinary_secret_follower(bare)
+}
+
+fn is_pure_punct_secret_bridge(tok: &str) -> bool {
+    !tok.is_empty()
+        && !ends_with_clause_stop(tok)
+        && !tok.bytes().any(|b| matches!(b, b'"' | b'\'' | b'`'))
+        && tok.bytes().all(|b| b.is_ascii_punctuation())
+}
+
+const AWS_ACCESS_KEY_EXAMPLE: &str = "AKIAIOSFODNN7EXAMPLE";
+const AWS_SECRET_KEY_EXAMPLE: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const SLACK_TOKEN_EXAMPLE: &str = "xoxb-your-token-here";
+
+fn is_vendor_example_token(tok: &str) -> bool {
+    tok == AWS_ACCESS_KEY_EXAMPLE || tok == AWS_SECRET_KEY_EXAMPLE || tok == SLACK_TOKEN_EXAMPLE
 }
 
 struct CompiledPatterns {
@@ -2528,68 +2550,82 @@ fn mask_secret_words_and_kv(text: &str) -> String {
             }
         }
 
-        // Optional linking connector (`is` / `was` / standalone `=` / `:`).
-        if j < tokens.len() {
+        // Scan forward within the same clause across up to 4 ordinary words
+        // (including trailing-colon forms like `value:`) and pure-punctuation
+        // bridge tokens (such as `->`, `=>`, `=`, `:`), then mask the first
+        // non-ordinary token encountered. Stop at clause end or end of line.
+        let mut skipped = 0usize;
+        let mut masked_or_done = false;
+        while j < tokens.len() {
             let (js, je) = tokens[j];
-            let link_tok = &text[js..je];
-            if link_tok == "=" {
-                used_equals = true;
-                j += 1;
-            } else if link_tok == ":" {
-                j += 1;
-            } else if !ends_with_clause_stop(link_tok)
-                && !link_tok.starts_with(['"', '\'', '`'])
-                && matches!(
-                    link_tok
-                        .trim_end_matches([':', '='])
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "is" | "was"
-                )
-            {
-                if j + 1 < tokens.len() {
-                    used_equals |= link_tok.ends_with('=');
-                    j += 1;
-                    if j < tokens.len() {
-                        let (ks, ke) = tokens[j];
-                        if &text[ks..ke] == "=" {
-                            used_equals = true;
-                            j += 1;
-                        } else if &text[ks..ke] == ":" {
-                            j += 1;
-                        }
-                    }
-                } else {
+            let raw_tok = &text[js..je];
+
+            if is_pure_punct_secret_bridge(raw_tok) {
+                if raw_tok.contains('=') {
+                    used_equals = true;
+                }
+                if skipped >= SECRET_WORD_MAX_BRIDGES {
                     idx = j + 1;
+                    masked_or_done = true;
+                    break;
+                }
+                skipped += 1;
+                j += 1;
+                continue;
+            }
+
+            if ends_with_clause_stop(raw_tok) && raw_tok.bytes().all(|b| b.is_ascii_punctuation()) {
+                idx = j + 1;
+                masked_or_done = true;
+                break;
+            }
+
+            let (vs, ve, was_quoted, next_idx) = peel_value_span(text, &tokens, j, js);
+            let val = &text[vs..ve];
+            if val.is_empty() || is_protected_placeholder(val) || is_placeholder_value(val) {
+                idx = next_idx;
+                masked_or_done = true;
+                break;
+            }
+
+            if !used_equals && !was_quoted {
+                let ordinary_eq = val
+                    .strip_suffix('=')
+                    .is_some_and(is_ordinary_secret_follower);
+                if ordinary_eq || is_ordinary_secret_follower_token(val) {
+                    if ordinary_eq {
+                        used_equals = true;
+                    }
+                    if ends_with_clause_stop(raw_tok) || skipped >= SECRET_WORD_MAX_BRIDGES {
+                        idx = next_idx;
+                        masked_or_done = true;
+                        break;
+                    }
+                    skipped += 1;
+                    j = next_idx;
                     continue;
                 }
             }
-        }
 
-        if j >= tokens.len() {
+            replacements.push((vs, ve));
+            // If the masked token was itself another bare secret word (e.g.
+            // `password token hunter2`), still inspect from `j` so `hunter2` is
+            // also masked instead of skipped.
+            if !was_quoted
+                && !val.contains('/')
+                && !ends_with_clause_stop(raw_tok)
+                && is_secret_key_name(val)
+                && j + 1 < tokens.len()
+            {
+                idx = j;
+            } else {
+                idx = next_idx;
+            }
+            masked_or_done = true;
+            break;
+        }
+        if !masked_or_done {
             idx = j;
-            continue;
-        }
-
-        let (js, _) = tokens[j];
-        let (vs, ve, was_quoted, next_idx) = peel_value_span(text, &tokens, j, js);
-        let val = &text[vs..ve];
-        if val.is_empty() || is_protected_placeholder(val) || is_placeholder_value(val) {
-            idx = next_idx;
-            continue;
-        }
-        if !used_equals && !was_quoted && is_ordinary_secret_follower(val) {
-            idx = next_idx;
-            continue;
-        }
-        replacements.push((vs, ve));
-        // If the masked token was itself another bare secret word (e.g.
-        // `password token hunter2`), still inspect from `j` so `hunter2` is
-        // also masked instead of skipped.
-        if !was_quoted && !val.contains('/') && is_secret_key_name(val) && j + 1 < tokens.len() {
-            idx = j;
-        } else {
-            idx = next_idx;
         }
     }
     apply_opaque_replacements(text, replacements)
@@ -2763,7 +2799,7 @@ fn mask_vendor_prefix_fragments(text: &str, re: &meta::Regex) -> String {
         };
         let tok = &text[m.start()..m.end()];
         at = m.end().max(m.start() + 1);
-        if tok.contains("EXAMPLE") || tok == "xoxb-your-token-here" {
+        if is_vendor_example_token(tok) {
             continue;
         }
         out.push_str(&text[copied..m.start()]);
@@ -2801,6 +2837,16 @@ fn mask_opaque_tokens(text: &str) -> String {
             continue;
         }
         if is_opaque_token_byte(bytes[i]) {
+            if text[i..].starts_with(AWS_SECRET_KEY_EXAMPLE)
+                && (i == 0 || !(is_opaque_token_byte(bytes[i - 1]) || bytes[i - 1] == b'/'))
+                && bytes
+                    .get(i + AWS_SECRET_KEY_EXAMPLE.len())
+                    .is_none_or(|&b| !(is_opaque_token_byte(b) || b == b'/'))
+            {
+                out.push_str(AWS_SECRET_KEY_EXAMPLE);
+                i += AWS_SECRET_KEY_EXAMPLE.len();
+                continue;
+            }
             // Look ahead for slash-containing base64/AWS-secret-style tokens
             // before splitting on `/`, without touching ordinary file paths.
             if let Some(b64_end) = slash_base64_secret_end(text, i) {
@@ -2952,8 +2998,8 @@ pub(super) fn is_opaque_secret_token(tok: &str) -> bool {
     if is_version_or_pure_digits(tok) || is_protected_placeholder(tok) {
         return false;
     }
-    // Check known example constant (`AKIAIOSFODNN7EXAMPLE`).
-    if tok.contains("EXAMPLE") {
+    // Check exact known vendor documentation constants only.
+    if is_vendor_example_token(tok) {
         return false;
     }
     // Check dotted filename with code extension whose stem is normal words
@@ -3480,7 +3526,7 @@ struct CommandSecretWordState {
     secret_lower: String,
     used_equals: bool,
     consumed_noun: bool,
-    consumed_link: bool,
+    skipped_bridges: usize,
 }
 
 fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand> {
@@ -3598,27 +3644,21 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
         }
 
         // Bare secret-word follower state (`tool password hunter2`,
-        // `tool password is hunter2`, `tool password "hunter2"`,
+        // `tool password is hunter2`, `tool password changed to hunter2`,
+        // `tool password value: hunter2`, `tool password -> hunter2`,
         // `tool secret key is tangerine42`, `tool PIN 4921`, `tool OTP 492817`).
         if let Some(mut state) = secret_word_state.take() {
-            if !tok.quoted && tok.text.starts_with('-') {
-                // Next CLI flag terminates the secret-word phrase.
-            } else if !tok.quoted && tok.text == "=" {
-                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
-                out_parts.push("<arg>".to_owned());
-                state.used_equals = true;
-                state.consumed_link = true;
-                secret_word_state = Some(state);
-                continue;
-            } else if !tok.quoted && tok.text == ":" {
-                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
-                out_parts.push("<arg>".to_owned());
-                state.consumed_link = true;
-                secret_word_state = Some(state);
-                continue;
+            let is_cli_flag = !tok.quoted
+                && (is_allowed_flag_name(&tok.text)
+                    || (tok.text.starts_with("--") && tok.text.contains('=')));
+            let is_clause_punct = !tok.quoted
+                && ends_with_clause_stop(&tok.text)
+                && tok.text.bytes().all(|b| b.is_ascii_punctuation());
+            if is_cli_flag || is_clause_punct {
+                // Next CLI flag or clause-stop punctuation terminates the phrase.
             } else if !tok.quoted
                 && !state.consumed_noun
-                && !state.consumed_link
+                && state.skipped_bridges == 0
                 && !tok.text.contains('=')
                 && is_secret_noun_connector(
                     &state.secret_lower,
@@ -3635,45 +3675,70 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
                     bare_word_run.push(tok.text.clone());
                 }
                 state.consumed_noun = true;
-                secret_word_state = Some(state);
+                if !ends_with_clause_stop(&tok.text) {
+                    secret_word_state = Some(state);
+                }
                 continue;
-            } else if !tok.quoted
-                && !state.consumed_link
-                && matches!(
-                    tok.text
-                        .trim_end_matches([':', '='])
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "is" | "was"
-                )
-            {
-                if tok.text.ends_with([':', '=']) {
-                    state.used_equals |= tok.text.ends_with('=');
+            } else if !tok.quoted && is_pure_punct_secret_bridge(&tok.text) {
+                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                out_parts.push("<arg>".to_owned());
+                if tok.text.contains('=') {
+                    state.used_equals = true;
+                }
+                if state.skipped_bridges < SECRET_WORD_MAX_BRIDGES {
+                    state.skipped_bridges += 1;
+                    secret_word_state = Some(state);
+                }
+                continue;
+            } else if !tok.quoted && !state.used_equals {
+                let clause_stop = ends_with_clause_stop(&tok.text);
+                let trimmed = tok.text.trim_end_matches(|c: char| {
+                    matches!(c, ',' | ';' | '.' | '!' | '?' | ')' | ']' | '}')
+                });
+                let ordinary_eq = trimmed
+                    .strip_suffix('=')
+                    .is_some_and(is_ordinary_secret_follower);
+                if ordinary_eq || is_ordinary_secret_follower_token(trimmed) {
+                    if ordinary_eq {
+                        state.used_equals = true;
+                    }
+                    if !clause_stop && state.skipped_bridges < SECRET_WORD_MAX_BRIDGES {
+                        state.skipped_bridges += 1;
+                        secret_word_state = Some(state);
+                    }
+                    // Fall through to preserve ordinary words (`tool token is valid`,
+                    // `tool password is required`, `tool token refresh failed`) or
+                    // mask trailing-colon tokens (`value:`) normally.
+                } else {
                     flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
                     out_parts.push("<arg>".to_owned());
-                } else if bare_word_run.len() + 1 >= BARE_WORDS_OMIT_MIN {
-                    bare_run_overflow = true;
-                    bare_word_run.clear();
-                } else if !bare_run_overflow {
-                    bare_word_run.push(tok.text.clone());
+                    // If this token was itself another bare secret word, keep masking next.
+                    let next_bare = tok.text.trim_end_matches([':', '=']);
+                    if !clause_stop && !next_bare.contains('/') && is_secret_key_name(next_bare) {
+                        secret_word_state = Some(CommandSecretWordState {
+                            secret_lower: next_bare.to_ascii_lowercase(),
+                            used_equals: tok.text.ends_with('='),
+                            consumed_noun: false,
+                            skipped_bridges: 0,
+                        });
+                    }
+                    continue;
                 }
-                state.consumed_link = true;
-                secret_word_state = Some(state);
-                continue;
-            } else if !tok.quoted && !state.used_equals && is_ordinary_secret_follower(&tok.text) {
-                // Ordinary error word (e.g. `tool password missing`,
-                // `tool secret key is required`): fall through and preserve.
             } else {
                 flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
                 out_parts.push("<arg>".to_owned());
                 // If this token was itself another bare secret word, keep masking next.
                 let next_bare = tok.text.trim_end_matches([':', '=']);
-                if !tok.quoted && !next_bare.contains('/') && is_secret_key_name(next_bare) {
+                if !tok.quoted
+                    && !ends_with_clause_stop(&tok.text)
+                    && !next_bare.contains('/')
+                    && is_secret_key_name(next_bare)
+                {
                     secret_word_state = Some(CommandSecretWordState {
                         secret_lower: next_bare.to_ascii_lowercase(),
                         used_equals: tok.text.ends_with('='),
                         consumed_noun: false,
-                        consumed_link: false,
+                        skipped_bridges: 0,
                     });
                 }
                 continue;
@@ -3781,7 +3846,7 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
                         secret_lower: tok.text.to_ascii_lowercase(),
                         used_equals: false,
                         consumed_noun: false,
-                        consumed_link: false,
+                        skipped_bridges: 0,
                     });
                 }
                 if bare_word_run.len() + 1 >= BARE_WORDS_OMIT_MIN {
@@ -3807,7 +3872,7 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
                             secret_lower: bare.to_ascii_lowercase(),
                             used_equals: tok.text.ends_with('='),
                             consumed_noun: false,
-                            consumed_link: false,
+                            skipped_bridges: 0,
                         });
                     }
                 }
