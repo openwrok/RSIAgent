@@ -241,6 +241,10 @@ async fn wait_terminal(
                 | ManagementJobState::Blocked
                 | ManagementJobState::Cancelled
         ) {
+            let finished = job
+                .finished_at
+                .expect("terminal service.register job must stamp finished_at");
+            assert!(finished >= job.created_at, "{job:?}");
             return job;
         }
         assert!(start.elapsed() < Duration::from_secs(30), "stuck: {job:?}");
@@ -1365,6 +1369,7 @@ async fn restart_recovery_never_resends_or_double_charges_across_all_crash_point
         rewound.state = ManagementJobState::Running;
         rewound.step = "claimed".into();
         rewound.error_code = None;
+        rewound.finished_at = None;
         rewound.lease_token = Some(hash(b"lease-a"));
         rewound.lease_until = 9_999_999_999;
         session
@@ -1430,6 +1435,7 @@ async fn restart_recovery_never_resends_or_double_charges_across_all_crash_point
         rewound.state = ManagementJobState::Running;
         rewound.step = "claimed".into();
         rewound.error_code = None;
+        rewound.finished_at = None;
         rewound.lease_token = Some(hash(b"lease-b"));
         rewound.lease_until = 9_999_999_999;
         session
@@ -1556,6 +1562,7 @@ async fn restart_recovery_never_resends_or_double_charges_across_all_crash_point
         rewound.state = ManagementJobState::Running;
         rewound.step = "claimed".into();
         rewound.error_code = None;
+        rewound.finished_at = None;
         rewound.lease_token = Some(hash(b"lease-d"));
         rewound.lease_until = 9_999_999_999;
         session

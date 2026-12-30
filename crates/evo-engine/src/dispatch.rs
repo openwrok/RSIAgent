@@ -3969,9 +3969,7 @@ async fn run_service_register(
                     error_code: None,
                 };
                 apply_completed_outcome(&mut current, &outcome)?;
-                session
-                    .put(ctx, "job", &current.id, ctx.actor(), &current)
-                    .await?;
+                put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
                 session
                     .audit(ctx, "management.job.finish", &current.id)
                     .await?;
@@ -4014,9 +4012,7 @@ async fn run_service_register(
                     error_code: None,
                 };
                 apply_completed_outcome(&mut current, &outcome)?;
-                session
-                    .put(ctx, "job", &current.id, ctx.actor(), &current)
-                    .await?;
+                put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
                 session
                     .audit(ctx, "management.job.finish", &current.id)
                     .await?;
@@ -8673,9 +8669,7 @@ impl ManagementDispatcher {
                 return Err(Error::Conflict("management job lease fence changed".into()));
             }
             apply_completed_outcome(&mut current, &outcome)?;
-            session
-                .put(ctx, "job", &current.id, ctx.actor(), &current)
-                .await?;
+            put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
             session
                 .audit(ctx, "management.job.finish", &current.id)
                 .await?;
@@ -8832,9 +8826,7 @@ impl ManagementDispatcher {
         current.pending_terminal_state = None;
         current.lease_token = None;
         current.lease_until = 0;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
