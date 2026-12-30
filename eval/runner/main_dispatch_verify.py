@@ -996,6 +996,56 @@ class GuardedDispatchGate:
     def unregister_proxy(self, proxy_id: str) -> None:
         self._inner_gate.unregister_proxy(proxy_id)
 
+    def ledger_stop_snapshot(self) -> tuple[bool, str | None]:
+        """Read (stopped, stop_reason) atomically under the inner ledger lock."""
+        inner = self._inner_gate
+        with inner._lock:
+            return bool(inner.stopped), inner.stop_reason
+
+    def recorded_arm_run_ids(self) -> frozenset[str]:
+        """Return all arm_run_id values recorded in ledger rows or inflight entries."""
+        inner = self._inner_gate
+        with inner._lock:
+            ids: set[str] = set()
+            for row in inner._rows:
+                val = row.get("arm_run_id")
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            for row in inner._prior_external_rows:
+                val = row.get("arm_run_id")
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            for entry in inner._inflight.values():
+                val = getattr(entry, "arm_run_id", None)
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            return frozenset(ids)
+
+    def arm_spend_summary(self, arm_run_ids: Sequence[str]) -> dict[str, int]:
+        """Sum settled spend and request counts for matching arm_run_id values under the ledger lock."""
+        target = {str(x) for x in arm_run_ids if isinstance(x, str) and x}
+        inner = self._inner_gate
+        cost_usd_micros = 0
+        row_count = 0
+        usage_incomplete = 0
+        with inner._lock:
+            for row in (*inner._rows, *inner._prior_external_rows):
+                if not isinstance(row, Mapping):
+                    continue
+                if row.get("arm_run_id") not in target:
+                    continue
+                row_count += 1
+                settled = row.get("settled_usd_micros")
+                if type(settled) is int and settled >= 0:
+                    cost_usd_micros += settled
+                if row.get("terminal_reason") in ("usage_incomplete", "no_response"):
+                    usage_incomplete += 1
+        return {
+            "cost_usd_micros": cost_usd_micros,
+            "row_count": row_count,
+            "usage_incomplete_requests": usage_incomplete,
+        }
+
     def _verify_inner_ledger_matches_disk(
         self, proxy_rows_by_resolved: dict[Path, list[dict[str, Any]]]
     ) -> None:
