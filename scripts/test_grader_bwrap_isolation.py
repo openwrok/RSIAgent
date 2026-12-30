@@ -936,6 +936,739 @@ class GraderBwrapIsolationOfflineTests(unittest.TestCase):
         self.assertIn("subprocess.DEVNULL if discard_output else None", script_src)
         self.assertNotIn("socket", script_src)
 
+    def test_command_mount_runtime_and_preflight_plus_missing_command_refusals(self) -> None:
+        """Verify non-/usr command mounting at runtime and preflight, plus zero-dispatch refusals."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-gbw-cmdmnt-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_task_repo(root)
+        reg_repo = root / "reg-repo"
+        reg_repo.mkdir()
+        _git(reg_repo, "init", "-b", "main")
+        (reg_repo / "governance").mkdir()
+        (reg_repo / "governance" / "host-config-paths.txt").write_bytes(
+            HOST_CONFIG_PATHS_FILE.read_bytes()
+        )
+        _git(reg_repo, "add", ".")
+        _git(reg_repo, "commit", "-m", "reg")
+        reg_commit = _git(reg_repo, "rev-parse", "HEAD")
+
+        host_cfg_dir = root / "host-config"
+        host_cfg_dir.mkdir()
+        moved_list = [
+            ln.strip()
+            for ln in HOST_CONFIG_PATHS_FILE.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        (host_cfg_dir / "hooks.json").write_text('{"hooks":{}}\n', encoding="utf-8")
+        (host_cfg_dir / "mcp.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        (host_cfg_dir / "moved-paths.json").write_text(
+            json.dumps(moved_list) + "\n", encoding="utf-8"
+        )
+        _, hook_sha = self.sb.compute_host_config_digest(host_cfg_dir)
+        agent_tok = root / "agent.token"
+        agent_tok.write_text("agent-token-cmdmnt\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        price_snap = {
+            "input_per_million_usd_micros": 1_000_000,
+            "output_per_million_usd_micros": 2_000_000,
+            "cached_input_per_million_usd_micros": 500_000,
+            "cache_write_per_million_usd_micros": 1_250_000,
+        }
+
+        # Non-/usr interpreter outside sys.executable's prefix so runtime/preflight command mount
+        # collection is tested independently of python_executable.
+        custom_prefix = root / "custom-interp"
+        custom_bin = custom_prefix / "bin" / "my-custom-interp"
+        custom_bin.parent.mkdir(parents=True)
+        custom_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(custom_bin, 0o755)
+        resolved_prefix = Path(os.path.realpath(custom_prefix))
+
+        # 1) Runtime: run_in_bwrap_sandbox MUST mount custom_prefix read-only for custom_bin!
+        #    (Mutating run_in_bwrap_sandbox or collect_effective_ro_bind_paths to stop collecting
+        #     command mounts drops this --ro-bind -> RED!)
+        grade_wt = root / "grade-wt"
+        grade_wt.mkdir()
+        fake_env_rec = self.bi.BwrapEnvironmentRecord(
+            schema=self.bi.BWRAP_ENV_RECORD_SCHEMA,
+            bwrap_path="/usr/bin/bwrap",
+            bwrap_version="bubblewrap 0.9.0",
+            bwrap_sha256="e" * 64,
+            platform="linux",
+            self_check_ok=True,
+        )
+        captured_argv: list[list[str]] = []
+
+        def _capture_raw(bwrap_argv: Any, **_kw: Any) -> Any:
+            captured_argv.append(list(bwrap_argv))
+            return self.bi.BwrapRawResult(returncode=0, stdout=b"", stderr=b"", duration_ms=4)
+
+        cfg = self.bi.BwrapSandboxConfig(
+            worktree_dir=grade_wt,
+            home_dir=None,
+            proxy_port=None,
+            arm_port=None,
+            enable_network_bridge=False,
+            allow_workspace_command=True,
+            discard_output=True,
+            timeout_secs=15.0,
+        )
+        with (
+            mock.patch.object(self.bi.os, "getuid", return_value=1000),
+            mock.patch.object(self.bi.os, "geteuid", return_value=1000),
+            mock.patch.object(self.bi, "self_check_bwrap", return_value=fake_env_rec),
+            mock.patch.object(self.bi, "run_raw_bwrap_supervised", side_effect=_capture_raw),
+        ):
+            res_rt = self.bi.run_in_bwrap_sandbox(cfg, [str(custom_bin), "check.py"])
+        self.assertEqual(res_rt.returncode, 0)
+        self.assertEqual(len(captured_argv), 1)
+        ro_pairs = [
+            (captured_argv[0][i + 1], captured_argv[0][i + 2])
+            for i in range(len(captured_argv[0]) - 2)
+            if captured_argv[0][i] == "--ro-bind"
+        ]
+        self.assertIn(
+            (str(resolved_prefix), str(resolved_prefix)),
+            ro_pairs,
+            f"runtime bwrap_argv missing --ro-bind for non-/usr command prefix {resolved_prefix}: {ro_pairs}",
+        )
+
+        # Helper to build a TwoArmRunner that tracks proxy creations / upstream dispatches.
+        proxy_calls = [0]
+
+        class _CountingStubProxy:
+            upstream_is_loopback = True
+            expected_model_version = "model-v1"
+            config = type(
+                "Cfg",
+                (),
+                {
+                    "expected_model_version": "model-v1",
+                    "ledger_path": root / "ledger" / "dispatches.jsonl",
+                },
+            )()
+            proxy_url = "http://127.0.0.1:18080"
+            base_url = "http://127.0.0.1:18080"
+            proxy_port = 18080
+            arm_port = 19090
+
+            def start(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            def dispatch_stop_status(self, _arm_run_id: str) -> dict[str, Any]:
+                return {"ledger_stopped": False, "stop_reason": None, "gate_refusals": []}
+
+            def recorded_arm_run_ids(self) -> frozenset[str]:
+                return frozenset()
+
+            def arm_state(self, _arm_run_id: str) -> dict[str, Any]:
+                return {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "usage_by_category": {
+                        "input": 10,
+                        "output": 5,
+                        "cached_input": 0,
+                        "cache_write": 0,
+                    },
+                    "cost_usd_micros": 100,
+                    "usage_incomplete_requests": 0,
+                    "over_reserve_requests": 0,
+                    "unclassified_usage_requests": 0,
+                    "request_model_mismatch_requests": 0,
+                    "response_model_mismatch_requests": 0,
+                    "token_cap_exceeded": False,
+                    "truncation_reason": "none",
+                    "models_seen": ["model-v1"],
+                }
+
+        def _counting_factory(_bound: Any) -> Any:
+            proxy_calls[0] += 1
+            return _CountingStubProxy()
+
+        def _make_runner(tag: str) -> Any:
+            return self.runner.TwoArmRunner(
+                registration_id=f"g0-cmdmnt-{tag}",
+                level="gate0",
+                eval_root=root / f"eval-{tag}",
+                outcomes_path=root / f"out-{tag}" / "outcomes.jsonl",
+                transcript_manifest_path=root / f"out-{tag}" / "manifest.json",
+                registration_repo_root=reg_repo,
+                registration_commit=reg_commit,
+                shared_host_config_dir=host_cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=_counting_factory,
+                arm_loopback_port=19090,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=price_snap,
+                expected_model_version="model-v1",
+                executor_fn=lambda _ctx: self.runner.ExecutorSessionResult(
+                    transcript="ok\n", elapsed_ms=10
+                ),
+                require_bwrap_isolation=False,
+                require_grader_bwrap_isolation=True,
+            )
+
+        # 2) Preflight: hidden_tests_dir placed inside custom_prefix MUST trigger
+        #    PreDispatchCheckError with 0 proxy creations / 0 upstream requests!
+        #    (Subtask 1 uses bare 'true' and subtask 2 uses custom_bin so multi-command
+        #     collection is exercised too; mutating preflight to stop collecting command
+        #     mounts misses the overlap -> RED!)
+        hidden_in_interp = custom_prefix / "hidden-secret"
+        hidden_in_interp.mkdir()
+        (hidden_in_interp / "test_secret.py").write_text("assert True\n", encoding="utf-8")
+        safe_hidden = root / "safe-hidden"
+        safe_hidden.mkdir()
+        (safe_hidden / "test_ok.py").write_text("assert True\n", encoding="utf-8")
+
+        plan_overlap = [
+            self.runner.ArmRunSpec(
+                repo="syn/repo",
+                cluster_id="c1",
+                arm="no_mem_matched",
+                run_index=0,
+                repo_source=repo,
+                base_commit=base_commit,
+                subtasks=(
+                    self.runner.SubtaskSpec(
+                        subtask_id="c1-s1",
+                        prompt="p1",
+                        test_command=["true"],
+                        hidden_tests_dir=safe_hidden,
+                        grader_timeout_secs=10.0,
+                    ),
+                    self.runner.SubtaskSpec(
+                        subtask_id="c1-s2",
+                        prompt="p2",
+                        test_command=[str(custom_bin), "test_secret.py"],
+                        hidden_tests_dir=hidden_in_interp,
+                        grader_timeout_secs=10.0,
+                    ),
+                ),
+            )
+        ]
+        proxy_calls[0] = 0
+        with (
+            mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec),
+            mock.patch.object(
+                self.runner.grader_mod,
+                "grade_worktree_copy",
+                return_value=self.grader.GradeOutcome(passed=True, returncode=0, duration_ms=5),
+            ),
+        ):
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "overlap"):
+                _make_runner("overlap").run_all(plan_overlap)
+        self.assertEqual(proxy_calls[0], 0)
+
+        # 3) Preflight refusal A: absolute test_command[0] missing on host -> PreDispatchCheckError, 0 dispatches.
+        missing_abs = root / "definitely-missing-dir" / "bin" / "no-such-grader"
+        plan_missing_abs = [
+            self.runner.ArmRunSpec(
+                repo="syn/repo",
+                cluster_id="c1",
+                arm="no_mem_matched",
+                run_index=0,
+                repo_source=repo,
+                base_commit=base_commit,
+                subtasks=(
+                    self.runner.SubtaskSpec(
+                        subtask_id="c1-s1",
+                        prompt="p1",
+                        test_command=[str(missing_abs), "test_ok.py"],
+                        hidden_tests_dir=safe_hidden,
+                        grader_timeout_secs=10.0,
+                    ),
+                ),
+            )
+        ]
+        proxy_calls[0] = 0
+        with (
+            mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec),
+            mock.patch.object(
+                self.runner.grader_mod,
+                "grade_worktree_copy",
+                return_value=self.grader.GradeOutcome(passed=True, returncode=0, duration_ms=5),
+            ),
+        ):
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                _make_runner("missing-abs").run_all(plan_missing_abs)
+        self.assertEqual(proxy_calls[0], 0)
+
+        # 4) Preflight refusal B: bare test_command[0] not in sandbox PATH (/usr/bin:/bin)
+        #    -> PreDispatchCheckError, 0 dispatches -- EVEN when present in host PATH!
+        host_only_dir = root / "host-only-path"
+        host_only_dir.mkdir()
+        host_only_cmd_name = "rsia_host_only_grader_tool_999"
+        host_only_cmd = host_only_dir / host_only_cmd_name
+        host_only_cmd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(host_only_cmd, 0o755)
+        plan_missing_bare = [
+            self.runner.ArmRunSpec(
+                repo="syn/repo",
+                cluster_id="c1",
+                arm="no_mem_matched",
+                run_index=0,
+                repo_source=repo,
+                base_commit=base_commit,
+                subtasks=(
+                    self.runner.SubtaskSpec(
+                        subtask_id="c1-s1",
+                        prompt="p1",
+                        test_command=f"{host_only_cmd_name} --check",
+                        hidden_tests_dir=safe_hidden,
+                        grader_timeout_secs=10.0,
+                    ),
+                ),
+            )
+        ]
+        proxy_calls[0] = 0
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PATH": f"{host_only_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
+            ),
+            mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec),
+            mock.patch.object(
+                self.runner.grader_mod,
+                "grade_worktree_copy",
+                return_value=self.grader.GradeOutcome(passed=True, returncode=0, duration_ms=5),
+            ),
+        ):
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                _make_runner("missing-bare").run_all(plan_missing_bare)
+        self.assertEqual(proxy_calls[0], 0)
+
+        # 5) Positive controls:
+        #    - disjoint hidden_tests_dir with non-/usr custom_bin passes preflight;
+        #    - in-tree relative path (./run_in_tree.sh, not present on host) is NOT checked
+        #      on host by preflight and passes run_all cleanly.
+        plan_ok = [
+            self.runner.ArmRunSpec(
+                repo="syn/repo",
+                cluster_id="c1",
+                arm="no_mem_matched",
+                run_index=0,
+                repo_source=repo,
+                base_commit=base_commit,
+                subtasks=(
+                    self.runner.SubtaskSpec(
+                        subtask_id="c1-s1",
+                        prompt="p1",
+                        test_command=[str(custom_bin), "test_ok.py"],
+                        hidden_tests_dir=safe_hidden,
+                        grader_timeout_secs=10.0,
+                    ),
+                    self.runner.SubtaskSpec(
+                        subtask_id="c1-s2",
+                        prompt="p2",
+                        test_command=["./run_in_tree_not_on_host.sh"],
+                        hidden_tests_dir=safe_hidden,
+                        grader_timeout_secs=10.0,
+                    ),
+                ),
+            )
+        ]
+        proxy_calls[0] = 0
+        with (
+            mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec),
+            mock.patch.object(
+                self.runner.grader_mod,
+                "grade_worktree_copy",
+                return_value=self.grader.GradeOutcome(passed=True, returncode=0, duration_ms=5),
+            ),
+        ):
+            summary = _make_runner("ok-rel").run_all(plan_ok)
+        self.assertEqual(proxy_calls[0], 1)
+        self.assertEqual(summary["outcomes"][0]["y"], 1)
+
+    def test_signal_killed_test_command_fails_with_137_across_launcher_and_supervisor(self) -> None:
+        """Self-SIGKILL test command MUST yield passed=False and returncode=137 (128+SIGKILL)."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-gbw-sigkill-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_task_repo(root)
+        submission = root / "submission"
+        submission.mkdir()
+        (submission / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        fake_env_rec = self.bi.BwrapEnvironmentRecord(
+            schema=self.bi.BWRAP_ENV_RECORD_SCHEMA,
+            bwrap_path="/usr/bin/bwrap",
+            bwrap_version="bubblewrap 0.9.0",
+            bwrap_sha256="f" * 64,
+            platform="linux",
+            self_check_ok=True,
+        )
+
+        # Path A: Run the REAL _SANDBOX_PID1_NO_BRIDGE_SCRIPT under the REAL
+        # _HOST_BWRAP_SUPERVISOR_SCRIPT (safely intercepting ONLY os.kill(-1, ...)
+        # outside a PID namespace) while the test command really sends SIGKILL to itself!
+        # Kills mutations to BOTH _SANDBOX_PID1_NO_BRIDGE_SCRIPT's 128+N conversion AND
+        # grader.py's passed=(rc == 0) check on macOS and Linux alike.
+        real_build = self.bi.build_bwrap_argv
+        launcher_wrapper = (
+            "import json, os, sys\n"
+            "real_script = sys.argv[1]\n"
+            "cfg_json = sys.argv[-1]\n"
+            "cfg = json.loads(cfg_json)\n"
+            "os.environ['HOME'] = cfg['cwd']\n"
+            "_orig_kill = os.kill\n"
+            "def _safe_kill(pid, sig):\n"
+            "    if pid == -1:\n"
+            "        return None\n"
+            "    return _orig_kill(pid, sig)\n"
+            "os.kill = _safe_kill\n"
+            "sys.argv = ['no-bridge-launcher', cfg_json]\n"
+            "exec(compile(real_script, 'no_bridge_launcher', 'exec'), {'__name__': '__main__'})\n"
+        )
+
+        def _build_real_no_bridge_subproc(**kw: Any) -> list[str]:
+            real_argv = real_build(**kw)
+            real_script = real_argv[-2]
+            real_cfg = json.loads(real_argv[-1])
+            real_cfg["cwd"] = str(kw["resolved_worktree"])
+            return [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                launcher_wrapper,
+                real_script,
+                "--",
+                json.dumps(real_cfg, separators=(",", ":")),
+            ]
+
+        sigkill_cmd = [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
+        ]
+        with (
+            mock.patch.object(self.bi, "_require_linux", return_value=None),
+            mock.patch.object(self.bi, "_require_non_root", return_value=None),
+            mock.patch.object(self.bi, "self_check_bwrap", return_value=fake_env_rec),
+            mock.patch.object(self.bi, "key_filter", return_value=b"\x00" * 8),
+            mock.patch.object(self.bi, "build_bwrap_argv", side_effect=_build_real_no_bridge_subproc),
+        ):
+            out_a = self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=submission,
+                test_command=sigkill_cmd,
+                timeout_secs=15.0,
+                use_bwrap=True,
+            )
+        self.assertFalse(out_a.passed)
+        self.assertEqual(out_a.returncode, 137)
+
+        # Path B: Direct child of _HOST_BWRAP_SUPERVISOR_SCRIPT kills itself with SIGKILL
+        # after reporting started=True, exercising run_raw_bwrap_supervised's 128+N
+        # conversion (-9 -> 137) and grader.py's passed=(rc == 0) check.
+        direct_kill_wrapper = (
+            "import json, os, signal, sys\n"
+            "cfg = json.loads(sys.argv[-1])\n"
+            "fd = int(cfg['status_fd'])\n"
+            "os.write(fd, b'{\"started\":true}\\n')\n"
+            "os.close(fd)\n"
+            "os.kill(os.getpid(), signal.SIGKILL)\n"
+        )
+
+        def _build_direct_sigkill(**kw: Any) -> list[str]:
+            real_argv = real_build(**kw)
+            real_cfg = json.loads(real_argv[-1])
+            return [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                direct_kill_wrapper,
+                "--",
+                json.dumps(real_cfg, separators=(",", ":")),
+            ]
+
+        with (
+            mock.patch.object(self.bi, "_require_linux", return_value=None),
+            mock.patch.object(self.bi, "_require_non_root", return_value=None),
+            mock.patch.object(self.bi, "self_check_bwrap", return_value=fake_env_rec),
+            mock.patch.object(self.bi, "key_filter", return_value=b"\x00" * 8),
+            mock.patch.object(self.bi, "build_bwrap_argv", side_effect=_build_direct_sigkill),
+        ):
+            out_b = self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=submission,
+                test_command=sigkill_cmd,
+                timeout_secs=15.0,
+                use_bwrap=True,
+            )
+        self.assertFalse(out_b.passed)
+        self.assertEqual(out_b.returncode, 137)
+
+    def test_in_tree_spawn_failure_with_failed_in_sandbox_control_raises_grader_error_and_retries_to_infra_failure(
+        self,
+    ) -> None:
+        """If in-tree command fails to start AND in-sandbox control fails, raise GraderError (never 126/127)."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-gbw-ctrlfail-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_task_repo(root)
+        submission = root / "submission"
+        submission.mkdir()
+        (submission / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+        fake_env_rec = self.bi.BwrapEnvironmentRecord(
+            schema=self.bi.BWRAP_ENV_RECORD_SCHEMA,
+            bwrap_path="/usr/bin/bwrap",
+            bwrap_version="bubblewrap 0.9.0",
+            bwrap_sha256="1" * 64,
+            platform="linux",
+            self_check_ok=True,
+        )
+        ctrl_nonzero = self.bi.BwrapRunResult(
+            returncode=1,
+            stdout=b"",
+            stderr=b"control failed",
+            duration_ms=2,
+            bwrap_env=fake_env_rec,
+        )
+
+        # 1) In-sandbox control returns rc=1 while host control & file read checks succeed:
+        #    MUST raise GraderError (NOT GradeOutcome(returncode=127/126)!).
+        #    Deleting the in-sandbox control step in grader.py returns rc=127 -> RED!
+        with (
+            mock.patch.object(
+                self.bi,
+                "run_in_bwrap_sandbox",
+                side_effect=[
+                    self.bi.BwrapCommandSpawnError(
+                        "missing ./missing.sh",
+                        spawn_errno=errno.ENOENT,
+                        spawn_error="No such file or directory",
+                        duration_ms=5,
+                    ),
+                    ctrl_nonzero,
+                ],
+            ) as m_bwrap_1,
+            mock.patch.object(self.grader, "_verify_control_spawn_healthy", return_value=True),
+            mock.patch.object(self.grader, "_verify_command_file_readable_no_eio", return_value=True),
+        ):
+            with self.assertRaises(self.grader.GraderError) as cm_1:
+                self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=submission,
+                    test_command=["./missing.sh"],
+                    timeout_secs=10.0,
+                    use_bwrap=True,
+                )
+            self.assertNotIsInstance(cm_1.exception, self.grader.GraderTimeoutError)
+            self.assertNotIsInstance(cm_1.exception, self.grader.GraderCleanupError)
+            self.assertEqual(m_bwrap_1.call_count, 2)
+
+        # 2) In-sandbox control raises BwrapIsolationError while host checks succeed -> GraderError (never 126/127).
+        with (
+            mock.patch.object(
+                self.bi,
+                "run_in_bwrap_sandbox",
+                side_effect=[
+                    self.bi.BwrapCommandSpawnError(
+                        "EACCES ./bad.sh",
+                        spawn_errno=errno.EACCES,
+                        spawn_error="Permission denied",
+                        duration_ms=5,
+                    ),
+                    self.bi.BwrapIsolationError("sandbox control broke"),
+                ],
+            ) as m_bwrap_2,
+            mock.patch.object(self.grader, "_verify_control_spawn_healthy", return_value=True),
+            mock.patch.object(self.grader, "_verify_command_file_readable_no_eio", return_value=True),
+        ):
+            with self.assertRaises(self.grader.GraderError) as cm_2:
+                self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=submission,
+                    test_command=["./bad.sh"],
+                    timeout_secs=10.0,
+                    use_bwrap=True,
+                )
+            self.assertNotIsInstance(cm_2.exception, self.grader.GraderTimeoutError)
+            self.assertNotIsInstance(cm_2.exception, self.grader.GraderCleanupError)
+            self.assertEqual(m_bwrap_2.call_count, 2)
+
+        # 3) Through TwoArmRunner: GraderError triggers in-place grader retries (max_grader_retries + 1 = 3)
+        #    on the preserved worktree with 0 whole-arm reruns (1 proxy) and writes invalid_reason='infra_failure', y=None.
+        reg_repo = root / "reg-repo"
+        reg_repo.mkdir()
+        _git(reg_repo, "init", "-b", "main")
+        (reg_repo / "governance").mkdir()
+        (reg_repo / "governance" / "host-config-paths.txt").write_bytes(
+            HOST_CONFIG_PATHS_FILE.read_bytes()
+        )
+        _git(reg_repo, "add", ".")
+        _git(reg_repo, "commit", "-m", "reg")
+        reg_commit = _git(reg_repo, "rev-parse", "HEAD")
+
+        host_cfg_dir = root / "host-config"
+        host_cfg_dir.mkdir()
+        moved_list = [
+            ln.strip()
+            for ln in HOST_CONFIG_PATHS_FILE.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        (host_cfg_dir / "hooks.json").write_text('{"hooks":{}}\n', encoding="utf-8")
+        (host_cfg_dir / "mcp.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        (host_cfg_dir / "moved-paths.json").write_text(
+            json.dumps(moved_list) + "\n", encoding="utf-8"
+        )
+        _, hook_sha = self.sb.compute_host_config_digest(host_cfg_dir)
+        agent_tok = root / "agent.token"
+        agent_tok.write_text("agent-token-ctrlfail\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        price_snap = {
+            "input_per_million_usd_micros": 1_000_000,
+            "output_per_million_usd_micros": 2_000_000,
+            "cached_input_per_million_usd_micros": 500_000,
+            "cache_write_per_million_usd_micros": 1_250_000,
+        }
+        proxy_count = [0]
+
+        class _LoopbackStubProxy:
+            upstream_is_loopback = True
+            expected_model_version = "model-v1"
+            config = type(
+                "Cfg",
+                (),
+                {
+                    "expected_model_version": "model-v1",
+                    "ledger_path": root / "ledger" / "dispatches.jsonl",
+                },
+            )()
+            proxy_url = "http://127.0.0.1:18080"
+            base_url = "http://127.0.0.1:18080"
+            proxy_port = 18080
+            arm_port = 19090
+
+            def start(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            def dispatch_stop_status(self, _arm_run_id: str) -> dict[str, Any]:
+                return {"ledger_stopped": False, "stop_reason": None, "gate_refusals": []}
+
+            def recorded_arm_run_ids(self) -> frozenset[str]:
+                return frozenset()
+
+            def arm_state(self, _arm_run_id: str) -> dict[str, Any]:
+                return {
+                    "input_tokens": 12,
+                    "output_tokens": 6,
+                    "usage_by_category": {
+                        "input": 12,
+                        "output": 6,
+                        "cached_input": 0,
+                        "cache_write": 0,
+                    },
+                    "cost_usd_micros": 240,
+                    "usage_incomplete_requests": 0,
+                    "over_reserve_requests": 0,
+                    "unclassified_usage_requests": 0,
+                    "request_model_mismatch_requests": 0,
+                    "response_model_mismatch_requests": 0,
+                    "token_cap_exceeded": False,
+                    "truncation_reason": "none",
+                    "models_seen": ["model-v1"],
+                }
+
+        def _make_proxy(_bound: Any) -> Any:
+            proxy_count[0] += 1
+            return _LoopbackStubProxy()
+
+        runner = self.runner.TwoArmRunner(
+            registration_id="g0-ctrlfail-runner",
+            level="gate0",
+            eval_root=root / "eval-ctrl",
+            outcomes_path=root / "out-ctrl" / "outcomes.jsonl",
+            transcript_manifest_path=root / "out-ctrl" / "manifest.json",
+            registration_repo_root=reg_repo,
+            registration_commit=reg_commit,
+            shared_host_config_dir=host_cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=_make_proxy,
+            arm_loopback_port=19090,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=price_snap,
+            expected_model_version="model-v1",
+            executor_fn=lambda _ctx: self.runner.ExecutorSessionResult(
+                transcript="ok\n", elapsed_ms=10
+            ),
+            require_bwrap_isolation=False,
+            require_grader_bwrap_isolation=True,
+        )
+        plan = [
+            self.runner.ArmRunSpec(
+                repo="syn/repo",
+                cluster_id="c1",
+                arm="no_mem_matched",
+                run_index=0,
+                repo_source=repo,
+                base_commit=base_commit,
+                subtasks=(
+                    self.runner.SubtaskSpec(
+                        subtask_id="c1-s1",
+                        prompt="p1",
+                        test_command=["./missing.sh"],
+                        grader_timeout_secs=10.0,
+                    ),
+                ),
+            )
+        ]
+
+        # Each of the 3 grading tries (initial + 2 retries) invokes run_in_bwrap_sandbox twice:
+        # first raises BwrapCommandSpawnError(ENOENT), second (in-sandbox control) returns rc=1.
+        bwrap_calls = [0]
+
+        def _spawn_then_ctrl_fail(_cfg: Any, cmd: Any) -> Any:
+            bwrap_calls[0] += 1
+            if list(cmd) == ["./missing.sh"]:
+                raise self.bi.BwrapCommandSpawnError(
+                    "missing ./missing.sh",
+                    spawn_errno=errno.ENOENT,
+                    spawn_error="No such file or directory",
+                    duration_ms=4,
+                )
+            return ctrl_nonzero
+
+        with (
+            mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec),
+            mock.patch.object(self.bi, "run_in_bwrap_sandbox", side_effect=_spawn_then_ctrl_fail),
+            mock.patch.object(self.grader, "_verify_control_spawn_healthy", return_value=True),
+            mock.patch.object(self.grader, "_verify_command_file_readable_no_eio", return_value=True),
+        ):
+            summary = runner.run_all(plan)
+
+        self.assertEqual(proxy_count[0], 1)
+        self.assertEqual(bwrap_calls[0], 6)  # 3 grader tries x (target spawn error + control fail)
+        self.assertEqual(len(summary["outcomes"]), 1)
+        row = summary["outcomes"][0]
+        self.assertEqual(row["invalid_reason"], "infra_failure")
+        self.assertIsNone(row["y"])
+        self.assertEqual(row["cost_usd_micros"], 240)
+
 
 if __name__ == "__main__":
     unittest.main()

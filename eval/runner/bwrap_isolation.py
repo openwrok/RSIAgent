@@ -44,6 +44,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     pwd = None  # type: ignore[assignment]
 import selectors
+import shutil
 import signal
 import socket
 import stat
@@ -2177,16 +2178,40 @@ def _detect_python_runtime_ro_binds(
     *,
     include_host_base_prefix: bool = False,
 ) -> tuple[Path, ...]:
-    """Return read-only runtime directories required for python_exe outside /usr."""
+    """Return read-only runtime directories required for an executable outside /usr."""
     resolved = Path(os.path.realpath(python_exe))
     if resolved == Path("/usr") or Path("/usr") in resolved.parents:
         return ()
-    candidates: list[Path] = [resolved.parent.parent]
+    parent = resolved.parent
+    prefix = parent.parent
+    excluded_top = (
+        Path("/"),
+        Path("/usr"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/dev"),
+        Path("/proc"),
+        Path("/run"),
+        Path("/etc"),
+        Path("/var"),
+    )
+    candidates: list[Path] = []
+    if prefix != Path("/"):
+        candidates.append(prefix)
+    elif parent not in excluded_top:
+        candidates.append(parent)
     if include_host_base_prefix:
         candidates.append(Path(os.path.realpath(sys.base_prefix)))
     mounts: list[Path] = []
     for candidate in candidates:
-        if candidate == Path("/") or candidate == Path("/usr") or Path("/usr") in candidate.parents:
+        if (
+            candidate in excluded_top
+            or Path("/usr") in candidate.parents
+        ):
             continue
         if candidate.is_dir() and candidate not in mounts:
             mounts.append(candidate)
@@ -2393,18 +2418,29 @@ def collect_effective_ro_bind_paths(
     """Single source of truth for non-base ro-bind mounts (explicit + non-/usr runtime prefixes)."""
     python_exe = Path(resolve_sandbox_executable(python_executable or Path(sys.executable)))
     extra_cmd_ro: tuple[Path, ...] = ()
-    if command_argv and isinstance(command_argv[0], str) and os.path.isabs(command_argv[0]):
-        resolved_cmd0 = resolve_sandbox_executable(command_argv[0])
-        if os.path.exists(resolved_cmd0):
+    if command_argv and isinstance(command_argv[0], str):
+        cmd0 = command_argv[0]
+        resolved_cmd0: str | None = None
+        if os.path.isabs(cmd0):
+            resolved_cmd0 = resolve_sandbox_executable(cmd0)
+        elif "/" not in cmd0 and cmd0 not in (".", ".."):
+            found = shutil.which(cmd0, path=DEFAULT_PATH_ENV)
+            if found:
+                resolved_cmd0 = resolve_sandbox_executable(found)
+        if resolved_cmd0 and os.path.exists(resolved_cmd0):
             extra_cmd_ro = _detect_python_runtime_ro_binds(Path(resolved_cmd0))
-    return (
+    dedup: list[Path] = []
+    for p in (
         tuple(Path(p) for p in ro_bind_paths)
         + _detect_python_runtime_ro_binds(
             python_exe,
             include_host_base_prefix=(python_executable is None),
         )
         + extra_cmd_ro
-    )
+    ):
+        if p not in dedup:
+            dedup.append(p)
+    return tuple(dedup)
 
 
 def collect_sandbox_ro_mount_sources(
