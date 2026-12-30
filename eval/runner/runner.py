@@ -103,6 +103,7 @@ DEFAULT_PILOT_OUTPUT_CAP = 80_000
 CANARY_REPEATS_PER_PROBE = 3
 CANARY_MAX_INPUT_TOKENS = 4_000
 
+_HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _EDGE_WS_RE = re.compile(
     r"^[\t-\r\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]"
@@ -150,7 +151,16 @@ def _load_sibling(module_name: str, filename: str) -> Any:
     existing = sys.modules.get(module_name)
     if existing is not None:
         return existing
-    path = Path(__file__).resolve().parent / filename
+    path = (Path(__file__).resolve().parent / filename).resolve()
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file is not None:
+            try:
+                if Path(mod_file).resolve() == path:
+                    sys.modules[module_name] = mod
+                    return mod
+            except OSError:
+                continue
     spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -174,6 +184,27 @@ main_dispatch_verify_mod = _load_sibling("rsia_main_dispatch_verify", "main_disp
 CANARY_OVERSIZE_CODE = canary_probes.OVERSIZE_CODE
 
 
+def _hard_stop_dispatch_ledger_classes() -> tuple[type, ...]:
+    """Return all loaded HardStopDispatchLedger classes from sibling dispatch_ledger.py."""
+    target = (Path(__file__).resolve().parent / "dispatch_ledger.py").resolve()
+    classes: list[type] = []
+    base_cls = getattr(dispatch_ledger, "HardStopDispatchLedger", None)
+    if isinstance(base_cls, type):
+        classes.append(base_cls)
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "HardStopDispatchLedger", None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    return tuple(classes)
+
+
 def make_guarded_dispatch_gate(
     ledger: Any,
     *,
@@ -181,6 +212,11 @@ def make_guarded_dispatch_gate(
     expected_main_commit: str,
 ) -> Any:
     """Wrap a HardStopDispatchLedger in the pre-first-dispatch Git origin/main verification gate."""
+    if not isinstance(ledger, _hard_stop_dispatch_ledger_classes()):
+        raise TypeError(
+            "ledger must be a HardStopDispatchLedger instance; "
+            f"got {type(ledger).__name__}"
+        )
     return main_dispatch_verify_mod.GuardedDispatchGate(
         ledger,
         repo_root=Path(repo_root),
@@ -194,7 +230,9 @@ def make_bound_proxy_factory(
     network_allowlist: Sequence[str],
     prices: Any,
     profile_max_output_tokens: int,
-    dispatch_gate: Any,
+    ledger: Any,
+    repo_root: Path,
+    expected_main_commit: str,
     expected_model_version: str,
     allowed_request_body_keys: Sequence[str] | frozenset[str],
     allowed_request_headers: Sequence[str] | frozenset[str],
@@ -209,7 +247,12 @@ def make_bound_proxy_factory(
     pilot_cap_in: int = DEFAULT_PILOT_INPUT_CAP,
     pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_CAP,
 ) -> Callable[[Any], Any]:
-    """Build a runner-side factory that spawns one bound MeteringProxyServer per context."""
+    """Build a runner-side factory wrapping ledger in GuardedDispatchGate internally before opening any proxy."""
+    guarded_gate = make_guarded_dispatch_gate(
+        ledger,
+        repo_root=Path(repo_root),
+        expected_main_commit=expected_main_commit,
+    )
     price_obj = (
         prices
         if isinstance(prices, metering_proxy.PriceSnapshot)
@@ -224,7 +267,7 @@ def make_bound_proxy_factory(
             prices=price_obj,
             profile_max_output_tokens=profile_max_output_tokens,
             bound_context=bound_context,
-            dispatch_gate=dispatch_gate,
+            dispatch_gate=guarded_gate,
             expected_model_version=expected_model_version,
             allowed_request_body_keys=allowed_request_body_keys,
             allowed_request_headers=allowed_request_headers,
@@ -245,6 +288,189 @@ def make_bound_proxy_factory(
         return proxy
 
     return _factory
+
+
+def make_verified_bound_proxy_factory(
+    *,
+    ledger: Any,
+    repo_root: Path,
+    authorization_file: Path | str,
+    model_endpoint: str,
+    network_allowlist: Sequence[str],
+    prices: Any,
+    profile_max_output_tokens: int,
+    expected_model_version: str,
+    allowed_request_body_keys: Sequence[str] | frozenset[str],
+    allowed_request_headers: Sequence[str] | frozenset[str],
+    allowed_tool_types: Sequence[str] | frozenset[str] = (),
+    bind_host: str = "127.0.0.1",
+    credential_file: Path | None = None,
+    credential_header: str = "x-api-key",
+    credential_prefix: str = "",
+    wall_clock_limit_ms: int = DEFAULT_WALL_CLOCK_LIMIT_MS,
+    main_cap_in: int | None = None,
+    main_cap_out: int | None = None,
+    pilot_cap_in: int = DEFAULT_PILOT_INPUT_CAP,
+    pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_CAP,
+    validator_script: Path | None = None,
+    main_ref: str = main_dispatch_verify_mod.MAIN_REF,
+    validator_timeout_secs: float = 120.0,
+) -> tuple[Callable[[Any], Any], str]:
+    """Verify budget authorization online (--verify-git-commit) and construct the bound proxy factory in one step.
+
+    Runs the budget authorization validator with ``--verify-git-commit`` against
+    ``main_ref`` (which verifies against GitHub's live ``main`` head and owner
+    approval comments), requires ``valid is True`` and ``effective is True`` for
+    ``authorization_file``, and passes that exact verified ``main_commit`` SHA to
+    ``make_bound_proxy_factory``. Raises ``PreDispatchCheckError`` without
+    constructing any gate or proxy on any refusal.
+    """
+    if not isinstance(ledger, _hard_stop_dispatch_ledger_classes()):
+        raise TypeError(
+            "ledger must be a HardStopDispatchLedger instance; "
+            f"got {type(ledger).__name__}"
+        )
+    repo_root_path = Path(repo_root).resolve()
+    raw_auth = Path(authorization_file)
+    if raw_auth.is_absolute():
+        try:
+            auth_rel = raw_auth.resolve().relative_to(repo_root_path).as_posix()
+        except ValueError as exc:
+            raise PreDispatchCheckError(
+                f"authorization_file {authorization_file!r} is outside repo_root {repo_root_path}"
+            ) from exc
+    else:
+        auth_rel = raw_auth.as_posix().lstrip("./")
+    if not auth_rel or ".." in auth_rel.split("/"):
+        raise PreDispatchCheckError(f"invalid authorization_file path: {authorization_file!r}")
+
+    validator_path = (
+        Path(validator_script).resolve()
+        if validator_script is not None
+        else (repo_root_path / "scripts" / "validate_budget_authorization.py")
+    )
+    if not validator_path.is_file():
+        raise PreDispatchCheckError(f"budget validator script missing: {validator_path}")
+
+    cmd = [
+        sys.executable,
+        "-B",
+        str(validator_path),
+        "--repo-root",
+        str(repo_root_path),
+        "--verify-git-commit",
+        "--main-ref",
+        str(main_ref),
+        "--commit",
+        str(main_ref),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=float(validator_timeout_secs),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PreDispatchCheckError(f"budget validator failed to run: {exc}") from exc
+
+    if proc.returncode != 0:
+        raise PreDispatchCheckError(
+            f"budget validator refused authorization {auth_rel!r} (rc={proc.returncode})"
+        )
+    try:
+        report = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise PreDispatchCheckError(f"budget validator produced invalid JSON: {exc}") from exc
+    if not isinstance(report, dict) or report.get("valid") is not True:
+        raise PreDispatchCheckError(
+            f"budget validator report is not valid for {auth_rel!r}"
+        )
+
+    history = report.get("history")
+    if not isinstance(history, dict):
+        raise PreDispatchCheckError(
+            f"budget validator report missing verified history metadata for {auth_rel!r}"
+        )
+    if history.get("main_ref") != str(main_ref):
+        raise PreDispatchCheckError(
+            f"budget validator history.main_ref ({history.get('main_ref')!r}) "
+            f"does not match {main_ref!r}"
+        )
+    if history.get("commit_is_main_head") is not True:
+        raise PreDispatchCheckError(
+            f"budget validator history.commit_is_main_head is not True for {auth_rel!r}"
+        )
+    if history.get("main_is_github_head") is not True:
+        raise PreDispatchCheckError(
+            f"budget validator history.main_is_github_head is not True for {auth_rel!r}"
+        )
+    verified_main_commit = history.get("main_commit")
+    if type(verified_main_commit) is not str or _HEX40_RE.fullmatch(verified_main_commit) is None:
+        raise PreDispatchCheckError(
+            f"budget validator missing 40-char verified history.main_commit for {auth_rel!r}"
+        )
+
+    raw_files = report.get("files")
+    if not isinstance(raw_files, list):
+        raise PreDispatchCheckError("budget validator report missing files list")
+    matches = [
+        entry
+        for entry in raw_files
+        if isinstance(entry, dict) and entry.get("path") == auth_rel
+    ]
+    if len(matches) != 1:
+        raise PreDispatchCheckError(
+            f"budget validator report must contain exactly 1 entry for {auth_rel!r}, got {len(matches)}"
+        )
+    entry = matches[0]
+    if entry.get("valid") is not True:
+        raise PreDispatchCheckError(
+            f"authorization {auth_rel!r} is not valid in validator report"
+        )
+    if entry.get("effective") is not True:
+        raise PreDispatchCheckError(
+            f"authorization {auth_rel!r} is not effective (effective={entry.get('effective')!r}); "
+            "refusing to construct proxy"
+        )
+    cfg = ledger.config
+    if (
+        entry.get("budget_line") != cfg.budget_line
+        or entry.get("registration_id") != cfg.registration_id
+        or entry.get("authorization_seq") != cfg.authorization_seq
+        or entry.get("limit_usd_micros") != cfg.limit_total_usd_micros
+    ):
+        raise PreDispatchCheckError(
+            f"authorization {auth_rel!r} metadata does not match ledger config "
+            f"({cfg.budget_line}, {cfg.registration_id!r}, seq={cfg.authorization_seq}, "
+            f"limit={cfg.limit_total_usd_micros})"
+        )
+
+    factory = make_bound_proxy_factory(
+        model_endpoint=model_endpoint,
+        network_allowlist=network_allowlist,
+        prices=prices,
+        profile_max_output_tokens=profile_max_output_tokens,
+        ledger=ledger,
+        repo_root=repo_root_path,
+        expected_main_commit=verified_main_commit,
+        expected_model_version=expected_model_version,
+        allowed_request_body_keys=allowed_request_body_keys,
+        allowed_request_headers=allowed_request_headers,
+        allowed_tool_types=allowed_tool_types,
+        bind_host=bind_host,
+        credential_file=credential_file,
+        credential_header=credential_header,
+        credential_prefix=credential_prefix,
+        wall_clock_limit_ms=wall_clock_limit_ms,
+        main_cap_in=main_cap_in,
+        main_cap_out=main_cap_out,
+        pilot_cap_in=pilot_cap_in,
+        pilot_cap_out=pilot_cap_out,
+    )
+    return factory, verified_main_commit
 
 
 class RunnerError(Exception):

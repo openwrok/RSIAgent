@@ -1511,6 +1511,37 @@ def _is_loopback_ip_literal(host: str) -> bool:
         return False
 
 
+def _guarded_dispatch_gate_classes() -> tuple[type, ...]:
+    """Return all loaded GuardedDispatchGate classes originating from sibling main_dispatch_verify.py."""
+    target = (Path(__file__).resolve().parent / "main_dispatch_verify.py").resolve()
+    classes: list[type] = []
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "GuardedDispatchGate", None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    if not classes:
+        spec = importlib.util.spec_from_file_location("rsia_main_dispatch_verify", target)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+            try:
+                sys.modules["rsia_main_dispatch_verify"] = mod
+                spec.loader.exec_module(mod)
+            finally:
+                sys.dont_write_bytecode = prev
+            cls = getattr(mod, "GuardedDispatchGate", None)
+            if isinstance(cls, type):
+                classes.append(cls)
+    return tuple(classes)
+
+
 def _parse_host_header(raw_host: str, *, default_port: int) -> tuple[str, int]:
     cleaned = raw_host.strip().lower()
     if not cleaned or "/" in cleaned or "@" in cleaned or " " in cleaned:
@@ -1635,10 +1666,16 @@ class MeteringProxyServer:
         self._model_scheme, self._model_host, self._model_port, self._model_path = (
             _parse_http_url(config.model_endpoint)
         )
-        if self._model_scheme == "http" and not _is_loopback_ip_literal(self._model_host):
-            raise ValueError(
-                "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
-            )
+        if not _is_loopback_ip_literal(self._model_host):
+            if self._model_scheme == "http":
+                raise ValueError(
+                    "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
+                )
+            gate_classes = _guarded_dispatch_gate_classes()
+            if not gate_classes or not isinstance(config.dispatch_gate, gate_classes):
+                raise ValueError(
+                    "non-loopback model_endpoint requires dispatch_gate to be a GuardedDispatchGate"
+                )
         self._allow_hosts, self._allow_host_ports = _normalize_allowlist(
             config.network_allowlist
         )
@@ -1654,7 +1691,8 @@ class MeteringProxyServer:
         self._lock = threading.Lock()
         # Serializes all model dispatches for this bound arm run / call unit.
         self._dispatch_serial_lock = threading.Lock()
-        self._close_lock = threading.Lock()
+        self._close_lock = threading.RLock()
+        self._close_owner_tid: int | None = None
         self._arms: dict[str, ArmMeteringState] = {}
         self._egress_log: list[EgressEvent] = []
         self._disallowed_egress_attempts = 0
@@ -1870,27 +1908,32 @@ class MeteringProxyServer:
         # Mark closing FIRST so any handler acquiring _dispatch_serial_lock after this point
         # refuses immediately (503, zero outbound, zero gate calls).
         self._closing = True
+        tid = threading.get_ident()
         with self._close_lock:
-            srv = self._server
-            if srv is not None:
-                self._server = None
-                srv.shutdown()
-                srv.server_close()
-            thr = self._thread
-            if thr is not None:
-                self._thread = None
-                thr.join(timeout=5)
-            # Drain any in-flight serialized model dispatch before signaling gate unregister.
-            with self._dispatch_serial_lock:
-                pass
-            if self._registered_with_gate:
-                self._registered_with_gate = False
-                unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
-                if callable(unreg_fn):
-                    try:
-                        unreg_fn(self._proxy_id)
-                    except Exception:
-                        pass
+            if self._close_owner_tid == tid:
+                return
+            self._close_owner_tid = tid
+            try:
+                if self._server is not None:
+                    self._server.shutdown()
+                    self._server.server_close()
+                    self._server = None
+                if self._thread is not None:
+                    self._thread.join(timeout=5)
+                    self._thread = None
+                # Drain any in-flight serialized model dispatch before signaling gate unregister.
+                with self._dispatch_serial_lock:
+                    pass
+                if self._registered_with_gate:
+                    unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
+                    if callable(unreg_fn):
+                        try:
+                            unreg_fn(self._proxy_id)
+                        except Exception:
+                            pass
+                    self._registered_with_gate = False
+            finally:
+                self._close_owner_tid = None
 
     @staticmethod
     def _write_json(

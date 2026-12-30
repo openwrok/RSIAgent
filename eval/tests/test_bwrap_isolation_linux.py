@@ -381,6 +381,57 @@ print(json.dumps(report))
         )
         self.assertEqual(res_32.returncode, 128 + signal.SIGSYS)
 
+    def test_inside_sandbox_seccomp_blocks_io_uring_and_clone3_enosys_while_threads_work(
+        self,
+    ) -> None:
+        probe = f"""
+import ctypes, json, threading
+
+libc = ctypes.CDLL(None, use_errno=True)
+buf = ctypes.create_string_buffer(128)
+
+ctypes.set_errno(0)
+rc_uring = libc.syscall({bi.LINUX_SYSCALL_IO_URING_SETUP}, 1, buf)
+err_uring = ctypes.get_errno()
+
+ctypes.set_errno(0)
+rc_clone3 = libc.syscall({bi.LINUX_SYSCALL_CLONE3}, buf, 88)
+err_clone3 = ctypes.get_errno()
+
+# Returning ENOSYS (not EPERM) on clone3 allows modern glibc pthread_create to fall back to clone.
+results = []
+lock = threading.Lock()
+def _worker(i):
+    with lock:
+        results.append(i * i)
+
+threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join(timeout=5.0)
+    assert not t.is_alive(), "worker thread failed to finish"
+
+print(json.dumps({{
+    "rc_uring": rc_uring,
+    "err_uring": err_uring,
+    "rc_clone3": rc_clone3,
+    "err_clone3": err_clone3,
+    "thread_results": sorted(results),
+}}))
+"""
+        res = bi.run_in_bwrap_sandbox(
+            self._config(),
+            ["/usr/bin/python3", "-I", "-c", probe],
+        )
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr.decode(errors='replace')}")
+        out = json.loads(res.stdout.decode("utf-8"))
+        self.assertLess(out["rc_uring"], 0)
+        self.assertEqual(out["err_uring"], bi.LINUX_EPERM)
+        self.assertLess(out["rc_clone3"], 0)
+        self.assertEqual(out["err_clone3"], bi.LINUX_ENOSYS)
+        self.assertEqual(out["thread_results"], [0, 1, 4, 9])
+
     def test_inside_sandbox_setsid_double_fork_orphan_dead_immediately_on_exit_and_timeout(
         self,
     ) -> None:
