@@ -569,6 +569,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(terminal, ManagementJobState::Failed);
+        let actual = load_job_record(&fixture.admin, &fixture.store, &claimed.id)
+            .await
+            .unwrap();
+        assert!(
+            actual
+                .finished_at()
+                .is_some_and(|ts| ts >= claimed.created_at),
+            "backup finish_observed Failed must record finished_at"
+        );
         assert!(!fixture.root.join("backups/actual").exists());
         assert_eq!(
             std::fs::read_dir(fixture.root.join("backups"))
@@ -613,6 +622,12 @@ mod tests {
         let actual = load_job_record(&fixture.admin, &fixture.store, &claimed.id)
             .await
             .unwrap();
+        assert!(
+            actual
+                .finished_at()
+                .is_some_and(|ts| ts >= claimed.created_at),
+            "backup finish_observed Blocked (pre-publish) must record finished_at"
+        );
         assert_eq!(actual.error_code(), Some(UNVERIFIED));
         assert!(actual.result().is_none());
         assert_eq!(
@@ -648,6 +663,12 @@ mod tests {
         let actual = load_job_record(&fixture.admin, &fixture.store, &claimed.id)
             .await
             .unwrap();
+        assert!(
+            actual
+                .finished_at()
+                .is_some_and(|ts| ts >= claimed.created_at),
+            "backup finish_observed Blocked (post-publish) must record finished_at"
+        );
         assert!(
             matches!(actual.result(), Some(ManagementResultV2::Backup(ManagementBackupResultV2::BackupCreated {
             relative_name, manifest_sha256, durability: BackupDurability::Unverified,
@@ -691,6 +712,12 @@ mod tests {
         let actual = load_job_record(&fixture.admin, &fixture.store, &claimed.id)
             .await
             .unwrap();
+        assert!(
+            actual
+                .finished_at()
+                .is_some_and(|ts| ts >= claimed.created_at),
+            "backup finish_observed Blocked (unknown proof) must record finished_at"
+        );
         assert_eq!(actual.error_code(), Some(UNVERIFIED));
         assert!(
             matches!(actual.result(), Some(ManagementResultV2::Backup(ManagementBackupResultV2::BackupCreated {

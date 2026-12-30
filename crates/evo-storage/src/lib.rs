@@ -6,6 +6,7 @@ pub mod dependency_read;
 pub mod lifecycle;
 pub mod memory;
 pub mod occurrence;
+pub mod projection;
 pub mod replay;
 pub mod revocation;
 pub mod routing;

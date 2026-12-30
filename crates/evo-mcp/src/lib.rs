@@ -5,10 +5,7 @@
 //! A bounded line pump recursively rejects duplicate keys before handing raw
 //! frames to rmcp, so typed tool dispatch never sees a last-wins JSON object.
 
-use evo_core::contract::{
-    MODEL_TOOLS, TOOL_SOURCE_SCHEMA, ToolSourceV1, V1_TOOL_DESCRIPTOR_MAX, model_tool_names,
-    reject_admin_as_model_tool,
-};
+use evo_core::contract::ToolSourceV1;
 use evo_core::{Context, Error, Feedback, Inspect, Prepare, Proposal, Result as CoreResult, Role};
 use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
 use rmcp::{
@@ -22,25 +19,24 @@ use rmcp::{
         PaginatedRequestParams, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
-    tool, tool_router,
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Number, Value, json};
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, future::Future, pin::Pin};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-pub const TOOL_COUNT: usize = 4;
+pub const TOOL_COUNT: usize = evo_mcp_schema::TOOL_COUNT;
 pub const MCP_MAX_FRAME_BYTES: usize = 64 * 1024;
 
 pub fn model_tools() -> &'static [&'static str] {
-    model_tool_names()
+    evo_mcp_schema::model_tools()
 }
 
 pub fn reject_if_admin(name: &str) -> CoreResult<()> {
-    reject_admin_as_model_tool(name)
+    evo_mcp_schema::reject_if_admin(name)
 }
 
 #[derive(Clone)]
@@ -51,8 +47,15 @@ pub struct McpHost {
     tool_router: ToolRouter<Self>,
 }
 
-#[tool_router(router = tool_router)]
 impl McpHost {
+    fn tool_router() -> ToolRouter<Self> {
+        ToolRouter::new()
+            .with_route((evo_mcp_schema::v1_prepare_tool(), Self::evo_prepare))
+            .with_route((evo_mcp_schema::v1_feedback_tool(), Self::evo_feedback))
+            .with_route((evo_mcp_schema::v1_propose_tool(), Self::evo_propose))
+            .with_route((evo_mcp_schema::v1_inspect_tool(), Self::evo_inspect))
+    }
+
     pub fn new(
         service: HostService,
         caller: Context,
@@ -103,52 +106,56 @@ impl McpHost {
     pub fn tool_source(&self) -> &ToolSourceV1 {
         &self.prepare_config.system_snapshot.tool_source
     }
-    #[tool(
-        name = "evo_prepare",
-        description = "Prepare a fixed run snapshot and return only approved active skills"
-    )]
-    async fn evo_prepare(&self, Parameters(request): Parameters<Prepare>) -> CallToolResult {
-        match self
-            .service
-            .prepare_complete(&self.caller, request, &self.prepare_config)
-            .await
-        {
-            Ok(value) => structured(value),
-            Err(error) => structured_error(error),
-        }
+    fn evo_prepare<'a>(
+        &'a self,
+        Parameters(request): Parameters<Prepare>,
+    ) -> Pin<Box<dyn Future<Output = CallToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            match self
+                .service
+                .prepare_complete(&self.caller, request, &self.prepare_config)
+                .await
+            {
+                Ok(value) => structured(value),
+                Err(error) => structured_error(error),
+            }
+        })
     }
 
-    #[tool(
-        name = "evo_feedback",
-        description = "Record self-reported run feedback without treating it as independent scoring"
-    )]
-    async fn evo_feedback(&self, Parameters(request): Parameters<Feedback>) -> CallToolResult {
-        match self.service.feedback(&self.caller, request).await {
-            Ok(value) => structured(value),
-            Err(error) => structured_error(error),
-        }
+    fn evo_feedback<'a>(
+        &'a self,
+        Parameters(request): Parameters<Feedback>,
+    ) -> Pin<Box<dyn Future<Output = CallToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            match self.service.feedback(&self.caller, request).await {
+                Ok(value) => structured(value),
+                Err(error) => structured_error(error),
+            }
+        })
     }
 
-    #[tool(
-        name = "evo_propose",
-        description = "Submit a bounded proposal for validation; this never approves or releases it"
-    )]
-    async fn evo_propose(&self, Parameters(request): Parameters<Proposal>) -> CallToolResult {
-        match self.service.propose(&self.caller, request).await {
-            Ok(value) => structured(value),
-            Err(error) => structured_error(error),
-        }
+    fn evo_propose<'a>(
+        &'a self,
+        Parameters(request): Parameters<Proposal>,
+    ) -> Pin<Box<dyn Future<Output = CallToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            match self.service.propose(&self.caller, request).await {
+                Ok(value) => structured(value),
+                Err(error) => structured_error(error),
+            }
+        })
     }
 
-    #[tool(
-        name = "evo_inspect",
-        description = "Inspect an authorized redacted object in the caller's fixed scope"
-    )]
-    async fn evo_inspect(&self, Parameters(request): Parameters<Inspect>) -> CallToolResult {
-        match self.service.inspect(&self.caller, request).await {
-            Ok(value) => CallToolResult::structured(value),
-            Err(error) => structured_error(error),
-        }
+    fn evo_inspect<'a>(
+        &'a self,
+        Parameters(request): Parameters<Inspect>,
+    ) -> Pin<Box<dyn Future<Output = CallToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            match self.service.inspect(&self.caller, request).await {
+                Ok(value) => CallToolResult::structured(value),
+                Err(error) => structured_error(error),
+            }
+        })
     }
 }
 
@@ -184,36 +191,7 @@ impl ServerHandler for McpHost {
 }
 
 fn router_tool_source(router: &ToolRouter<McpHost>) -> CoreResult<ToolSourceV1> {
-    let tools = router.list_all();
-    if tools.len() != TOOL_COUNT
-        || !tools
-            .iter()
-            .all(|tool| MODEL_TOOLS.contains(&tool.name.as_ref()))
-    {
-        return Err(Error::Internal);
-    }
-    let definitions = tools
-        .into_iter()
-        .map(|tool| {
-            let value = serde_json::to_value(tool).map_err(|_| Error::Internal)?;
-            let bytes = serde_json::to_vec(&value).map_err(|_| Error::Internal)?;
-            if bytes.len() > V1_TOOL_DESCRIPTOR_MAX {
-                return Err(Error::Invalid(
-                    "v1 tool descriptor exceeds 2000-byte commitment".into(),
-                ));
-            }
-            Ok(value)
-        })
-        .collect::<CoreResult<Vec<_>>>()?;
-    let source = ToolSourceV1 {
-        schema_version: TOOL_SOURCE_SCHEMA.into(),
-        domain: "mcp_protocol".into(),
-        producer_id: "rmcp.ToolRouter.list_all".into(),
-        producer_version: "rmcp-3.9.0".into(),
-        definitions,
-    };
-    source.validate()?;
-    Ok(source)
+    evo_mcp_schema::tool_source_from_tools(router.list_all())
 }
 /// Descriptor utility only. Actual advertisement/prepare use the instance router.
 pub fn tool_descriptors() -> CoreResult<Vec<Value>> {
@@ -417,6 +395,7 @@ fn structured_error(error: Error) -> CallToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evo_core::contract::V1_TOOL_DESCRIPTOR_MAX;
 
     #[test]
     fn four_tools_within_v1_byte_budget() {
