@@ -1022,3 +1022,58 @@ anchor = "plan2:D-115"
 name = "rsia.session_scope.v1"
 reason = "canonical digest preimage schema string used to derive sess: ScopeId values; never stored as a record"
 anchor = "plan2:D-53"
+
+[[not_a_format_added]]
+name = "rsia.capture_ingest_id.v1"
+reason = "canonical digest preimage schema string used to derive client ingest_id values; never stored as a record"
+anchor = "plan2:RV-80"
+
+[[not_a_format_added]]
+name = "rsia.capture_intent_id.v1"
+reason = "canonical digest preimage schema string used to derive client promote_scope intent_id values; never stored as a record"
+anchor = "plan2:RV-80"
+
+[[not_a_format_added]]
+name = "rsia.capture_trace_id.v1"
+reason = "canonical digest preimage schema string used to derive client trusted-trace record.id values; never stored as a record"
+anchor = "plan2:D-97"
+
+[[not_a_format_added]]
+name = "rsia.memory_ingest.v1"
+reason = "HTTP request wire schema version for POST /v1/host/memory/ingest_trace payloads; never stored as a persistent record format"
+anchor = "plan2:AM-11"
+
+[[not_a_format_added]]
+name = "rsia.hook_recall_state.v1"
+reason = "client-local recall gate state file stored under --state-dir/<tool>/<session_id>.<part>.json; never stored in RSIA server storage"
+anchor = "plan2:RV-81"
+
+[[not_a_format_added]]
+name = "rsia.hook_compact_count.v1"
+reason = "client-local compaction counter stored under --state-dir/<tool>/<session_id>.compact.json; never stored in RSIA server storage"
+anchor = "plan2:RV-76"
+
+[[not_a_format_added]]
+name = "rsia.capture_source_header.v1"
+reason = "first-line JCS header embedded inside trusted-trace record.body bytes sent to POST /v1/host/trace; never stored as a separate record format"
+anchor = "plan2:D-120"
+
+[[not_a_format_added]]
+name = "rsia.hook_trace_quota.v1"
+reason = "client-local daily UTC trace submission counter stored under --state-dir/<tool>/trace-quota.json; never stored in RSIA server storage"
+anchor = "plan2:RV-58"
+
+[[not_a_format_added]]
+name = "rsia.hook_capture_state.v1"
+reason = "client-local capture session batch and checkpoint metadata stored under --state-dir/<tool>/<session_id>.capture.json; never stored in RSIA server storage"
+anchor = "plan2:D-115"
+
+[[not_a_format_added]]
+name = "rsia.memory_promote.v1"
+reason = "HTTP request wire schema version for POST /v1/host/memory/promote_scope payloads; never stored as a persistent record format"
+anchor = "plan2:D-83"
+
+[[not_a_format_added]]
+name = "rsia.memory_promotion_payload.v1"
+reason = "canonical digest preimage schema string used to compute promote_scope payload_sha256; never stored as a record"
+anchor = "plan2:RV-67"
