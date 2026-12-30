@@ -166,6 +166,13 @@ class LiveBwrapIsolationRunnerTests(unittest.TestCase):
         self.assertEqual(len(rec["bwrap_sha256"]), 64)
         self.assertTrue(rec["self_check_ok"])
 
+        # Running as uid/euid 0 MUST be refused fail-closed as infrastructure error.
+        with mock.patch.object(bi.os, "geteuid", return_value=0):
+            with self.assertRaisesRegex(bi.BwrapIsolationError, "root"):
+                bi.self_check_bwrap(BWRAP)
+            with self.assertRaisesRegex(bi.BwrapIsolationError, "root"):
+                bi.run_in_bwrap_sandbox(self._config(), ["/usr/bin/true"])
+
     def test_inside_sandbox_resolves_symlinked_executable_through_unmounted_etc_like_path(
         self,
     ) -> None:
@@ -185,11 +192,31 @@ class LiveBwrapIsolationRunnerTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"stderr={res.stderr.decode(errors='replace')}")
         self.assertEqual(res.stdout.decode("utf-8").strip(), PYTHON)
 
+        # Startup failures (missing target command OR missing bridge interpreter) MUST raise
+        # BwrapIsolationError (infrastructure failure), NOT return rc=1!
+        with self.assertRaises(bi.BwrapIsolationError) as cm_missing_cmd:
+            bi.run_in_bwrap_sandbox(self._config(), ["/usr/bin/rsia-definitely-missing-cmd"])
+        self.assertNotIsInstance(cm_missing_cmd.exception, bi.BwrapCleanupError)
+
+        with self.assertRaises(bi.BwrapIsolationError) as cm_missing_py:
+            bi.run_in_bwrap_sandbox(
+                self._config(python_executable=Path("/usr/bin/rsia-definitely-missing-python")),
+                ["/usr/bin/true"],
+            )
+        self.assertNotIsInstance(cm_missing_py.exception, bi.BwrapCleanupError)
+
+        # Conversely, a command that actually started and exited with status 1 returns rc=1.
+        res_exit1 = bi.run_in_bwrap_sandbox(
+            self._config(),
+            ["/usr/bin/python3", "-I", "-c", "raise SystemExit(1)"],
+        )
+        self.assertEqual(res_exit1.returncode, 1)
+
     def test_inside_sandbox_network_blocks_external_dns_metadata_and_other_loopback_while_allowing_two_ports(
         self,
     ) -> None:
         probe = f"""
-import json, socket, urllib.request
+import errno, json, socket, urllib.request
 
 results = {{}}
 
@@ -214,6 +241,43 @@ try:
 except OSError as exc:
     results["dns"] = f"BLOCKED:{{type(exc).__name__}}"
 
+# Seccomp socket/socketpair address-family allowlist: block AF_VSOCK (40), AF_NETLINK (16), AF_PACKET (17).
+for label, fam, stype in (
+    ("af_vsock", getattr(socket, "AF_VSOCK", 40), socket.SOCK_STREAM),
+    ("af_netlink", getattr(socket, "AF_NETLINK", 16), socket.SOCK_RAW),
+    ("af_packet", getattr(socket, "AF_PACKET", 17), socket.SOCK_RAW),
+):
+    try:
+        s = socket.socket(fam, stype, 0)
+        s.close()
+        results[label] = "ALLOWED"
+    except OSError as exc:
+        results[label] = exc.errno
+
+try:
+    a, b = socket.socketpair(getattr(socket, "AF_VSOCK", 40), socket.SOCK_STREAM, 0)
+    a.close()
+    b.close()
+    results["socketpair_vsock"] = "ALLOWED"
+except OSError as exc:
+    results["socketpair_vsock"] = exc.errno
+
+# Allowlisted families (AF_UNIX, AF_INET, AF_INET6) remain usable.
+for label, fam in (
+    ("allow_unix", socket.AF_UNIX),
+    ("allow_inet", socket.AF_INET),
+    ("allow_inet6", socket.AF_INET6),
+):
+    try:
+        with socket.socket(fam, socket.SOCK_STREAM):
+            results[label] = "OK"
+    except OSError as exc:
+        results[label] = f"ERR:{{exc.errno}}"
+a_u, b_u = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+a_u.close()
+b_u.close()
+results["allow_socketpair_unix"] = "OK"
+
 direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
 with direct_opener.open("http://127.0.0.1:{self.proxy_port}/ping", timeout=5) as r:
     results["proxy_direct_ok"] = r.read().decode("utf-8").strip()
@@ -232,6 +296,14 @@ print(json.dumps(results))
         out = json.loads(res.stdout.decode("utf-8"))
         for key in ("ext_ip_1", "ext_ip_2", "metadata", "forbidden_lo", "dns"):
             self.assertTrue(out[key].startswith("BLOCKED:"), f"{key} was not blocked: {out[key]}")
+        for key in ("af_vsock", "af_netlink", "af_packet", "socketpair_vsock"):
+            self.assertEqual(
+                out[key],
+                bi.LINUX_EAFNOSUPPORT,
+                f"{key} expected EAFNOSUPPORT ({bi.LINUX_EAFNOSUPPORT}), got {out[key]!r}",
+            )
+        for key in ("allow_unix", "allow_inet", "allow_inet6", "allow_socketpair_unix"):
+            self.assertEqual(out[key], "OK", f"{key} unexpectedly failed: {out[key]!r}")
         self.assertEqual(out["proxy_direct_ok"], "PROXY:/ping")
         self.assertEqual(out["proxy_env_ok"], "PROXY:http://model.invalid/v1/messages")
         self.assertEqual(out["arm_ok"], "ARM:/arm")
@@ -307,12 +379,31 @@ report["dev_null_node"] = [dev_null.st_mode & 0o170000, dev_null.st_rdev]
 pathlib.Path("/workspace/written.txt").write_text("ok\\n", encoding="utf-8")
 pathlib.Path("/home/sandbox/note.txt").write_text("ok\\n", encoding="utf-8")
 pathlib.Path("/tmp/scratch.txt").write_text("ok\\n", encoding="utf-8")
-for ro_target in ("/usr/rsia_ro_probe", "/run/rsia-sock/evil.sock", "/root_probe"):
+for ro_target in (
+    "/usr/rsia_ro_probe",
+    "/run/rsia-sock/evil.sock",
+    "/root_probe",
+    "/proc/sys/kernel/core_pattern",
+    "/proc/sys/vm/drop_caches",
+    "/proc/sys/rsia_ro_probe",
+    "/proc/sysrq-trigger",
+    "/proc/irq/rsia_ro_probe",
+    "/proc/bus/rsia_ro_probe",
+):
     try:
-        pathlib.Path(ro_target).write_text("bad", encoding="utf-8")
+        fd_w = os.open(ro_target, os.O_WRONLY)
+        os.close(fd_w)
         report[f"ro_{{ro_target}}"] = "WRITABLE"
     except OSError as exc:
         report[f"ro_{{ro_target}}"] = f"BLOCKED:{{type(exc).__name__}}"
+    if ro_target.endswith("probe") or ro_target.endswith(".sock"):
+        try:
+            fd_c = os.open(ro_target, os.O_WRONLY | os.O_CREAT, 0o600)
+            os.close(fd_c)
+            report[f"ro_{{ro_target}}"] = "CREATABLE"
+        except OSError:
+            pass
+report["mountinfo_has_worktree_path"] = ({str(self.worktree)!r} in mountinfo)
 
 status = pathlib.Path("/proc/self/status").read_text(encoding="utf-8")
 for line in status.splitlines():
@@ -356,8 +447,21 @@ print(json.dumps(report))
         for key_file in ("/proc/keys", "/proc/key-users"):
             self.assertEqual(rep[f"node_{key_file}"], expected_null)
             self.assertIn(rep[f"text_{key_file}"], ("", "unreadable"))
-        for ro_target in ("/usr/rsia_ro_probe", "/run/rsia-sock/evil.sock", "/root_probe"):
-            self.assertTrue(rep[f"ro_{ro_target}"].startswith("BLOCKED:"), f"{ro_target} was writable!")
+        for ro_target in (
+            "/usr/rsia_ro_probe",
+            "/run/rsia-sock/evil.sock",
+            "/root_probe",
+            "/proc/sys/kernel/core_pattern",
+            "/proc/sys/vm/drop_caches",
+            "/proc/sys/rsia_ro_probe",
+            "/proc/sysrq-trigger",
+            "/proc/irq/rsia_ro_probe",
+            "/proc/bus/rsia_ro_probe",
+        ):
+            self.assertTrue(
+                rep[f"ro_{ro_target}"].startswith("BLOCKED:"),
+                f"{ro_target} was writable: {rep[f'ro_{ro_target}']}",
+            )
         self.assertEqual(rep["no_new_privs"], "1")
         self.assertEqual(rep["cap_eff"], "0000000000000000")
         self.assertTrue(rep["stdin_eof"])
@@ -506,15 +610,96 @@ if len(sys.argv) > 2 and sys.argv[2] == "sleep":
             "setsid double-fork orphan still alive immediately after BwrapTimeoutError!",
         )
 
+        # Killing the host runner abruptly with SIGKILL MUST kill the supervisor and every
+        # marked sandbox descendant (including setsid double-fork orphans) within 5 seconds!
+        mark_kill = f"rsia-runner-sigkill-{os.getpid()}-{os.urandom(8).hex()}"
+        kill_sock_dir = self.root / "kill-sock"
+        kill_sock_dir.mkdir(exist_ok=True)
+        runner_script = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from eval.runner import bwrap_isolation as bi
+cfg = bi.BwrapSandboxConfig(
+    worktree_dir=Path({str(self.worktree)!r}),
+    home_dir=Path({str(self.home)!r}),
+    sock_dir=Path({str(kill_sock_dir)!r}),
+    proxy_port={self.proxy_port},
+    arm_port={self.arm_port},
+    bwrap_path=Path({str(BWRAP)!r}),
+    timeout_secs=60.0,
+)
+bi.run_in_bwrap_sandbox(
+    cfg,
+    ["/usr/bin/python3", "-I", "-c", {orphan_script!r}, {mark_kill!r}, "sleep"],
+)
+"""
+
+        def _host_orphan_pids(mark: str) -> list[str]:
+            found: list[str] = []
+            mark_b = mark.encode("ascii")
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if mark_b in cmdline and b"time.sleep(120)" in cmdline and b"os.fork" not in cmdline:
+                    found.append(entry.name)
+            return found
+
+        runner_proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", runner_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            import time as _time
+
+            wait_deadline = _time.monotonic() + 10.0
+            while _time.monotonic() < wait_deadline:
+                if _host_orphan_pids(mark_kill):
+                    break
+                if runner_proc.poll() is not None:
+                    err_txt = runner_proc.stderr.read().decode("utf-8", errors="replace") if runner_proc.stderr else ""
+                    self.fail(f"runner exited prematurely ({runner_proc.returncode}): {err_txt}")
+                _time.sleep(0.05)
+            self.assertTrue(_host_orphan_pids(mark_kill), "marked sandbox orphan never appeared")
+
+            os.kill(runner_proc.pid, signal.SIGKILL)
+            runner_proc.wait(timeout=5.0)
+
+            kill_deadline = _time.monotonic() + 5.0
+            while _time.monotonic() < kill_deadline:
+                if not _host_marked_pids(mark_kill):
+                    break
+                _time.sleep(0.05)
+            self.assertEqual(
+                _host_marked_pids(mark_kill),
+                [],
+                "marked sandbox process still alive 5s after runner SIGKILL!",
+            )
+        finally:
+            if runner_proc.poll() is None:
+                runner_proc.kill()
+                runner_proc.wait(timeout=5.0)
+            if runner_proc.stdout is not None:
+                runner_proc.stdout.close()
+            if runner_proc.stderr is not None:
+                runner_proc.stderr.close()
+
     def test_unconfirmed_cleanup_raises_bwrap_cleanup_error_and_cleans_bridge_sockets(
         self,
     ) -> None:
         sock_dir = self.root / "sock-cleanup"
         sock_dir.mkdir()
         real_run = bi.run_raw_bwrap_supervised
+        call_count = [0]
 
         def _fail_second_call(bwrap_argv: Any, **kwargs: Any) -> bi.BwrapRawResult:
-            if "--" in bwrap_argv and bwrap_argv[-1].endswith("true"):
+            call_count[0] += 1
+            if call_count[0] == 1:
                 return real_run(bwrap_argv, **kwargs)
             raise bi.BwrapCleanupError("simulated unconfirmed ECHILD teardown")
 

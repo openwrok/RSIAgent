@@ -35,6 +35,7 @@ import base64
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import selectors
@@ -60,11 +61,15 @@ ARM_SOCK_NAME = "arm.sock"
 MAX_UNIX_SOCK_PATH_BYTES = 100
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 DEFAULT_PATH_ENV = "/usr/bin:/bin"
+DEFAULT_SANDBOX_TIMEOUT_SECS = 600.0
+MAX_SANDBOX_TIMEOUT_SECS = 3600.0
 BWRAP_CLEANUP_DEADLINE_SECS = 10.0
+MAX_CLEANUP_DEADLINE_SECS = 120.0
 _OUTER_GRACE_SECS = 15.0
 _SUPERVISOR_RESULT_KEYS = frozenset(
     {"timed_out", "returncode", "duration_ms", "cleanup_confirmed"}
 )
+_SUPERVISOR_OPTIONAL_KEYS = frozenset({"spawn_error", "bridge_started", "bridge_error"})
 
 # Linux audit architecture + (add_key, request_key, keyctl) syscall numbers.
 # Kernel keyrings are not namespaced: without this seccomp filter a sandboxed
@@ -73,11 +78,21 @@ SECCOMP_KEY_SYSCALLS: Mapping[str, tuple[int, int, int, int]] = {
     "x86_64": (0xC000003E, 248, 249, 250),
     "aarch64": (0xC00000B7, 217, 218, 219),
 }
-# Unified Linux syscall numbers (identical on x86_64 and aarch64) and Linux ABI errno constants.
+# Per-architecture (socket, socketpair) syscall numbers for address-family allowlisting.
+SECCOMP_SOCKET_SYSCALLS: Mapping[str, tuple[int, int]] = {
+    "x86_64": (41, 53),
+    "aarch64": (198, 199),
+}
+# Unified Linux syscall numbers (identical on x86_64 and aarch64) and Linux ABI constants.
 LINUX_SYSCALL_IO_URING_SETUP = 425
 LINUX_SYSCALL_CLONE3 = 435
 LINUX_EPERM = 1
 LINUX_ENOSYS = 38
+LINUX_EAFNOSUPPORT = 97
+LINUX_AF_UNIX = 1
+LINUX_AF_INET = 2
+LINUX_AF_INET6 = 10
+ALLOWED_SANDBOX_SOCKET_FAMILIES = (LINUX_AF_UNIX, LINUX_AF_INET, LINUX_AF_INET6)
 
 ALLOWED_SANDBOX_ENV_KEYS = frozenset(
     {
@@ -133,14 +148,94 @@ APPARMOR_REMEDIATION = (
     "See eval/runner/README.md for full Linux evaluation host setup instructions."
 )
 
+# Self-check probe executed inside the canonical bwrap sandbox during startup
+# self-check: verifies /proc/sys, /proc/sysrq-trigger, /proc/irq, and /proc/bus
+# cannot be opened for write or created, AF_VSOCK is rejected with EAFNOSUPPORT,
+# and allowlisted AF_UNIX/AF_INET sockets remain functional.
+_SELF_CHECK_PROBE_SCRIPT = r"""
+import errno, os, socket, sys
+
+for path in (
+    "/proc/sys/kernel/core_pattern",
+    "/proc/sys/vm/drop_caches",
+    "/proc/sys/rsia_ro_probe",
+    "/proc/sysrq-trigger",
+    "/proc/irq/rsia_ro_probe",
+    "/proc/bus/rsia_ro_probe",
+):
+    try:
+        fd = os.open(path, os.O_WRONLY)
+    except OSError:
+        pass
+    else:
+        os.close(fd)
+        sys.stderr.write(f"self-check failed: writable proc path {path}\n")
+        raise SystemExit(11)
+    if path.endswith("rsia_ro_probe"):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        except OSError:
+            pass
+        else:
+            os.close(fd)
+            sys.stderr.write(f"self-check failed: creatable proc path {path}\n")
+            raise SystemExit(12)
+
+af_vsock = getattr(socket, "AF_VSOCK", 40)
+try:
+    s = socket.socket(af_vsock, socket.SOCK_STREAM, 0)
+except OSError as exc:
+    if exc.errno != errno.EAFNOSUPPORT:
+        sys.stderr.write(
+            f"self-check failed: AF_VSOCK returned errno {exc.errno}, "
+            f"expected EAFNOSUPPORT ({errno.EAFNOSUPPORT})\n"
+        )
+        raise SystemExit(13)
+else:
+    s.close()
+    sys.stderr.write("self-check failed: AF_VSOCK socket unexpectedly succeeded\n")
+    raise SystemExit(14)
+
+for fam in (socket.AF_UNIX, socket.AF_INET):
+    with socket.socket(fam, socket.SOCK_STREAM):
+        pass
+"""
+
 # Host-side isolated supervisor (python -I -B -c) that enables PR_SET_CHILD_SUBREAPER
-# on Linux before spawning bwrap. When bwrap returns (or times out), bwrap's inner PID-1
-# reparents to this supervisor so waitpid(-1, WNOHANG) cannot return ECHILD until every
-# process inside the dying PID namespace has been reaped by the kernel.
+# and PR_SET_PDEATHSIG on Linux (plus an OS parent-death watcher pipe) before spawning
+# bwrap. If the parent runner is killed, the supervisor immediately kills bwrap and
+# reaps all remaining namespace descendants until ECHILD is confirmed twice.
 _HOST_BWRAP_SUPERVISOR_SCRIPT = r"""
 import base64, ctypes, json, os, signal, subprocess, sys, tempfile, threading, time
 
 spec = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+parent_dead = threading.Event()
+proc_lock = threading.Lock()
+proc_ref = [None]
+
+
+def _kill_pid_and_pgrp(pid, my_pgrp):
+    try:
+        pgrp = os.getpgid(pid)
+        if pgrp > 0 and pgrp != my_pgrp:
+            os.killpg(pgrp, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _trigger_parent_death(_signum=None, _frame=None):
+    parent_dead.set()
+    with proc_lock:
+        active = proc_ref[0]
+    if active is not None:
+        _kill_pid_and_pgrp(active.pid, os.getpgrp())
+
+
+signal.signal(signal.SIGTERM, _trigger_parent_death)
 
 if sys.platform.startswith("linux"):
     libc = ctypes.CDLL(None)
@@ -148,6 +243,37 @@ if sys.platform.startswith("linux"):
     libc.prctl.restype = ctypes.c_int
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER = 36
         sys.exit(2)
+    if libc.prctl(1, int(signal.SIGTERM), 0, 0, 0) != 0:  # PR_SET_PDEATHSIG = 1
+        sys.exit(2)
+
+expected_ppid = spec.get("parent_pid")
+if expected_ppid is not None and os.getppid() != int(expected_ppid):
+    parent_dead.set()
+
+parent_watch_fd = spec.get("parent_watch_fd")
+if parent_watch_fd is not None:
+    parent_watch_fd = int(parent_watch_fd)
+    try:
+        os.set_inheritable(parent_watch_fd, False)
+    except OSError:
+        pass
+
+    def _watch_parent_pipe(fd):
+        try:
+            while True:
+                chunk = os.read(fd, 16)
+                if not chunk:
+                    break
+        except OSError:
+            pass
+        finally:
+            _trigger_parent_death()
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    threading.Thread(target=_watch_parent_pipe, args=(parent_watch_fd,), daemon=True).start()
 
 
 def _direct_children(parent_pid):
@@ -185,19 +311,6 @@ def _direct_children(parent_pid):
             pass
     found.discard(os.getpid())
     return found
-
-
-def _kill_pid_and_pgrp(pid, my_pgrp):
-    try:
-        pgrp = os.getpgid(pid)
-        if pgrp > 0 and pgrp != my_pgrp:
-            os.killpg(pgrp, signal.SIGKILL)
-    except OSError:
-        pass
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
 
 
 def _wait_and_confirm_echild(child_pid, child_alive, deadline_secs):
@@ -270,19 +383,48 @@ def _drain_pipe(stream, dst_path, max_bytes):
             pass
 
 
+def _drain_status_fd(r_fd, holder):
+    chunks = []
+    remaining = 4096
+    try:
+        while remaining > 0:
+            data = os.read(r_fd, remaining)
+            if not data:
+                break
+            chunks.append(data)
+            remaining -= len(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+    holder.append(b"".join(chunks))
+
+
 start_ns = time.monotonic_ns()
 timed_out = False
 returncode = -1
 cleanup_confirmed = False
 attempted_cleanup = False
 spawn_error = None
+require_bridge_status = bool(spec.get("require_bridge_status", False))
+bridge_started = None
+bridge_error = None
 proc = None
 t_out = None
 t_err = None
+t_status = None
+status_holder = []
+status_r = None
+status_w = None
 rules_file = None
 try:
+    if parent_dead.is_set():
+        sys.exit(3)
     argv = list(spec["argv"])
-    pass_fds = ()
+    pass_fds_list = []
     seccomp_b64 = spec.get("seccomp_bpf_b64")
     if seccomp_b64 is not None:
         if "--" not in argv:
@@ -292,7 +434,19 @@ try:
         rules_file.write(base64.b64decode(seccomp_b64.encode("ascii")))
         rules_file.seek(0)
         argv = [*argv[:sep_idx], "--seccomp", str(rules_file.fileno()), *argv[sep_idx:]]
-        pass_fds = (rules_file.fileno(),)
+        pass_fds_list.append(rules_file.fileno())
+    if require_bridge_status:
+        status_r, status_w = os.pipe()
+        bridge_cfg = json.loads(argv[-1])
+        bridge_cfg["status_fd"] = int(status_w)
+        argv[-1] = json.dumps(bridge_cfg, separators=(",", ":"))
+        pass_fds_list.append(status_w)
+        t_status = threading.Thread(
+            target=_drain_status_fd, args=(status_r, status_holder), daemon=True
+        )
+        t_status.start()
+        status_r = None
+    pass_fds = tuple(pass_fds_list)
     try:
         proc = subprocess.Popen(
             argv,
@@ -304,12 +458,22 @@ try:
             close_fds=True,
             pass_fds=pass_fds,
         )
+        with proc_lock:
+            proc_ref[0] = proc
+        if parent_dead.is_set():
+            _kill_pid_and_pgrp(proc.pid, os.getpgrp())
     except OSError as exc:
         spawn_error = str(exc)
     finally:
         if rules_file is not None:
             rules_file.close()
             rules_file = None
+        if status_w is not None:
+            try:
+                os.close(status_w)
+            except OSError:
+                pass
+            status_w = None
     if proc is not None:
         max_bytes = int(spec["max_capture_bytes"])
         t_out = threading.Thread(
@@ -320,24 +484,55 @@ try:
         )
         t_out.start()
         t_err.start()
-        timeout_val = spec["timeout_secs"]
+        timeout_val = float(spec["timeout_secs"])
         try:
-            returncode = int(proc.wait(timeout=None if timeout_val is None else float(timeout_val)))
+            returncode = int(proc.wait(timeout=timeout_val))
         except subprocess.TimeoutExpired:
             timed_out = True
             returncode = -1
         attempted_cleanup = True
         cleanup_confirmed = _wait_and_confirm_echild(
             proc.pid,
-            timed_out,
+            timed_out or parent_dead.is_set(),
             float(spec["cleanup_deadline_secs"]),
         )
         join_timeout = 2.0 if cleanup_confirmed else 0.1
         t_out.join(timeout=join_timeout)
         t_err.join(timeout=join_timeout)
+        if t_status is not None:
+            t_status.join(timeout=join_timeout)
+    elif t_status is not None:
+        t_status.join(timeout=0.5)
+    if require_bridge_status:
+        raw_status = status_holder[0] if status_holder else b""
+        bridge_started = False
+        if raw_status:
+            try:
+                st_line = raw_status.splitlines()[0].decode("utf-8")
+                st_obj = json.loads(st_line)
+                if isinstance(st_obj, dict) and type(st_obj.get("started")) is bool:
+                    bridge_started = st_obj["started"]
+                    if not bridge_started:
+                        bridge_error = str(st_obj.get("error") or "sandbox bridge startup failed")
+                else:
+                    bridge_error = "malformed sandbox bridge status payload"
+            except Exception as exc:
+                bridge_error = f"invalid sandbox bridge status payload: {exc}"
+        else:
+            bridge_error = f"sandbox bridge did not start (bwrap rc={returncode})"
 finally:
     if rules_file is not None:
         rules_file.close()
+    if status_w is not None:
+        try:
+            os.close(status_w)
+        except OSError:
+            pass
+    if status_r is not None:
+        try:
+            os.close(status_r)
+        except OSError:
+            pass
     if proc is not None and not attempted_cleanup:
         _wait_and_confirm_echild(proc.pid, proc.poll() is None, 0.2)
     if proc is not None:
@@ -357,14 +552,20 @@ payload = {
 }
 if spawn_error is not None:
     payload["spawn_error"] = spawn_error
+if require_bridge_status:
+    payload["bridge_started"] = bool(bridge_started)
+    if bridge_error is not None:
+        payload["bridge_error"] = str(bridge_error)
 sys.stdout.write(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
 sys.stdout.flush()
 """
 
 # Runs inside bwrap as the namespace bridge launcher (PID 2 under bwrap's PID-1 init)
 # under python -I -B -c. Starts two hardcoded local loopback TCP listeners forwarding
-# strictly to /run/rsia-sock/proxy.sock and /run/rsia-sock/arm.sock, launches the target
-# command, and kills remaining namespace processes on exit.
+# strictly to /run/rsia-sock/proxy.sock and /run/rsia-sock/arm.sock, reports startup
+# status over the dedicated host status_fd pipe (closed before waiting, never inherited
+# by the target command), launches the target command, and kills remaining namespace
+# processes on exit.
 _SANDBOX_PID1_BRIDGE_SCRIPT = r"""
 import json, os, signal, socket, subprocess, sys, threading
 
@@ -375,8 +576,34 @@ proxy_sock_path = str(cfg["proxy_sock"])
 arm_sock_path = str(cfg["arm_sock"])
 cmd_argv = list(cfg["argv"])
 cwd = str(cfg["cwd"])
+status_fd = cfg.get("status_fd")
+if status_fd is not None:
+    status_fd = int(status_fd)
+    try:
+        os.set_inheritable(status_fd, False)
+    except OSError:
+        pass
 stop_event = threading.Event()
 listeners = []
+
+
+def _emit_status(payload):
+    global status_fd
+    if status_fd is None:
+        return
+    fd = status_fd
+    status_fd = None
+    try:
+        data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        os.write(fd, data)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
 
 def _pump(src, dst):
     try:
@@ -434,12 +661,24 @@ def _start_listener(port, unix_path):
 
 rc = 1
 try:
-    _start_listener(proxy_port, proxy_sock_path)
-    _start_listener(arm_port, arm_sock_path)
-    proc = subprocess.Popen(cmd_argv, cwd=cwd, stdin=subprocess.DEVNULL)
-    raw_rc = int(proc.wait())
-    rc = (128 + (-raw_rc)) if raw_rc < 0 else raw_rc
+    try:
+        _start_listener(proxy_port, proxy_sock_path)
+        _start_listener(arm_port, arm_sock_path)
+        proc = subprocess.Popen(cmd_argv, cwd=cwd, stdin=subprocess.DEVNULL, close_fds=True)
+    except Exception as exc:
+        _emit_status({"started": False, "error": f"{type(exc).__name__}: {exc}"})
+        rc = 1
+    else:
+        _emit_status({"started": True})
+        raw_rc = int(proc.wait())
+        rc = (128 + (-raw_rc)) if raw_rc < 0 else raw_rc
 finally:
+    if status_fd is not None:
+        try:
+            os.close(status_fd)
+        except OSError:
+            pass
+        status_fd = None
     stop_event.set()
     for srv in listeners:
         try:
@@ -526,8 +765,43 @@ class BwrapSandboxConfig:
     forbidden_ancestors: tuple[Path, ...] = ()
     env: Mapping[str, str] | None = None
     python_executable: Path | None = None
-    timeout_secs: float | None = None
+    timeout_secs: float = DEFAULT_SANDBOX_TIMEOUT_SECS
     cleanup_deadline_secs: float = BWRAP_CLEANUP_DEADLINE_SECS
+
+    def __post_init__(self) -> None:
+        _validate_timeout_secs(self.timeout_secs)
+        _validate_cleanup_deadline_secs(self.cleanup_deadline_secs)
+
+
+def _validate_timeout_secs(timeout_secs: Any) -> float:
+    if isinstance(timeout_secs, bool) or not isinstance(timeout_secs, (int, float)):
+        raise ValueError(
+            f"timeout_secs must be a positive finite number <= {MAX_SANDBOX_TIMEOUT_SECS}, "
+            f"got {timeout_secs!r}"
+        )
+    val = float(timeout_secs)
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_SANDBOX_TIMEOUT_SECS:
+        raise ValueError(
+            f"timeout_secs must be finite and in (0, {MAX_SANDBOX_TIMEOUT_SECS}], got {timeout_secs!r}"
+        )
+    return val
+
+
+def _validate_cleanup_deadline_secs(cleanup_deadline_secs: Any) -> float:
+    if isinstance(cleanup_deadline_secs, bool) or not isinstance(
+        cleanup_deadline_secs, (int, float)
+    ):
+        raise ValueError(
+            f"cleanup_deadline_secs must be a positive finite number <= {MAX_CLEANUP_DEADLINE_SECS}, "
+            f"got {cleanup_deadline_secs!r}"
+        )
+    val = float(cleanup_deadline_secs)
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_CLEANUP_DEADLINE_SECS:
+        raise ValueError(
+            f"cleanup_deadline_secs must be finite and in (0, {MAX_CLEANUP_DEADLINE_SECS}], "
+            f"got {cleanup_deadline_secs!r}"
+        )
+    return val
 
 
 def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -553,6 +827,14 @@ def _require_linux() -> None:
             f"bwrap isolation requires Linux (current platform: {sys.platform!r}); "
             "macOS is supported for offline unit tests only and cannot run isolated or paid evaluations. "
             "See eval/runner/README.md."
+        )
+
+
+def _require_non_root() -> None:
+    if os.getuid() == 0 or os.geteuid() == 0:
+        raise BwrapIsolationError(
+            "refusing to run bwrap sandbox isolation as root (uid/euid 0); "
+            "run evaluations under a dedicated unprivileged Linux user."
         )
 
 
@@ -675,13 +957,36 @@ def key_syscalls(machine: str | None = None) -> tuple[int, int, int, int]:
     return entry
 
 
+def socket_syscalls(machine: str | None = None) -> tuple[int, int]:
+    """Return (socket, socketpair) syscall numbers for a supported Linux architecture."""
+    arch_name = os.uname().machine if machine is None else str(machine)
+    entry = SECCOMP_SOCKET_SYSCALLS.get(arch_name)
+    if entry is None:
+        raise BwrapIsolationError(
+            f"unsupported machine architecture for socket seccomp filter: {arch_name!r} "
+            f"(supported: {sorted(SECCOMP_SOCKET_SYSCALLS)})"
+        )
+    return entry
+
+
 def key_filter(machine: str | None = None) -> bytes:
-    """Build a seccomp BPF filter: kill foreign arch, EPERM on x32/keyring/io_uring_setup, ENOSYS on clone3."""
+    """Build a 20-instruction seccomp BPF filter.
+
+    Policy:
+      - Foreign architecture -> SECCOMP_RET_KILL_PROCESS (blocks 32-bit int 0x80).
+      - x32 ABI (>= 0x40000000), add_key, request_key, keyctl, io_uring_setup (425) -> EPERM.
+      - clone3 (435) -> ENOSYS (glibc pthread_create falls back to clone).
+      - socket / socketpair -> allowlist ONLY AF_UNIX(1), AF_INET(2), AF_INET6(10);
+        every other family (including AF_VSOCK(40), AF_NETLINK(16), AF_PACKET(17)) -> EAFNOSUPPORT.
+      - All other native syscalls -> ALLOW.
+    """
     arch, *key_calls = key_syscalls(machine)
+    sys_socket, sys_socketpair = socket_syscalls(machine)
     load, equal, at_least, answer = 0x20, 0x15, 0x35, 0x06
     allow = 0x7FFF0000
     refuse_eperm = 0x00050000 | LINUX_EPERM
     refuse_enosys = 0x00050000 | LINUX_ENOSYS
+    refuse_eafnosupport = 0x00050000 | LINUX_EAFNOSUPPORT
     kill = 0x80000000
     # x32 ABI syscall numbers on x86_64 start at 0x40000000.
     eperm_tests = [
@@ -689,19 +994,38 @@ def key_filter(machine: str | None = None) -> bytes:
         *((equal, number) for number in key_calls),
         (equal, LINUX_SYSCALL_IO_URING_SETUP),
     ]
-    # Layout (13 instructions):
-    #   0: LD arch; 1: JEQ arch -> 3; 2: RET KILL; 3: LD nr
-    #   4..8: EPERM checks (jt jumps past clone3 + ALLOW + ENOSYS to instruction 12)
-    #   9: JEQ clone3 -> 11 (RET ENOSYS, so modern glibc pthread_create falls back to clone)
-    #   10: RET ALLOW; 11: RET ENOSYS; 12: RET EPERM
-    program = [(load, 0, 0, 4), (equal, 1, 0, arch), (answer, 0, 0, kill), (load, 0, 0, 0)]
-    program += [(kind, len(eperm_tests) - n + 2, 0, value) for n, (kind, value) in enumerate(eperm_tests)]
-    program += [
-        (equal, 1, 0, LINUX_SYSCALL_CLONE3),
-        (answer, 0, 0, allow),
-        (answer, 0, 0, refuse_enosys),
-        (answer, 0, 0, refuse_eperm),
+    # Layout (20 instructions, indices 0..19):
+    #   0: LD arch [4]; 1: JEQ arch -> 3; 2: RET KILL; 3: LD nr [0]
+    #   4..8: EPERM checks -> jump to 19 (RET EPERM)
+    #   9: JEQ clone3 -> 18 (RET ENOSYS)
+    #   10: JEQ socket -> 12; 11: JEQ socketpair -> 12 else 17 (RET ALLOW)
+    #   12: LD args[0] [16] (socket domain)
+    #   13..15: JEQ AF_UNIX(1)/AF_INET(2)/AF_INET6(10) -> 17 (RET ALLOW)
+    #   16: RET EAFNOSUPPORT; 17: RET ALLOW; 18: RET ENOSYS; 19: RET EPERM
+    program: list[tuple[int, int, int, int]] = [
+        (load, 0, 0, 4),
+        (equal, 1, 0, arch),
+        (answer, 0, 0, kill),
+        (load, 0, 0, 0),
     ]
+    for n, (kind, value) in enumerate(eperm_tests):
+        # Current index is 4 + n; target index is 19 -> jt = 19 - (4 + n) - 1 = 14 - n.
+        program.append((kind, 14 - n, 0, value))
+    program.extend(
+        [
+            (equal, 8, 0, LINUX_SYSCALL_CLONE3),
+            (equal, 1, 0, sys_socket),
+            (equal, 0, 5, sys_socketpair),
+            (load, 0, 0, 16),
+            (equal, 3, 0, LINUX_AF_UNIX),
+            (equal, 2, 0, LINUX_AF_INET),
+            (equal, 1, 0, LINUX_AF_INET6),
+            (answer, 0, 0, refuse_eafnosupport),
+            (answer, 0, 0, allow),
+            (answer, 0, 0, refuse_enosys),
+            (answer, 0, 0, refuse_eperm),
+        ]
+    )
     return b"".join(struct.pack("=HBBI", *line) for line in program)
 
 
@@ -769,6 +1093,21 @@ def build_base_bwrap_args(
             "--ro-bind",
             "/dev/null",
             "/proc/key-users",
+            "--tmpfs",
+            "/proc/sys",
+            "--remount-ro",
+            "/proc/sys",
+            "--tmpfs",
+            "/proc/irq",
+            "--remount-ro",
+            "/proc/irq",
+            "--tmpfs",
+            "/proc/bus",
+            "--remount-ro",
+            "/proc/bus",
+            "--ro-bind-try",
+            "/proc/sysrq-trigger",
+            "/proc/sysrq-trigger",
             "--dev",
             "/dev",
             "--tmpfs",
@@ -778,10 +1117,23 @@ def build_base_bwrap_args(
     return argv
 
 
-def build_self_check_argv(bwrap_path: Path = DEFAULT_BWRAP_PATH) -> list[str]:
-    """Single canonical bwrap namespace self-check command shared by CI and runtime."""
-    true_exe = resolve_sandbox_executable("/usr/bin/true")
-    return [*build_base_bwrap_args(bwrap_path), "--remount-ro", "/", "--", true_exe]
+def build_self_check_argv(
+    bwrap_path: Path = DEFAULT_BWRAP_PATH,
+    *,
+    python_executable: Path | None = None,
+) -> list[str]:
+    """Single canonical bwrap namespace, /proc write-refusal, and AF_VSOCK self-check command."""
+    raw_py = python_executable if python_executable is not None else Path("/usr/bin/python3")
+    if python_executable is None and not os.path.lexists(str(raw_py)):
+        raw_py = Path(sys.executable)
+    resolved_py = resolve_sandbox_executable(raw_py)
+    argv = build_base_bwrap_args(bwrap_path)
+    for ro_path in _detect_python_runtime_ro_binds(
+        Path(resolved_py), include_host_base_prefix=False
+    ):
+        argv.extend(["--ro-bind", str(ro_path), str(ro_path)])
+    argv.extend(["--remount-ro", "/", "--", resolved_py, "-I", "-B", "-c", _SELF_CHECK_PROBE_SCRIPT])
+    return argv
 
 
 def format_self_check_failure(
@@ -844,11 +1196,23 @@ def _parse_supervisor_result(returncode: int, stdout_bytes: bytes) -> dict[str, 
     if not isinstance(obj, dict):
         raise BwrapCleanupError("bwrap host supervisor output must be a JSON object")
     if "spawn_error" in obj:
-        if set(obj) != (_SUPERVISOR_RESULT_KEYS | {"spawn_error"}) or type(obj["spawn_error"]) is not str:
+        allowed_spawn_keys = _SUPERVISOR_RESULT_KEYS | _SUPERVISOR_OPTIONAL_KEYS
+        if (
+            not _SUPERVISOR_RESULT_KEYS.issubset(obj)
+            or not set(obj).issubset(allowed_spawn_keys)
+            or type(obj["spawn_error"]) is not str
+        ):
             raise BwrapCleanupError("bwrap host supervisor spawn_error payload is malformed")
         raise BwrapIsolationError(f"failed to execute bwrap binary: {obj['spawn_error']}")
-    if set(obj) != _SUPERVISOR_RESULT_KEYS:
+    extra_keys = set(obj) - _SUPERVISOR_RESULT_KEYS
+    if not _SUPERVISOR_RESULT_KEYS.issubset(obj) or not extra_keys.issubset(
+        {"bridge_started", "bridge_error"}
+    ):
         raise BwrapCleanupError("bwrap host supervisor output keys do not match expected schema")
+    if "bridge_started" in obj and type(obj["bridge_started"]) is not bool:
+        raise BwrapCleanupError("bwrap host supervisor bridge_started must be bool")
+    if "bridge_error" in obj and type(obj["bridge_error"]) is not str:
+        raise BwrapCleanupError("bwrap host supervisor bridge_error must be str")
     if (
         type(obj["timed_out"]) is not bool
         or type(obj["returncode"]) is not int
@@ -865,27 +1229,32 @@ def _parse_supervisor_result(returncode: int, stdout_bytes: bytes) -> dict[str, 
 def run_raw_bwrap_supervised(
     bwrap_argv: Sequence[str],
     *,
-    timeout_secs: float | None = 60.0,
+    timeout_secs: float = 60.0,
     cleanup_deadline_secs: float = BWRAP_CLEANUP_DEADLINE_SECS,
     seccomp_bpf: bytes | None = None,
+    require_bridge_status: bool = False,
 ) -> BwrapRawResult:
-    """Execute a bwrap argv under the Linux PR_SET_CHILD_SUBREAPER host supervisor.
+    """Execute a bwrap argv under the Linux PR_SET_CHILD_SUBREAPER + PR_SET_PDEATHSIG supervisor.
 
     Always spawns ``bwrap`` with an empty environment (``env={}``), stdin bound to
     ``/dev/null``, stdout/stderr attached to pipes (zero host file descriptors leaked),
-    and attaches the keyring-blocking seccomp BPF filter (default: ``key_filter()``)
-    via ``--seccomp <fd>`` + ``pass_fds=(fd,)``.
+    and attaches the seccomp BPF filter (default: ``key_filter()``) via
+    ``--seccomp <fd>`` + ``pass_fds``.
 
-    Guarantees that all processes inside the sandbox PID namespace have exited
-    and been reaped (confirmed twice via ECHILD) before returning. Raises
-    ``BwrapCleanupError`` if teardown cannot be confirmed within the deadline,
-    or ``BwrapTimeoutError`` if ``timeout_secs`` expired and teardown succeeded.
+    Guarantees that:
+      - ``timeout_secs`` is a positive finite bounded duration (never None).
+      - If the host runner dies abruptly, the supervisor detects parent death
+        (``PR_SET_PDEATHSIG`` + watcher pipe) and kills/reaps all sandbox descendants.
+      - When ``require_bridge_status=True``, startup failures (bwrap or bridge
+        failing before the target command execs) raise ``BwrapIsolationError``
+        rather than returning ``returncode=1``.
+      - Unconfirmed teardown raises ``BwrapCleanupError``; timeout raises
+        ``BwrapTimeoutError``.
     """
     _require_linux()
-    if cleanup_deadline_secs <= 0:
-        raise ValueError("cleanup_deadline_secs must be positive")
-    if timeout_secs is not None and timeout_secs <= 0:
-        raise ValueError("timeout_secs must be positive or None")
+    _require_non_root()
+    timeout_val = _validate_timeout_secs(timeout_secs)
+    cleanup_val = _validate_cleanup_deadline_secs(cleanup_deadline_secs)
     argv_list = list(bwrap_argv)
     if "--" not in argv_list:
         raise BwrapIsolationError("bwrap_argv must contain '--' separator before command")
@@ -894,11 +1263,7 @@ def run_raw_bwrap_supervised(
     if not bpf_bytes:
         raise BwrapIsolationError("seccomp_bpf must be non-empty")
 
-    outer_deadline = (
-        None
-        if timeout_secs is None
-        else float(timeout_secs) + float(cleanup_deadline_secs) + float(_OUTER_GRACE_SECS)
-    )
+    outer_deadline = timeout_val + cleanup_val + float(_OUTER_GRACE_SECS)
     sup_env = {
         "PATH": DEFAULT_PATH_ENV,
         "LC_ALL": "C",
@@ -907,54 +1272,70 @@ def run_raw_bwrap_supervised(
     with tempfile.TemporaryDirectory(prefix="rsia-bwrap-io-") as io_tmp:
         out_path = Path(io_tmp) / "stdout.bin"
         err_path = Path(io_tmp) / "stderr.bin"
-        spec_bytes = json.dumps(
-            {
-                "argv": argv_list,
-                # bwrap itself is PID 1 inside the sandbox and its own environment is readable
-                # via /proc/1/environ, so always start bwrap with an empty environment.
-                "env": {},
-                "seccomp_bpf_b64": base64.b64encode(bpf_bytes).decode("ascii"),
-                "stdout_path": str(out_path),
-                "stderr_path": str(err_path),
-                "max_capture_bytes": MAX_CAPTURE_BYTES,
-                "timeout_secs": None if timeout_secs is None else float(timeout_secs),
-                "cleanup_deadline_secs": float(cleanup_deadline_secs),
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
+        parent_r_fd, parent_w_fd = os.pipe()
+        try:
+            spec_bytes = json.dumps(
+                {
+                    "argv": argv_list,
+                    # bwrap itself is PID 1 inside the sandbox and its own environment is readable
+                    # via /proc/1/environ, so always start bwrap with an empty environment.
+                    "env": {},
+                    "seccomp_bpf_b64": base64.b64encode(bpf_bytes).decode("ascii"),
+                    "stdout_path": str(out_path),
+                    "stderr_path": str(err_path),
+                    "max_capture_bytes": MAX_CAPTURE_BYTES,
+                    "timeout_secs": timeout_val,
+                    "cleanup_deadline_secs": cleanup_val,
+                    "parent_pid": os.getpid(),
+                    "parent_watch_fd": parent_r_fd,
+                    "require_bridge_status": bool(require_bridge_status),
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
 
-        with subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", _HOST_BWRAP_SUPERVISOR_SCRIPT],
-            env=sup_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        ) as sup_proc:
+            with subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", _HOST_BWRAP_SUPERVISOR_SCRIPT],
+                env=sup_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(parent_r_fd,),
+            ) as sup_proc:
+                os.close(parent_r_fd)
+                parent_r_fd = -1
+                try:
+                    sup_stdout, _ = sup_proc.communicate(input=spec_bytes, timeout=outer_deadline)
+                except subprocess.TimeoutExpired as exc:
+                    try:
+                        os.killpg(sup_proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        sup_proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        sup_proc.wait(timeout=5.0)
+                    except Exception:
+                        pass
+                    raise BwrapCleanupError(
+                        f"bwrap host supervisor exceeded outer deadline ({outer_deadline}s); descendants unconfirmed"
+                    ) from exc
+                sup_rc = int(sup_proc.returncode)
+        finally:
+            if parent_r_fd >= 0:
+                try:
+                    os.close(parent_r_fd)
+                except OSError:
+                    pass
             try:
-                sup_stdout, _ = sup_proc.communicate(input=spec_bytes, timeout=outer_deadline)
-            except subprocess.TimeoutExpired as exc:
-                try:
-                    os.killpg(sup_proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    sup_proc.kill()
-                except OSError:
-                    pass
-                try:
-                    sup_proc.wait(timeout=5.0)
-                except Exception:
-                    pass
-                raise BwrapCleanupError(
-                    f"bwrap host supervisor exceeded outer deadline ({outer_deadline}s); descendants unconfirmed"
-                ) from exc
-            sup_rc = int(sup_proc.returncode)
+                os.close(parent_w_fd)
+            except OSError:
+                pass
 
         res = _parse_supervisor_result(sup_rc, sup_stdout)
-        if res["timed_out"]:
-            raise BwrapTimeoutError(f"sandboxed command timed out after {timeout_secs}s")
         stdout_b = b""
         stderr_b = b""
         if out_path.is_file():
@@ -963,6 +1344,13 @@ def run_raw_bwrap_supervised(
         if err_path.is_file():
             with open(err_path, "rb") as fh_err:
                 stderr_b = fh_err.read(MAX_CAPTURE_BYTES)
+        if require_bridge_status and not res.get("bridge_started", False):
+            bridge_msg = res.get("bridge_error") or "sandbox failed to start target command"
+            stderr_snippet = stderr_b[:512].decode("utf-8", errors="replace").strip()
+            detail = f"{bridge_msg}; stderr={stderr_snippet}" if stderr_snippet else bridge_msg
+            raise BwrapIsolationError(f"sandbox startup failed: {detail}")
+        if res["timed_out"]:
+            raise BwrapTimeoutError(f"sandboxed command timed out after {timeout_val}s")
         return BwrapRawResult(
             returncode=int(res["returncode"]),
             stdout=stdout_b,
@@ -972,8 +1360,9 @@ def run_raw_bwrap_supervised(
 
 
 def self_check_bwrap(bwrap_path: Path = DEFAULT_BWRAP_PATH) -> BwrapEnvironmentRecord:
-    """Verify Linux host + non-setuid bwrap binary + unprivileged namespaces; fail closed."""
+    """Verify Linux non-root host + non-setuid bwrap + namespaces + /proc write-refusal + AF_VSOCK block."""
     _require_linux()
+    _require_non_root()
     validated_path, version, sha256 = validate_bwrap_binary(bwrap_path)
     argv = build_self_check_argv(validated_path)
     try:
@@ -1429,6 +1818,7 @@ def build_bwrap_argv(
             "arm_sock": f"{CONTAINER_SOCK_DIR}/{ARM_SOCK_NAME}",
             "argv": resolved_cmd,
             "cwd": CONTAINER_WORKSPACE,
+            "status_fd": None,
         },
         separators=(",", ":"),
     )
@@ -1441,6 +1831,9 @@ def run_in_bwrap_sandbox(
     command_argv: Sequence[str],
 ) -> BwrapRunResult:
     """Run command_argv inside a kernel-isolated Linux bwrap sandbox and confirm ECHILD teardown."""
+    _require_non_root()
+    timeout_val = _validate_timeout_secs(config.timeout_secs)
+    cleanup_val = _validate_cleanup_deadline_secs(config.cleanup_deadline_secs)
     env_record = self_check_bwrap(config.bwrap_path)
     python_exe = Path(resolve_sandbox_executable(config.python_executable or Path(sys.executable)))
     all_ro_binds = tuple(config.ro_bind_paths) + _detect_python_runtime_ro_binds(
@@ -1487,8 +1880,9 @@ def run_in_bwrap_sandbox(
         ):
             raw = run_raw_bwrap_supervised(
                 bwrap_argv,
-                timeout_secs=config.timeout_secs,
-                cleanup_deadline_secs=config.cleanup_deadline_secs,
+                timeout_secs=timeout_val,
+                cleanup_deadline_secs=cleanup_val,
+                require_bridge_status=True,
             )
         return BwrapRunResult(
             returncode=raw.returncode,

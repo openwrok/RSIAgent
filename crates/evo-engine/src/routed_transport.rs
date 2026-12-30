@@ -140,6 +140,24 @@ impl RoutedServiceTransport {
     }
 }
 
+/// The price of a body of `body_bytes`, no token of which is under one byte, and
+/// a full answer, rounded up to a whole micro.
+fn worst_case(
+    body_bytes: usize,
+    max_output_tokens: u32,
+    input_micros_per_mtok: u64,
+    output_micros_per_mtok: u64,
+) -> Result<i64> {
+    let input = u128::try_from(body_bytes)
+        .ok()
+        .and_then(|bytes| bytes.checked_mul(u128::from(input_micros_per_mtok)));
+    let output = u128::from(max_output_tokens) * u128::from(output_micros_per_mtok);
+    input
+        .and_then(|input| input.checked_add(output))
+        .and_then(|total| i64::try_from(total.div_ceil(1_000_000)).ok())
+        .ok_or(Error::Budget)
+}
+
 #[async_trait]
 impl ModelTransport for RoutedServiceTransport {
     fn provenance(&self) -> Option<ModelExecutionProvenance> {
@@ -152,6 +170,20 @@ impl ModelTransport for RoutedServiceTransport {
 
     fn service_id(&self) -> Option<&str> {
         Some(&self.service_id)
+    }
+
+    fn worst_case_micros(&self, request: &ModelRequest) -> Option<Result<i64>> {
+        // The projection `execute` sends, so these are the bytes of that body.
+        Some(
+            project_routed_chat_v1(request, &self.projection).and_then(|projected| {
+                worst_case(
+                    projected.wire_utf8().len(),
+                    self.projection.max_output_tokens,
+                    self.input_micros_per_mtok,
+                    self.output_micros_per_mtok,
+                )
+            }),
+        )
     }
 
     fn serves_unbound_dispatch(&self) -> bool {
@@ -200,6 +232,24 @@ impl ModelTransport for RoutedServiceTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worst_case_is_rounded_up_and_refused_beyond_the_ledger() {
+        assert_eq!(worst_case(3, 2, 1_500_000, 2_000_000).unwrap(), 9);
+        assert_eq!(worst_case(1, 0, 1, 0).unwrap(), 1);
+        assert_eq!(worst_case(4_096, 64, 0, 0).unwrap(), 0);
+        let most = u64::try_from(i64::MAX).unwrap();
+        assert_eq!(worst_case(1_000_000, 0, most, 0).unwrap(), i64::MAX);
+        for (bytes, tokens, input, output) in [
+            (1_000_001, 0, most, 0),
+            (usize::MAX, u32::MAX, u64::MAX, u64::MAX),
+        ] {
+            assert!(
+                matches!(worst_case(bytes, tokens, input, output), Err(Error::Budget)),
+                "{bytes} {tokens}"
+            );
+        }
+    }
 
     #[test]
     fn a_credential_is_non_empty_and_fits_a_header() {
