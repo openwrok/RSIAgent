@@ -280,6 +280,7 @@ report["mountinfo_leaks"] = [
 report["proc1_environ"] = pathlib.Path("/proc/1/environ").read_bytes().decode("utf-8", errors="replace")
 report["env_has_host_canary"] = "RSIA_HOST_SECRET_CANARY_999" in os.environ
 report["env_keys"] = sorted(os.environ.keys())
+report["env_pwd"] = os.environ.get("PWD")
 report["pid_count"] = len([p for p in os.listdir("/proc") if p.isdigit()])
 report["nodename"] = os.uname().nodename
 report["cgroup_ns"] = os.readlink("/proc/self/ns/cgroup")
@@ -337,10 +338,13 @@ print(json.dumps(report))
         self.assertEqual(rep["mountinfo_leaks"], [])
         self.assertEqual(rep["proc1_environ"], "")
         self.assertFalse(rep["env_has_host_canary"])
+        allowed_runtime_env_keys = bi.ALLOWED_SANDBOX_ENV_KEYS | {"PWD"}
         self.assertTrue(
-            set(rep["env_keys"]).issubset(bi.ALLOWED_SANDBOX_ENV_KEYS),
-            f"unexpected env keys inside sandbox: {set(rep['env_keys']) - bi.ALLOWED_SANDBOX_ENV_KEYS}",
+            set(rep["env_keys"]).issubset(allowed_runtime_env_keys),
+            f"unexpected env keys inside sandbox: {set(rep['env_keys']) - allowed_runtime_env_keys}",
         )
+        if "PWD" in rep["env_keys"]:
+            self.assertEqual(rep["env_pwd"], bi.CONTAINER_WORKSPACE)
         self.assertLess(rep["pid_count"], 25, f"host PIDs leaked into /proc: {rep['pid_count']}")
         self.assertEqual(rep["nodename"], bi.SANDBOX_HOSTNAME)
         self.assertNotEqual(rep["cgroup_ns"], os.readlink("/proc/self/ns/cgroup"))
