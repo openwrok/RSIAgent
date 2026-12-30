@@ -19102,6 +19102,19 @@ mod serve_owned_ownership_tests {
                     Some(c.authority.pid),
                 );
             }),
+            ("cap_role", |c| c.role = Role::Worker),
+            ("cap_namespace", |c| c.namespace = "other-namespace".into()),
+            ("cap_actor", |c| c.actor = "other-admin".into()),
+            ("cap_operation", |c| c.operation = "freeze_profile".into()),
+            ("cap_request_digest", |c| {
+                c.request_digest = hash(b"wrong-bootstrap-request")
+            }),
+            ("cap_host_digest", |c| {
+                c.host_digest = hash(b"wrong-bootstrap-host")
+            }),
+            ("cap_principals", |c| {
+                c.principals.version = c.principals.version.wrapping_add(1)
+            }),
         ] {
             let mut cap = make_cap();
             mutate(&mut cap);
@@ -19158,6 +19171,122 @@ mod serve_owned_ownership_tests {
                 "V3 bootstrap_complete must refuse {label}"
             );
         }
+
+        // Refusal: forged service.observed.workspace mismatch.
+        {
+            let mut forged_obs = owner.service.observed.clone();
+            forged_obs.workspace = "/srv/wrong-serving-workspace".into();
+            let forged_owner = make_owner(
+                PrincipalAuthorityService {
+                    host: loaded_v3.clone(),
+                    principals: v3_set.clone(),
+                    grader: Context::new(&v3_host.namespace, &v3_set.grader.actor, Role::Evaluator)
+                        .unwrap(),
+                    observed: forged_obs.clone(),
+                },
+                store.clone(),
+                "forged_serving_workspace",
+            );
+            let mut cap = make_cap();
+            cap.authority = forged_obs;
+            assert!(matches!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        cap,
+                        forged_owner.execute(&admin, FormalOperatorCommand::Bootstrap),
+                    )
+                    .await,
+                Err(Error::Forbidden)
+            ));
+        }
+
+        // Refusals: ctx.actor != host.authorized_by, ctx.actor != principals.administrator.actor,
+        // serving_host.validate(ctx), and service.principals.validate_serving_host(serving_host).
+        {
+            // (a) ctx.actor == principals.administrator.actor != host.authorized_by.
+            let mut diff_auth_host = v3_host.clone();
+            diff_auth_host.authorized_by = "other-authorizer".into();
+            diff_auth_host.id = diff_auth_host.recompute_id().unwrap();
+            let mut diff_auth_set = v3_set.clone();
+            diff_auth_set.host_registration_id = diff_auth_host.id.clone();
+            diff_auth_set.id = format!("formal-principals-{}", diff_auth_host.id);
+            let loaded_diff_auth: LoadedRegisteredFormalHost =
+                serde_json::from_value(serde_json::to_value(&diff_auth_host).unwrap()).unwrap();
+            let diff_auth_owner = make_owner(
+                PrincipalAuthorityService::new(loaded_diff_auth.clone(), diff_auth_set.clone())
+                    .unwrap(),
+                store.clone(),
+                "lock-diff-auth",
+            );
+            let mut cap = make_cap();
+            cap.host_digest = fingerprint(&loaded_diff_auth).unwrap();
+            cap.principals = diff_auth_set.clone();
+            assert!(matches!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        cap,
+                        diff_auth_owner.execute(&admin, FormalOperatorCommand::Bootstrap),
+                    )
+                    .await,
+                Err(Error::Forbidden)
+            ));
+
+            // (b) ctx.actor == host.authorized_by != principals.administrator.actor
+            // (using a different namespace so removing the actor check falls through to
+            // serving_host.validate(ctx) -> Conflict instead of Forbidden).
+            let other_ns_diff_actor =
+                Context::new("other-ns", "other-authorizer", Role::Admin).unwrap();
+            assert!(matches!(
+                diff_auth_owner
+                    .execute(&other_ns_diff_actor, FormalOperatorCommand::Bootstrap)
+                    .await,
+                Err(Error::Forbidden)
+            ));
+
+            // (c) serving_host.validate(ctx): wrong namespace with matching actor must
+            // fail with host registration scope mismatch before OPERATOR_CREDENTIAL check.
+            let wrong_ns_admin = Context::new("other-ns", admin.actor(), Role::Admin).unwrap();
+            assert!(matches!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        make_cap(),
+                        owner.execute(&wrong_ns_admin, FormalOperatorCommand::Bootstrap),
+                    )
+                    .await,
+                Err(Error::Conflict(msg)) if msg == "host registration scope mismatch"
+            ));
+
+            // (d) service.principals.validate_serving_host(serving_host): invalid
+            // principal actor (with matching host credential binding) must fail with
+            // Error::Invalid before OPERATOR_CREDENTIAL returns Error::Forbidden.
+            let mut bad_set = v3_set.clone();
+            bad_set.host.actor = "invalid actor".into();
+            let mut bad_v3 = v3_host.clone();
+            bad_v3.credential_binding_digest = bad_set.credential_binding_digest_v2().unwrap();
+            bad_v3.id = bad_v3.recompute_id().unwrap();
+            bad_set.host_registration_id = bad_v3.id.clone();
+            bad_set.id = format!("formal-principals-{}", bad_v3.id);
+            let loaded_bad: LoadedRegisteredFormalHost =
+                serde_json::from_value(serde_json::to_value(&bad_v3).unwrap()).unwrap();
+            let bad_set_owner = make_owner(
+                PrincipalAuthorityService {
+                    host: loaded_bad,
+                    principals: bad_set,
+                    grader: Context::new(&v3_host.namespace, &v3_set.grader.actor, Role::Evaluator)
+                        .unwrap(),
+                    observed: owner.service.observed.clone(),
+                },
+                store.clone(),
+                "lock-bad-set-validate",
+            );
+            assert!(matches!(
+                bad_set_owner
+                    .execute(&admin, FormalOperatorCommand::Bootstrap)
+                    .await,
+                Err(Error::Invalid(_))
+            ));
+        }
+
         // Zero writes on all refusals.
         assert_eq!(store.verify_audit(&admin).await.unwrap(), before_audit);
         {
@@ -19242,6 +19371,38 @@ mod serve_owned_ownership_tests {
             .await
             .unwrap();
         assert_eq!(replay, out);
+        assert_eq!(store.verify_audit(&admin).await.unwrap(), after_first_audit);
+
+        // Replay must still enforce bootstrap_complete's own OPERATOR_CREDENTIAL
+        // checks (since replay returns before attest_content/record_operator_action).
+        for (label, mutate) in [
+            (
+                "replay_cap_role",
+                (|c: &mut OperatorCredential| c.role = Role::Worker) as fn(&mut OperatorCredential),
+            ),
+            ("replay_cap_namespace", |c| {
+                c.namespace = "other-namespace".into()
+            }),
+            ("replay_cap_actor", |c| c.actor = "other-admin".into()),
+            ("replay_cap_host_digest", |c| {
+                c.host_digest = hash(b"wrong-replay-host")
+            }),
+            ("replay_cap_principals", |c| {
+                c.principals.version = c.principals.version.wrapping_add(1)
+            }),
+        ] {
+            let mut cap = make_cap();
+            mutate(&mut cap);
+            assert!(
+                matches!(
+                    OPERATOR_CREDENTIAL
+                        .scope(cap, owner.execute(&admin, FormalOperatorCommand::Bootstrap))
+                        .await,
+                    Err(Error::Forbidden)
+                ),
+                "V3 bootstrap replay must refuse {label}"
+            );
+        }
         assert_eq!(store.verify_audit(&admin).await.unwrap(), after_first_audit);
 
         // Idempotent replay after simulated restart (stored observation has an older serving_pid).
@@ -19349,6 +19510,180 @@ mod serve_owned_ownership_tests {
                 audit_before_restart
             );
             restart_store.close().await;
+        }
+
+        // V3 Bootstrap replay refusal table: each case alters exactly one precondition
+        // relative to a valid bootstrapped V3 store and asserts refusal with ZERO writes.
+        for case in [
+            "tampered_host_body",
+            "missing_host_witness",
+            "missing_set_serving_witness",
+            "missing_set_admin_witness",
+            "different_principal_set",
+        ] {
+            let case_store = Store::open(&cwd.join(format!("boot_v3_replay_{case}.sqlite3")))
+                .await
+                .unwrap();
+            let serving_ctx = Context::new(
+                &v3_host.namespace,
+                &v3_host.serving_principal.actor,
+                Role::Worker,
+            )
+            .unwrap();
+            let older_pid = owner.service.observed.pid.wrapping_add(555).max(1);
+            let mut host_val = serde_json::to_value(&v3_host).unwrap();
+            if case == "tampered_host_body" {
+                host_val["authorized_by"] = json!("tampered-admin");
+            }
+            let obs_val = if case == "different_principal_set" {
+                let mut alt_set = v3_set.clone();
+                alt_set.version = v3_set.version.wrapping_add(1);
+                observation_v2_json(&v3_host, &alt_set, older_pid)
+            } else {
+                observation_v2_json(&v3_host, &v3_set, older_pid)
+            };
+            let host_action = PrincipalAction {
+                id: principal_action_id("artifact", &v3_host.id, Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v3_host.namespace.clone(),
+                host_registration_id: v3_host.id.clone(),
+                host_digest: fingerprint(&loaded_v3).unwrap(),
+                principal_set_digest: v3_set.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v3_set.administrator.actor.clone(),
+                uid: v3_set.administrator.uid,
+                principal: v3_set.administrator.principal.clone(),
+                credential_digest: v3_set.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: v3_host.id.clone(),
+                subject_content_digest: content_digest(&host_val).unwrap(),
+                operation: "bootstrap".into(),
+                authenticated_request_digest: cmd_digest.clone(),
+                peer_uid: v3_set.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(admin_pid),
+                authority_pid: older_pid,
+                authority_uid: v3_host.serving_principal.uid,
+                authority_executable_digest: v3_host.serving_principal.code_digest.clone(),
+            };
+            let host_action_val = serde_json::to_value(&host_action).unwrap();
+            {
+                let mut s = case_store.session().await.unwrap();
+                s.put(&admin, "artifact", &v3_host.id, admin.actor(), &host_val)
+                    .await
+                    .unwrap();
+                if case != "missing_host_witness" {
+                    write_content_witness(&mut s, &admin, "artifact", &v3_host.id, &host_val)
+                        .await
+                        .unwrap();
+                }
+                s.put(
+                    &serving_ctx,
+                    "artifact",
+                    &v3_set.id,
+                    serving_ctx.actor(),
+                    &obs_val,
+                )
+                .await
+                .unwrap();
+                if case != "missing_set_admin_witness" {
+                    write_content_witness(&mut s, &admin, "artifact", &v3_set.id, &obs_val)
+                        .await
+                        .unwrap();
+                }
+                if case != "missing_set_serving_witness" {
+                    put_serving_audit(
+                        &mut s,
+                        &v3_host.namespace,
+                        serving_ctx.actor(),
+                        "artifact",
+                        &v3_set.id,
+                        &obs_val,
+                    )
+                    .await;
+                }
+                s.put(
+                    &serving_ctx,
+                    "artifact",
+                    &host_action.id,
+                    serving_ctx.actor(),
+                    &host_action_val,
+                )
+                .await
+                .unwrap();
+                put_serving_audit(
+                    &mut s,
+                    &v3_host.namespace,
+                    serving_ctx.actor(),
+                    "artifact",
+                    &host_action.id,
+                    &host_action_val,
+                )
+                .await;
+                s.commit().await.unwrap();
+            }
+            let audit_before = case_store.verify_audit(&admin).await.unwrap();
+            let (host_body_before, obs_body_before) = {
+                let mut s = case_store.session().await.unwrap();
+                let h = s
+                    .object_row(&admin, "artifact", &v3_host.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .body;
+                let o = s
+                    .object_row(&admin, "artifact", &v3_set.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .body;
+                (h, o)
+            };
+            let case_owner = make_owner(
+                PrincipalAuthorityService::new(loaded_v3.clone(), v3_set.clone()).unwrap(),
+                case_store.clone(),
+                &format!("lock-boot-v3-replay-{case}"),
+            );
+            let err = OPERATOR_CREDENTIAL
+                .scope(
+                    make_cap(),
+                    case_owner.execute(&admin, FormalOperatorCommand::Bootstrap),
+                )
+                .await;
+            if case == "tampered_host_body" {
+                assert!(
+                    matches!(err, Err(Error::Conflict(ref msg)) if msg == "immutable authority identity reused"),
+                    "replay {case} must fail with immutable authority identity reused, got {err:?}"
+                );
+            } else {
+                assert!(err.is_err(), "replay {case} must be refused, got {err:?}");
+            }
+            // Zero writes: audit count and stored bodies are completely unchanged.
+            assert_eq!(
+                case_store.verify_audit(&admin).await.unwrap(),
+                audit_before,
+                "replay {case} must write zero audit records"
+            );
+            {
+                let mut s = case_store.session().await.unwrap();
+                assert_eq!(
+                    s.object_row(&admin, "artifact", &v3_host.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .body,
+                    host_body_before
+                );
+                assert_eq!(
+                    s.object_row(&admin, "artifact", &v3_set.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .body,
+                    obs_body_before
+                );
+            }
+            case_store.close().await;
         }
 
         store.close().await;
@@ -19698,7 +20033,9 @@ mod serve_owned_ownership_tests {
             );
         }
 
-        // 5) V2 observation with tampered serving_uid / serving_executable_digest / host_digest -> REFUSED.
+        // 5) V2 observation with tampered serving_uid / serving_executable_digest /
+        //    serving_workspace / host_digest / namespace / serving_pid=0 / invalid shape /
+        //    invalid principals (validate_serving_host) -> REFUSED.
         for (label, mutate) in [
             (
                 "wrong_serving_uid",
@@ -19709,13 +20046,44 @@ mod serve_owned_ownership_tests {
                 Box::new(|v: &mut Value| v["serving_executable_digest"] = json!(hash(b"wrong"))),
             ),
             (
+                "wrong_serving_workspace",
+                Box::new(|v: &mut Value| v["serving_workspace"] = json!("/srv/wrong-workspace")),
+            ),
+            (
                 "wrong_host_digest",
                 Box::new(|v: &mut Value| v["host_digest"] = json!(hash(b"wrong-host"))),
+            ),
+            (
+                "wrong_namespace",
+                Box::new(|v: &mut Value| v["namespace"] = json!("other-namespace")),
+            ),
+            (
+                "zero_serving_pid",
+                Box::new(|v: &mut Value| v["serving_pid"] = json!(0)),
+            ),
+            (
+                "bad_shape_host_digest",
+                Box::new(|v: &mut Value| v["host_digest"] = json!("not-a-digest")),
+            ),
+            (
+                "bad_principals_validate_serving_host",
+                Box::new(|v: &mut Value| {
+                    v["principals"]["worker"]["uid"] = json!(v3_host.serving_principal.uid + 99)
+                }),
             ),
         ] {
             let mut bad = obs_val.clone();
             mutate(&mut bad);
-            let mut s = store.session().await.unwrap();
+            let case_store = Store::open(&dir.path().join(format!("p19_5_{label}.sqlite3")))
+                .await
+                .unwrap();
+            let mut s = case_store.session().await.unwrap();
+            s.put(&admin, "artifact", &v3_host.id, admin.actor(), &host_val)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", &v3_host.id, &host_val)
+                .await
+                .unwrap();
             s.put(&serving, "artifact", &v3_set.id, serving.actor(), &bad)
                 .await
                 .unwrap();
@@ -19737,6 +20105,193 @@ mod serve_owned_ownership_tests {
                     .is_err(),
                 "must refuse v2 obs {label}"
             );
+            s.commit().await.unwrap();
+            case_store.close().await;
+        }
+
+        // 5b) V2 observation id checks:
+        // - stored key != observation.id is enforced first by SQLite CHECK(json_extract(body,'$.id') = id)
+        //   and second by supported_node_schema ("typed object id alias"); line-level observation.id != id
+        //   in read_typed_closure is retained as a third layer of defense.
+        // - stored key == observation.id != format!("formal-principals-{}", serving_host.id)
+        //   (with valid observation.principals.id so only the outer id check fires)
+        {
+            let alias_key = "formal-principals-alias-key";
+            assert!(matches!(
+                supported_node_schema("artifact", alias_key, &obs_val),
+                Err(Error::Conflict(msg)) if msg == "typed object id alias"
+            ));
+
+            let store_5b = Store::open(&dir.path().join("p19_5b.sqlite3"))
+                .await
+                .unwrap();
+            {
+                let mut s = store_5b.session().await.unwrap();
+                s.put(&admin, "artifact", &v3_host.id, admin.actor(), &host_val)
+                    .await
+                    .unwrap();
+                write_content_witness(&mut s, &admin, "artifact", &v3_host.id, &host_val)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let mut s = store_5b.session().await.unwrap();
+            // Confirm storage itself enforces CHECK(json_extract(body,'$.id') = id).
+            assert!(
+                s.put(&serving, "artifact", alias_key, serving.actor(), &obs_val)
+                    .await
+                    .is_err()
+            );
+
+            let wrong_outer_id = "formal-principals-wrong-outer-id";
+            let mut wrong_outer = obs_val.clone();
+            wrong_outer["id"] = json!(wrong_outer_id);
+            s.put(
+                &serving,
+                "artifact",
+                wrong_outer_id,
+                serving.actor(),
+                &wrong_outer,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", wrong_outer_id, &wrong_outer)
+                .await
+                .unwrap();
+            put_serving_audit(
+                &mut s,
+                &v3_host.namespace,
+                serving.actor(),
+                "artifact",
+                wrong_outer_id,
+                &wrong_outer,
+            )
+            .await;
+            assert!(matches!(
+                read_typed_closure(
+                    &mut s,
+                    &admin,
+                    &[("artifact".into(), wrong_outer_id.into())]
+                )
+                .await,
+                Err(Error::Forbidden)
+            ));
+            s.commit().await.unwrap();
+            store_5b.close().await;
+        }
+
+        // 5c) serving_host.validate(ctx) on BOTH v2 observation and V3 PrincipalAction:
+        // store a valid V3 host whose body declares namespace="other-ns" inside admin's
+        // namespace so validate(ctx) is the exact guard rejecting both nodes.
+        {
+            let store_5c = Store::open(&dir.path().join("p19_5c.sqlite3"))
+                .await
+                .unwrap();
+            let mut other_ns_host = v3_host.clone();
+            other_ns_host.namespace = "other-ns".into();
+            let mut other_ns_set = v3_set.clone();
+            other_ns_set.namespace = "other-ns".into();
+            other_ns_host.credential_binding_digest =
+                other_ns_set.credential_binding_digest_v2().unwrap();
+            other_ns_host.id = other_ns_host.recompute_id().unwrap();
+            other_ns_set.host_registration_id = other_ns_host.id.clone();
+            other_ns_set.id = format!("formal-principals-{}", other_ns_host.id);
+            other_ns_set.validate_serving_host(&other_ns_host).unwrap();
+            let other_ns_host_val = serde_json::to_value(&other_ns_host).unwrap();
+            let mut other_ns_obs = observation_v2_json(&other_ns_host, &other_ns_set, 88);
+            // Set outer observation.namespace to admin's namespace so only serving_host.validate(ctx) rejects.
+            other_ns_obs["namespace"] = json!(v3_host.namespace);
+
+            let mut other_ns_action = make_action(
+                PRINCIPAL_ACTION_SCHEMA,
+                "other-ns-host-subj",
+                "register_provider",
+                Role::Admin,
+            );
+            other_ns_action.host_registration_id = other_ns_host.id.clone();
+            other_ns_action.host_digest = fingerprint(&other_ns_host).unwrap();
+            other_ns_action.principal_set_digest = other_ns_set.binding_digest().unwrap();
+            let other_ns_action_val = serde_json::to_value(&other_ns_action).unwrap();
+
+            let mut s = store_5c.session().await.unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &other_ns_host.id,
+                admin.actor(),
+                &other_ns_host_val,
+            )
+            .await
+            .unwrap();
+            write_content_witness(
+                &mut s,
+                &admin,
+                "artifact",
+                &other_ns_host.id,
+                &other_ns_host_val,
+            )
+            .await
+            .unwrap();
+            s.put(
+                &serving,
+                "artifact",
+                &other_ns_set.id,
+                serving.actor(),
+                &other_ns_obs,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", &other_ns_set.id, &other_ns_obs)
+                .await
+                .unwrap();
+            put_serving_audit(
+                &mut s,
+                &v3_host.namespace,
+                serving.actor(),
+                "artifact",
+                &other_ns_set.id,
+                &other_ns_obs,
+            )
+            .await;
+            s.put(
+                &serving,
+                "artifact",
+                &other_ns_action.id,
+                serving.actor(),
+                &other_ns_action_val,
+            )
+            .await
+            .unwrap();
+            put_serving_audit(
+                &mut s,
+                &v3_host.namespace,
+                serving.actor(),
+                "artifact",
+                &other_ns_action.id,
+                &other_ns_action_val,
+            )
+            .await;
+
+            assert!(matches!(
+                read_typed_closure(
+                    &mut s,
+                    &admin,
+                    &[("artifact".into(), other_ns_set.id.clone())]
+                )
+                .await,
+                Err(Error::Conflict(msg)) if msg == "host registration scope mismatch"
+            ));
+            assert!(matches!(
+                read_typed_closure(
+                    &mut s,
+                    &admin,
+                    &[("artifact".into(), other_ns_action.id.clone())]
+                )
+                .await,
+                Err(Error::Conflict(msg)) if msg == "host registration scope mismatch"
+            ));
+            s.commit().await.unwrap();
+            store_5c.close().await;
         }
 
         // 6) V3 PrincipalAction with tampered authority_uid / authority_executable_digest / host_digest / authority_pid=0 -> REFUSED.
@@ -19818,6 +20373,119 @@ mod serve_owned_ownership_tests {
                     .await
                     .is_err()
             );
+        }
+
+        // 7b) V1 observation impersonating V3: isolate BOTH predicates independently:
+        // - prefix predicate only: formal-host-v3-* host_registration_id absent from store
+        // - body predicate only: non-formal-host-v3-* id whose stored body has HOST_SCHEMA_V3
+        {
+            let store_7b = Store::open(&dir.path().join("p19_7b.sqlite3"))
+                .await
+                .unwrap();
+            let mut prefix_only_set = v3_set.clone();
+            prefix_only_set.host_registration_id = "formal-host-v3-absent-from-store".into();
+            prefix_only_set.id = "formal-principals-prefix-only-v1".into();
+            let v1_prefix_only = PrincipalSetObservation {
+                id: prefix_only_set.id.clone(),
+                schema_version: "rsia.formal_principal_set_observation.v1".into(),
+                namespace: v3_host.namespace.clone(),
+                host_digest: fingerprint(&v3_host).unwrap(),
+                principals: prefix_only_set,
+                grader_pid: 88,
+                grader_uid: v3_host.grader_uid,
+                grader_executable_digest: v3_host.grader_code_digest.clone(),
+                grader_workspace: v3_host.grader_workspace.clone(),
+            };
+            let mut s = store_7b.session().await.unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &v1_prefix_only.id,
+                admin.actor(),
+                &v1_prefix_only,
+            )
+            .await
+            .unwrap();
+            write_content_witness(
+                &mut s,
+                &admin,
+                "artifact",
+                &v1_prefix_only.id,
+                &v1_prefix_only,
+            )
+            .await
+            .unwrap();
+            write_content_witness(
+                &mut s,
+                &grader,
+                "artifact",
+                &v1_prefix_only.id,
+                &v1_prefix_only,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                read_typed_closure(
+                    &mut s,
+                    &admin,
+                    &[("artifact".into(), v1_prefix_only.id.clone())]
+                )
+                .await,
+                Err(Error::Forbidden)
+            ));
+
+            let body_only_host_id = "legacy-host-key-holding-v3-schema";
+            let mut body_only_host = host_val.clone();
+            body_only_host["id"] = json!(body_only_host_id);
+            let mut body_only_set = v3_set.clone();
+            body_only_set.host_registration_id = body_only_host_id.into();
+            body_only_set.id = "formal-principals-body-only-v1".into();
+            let v1_body_only = PrincipalSetObservation {
+                id: body_only_set.id.clone(),
+                schema_version: "rsia.formal_principal_set_observation.v1".into(),
+                namespace: v3_host.namespace.clone(),
+                host_digest: fingerprint(&body_only_host).unwrap(),
+                principals: body_only_set,
+                grader_pid: 88,
+                grader_uid: v3_host.grader_uid,
+                grader_executable_digest: v3_host.grader_code_digest.clone(),
+                grader_workspace: v3_host.grader_workspace.clone(),
+            };
+            s.put(
+                &admin,
+                "artifact",
+                body_only_host_id,
+                admin.actor(),
+                &body_only_host,
+            )
+            .await
+            .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &v1_body_only.id,
+                admin.actor(),
+                &v1_body_only,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin, "artifact", &v1_body_only.id, &v1_body_only)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &grader, "artifact", &v1_body_only.id, &v1_body_only)
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_typed_closure(
+                    &mut s,
+                    &admin,
+                    &[("artifact".into(), v1_body_only.id.clone())]
+                )
+                .await,
+                Err(Error::Forbidden)
+            ));
+            s.commit().await.unwrap();
+            store_7b.close().await;
         }
 
         // 8) V2 PrincipalAction with formal.serving-only witness (no Evaluator witness) -> REFUSED!
