@@ -1,0 +1,1065 @@
+//! Client implementation for `rsia manage` (plan2:AM-05, plan2:D-75,
+//! plan2:H2-08, plan2:RV-116, plan2:RV-128).
+//!
+//! Enforces strict execution order:
+//! 1. Parse and validate CLI arguments (exit 2 on invalid arguments).
+//! 2. Read `--request-file` (or stdin when `-`) and parse as strict JSON.
+//! 3. Compute `SHA-256(JCS(body))` and compare against `--expect-digest`
+//!    (exit 5 with `request_digest_mismatch` strictly before reading
+//!    credentials, environment variables, or opening network connections).
+//! 4. Load management credentials.
+//! 5. Dispatch HTTP request, print response verbatim, and zeroize the token.
+
+use serde_json::{Map, Number, Value};
+use std::{
+    fmt,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{Ordering, compiler_fence},
+};
+
+pub(crate) const EXIT_OK: i32 = 0;
+pub(crate) const EXIT_ERROR: i32 = 1;
+pub(crate) const EXIT_INVALID_ARGS: i32 = 2;
+pub(crate) const EXIT_REQUEST_DIGEST_MISMATCH: i32 = 5;
+
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 128;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ManageArgs {
+    pub operation: String,
+    pub url: String,
+    pub request_file: Option<PathBuf>,
+    pub expect_digest: Option<String>,
+    pub namespace: String,
+    pub job_id: Option<String>,
+}
+
+/// Sensitive bearer token that redacts `Debug` output and overwrites its
+/// backing bytes on drop without requiring `unsafe` code.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SecretToken(Vec<u8>);
+
+impl SecretToken {
+    pub(crate) fn new(raw: String) -> Result<Self, &'static str> {
+        let valid = raw.len() >= 16 && raw.len() <= 4096 && !raw.chars().any(char::is_control);
+        let bytes = raw.into_bytes();
+        if !valid {
+            let mut scrubbed = bytes;
+            scrub_bytes(&mut scrubbed);
+            return Err("invalid token length or control character");
+        }
+        Ok(Self(bytes))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        // `new` accepts only valid UTF-8 `String`s.
+        std::str::from_utf8(&self.0).expect("SecretToken always holds valid UTF-8")
+    }
+}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretToken([REDACTED])")
+    }
+}
+
+impl Drop for SecretToken {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.0);
+    }
+}
+
+fn scrub_bytes(bytes: &mut Vec<u8>) {
+    for byte in bytes.iter_mut() {
+        *byte = 0;
+        std::hint::black_box(&*byte);
+    }
+    compiler_fence(Ordering::SeqCst);
+    bytes.clear();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CredentialError {
+    Missing,
+    InvalidEnvironment(&'static str),
+}
+
+impl fmt::Display for CredentialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("RSIA_MANAGEMENT_TOKEN is required"),
+            Self::InvalidEnvironment(name) => {
+                write!(f, "invalid authentication environment: {name}")
+            }
+        }
+    }
+}
+
+pub(crate) trait CredentialProvider {
+    fn load(&self, namespace: &str) -> Result<SecretToken, CredentialError>;
+}
+
+pub(crate) struct ProcessEnvProvider;
+
+impl CredentialProvider for ProcessEnvProvider {
+    fn load(&self, _namespace: &str) -> Result<SecretToken, CredentialError> {
+        load_environment_management_token()
+    }
+}
+
+pub(crate) fn load_environment_management_token() -> Result<SecretToken, CredentialError> {
+    const KEY: &str = "RSIA_MANAGEMENT_TOKEN";
+    let raw = match std::env::var(KEY) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Err(CredentialError::Missing),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(CredentialError::InvalidEnvironment(KEY));
+        }
+    };
+    SecretToken::new(raw).map_err(|_| CredentialError::InvalidEnvironment(KEY))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpMethod {
+    Get,
+    Post,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HttpRequest {
+    pub method: HttpMethod,
+    pub url: String,
+    pub body: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+pub(crate) trait ManageTransport {
+    async fn send(&self, request: HttpRequest, token: &SecretToken)
+    -> Result<HttpResponse, String>;
+}
+
+pub(crate) struct ReqwestTransport;
+
+impl ManageTransport for ReqwestTransport {
+    async fn send(
+        &self,
+        request: HttpRequest,
+        token: &SecretToken,
+    ) -> Result<HttpResponse, String> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("management HTTP client unavailable: {error}"))?;
+        let builder = match request.method {
+            HttpMethod::Get => client.get(&request.url),
+            HttpMethod::Post => {
+                let mut req = client
+                    .post(&request.url)
+                    .header("content-type", "application/json");
+                if let Some(body) = request.body {
+                    req = req.body(body);
+                }
+                req
+            }
+        };
+        let response = builder
+            .bearer_auth(token.as_str())
+            .send()
+            .await
+            .map_err(|error| format!("management HTTP request failed: {error}"))?;
+        let status = response.status().as_u16();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| format!("invalid management HTTP response: {error}"))?;
+        Ok(HttpResponse { status, body })
+    }
+}
+
+pub(crate) async fn run_manage(args: ManageArgs) -> i32 {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    let provider = ProcessEnvProvider;
+    let transport = ReqwestTransport;
+    let code = run_with_deps(
+        args,
+        &provider,
+        &transport,
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    let _ = stdout.flush();
+    let _ = stderr.flush();
+    code
+}
+
+pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
+    args: ManageArgs,
+    provider: &P,
+    transport: &T,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    // Step 1: validate CLI arguments before reading files, stdin, credentials, or network.
+    let base_url = match validate_args(&args) {
+        Ok(base) => base,
+        Err(message) => {
+            let _ = writeln!(stderr, "invalid_arguments: {message}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+
+    match args.operation.as_str() {
+        "job.status" => {
+            let cred = match load_credentials(provider, &args.namespace, stderr) {
+                Ok(cred) => cred,
+                Err(code) => return code,
+            };
+            let Some(job_id) = args.job_id else {
+                let _ = writeln!(stderr, "--job-id is required for job.status");
+                return EXIT_ERROR;
+            };
+            let req = HttpRequest {
+                method: HttpMethod::Get,
+                url: format!("{base_url}/v1/manage/jobs/{job_id}"),
+                body: None,
+            };
+            dispatch_http(transport, req, cred, stdout, stderr).await
+        }
+        "job.cancel" => {
+            let cred = match load_credentials(provider, &args.namespace, stderr) {
+                Ok(cred) => cred,
+                Err(code) => return code,
+            };
+            let Some(job_id) = args.job_id else {
+                let _ = writeln!(stderr, "--job-id is required for job.cancel");
+                return EXIT_ERROR;
+            };
+            let req = HttpRequest {
+                method: HttpMethod::Post,
+                url: format!("{base_url}/v1/manage/jobs/{job_id}/cancel"),
+                body: Some(b"{}".to_vec()),
+            };
+            dispatch_http(transport, req, cred, stdout, stderr).await
+        }
+        _ => {
+            let entry = evo_core::management_registry::lookup(&args.operation);
+            let is_dispatch = entry
+                .is_some_and(|item| item.plane == evo_core::management_registry::Plane::Dispatch);
+
+            if !is_dispatch {
+                let reason = if entry.is_none() {
+                    "unknown_management_operation"
+                } else {
+                    "management_operation_plane_mismatch"
+                };
+                if let Some(expected_digest) = &args.expect_digest {
+                    // When `--expect-digest` is supplied, verify the request digest before
+                    // touching credentials or reporting refusal.
+                    let path = args
+                        .request_file
+                        .as_deref()
+                        .expect("validated above that --expect-digest requires --request-file");
+                    if let Err(code) =
+                        read_and_verify_body(path, Some(expected_digest), stdin, stderr)
+                    {
+                        return code;
+                    }
+                    emit_static_refusal(&args.operation, reason, stderr);
+                    return EXIT_ERROR;
+                }
+                // Preserve missing-credential precedence when `--expect-digest` is absent.
+                if let Err(code) = load_credentials(provider, &args.namespace, stderr) {
+                    return code;
+                }
+                emit_static_refusal(&args.operation, reason, stderr);
+                return EXIT_ERROR;
+            }
+
+            // Step 2 & 3: read `--request-file` (or stdin `-`), strict-parse JSON,
+            // and compare `SHA-256(JCS(body))` strictly before touching credentials or network.
+            let Some(path) = args.request_file.as_deref() else {
+                let _ = writeln!(stderr, "invalid_arguments: --request-file is required");
+                return EXIT_INVALID_ARGS;
+            };
+            let raw_body =
+                match read_and_verify_body(path, args.expect_digest.as_deref(), stdin, stderr) {
+                    Ok(body) => body,
+                    Err(code) => return code,
+                };
+
+            // Step 4: load credentials only after Step 2 & 3 succeed.
+            let cred = match load_credentials(provider, &args.namespace, stderr) {
+                Ok(cred) => cred,
+                Err(code) => return code,
+            };
+
+            // Step 5: send request, print response verbatim, zeroize token on drop.
+            let req = HttpRequest {
+                method: HttpMethod::Post,
+                url: format!("{base_url}/v1/manage/{}", args.operation),
+                body: Some(raw_body),
+            };
+            dispatch_http(transport, req, cred, stdout, stderr).await
+        }
+    }
+}
+
+fn validate_args(args: &ManageArgs) -> Result<String, &'static str> {
+    if args.operation.is_empty() || args.operation.chars().any(char::is_control) {
+        return Err("invalid management operation");
+    }
+    if evo_core::identifier(&args.namespace).is_err() {
+        return Err("invalid --namespace");
+    }
+    let parsed_url = reqwest::Url::parse(&args.url).map_err(|_| "invalid --url")?;
+    if !matches!(parsed_url.scheme(), "http" | "https")
+        || parsed_url.host_str().is_none_or(str::is_empty)
+        || !parsed_url.username().is_empty()
+        || parsed_url.password().is_some()
+        || parsed_url.query().is_some()
+        || parsed_url.fragment().is_some()
+    {
+        return Err("invalid --url");
+    }
+    if args
+        .request_file
+        .as_ref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+    {
+        return Err("empty --request-file");
+    }
+    if let Some(digest) = &args.expect_digest {
+        if !is_lower_hex_64(digest) {
+            return Err("--expect-digest must be 64 lowercase hex characters");
+        }
+        if args.request_file.is_none()
+            || matches!(args.operation.as_str(), "job.status" | "job.cancel")
+        {
+            return Err("--expect-digest requires --request-file for a dispatch operation");
+        }
+    }
+    Ok(args.url.trim_end_matches('/').to_owned())
+}
+
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_and_verify_body(
+    path: &Path,
+    expect_digest: Option<&str>,
+    stdin: &mut dyn Read,
+    stderr: &mut dyn Write,
+) -> Result<Vec<u8>, i32> {
+    let raw_body = read_request_bytes(path, stdin).map_err(|message| {
+        let _ = writeln!(stderr, "{message}");
+        EXIT_ERROR
+    })?;
+    let parsed = parse_strict_json(&raw_body).map_err(|message| {
+        let _ = writeln!(stderr, "invalid_request_json: {message}");
+        EXIT_ERROR
+    })?;
+    if let Some(expected) = expect_digest {
+        let actual = jcs_sha256_hex(&parsed).map_err(|message| {
+            let _ = writeln!(stderr, "invalid_request_json: {message}");
+            EXIT_ERROR
+        })?;
+        if actual != expected {
+            let _ = writeln!(
+                stderr,
+                "request_digest_mismatch: expected {expected}, actual {actual}"
+            );
+            return Err(EXIT_REQUEST_DIGEST_MISMATCH);
+        }
+    }
+    Ok(raw_body)
+}
+
+fn read_request_bytes(path: &Path, stdin: &mut dyn Read) -> Result<Vec<u8>, String> {
+    if path == Path::new("-") {
+        let mut buf = Vec::new();
+        stdin
+            .take((MAX_REQUEST_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|error| format!("failed to read stdin request body: {error}"))?;
+        if buf.len() > MAX_REQUEST_BYTES {
+            return Err(format!(
+                "request body exceeds maximum size of {MAX_REQUEST_BYTES} bytes"
+            ));
+        }
+        Ok(buf)
+    } else {
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("failed to read request file: {error}"))?;
+        if metadata.len() > MAX_REQUEST_BYTES as u64 {
+            return Err(format!(
+                "request body exceeds maximum size of {MAX_REQUEST_BYTES} bytes"
+            ));
+        }
+        std::fs::read(path).map_err(|error| format!("failed to read request file: {error}"))
+    }
+}
+
+fn load_credentials<P: CredentialProvider>(
+    provider: &P,
+    namespace: &str,
+    stderr: &mut dyn Write,
+) -> Result<SecretToken, i32> {
+    provider.load(namespace).map_err(|error| {
+        let _ = writeln!(stderr, "Error: {error}");
+        EXIT_ERROR
+    })
+}
+
+fn emit_static_refusal(operation: &str, reason: &str, stderr: &mut dyn Write) {
+    let _ = writeln!(
+        stderr,
+        "{}",
+        serde_json::json!({
+            "operation": operation,
+            "status": "unsupported",
+            "reason": reason
+        })
+    );
+    let _ = writeln!(stderr, "Error: management operation refused: {reason}");
+}
+
+async fn dispatch_http<T: ManageTransport>(
+    transport: &T,
+    request: HttpRequest,
+    token: SecretToken,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let response = transport.send(request, &token).await;
+    // Zeroize token immediately after transport completes.
+    drop(token);
+    match response {
+        Ok(response) => {
+            let _ = writeln!(stdout, "{}", response.body);
+            if (200..300).contains(&response.status) {
+                EXIT_OK
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "Error: management request failed with HTTP {}",
+                    response.status
+                );
+                EXIT_ERROR
+            }
+        }
+        Err(message) => {
+            let _ = writeln!(stderr, "Error: {message}");
+            EXIT_ERROR
+        }
+    }
+}
+
+/// Strict RFC 8259 JSON parser rejecting UTF-8 BOM, invalid UTF-8, duplicate
+/// object keys at any depth, non-finite numbers, deep nesting (> 128), and
+/// trailing data.
+pub(crate) fn parse_strict_json(raw: &[u8]) -> Result<Value, &'static str> {
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err("UTF-8 BOM is not allowed");
+    }
+    let src = std::str::from_utf8(raw).map_err(|_| "request body is not valid UTF-8")?;
+    let mut parser = StrictJsonParser {
+        src,
+        bytes: src.as_bytes(),
+        pos: 0,
+    };
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing characters after JSON value");
+    }
+    Ok(value)
+}
+
+struct StrictJsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> StrictJsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Value, &'static str> {
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return Err("unexpected end of JSON input");
+        };
+        match b {
+            b'"' => self.parse_string().map(Value::String),
+            b'{' => self.parse_object(depth),
+            b'[' => self.parse_array(depth),
+            b't' => self.parse_literal(b"true", Value::Bool(true)),
+            b'f' => self.parse_literal(b"false", Value::Bool(false)),
+            b'n' => self.parse_literal(b"null", Value::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(Value::Number),
+            _ => Err("unexpected token in JSON"),
+        }
+    }
+
+    fn parse_literal(&mut self, literal: &[u8], value: Value) -> Result<Value, &'static str> {
+        if self.bytes[self.pos..].starts_with(literal) {
+            self.pos += literal.len();
+            Ok(value)
+        } else {
+            Err("invalid JSON literal")
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        let start = self.pos;
+        if self.peek() != Some(b'"') {
+            return Err("expected JSON string");
+        }
+        self.pos += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    let slice = &self.src[start..self.pos];
+                    return serde_json::from_str::<String>(slice)
+                        .map_err(|_| "invalid JSON string escape or surrogate");
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let Some(&esc) = self.bytes.get(self.pos) else {
+                        return Err("unterminated JSON string escape");
+                    };
+                    if esc == b'u' {
+                        if self.pos + 5 > self.bytes.len() {
+                            return Err("truncated unicode escape");
+                        }
+                        self.pos += 5;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                0x00..=0x1F => return Err("unescaped control character in JSON string"),
+                _ => self.pos += 1,
+            }
+        }
+        Err("unterminated JSON string")
+    }
+
+    fn parse_number(&mut self) -> Result<Number, &'static str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid JSON number"),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid JSON fractional number");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid JSON exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let slice = &self.src[start..self.pos];
+        let is_float_syntax = slice.contains(['.', 'e', 'E']);
+        if is_float_syntax {
+            // Use Rust std's exact round-to-nearest-even IEEE-754 parser so
+            // RFC 8785 / ECMAScript float canonicalization matches bit-for-bit.
+            let parsed: f64 = slice.parse().map_err(|_| "invalid JSON number")?;
+            if !parsed.is_finite() {
+                return Err("non-finite JSON number");
+            }
+            return Number::from_f64(parsed).ok_or("non-finite JSON number");
+        }
+        let number = serde_json::from_str::<Number>(slice).map_err(|_| "invalid JSON number")?;
+        if number.as_i64().is_none()
+            && number.as_u64().is_none()
+            && number.as_f64().is_none_or(|f| !f.is_finite())
+        {
+            return Err("non-finite JSON number");
+        }
+        Ok(number)
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<Value, &'static str> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded");
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Value::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth + 1)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Value::Array(items));
+                }
+                _ => return Err("expected ',' or ']' in JSON array"),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<Value, &'static str> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded");
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut map = Map::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Value::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            if map.contains_key(&key) {
+                return Err("duplicate JSON object key");
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' after JSON object key");
+            }
+            self.pos += 1;
+            let value = self.parse_value(depth + 1)?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Value::Object(map));
+                }
+                _ => return Err("expected ',' or '}' in JSON object"),
+            }
+        }
+    }
+}
+
+/// RFC 8785 (JCS) canonical JSON serialization.
+pub(crate) fn jcs_canonical(value: &Value) -> Result<String, &'static str> {
+    let mut out = String::new();
+    write_jcs(value, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn jcs_sha256_hex(value: &Value) -> Result<String, &'static str> {
+    Ok(evo_core::hash(jcs_canonical(value)?.as_bytes()))
+}
+
+fn write_jcs(value: &Value, out: &mut String) -> Result<(), &'static str> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => write_jcs_number(n, out)?,
+        Value::String(s) => write_jcs_string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_jcs(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            // RFC 8785 sorts object keys by UTF-16 code unit sequence.
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_jcs_string(k, out);
+                out.push(':');
+                write_jcs(v, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn write_jcs_number(n: &Number, out: &mut String) -> Result<(), &'static str> {
+    if let Some(i) = n.as_i64() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{i}");
+        return Ok(());
+    }
+    if let Some(u) = n.as_u64() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{u}");
+        return Ok(());
+    }
+    let f = n.as_f64().ok_or("non-finite JSON number")?;
+    write_jcs_f64(f, out)
+}
+
+/// ECMAScript 7.1.12.1 / RFC 8785 Section 3.2.2.3 shortest round-trip IEEE-754 formatting.
+fn write_jcs_f64(f: f64, out: &mut String) -> Result<(), &'static str> {
+    if !f.is_finite() {
+        return Err("non-finite JSON number");
+    }
+    if f == 0.0 {
+        out.push('0');
+        return Ok(());
+    }
+    let abs = if f < 0.0 {
+        out.push('-');
+        -f
+    } else {
+        f
+    };
+    let sci = format!("{abs:e}");
+    let (mantissa, exp_str) = sci
+        .split_once('e')
+        .ok_or("unexpected float scientific format")?;
+    let exp: i32 = exp_str.parse().map_err(|_| "unexpected float exponent")?;
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    let k = digits.len() as i32;
+    let n = exp + 1;
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        let e = n - 1;
+        if e >= 0 {
+            out.push('+');
+            use std::fmt::Write as _;
+            let _ = write!(out, "{e}");
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{e}");
+        }
+    }
+    Ok(())
+}
+
+fn write_jcs_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct CountingProvider {
+        calls: Mutex<Vec<String>>,
+        response: Result<String, CredentialError>,
+    }
+
+    impl CountingProvider {
+        fn ok(token: &str) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                response: Ok(token.to_owned()),
+            }
+        }
+
+        fn err(err: CredentialError) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                response: Err(err),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CredentialProvider for CountingProvider {
+        fn load(&self, namespace: &str) -> Result<SecretToken, CredentialError> {
+            self.calls.lock().unwrap().push(namespace.to_owned());
+            match &self.response {
+                Ok(token) => Ok(SecretToken::new(token.clone()).unwrap()),
+                Err(err) => Err(err.clone()),
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    struct RecordedHttpCall {
+        method: HttpMethod,
+        url: String,
+        body: Option<Vec<u8>>,
+        token: String,
+    }
+
+    struct CountingTransport {
+        requests: Mutex<Vec<RecordedHttpCall>>,
+        status: u16,
+        body: String,
+    }
+
+    impl CountingTransport {
+        fn ok(body: &str) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                status: 200,
+                body: body.to_owned(),
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    impl ManageTransport for CountingTransport {
+        async fn send(
+            &self,
+            request: HttpRequest,
+            token: &SecretToken,
+        ) -> Result<HttpResponse, String> {
+            self.requests.lock().unwrap().push(RecordedHttpCall {
+                method: request.method,
+                url: request.url,
+                body: request.body,
+                token: token.as_str().to_owned(),
+            });
+            Ok(HttpResponse {
+                status: self.status,
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    fn base_args(expect_digest: Option<&str>) -> ManageArgs {
+        ManageArgs {
+            operation: "findings.ack".to_owned(),
+            url: "http://127.0.0.1:7788".to_owned(),
+            request_file: Some(PathBuf::from("-")),
+            expect_digest: expect_digest.map(str::to_owned),
+            namespace: "default".to_owned(),
+            job_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn digest_mismatch_calls_zero_credentials_and_zero_transport() {
+        let provider = CountingProvider::ok("stub-management-secret-0123456789");
+        let transport = CountingTransport::ok(r#"{"ok":true}"#);
+        let body = br#"{"finding_key":"00000000000000000000000000000000","note":"seen","request_key":"ack-1"}"#;
+        let mut stdin = io::Cursor::new(body);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with_deps(
+            base_args(Some(&"0".repeat(64))),
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+
+        assert_eq!(code, EXIT_REQUEST_DIGEST_MISMATCH);
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("request_digest_mismatch"));
+        assert!(
+            provider.calls().is_empty(),
+            "credential provider must not be called on digest mismatch"
+        );
+        assert_eq!(transport.count(), 0, "transport must not be called");
+    }
+
+    #[tokio::test]
+    async fn digest_match_passes_namespace_to_credential_provider_and_dispatches() {
+        let expected = "508372fbc288444309ad560b775beb0e255207d477633163d73c72cc6d26bfed";
+        let provider = CountingProvider::ok("stub-management-secret-0123456789");
+        let transport = CountingTransport::ok(r#"{"acked":true}"#);
+        let body = br#"{"request_key":"ack-1","finding_key":"00000000000000000000000000000000","note":"seen"}"#;
+        let mut args = base_args(Some(expected));
+        args.namespace = "ns_a".to_owned();
+        let mut stdin = io::Cursor::new(body);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with_deps(
+            args,
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+
+        assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(provider.calls(), vec!["ns_a"]);
+        assert_eq!(transport.count(), 1);
+        assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"acked":true}"#);
+    }
+
+    #[tokio::test]
+    async fn invalid_json_and_invalid_args_never_touch_credentials_or_transport() {
+        let provider = CountingProvider::err(CredentialError::Missing);
+        let transport = CountingTransport::ok("{}");
+        let mut stdin = io::Cursor::new(br#"{"a":1,"a":2}"#);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with_deps(
+            base_args(Some(&"a".repeat(64))),
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, EXIT_ERROR);
+        assert!(String::from_utf8_lossy(&stderr).contains("duplicate JSON object key"));
+        assert!(provider.calls().is_empty());
+        assert_eq!(transport.count(), 0);
+
+        let mut bad_args = base_args(Some("not-hex"));
+        bad_args.namespace = "default".to_owned();
+        let mut stdin2 = io::Cursor::new(b"{}");
+        let mut stderr2 = Vec::new();
+        let code2 = run_with_deps(
+            bad_args,
+            &provider,
+            &transport,
+            &mut stdin2,
+            &mut stdout,
+            &mut stderr2,
+        )
+        .await;
+        assert_eq!(code2, EXIT_INVALID_ARGS);
+        assert!(provider.calls().is_empty());
+        assert_eq!(transport.count(), 0);
+    }
+
+    #[test]
+    fn jcs_matches_rfc8785_utf16_key_order_and_es6_numbers() {
+        // U+1F600 (UTF-16: D83D DE00) sorts BEFORE U+E000 (UTF-16: E000),
+        // opposite of UTF-8 byte order.
+        let value = parse_strict_json("{\"\\uE000\":1,\"\\uD83D\\uDE00\":2}".as_bytes()).unwrap();
+        assert_eq!(jcs_canonical(&value).unwrap(), "{\"😀\":2,\"\u{e000}\":1}");
+
+        // RFC 8785 number normalization vectors.
+        for (input, expected) in [
+            ("-0.0", "0"),
+            ("0.0", "0"),
+            ("1.0", "1"),
+            ("1e3", "1000"),
+            ("1e-6", "0.000001"),
+            ("1e-7", "1e-7"),
+            ("1e20", "100000000000000000000"),
+            ("1e21", "1e+21"),
+            ("333333333.33333329", "333333333.3333333"),
+            ("9007199254740991", "9007199254740991"),
+        ] {
+            let v = parse_strict_json(input.as_bytes()).unwrap();
+            assert_eq!(jcs_canonical(&v).unwrap(), expected, "input={input}");
+        }
+    }
+
+    #[test]
+    fn secret_token_redacts_debug_and_scrubs_bytes() {
+        let token = SecretToken::new("very-secret-management-token-012345".to_owned()).unwrap();
+        assert_eq!(format!("{token:?}"), "SecretToken([REDACTED])");
+        let mut buf = b"very-secret-management-token-012345".to_vec();
+        scrub_bytes(&mut buf);
+        assert!(buf.is_empty());
+    }
+}
