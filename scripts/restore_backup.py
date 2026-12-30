@@ -629,6 +629,7 @@ NOT_PROTECTED_SCHEMAS = ("rsia.management_private_input.v2",)
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
     "rsia.formal_principal_set_observation.v2",
+    "rsia.host_certification.v1",
 )
 
 def protected_facts(con,namespaces):

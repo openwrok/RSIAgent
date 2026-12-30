@@ -2029,15 +2029,17 @@ class UncomparedStoredSchemasTests(unittest.TestCase):
             {
                 "rsia.registered_formal_host.v3",
                 "rsia.formal_principal_set_observation.v2",
+                "rsia.host_certification.v1",
             },
         )
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.execute("CREATE TABLE objects(namespace,kind,id,body)")
         for index, schema in enumerate(restore.UNCOMPARED_STORED_SCHEMAS):
+            key = "schema" if schema == "rsia.host_certification.v1" else "schema_version"
             con.execute(
                 "INSERT INTO objects VALUES('n','artifact',?,?)",
-                (f"uncompared-{index}", json.dumps({"id": f"uncompared-{index}", "schema_version": schema})),
+                (f"uncompared-{index}", json.dumps({"id": f"uncompared-{index}", key: schema})),
             )
         self.assertEqual(restore.protected_facts(con, {"n"}), [])
         rust = (ROOT / "crates/evo-storage/src/lifecycle.rs").read_text(encoding="utf-8")

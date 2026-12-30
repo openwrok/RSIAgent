@@ -4357,6 +4357,17 @@ async fn cleanup_node_content(
             "rsia.registered_formal_host.v3" | "rsia.formal_principal_set_observation.v2",
             _,
         ) => true,
+        // Host certification records (`rsia.host_certification.v1`, plan2:AM-41)
+        // carry `schema` rather than `schema_version` and hold only fixed
+        // attestation digests/metadata (no source-derived text), so revocation
+        // preserves them instead of isolating cleanup as unknown scope.
+        ("artifact", "", _)
+            if value.get("schema").and_then(|v| v.as_str())
+                == Some("rsia.host_certification.v1")
+                && value.get("schema_version").is_none() =>
+        {
+            true
+        }
         _ => false,
     };
     let redact = match (node.kind.as_str(), schema, record_kind) {
