@@ -12,7 +12,8 @@ use evo_core::{Context, Role, hash};
 use evo_engine::dispatch::ManagementDispatcher;
 use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
 use evo_http::{AuthIdentity, AuthRegistry, HttpState, router, typed_route_tool_source};
-use evo_storage::{Store, sqlx};
+use evo_storage::Store;
+use evo_storage::sqlx::{self, Connection};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -25,7 +26,7 @@ const ADMIN_TOKEN: &str = "command-admin-token-0123456789";
 const EVALUATOR_TOKEN: &str = "command-eval-token-0123456789";
 const WORKER_TOKEN: &str = "command-worker-token-0123456789";
 
-async fn app() -> (tempfile::TempDir, std::path::PathBuf, axum::Router) {
+async fn app_with_store() -> (tempfile::TempDir, std::path::PathBuf, Store, axum::Router) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("commands.sqlite3");
     let store = Store::open(&path).await.unwrap();
@@ -68,10 +69,16 @@ async fn app() -> (tempfile::TempDir, std::path::PathBuf, axum::Router) {
             typed_route_tool_source().unwrap(),
         )
         .unwrap(),
-        management: ManagementDispatcher::new(store, auth.management_contexts().unwrap()).unwrap(),
+        management: ManagementDispatcher::new(store.clone(), auth.management_contexts().unwrap())
+            .unwrap(),
         auth,
     };
-    (dir, path, router(state))
+    (dir, path, store, router(state))
+}
+
+async fn app() -> (tempfile::TempDir, std::path::PathBuf, axum::Router) {
+    let (dir, path, _store, router) = app_with_store().await;
+    (dir, path, router)
 }
 
 async fn send(
@@ -143,7 +150,11 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         // A wired command refuses the empty body at its own parser.
         let code = match name {
-            "budget.root.amend" | "service.routing.bind" => "invalid_input",
+            "budget.root.amend"
+            | "service.routing.bind"
+            | "memory.bank.create"
+            | "memory.bank.configure"
+            | "memory.bank.archive" => "invalid_input",
             _ => "management_operation_not_wired",
         };
         assert_eq!(answer, json!({"error": {"code": code}}), "{name}");
@@ -201,4 +212,218 @@ async fn other_names_keep_their_order() {
         assert_eq!(answer, json!({"error": {"code": code}}), "{name} {body}");
     }
     assert_eq!(version(&mut watcher).await, before, "no refusal writes");
+}
+
+#[tokio::test]
+async fn memory_bank_commands_roundtrip_over_http() {
+    let (_dir, path, store, app) = app_with_store().await;
+    let (mut watcher, before) = watch(&path).await;
+
+    // Write-phase deadline -> 503 write_deadline_exceeded over HTTP, zero writes.
+    let held = store.session().await.unwrap();
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_millis(2_000),
+        send(
+            &app,
+            "/v1/manage/memory.bank.create",
+            Some(ADMIN_TOKEN),
+            r#"{"request_key":"k-deadline","repo_id":"repo","bank_label":"main","data_use":"development"}"#,
+        ),
+    )
+    .await
+    .expect("HTTP write_deadline_exceeded must return within 2 seconds");
+    drop(held);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, json!({"error": {"code": "write_deadline_exceeded"}}));
+    assert_eq!(version(&mut watcher).await, before);
+
+    // Refusal before any write: data_use_instance_mismatch -> 409, zero writes.
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.bank.create",
+        Some(ADMIN_TOKEN),
+        r#"{"request_key":"k-mismatch","repo_id":"repo","bank_label":"eval","data_use":"ephemeral_eval"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({"error": {"code": "data_use_instance_mismatch"}})
+    );
+    assert_eq!(version(&mut watcher).await, before);
+
+    // Duplicate JSON key -> 400 invalid_management_payload, zero writes.
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.bank.create",
+        Some(ADMIN_TOKEN),
+        r#"{"request_key":"k","request_key":"k","repo_id":"repo","bank_label":"main","data_use":"development"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({"error": {"code": "invalid_management_payload"}})
+    );
+    assert_eq!(version(&mut watcher).await, before);
+
+    // Create -> 200, then replay -> 200 replayed=true, then duplicate label -> 409 bank_exists.
+    let create_body = r#"{"request_key":"k-create","repo_id":"repo","bank_label":"main","data_use":"development"}"#;
+    let (status, created) = send(
+        &app,
+        "/v1/manage/memory.bank.create",
+        Some(ADMIN_TOKEN),
+        create_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["replayed"], json!(false));
+    let bank_id = created["bank_id"].as_str().unwrap().to_owned();
+    let after_create = version(&mut watcher).await;
+    assert_ne!(after_create, before);
+
+    let (status, replayed) = send(
+        &app,
+        "/v1/manage/memory.bank.create",
+        Some(ADMIN_TOKEN),
+        create_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed["replayed"], json!(true));
+    assert_eq!(replayed["bank_id"], created["bank_id"]);
+    assert_eq!(version(&mut watcher).await, after_create);
+
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.bank.create",
+        Some(ADMIN_TOKEN),
+        r#"{"request_key":"k-dup","repo_id":"repo","bank_label":"main","data_use":"replay"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body, json!({"error": {"code": "bank_exists"}}));
+    assert_eq!(version(&mut watcher).await, after_create);
+
+    // Configure: 200 on valid, 400 on null switch, 404 on unknown bank.
+    let (status, configured) = send(
+        &app,
+        "/v1/manage/memory.bank.configure",
+        Some(ADMIN_TOKEN),
+        &json!({
+            "request_key": "k-cfg",
+            "bank_id": bank_id,
+            "allow_host_scope_promotion": true,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        configured,
+        json!({
+            "bank_id": bank_id,
+            "allow_host_scope_promotion": true,
+            "extraction_enabled": false,
+            "replayed": false,
+        })
+    );
+    let after_cfg = version(&mut watcher).await;
+
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.bank.configure",
+        Some(ADMIN_TOKEN),
+        &json!({"request_key": "k-null", "bank_id": bank_id, "extraction_enabled": null})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": {"code": "invalid_input"}}));
+
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.bank.configure",
+        Some(ADMIN_TOKEN),
+        r#"{"request_key":"k-missing","bank_id":"bank_missing"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, json!({"error": {"code": "not_found"}}));
+    assert_eq!(version(&mut watcher).await, after_cfg);
+
+    // Archive -> 200, then configure -> 409 bank_archived, missing bank -> 404 not_found.
+    let (status, archived) = send(
+        &app,
+        "/v1/manage/memory.bank.archive",
+        Some(ADMIN_TOKEN),
+        &json!({"request_key": "k-arch", "bank_id": bank_id}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        archived,
+        json!({"bank_id": bank_id, "state": "archived", "replayed": false})
+    );
+    let after_arch = version(&mut watcher).await;
+
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.bank.configure",
+        Some(ADMIN_TOKEN),
+        &json!({"request_key": "k-cfg-after", "bank_id": bank_id, "extraction_enabled": true})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body, json!({"error": {"code": "bank_archived"}}));
+
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.bank.archive",
+        Some(ADMIN_TOKEN),
+        r#"{"request_key":"k-arch-missing","bank_id":"bank_missing"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, json!({"error": {"code": "not_found"}}));
+    assert_eq!(version(&mut watcher).await, after_arch);
+
+    // Capacity exceeded -> 409 memory_capacity_exceeded with exact registered details.
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE i(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM i WHERE x<99)
+         INSERT INTO memory_banks(bank_id,namespace,repo_id,bank_label,data_use,bank_epoch_id,
+           state,created_at_ms,updated_at_ms)
+         SELECT 'hb'||x,'ns'||(x%2),'r','l'||x,'development','he'||x,'active',0,0 FROM i",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let after_fill = version(&mut watcher).await;
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.bank.create",
+        Some(ADMIN_TOKEN),
+        r#"{"request_key":"k-over","repo_id":"repo","bank_label":"over","data_use":"development"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({
+            "error": {
+                "code": "memory_capacity_exceeded",
+                "details": {
+                    "limit_name": "bank_count",
+                    "used": 100,
+                    "limit": 100,
+                    "delta": 1,
+                }
+            }
+        })
+    );
+    assert_eq!(version(&mut watcher).await, after_fill);
 }
