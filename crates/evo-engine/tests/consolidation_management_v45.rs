@@ -154,6 +154,7 @@ fn seeded_job(ctx: &Context, key: &str, state: ManagementJobState) -> Management
         generation: u64::from(running),
         diagnostics: Vec::new(),
         created_at: now().unwrap(),
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,

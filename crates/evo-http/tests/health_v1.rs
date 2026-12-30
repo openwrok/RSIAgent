@@ -835,19 +835,32 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
     let mut wired_plane = 0;
     for op in names {
         let uri = format!("/v1/manage/{}", op.name);
-        let (status, answer) = send(&app, "POST", &uri, ADMIN_TOKEN, "{}").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", op.name);
-        let code = if op.plane == Plane::Dispatch {
-            wired_plane += 1;
-            // A wired command refuses the empty body at its own parser.
-            match op.name {
-                "budget.root.amend" | "service.routing.bind" => "invalid_input",
-                _ => "management_operation_not_wired",
-            }
-        } else {
-            "management_operation_plane_mismatch"
+        let req_body = match op.name {
+            "view.skills.list" => r#"{"profile_id":"default"}"#,
+            "view.skills.search" => r#"{"profile_id":"default","query":"skill"}"#,
+            _ => "{}",
         };
-        assert_eq!(answer, json!({"error": {"code": code}}), "{}", op.name);
+        let (status, answer) = send(&app, "POST", &uri, ADMIN_TOKEN, req_body).await;
+        if op.plane == Plane::Dispatch && evo_engine::dispatch::is_view_wired(op.name) {
+            wired_plane += 1;
+            assert_eq!(status, StatusCode::OK, "{}: {answer}", op.name);
+            assert!(answer["items"].is_array(), "{}: {answer}", op.name);
+            assert!(answer["next_cursor"].is_null(), "{}: {answer}", op.name);
+            assert!(answer["as_of_ms"].is_i64(), "{}: {answer}", op.name);
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", op.name);
+            let code = if op.plane == Plane::Dispatch {
+                wired_plane += 1;
+                // A wired command refuses the empty body at its own parser.
+                match op.name {
+                    "budget.root.amend" | "service.routing.bind" => "invalid_input",
+                    _ => "management_operation_not_wired",
+                }
+            } else {
+                "management_operation_plane_mismatch"
+            };
+            assert_eq!(answer, json!({"error": {"code": code}}), "{}", op.name);
+        }
         if op.name.starts_with("view.") {
             for token in [AGENT_TOKEN, HOST_TOKEN] {
                 let (status, answer) = send(&app, "POST", &uri, token, "{}").await;
