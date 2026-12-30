@@ -37,6 +37,17 @@ use std::{
 };
 use tower_http::limit::RequestBodyLimitLayer;
 
+mod identities;
+pub use identities::{
+    AuthCredential, AuthRole, GATEWAY_HOST_ACTOR, IDENTITIES_SCHEMA_V1, IdentitiesDocument,
+    IdentityEntryRole, IdentityEntrySpec, IdentityError, IdentityErrorClass, IdentityIngress,
+    MAX_AGENTS, MAX_HOSTS, MAX_IDENTITIES_FILE_BYTES, MAX_OBSERVERS, MAX_TOKEN_BYTES,
+    MAX_TOKEN_FILE_BYTES, MIN_TOKEN_BYTES, RESERVED_ACTORS, SERVICE_ADMIN_ACTOR, ServeAuthEnv,
+    current_effective_uid, is_valid_host_class, load_serve_auth_registry,
+    load_serve_auth_registry_with_euid, parse_identities_document, parse_token_file_bytes,
+    validate_admin_token_sha256, validate_token_str,
+};
+
 pub const DEFAULT_BIND: &str = "127.0.0.1:7788";
 pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 pub const GUARANTEE_TIER: &str = "default_local_single_tenant";
@@ -81,7 +92,10 @@ pub fn typed_route_tool_source() -> evo_core::Result<evo_core::contract::ToolSou
 pub struct AuthIdentity {
     namespace: String,
     actor: String,
-    role: Role,
+    kernel_actor: String,
+    role: AuthRole,
+    host_class: Option<String>,
+    ingress: Option<String>,
 }
 
 impl AuthIdentity {
@@ -90,12 +104,91 @@ impl AuthIdentity {
         Ok(Self {
             namespace: context.namespace().into(),
             actor: context.actor().into(),
-            role: context.role(),
+            kernel_actor: context.actor().into(),
+            role: AuthRole::Core(context.role()),
+            host_class: None,
+            ingress: None,
         })
     }
 
+    /// Creates an HTTP-layer Observer identity that never maps to an `evo_core::Role`.
+    pub fn observer(namespace: &str, actor: &str) -> evo_core::Result<Self> {
+        identifier(namespace)?;
+        identifier(actor)?;
+        Ok(Self {
+            namespace: namespace.into(),
+            actor: actor.into(),
+            kernel_actor: actor.into(),
+            role: AuthRole::Observer,
+            host_class: None,
+            ingress: None,
+        })
+    }
+
+    pub(crate) fn from_agent_entry(
+        namespace: &str,
+        actor: &str,
+        host_class: String,
+        ingress: String,
+    ) -> evo_core::Result<Self> {
+        let context = Context::new(namespace, actor, Role::Agent)?;
+        Ok(Self {
+            namespace: context.namespace().into(),
+            actor: context.actor().into(),
+            kernel_actor: context.actor().into(),
+            role: AuthRole::Core(Role::Agent),
+            host_class: Some(host_class),
+            ingress: Some(ingress),
+        })
+    }
+
+    /// Creates a Host identity from `rsia.identities.v1` whose kernel `Context`
+    /// always maps to `reference-host-gateway` (plan2:AM-42).
+    pub(crate) fn from_host_entry(
+        namespace: &str,
+        actor: &str,
+        host_class: String,
+    ) -> evo_core::Result<Self> {
+        identifier(namespace)?;
+        identifier(actor)?;
+        let context = Context::new(namespace, GATEWAY_HOST_ACTOR, Role::Host)?;
+        Ok(Self {
+            namespace: context.namespace().into(),
+            actor: actor.into(),
+            kernel_actor: context.actor().into(),
+            role: AuthRole::Core(Role::Host),
+            host_class: Some(host_class),
+            ingress: None,
+        })
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+
+    pub fn kernel_actor(&self) -> &str {
+        &self.kernel_actor
+    }
+
+    pub fn role(&self) -> AuthRole {
+        self.role
+    }
+
+    pub fn host_class(&self) -> Option<&str> {
+        self.host_class.as_deref()
+    }
+
+    pub fn ingress(&self) -> Option<&str> {
+        self.ingress.as_deref()
+    }
+
     fn context(&self) -> evo_core::Result<Context> {
-        Context::new(&self.namespace, &self.actor, self.role)
+        let role = self.role.core_role().ok_or(Error::Forbidden)?;
+        Context::new(&self.namespace, &self.kernel_actor, role)
     }
 }
 
@@ -106,14 +199,21 @@ pub struct AuthRegistry {
 
 impl AuthRegistry {
     pub fn from_plaintext(entries: Vec<(String, AuthIdentity)>) -> evo_core::Result<Self> {
+        let credentials = entries
+            .into_iter()
+            .map(|(token, identity)| (AuthCredential::Plaintext(token), identity))
+            .collect();
+        Self::from_credentials(credentials)
+    }
+
+    /// Builds a registry accepting both plaintext tokens and pre-hashed SHA-256
+    /// hex digests with the same deduplication and conflict rules (plan2:AM-22).
+    pub fn from_credentials(
+        entries: Vec<(AuthCredential, AuthIdentity)>,
+    ) -> evo_core::Result<Self> {
         let mut identities = BTreeMap::new();
-        for (token, identity) in entries {
-            if token.len() < 16 || token.len() > 4096 || token.contains(['\0', '\n', '\r']) {
-                return Err(Error::Invalid(
-                    "auth token must be 16..=4096 bytes without control separators".into(),
-                ));
-            }
-            let digest = hash(token.as_bytes());
+        for (credential, identity) in entries {
+            let digest = credential.into_digest()?;
             if identities.insert(digest, identity).is_some() {
                 return Err(Error::Conflict("duplicate auth token".into()));
             }
@@ -130,12 +230,15 @@ impl AuthRegistry {
     pub fn management_contexts(&self) -> evo_core::Result<Vec<Context>> {
         self.identities
             .values()
-            .filter(|identity| matches!(identity.role, Role::Admin | Role::Evaluator))
+            .filter(|identity| identity.role.is_management())
             .map(AuthIdentity::context)
             .collect()
     }
 
-    fn authenticate(&self, headers: &HeaderMap) -> std::result::Result<Context, HttpError> {
+    fn authenticate_identity(
+        &self,
+        headers: &HeaderMap,
+    ) -> std::result::Result<&AuthIdentity, HttpError> {
         if !self.is_configured() {
             return Err(HttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -151,10 +254,13 @@ impl AuthRegistry {
             .strip_prefix("Bearer ")
             .filter(|token| !token.is_empty())
             .ok_or_else(|| HttpError::new(StatusCode::UNAUTHORIZED, "bearer_token_required"))?;
-        let identity = self
-            .identities
+        self.identities
             .get(&hash(token.as_bytes()))
-            .ok_or_else(|| HttpError::new(StatusCode::UNAUTHORIZED, "invalid_bearer_token"))?;
+            .ok_or_else(|| HttpError::new(StatusCode::UNAUTHORIZED, "invalid_bearer_token"))
+    }
+
+    fn authenticate(&self, headers: &HeaderMap) -> std::result::Result<Context, HttpError> {
+        let identity = self.authenticate_identity(headers)?;
         identity.context().map_err(HttpError::from)
     }
 }
@@ -230,7 +336,7 @@ pub struct HealthResponseV2 {
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthCaller {
     pub actor: String,
-    pub role: Role,
+    pub role: AuthRole,
     pub host_class: Option<String>,
     pub ingress: Option<String>,
 }
@@ -417,7 +523,7 @@ async fn v1_health(
     body: Bytes,
 ) -> std::result::Result<Json<HealthResponseV1>, HttpError> {
     let caller = health_caller(&state, &headers, &body)?;
-    Ok(Json(health_v1(&state, &caller).await?))
+    Ok(Json(health_v1(&state, caller.namespace()).await?))
 }
 
 async fn v2_health(
@@ -426,7 +532,7 @@ async fn v2_health(
     body: Bytes,
 ) -> std::result::Result<Json<HealthResponseV2>, HttpError> {
     let caller = health_caller(&state, &headers, &body)?;
-    let v1 = health_v1(&state, &caller).await?;
+    let v1 = health_v1(&state, caller.namespace()).await?;
     Ok(Json(HealthResponseV2 {
         version: v1.version,
         git_sha: v1.git_sha,
@@ -439,8 +545,8 @@ async fn v2_health(
         caller: Some(HealthCaller {
             actor: caller.actor().to_string(),
             role: caller.role(),
-            host_class: None,
-            ingress: None,
+            host_class: caller.host_class().map(str::to_owned),
+            ingress: caller.ingress().map(str::to_owned),
         }),
         credential_isolation: "attribution_only".to_string(),
         self_approval_prevented: false,
@@ -454,20 +560,22 @@ async fn v2_health(
 }
 
 /// The `health.read` gate shared by both health routes (plan2:A0A-08).
-fn health_caller(
-    state: &HttpState,
+fn health_caller<'a>(
+    state: &'a HttpState,
     headers: &HeaderMap,
     body: &Bytes,
-) -> std::result::Result<Context, HttpError> {
-    let caller = state.auth.authenticate(headers)?;
-    caller.require(&[Role::Agent, Role::Host, Role::Admin, Role::Evaluator])?;
+) -> std::result::Result<&'a AuthIdentity, HttpError> {
+    let caller = state.auth.authenticate_identity(headers)?;
+    if !caller.role().can_read_health() {
+        return Err(HttpError::new(StatusCode::FORBIDDEN, "forbidden"));
+    }
     require_empty_body(headers, body)?;
     Ok(caller)
 }
 
 async fn health_v1(
     state: &HttpState,
-    caller: &Context,
+    namespace: &str,
 ) -> std::result::Result<HealthResponseV1, HttpError> {
     let mut capabilities = BTreeSet::from([
         "host_surface_v3".to_string(),
@@ -480,7 +588,7 @@ async fn health_v1(
     if state
         .service
         .store()
-        .probe_compose_enabled_readonly(caller.namespace())
+        .probe_compose_enabled_readonly(namespace)
         .await?
     {
         capabilities.insert("probe_compose".to_string());
