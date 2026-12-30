@@ -183,6 +183,19 @@ async fn source_selection_grant_enforces_http_status_codes_watermark_and_zero_wr
     let extra_raw: Value =
         serde_json::from_str(group["rejected_at_entry"][0]["raw_utf8"].as_str().unwrap()).unwrap();
 
+    // Storage seeds a level-0 watermark row on first write (plan2:D-119);
+    // remove it explicitly so step 2 verifies missing watermark rows fail closed with 409.
+    {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let mut conn = sqlx::ConnectOptions::connect(&options).await.unwrap();
+        sqlx::query("DELETE FROM revoke_watermark WHERE namespace = ?")
+            .bind(NS)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::Connection::close(conn).await.unwrap();
+    }
+
     let (mut watcher, before_v) = watch(&path).await;
 
     // 1. Non-Admin -> 403 forbidden.
