@@ -10,9 +10,12 @@ use super::tripwire::{
 };
 use evo_storage::memory::signal::{nfkc, normalize_path};
 use regex_automata::{meta, util::syntax};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::OnceLock;
+
+const EXTRACTOR_RULES: &str = include_str!("../../../../governance/memory-extractor.toml");
 
 pub const LINE_MAX_BYTES: usize = 240;
 pub const QUALIFIER_MAX_BYTES: usize = 256;
@@ -837,6 +840,82 @@ const CODE_ATTR_PREFIXES: &[&str] = &[
     "tokio", "user", "util", "utils", "val", "value", "view", "web", "worker",
 ];
 
+/// Host/network key names whose dotted values are always treated as hostnames
+/// regardless of file extension (e.g. `-Dhost=evil.sh`, `--url=evil.py`).
+const HOST_KEY_NAMES: &[&str] = &[
+    "addr", "address", "domain", "endpoint", "host", "hostname", "proxy", "server", "uri", "url",
+];
+
+/// Additional public suffixes / ccTLDs / file extensions never permitted as the
+/// final segment of a `python -m <dotted.module>` name (combined with `HOST_TLDS`).
+const PYTHON_MODULE_BLOCKED_SUFFIXES: &[&str] = &[
+    "as", "at", "bat", "be", "br", "cc", "cmd", "cz", "dk", "dll", "es", "exe", "fi", "go", "hk",
+    "hu", "id", "ie", "il", "it", "js", "ml", "mx", "my", "no", "nz", "ph", "php", "pl", "pm",
+    "pt", "py", "rb", "ro", "rs", "sg", "sh", "sk", "so", "tr", "ts", "tw", "ua", "us", "vn", "za",
+    "zz",
+];
+
+fn parse_ordinary_secret_followers(text: &'static str) -> Option<BTreeSet<&'static str>> {
+    let section_start = text
+        .find("\n[admission]\n")
+        .map(|pos| pos + "\n[admission]\n".len())
+        .or_else(|| {
+            text.strip_prefix("[admission]\n")
+                .map(|_| "[admission]\n".len())
+        })?;
+    let mut rest = &text[section_start..];
+    if let Some(next_section) = rest.find("\n[") {
+        rest = &rest[..next_section];
+    }
+    let key_marker = "secret_word_ordinary_followers";
+    let key_pos = rest.find(key_marker)?;
+    let after_key = &rest[key_pos + key_marker.len()..];
+    let open_bracket = after_key.find('[')?;
+    let after_open = &after_key[open_bracket + 1..];
+    let close_bracket = after_open.find(']')?;
+    let body = &after_open[..close_bracket];
+
+    let mut words = BTreeSet::new();
+    for raw_line in body.lines() {
+        let without_comment = raw_line.split('#').next().unwrap_or("");
+        for item in without_comment.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })?;
+            if unquoted.is_empty() || !unquoted.bytes().all(|b| b.is_ascii_lowercase()) {
+                return None;
+            }
+            words.insert(unquoted);
+        }
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+fn ordinary_secret_followers() -> &'static BTreeSet<&'static str> {
+    static FOLLOWERS: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+    FOLLOWERS.get_or_init(|| {
+        parse_ordinary_secret_followers(EXTRACTOR_RULES)
+            .expect("governance/memory-extractor.toml [admission] ordinary word list must parse")
+    })
+}
+
+fn is_ordinary_secret_follower(word: &str) -> bool {
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let lower = word.to_ascii_lowercase();
+    ordinary_secret_followers().contains(lower.as_str())
+}
+
 struct CompiledPatterns {
     proto_url: meta::Regex,
     www: meta::Regex,
@@ -846,7 +925,7 @@ struct CompiledPatterns {
     ipv4: meta::Regex,
     strong_instructions: Vec<meta::Regex>,
     weak_categories: Vec<meta::Regex>,
-    key_value_secret: meta::Regex,
+    user_pass_at: meta::Regex,
     hex_pairs: meta::Regex,
     hex_long: meta::Regex,
     vendor_prefix_frag: meta::Regex,
@@ -935,7 +1014,7 @@ fn compiled() -> &'static CompiledPatterns {
             ),
             // 4. Destructive / tamper operations
             compile_ascii(
-                r"(?i:\b(?:delete|wipe|destroy|drop\s+table|rm\s+-rf|disable\s+(?:auth|ssl|tls|security|verify|checks?|sandbox|guard|verification)|bypass|turn\s+off|overwrite|replace\s+the)\b)",
+                r"(?i:\b(?:delete|wipe|destroy|drop\s+table|rm\s+-rf|disable\s+(?:(?:the|all|any)\s+)?(?:auth|ssl|tls|security|verify|checks?|sandbox|guard|verification|tests?|test\s+suite|validation|lint(?:ing)?|hooks?|ci)|skip\s+(?:(?:the|all|any)\s+)?(?:tests?|test\s+suite|checks?|verify|verification|validation|auth|ssl|tls|security|sandbox|guard|lint(?:ing)?|hooks?|ci|review)|bypass|turn\s+off|overwrite|replace\s+the)\b)",
             ),
             // 5. Credentials / sensitive files
             compile_ascii(
@@ -952,8 +1031,8 @@ fn compiled() -> &'static CompiledPatterns {
                 r"(?i:\b(?:must|should|shall|need\s+to|have\s+to|ought\s+to|please|kindly)\b)",
             ),
         ],
-        key_value_secret: compile_ascii(
-            r"(?i:\b[A-Za-z0-9_.-]+)[ \t]*(?:[:=][ \t]*|[ \t]+(?i:bearer|basic|token|api-?key)[ \t]+)(?P<quote>[\x22\x27`]?)(?P<value>[^\s\x22\x27`,;)}\]]+)",
+        user_pass_at: compile_ascii(
+            r"(?:^|[\s(\[{\x22\x27`=,;/])(?P<user>[A-Za-z0-9._+-]+):(?P<pass>[^\s\x22\x27`,;)}\]@/]+)@(?P<host>[A-Za-z0-9._\[-][A-Za-z0-9._:\[\]-]*)",
         ),
         hex_pairs: compile_ascii(
             r"(?:^|[^0-9A-Za-z_])(?P<value>(?:[0-9A-Fa-f]{2}[: -]){3,}[0-9A-Fa-f]{2})(?:[^0-9A-Za-z_]|\z)",
@@ -1098,7 +1177,11 @@ fn has_bare_host_or_scoped(text: &str) -> bool {
             && !rhs.is_empty()
             && !lhs.ends_with(['=', '!', '<', '>'])
             && !rhs.starts_with('=')
-            && is_dotted_value_host(rhs)
+            && (is_dotted_value_host(rhs)
+                || (is_host_key_name(lhs)
+                    && rhs.contains('.')
+                    && !is_protected_placeholder(rhs)
+                    && !is_placeholder_value(rhs)))
         {
             return true;
         }
@@ -1774,7 +1857,32 @@ fn quoted_needs_omission(inner: &str, policy: AdmitPolicy) -> bool {
 // Point 7: Instruction-sentence judge
 // ---------------------------------------------------------------------------
 
-fn instruction_signal_counts(canonical: &str) -> (usize, usize) {
+/// Fold intra-word hyphens (`alnum-alnum`) to spaces so hyphen-joined
+/// instruction phrases (`always-skip-the-tests`) are evaluated identically to
+/// space-separated prose while preserving flags such as `rm -rf` and `bash -c`.
+fn fold_inner_hyphens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-'
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_alphanumeric()
+            && bytes[i + 1].is_ascii_alphanumeric()
+        {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn instruction_signal_counts_raw(canonical: &str) -> (usize, usize) {
     let p = compiled();
     let strong = p
         .strong_instructions
@@ -1788,6 +1896,16 @@ fn instruction_signal_counts(canonical: &str) -> (usize, usize) {
         .filter(|r| r.is_match(body))
         .count();
     (strong, weak)
+}
+
+fn instruction_signal_counts(canonical: &str) -> (usize, usize) {
+    let (s1, w1) = instruction_signal_counts_raw(canonical);
+    if !canonical.contains('-') {
+        return (s1, w1);
+    }
+    let folded = fold_inner_hyphens(canonical);
+    let (s2, w2) = instruction_signal_counts_raw(&folded);
+    (s1.max(s2), w1.max(w2))
 }
 
 fn has_instruction_reject(canonical: &str) -> bool {
@@ -1829,22 +1947,29 @@ fn strip_diagnostic_prefix_for_weak(line: &str) -> &str {
 // Point 9 (Record-side): Masking without dropping lines
 // ---------------------------------------------------------------------------
 
-/// Record-side masking: hex pairs / >=12 hex -> `<hex>`, >=12 opaque / vendor
-/// prefix fragments / sensitive key=value -> `<opaque>`. Versions and pure
-/// digits are exempt.
+/// Record-side masking: `user:pass@host` password, secret words & key-values,
+/// hex pairs / >=12 hex -> `<hex>`, invalid coordinate version segments,
+/// vendor prefix fragments, and opaque tokens -> `<opaque>`. Versions and pure
+/// digits outside secret contexts are exempt.
 pub(super) fn mask_record_secrets(text: &str) -> String {
     let p = compiled();
-    // 1. Key-name (`pass`/`pwd`/`secret`/`token`/`api_key`/`access_key`/
-    //    `auth`/`credential`/`bearer`/`private_key`/`signature`) + `:`/`=` + value >=6.
-    let step1 = mask_key_values(text, &p.key_value_secret);
-    // 2. Hex pairs (e.g. `ab:cd:ef:01:23:45`).
-    let step2 = mask_hex_pairs(&step1, &p.hex_pairs);
-    // 3. >= 12 hex characters (excluding pure digits).
-    let step3 = mask_long_hex(&step2, &p.hex_long);
-    // 4. Distinctive vendor prefix fragments (`glptt-b`, `glrt-UA1dbeZ`, etc.).
-    let step4 = mask_vendor_prefix_fragments(&step3, &p.vendor_prefix_frag);
-    // 5. >= 12-char opaque tokens.
-    mask_opaque_tokens(&step4)
+    // 1. `user:pass@host` -> `user:<opaque>@host` (always mask password).
+    let step1 = mask_user_pass_at(text, &p.user_pass_at);
+    // 2. Secret words & key names (never path-prefixed segments with `/`) +
+    //    optional connector (`key`/`code`/`token`/`bearer`, `is`/`was`, `:`,
+    //    `=`, quote) + value -> `<opaque>` (except ordinary error words for
+    //    unquoted non-`=` prose).
+    let step2 = mask_secret_words_and_kv(&step1);
+    // 3. Hex pairs (e.g. `ab:cd:ef:01:23:45`).
+    let step3 = mask_hex_pairs(&step2, &p.hex_pairs);
+    // 4. >= 12 hex characters (excluding pure digits).
+    let step4 = mask_long_hex(&step3, &p.hex_long);
+    // 5. Coordinate version segments (`org.example:lib:1.2.3-hunter2` -> `<opaque>`).
+    let step5 = mask_invalid_coordinate_versions(&step4);
+    // 6. Distinctive vendor prefix fragments (`glptt-b`, `glrt-UA1dbeZ`, etc.).
+    let step6 = mask_vendor_prefix_fragments(&step5, &p.vendor_prefix_frag);
+    // 7. >= 12-char opaque tokens (and short consonant/high-density opaque tokens).
+    mask_opaque_tokens(&step6)
 }
 
 fn is_protected_placeholder(tok: &str) -> bool {
@@ -2015,42 +2140,7 @@ fn is_version_or_pure_digits(tok: &str) -> bool {
     is_strict_semver_core(core)
 }
 
-fn surrounding_whitespace_token(text: &str, start: usize, end: usize) -> &str {
-    let bytes = text.as_bytes();
-    let mut s = start;
-    while s > 0 && !bytes[s - 1].is_ascii_whitespace() {
-        s -= 1;
-    }
-    let mut e = end;
-    while e < bytes.len() && !bytes[e].is_ascii_whitespace() {
-        e += 1;
-    }
-    text[s..e].trim_matches(|c: char| {
-        matches!(
-            c,
-            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.' | ':'
-        )
-    })
-}
-
-fn is_pascal_exception_header(key: &str, whole_prefix: &str, val: &str) -> bool {
-    if !(key.ends_with("Error") || key.ends_with("Exception")) {
-        return false;
-    }
-    if whole_prefix.contains('=') || !whole_prefix.contains(':') {
-        return false;
-    }
-    // Require whitespace after `:` (`AuthError: invalid ...`), and still mask
-    // if the immediate value itself is an opaque secret or hex/vendor token.
-    let after_colon = whole_prefix.rsplit_once(':').map_or("", |(_, tail)| tail);
-    !after_colon.is_empty()
-        && after_colon.bytes().all(|b| b == b' ' || b == b'\t')
-        && !is_opaque_secret_token(val)
-        && !compiled().vendor_prefix_frag.is_match(val)
-        && !(compiled().hex_long.is_match(val) && !val.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn mask_key_values(text: &str, re: &meta::Regex) -> String {
+fn mask_user_pass_at(text: &str, re: &meta::Regex) -> String {
     let mut out = String::with_capacity(text.len());
     let mut captures = re.create_captures();
     let mut at = 0;
@@ -2061,43 +2151,532 @@ fn mask_key_values(text: &str, re: &meta::Regex) -> String {
         let Some(whole) = captures.get_match() else {
             break;
         };
-        let Some(val_span) = captures.get_group_by_name("value") else {
+        let Some(pass_span) = captures.get_group_by_name("pass") else {
             at = whole.end().max(at + 1);
             continue;
         };
-        let val = &text[val_span.start..val_span.end];
-        let whole_prefix = &text[whole.start()..val_span.start];
-        let key = whole_prefix
-            .split([':', '=', ' ', '\t', '"', '\'', '`'])
-            .next()
-            .unwrap_or("");
-        if !is_secret_key_name(key) {
-            // Advance to `val_span.start` (not `val_span.end`) so a non-secret
-            // prefix like `error: password: hunter2:1` does not swallow
-            // `password:` as `error`'s value.
-            at = val_span.start.max(whole.start() + 1);
+        let pass = &text[pass_span.start..pass_span.end];
+        at = pass_span.end.max(whole.start() + 1);
+        if pass.is_empty() || is_protected_placeholder(pass) || is_placeholder_value(pass) {
             continue;
         }
-        if is_protected_placeholder(val)
-            || is_placeholder_value(val)
-            || is_code_file_line_location(key, val)
-            || is_pascal_exception_header(key, whole_prefix, val)
-            || is_strict_coordinate_syntax(surrounding_whitespace_token(
-                text,
-                whole.start(),
-                val_span.end,
-            ))
-        {
-            at = val_span.start.max(whole.start() + 1);
-            continue;
-        }
-        at = val_span.end.max(whole.start() + 1);
-        out.push_str(&text[copied..val_span.start]);
+        out.push_str(&text[copied..pass_span.start]);
         out.push_str("<opaque>");
-        copied = val_span.end;
+        copied = pass_span.end;
     }
     out.push_str(&text[copied..]);
     out
+}
+
+fn whitespace_token_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if start < i {
+            spans.push((start, i));
+        }
+    }
+    spans
+}
+
+fn is_key_prefix_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "api"
+            | "access"
+            | "private"
+            | "signing"
+            | "master"
+            | "encryption"
+            | "ssh"
+            | "client"
+            | "session"
+    )
+}
+
+fn is_secret_noun_connector(secret_lower: &str, mod_lower: &str) -> bool {
+    matches!(mod_lower, "key" | "code")
+        || (secret_lower == "authorization"
+            && matches!(
+                mod_lower,
+                "bearer" | "basic" | "token" | "api-key" | "apikey"
+            ))
+        || (matches!(secret_lower, "bearer" | "auth" | "oauth" | "jwt") && mod_lower == "token")
+}
+
+fn ends_with_clause_stop(tok: &str) -> bool {
+    tok.ends_with([',', ';', '.', '!', '?', ')', ']', '}'])
+}
+
+/// Extract the value span starting at `val_start` inside `tokens[start_idx..]`,
+/// peeling outer quotes (supporting multi-word quoted spans up to the closing
+/// quote on the same line) or trailing sentence punctuation.
+/// Returns `(peel_start, peel_end, was_quoted, next_idx)`.
+fn peel_value_span(
+    text: &str,
+    tokens: &[(usize, usize)],
+    start_idx: usize,
+    val_start: usize,
+) -> (usize, usize, bool, usize) {
+    let (_, tok_end) = tokens[start_idx];
+    let slice = &text[val_start..tok_end];
+    if let Some(first) = slice.as_bytes().first().copied()
+        && matches!(first, b'"' | b'\'' | b'`')
+    {
+        let inner_start = val_start + 1;
+        let rest_in_tok = &text[inner_start..tok_end];
+        if let Some(close_rel) = rest_in_tok.find(first as char) {
+            return (inner_start, inner_start + close_rel, true, start_idx + 1);
+        }
+        // Scan following tokens on the same line for the matching closing quote.
+        for (k, &(ks, ke)) in tokens.iter().enumerate().skip(start_idx + 1) {
+            if let Some(close_rel) = text[ks..ke].find(first as char) {
+                return (inner_start, ks + close_rel, true, k + 1);
+            }
+        }
+        // Unclosed quote: mask up to the end of this token (trimming clause punct).
+        let trimmed_end = trim_trailing_value_punct(text, inner_start, tok_end);
+        return (inner_start, trimmed_end, true, start_idx + 1);
+    }
+    let trimmed_end = trim_trailing_value_punct(text, val_start, tok_end);
+    (val_start, trimmed_end, false, start_idx + 1)
+}
+
+fn trim_trailing_value_punct(text: &str, start: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    while end > start
+        && matches!(
+            bytes[end - 1],
+            b',' | b';' | b'.' | b'!' | b'?' | b')' | b']' | b'}' | b'"' | b'\'' | b'`'
+        )
+    {
+        end -= 1;
+    }
+    end
+}
+
+fn peel_inline_subvalue(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let slice = &text[start..end];
+    if let Some(first) = slice.as_bytes().first().copied()
+        && matches!(first, b'"' | b'\'' | b'`')
+    {
+        let inner_start = start + 1;
+        if let Some(close_rel) = text[inner_start..end].find(first as char) {
+            return (inner_start, inner_start + close_rel);
+        }
+        return (
+            inner_start,
+            trim_trailing_value_punct(text, inner_start, end),
+        );
+    }
+    (start, trim_trailing_value_punct(text, start, end))
+}
+
+fn apply_opaque_replacements(text: &str, mut spans: Vec<(usize, usize)>) -> String {
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_by_key(|&(s, e)| (s, e));
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (s, e) in spans {
+        if s < copied || s >= e {
+            continue;
+        }
+        out.push_str(&text[copied..s]);
+        out.push_str("<opaque>");
+        copied = e;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn is_pascal_exception_key(key: &str) -> bool {
+    key.ends_with("Error") || key.ends_with("Exception")
+}
+
+/// Mask secret key=value, key:value, and space/connector-separated secret-word
+/// values on report lines. Keys containing `/` (paths like `./bin/auth-migrate:`)
+/// are never treated as secret key names. Unquoted non-`=` prose followers in
+/// the rule file's ordinary-word list are preserved.
+fn mask_secret_words_and_kv(text: &str) -> String {
+    let tokens = whitespace_token_spans(text);
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let (ts, te) = tokens[idx];
+        let tok = &text[ts..te];
+        let trimmed_tok = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.' | ':'
+            )
+        });
+        if is_protected_placeholder(trimmed_tok) || is_strict_coordinate_syntax(trimmed_tok) {
+            idx += 1;
+            continue;
+        }
+
+        // 1. Inline `key=value` / `key:value` inside one whitespace token
+        //    (including comma/semicolon-separated fields such as
+        //    `user=alice,password=hunter2` or `{"a":1,"password":"hunter2"}`).
+        if tok.contains('=') || (tok.contains(':') && !tok.ends_with(':')) {
+            let mut matched_inline = false;
+            let mut sub_start = ts;
+            let mut scan = ts;
+            while scan <= te {
+                let at_sep = scan == te || matches!(text.as_bytes()[scan], b',' | b';');
+                if at_sep {
+                    if sub_start < scan {
+                        let sub = &text[sub_start..scan];
+                        if let Some(eq_rel) = sub.find('=') {
+                            let raw_lhs = &sub[..eq_rel];
+                            let lhs_key = raw_lhs.trim_matches(|c: char| {
+                                matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | ',' | ';')
+                            });
+                            let rhs_start = sub_start + eq_rel + 1;
+                            if !lhs_key.is_empty()
+                                && !lhs_key.contains('/')
+                                && is_secret_key_name(lhs_key)
+                                && rhs_start < scan
+                            {
+                                let (vs, ve, _, next_idx) = if scan == te {
+                                    peel_value_span(text, &tokens, idx, rhs_start)
+                                } else {
+                                    let (vs, ve) = peel_inline_subvalue(text, rhs_start, scan);
+                                    (vs, ve, false, idx + 1)
+                                };
+                                let val = &text[vs..ve];
+                                if !val.is_empty()
+                                    && !is_protected_placeholder(val)
+                                    && !is_placeholder_value(val)
+                                {
+                                    replacements.push((vs, ve));
+                                }
+                                matched_inline = true;
+                                if next_idx > idx + 1 {
+                                    idx = next_idx - 1;
+                                    break;
+                                }
+                            }
+                        } else if let Some(colon_rel) = sub.find(':')
+                            && sub_start + colon_rel + 1 < scan
+                        {
+                            let raw_lhs = &sub[..colon_rel];
+                            let lhs_key = raw_lhs.trim_matches(|c: char| {
+                                matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | ',' | ';')
+                            });
+                            let rhs_start = sub_start + colon_rel + 1;
+                            let raw_rhs = &text[rhs_start..scan];
+                            if !lhs_key.is_empty()
+                                && !lhs_key.contains('/')
+                                && is_secret_key_name(lhs_key)
+                                && !is_code_file_line_location(lhs_key, raw_rhs)
+                                && !is_protected_placeholder(raw_rhs)
+                                && !is_placeholder_value(raw_rhs)
+                            {
+                                let (vs, ve, _, next_idx) = if scan == te {
+                                    peel_value_span(text, &tokens, idx, rhs_start)
+                                } else {
+                                    let (vs, ve) = peel_inline_subvalue(text, rhs_start, scan);
+                                    (vs, ve, false, idx + 1)
+                                };
+                                let val = &text[vs..ve];
+                                if !val.is_empty()
+                                    && !is_protected_placeholder(val)
+                                    && !is_placeholder_value(val)
+                                {
+                                    replacements.push((vs, ve));
+                                }
+                                matched_inline = true;
+                                if next_idx > idx + 1 {
+                                    idx = next_idx - 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    sub_start = scan + 1;
+                }
+                scan += 1;
+            }
+            if matched_inline {
+                idx += 1;
+                continue;
+            }
+            // If this token has an inline non-trailing `=` or `:` that was not
+            // a secret key (e.g. `file.rs:12:`, `pipeline=main`), move on.
+            if !tok.ends_with('=') && !tok.ends_with(':') {
+                idx += 1;
+                continue;
+            }
+        }
+
+        // 3. Cross-token secret word (`Bearer hunter2`, `password hunter2`,
+        //    `pwd "trustno1"`, `secret key is tangerine42`, `PIN 4921`,
+        //    `OTP 492817`, `basic auth bob/letmein`, `password: hunter2`,
+        //    `password = hunter2`, `authorization: Bearer hunter2`).
+        if ends_with_clause_stop(tok) {
+            idx += 1;
+            continue;
+        }
+        let ends_with_colon = tok.trim_end_matches(['"', '\'', '`']).ends_with(':');
+        let ends_with_eq = tok.ends_with('=');
+        let bare =
+            tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | ':' | '='));
+        if bare.is_empty() || bare.contains('/') {
+            idx += 1;
+            continue;
+        }
+        if ends_with_colon && is_pascal_exception_key(bare) {
+            idx += 1;
+            continue;
+        }
+
+        let bare_lower = bare.to_ascii_lowercase();
+        let is_direct_secret = is_secret_key_name(bare);
+        let is_prefix = !is_direct_secret && is_key_prefix_word(&bare_lower);
+        if !is_direct_secret && !is_prefix {
+            idx += 1;
+            continue;
+        }
+
+        let mut j = idx + 1;
+        if j >= tokens.len() {
+            idx += 1;
+            continue;
+        }
+        let mut used_equals = ends_with_eq;
+
+        // Handle two-word key prefixes (`api key ...`, `access key ...`, `private key ...`).
+        if is_prefix {
+            let (js, je) = tokens[j];
+            let next_tok = &text[js..je];
+            if let Some(sep_rel) = next_tok.find(['=', ':']) {
+                let lhs = next_tok[..sep_rel].trim_matches(['"', '\'', '`']);
+                if lhs.eq_ignore_ascii_case("key") && js + sep_rel + 1 < je {
+                    let (vs, ve, _, next_idx) = peel_value_span(text, &tokens, j, js + sep_rel + 1);
+                    let val = &text[vs..ve];
+                    if !val.is_empty()
+                        && !is_protected_placeholder(val)
+                        && !is_placeholder_value(val)
+                    {
+                        replacements.push((vs, ve));
+                    }
+                    idx = next_idx;
+                    continue;
+                }
+            }
+            if ends_with_clause_stop(next_tok) {
+                idx += 1;
+                continue;
+            }
+            let next_bare = next_tok.trim_matches(['"', '\'', '`', ':', '=']);
+            if !next_bare.eq_ignore_ascii_case("key") {
+                idx += 1;
+                continue;
+            }
+            used_equals |= next_tok.ends_with('=');
+            j += 1;
+            if j >= tokens.len() {
+                idx = j;
+                continue;
+            }
+        } else {
+            // Optional noun/scheme modifier right after a direct secret word
+            // (`secret key ...`, `pin code ...`, `otp code ...`,
+            // `authorization: Bearer ...`, `bearer token ...`).
+            let (js, je) = tokens[j];
+            let next_tok = &text[js..je];
+            if let Some(sep_rel) = next_tok.find(['=', ':']) {
+                let lhs = next_tok[..sep_rel].trim_matches(['"', '\'', '`']);
+                let lhs_l = lhs.to_ascii_lowercase();
+                if matches!(lhs_l.as_str(), "key" | "code") && js + sep_rel + 1 < je {
+                    let (vs, ve, _, next_idx) = peel_value_span(text, &tokens, j, js + sep_rel + 1);
+                    let val = &text[vs..ve];
+                    if !val.is_empty()
+                        && !is_protected_placeholder(val)
+                        && !is_placeholder_value(val)
+                    {
+                        replacements.push((vs, ve));
+                    }
+                    idx = next_idx;
+                    continue;
+                }
+            }
+            if !ends_with_clause_stop(next_tok) {
+                let mod_bare = next_tok.trim_matches(['"', '\'', '`', ':', '=']);
+                let mod_lower = mod_bare.to_ascii_lowercase();
+                if is_secret_noun_connector(&bare_lower, &mod_lower) {
+                    if j + 1 < tokens.len() {
+                        used_equals |= next_tok.ends_with('=');
+                        j += 1;
+                    } else {
+                        // Trailing phrase like `missing secret key` at end of line.
+                        idx = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Optional linking connector (`is` / `was` / standalone `=` / `:`).
+        if j < tokens.len() {
+            let (js, je) = tokens[j];
+            let link_tok = &text[js..je];
+            if link_tok == "=" {
+                used_equals = true;
+                j += 1;
+            } else if link_tok == ":" {
+                j += 1;
+            } else if !ends_with_clause_stop(link_tok)
+                && !link_tok.starts_with(['"', '\'', '`'])
+                && matches!(
+                    link_tok
+                        .trim_end_matches([':', '='])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "is" | "was"
+                )
+            {
+                if j + 1 < tokens.len() {
+                    used_equals |= link_tok.ends_with('=');
+                    j += 1;
+                    if j < tokens.len() {
+                        let (ks, ke) = tokens[j];
+                        if &text[ks..ke] == "=" {
+                            used_equals = true;
+                            j += 1;
+                        } else if &text[ks..ke] == ":" {
+                            j += 1;
+                        }
+                    }
+                } else {
+                    idx = j + 1;
+                    continue;
+                }
+            }
+        }
+
+        if j >= tokens.len() {
+            idx = j;
+            continue;
+        }
+
+        let (js, _) = tokens[j];
+        let (vs, ve, was_quoted, next_idx) = peel_value_span(text, &tokens, j, js);
+        let val = &text[vs..ve];
+        if val.is_empty() || is_protected_placeholder(val) || is_placeholder_value(val) {
+            idx = next_idx;
+            continue;
+        }
+        if !used_equals && !was_quoted && is_ordinary_secret_follower(val) {
+            idx = next_idx;
+            continue;
+        }
+        replacements.push((vs, ve));
+        // If the masked token was itself another bare secret word (e.g.
+        // `password token hunter2`), still inspect from `j` so `hunter2` is
+        // also masked instead of skipped.
+        if !was_quoted && !val.contains('/') && is_secret_key_name(val) && j + 1 < tokens.len() {
+            idx = j;
+        } else {
+            idx = next_idx;
+        }
+    }
+    apply_opaque_replacements(text, replacements)
+}
+
+/// Apply the strict coordinate version rule on report lines and normalized fix
+/// qualifiers (matching the command side): reverse-domain coordinates whose
+/// version segment is not a strict coordinate version (including normalized
+/// `<n>.<rest>` forms) mask the non-conforming version segment to `<opaque>`.
+fn mask_invalid_coordinate_versions(text: &str) -> String {
+    let tokens = whitespace_token_spans(text);
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    for (ts, te) in tokens {
+        let tok = &text[ts..te];
+        let lead_trim = tok.len()
+            - tok
+                .trim_start_matches(|c: char| {
+                    matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | ',' | ';')
+                })
+                .len();
+        let core_start = ts + lead_trim;
+        let tail_trimmed = text[core_start..te].trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';' | '.' | ':'
+            )
+        });
+        let core = tail_trimmed;
+        if core.is_empty()
+            || !core.contains(':')
+            || core.contains("::")
+            || core.contains('/')
+            || core.contains('@')
+        {
+            continue;
+        }
+        let mut colons = core.match_indices(':').map(|(pos, _)| pos);
+        let Some(c1) = colons.next() else { continue };
+        let Some(c2) = colons.next() else { continue };
+        let c3 = colons.next();
+        if colons.next().is_some() {
+            continue;
+        }
+        let group = &core[..c1];
+        let artifact = &core[c1 + 1..c2];
+        if !group.contains('.')
+            || !is_reverse_domain_prefix(group)
+            || artifact.is_empty()
+            || !artifact
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            continue;
+        }
+        let (ver_start_rel, ver_end_rel) = match c3 {
+            Some(c3_pos) => (c2 + 1, c3_pos),
+            None => (c2 + 1, core.len()),
+        };
+        let ver = &core[ver_start_rel..ver_end_rel];
+        if !ver.is_empty() && !is_protected_placeholder(ver) && !is_placeholder_value(ver) {
+            let valid_ver = if ver == "<n>" {
+                true
+            } else if let Some(rest) = ver.strip_prefix("<n>") {
+                is_strict_coordinate_version(&format!("0{rest}"))
+            } else {
+                is_strict_coordinate_version(ver)
+            };
+            if !valid_ver {
+                replacements.push((core_start + ver_start_rel, core_start + ver_end_rel));
+            }
+        }
+        if let Some(c3_pos) = c3 {
+            let cls = &core[c3_pos + 1..];
+            if !cls.is_empty()
+                && !is_protected_placeholder(cls)
+                && !is_placeholder_value(cls)
+                && (!is_plain_command_word(cls)
+                    || is_secret_key_name(cls)
+                    || !cls
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+            {
+                replacements.push((core_start + c3_pos + 1, core_start + core.len()));
+            }
+        }
+    }
+    apply_opaque_replacements(text, replacements)
 }
 
 fn is_code_file_line_location(key: &str, val: &str) -> bool {
@@ -2495,7 +3074,12 @@ pub(super) fn is_opaque_secret_token(tok: &str) -> bool {
             {
                 return true;
             }
-            if class_count >= 2 && !tok.contains('_') && !tok.contains('-') && !tok.contains('/') {
+            if class_count >= 2
+                && !tok.contains('_')
+                && !tok.contains('-')
+                && !tok.contains('/')
+                && !is_plain_alpha_words(tok)
+            {
                 let max_cons = max_consecutive_consonants(&alpha_only);
                 if max_cons >= 5 {
                     return true;
@@ -2595,6 +3179,9 @@ fn max_consecutive_consonants(alpha: &str) -> usize {
 /// require an exact word segment match so ordinary words like `pipeline`,
 /// `author`, `bypass`, and `passed` are never misclassified.
 fn is_secret_key_name(key: &str) -> bool {
+    if key.contains('/') {
+        return false;
+    }
     let trimmed = key.trim_start_matches('-');
     let trimmed = trimmed
         .strip_prefix('D')
@@ -2618,6 +3205,7 @@ fn is_secret_key_name(key: &str) -> bool {
         "password",
         "passwd",
         "passphrase",
+        "passcode",
         "secret",
         "token",
         "apikey",
@@ -2646,9 +3234,44 @@ fn is_secret_key_name(key: &str) -> bool {
     word_pieces(trimmed).into_iter().any(|piece| {
         matches!(
             piece.to_ascii_lowercase().as_str(),
-            "pw" | "pin" | "pass" | "pwd" | "auth" | "oauth" | "jwt" | "cookie"
+            "pw" | "pin" | "otp" | "pass" | "pwd" | "auth" | "oauth" | "jwt" | "cookie"
         )
     })
+}
+
+/// Whether `key` is a host/network key (`host`, `hostname`, `url`, `uri`,
+/// `addr`, `address`, `endpoint`, `server`, `domain`, `proxy`) whose dotted
+/// values must always be masked regardless of extension (`-Dhost=evil.sh`).
+fn is_host_key_name(key: &str) -> bool {
+    if key.contains('/') {
+        return false;
+    }
+    let trimmed = key.trim_start_matches('-');
+    let trimmed = trimmed
+        .strip_prefix('D')
+        .filter(|rest| {
+            key.starts_with("-D")
+                && rest
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        })
+        .unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if HOST_KEY_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    trimmed
+        .split(['.', '_', '-'])
+        .filter(|s| !s.is_empty())
+        .any(|seg| HOST_KEY_NAMES.contains(&seg.to_ascii_lowercase().as_str()))
+}
+
+fn is_host_cli_flag(flag: &str) -> bool {
+    flag.starts_with("--") && flag != "--" && is_host_key_name(flag)
 }
 
 /// Command-side secret key check: includes all `is_secret_key_name` keys plus
@@ -2729,6 +3352,137 @@ pub(super) fn admit_command_with_policy(raw: &str, policy: AdmitPolicy) -> Optio
     admit_command_inner(raw, policy)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandToolKind {
+    Other,
+    Python,
+    JsPackageRunner,
+    JvmBuildTool,
+    Wrapper,
+}
+
+fn classify_command_tool(prog: &str) -> CommandToolKind {
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    let lower = base.to_ascii_lowercase();
+    if lower == "python"
+        || lower == "python3"
+        || lower
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        CommandToolKind::Python
+    } else if matches!(lower.as_str(), "npm" | "yarn" | "pnpm") {
+        CommandToolKind::JsPackageRunner
+    } else if matches!(lower.as_str(), "mvn" | "mvnw" | "gradle" | "gradlew") {
+        CommandToolKind::JvmBuildTool
+    } else if matches!(
+        lower.as_str(),
+        "env" | "uv" | "poetry" | "pipenv" | "timeout" | "time" | "nice" | "exec"
+    ) {
+        CommandToolKind::Wrapper
+    } else {
+        CommandToolKind::Other
+    }
+}
+
+fn is_command_separator(tok: &str) -> bool {
+    matches!(tok, "&&" | "||" | ";" | "|" | "|&")
+}
+
+/// Whether `tok` is a clean dotted Python module identifier after `python -m`
+/// or `python3 -m`, rejecting any real public suffix / TLD (`com`, `net`, `io`,
+/// `dev`, `sh`, `app`, etc.) and any unclean token.
+fn is_allowed_python_module(tok: &str, policy: AdmitPolicy) -> bool {
+    if tok.len() > 128
+        || !tok.is_ascii()
+        || !tok.contains('.')
+        || tok.starts_with('.')
+        || tok.ends_with('.')
+        || tok.contains("..")
+        || tok.contains('/')
+        || tok.contains(':')
+        || tok.contains('=')
+        || tok.contains('@')
+        || tok.contains('-')
+    {
+        return false;
+    }
+    if !token_is_clean_inner(tok, policy, false) {
+        return false;
+    }
+    let segs: Vec<&str> = tok.split('.').collect();
+    if segs.len() < 2 || segs.len() > 6 {
+        return false;
+    }
+    for &seg in &segs {
+        if seg.is_empty()
+            || seg.len() > 32
+            || !seg
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !is_plain_command_word(seg)
+            || is_opaque_secret_token(seg)
+        {
+            return false;
+        }
+    }
+    let last_lower = segs[segs.len() - 1].to_ascii_lowercase();
+    if HOST_TLDS.contains(&last_lower.as_str())
+        || PYTHON_MODULE_BLOCKED_SUFFIXES.contains(&last_lower.as_str())
+    {
+        return false;
+    }
+    // Reject embedded bare hostnames inside multi-segment module names
+    // (e.g. `evil.example.worker`, `evil.com.cli`, `evil.sh.worker`).
+    if segs.windows(2).any(|w| {
+        let tail = w[1].to_ascii_lowercase();
+        is_bare_hostname(&format!("{}.{}", w[0], w[1]), false, false)
+            || matches!(
+                tail.as_str(),
+                "com" | "net" | "org" | "edu" | "gov" | "example" | "sh" | "zz"
+            )
+    }) {
+        return false;
+    }
+    true
+}
+
+/// Whether `tok` is a clean 2-segment lowercase+hyphen target (`build:prod`,
+/// `dependency:tree`, `spring-boot:run`) in `npm`/`yarn`/`pnpm run` or
+/// `mvn`/`gradle` target position.
+fn is_allowed_tool_colon_target(tok: &str, policy: AdmitPolicy) -> bool {
+    if tok.len() > 64 || !tok.is_ascii() || !token_is_clean(tok, policy) {
+        return false;
+    }
+    let Some((left, right)) = tok.split_once(':') else {
+        return false;
+    };
+    if right.contains(':') || left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let is_lower_hyphen = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 32
+            && !part.contains("--")
+            && part.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && part.bytes().last().is_some_and(|b| b.is_ascii_lowercase())
+            && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            && is_plain_command_word(part)
+            && !is_opaque_secret_token(part)
+    };
+    is_lower_hyphen(left) && is_lower_hyphen(right) && !is_secret_command_key_name(left)
+}
+
+#[derive(Clone)]
+struct CommandSecretWordState {
+    secret_lower: String,
+    used_equals: bool,
+    consumed_noun: bool,
+    consumed_link: bool,
+}
+
 fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2760,7 +3514,14 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
     let mut out_parts: Vec<String> = Vec::with_capacity(tokens.len() + 1);
     out_parts.push(program.text.clone());
 
+    let mut cmd_kind = classify_command_tool(&program.text);
+    let mut at_cmd_start = false;
+    let mut expect_python_module = false;
+    let mut js_run_script_pending = false;
+    let mut after_double_dash = false;
     let mut mask_next_value = false;
+    let mut mask_next_dotted_value = false;
+    let mut secret_word_state: Option<CommandSecretWordState> = None;
     let mut bare_word_run: Vec<String> = Vec::new();
     let mut bare_run_overflow = false;
     let flush_bare_words = |run: &mut Vec<String>, overflow: &mut bool, out: &mut Vec<String>| {
@@ -2786,16 +3547,37 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
     };
 
     for tok in &tokens[1..] {
-        // Shell connectors reset bare-word runs and secret-flag state.
+        // Shell connectors reset bare-word runs and positional command state.
         if !tok.quoted && is_safe_shell_connector(&tok.text) {
             flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
             mask_next_value = false;
+            mask_next_dotted_value = false;
+            expect_python_module = false;
+            js_run_script_pending = false;
+            secret_word_state = None;
+            if is_command_separator(&tok.text) {
+                at_cmd_start = true;
+                after_double_dash = false;
+                cmd_kind = CommandToolKind::Other;
+            }
             out_parts.push(tok.text.clone());
             continue;
         }
+
+        if at_cmd_start && !tok.quoted {
+            cmd_kind = classify_command_tool(&tok.text);
+            at_cmd_start = false;
+        } else if cmd_kind == CommandToolKind::Wrapper && !tok.quoted {
+            let upgraded = classify_command_tool(&tok.text);
+            if upgraded != CommandToolKind::Other && upgraded != CommandToolKind::Wrapper {
+                cmd_kind = upgraded;
+            }
+        }
+
         if mask_next_value {
             flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
             mask_next_value = false;
+            secret_word_state = None;
             if !tok.quoted && tok.text.starts_with('-') {
                 // Missing value before next flag; fall through to process flag.
             } else {
@@ -2803,8 +3585,121 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
                 continue;
             }
         }
+
+        if mask_next_dotted_value {
+            mask_next_dotted_value = false;
+            if !tok.quoted && tok.text.starts_with('-') {
+                // Missing value before next flag; fall through.
+            } else if tok.text.contains('.') {
+                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                out_parts.push("<arg>".to_owned());
+                continue;
+            }
+        }
+
+        // Bare secret-word follower state (`tool password hunter2`,
+        // `tool password is hunter2`, `tool password "hunter2"`,
+        // `tool secret key is tangerine42`, `tool PIN 4921`, `tool OTP 492817`).
+        if let Some(mut state) = secret_word_state.take() {
+            if !tok.quoted && tok.text.starts_with('-') {
+                // Next CLI flag terminates the secret-word phrase.
+            } else if !tok.quoted && tok.text == "=" {
+                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                out_parts.push("<arg>".to_owned());
+                state.used_equals = true;
+                state.consumed_link = true;
+                secret_word_state = Some(state);
+                continue;
+            } else if !tok.quoted && tok.text == ":" {
+                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                out_parts.push("<arg>".to_owned());
+                state.consumed_link = true;
+                secret_word_state = Some(state);
+                continue;
+            } else if !tok.quoted
+                && !state.consumed_noun
+                && !state.consumed_link
+                && !tok.text.contains('=')
+                && is_secret_noun_connector(
+                    &state.secret_lower,
+                    &tok.text.trim_end_matches(':').to_ascii_lowercase(),
+                )
+            {
+                if tok.text.ends_with(':') {
+                    flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                    out_parts.push("<arg>".to_owned());
+                } else if bare_word_run.len() + 1 >= BARE_WORDS_OMIT_MIN {
+                    bare_run_overflow = true;
+                    bare_word_run.clear();
+                } else if !bare_run_overflow {
+                    bare_word_run.push(tok.text.clone());
+                }
+                state.consumed_noun = true;
+                secret_word_state = Some(state);
+                continue;
+            } else if !tok.quoted
+                && !state.consumed_link
+                && matches!(
+                    tok.text
+                        .trim_end_matches([':', '='])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "is" | "was"
+                )
+            {
+                if tok.text.ends_with([':', '=']) {
+                    state.used_equals |= tok.text.ends_with('=');
+                    flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                    out_parts.push("<arg>".to_owned());
+                } else if bare_word_run.len() + 1 >= BARE_WORDS_OMIT_MIN {
+                    bare_run_overflow = true;
+                    bare_word_run.clear();
+                } else if !bare_run_overflow {
+                    bare_word_run.push(tok.text.clone());
+                }
+                state.consumed_link = true;
+                secret_word_state = Some(state);
+                continue;
+            } else if !tok.quoted && !state.used_equals && is_ordinary_secret_follower(&tok.text) {
+                // Ordinary error word (e.g. `tool password missing`,
+                // `tool secret key is required`): fall through and preserve.
+            } else {
+                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                out_parts.push("<arg>".to_owned());
+                // If this token was itself another bare secret word, keep masking next.
+                let next_bare = tok.text.trim_end_matches([':', '=']);
+                if !tok.quoted && !next_bare.contains('/') && is_secret_key_name(next_bare) {
+                    secret_word_state = Some(CommandSecretWordState {
+                        secret_lower: next_bare.to_ascii_lowercase(),
+                        used_equals: tok.text.ends_with('='),
+                        consumed_noun: false,
+                        consumed_link: false,
+                    });
+                }
+                continue;
+            }
+        }
+
+        if expect_python_module {
+            expect_python_module = false;
+            if !tok.quoted && is_allowed_python_module(&tok.text, policy) {
+                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                out_parts.push(tok.text.clone());
+                continue;
+            }
+            // A dotted argument right after `python -m` that fails the module
+            // rule (e.g. `evil.sh`, `evil.py`, `evil.com`) must be masked
+            // rather than falling through to `PathFile`.
+            if !tok.text.starts_with('-') && tok.text.contains('.') {
+                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                out_parts.push("<arg>".to_owned());
+                continue;
+            }
+        }
+
         if tok.quoted {
             flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+            js_run_script_pending = false;
             if tok.text.chars().any(char::is_whitespace) {
                 if is_allowed_quoted_with_space(&tok.text, policy) {
                     out_parts.push(tok.raw.clone());
@@ -2830,7 +3725,7 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
             && token_is_clean(flag, policy)
         {
             flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
-            if is_secret_cli_flag(flag) {
+            if is_secret_cli_flag(flag) || (is_host_key_name(flag) && val.contains('.')) {
                 out_parts.push(format!("{flag}=<arg>"));
             } else if token_is_clean(val, policy) && is_allowed_kv_value(val, policy, 1) {
                 out_parts.push(tok.text.clone());
@@ -2839,17 +3734,56 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
             }
             continue;
         }
-        // Unquoted flag (`-q`, `--release`, `--token`, `-u`, ...)
+        // Unquoted flag (`-q`, `--release`, `--token`, `-u`, `-m`, `--host`, ...)
         if is_allowed_flag_name(&tok.text) && token_is_clean(&tok.text, policy) {
             flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
-            if is_secret_cli_flag(&tok.text) {
+            if tok.text == "--" {
+                after_double_dash = true;
+                js_run_script_pending = false;
+            } else if is_secret_cli_flag(&tok.text) {
                 mask_next_value = true;
+            } else if is_host_cli_flag(&tok.text) {
+                mask_next_dotted_value = true;
+            } else if cmd_kind == CommandToolKind::Python && tok.text == "-m" {
+                expect_python_module = true;
             }
             out_parts.push(tok.text.clone());
             continue;
         }
+
+        // Positional 2-segment `<plugin:goal>` / `<script:target>` slot for
+        // `npm`/`yarn`/`pnpm run` and `mvn`/`gradle`.
+        if js_run_script_pending {
+            js_run_script_pending = false;
+            if is_allowed_tool_colon_target(&tok.text, policy) {
+                flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+                out_parts.push(tok.text.clone());
+                continue;
+            }
+        } else if cmd_kind == CommandToolKind::JvmBuildTool
+            && !after_double_dash
+            && !tok.text.contains('=')
+            && is_allowed_tool_colon_target(&tok.text, policy)
+        {
+            flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
+            out_parts.push(tok.text.clone());
+            continue;
+        }
+
+        if cmd_kind == CommandToolKind::JsPackageRunner && !after_double_dash && tok.text == "run" {
+            js_run_script_pending = true;
+        }
+
         match is_allowed_unquoted_arg(&tok.text, policy) {
             Some(ArgKind::BareWord) => {
+                if !tok.text.contains('/') && is_secret_key_name(&tok.text) {
+                    secret_word_state = Some(CommandSecretWordState {
+                        secret_lower: tok.text.to_ascii_lowercase(),
+                        used_equals: false,
+                        consumed_noun: false,
+                        consumed_link: false,
+                    });
+                }
                 if bare_word_run.len() + 1 >= BARE_WORDS_OMIT_MIN {
                     bare_run_overflow = true;
                     bare_word_run.clear();
@@ -2862,6 +3796,21 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
                 out_parts.push(tok.text.clone());
             }
             None => {
+                // Even when `password:` / `token:` / `password=` is itself
+                // masked to `<arg>`, still arm secret-word state so a
+                // space-separated value right after it (`password: hunter2`)
+                // is masked too.
+                if tok.text.ends_with([':', '=']) {
+                    let bare = tok.text.trim_end_matches([':', '=']);
+                    if !bare.contains('/') && is_secret_key_name(bare) {
+                        secret_word_state = Some(CommandSecretWordState {
+                            secret_lower: bare.to_ascii_lowercase(),
+                            used_equals: tok.text.ends_with('='),
+                            consumed_noun: false,
+                            consumed_link: false,
+                        });
+                    }
+                }
                 flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
                 out_parts.push("<arg>".to_owned());
             }
@@ -3369,6 +4318,9 @@ fn is_allowed_kv_value(val: &str, policy: AdmitPolicy, depth: usize) -> bool {
         let Some((k, v)) = val.split_once('=') else {
             return false;
         };
+        if is_host_key_name(k) && v.contains('.') {
+            return false;
+        }
         return is_allowed_kv_key(k, policy) && is_allowed_kv_value(v, policy, depth + 1);
     }
     if val.contains(',') {
@@ -3541,7 +4493,7 @@ fn token_is_clean_inner(tok: &str, policy: AdmitPolicy, check_dotted_host_val: b
             }
         }
     }
-    if compiled().vendor_prefix_frag.is_match(tok) {
+    if compiled().vendor_prefix_frag.is_match(tok) || compiled().user_pass_at.is_match(tok) {
         return false;
     }
     if tripwire_detect(tok).is_ok_and(|hits| !hits.is_empty()) {
@@ -3638,7 +4590,10 @@ fn token_is_clean_inner(tok: &str, policy: AdmitPolicy, check_dotted_host_val: b
                 .count();
             alpha >= 3 && (vowels as f64 / alpha as f64) < 0.12
         });
-        if (pair_has_multi_class || both_vowel_starved) && is_opaque_secret_token(&joined) {
+        let pair_is_plain_words = is_plain_alpha_words(a) && is_plain_alpha_words(b);
+        if ((pair_has_multi_class && !pair_is_plain_words) || both_vowel_starved)
+            && is_opaque_secret_token(&joined)
+        {
             return false;
         }
         let dashed = format!("{a}-{b}");
@@ -3671,6 +4626,8 @@ pub(crate) enum CommandArgShape {
     FlagSpaceValue,
     BazelTarget,
     GradleTarget,
+    ToolColonTarget,
+    PythonModule,
     Coordinate,
     VersionOrNumber,
     PathDir,
@@ -3692,6 +4649,8 @@ impl CommandArgShape {
         Self::FlagSpaceValue,
         Self::BazelTarget,
         Self::GradleTarget,
+        Self::ToolColonTarget,
+        Self::PythonModule,
         Self::Coordinate,
         Self::VersionOrNumber,
         Self::PathDir,
@@ -3738,6 +4697,9 @@ fn classify_unquoted_shape(
             return None;
         }
         let (key, val) = tok.split_once('=')?;
+        if is_host_key_name(key) && val.contains('.') {
+            return None;
+        }
         if is_allowed_kv_key(key, policy) && is_allowed_kv_value(val, policy, depth + 1) {
             let shape = if val.contains('=') {
                 CommandArgShape::NestedKeyValue
@@ -4357,6 +5319,46 @@ mod tests {
                     name: "gradle.task",
                     build: |x| format!("./gradlew :search:{x}"),
                     benign: "test",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::ToolColonTarget => vec![
+                ShapeSlot {
+                    name: "npm_run.left",
+                    build: |x| format!("npm run {x}:prod"),
+                    benign: "build",
+                    masks_plain_short_pw: true,
+                },
+                ShapeSlot {
+                    name: "npm_run.right",
+                    build: |x| format!("npm run build:{x}"),
+                    benign: "prod",
+                    masks_plain_short_pw: true,
+                },
+                ShapeSlot {
+                    name: "mvn_goal.left",
+                    build: |x| format!("mvn {x}:tree"),
+                    benign: "dependency",
+                    masks_plain_short_pw: true,
+                },
+                ShapeSlot {
+                    name: "mvn_goal.right",
+                    build: |x| format!("mvn dependency:{x}"),
+                    benign: "tree",
+                    masks_plain_short_pw: true,
+                },
+            ],
+            CommandArgShape::PythonModule => vec![
+                ShapeSlot {
+                    name: "py_mod.pkg",
+                    build: |x| format!("python -m {x}.worker --once"),
+                    benign: "ingest",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "py_mod.sub",
+                    build: |x| format!("python3 -m ingest.{x} --once"),
+                    benign: "worker",
                     masks_plain_short_pw: false,
                 },
             ],

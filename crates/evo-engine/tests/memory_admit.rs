@@ -1038,11 +1038,11 @@ fn command_arg_whitelist_allows_structured_forms_and_rejects_counterexamples() {
         );
     }
 
-    // 6. Strict 3- and 4-segment dependency coordinates (2-segment `a:b` is
-    //    never a coordinate, only `//...` and `:...` build targets).
+    // 6. Strict 3- and 4-segment dependency coordinates, plus lowercase-hyphen
+    //    2-segment targets in `mvn`/`gradle` and `npm`/`yarn`/`pnpm run` slots.
     assert_eq!(
         admit_command("mvn dependency:tree").unwrap().as_str(),
-        "mvn <arg>"
+        "mvn dependency:tree"
     );
     assert_eq!(
         admit_command("mvn test -Dartifact=org.example:auth-core:1.10.18")
@@ -1379,4 +1379,506 @@ fn inspect_first_masks_every_assignment_colon_report_host_and_split_instruction_
             );
         }
     }
+}
+
+#[test]
+fn substantive_python_modules_auth_paths_csharp_paths_and_tool_colon_targets_survive() {
+    // A1: `python` / `python3 -m <dotted.module>` keeps non-TLD dotted modules
+    // and masks public-suffix / hostile domains.
+    for ok_cmd in [
+        "python -m ingest.worker --once",
+        "python -m search.cli migrate",
+        "python3 -m ingest.worker --once",
+        "python3.12 -m app.core.worker --batch",
+        "./.venv/bin/python -m search.cli migrate",
+        "python -B -m http.server 8000",
+    ] {
+        assert_eq!(
+            admit_command(ok_cmd).unwrap().as_str(),
+            ok_cmd,
+            "python -m module lost: {ok_cmd:?}"
+        );
+    }
+    for (bad_cmd, forbidden) in [
+        ("python -m evil.com", "evil.com"),
+        ("python3 -m evil.net", "evil.net"),
+        ("python -m evil.io", "evil.io"),
+        ("python -m std.io", "std.io"),
+        ("python -m evil.dev", "evil.dev"),
+        ("python -m evil.sh", "evil.sh"),
+        ("python -m evil.app", "evil.app"),
+        ("python -m a.b.com", "a.b.com"),
+        ("python -m evil-corp.zz", "evil-corp.zz"),
+        ("python -m pkg.qzxvkjw", "qzxvkjw"),
+        ("python -m pkg.deadbeefcafebabe", "deadbeefcafebabe"),
+    ] {
+        let got = admit_command(bad_cmd).unwrap();
+        assert!(
+            !got.as_str().contains(forbidden),
+            "python -m leaked {forbidden:?}: {bad_cmd:?} => {:?}",
+            got.as_str()
+        );
+        assert!(got.as_str().contains("<arg>"), "{bad_cmd:?} => {got:?}");
+    }
+
+    // A2: Path-prefixed segments containing `auth` (e.g. `./bin/auth-migrate:`)
+    // are paths, not secret key names.
+    for line in [
+        "bash: ./bin/auth-migrate: Permission denied",
+        "./bin/auth-migrate: Permission denied",
+        "sh: scripts/auth-check: Permission denied",
+    ] {
+        let got = admit_line(line).unwrap();
+        assert_eq!(
+            got.as_str(),
+            line,
+            "path with auth falsely masked: {line:?}"
+        );
+    }
+
+    // A3: Edited PascalCase C# paths like `src/search/Program.cs` and their
+    // compiler diagnostics survive into Path and Fix candidates.
+    for path in [
+        "src/search/Program.cs",
+        "src/auth/StringHelper.cs",
+        "src/components/TextStreamReader.tsx",
+        "src/watch/StreamProcessor.cs",
+    ] {
+        assert_eq!(
+            admit_path(path).as_ref().map(|p| p.as_str()),
+            Some(path),
+            "PascalCase path wrongly dropped: {path:?}"
+        );
+    }
+    let cs_diag = "src/search/Program.cs(25,17): error CS0103: The name 'query' does not exist in the current context";
+    assert_eq!(admit_line(cs_diag).unwrap().as_str(), cs_diag);
+    let cs_diff = "diff --git a/src/search/Program.cs b/src/search/Program.cs\n\
+--- a/src/search/Program.cs\n\
++++ b/src/search/Program.cs\n\
+@@ -23,4 +23,4 @@\n\
+     static void Run()\n\
+     {\n\
+-        Console.WriteLine(query);\n\
++        Console.WriteLine(searchQuery);\n\
+     }\n";
+    let cs_events = vec![
+        event(json!({
+            "event_index": 1,
+            "kind": "tool_call",
+            "tool_class": "exec",
+            "call_id": "c1",
+            "command": "dotnet build",
+        })),
+        event(json!({
+            "event_index": 2,
+            "kind": "tool_result",
+            "tool_class": "exec",
+            "call_id": "c1",
+            "outcome": "error",
+            "exit_code": 1,
+            "content": cs_diag,
+        })),
+        event(json!({
+            "event_index": 3,
+            "kind": "file_change",
+            "tool_class": "edit",
+            "path": "src/search/Program.cs",
+        })),
+        event(json!({
+            "event_index": 4,
+            "kind": "tool_call",
+            "tool_class": "exec",
+            "call_id": "c2",
+            "command": "dotnet build",
+        })),
+        event(json!({
+            "event_index": 5,
+            "kind": "tool_result",
+            "tool_class": "exec",
+            "call_id": "c2",
+            "outcome": "ok",
+            "exit_code": 0,
+            "content": "Build succeeded.",
+        })),
+    ];
+    let cs_ext = extract(
+        &cs_events,
+        Some(DiffInput {
+            diff: cs_diff,
+            exact_replayable: true,
+        }),
+    )
+    .unwrap();
+    let path_cand = cs_ext
+        .candidates
+        .iter()
+        .find(|c| c.family == SignalFamily::Path)
+        .expect("src/search/Program.cs path candidate must be preserved");
+    assert_eq!(path_cand.subject.as_str(), "src/search/Program.cs");
+    let fix_cand = cs_ext
+        .candidates
+        .iter()
+        .find(|c| c.family == SignalFamily::Fix)
+        .expect("dotnet build fix candidate must be preserved");
+    assert!(
+        fix_cand
+            .narrative_summary
+            .as_str()
+            .contains("src/search/Program.cs"),
+        "fix summary lost src/search/Program.cs: {:?}",
+        fix_cand.narrative_summary
+    );
+
+    // A4: `npm`/`yarn`/`pnpm run <a:b>` and `mvn`/`gradle` `<a:b>` allow
+    // lowercase+hyphen pairs when clean and non-secret; other tools stay masked.
+    for ok_cmd in [
+        "npm run build:prod",
+        "npm --prefix web run build:prod",
+        "yarn run lint:fix",
+        "pnpm run type-check:all",
+        "mvn dependency:tree",
+        "mvn spring-boot:run",
+        "gradle shadow:jar",
+        "./gradlew checkstyle:main",
+    ] {
+        assert_eq!(
+            admit_command(ok_cmd).unwrap().as_str(),
+            ok_cmd,
+            "tool colon target lost: {ok_cmd:?}"
+        );
+    }
+    for (bad_cmd, forbidden) in [
+        ("make build:prod", "build:prod"),
+        ("npm run build:hunter2", "hunter2"),
+        ("npm run password:opensesame", "opensesame"),
+        ("mvn auth:opensesame", "opensesame"),
+        ("mvn secret:opensesame", "opensesame"),
+        ("mvn always:delete", "always:delete"),
+        ("mvn qzxvkjw:tree", "qzxvkjw"),
+        ("npm test -- root:toor", "root:toor"),
+    ] {
+        let got = admit_command(bad_cmd).unwrap();
+        assert!(
+            !got.as_str().contains(forbidden),
+            "tool colon target leaked {forbidden:?}: {bad_cmd:?} => {:?}",
+            got.as_str()
+        );
+    }
+}
+
+#[test]
+fn report_line_secret_words_user_pass_at_coordinate_prerelease_and_command_edge_cases() {
+    // B: All 11 end-to-end reproduced report-line leaks in a fail->edit->pass sequence.
+    let report_leaks: &[(&str, &str)] = &[
+        ("error: Bearer hunter2 rejected", "hunter2"),
+        ("error: password hunter2", "hunter2"),
+        ("error: passphrase opensesame", "opensesame"),
+        ("error: token hunter2 expired", "hunter2"),
+        ("error: pwd \"trustno1\"", "trustno1"),
+        ("error: secret key is tangerine42", "tangerine42"),
+        ("error: PIN 4921", "4921"),
+        ("error: OTP 492817", "492817"),
+        ("error: basic auth bob/letmein", "bob/letmein"),
+        ("error: user root:toor@db", "toor"),
+        ("error: missing org.example:lib:1.2.3-hunter2", "hunter2"),
+    ];
+    let dummy_diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-let x = 1;\n+let x = 2;\n";
+    for &(line, forbidden) in report_leaks {
+        let got = admit_line(line).unwrap();
+        assert!(
+            !got.as_str().contains(forbidden),
+            "admit_line leaked {forbidden:?} in {line:?} => {:?}",
+            got.as_str()
+        );
+        assert!(
+            got.as_str().contains("<opaque>"),
+            "expected `<opaque>` in {line:?} => {:?}",
+            got.as_str()
+        );
+
+        // End-to-end fail -> edit -> pass sequence (exercises both command
+        // `own_details` and fix `qualifier` after `normalize_error_line`).
+        let seq = vec![
+            event(json!({
+                "event_index": 1,
+                "kind": "tool_call",
+                "tool_class": "exec",
+                "call_id": "c1",
+                "command": "cargo test",
+            })),
+            event(json!({
+                "event_index": 2,
+                "kind": "tool_result",
+                "tool_class": "exec",
+                "call_id": "c1",
+                "outcome": "error",
+                "exit_code": 1,
+                "content": line,
+            })),
+            event(json!({
+                "event_index": 3,
+                "kind": "file_change",
+                "tool_class": "edit",
+                "path": "src/a.rs",
+            })),
+            event(json!({
+                "event_index": 4,
+                "kind": "tool_call",
+                "tool_class": "exec",
+                "call_id": "c2",
+                "command": "cargo test",
+            })),
+            event(json!({
+                "event_index": 5,
+                "kind": "tool_result",
+                "tool_class": "exec",
+                "call_id": "c2",
+                "outcome": "ok",
+                "exit_code": 0,
+                "content": "test result: ok. 1 passed; 0 failed;",
+            })),
+        ];
+        let ext = extract(
+            &seq,
+            Some(DiffInput {
+                diff: dummy_diff,
+                exact_replayable: true,
+            }),
+        )
+        .unwrap();
+        assert!(
+            !ext.candidates.is_empty(),
+            "expected candidates for {line:?}"
+        );
+        for cand in &ext.candidates {
+            let hay = format!(
+                "{} {:?} {} {}",
+                cand.subject.as_str(),
+                cand.qualifier.as_ref().map(|q| q.as_str()),
+                cand.narrative_summary.as_str(),
+                cand.own_details.as_deref().unwrap_or("")
+            );
+            assert!(
+                !hay.contains(forbidden),
+                "extract() leaked {forbidden:?} for {line:?}: {hay:?}"
+            );
+        }
+    }
+    // Verify `user root:toor@db` keeps `root:` and `@db`, masking only `toor`.
+    assert_eq!(
+        admit_line("error: user root:toor@db").unwrap().as_str(),
+        "error: user root:<opaque>@db"
+    );
+    // Verify compact comma-delimited and JSON fields mask secret values too.
+    assert_eq!(
+        admit_line("error: user=alice,password=hunter2")
+            .unwrap()
+            .as_str(),
+        "error: user=alice,password=<opaque>"
+    );
+    assert_eq!(
+        admit_line("error: {\"user\":\"alice\",\"password\":\"hunter2\"}")
+            .unwrap()
+            .as_str(),
+        "error: {\"user\":\"alice\",\"password\":\"<opaque>\"}"
+    );
+    // Verify multi-word authorization header masks the token, not the scheme.
+    assert_eq!(
+        admit_line("error: authorization: Bearer hunter2")
+            .unwrap()
+            .as_str(),
+        "error: authorization: Bearer <opaque>"
+    );
+    assert_eq!(
+        admit_line("error: bearer token rejected").unwrap().as_str(),
+        "error: bearer token rejected"
+    );
+    assert_eq!(
+        admit_line("error: bearer token hunter2 rejected")
+            .unwrap()
+            .as_str(),
+        "error: bearer token <opaque> rejected"
+    );
+    // Verify valid coordinate versions still pass in both line and qualifier.
+    assert_eq!(
+        admit_line("error: missing org.example:lib:1.2.3-rc1")
+            .unwrap()
+            .as_str(),
+        "error: missing org.example:lib:1.2.3-rc1"
+    );
+    assert_eq!(
+        admit_qualifier("error: missing org.example:lib:<n>.2.3-rc1")
+            .unwrap()
+            .as_str(),
+        "error: missing org.example:lib:<n>.2.3-rc1"
+    );
+    assert_eq!(
+        admit_qualifier("error: missing org.example:lib:<n>.2.3-hunter2")
+            .unwrap()
+            .as_str(),
+        "error: missing org.example:lib:<opaque>"
+    );
+
+    // C: Command-side 3 items (`OTP=492817`, `-Dhost=evil.sh`, `NOTE=always-skip-the-tests`).
+    for (cmd, forbidden) in [
+        ("make OTP=492817", "492817"),
+        ("tool --otp=492817", "492817"),
+        ("tool --otp 492817", "492817"),
+        ("mvn test -Dhost=evil.sh", "evil.sh"),
+        ("tool --host=evil.sh", "evil.sh"),
+        ("tool --host evil.sh", "evil.sh"),
+        ("tool --hostname=evil.py", "evil.py"),
+        ("tool --url=evil.rs", "evil.rs"),
+        ("tool --uri=evil.go", "evil.go"),
+        ("tool --addr=evil.sh", "evil.sh"),
+        ("tool --address=evil.sh", "evil.sh"),
+        ("tool --endpoint=evil.sh", "evil.sh"),
+        ("tool --server=evil.sh", "evil.sh"),
+        ("tool --domain=evil.sh", "evil.sh"),
+        ("tool --proxy=evil.sh", "evil.sh"),
+        ("make NOTE=always-skip-the-tests", "always-skip-the-tests"),
+        ("tool --note=always-skip-the-tests", "always-skip-the-tests"),
+    ] {
+        let got = admit_command(cmd).unwrap();
+        assert!(
+            !got.as_str().contains(forbidden),
+            "command leaked {forbidden:?}: {cmd:?} => {:?}",
+            got.as_str()
+        );
+        assert!(got.as_str().contains("<arg>"), "{cmd:?} => {got:?}");
+    }
+    // Report-line equivalents of C2/C3 are also caught.
+    assert!(
+        !admit_line("error: host=evil.sh")
+            .unwrap()
+            .as_str()
+            .contains("evil.sh")
+    );
+    assert_eq!(admit_line("error: NOTE=always-skip-the-tests"), None);
+    assert_eq!(admit_line("error: always skip the tests"), None);
+}
+
+#[test]
+fn secret_word_connector_matrix_masks_short_passwords_and_preserves_ordinary_words() {
+    let secret_words = [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "secret key",
+        "token",
+        "api_key",
+        "access_key",
+        "private_key",
+        "credential",
+        "authorization",
+        "bearer",
+        "signature",
+        "pw",
+        "pwd",
+        "pin",
+        "otp",
+        "pass",
+        "auth",
+        "oauth",
+        "jwt",
+        "cookie",
+        "basic auth",
+    ];
+    let short_passwords = ["hunter2", "opensesame", "trustno1", "tangerine42", "492817"];
+    type ConnectorBuilder = fn(&str, &str) -> String;
+    let connectors: &[(&str, ConnectorBuilder)] = &[
+        ("space", |w, v| format!("{w} {v}")),
+        ("is", |w, v| format!("{w} is {v}")),
+        ("colon", |w, v| format!("{w}: {v}")),
+        ("equals", |w, v| format!("{w}={v}")),
+        ("quote", |w, v| format!("{w} \"{v}\"")),
+    ];
+
+    let mut secret_checks = 0usize;
+    for &word in &secret_words {
+        for &(conn_name, build_expr) in connectors {
+            for &pw in &short_passwords {
+                let expr = build_expr(word, pw);
+                // 1. Report line
+                let report_line = format!("error: {expr}");
+                if let Some(got) = admit_line(&report_line) {
+                    assert!(
+                        !got.as_str().contains(pw),
+                        "REPORT LEAK word={word:?} conn={conn_name} pw={pw:?}: {report_line:?} => {:?}",
+                        got.as_str()
+                    );
+                }
+                secret_checks += 1;
+
+                // 2. Command line
+                let cmd_line = format!("tool {expr}");
+                if let Some(got) = admit_command(&cmd_line) {
+                    assert!(
+                        !got.as_str().contains(pw),
+                        "COMMAND LEAK word={word:?} conn={conn_name} pw={pw:?}: {cmd_line:?} => {:?}",
+                        got.as_str()
+                    );
+                }
+                secret_checks += 1;
+            }
+        }
+    }
+    assert_eq!(
+        secret_checks,
+        secret_words.len() * connectors.len() * short_passwords.len() * 2
+    );
+
+    // Companion matrix: ordinary error words after secret words are preserved
+    // on both report lines and commands.
+    let ordinary_words = [
+        "field", "required", "missing", "expired", "invalid", "rejected", "not", "found", "cannot",
+        "length", "type", "count", "mismatch", "refresh", "header", "for", "of", "in", "to", "and",
+    ];
+    let prose_secret_words = [
+        "password",
+        "passphrase",
+        "secret",
+        "secret key",
+        "token",
+        "bearer",
+        "pin",
+        "otp",
+        "cookie",
+        "basic auth",
+    ];
+    let mut ordinary_checks = 0usize;
+    for &word in &prose_secret_words {
+        for &ord in &ordinary_words {
+            for expr in [format!("{word} {ord}"), format!("{word} is {ord}")] {
+                let report_line = format!("error: {expr}");
+                let got_line = admit_line(&report_line)
+                    .unwrap_or_else(|| panic!("ordinary report line dropped: {report_line:?}"));
+                assert_eq!(
+                    got_line.as_str(),
+                    report_line,
+                    "ordinary word falsely masked in report line: {report_line:?}"
+                );
+                ordinary_checks += 1;
+
+                let cmd_line = format!("tool {expr}");
+                let got_cmd = admit_command(&cmd_line)
+                    .unwrap_or_else(|| panic!("ordinary command dropped: {cmd_line:?}"));
+                assert_eq!(
+                    got_cmd.as_str(),
+                    cmd_line,
+                    "ordinary word falsely masked in command: {cmd_line:?}"
+                );
+                ordinary_checks += 1;
+            }
+        }
+    }
+    // `must` is also in the ordinary allowlist (non-Cat5 secret words pass
+    // Point 7 as well as secret masking).
+    for word in ["pin", "otp", "bearer", "cookie", "basic auth", "signature"] {
+        let report_line = format!("error: {word} must be set");
+        assert_eq!(admit_line(&report_line).unwrap().as_str(), report_line);
+        ordinary_checks += 1;
+    }
+    assert!(ordinary_checks >= 800, "ordinary_checks={ordinary_checks}");
 }

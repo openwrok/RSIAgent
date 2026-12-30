@@ -38,6 +38,25 @@ class MemoryExtractorTests(unittest.TestCase):
     def test_rules_agree_with_every_vector(self):
         self.assertEqual(extractor.check(ROOT), [])
 
+    def test_admission_ordinary_followers_validation(self):
+        self.assertEqual(extractor.check_admission_word_list(rules()), [])
+        self.assertTrue(extractor.check_admission_word_list({}))
+        self.assertTrue(
+            extractor.check_admission_word_list(
+                {"admission": {"secret_word_ordinary_followers": []}}
+            )
+        )
+        self.assertTrue(
+            extractor.check_admission_word_list(
+                {"admission": {"secret_word_ordinary_followers": ["field", "field"]}}
+            )
+        )
+        self.assertTrue(
+            extractor.check_admission_word_list(
+                {"admission": {"secret_word_ordinary_followers": ["hunter2"]}}
+            )
+        )
+
     def test_engine_specific_syntax_is_refused(self):
         for pattern in (r"\d+", r"\s", r"a.b", r"(?<=x)y", r"(?=y)", r"(?i)a",
                         r"a++", r"a{,3}", r"[[:digit:]]", r"[a&&b]", r"a\Z", r"a\z",

@@ -385,9 +385,31 @@ def check_admit_policy_scope(root: Path) -> list[str]:
     return failures
 
 
+def check_admission_word_list(rules: dict) -> list[str]:
+    failures: list[str] = []
+    admission = rules.get("admission")
+    if not isinstance(admission, dict):
+        return [f"{RULES}: missing [admission] table"]
+    words = admission.get("secret_word_ordinary_followers")
+    if not isinstance(words, list) or not words:
+        return [f"{RULES}: [admission].secret_word_ordinary_followers must be a non-empty list"]
+    seen: set[str] = set()
+    for word in words:
+        if not isinstance(word, str) or not word or not word.isascii() or not word.isalpha() or not word.islower():
+            failures.append(
+                f"{RULES}: invalid ordinary follower word {word!r} (expected lowercase ASCII letters)"
+            )
+            continue
+        if word in seen:
+            failures.append(f"{RULES}: duplicate ordinary follower word {word!r}")
+        seen.add(word)
+    return failures
+
+
 def check(root: Path) -> list[str]:
     rules = tomllib.loads((root / RULES).read_text(encoding="utf-8"))
     failures = []
+    failures.extend(check_admission_word_list(rules))
     for path in VECTORS:
         cases = json.loads((root / path).read_text(encoding="utf-8"))["cases"]
         if not cases:

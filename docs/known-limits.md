@@ -185,5 +185,6 @@ Deterministic memory extraction runs without a model and gates every emitted byt
 - **Multi-line payloads.** Admission inspects one line at a time; an instruction or credential split across multiple lines may not be caught.
 - **Two-label domains ending in a code extension.** Two-label names whose suffix matches a common source or configuration file extension (such as `.rs`, `.py`, `.sh`, `.go`, `.md`) are treated as file names rather than bare hostnames.
 - **Non-ASCII diagnostic lines.** Free-text diagnostic lines containing non-ASCII letters are dropped rather than stored.
-- **Short bare passwords in prose.** Short passwords written inline without an assignment, flag, or URL structure are not caught.
+- **Short bare passwords in prose.** Short passwords written inline without an assignment, flag, secret keyword, or URL structure are not caught.
+- **Short passwords embedded inside filter expressions or call arguments.** Short passwords written inside a non-secret flag's quoted expression or single function-call argument (for example `-k "login('hunter2')"`) are not recognized as credentials unless they match an opaque, hex, or vendor-token rule.
 - **Command gate budget and nesting limits.** Commands that exceed the gate's byte-reading budget or nesting limit (8) are treated as read-only without emitting a gap reason. Arithmetic shifts such as `$((1<<2))` are conservatively treated as here-documents and refused by the gate.

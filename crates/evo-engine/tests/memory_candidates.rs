@@ -1813,6 +1813,6 @@ fn the_rule_file_is_the_reviewed_one() {
     let bytes = include_bytes!("../../../governance/memory-extractor.toml");
     assert_eq!(
         evo_core::hash(bytes),
-        "01ccd316f120030bcc9d580ffcbb7e094d033bbbb5124b4db9472ec98e1a7da5"
+        "3675d414e1c41ce8a3fc0cd33bb2e9483c68185a3a027aee2617a44a10b043dd"
     );
 }
