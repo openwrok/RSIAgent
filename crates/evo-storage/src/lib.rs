@@ -3788,6 +3788,13 @@ pub async fn insert_level0_revoke_watermark(
 /// - If absent while `namespace` already has state in any of those three
 ///   tables: refuses with `Error::Conflict("missing source revoke watermark")`
 ///   without inserting a row.
+fn autocommit_probe_refusal<T>(rollback: std::result::Result<T, sqlx::Error>) -> Result<()> {
+    rollback.map_err(internal)?;
+    Err(Error::Conflict(
+        "level-0 revoke watermark write requires an active write transaction".into(),
+    ))
+}
+
 pub async fn ensure_level0_revoke_watermark_for_write(
     conn: &mut sqlx::SqliteConnection,
     namespace: &str,
@@ -3796,10 +3803,7 @@ pub async fn ensure_level0_revoke_watermark_for_write(
     // transaction; works for both `sqlx::Transaction` and raw `BEGIN`).
     match sqlx::query("BEGIN").execute(&mut *conn).await {
         Ok(_) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            return Err(Error::Conflict(
-                "level-0 revoke watermark write requires an active write transaction".into(),
-            ));
+            return autocommit_probe_refusal(sqlx::query("ROLLBACK").execute(&mut *conn).await);
         }
         Err(error) if error.to_string().contains("within a transaction") => {}
         Err(error) => return Err(internal(error)),
@@ -11522,5 +11526,21 @@ mod q03_publication_tests {
         let derived: Value = next.need(&admin, "artifact", "derived").await.unwrap();
         assert_eq!(derived["created_at"], valid_now);
         next.commit().await.unwrap();
+    }
+
+    #[test]
+    fn autocommit_probe_rollback_failure_returns_internal_error() {
+        let conflict = autocommit_probe_refusal::<()>(Ok(())).unwrap_err();
+        assert!(
+            matches!(conflict, Error::Conflict(ref msg) if msg.contains("active write transaction")),
+            "expected active-transaction conflict on clean rollback, got {conflict:?}"
+        );
+        let rollback_err =
+            autocommit_probe_refusal::<()>(Err(sqlx::Error::Protocol("rollback failed".into())))
+                .unwrap_err();
+        assert!(
+            matches!(rollback_err, Error::Internal),
+            "expected Error::Internal when probe ROLLBACK fails, got {rollback_err:?}"
+        );
     }
 }

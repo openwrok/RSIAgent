@@ -767,10 +767,24 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
                 raise IsolationError("namespace without a watermark in the backup was revoked later; make a fresh backup")
         # Phase-2 Store::open refuses any namespace with persisted state and no
         # revoke_watermark row; reject before writing any target files even if
-        # the trusted database already backfilled level 0.
+        # the trusted database already backfilled level 0. Distinguish whether
+        # the trusted database already holds watermark rows absent from the
+        # backup (an already-upgraded instance whose older startup gate rejects
+        # extra watermarks) from an un-backfilled pre-upgrade trusted database.
         unwatermarked_state=sorted(backup_state-base.keys())
         if unwatermarked_state:
             names=", ".join(unwatermarked_state)
+            extra_trusted_watermarks=sorted(
+                r[0] for r in trusted.execute("SELECT namespace FROM revoke_watermark")
+                if r[0] not in base
+            )
+            if extra_trusted_watermarks:
+                raise IsolationError(
+                    f"backup has namespace(s) with state and no revoke watermark ({names}); "
+                    "an older unwatermarked backup cannot be restored on an already-upgraded "
+                    "instance because the older startup gate rejects extra watermark rows; "
+                    "restore from the snapshot produced by `rsia upgrade-snapshot` or a fresh post-upgrade backup"
+                )
             raise IsolationError(
                 f"backup has namespace(s) with state and no revoke watermark ({names}); "
                 "restore with the older script and program that produced this backup, "
