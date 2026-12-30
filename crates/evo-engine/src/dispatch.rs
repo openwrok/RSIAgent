@@ -8805,6 +8805,12 @@ impl ManagementDispatcher {
                 }
                 BudgetCallState::Uncertain => {
                     inferred_code = "smoke_uncertain";
+                    if !root.stopped {
+                        let abort_now = self.store.now()?;
+                        let mut session = self.store.session().await?;
+                        abort_smoke_test(&mut session, ctx, &parsed, None, abort_now).await?;
+                        session.commit().await?;
+                    }
                     if !call.execution_closed
                         && let Some(dispatch_id) = &call.dispatch_id
                     {
@@ -8824,11 +8830,7 @@ impl ManagementDispatcher {
                 BudgetCallState::Finalized
                 | BudgetCallState::Cancelled
                 | BudgetCallState::Released => {
-                    if matches!(
-                        call.state,
-                        BudgetCallState::Cancelled | BudgetCallState::Released
-                    ) && !root.stopped
-                    {
+                    if !root.stopped {
                         let abort_now = self.store.now()?;
                         let mut session = self.store.session().await?;
                         abort_smoke_test(&mut session, ctx, &parsed, None, abort_now).await?;

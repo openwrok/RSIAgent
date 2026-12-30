@@ -1473,6 +1473,120 @@ async fn restart_recovery_never_resends_or_double_charges_across_all_crash_point
         9_999
     );
 
+    // Case B2 (crash AFTER TX 1 + Reserved call, BEFORE Dispatched): smoke_root open
+    // with a Reserved (unsent) call row -> recover_pending cancels reservation, stops
+    // smoke_root, and ends job Failed / smoke_failed with 0 sends!
+    let payload_b2 = remote_payload("k-crash-b2", "svc-crash-b2", "parent-cr", 0, 0);
+    let parsed_b2 = parse_service_register_request(&payload_b2).unwrap();
+    let spec_b2 = smoke_request_spec("ns-crash", &parsed_b2).unwrap();
+    let scope_b2 = smoke_billing_scope("ns-crash", "admin", "svc-crash-b2", "k-crash-b2").unwrap();
+    let call_id_b2 = smoke_call_id(&scope_b2);
+    let tmp_dir_b2 = tempfile::tempdir().unwrap();
+    let store_b2 = Store::open(&tmp_dir_b2.path().join("b2.sqlite3"))
+        .await
+        .unwrap();
+    let d_b2_1 = ManagementDispatcher::new(store_b2.clone(), vec![admin.clone()]).unwrap();
+    let sub_b2 = d_b2_1
+        .submit(&admin, "service.register", payload_b2.clone())
+        .await
+        .unwrap();
+    let done_b2 = wait_terminal(&d_b2_1, &admin, sub_b2.identity().id).await;
+    assert_eq!(
+        done_b2.error_code.as_deref(),
+        Some("smoke_parent_exhausted")
+    );
+    authorize_parent(
+        &store_b2,
+        &admin,
+        "parent-cr",
+        "USD",
+        vec!["ns-crash".into()],
+        10_000,
+        5_000,
+    )
+    .await;
+    {
+        let now_s = store_b2.now().unwrap();
+        let mut session = store_b2.session().await.unwrap();
+        let root_b2 = begin_smoke_test(&mut session, &admin, &parsed_b2, now_s)
+            .await
+            .unwrap();
+        let res_b2 = BudgetCallReservation {
+            billing_scope: root_b2.billing_scope.clone(),
+            call_id: call_id_b2.clone(),
+            dispatch_group_id: format!(
+                "smoke-group-{}",
+                &hash(root_b2.billing_scope.as_bytes())[..32]
+            ),
+            stage: BudgetStage::DevelopmentExecution,
+            actual_input_digest: hash(&spec_b2.wire),
+            request_artifact: None,
+            max_cost_micros: root_b2.total_limit_micros,
+            lease_token: hash(b"smoke-lease-b2"),
+            lease_until: now_s + 60,
+            now: now_s,
+        };
+        session
+            .reserve_budget_call_typed(&admin, &res_b2)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rewound = done_b2.clone();
+        rewound.state = ManagementJobState::Running;
+        rewound.step = "claimed".into();
+        rewound.error_code = None;
+        rewound.finished_at = None;
+        rewound.lease_token = Some(hash(b"lease-b2"));
+        rewound.lease_until = 9_999_999_999;
+        session
+            .put(&admin, "job", &rewound.id, admin.actor(), &rewound)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let t_b2_restart = ScriptedSmokeTransport::passing(1);
+    let d_b2_2 = ManagementDispatcher::new(store_b2.clone(), vec![admin.clone()])
+        .unwrap()
+        .with_smoke_transport(t_b2_restart.clone());
+    assert_eq!(d_b2_2.recover_pending().await.unwrap(), 1);
+    let rec_b2 = wait_terminal(&d_b2_2, &admin, &done_b2.id).await;
+    assert_eq!(
+        (rec_b2.state, rec_b2.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("smoke_failed"))
+    );
+    assert_eq!(t_b2_restart.sends(), 0);
+    assert!(
+        store_b2
+            .root_budget(&admin, &scope_b2)
+            .await
+            .unwrap()
+            .unwrap()
+            .stopped
+    );
+    {
+        let mut session = store_b2.session().await.unwrap();
+        let call_b2 = session
+            .budget_call(&admin, &scope_b2, &call_id_b2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call_b2.state, BudgetCallState::Released);
+        assert_eq!(
+            session.service_state(&admin, "svc-crash-b2").await.unwrap(),
+            ServiceState::Unregistered
+        );
+        session.commit().await.unwrap();
+    }
+    assert_eq!(
+        store_b2
+            .root_budget(&admin, "parent-cr")
+            .await
+            .unwrap()
+            .unwrap()
+            .total_limit_micros,
+        9_999
+    );
+
     // Case D (crash AFTER TX 2 committed rev 1, BEFORE execution closed and BEFORE job finalized):
     // recover_pending closes execution and marks job Succeeded with ServiceRegistered, 0 sends!
     let payload_d = remote_payload("k-crash-d", "svc-crash-d", "parent-cr", 0, 0);
@@ -1597,5 +1711,108 @@ async fn restart_recovery_never_resends_or_double_charges_across_all_crash_point
         .unwrap()
         .unwrap();
     assert!(call_d.execution_closed);
+    session.commit().await.unwrap();
+}
+
+struct StopParentOnPrepareTransport {
+    store: Store,
+    admin: Context,
+    parent_scope: String,
+    sends: AtomicUsize,
+}
+
+#[async_trait]
+impl SmokeTransport for StopParentOnPrepareTransport {
+    fn prepare(&self, _spec: &SmokeRequestSpec) -> Result<()> {
+        let store = self.store.clone();
+        let admin = self.admin.clone();
+        let parent_scope = self.parent_scope.clone();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let amend = parse_root_budget_amend(&json!({
+                    "request_key": "stop-parent-between-tx1-tx1b",
+                    "billing_scope": parent_scope,
+                    "stop": true,
+                    "reason": "owner_stop_before_smoke_dispatch"
+                }))
+                .unwrap();
+                let mut session = store.session().await.unwrap();
+                let now_s = store.now().unwrap();
+                session
+                    .amend_root_budget(&admin, &amend, now_s)
+                    .await
+                    .unwrap();
+                session.commit().await.unwrap();
+            })
+        });
+        Ok(())
+    }
+
+    async fn send(&self, _spec: &SmokeRequestSpec) -> SmokeOutcome {
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        SmokeOutcome::Uncertain
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_parent_between_tx1_and_tx1b_fails_job_with_smoke_parent_exhausted_and_zero_sends()
+{
+    let (_dir, _path, store) = open_store().await;
+    let admin = admin_in("ns-tx1b-stop");
+    authorize_parent(
+        &store,
+        &admin,
+        "parent-tx1b-stop",
+        "USD",
+        vec!["ns-tx1b-stop".into()],
+        10_000,
+        5_000,
+    )
+    .await;
+
+    let transport = Arc::new(StopParentOnPrepareTransport {
+        store: store.clone(),
+        admin: admin.clone(),
+        parent_scope: "parent-tx1b-stop".into(),
+        sends: AtomicUsize::new(0),
+    });
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()])
+        .unwrap()
+        .with_smoke_transport(transport.clone());
+
+    let payload = remote_payload("k-tx1b-stop", "svc-tx1b-stop", "parent-tx1b-stop", 0, 0);
+    let submitted = dispatcher
+        .submit(&admin, "service.register", payload)
+        .await
+        .unwrap();
+    let job = wait_terminal(&dispatcher, &admin, submitted.identity().id).await;
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("smoke_parent_exhausted")),
+        "{job:?}"
+    );
+    assert_eq!(transport.sends.load(Ordering::SeqCst), 0);
+
+    let scope =
+        smoke_billing_scope("ns-tx1b-stop", "admin", "svc-tx1b-stop", "k-tx1b-stop").unwrap();
+    let smoke_root = store.root_budget(&admin, &scope).await.unwrap().unwrap();
+    assert!(smoke_root.stopped);
+
+    let parent = store
+        .root_budget(&admin, "parent-tx1b-stop")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(parent.stopped);
+    assert_eq!(parent.total_limit_micros, 9_999);
+
+    let mut session = store.session().await.unwrap();
+    assert_eq!(
+        session
+            .service_state(&admin, "svc-tx1b-stop")
+            .await
+            .unwrap(),
+        ServiceState::Unregistered
+    );
     session.commit().await.unwrap();
 }
