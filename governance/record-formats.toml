@@ -420,6 +420,11 @@ reason = "content of model_service_registrations table rows and preimage of the 
 anchor = "plan2:AM-38"
 
 [[not_a_format_added]]
+name = "rsia.restore_receipt.v3"
+reason = "restore receipt file in a data directory; not a stored record"
+anchor = "plan2:D-119"
+
+[[not_a_format_added]]
 name = "rsia.routed_model_identity.v1"
 reason = "preimage of the model digest inside a service registration; nothing stores it"
 anchor = "plan2:RV-134"
