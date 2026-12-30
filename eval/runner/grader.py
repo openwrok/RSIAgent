@@ -1170,12 +1170,19 @@ def _run_supervisor_process(
 
 def _verify_control_spawn_healthy(
     *,
+    tmp_root: Path,
     cwd: Path,
     env: Mapping[str, str],
     timeout_secs: float,
     cleanup_deadline_secs: float,
 ) -> bool:
-    """Machine-health check step 1: run a no-op with the same Python interpreter via the same supervisor and launch params."""
+    """Machine-health check step 1:
+      (a) run a no-op with the same Python interpreter via the same supervisor, AND
+      (b) write an executable #!/bin/sh + exit 0 probe inside tmp_root (same filesystem
+          as work/, strictly outside work/) and run it via the same supervisor so a
+          noexec mount on the grading temp directory is detected as GraderError.
+    GraderCleanupError propagates unchanged so runners halt subsequent arms.
+    """
     try:
         ctrl_res = _run_supervisor_process(
             argv=[sys.executable, "-I", "-B", "-c", "pass"],
@@ -1184,12 +1191,52 @@ def _verify_control_spawn_healthy(
             timeout_secs=float(timeout_secs),
             cleanup_deadline_secs=float(cleanup_deadline_secs),
         )
+    except GraderCleanupError:
+        raise
     except (OSError, GraderError):
         return False
+    if (
+        "spawn_error" in ctrl_res
+        or ctrl_res["timed_out"]
+        or int(ctrl_res["returncode"]) != 0
+    ):
+        return False
+
+    probe_path = tmp_root / ".rsia-exec-probe.sh"
+    try:
+        fd = os.open(
+            os.fsencode(str(probe_path)),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o700,
+        )
+        try:
+            os.write(fd, b"#!/bin/sh\nexit 0\n")
+        finally:
+            os.close(fd)
+        os.chmod(probe_path, 0o700)
+    except OSError:
+        return False
+    try:
+        probe_res = _run_supervisor_process(
+            argv=[str(probe_path)],
+            cwd=cwd,
+            env=env,
+            timeout_secs=float(timeout_secs),
+            cleanup_deadline_secs=float(cleanup_deadline_secs),
+        )
+    except GraderCleanupError:
+        raise
+    except (OSError, GraderError):
+        return False
+    finally:
+        try:
+            os.unlink(probe_path)
+        except OSError:
+            pass
     return (
-        "spawn_error" not in ctrl_res
-        and not ctrl_res["timed_out"]
-        and int(ctrl_res["returncode"]) == 0
+        "spawn_error" not in probe_res
+        and not probe_res["timed_out"]
+        and int(probe_res["returncode"]) == 0
     )
 
 
@@ -1376,6 +1423,7 @@ def grade_worktree_copy(
                 and spawn_errno > 0
                 and spawn_errno not in HOST_RESOURCE_SPAWN_ERRNOS
                 and _verify_control_spawn_healthy(
+                    tmp_root=tmp_root,
                     cwd=grade_dir,
                     env=grader_env,
                     timeout_secs=float(timeout_secs),
