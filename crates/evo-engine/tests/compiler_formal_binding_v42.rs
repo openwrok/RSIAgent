@@ -80,7 +80,7 @@ async fn replay_binds_all_eight_origins_strategy_hash_and_untouched_search_paren
 async fn admin_profile_update_refuses_replayed_old_selection_and_old_cache_binding() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("db")).await.unwrap();
-    let f = trusted_compiler_inputs::inputs(
+    let f = trusted_compiler_inputs::complete_v2_inputs(
         "n",
         "p",
         SkillSnapshot::empty(),
@@ -91,25 +91,29 @@ async fn admin_profile_update_refuses_replayed_old_selection_and_old_cache_bindi
         },
         &hash(b"environment"),
     );
-    trusted_compiler_inputs::install(&store, &f).await.unwrap();
+    trusted_compiler_inputs::install_complete_v2(&store, &f)
+        .await
+        .unwrap();
     let worker = Context::new("n", "worker", Role::Worker).unwrap();
-    let admin = Context::new("n", "fixture-admin", Role::Admin).unwrap();
     let id = "formal-profile-p";
     let mut s = store.session().await.unwrap();
     let old: serde_json::Value = s.need(&worker, "artifact", id).await.unwrap();
     s.commit().await.unwrap();
     let mut new = f.frozen.clone();
-    new.id.push_str("-v2");
     new.version = 2;
     new.baseline_skill.content = "new B".into();
-    FormalRegistry::freeze_profile(&admin, &store, new)
+    new.id = new.recompute_id().unwrap();
+    trusted_compiler_inputs::advance_complete_v2_selection(&store, &f, new)
         .await
         .unwrap();
     let mut s = store.session().await.unwrap();
+    let root = vec![("artifact".into(), id.into())];
+    evo_engine::formal_authority::read_typed_closure(&mut s, &worker, &root)
+        .await
+        .expect("new selection must pass read_typed_closure before replaying old selection");
     s.put(&worker, "artifact", id, "fixture-admin", &old)
         .await
         .unwrap();
-    let root = vec![("artifact".into(), id.into())];
     assert!(
         evo_engine::formal_authority::read_typed_closure(&mut s, &worker, &root)
             .await
