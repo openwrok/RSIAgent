@@ -11132,38 +11132,52 @@ impl IndependentEvaluationControl {
             &envelope,
         )
         .await?;
-        if let FormalEvaluationV2::CompleteBatch {
-            evidence_scope,
-            verdict,
-            ..
-        } = &candidate.payload.judgment
-        {
-            let report_digest = formal_report_projection_digest(
-                &mut session,
-                ctx,
+        let (evidence_scope, complete_batch, outcome) = match &candidate.payload.judgment {
+            FormalEvaluationV2::CompleteBatch {
+                evidence_scope,
+                verdict,
+                ..
+            } => (
                 *evidence_scope,
                 true,
-                &candidate.payload.source_ticket_id,
-                &candidate.payload,
+                evo_storage::projection::FormalOutcome::CompleteBatch(*verdict),
+            ),
+            FormalEvaluationV2::EarlyStopped { evidence_scope, .. } => (
+                *evidence_scope,
+                false,
+                evo_storage::projection::FormalOutcome::EarlyStopped,
+            ),
+            FormalEvaluationV2::Invalid { evidence_scope, .. } => (
+                *evidence_scope,
+                false,
+                evo_storage::projection::FormalOutcome::Invalid,
+            ),
+        };
+        let report_digest = formal_report_projection_digest(
+            &mut session,
+            ctx,
+            evidence_scope,
+            complete_batch,
+            &candidate.payload.source_ticket_id,
+            &candidate.payload,
+        )
+        .await?;
+        session
+            .project_report_recorded(
+                ctx,
+                &evo_storage::projection::ReportProjectionInput {
+                    report_id: &logical_id,
+                    report_digest: &report_digest,
+                    record_kind: FORMAL_KIND,
+                    report_kind: evo_storage::projection::ReportKind::Formal,
+                    verdict: evo_storage::projection::formal_verdict(outcome),
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
             )
             .await?;
-            session
-                .project_report_recorded(
-                    ctx,
-                    &evo_storage::projection::ReportProjectionInput {
-                        report_id: &logical_id,
-                        report_digest: &report_digest,
-                        record_kind: FORMAL_KIND,
-                        report_kind: evo_storage::projection::ReportKind::Formal,
-                        verdict: evo_storage::projection::formal_verdict(
-                            evo_storage::projection::FormalOutcome::CompleteBatch(*verdict),
-                        ),
-                        grader_isolation: None,
-                        applicable_config_json: "null",
-                        model_unverified: false,
-                    },
-                )
-                .await?;
+        if complete_batch {
             let candidate_digest = &candidate.original_read.historical_view().candidate_digest;
             let ticket_candidate_id = get_record::<ReadEvaluationTicket>(
                 &mut session,

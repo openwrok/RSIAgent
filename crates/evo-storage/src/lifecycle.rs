@@ -4578,10 +4578,6 @@ async fn cleanup_node_content(
         crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
         let digest = value["bundle_digest"].as_str();
         Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
-    } else if schema == "rsia.typed_artifact_envelope.v1"
-        && let Some(report_id) = crate::projection::report_id_from_envelope(record_kind, &value)
-    {
-        crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id).await?;
     }
     Ok(())
 }

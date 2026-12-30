@@ -160,6 +160,7 @@ struct FormalReport {
     ticket_id: String,
     revoked: bool,
     created_at: Option<i64>,
+    audit_seq: Option<i64>,
 }
 
 #[derive(Default)]
@@ -534,6 +535,7 @@ fn parse_report(id: &str, body: &str) -> Option<(String, FormalReport)> {
             ticket_id,
             revoked: false,
             created_at: None,
+            audit_seq: None,
         },
     ))
 }
@@ -788,6 +790,7 @@ async fn read_audit_times(tx: &mut Transaction<'_, Sqlite>, sources: &mut Source
             };
             if let Some(report) = report_key.and_then(|key| sources.reports.get_mut(key)) {
                 report.created_at.get_or_insert(time);
+                report.audit_seq.get_or_insert(after);
             }
         }
     }
@@ -846,8 +849,8 @@ async fn bind_authority_digests(
 }
 
 /// Per candidate, its complete batch report completed last: by completion time,
-/// then by report id. Releases name no report here.
-fn candidate_reports(sources: &Sources, migrated: i64) -> BTreeMap<&Key, (i64, &Key)> {
+/// then by audit sequence, then by report id. Releases name no report here.
+fn candidate_reports(sources: &Sources, migrated: i64) -> BTreeMap<&Key, (i64, i64, &Key)> {
     let mut latest = BTreeMap::new();
     for (key, report) in &sources.reports {
         if !report.complete_batch {
@@ -856,7 +859,11 @@ fn candidate_reports(sources: &Sources, migrated: i64) -> BTreeMap<&Key, (i64, &
         let Some((candidate, _)) = sources.report_candidate(&key.0, &report.ticket_id) else {
             continue;
         };
-        let this = (report.created_at.unwrap_or(migrated), key);
+        let this = (
+            report.created_at.unwrap_or(migrated),
+            report.audit_seq.unwrap_or(0),
+            key,
+        );
         let last = latest.entry(candidate).or_insert(this);
         *last = (*last).max(this);
     }
@@ -974,7 +981,7 @@ async fn insert_candidates(
         let releases = sources.releases.get(key).map_or(&[][..], Vec::as_slice);
         let (report_id, report_digest) = latest
             .get(key)
-            .and_then(|(_, id)| Some((id.1.as_str(), sources.reports.get(*id)?.digest.as_str())))
+            .and_then(|(_, _, id)| Some((id.1.as_str(), sources.reports.get(*id)?.digest.as_str())))
             .unzip();
         sqlx::query(
             "INSERT INTO view_candidate_index(namespace,seq,candidate_id,parent_digest,
@@ -1271,12 +1278,20 @@ impl Session {
         {
             return Err(Error::Invalid("invalid applicable_config_json".into()));
         }
+        let revoked = report_is_revoked_in_tx(
+            &mut self.tx,
+            ctx.namespace(),
+            input.record_kind,
+            input.report_id,
+        )
+        .await?;
         let key = (ctx.namespace().to_owned(), input.report_id.to_owned());
         if has_row(&mut self.tx, HAS_REPORT, &key).await? {
             sqlx::query(
                 "UPDATE view_report_index
                  SET report_digest=?,record_kind=?,report_kind=?,verdict=?,
-                     grader_isolation=?,applicable_config_json=?,model_unverified=?
+                     grader_isolation=?,applicable_config_json=?,model_unverified=?,
+                     state=CASE WHEN state='revoked' OR ? THEN 'revoked' ELSE state END
                  WHERE namespace=? AND report_id=?",
             )
             .bind(input.report_digest)
@@ -1286,6 +1301,7 @@ impl Session {
             .bind(input.grader_isolation)
             .bind(input.applicable_config_json)
             .bind(i64::from(input.model_unverified))
+            .bind(i64::from(revoked))
             .bind(ctx.namespace())
             .bind(input.report_id)
             .execute(&mut *self.tx)
@@ -1304,7 +1320,7 @@ impl Session {
         sqlx::query(
             "INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,
              report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,
-             state,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,'active',?)",
+             state,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(ctx.namespace())
         .bind(seq)
@@ -1316,12 +1332,83 @@ impl Session {
         .bind(input.grader_isolation)
         .bind(input.applicable_config_json)
         .bind(i64::from(input.model_unverified))
+        .bind(if revoked { "revoked" } else { "active" })
         .bind(created_at_ms)
         .execute(&mut *self.tx)
         .await
         .map_err(internal)?;
         Ok(())
     }
+}
+
+/// Mirrors backfill's `mark_revoked` check inside the writer's transaction so
+/// reports recorded after a tombstone or redaction still project as `revoked`.
+async fn report_is_revoked_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    record_kind: &str,
+    report_id: &str,
+) -> Result<bool> {
+    if record_kind != FORMAL_KIND {
+        return upstream_revoked(tx, namespace, &[("artifact".into(), report_id.to_owned())]).await;
+    }
+    let physical_id = format!("e05-{}", fingerprint(&(FORMAL_KIND, report_id))?);
+    let ticket_id = match artifact_body(tx, namespace, &physical_id).await? {
+        Some(body) => parse_report(&physical_id, &body)
+            .map(|(_, report)| report.ticket_id)
+            .unwrap_or_else(|| report_id.to_owned()),
+        None => report_id.to_owned(),
+    };
+    let ticket_physical_id = format!("e05-{}", fingerprint(&(TICKET_KIND, &ticket_id))?);
+    let mut roots = vec![
+        ("artifact".into(), physical_id),
+        ("artifact".into(), ticket_physical_id.clone()),
+    ];
+    if let Some(ticket_body) = artifact_body(tx, namespace, &ticket_physical_id).await?
+        && let Ok(ticket_value) = serde_json::from_str::<Value>(&ticket_body)
+        && ticket_value["schema_version"].as_str() == Some(ENVELOPE)
+        && ticket_value["record_kind"].as_str() == Some(TICKET_KIND)
+    {
+        let payload = &ticket_value["payload"];
+        let named: BTreeSet<String> = [
+            &payload["candidate_digest"],
+            &payload["candidate_dependency_binding"]["candidate_id"],
+        ]
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+        for cand_id in named {
+            let state: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+            )
+            .bind(namespace)
+            .bind(&cand_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(internal)?;
+            if state.as_deref() == Some("revoked") {
+                return Ok(true);
+            }
+            roots.push(("artifact".into(), cand_id.clone()));
+            roots.push(("candidate".into(), cand_id.clone()));
+            let cand_bodies: Vec<String> = sqlx::query_scalar(
+                "SELECT body FROM objects WHERE namespace=? AND kind IN ('artifact','candidate') AND id=?",
+            )
+            .bind(namespace)
+            .bind(&cand_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(internal)?;
+            for cand_body in cand_bodies {
+                let parsed = parse_candidate::<ResolvedBundleV3>(&cand_id, &cand_body)
+                    .or_else(|| parse_candidate::<ResolvedBundle>(&cand_id, &cand_body));
+                if let Some(candidate) = parsed {
+                    roots.extend(candidate.roots);
+                }
+            }
+        }
+    }
+    upstream_revoked(tx, namespace, &roots).await
 }
 
 /// Extracts the logical `report_id` from a `rsia.typed_artifact_envelope.v1`
