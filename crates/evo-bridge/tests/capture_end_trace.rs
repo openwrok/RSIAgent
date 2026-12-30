@@ -4303,3 +4303,1106 @@ async fn rework_item8_item9_symlink_events_and_concurrent_append_during_upload()
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn rework2_item1_cross_session_pending_dedup_lock_skip_and_scope_isolation() {
+    use evo_bridge::capture::{append_buffer_events, read_buffer_events};
+    use std::collections::HashMap;
+    use std::fs::OpenOptions;
+
+    type RunIngestLog = Arc<Mutex<Vec<(String, String, Vec<String>)>>>;
+    let seen_by_ingest_id: Arc<Mutex<HashMap<String, Vec<String>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let received_by_run: RunIngestLog = Arc::new(Mutex::new(Vec::new()));
+    let promoted_targets: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let sbi = seen_by_ingest_id.clone();
+    let rbr = received_by_run.clone();
+    let pt = promoted_targets.clone();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "caller": {"role": "host"},
+                        "memory_banks": [{"bank_id": "bank_r2_1", "bank_epoch_id": "bep_r2_1", "state": "active"}]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/host/memory/ingest_trace",
+            post(move |body: Bytes| {
+                let sbi = sbi.clone();
+                let rbr = rbr.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let ing_id = v["ingest_id"].as_str().unwrap().to_owned();
+                    let run_id = v["run_id"].as_str().unwrap().to_owned();
+                    let cmds: Vec<String> = v["trace_events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|e| e["command"].as_str().map(str::to_owned))
+                        .collect();
+                    let mut map = sbi.lock().unwrap();
+                    if let Some(prev) = map.get(&ing_id) {
+                        if prev != &cmds {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({"error_code": "ingest_payload_mismatch"})),
+                            );
+                        }
+                    } else {
+                        map.insert(ing_id.clone(), cmds.clone());
+                    }
+                    drop(map);
+                    rbr.lock().unwrap().push((run_id, ing_id, cmds));
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "committed",
+                            "records": [{
+                                "record_id": "rec_r2_1",
+                                "state": "active",
+                                "content_sha256": "a".repeat(64)
+                            }]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/host/memory/promote_scope",
+            post(move |body: Bytes| {
+                let pt = pt.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    pt.lock().unwrap().push((
+                        v["source_run_id"].as_str().unwrap().to_owned(),
+                        v["target_scope"].as_str().unwrap().to_owned(),
+                    ));
+                    (StatusCode::OK, Json(json!({"status": "promoted"})))
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let tok_file = dir.path().join("host.tok");
+    write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let runtime = CaptureRuntimeConfig {
+        lock_timeout: Duration::from_millis(80),
+        ..CaptureRuntimeConfig::default()
+    };
+
+    // (1a + 1c) Session A crashed after writing `<sid_a>.1.pending.json` (events 0..3)
+    // BEFORE trimming A's `events.jsonl` (which now has 0..5 after A appended 2 more events).
+    // A has `scope_id: null`. Session B runs `end` with `--scope proj:scopeb`:
+    //   - B MUST deduplicate A's buffer under A's lock BEFORE resending & deleting A's pending;
+    //   - B MUST NOT promote A to `proj:scopeb`;
+    //   - Later A's `end` sends ONLY events 3..5 under batch 2 (ZERO duplicates, ZERO 409!).
+    let st_a = dir.path().join("st-1a");
+    let sid_a = derive_session_id(Tool::ClaudeCode, "sess-r2-a").unwrap();
+    let paths_a = StatePaths::new(&st_a, Tool::ClaudeCode, &sid_a);
+    let sid_b = derive_session_id(Tool::ClaudeCode, "sess-r2-b").unwrap();
+    let paths_b = StatePaths::new(&st_a, Tool::ClaudeCode, &sid_b);
+    fs::create_dir_all(&paths_a.tool_dir).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&st_a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&paths_a.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    write_recall_state(&paths_a.recall_all, "run_r2_a");
+    write_recall_state(&paths_b.recall_all, "run_r2_b");
+
+    let a_events: Vec<_> = (0..5)
+        .map(|i| {
+            make_exec_buffer_event(&format!("ca-{i}"), &format!("a-cmd-{i}"), &format!("o-{i}"))
+        })
+        .collect();
+    append_buffer_events(&paths_a, &a_events, Duration::from_secs(1)).unwrap();
+    let a_pending_trace: Vec<TraceEvent> = a_events[..3]
+        .iter()
+        .enumerate()
+        .map(|(i, ev)| ev.clone().into_trace_event(i as u32))
+        .collect();
+    write_mode_0600(
+        &paths_a.pending(1),
+        serde_json::to_vec(&json!({
+            "schema_version": "rsia.memory_ingest.v1",
+            "bank_id": "bank_r2_1",
+            "bank_epoch_id": "bep_r2_1",
+            "ingest_id": derive_ingest_id(sid_a.as_str(), 1),
+            "run_id": "run_r2_a",
+            "scope_id": "@session",
+            "role_tag": "main",
+            "trace_events": a_pending_trace,
+            "workspace_diff_attachment": null
+        }))
+        .unwrap()
+        .as_slice(),
+    );
+    write_mode_0600(
+        &paths_a.capture_state(),
+        json!({
+            "schema": HOOK_CAPTURE_STATE_SCHEMA,
+            "next_batch": 1,
+            "ended": false,
+            "worktree_root": null,
+            "checkpoint_state_dir": null,
+            "pre_tree_sha": null,
+            "post_tree_sha": null,
+            "post_worktree_state_sha256": null,
+            "post_gap_reasons": [],
+            "scope_id": null
+        })
+        .to_string()
+        .as_bytes(),
+    );
+
+    append_buffer_events(
+        &paths_b,
+        &[make_exec_buffer_event("cb-0", "b-cmd-0", "bo-0")],
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    let opts_b = CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(CapturePhase::End),
+        endpoint: Some(ep.clone()),
+        host_token_file: Some(tok_file.clone()),
+        state_dir: st_a.clone(),
+        bank_id: None,
+        scope: Some(evo_bridge::scope::validate_user_scope_id("proj:scopeb").unwrap()),
+        no_diff: true,
+        no_trace: true,
+        print_request: false,
+    };
+    let res_b = run_capture(
+        &opts_b,
+        json!({"session_id": "sess-r2-b", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(res_b.exit_code, 0);
+    assert!(
+        !paths_a.pending(1).exists(),
+        "B resends and deletes A's pending(1)"
+    );
+    let rem_a = read_buffer_events(&paths_a, Duration::from_secs(1)).unwrap();
+    let rem_a_cmds: Vec<_> = rem_a.iter().filter_map(|e| e.command.clone()).collect();
+    assert_eq!(
+        rem_a_cmds,
+        vec!["a-cmd-3", "a-cmd-4"],
+        "cross-session resend by B must dedup A's buffer under A's lock before deleting A's pending"
+    );
+    assert_eq!(
+        promoted_targets.lock().unwrap().as_slice(),
+        &[("run_r2_b".to_owned(), "proj:scopeb".to_owned())],
+        "cross-session resend must never borrow B's --scope for A"
+    );
+
+    let opts_a = CaptureCliOptions {
+        scope: Some(evo_bridge::scope::validate_user_scope_id("proj:scopea").unwrap()),
+        ..opts_b.clone()
+    };
+    let res_a = run_capture(
+        &opts_a,
+        json!({"session_id": "sess-r2-a", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(res_a.exit_code, 0);
+    assert!(!paths_a.events.exists());
+    let all_a_cmds: Vec<String> = received_by_run
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(r, _, _)| r == "run_r2_a")
+        .flat_map(|(_, _, cmds)| cmds.iter().cloned())
+        .collect();
+    assert_eq!(
+        all_a_cmds,
+        vec!["a-cmd-0", "a-cmd-1", "a-cmd-2", "a-cmd-3", "a-cmd-4"],
+        "each event of session A must be sent exactly once across B proxy resend + A end"
+    );
+
+    // (1b) Holding exclusive lock on A2's `<sid_a2>.lock` causes B2's `end` to SKIP A2's pending
+    //      without sending or deleting it, while B2 still completes cleanly!
+    received_by_run.lock().unwrap().clear();
+    let st_lock = dir.path().join("st-1b");
+    let sid_a2 = derive_session_id(Tool::ClaudeCode, "sess-r2-locked-a").unwrap();
+    let paths_a2 = StatePaths::new(&st_lock, Tool::ClaudeCode, &sid_a2);
+    let sid_b2 = derive_session_id(Tool::ClaudeCode, "sess-r2-unlocked-b").unwrap();
+    let paths_b2 = StatePaths::new(&st_lock, Tool::ClaudeCode, &sid_b2);
+    fs::create_dir_all(&paths_a2.tool_dir).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&st_lock, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&paths_a2.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    write_recall_state(&paths_b2.recall_all, "run_r2_b2");
+    append_buffer_events(&paths_a2, &a_events[..2], Duration::from_secs(1)).unwrap();
+    write_mode_0600(
+        &paths_a2.pending(1),
+        serde_json::to_vec(&json!({
+            "schema_version": "rsia.memory_ingest.v1",
+            "bank_id": "bank_r2_1",
+            "bank_epoch_id": "bep_r2_1",
+            "ingest_id": derive_ingest_id(sid_a2.as_str(), 1),
+            "run_id": "run_r2_a2",
+            "scope_id": "@session",
+            "role_tag": "main",
+            "trace_events": a_events[..2].iter().enumerate().map(|(i, e)| e.clone().into_trace_event(i as u32)).collect::<Vec<_>>(),
+            "workspace_diff_attachment": null
+        }))
+        .unwrap()
+        .as_slice(),
+    );
+    append_buffer_events(
+        &paths_b2,
+        &[make_exec_buffer_event("cb2-0", "b2-cmd-0", "bo2")],
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&paths_a2.lock)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let opts_b2 = CaptureCliOptions {
+        state_dir: st_lock,
+        ..opts_b
+    };
+    let res_b2 = run_capture(
+        &opts_b2,
+        json!({"session_id": "sess-r2-unlocked-b", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    drop(lock_file);
+    assert_eq!(res_b2.exit_code, 0);
+    assert!(
+        paths_a2.pending(1).exists(),
+        "when A2's lock is held, B2 must skip A2's pending without sending or deleting it"
+    );
+    assert!(
+        !received_by_run
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(r, _, _)| r == "run_r2_a2"),
+        "locked foreign pending must not be sent while lock is contended"
+    );
+    assert!(
+        received_by_run
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(r, _, _)| r == "run_r2_b2"),
+        "B2 itself must still finish cleanly"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn rework2_item2_idle_checkpoint_only_session_survives_30m_and_prunes_at_7d() {
+    let ckpt_bin = locate_checkpoint_bin();
+    let captured_diffs: Arc<Mutex<Vec<Option<Value>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cd = captured_diffs.clone();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "caller": {"role": "host"},
+                        "memory_banks": [{"bank_id": "bank_r2_2", "bank_epoch_id": "bep_r2_2", "state": "active"}]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/host/memory/ingest_trace",
+            post(move |body: Bytes| {
+                let cd = cd.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    cd.lock().unwrap().push(
+                        v.get("workspace_diff_attachment")
+                            .cloned()
+                            .filter(|d| !d.is_null()),
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(json!({"status": "no_candidates", "records": []})),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let state_root = dir.path().join("state");
+    let tok_file = dir.path().join("host.tok");
+    write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let runtime = CaptureRuntimeConfig {
+        checkpoint_bin: Some(ckpt_bin),
+        legacy_idle_age: Duration::ZERO,
+        unlinked_buffer_max_age: Duration::from_secs(7 * 24 * 3600),
+        ..CaptureRuntimeConfig::default()
+    };
+
+    let make_opts = |phase: CapturePhase| CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(phase),
+        endpoint: Some(ep.clone()),
+        host_token_file: Some(tok_file.clone()),
+        state_dir: state_root.clone(),
+        bank_id: None,
+        scope: None,
+        no_diff: false,
+        no_trace: true,
+        print_request: false,
+    };
+
+    // 1. Live session A runs `start` ONLY (checkpoint created, ZERO events ever buffered, next_batch=1).
+    let sid_a = derive_session_id(Tool::ClaudeCode, "sess-r2-live-idle").unwrap();
+    let paths_a = StatePaths::new(&state_root, Tool::ClaudeCode, &sid_a);
+    let pre_ref_a = format!("refs/rsia/checkpoints/{}/session/0/pre", sid_a.as_str());
+    run_capture(
+        &make_opts(CapturePhase::Start),
+        json!({"session_id": "sess-r2-live-idle", "hook_event_name": "SessionStart", "cwd": repo.to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert!(git_ref_exists(&repo, &pre_ref_a));
+    assert!(paths_a.checkpoint_state_dir().is_dir());
+
+    // 2. Another session B starts after >=30 min idle -> MUST NOT touch A's checkpoint ref, `.ckpt`, or `ended`!
+    run_capture(
+        &make_opts(CapturePhase::Start),
+        json!({"session_id": "sess-r2-other-start", "hook_event_name": "SessionStart", "cwd": repo.to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert!(
+        git_ref_exists(&repo, &pre_ref_a),
+        "live session with no events/batches must NOT lose its pre ref under 30m legacy sweep"
+    );
+    assert!(
+        paths_a.checkpoint_state_dir().is_dir(),
+        "live session with no events/batches must NOT lose its .ckpt under 30m legacy sweep"
+    );
+    let st_a: Value =
+        serde_json::from_str(&fs::read_to_string(paths_a.capture_state()).unwrap()).unwrap();
+    assert_eq!(st_a["ended"], json!(false));
+
+    // 3. Session A edits a tracked file, records an event, and ends -> diff IS preserved!
+    fs::write(repo.join("README.md"), "updated by live session A\n").unwrap();
+    write_recall_state(&paths_a.recall_all, "run_r2_live_a");
+    run_capture(
+        &make_opts(CapturePhase::Event),
+        json!({
+            "session_id": "sess-r2-live-idle",
+            "hook_event_name": "PostToolUse",
+            "cwd": repo.to_str().unwrap(),
+            "tool_name": "Bash",
+            "tool_use_id": "tu_live_a",
+            "tool_input": {"command": "echo edit"},
+            "tool_response": {"stdout": "ok"}
+        })
+        .to_string()
+        .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    run_capture(
+        &make_opts(CapturePhase::End),
+        json!({"session_id": "sess-r2-live-idle", "hook_event_name": "SessionEnd", "cwd": repo.to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert!(
+        captured_diffs.lock().unwrap().iter().any(|d| d.is_some()),
+        "live session A resuming after 30m must still produce workspace_diff_attachment on end"
+    );
+
+    // 4. Checkpoint-only session C inactive for 7 days IS pruned by 7-day prune!
+    let sid_c = derive_session_id(Tool::ClaudeCode, "sess-r2-7d-ckpt").unwrap();
+    let paths_c = StatePaths::new(&state_root, Tool::ClaudeCode, &sid_c);
+    let pre_ref_c = format!("refs/rsia/checkpoints/{}/session/0/pre", sid_c.as_str());
+    run_capture(
+        &make_opts(CapturePhase::Start),
+        json!({"session_id": "sess-r2-7d-ckpt", "hook_event_name": "SessionStart", "cwd": repo.to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert!(git_ref_exists(&repo, &pre_ref_c));
+    assert!(paths_c.checkpoint_state_dir().is_dir());
+
+    prune_unlinked_buffers(
+        &paths_c.tool_dir,
+        Tool::ClaudeCode,
+        &state_root,
+        Duration::ZERO,
+    );
+    assert!(
+        !git_ref_exists(&repo, &pre_ref_c),
+        "checkpoint-only session inactive >=7 days must have its pre ref pruned"
+    );
+    assert!(
+        !paths_c.checkpoint_state_dir().exists(),
+        "checkpoint-only session inactive >=7 days must have its .ckpt dir pruned"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn rework2_item3_end_persists_post_tree_sha_immediately_before_diff_and_cleans_on_retry() {
+    let real_ckpt_bin = locate_checkpoint_bin();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "caller": {"role": "host"},
+                        "memory_banks": [{"bank_id": "bank_r2_3", "bank_epoch_id": "bep_r2_3", "state": "active"}]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/host/memory/ingest_trace",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({"status": "no_candidates", "records": []})),
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let state_root = dir.path().join("state");
+    let tok_file = dir.path().join("host.tok");
+    write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+
+    let sid = derive_session_id(Tool::ClaudeCode, "sess-r2-post-persist").unwrap();
+    let paths = StatePaths::new(&state_root, Tool::ClaudeCode, &sid);
+    let pre_ref = format!("refs/rsia/checkpoints/{}/session/0/pre", sid.as_str());
+    let post_ref = format!("refs/rsia/checkpoints/{}/session/0/post", sid.as_str());
+    let observed_state_file = dir.path().join("observed-capture-state.json");
+
+    let wrapper = dir.path().join("ckpt-wrapper.sh");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"diff-verify\" ]; then\n  cp '{}' '{}'\nfi\nexec '{}' \"$@\"\n",
+        paths.capture_state().display(),
+        observed_state_file.display(),
+        real_ckpt_bin.display(),
+    );
+    fs::write(&wrapper, script).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let runtime = CaptureRuntimeConfig {
+        checkpoint_bin: Some(wrapper),
+        ..CaptureRuntimeConfig::default()
+    };
+    let make_opts = |phase: CapturePhase| CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(phase),
+        endpoint: Some(ep.clone()),
+        host_token_file: Some(tok_file.clone()),
+        state_dir: state_root.clone(),
+        bank_id: None,
+        scope: None,
+        no_diff: false,
+        no_trace: true,
+        print_request: false,
+    };
+
+    run_capture(
+        &make_opts(CapturePhase::Start),
+        json!({"session_id": "sess-r2-post-persist", "hook_event_name": "SessionStart", "cwd": repo.to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    write_recall_state(&paths.recall_all, "run_r2_3");
+    fs::write(repo.join("README.md"), "modified before end\n").unwrap();
+    evo_bridge::capture::append_buffer_events(
+        &paths,
+        &[make_exec_buffer_event("c3", "echo post", "ok")],
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    // Pre-create a directory at `<sid>.1.pending.json` so `end` #1 aborts right AFTER
+    // `capture_post_checkpoint` + `diff-verify`, simulating crash before staging completes!
+    fs::create_dir(paths.pending(1)).unwrap();
+
+    let r1 = run_capture(
+        &make_opts(CapturePhase::End),
+        json!({"session_id": "sess-r2-post-persist", "hook_event_name": "SessionEnd", "cwd": repo.to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r1.exit_code, 0);
+    assert!(
+        git_ref_exists(&repo, &post_ref),
+        "post ref exists after aborted end #1"
+    );
+
+    let snap: Value =
+        serde_json::from_str(&fs::read_to_string(&observed_state_file).unwrap()).unwrap();
+    let actual_post_oid = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["show-ref", "--verify", "--hash", &post_ref])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    assert_eq!(
+        snap["post_tree_sha"].as_str(),
+        Some(actual_post_oid.as_str()),
+        "end MUST persist newly captured post_tree_sha immediately before diff-verify/staging"
+    );
+
+    fs::remove_dir(paths.pending(1)).unwrap();
+    let r2 = run_capture(
+        &make_opts(CapturePhase::End),
+        json!({"session_id": "sess-r2-post-persist", "hook_event_name": "SessionEnd", "cwd": repo.to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r2.exit_code, 0);
+    assert!(!git_ref_exists(&repo, &pre_ref));
+    assert!(
+        !git_ref_exists(&repo, &post_ref),
+        "post ref must be cleanly deleted on retry end without OID mismatch"
+    );
+    assert!(
+        !r2.stderr_lines
+            .iter()
+            .any(|l| l == "checkpoint_ref_oid_mismatch"),
+        "retry end must not hit checkpoint_ref_oid_mismatch: {:?}",
+        r2.stderr_lines
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn rework2_extra_staging_order_batch_collision_last_trimmed_head_drop_and_own_pending_cleanup()
+ {
+    use evo_bridge::capture::{append_buffer_events, read_buffer_events};
+
+    type BatchCmdLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+    let fail_ingest_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let sent_batches: BatchCmdLog = Arc::new(Mutex::new(Vec::new()));
+    let (tx_pause, rx_pause) = tokio::sync::oneshot::channel::<()>();
+    let (tx_resume, rx_resume) = tokio::sync::oneshot::channel::<()>();
+    let pause_on_run: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let tx_pause = Arc::new(Mutex::new(Some(tx_pause)));
+    let rx_resume = Arc::new(tokio::sync::Mutex::new(Some(rx_resume)));
+
+    let fi = fail_ingest_id.clone();
+    let sb = sent_batches.clone();
+    let por = pause_on_run.clone();
+    let tp = tx_pause.clone();
+    let rr = rx_resume.clone();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "caller": {"role": "host"},
+                        "memory_banks": [{"bank_id": "bank_ex", "bank_epoch_id": "bep_ex", "state": "active"}]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/host/memory/ingest_trace",
+            post(move |body: Bytes| {
+                let fi = fi.clone();
+                let sb = sb.clone();
+                let por = por.clone();
+                let tp = tp.clone();
+                let rr = rr.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let run_id = v["run_id"].as_str().unwrap_or("").to_owned();
+                    let ing_id = v["ingest_id"].as_str().unwrap_or("").to_owned();
+                    if por.lock().unwrap().as_deref() == Some(run_id.as_str()) {
+                        if let Some(tx) = tp.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rr.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                    }
+                    if fi.lock().unwrap().as_deref() == Some(ing_id.as_str()) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error_code": "extraction_budget_exceeded"})),
+                        );
+                    }
+                    let cmds: Vec<String> = v["trace_events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|e| e["command"].as_str().map(str::to_owned))
+                        .collect();
+                    sb.lock().unwrap().push((ing_id, cmds));
+                    (
+                        StatusCode::OK,
+                        Json(json!({"status": "no_candidates", "records": []})),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let tok_file = dir.path().join("host.tok");
+    write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let ckpt_bin = locate_checkpoint_bin();
+    let runtime = CaptureRuntimeConfig {
+        checkpoint_bin: Some(ckpt_bin),
+        retry_backoffs: [
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        ],
+        ..CaptureRuntimeConfig::default()
+    };
+
+    let make_opts = |st: PathBuf, phase: CapturePhase, no_diff: bool| CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(phase),
+        endpoint: Some(ep.clone()),
+        host_token_file: Some(tok_file.clone()),
+        state_dir: st,
+        bank_id: None,
+        scope: Some(evo_bridge::scope::validate_user_scope_id("proj:extra").unwrap()),
+        no_diff,
+        no_trace: true,
+        print_request: false,
+    };
+
+    // (E1) Order check: pending write failure MUST leave `events.jsonl` 100% untrimmed!
+    {
+        let st = dir.path().join("st-e1");
+        let sid = derive_session_id(Tool::ClaudeCode, "sess-e1-order").unwrap();
+        let paths = StatePaths::new(&st, Tool::ClaudeCode, &sid);
+        fs::create_dir_all(&paths.tool_dir).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&paths.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_recall_state(&paths.recall_all, "run_e1");
+        append_buffer_events(
+            &paths,
+            &[
+                make_exec_buffer_event("e1-0", "keep-0", "ok"),
+                make_exec_buffer_event("e1-1", "keep-1", "ok"),
+            ],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        fs::create_dir(paths.pending(1)).unwrap();
+        let r = run_capture(
+            &make_opts(st, CapturePhase::End, true),
+            json!({"session_id": "sess-e1-order", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+                .to_string()
+                .as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        assert_eq!(r.exit_code, 0);
+        let after = read_buffer_events(&paths, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            after.len(),
+            2,
+            "failed pending write MUST NEVER trim events.jsonl beforehand"
+        );
+    }
+
+    // (E2) Batch num avoids existing pending collision even when `capture.json` still says `next_batch: 1`!
+    {
+        let st = dir.path().join("st-e2");
+        let sid = derive_session_id(Tool::ClaudeCode, "sess-e2-collide").unwrap();
+        let paths = StatePaths::new(&st, Tool::ClaudeCode, &sid);
+        fs::create_dir_all(&paths.tool_dir).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&paths.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_recall_state(&paths.recall_all, "run_e2");
+        let ing1 = derive_ingest_id(sid.as_str(), 1);
+        *fail_ingest_id.lock().unwrap() = Some(ing1.clone());
+        let p1_bytes = serde_json::to_vec(&json!({
+            "schema_version": "rsia.memory_ingest.v1",
+            "bank_id": "bank_ex",
+            "bank_epoch_id": "bep_ex",
+            "ingest_id": ing1,
+            "run_id": "run_e2",
+            "scope_id": "@session",
+            "role_tag": "main",
+            "trace_events": [make_exec_buffer_event("e2-old", "old-batch1", "ok").into_trace_event(0)],
+            "workspace_diff_attachment": null
+        }))
+        .unwrap();
+        write_mode_0600(&paths.pending(1), &p1_bytes);
+        write_mode_0600(
+            &paths.capture_state(),
+            json!({
+                "schema": HOOK_CAPTURE_STATE_SCHEMA,
+                "next_batch": 1,
+                "last_trimmed_batch": 1,
+                "ended": false,
+                "worktree_root": null,
+                "checkpoint_state_dir": null,
+                "pre_tree_sha": null,
+                "post_tree_sha": null,
+                "post_worktree_state_sha256": null,
+                "post_gap_reasons": [],
+                "scope_id": "proj:extra"
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        append_buffer_events(
+            &paths,
+            &[make_exec_buffer_event("e2-new", "new-batch2", "ok")],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        sent_batches.lock().unwrap().clear();
+        run_capture(
+            &make_opts(st, CapturePhase::End, true),
+            json!({"session_id": "sess-e2-collide", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+                .to_string()
+                .as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        assert_eq!(
+            fs::read(paths.pending(1)).unwrap(),
+            p1_bytes,
+            "existing pending(1) must NEVER be overwritten when next_batch lags behind"
+        );
+        let batches = sent_batches.lock().unwrap().clone();
+        assert_eq!(
+            batches,
+            vec![(
+                derive_ingest_id(sid.as_str(), 2),
+                vec!["new-batch2".to_owned()]
+            )],
+            "new event must be staged as batch 2 to avoid colliding with existing pending(1)"
+        );
+        *fail_ingest_id.lock().unwrap() = None;
+    }
+
+    // (E3) `last_trimmed_batch` filter: already-trimmed pending(1) containing [E_same] MUST NOT
+    //      dedup a brand-new identical [E_same] appended afterward!
+    {
+        let st = dir.path().join("st-e3");
+        let sid = derive_session_id(Tool::ClaudeCode, "sess-e3-last-trimmed").unwrap();
+        let paths = StatePaths::new(&st, Tool::ClaudeCode, &sid);
+        fs::create_dir_all(&paths.tool_dir).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&paths.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_recall_state(&paths.recall_all, "run_e3");
+        let same_ev = make_exec_buffer_event("same-call", "echo same", "same");
+        write_mode_0600(
+            &paths.pending(1),
+            serde_json::to_vec(&json!({
+                "schema_version": "rsia.memory_ingest.v1",
+                "bank_id": "bank_ex",
+                "bank_epoch_id": "bep_ex",
+                "ingest_id": derive_ingest_id(sid.as_str(), 1),
+                "run_id": "run_e3",
+                "scope_id": "@session",
+                "role_tag": "main",
+                "trace_events": [same_ev.clone().into_trace_event(0)],
+                "workspace_diff_attachment": null
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        write_mode_0600(
+            &paths.capture_state(),
+            json!({
+                "schema": HOOK_CAPTURE_STATE_SCHEMA,
+                "next_batch": 2,
+                "last_trimmed_batch": 1,
+                "ended": false,
+                "worktree_root": null,
+                "checkpoint_state_dir": null,
+                "pre_tree_sha": null,
+                "post_tree_sha": null,
+                "post_worktree_state_sha256": null,
+                "post_gap_reasons": [],
+                "scope_id": "proj:extra"
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        append_buffer_events(&paths, &[same_ev], Duration::from_secs(1)).unwrap();
+
+        sent_batches.lock().unwrap().clear();
+        run_capture(
+            &make_opts(st, CapturePhase::End, true),
+            json!({"session_id": "sess-e3-last-trimmed", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+                .to_string()
+                .as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        let batches = sent_batches.lock().unwrap().clone();
+        assert_eq!(
+            batches.len(),
+            2,
+            "last_trimmed_batch=1 must prevent dedup from stripping newly appended identical event: {batches:?}"
+        );
+    }
+
+    // (E4) Head-dropped dedup: `events.jsonl` has [drop0, drop1, keep0, keep1, tail],
+    //      while `pending(1)` has ONLY [keep0, keep1] (oldest 2 head-dropped before crash prior to trim).
+    {
+        let st = dir.path().join("st-e4");
+        let sid = derive_session_id(Tool::ClaudeCode, "sess-e4-head-drop").unwrap();
+        let paths = StatePaths::new(&st, Tool::ClaudeCode, &sid);
+        fs::create_dir_all(&paths.tool_dir).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&paths.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_recall_state(&paths.recall_all, "run_e4");
+        let evs = vec![
+            make_exec_buffer_event("hd-0", "drop-0", "d0"),
+            make_exec_buffer_event("hd-1", "drop-1", "d1"),
+            make_exec_buffer_event("hd-2", "keep-0", "k0"),
+            make_exec_buffer_event("hd-3", "keep-1", "k1"),
+            make_exec_buffer_event("hd-4", "tail-0", "t0"),
+        ];
+        append_buffer_events(&paths, &evs, Duration::from_secs(1)).unwrap();
+        write_mode_0600(
+            &paths.pending(1),
+            serde_json::to_vec(&json!({
+                "schema_version": "rsia.memory_ingest.v1",
+                "bank_id": "bank_ex",
+                "bank_epoch_id": "bep_ex",
+                "ingest_id": derive_ingest_id(sid.as_str(), 1),
+                "run_id": "run_e4",
+                "scope_id": "@session",
+                "role_tag": "main",
+                "trace_events": [
+                    evs[2].clone().into_trace_event(0),
+                    evs[3].clone().into_trace_event(1),
+                ],
+                "workspace_diff_attachment": null
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+
+        sent_batches.lock().unwrap().clear();
+        run_capture(
+            &make_opts(st, CapturePhase::End, true),
+            json!({"session_id": "sess-e4-head-drop", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+                .to_string()
+                .as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        let flat_cmds: Vec<String> = sent_batches
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, cmds)| cmds.iter().cloned())
+            .collect();
+        assert_eq!(
+            flat_cmds,
+            vec!["keep-0", "keep-1", "tail-0"],
+            "head-drop dedup must drop prefix [drop-0, drop-1, keep-0, keep-1] and send tail-0 once"
+        );
+    }
+
+    // (E5) Cleanup checks own pending: if a concurrent `<sid>.99.pending.json` appears for THIS
+    //      session while batch 1 succeeds (`own_transient_failed == false`, `events.jsonl` empty),
+    //      cleanup MUST NOT delete THIS session's checkpoint refs/dir or mark `ended = true`!
+    {
+        let repo = dir.path().join("repo-e5");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        let st = dir.path().join("st-e5");
+        let sid = derive_session_id(Tool::ClaudeCode, "sess-e5-own-pending").unwrap();
+        let paths = StatePaths::new(&st, Tool::ClaudeCode, &sid);
+        let pre_ref = format!("refs/rsia/checkpoints/{}/session/0/pre", sid.as_str());
+
+        run_capture(
+            &make_opts(st.clone(), CapturePhase::Start, false),
+            json!({"session_id": "sess-e5-own-pending", "hook_event_name": "SessionStart", "cwd": repo.to_str().unwrap()})
+                .to_string()
+                .as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        assert!(git_ref_exists(&repo, &pre_ref));
+        assert!(paths.checkpoint_state_dir().is_dir());
+        write_recall_state(&paths.recall_all, "run_e5");
+        append_buffer_events(
+            &paths,
+            &[make_exec_buffer_event("e5-0", "echo e5", "ok")],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        *pause_on_run.lock().unwrap() = Some("run_e5".into());
+        let p99 = paths.pending(99);
+        let sid_s = sid.as_str().to_owned();
+        let planter = tokio::spawn(async move {
+            rx_pause.await.unwrap();
+            write_mode_0600(
+                &p99,
+                serde_json::to_vec(&json!({
+                    "schema_version": "rsia.memory_ingest.v1",
+                    "bank_id": "bank_ex",
+                    "bank_epoch_id": "bep_ex",
+                    "ingest_id": derive_ingest_id(&sid_s, 99),
+                    "run_id": "run_e5",
+                    "scope_id": "@session",
+                    "role_tag": "main",
+                    "trace_events": [],
+                    "workspace_diff_attachment": null
+                }))
+                .unwrap()
+                .as_slice(),
+            );
+            let _ = tx_resume.send(());
+        });
+
+        let opts_e5 = make_opts(st, CapturePhase::End, false);
+        run_capture(
+            &opts_e5,
+            json!({"session_id": "sess-e5-own-pending", "hook_event_name": "SessionEnd", "cwd": repo.to_str().unwrap()})
+                .to_string()
+                .as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        planter.await.unwrap();
+
+        assert!(
+            git_ref_exists(&repo, &pre_ref),
+            "cleanup MUST NOT delete pre ref while THIS session still has own pending(99)"
+        );
+        assert!(
+            paths.checkpoint_state_dir().is_dir(),
+            "cleanup MUST NOT delete .ckpt while THIS session still has own pending(99)"
+        );
+        let st_val: Value =
+            serde_json::from_str(&fs::read_to_string(paths.capture_state()).unwrap()).unwrap();
+        assert_eq!(
+            st_val["ended"],
+            json!(false),
+            "cleanup MUST NOT mark ended=true while THIS session still has own pending(99)"
+        );
+    }
+
+    srv.abort();
+}
