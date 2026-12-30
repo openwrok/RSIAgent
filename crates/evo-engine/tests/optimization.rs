@@ -1773,9 +1773,8 @@ async fn exercise_terminal_outcomes<'a>(make_request: impl Fn() -> OptimizationS
 
 async fn exercise_missing_watermark<'a>(make_request: impl Fn() -> OptimizationStepRequest<'a>) {
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("missing-watermark.sqlite3"))
-        .await
-        .unwrap();
+    let db_path = directory.path().join("missing-watermark.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
     // Restore source and grant objects without their watermark; never interpret this as an empty new namespace.
     seed_authority_with_watermark(&store, &make_request(), false).await;
     let context = Context::new("tenant", "worker", Role::Worker).unwrap();
@@ -1811,6 +1810,19 @@ async fn exercise_missing_watermark<'a>(make_request: impl Fn() -> OptimizationS
         .await
         .unwrap();
     session.commit().await.unwrap();
+    // First real write wrote the level-0 row (plan2:D-119); delete it directly
+    // to exercise missing-watermark refusal without auto-recreation.
+    {
+        let pool =
+            evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+                .await
+                .unwrap();
+        evo_storage::sqlx::query("DELETE FROM revoke_watermark WHERE namespace='tenant'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
     let journal = StoreOptimizationJournal::new(store.clone(), context.clone(), "worker").unwrap();
     assert!(
         matches!(journal.reload(&fact.artifact_id).await,Err(Error::Conflict(message)) if message.contains("missing source revoke watermark"))

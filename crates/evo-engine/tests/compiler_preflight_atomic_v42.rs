@@ -188,7 +188,10 @@ async fn full_compiler_use_gate_and_effect_share_the_same_caller_transaction() {
         .unwrap();
     let mut s = store.session().await.unwrap();
     assert!(usage.verify_current(&mut s, &worker).await.is_err());
-    assert_eq!(s.watermark(&worker).await.unwrap(), None);
+    assert_eq!(
+        s.watermark(&worker).await.unwrap(),
+        Some((0, evo_storage::ZERO_WATERMARK_DIGEST.to_owned()))
+    );
     drop(s);
     store.close().await;
 }

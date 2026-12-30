@@ -3851,6 +3851,7 @@ async fn authorize_root_budget_in_tx(
     .await
     .map_err(internal)?;
     for namespace in &namespaces {
+        crate::ensure_level0_revoke_watermark_for_write(tx, namespace).await?;
         sqlx::query("INSERT INTO root_budget_namespaces(billing_scope,namespace) VALUES(?,?)")
             .bind(&authorization.billing_scope)
             .bind(namespace)
@@ -6146,6 +6147,7 @@ async fn ensure_budget_call_ref_typed(
         }
         return Ok(Ok(old));
     }
+    crate::ensure_level0_revoke_watermark_for_write(tx, ctx.namespace()).await?;
     sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,'artifact',?,?,?)")
         .bind(ctx.namespace())
         .bind(&reference.id)
