@@ -2597,7 +2597,10 @@ async fn scan_objects_streaming(
                 });
         };
 
-        let is_candidate_family = kind == "candidate"
+        let is_ordinary_skill_proposal = kind == "candidate"
+            && value.get("schema_version").is_none()
+            && value.get("proposal").is_some_and(Value::is_object);
+        let is_candidate_family = (kind == "candidate" && !is_ordinary_skill_proposal)
             || (kind == "artifact" && schema.starts_with("rsia.release_candidate."));
         let is_release_family = kind == "release"
             || (kind == "artifact" && schema.starts_with("rsia.persistent_release."));
@@ -2616,9 +2619,9 @@ async fn scan_objects_streaming(
                 .get("record_kind")
                 .and_then(Value::as_str)
                 .is_some_and(|rk| {
-                    rk.starts_with("evaluation_ticket")
-                        || rk.starts_with("formal_evaluation")
-                        || rk.starts_with("formal_judgment")
+                    rk.starts_with("evaluation_ticket_v")
+                        || rk.starts_with("formal_evaluation_v")
+                        || rk.starts_with("formal_judgment_v")
                 });
 
         if is_candidate_family {
@@ -2701,7 +2704,7 @@ async fn scan_objects_streaming(
                             "missing required field payload".into(),
                         ),
                     },
-                    Ok(rk) if rk.starts_with("evaluation_ticket") => record_unparseable(
+                    Ok(rk) if rk.starts_with("evaluation_ticket_v") => record_unparseable(
                         "confirmation_tickets",
                         "unrecognized value for field record_kind".into(),
                     ),
@@ -2721,8 +2724,8 @@ async fn scan_objects_streaming(
                         ),
                     },
                     Ok(rk)
-                        if rk.starts_with("formal_evaluation")
-                            || rk.starts_with("formal_judgment") =>
+                        if rk.starts_with("formal_evaluation_v")
+                            || rk.starts_with("formal_judgment_v") =>
                     {
                         record_unparseable(
                             "confirmation_reports",
@@ -3169,6 +3172,9 @@ fn parse_candidate_row(value: &Value) -> std::result::Result<String, String> {
     let Some(obj) = value.as_object() else {
         return Err("record body is not a JSON object".into());
     };
+    if obj.get("schema_version").is_none() && obj.get("proposal").is_some() {
+        return Err("invalid type for field proposal".into());
+    }
     let schema = require_non_empty_str(obj, "schema_version", "schema_version")?;
     if !matches!(
         schema,
