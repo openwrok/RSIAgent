@@ -762,6 +762,32 @@ async fn old_authorization_and_stage_plan_replays_conflict_after_tightening() {
 }
 
 #[tokio::test]
+async fn old_authorization_replay_conflicts_after_per_call_cap_only_tightening() {
+    let fixture = Fixture::new().await;
+    let authorized = authorization(SCOPE, 1_000, 100);
+    fixture
+        .store
+        .authorize_root_budget(&admin(), &authorized)
+        .await
+        .unwrap();
+    // Tighten ONLY per_call_cap_micros while leaving total_limit_micros unchanged.
+    fixture
+        .amend(&tighten("cap-only", None, Some(50)))
+        .await
+        .unwrap();
+    assert_eq!(fixture.root().await, (1_000, 50));
+    let before = fixture.witness().await;
+    assert!(matches!(
+        fixture
+            .store
+            .authorize_root_budget(&admin(), &authorized)
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(fixture.witness().await, before);
+}
+
+#[tokio::test]
 async fn an_uncommitted_amendment_leaves_no_trace() {
     let fixture = Fixture::new().await;
     for payload in [tighten("k", Some(900), Some(50)), stop("s")] {
