@@ -18,6 +18,27 @@ from pathlib import Path
 
 SCANNED_EXTENSIONS = frozenset({".rs", ".py", ".mjs", ".js", ".sh", ".toml"})
 EXCLUDED_TOP_DIRS = frozenset({"target", "eval", ".git", "out"})
+HOST_PATH_EXCEPTION_PATH_RE = re.compile(r"^scripts/test_[A-Za-z0-9_]+\.py$")
+
+
+@dataclass(frozen=True)
+class HostPathScanException:
+    path: str
+    reason: str
+
+
+# Per-file registered exceptions for host-config-paths.txt matches only (plan2:MT-17).
+# Never loosens directory/extension scan rules and never exempts vendor-path-denylist.txt.
+EXPECTED_HOST_PATH_EXCEPTION_COUNT = 1
+HOST_PATH_SCAN_EXCEPTIONS: tuple[HostPathScanException, ...] = (
+    HostPathScanException(
+        path="scripts/test_runner_sandbox.py",
+        reason=(
+            "Unit test fixture strings verifying that eval/runner/sandbox.py moves listed "
+            "host-configuration paths out of evaluation worktrees rather than reading host config."
+        ),
+    ),
+)
 PHASE_ORDER = ("baseline", "A-0a-Bind", "A-1", "A-2")
 EXPECTED_BRIDGE_TOOLS = frozenset({"evo_prepare", "evo_feedback", "evo_propose", "evo_inspect"})
 EXPECTED_BFF_KINDS = frozenset({"static", "health", "render", "view"})
@@ -89,13 +110,50 @@ def _compile_host_path_pattern(entry: str) -> re.Pattern[str]:
     return re.compile(escaped)
 
 
-def check_mt17_regression_scan(repo_root: Path) -> Mt17Result:
+def _validate_host_path_exceptions(
+    exceptions: tuple[HostPathScanException, ...],
+    expected_count: int,
+    errors: list[str],
+) -> frozenset[str]:
+    if len(exceptions) != expected_count:
+        errors.append(
+            f"MT-17 host-path exception count mismatch: expected exactly {expected_count}, "
+            f"found {len(exceptions)}"
+        )
+    exempt: set[str] = set()
+    for entry in exceptions:
+        if not HOST_PATH_EXCEPTION_PATH_RE.fullmatch(entry.path):
+            errors.append(
+                f"MT-17 host-path exception outside allowed scripts/test_*.py scope: {entry.path}"
+            )
+            continue
+        if not entry.reason.strip():
+            errors.append(f"MT-17 host-path exception missing reason: {entry.path}")
+            continue
+        if entry.path in exempt:
+            errors.append(f"duplicate MT-17 host-path exception: {entry.path}")
+            continue
+        exempt.add(entry.path)
+    return frozenset(exempt)
+
+
+def check_mt17_regression_scan(
+    repo_root: Path,
+    *,
+    host_path_exceptions: tuple[HostPathScanException, ...] = HOST_PATH_SCAN_EXCEPTIONS,
+    expected_exception_count: int = EXPECTED_HOST_PATH_EXCEPTION_COUNT,
+) -> Mt17Result:
     res = Mt17Result()
     host_file = repo_root / "governance/host-config-paths.txt"
     vendor_file = repo_root / "governance/vendor-path-denylist.txt"
 
     res.host_paths = _read_denylist(host_file, "governance/host-config-paths.txt", res.errors)
     res.vendor_terms = _read_denylist(vendor_file, "governance/vendor-path-denylist.txt", res.errors)
+    exempt_host_path_files = _validate_host_path_exceptions(
+        host_path_exceptions,
+        expected_exception_count,
+        res.errors,
+    )
 
     if len(res.host_paths) < 8:
         res.errors.append(
@@ -124,11 +182,13 @@ def check_mt17_regression_scan(repo_root: Path) -> Mt17Result:
             continue
         res.scanned_files += 1
         rel_posix = rel.as_posix()
+        skip_host_paths = rel_posix in exempt_host_path_files
         text = path.read_text(encoding="utf-8", errors="replace")
         for lineno, line in enumerate(text.splitlines(), 1):
-            for term, pat in host_patterns:
-                if pat.search(line):
-                    res.hits.append(ScanHit(rel_posix, lineno, "host-config-paths.txt", term))
+            if not skip_host_paths:
+                for term, pat in host_patterns:
+                    if pat.search(line):
+                        res.hits.append(ScanHit(rel_posix, lineno, "host-config-paths.txt", term))
             for term, pat in vendor_patterns:
                 if pat.search(line):
                     res.hits.append(ScanHit(rel_posix, lineno, "vendor-path-denylist.txt", term))

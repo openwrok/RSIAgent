@@ -274,6 +274,99 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
             self.assertNotEqual(res.model_proxy_hits, [])
             self.assertNotEqual(res.errors, [])
 
+    def test_mt17_registered_host_path_exceptions_are_per_file_bounded_and_never_exempt_training_terms(self):
+        checker = self._import_checker()
+        self.assertEqual(checker.EXPECTED_HOST_PATH_EXCEPTION_COUNT, 1)
+        self.assertEqual(len(checker.HOST_PATH_SCAN_EXCEPTIONS), checker.EXPECTED_HOST_PATH_EXCEPTION_COUNT)
+        sole = checker.HOST_PATH_SCAN_EXCEPTIONS[0]
+        self.assertEqual(sole.path, "scripts/test_runner_sandbox.py")
+        self.assertTrue(sole.reason.strip())
+        self.assertIsNotNone(checker.HOST_PATH_EXCEPTION_PATH_RE.fullmatch(sole.path))
+        self.assertTrue((ROOT / sole.path).is_file())
+
+        dot_mcp = _make_term(".", "mcp", ".json")
+        dot_codex = _make_term(".", "co", "dex/")
+        train_term = _make_term("fine", "_", "tun")
+
+        # 1) Registered sandbox test file may hold host-config path fixture strings.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt17_repo(Path(tmp))
+            scripts_dir = repo / "scripts"
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            (scripts_dir / "test_runner_sandbox.py").write_text(
+                f'FIXTURES = ("{dot_mcp}", "{dot_codex}")\n',
+                encoding="utf-8",
+            )
+            ok = checker.check_mt17_regression_scan(repo)
+            self.assertEqual(ok.hits, [], ok.hits)
+            self.assertEqual(ok.errors, [], ok.errors)
+
+            # 2) Unregistered scripts/test_* file containing host-config path MUST still fail.
+            (scripts_dir / "test_unregistered.py").write_text(
+                f'BAD = "{dot_mcp}"\n',
+                encoding="utf-8",
+            )
+            unreg = checker.check_mt17_regression_scan(repo)
+            self.assertEqual(len(unreg.hits), 1, unreg.hits)
+            self.assertEqual(unreg.hits[0].path, "scripts/test_unregistered.py")
+            self.assertNotEqual(unreg.errors, [])
+
+        # 3) Registered host-path exception NEVER exempts training substrings from vendor-path-denylist.txt.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt17_repo(Path(tmp))
+            scripts_dir = repo / "scripts"
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            (scripts_dir / "test_runner_sandbox.py").write_text(
+                f'BAD = "{train_term}"\n',
+                encoding="utf-8",
+            )
+            bad_train = checker.check_mt17_regression_scan(repo)
+            self.assertEqual(len(bad_train.hits), 1, bad_train.hits)
+            self.assertEqual(bad_train.hits[0].source, "vendor-path-denylist.txt")
+            self.assertNotEqual(bad_train.errors, [])
+
+        # 4) Exceptions outside scripts/test_*.py MUST be rejected even when count matches.
+        for bad_path in (
+            "crates/sample/src/lib.rs",
+            "scripts/helper.py",
+            "scripts/test_sub/nested.py",
+            "scripts/test_../escape.py",
+        ):
+            with self.subTest(bad_path=bad_path):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt17_repo(Path(tmp))
+                    res = checker.check_mt17_regression_scan(
+                        repo,
+                        host_path_exceptions=(
+                            checker.HostPathScanException(path=bad_path, reason="invalid scope"),
+                        ),
+                    )
+                    self.assertTrue(any("scripts/test_" in e for e in res.errors), res.errors)
+
+        # 5) Wrong exception count, empty reason, or duplicate path MUST be rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt17_repo(Path(tmp))
+            wrong_count = checker.check_mt17_regression_scan(repo, host_path_exceptions=())
+            self.assertTrue(any("expected exactly" in e for e in wrong_count.errors), wrong_count.errors)
+
+            blank_reason = checker.check_mt17_regression_scan(
+                repo,
+                host_path_exceptions=(
+                    checker.HostPathScanException(path="scripts/test_runner_sandbox.py", reason="   "),
+                ),
+            )
+            self.assertTrue(any("reason" in e.lower() for e in blank_reason.errors), blank_reason.errors)
+
+            dup_path = checker.check_mt17_regression_scan(
+                repo,
+                host_path_exceptions=(
+                    checker.HostPathScanException(path="scripts/test_runner_sandbox.py", reason="r1"),
+                    checker.HostPathScanException(path="scripts/test_runner_sandbox.py", reason="r2"),
+                ),
+                expected_exception_count=2,
+            )
+            self.assertTrue(any("duplicate" in e.lower() for e in dup_path.errors), dup_path.errors)
+
 
 if __name__ == "__main__":
     unittest.main()
