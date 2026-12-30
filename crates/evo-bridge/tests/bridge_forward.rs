@@ -7,7 +7,7 @@
 mod support;
 
 use axum::body::Bytes;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use evo_bridge::bridge::{
@@ -981,6 +981,810 @@ async fn v2_default_fill_derives_project_scope_from_cwd_when_scopes_omitted() {
         sent["memory"]["scope_chain"],
         json!([expected_proj.as_str()])
     );
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn forward_ignores_http_https_all_proxy_env_vars() {
+    const CHILD_ENDPOINT_ENV: &str = "RSIA_BRIDGE_FWD_PROXY_TEST_ENDPOINT";
+    const CHILD_TOKEN_FILE_ENV: &str = "RSIA_BRIDGE_FWD_PROXY_TEST_TOKEN_FILE";
+
+    if let (Ok(endpoint), Ok(token_file)) = (
+        std::env::var(CHILD_ENDPOINT_ENV),
+        std::env::var(CHILD_TOKEN_FILE_ENV),
+    ) {
+        let expected = default_expected();
+        let cfg = BridgeConfig {
+            tool: Some("claude-code".into()),
+            endpoint,
+            token_file: PathBuf::from(token_file),
+            bank_id: None,
+            scopes: vec![],
+        };
+        let startup = startup_check_with_env(&cfg, &expected, |_| None)
+            .await
+            .expect("startup under proxy env");
+        let (mut client, handle) = spawn_bridge_duplex(BridgeServer::new(startup).unwrap());
+        client.initialize().await;
+        let resp = client
+            .call_tool(
+                "evo_prepare",
+                json!({
+                    "request_key": "proxy-bypass-fwd-1",
+                    "goal": "forward without proxy",
+                    "capabilities": ["fs_read"]
+                }),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        client.close().await;
+        handle.await.unwrap().expect("clean shutdown");
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let mock = RunningMock::spawn(mock_config(None, &expected)).await;
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!(
+        "http://127.0.0.1:{}",
+        proxy_listener.local_addr().unwrap().port()
+    );
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_task = proxy_hits.clone();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            if let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_task.fetch_add(1, Ordering::SeqCst);
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            }
+        }
+    });
+
+    let endpoint = mock.base_url.clone();
+    let tok_str = tok.to_string_lossy().into_owned();
+    let proxy_url_child = proxy_url.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "forward_ignores_http_https_all_proxy_env_vars",
+                "--nocapture",
+            ])
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HTTP_PROXY", &proxy_url_child)
+            .env("HTTPS_PROXY", &proxy_url_child)
+            .env("ALL_PROXY", &proxy_url_child)
+            .env("http_proxy", &proxy_url_child)
+            .env("https_proxy", &proxy_url_child)
+            .env("all_proxy", &proxy_url_child)
+            .env(CHILD_ENDPOINT_ENV, &endpoint)
+            .env(CHILD_TOKEN_FILE_ENV, &tok_str)
+            .output()
+            .expect("spawn child forward proxy test")
+    })
+    .await
+    .unwrap();
+    proxy_task.abort();
+
+    assert!(
+        output.status.success(),
+        "forward child failed under proxy env vars:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "bridge forwarding must never contact HTTP_PROXY/HTTPS_PROXY/ALL_PROXY"
+    );
+}
+
+#[tokio::test]
+async fn forward_refuses_307_and_302_redirects_without_forwarding_token() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let second_saw_token = Arc::new(AtomicUsize::new(0));
+    let sh_post = second_hits.clone();
+    let st_post = second_saw_token.clone();
+    let sh_get = second_hits.clone();
+    let st_get = second_saw_token.clone();
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_base = format!(
+        "http://127.0.0.1:{}",
+        second_listener.local_addr().unwrap().port()
+    );
+    let second_app = Router::new().route(
+        "/v1/tools/prepare",
+        post(move |headers: HeaderMap| {
+            let sh = sh_post.clone();
+            let st = st_post.clone();
+            async move {
+                sh.fetch_add(1, Ordering::SeqCst);
+                if headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains(AGENT_BRIDGE_TOKEN))
+                {
+                    st.fetch_add(1, Ordering::SeqCst);
+                }
+                Json(json!({"run": {"id": "run-redirected"}, "skills": []}))
+            }
+        })
+        .get(move |headers: HeaderMap| {
+            let sh = sh_get.clone();
+            let st = st_get.clone();
+            async move {
+                sh.fetch_add(1, Ordering::SeqCst);
+                if headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains(AGENT_BRIDGE_TOKEN))
+                {
+                    st.fetch_add(1, Ordering::SeqCst);
+                }
+                Json(json!({"run": {"id": "run-redirected-get"}, "skills": []}))
+            }
+        }),
+    );
+    let second_srv = tokio::spawn(async move {
+        let _ = axum::serve(second_listener, second_app).await;
+    });
+
+    for status in [StatusCode::TEMPORARY_REDIRECT, StatusCode::FOUND] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let exp_h = expected.clone();
+        let loc = format!("{second_base}/v1/tools/prepare");
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(move || {
+                    let exp = exp_h.clone();
+                    async move {
+                        Json(json!({
+                            "version": exp.version,
+                            "git_sha": exp.git_sha,
+                            "schema_digests": exp.schema_digests,
+                            "guarantee_tier": "default_local_single_tenant",
+                            "capability_level": "tool_only",
+                            "host_claims": "none (reference_host_structural_only)",
+                            "bank_epoch_id": null,
+                            "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                            "caller": {
+                                "actor": "claude-code",
+                                "role": "agent",
+                                "host_class": "claude-code",
+                                "ingress": "mcp_bridge"
+                            },
+                            "credential_isolation": "attribution_only",
+                            "self_approval_prevented": false,
+                            "credential_reachability": {"status": "unmeasured"},
+                            "eval_arm_sha256": null,
+                            "memory_banks": null,
+                            "delivery_mismatch": null
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/tools/prepare",
+                post(move || {
+                    let loc = loc.clone();
+                    async move { (status, [("location", loc)], "") }
+                }),
+            );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = BridgeConfig {
+            tool: Some("claude-code".into()),
+            endpoint,
+            token_file: tok.clone(),
+            bank_id: None,
+            scopes: vec![],
+        };
+        let startup = startup_check_with_env(&cfg, &expected, |_| None)
+            .await
+            .expect("startup");
+        let (mut client, handle) = spawn_bridge_duplex(BridgeServer::new(startup).unwrap());
+        client.initialize().await;
+        let resp = client
+            .call_tool(
+                "evo_prepare",
+                json!({
+                    "request_key": format!("redir-{}", status.as_u16()),
+                    "goal": "never follow redirect",
+                    "capabilities": ["fs_read"]
+                }),
+            )
+            .await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "redirect {status} must fail tool call"
+        );
+        client.close().await;
+        handle.await.unwrap().expect("clean shutdown");
+        srv.abort();
+    }
+
+    second_srv.abort();
+    assert_eq!(
+        second_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must receive 0 requests on forwarded 307/302"
+    );
+    assert_eq!(
+        second_saw_token.load(Ordering::SeqCst),
+        0,
+        "bearer token must never be forwarded to redirect target"
+    );
+}
+
+#[tokio::test]
+async fn epoch_mismatch_persistent_409_posts_exact_counts_for_autofill_vs_explicit_bank() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let health_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let exp_h = expected.clone();
+    let hc = health_count.clone();
+    let pc = post_count.clone();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                let hc = hc.clone();
+                async move {
+                    let n = hc.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(json!({
+                        "version": exp.version,
+                        "git_sha": exp.git_sha,
+                        "schema_digests": exp.schema_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "capability_level": "tool_only",
+                        "host_claims": "none (reference_host_structural_only)",
+                        "bank_epoch_id": null,
+                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                        "caller": {
+                            "actor": "claude-code",
+                            "role": "agent",
+                            "host_class": "claude-code",
+                            "ingress": "mcp_bridge"
+                        },
+                        "credential_isolation": "attribution_only",
+                        "self_approval_prevented": false,
+                        "credential_reachability": {"status": "unmeasured"},
+                        "eval_arm_sha256": null,
+                        "memory_banks": [{
+                            "bank_id": "bank-solo",
+                            "repo_id": "repo-1",
+                            "bank_label": "main",
+                            "bank_epoch_id": format!("epoch-{n:03}"),
+                            "state": "active"
+                        }],
+                        "delivery_mismatch": null
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(move || {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error": {"code": "epoch_mismatch"}})),
+                    )
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec!["proj:custom1".into()],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let bridge = BridgeServer::new(startup)
+        .unwrap()
+        .with_stderr_sink(Arc::new(|_| {}));
+    let (mut client, handle) = spawn_bridge_duplex(bridge);
+    client.initialize().await;
+
+    let auto_resp = client
+        .call_tool(
+            "evo_prepare",
+            json!({
+                "protocol_version": 2,
+                "request_key": "persist-409-auto",
+                "goal": "autofilled bank persistent 409",
+                "capabilities": ["fs_read"]
+            }),
+        )
+        .await;
+    assert_eq!(auto_resp["result"]["isError"], json!(true));
+    assert_eq!(
+        auto_resp["result"]["structuredContent"]["error"]["code"],
+        "epoch_mismatch"
+    );
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        2,
+        "auto-filled bank_id must send exactly 2 POSTs on persistent 409"
+    );
+    assert_eq!(
+        health_count.load(Ordering::SeqCst),
+        2,
+        "startup + exactly 1 health refresh"
+    );
+
+    post_count.store(0, Ordering::SeqCst);
+    health_count.store(0, Ordering::SeqCst);
+    let explicit_resp = client
+        .call_tool(
+            "evo_prepare",
+            json!({
+                "protocol_version": 2,
+                "request_key": "persist-409-explicit",
+                "goal": "explicit bank persistent 409",
+                "capabilities": ["fs_read"],
+                "memory": {
+                    "bank_id": "bank-caller-supplied",
+                    "bank_epoch_id": "epoch-caller",
+                    "scope_chain": ["proj:custom1"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(explicit_resp["result"]["isError"], json!(true));
+    assert_eq!(
+        explicit_resp["result"]["structuredContent"]["error"]["code"],
+        "epoch_mismatch"
+    );
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        1,
+        "caller-supplied bank_id must send exactly 1 POST with zero retries"
+    );
+    assert_eq!(
+        health_count.load(Ordering::SeqCst),
+        0,
+        "caller-supplied bank_id must not re-read /v2/health"
+    );
+
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
+}
+
+async fn assert_epoch_refresh_rejects_tampered_health(
+    case_name: &str,
+    tamper: impl Fn(&mut Value) + Send + Sync + 'static,
+    expected_error_code: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let health_calls = Arc::new(AtomicUsize::new(0));
+    let tamper = Arc::new(tamper);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let exp_h = expected.clone();
+    let hc = health_calls.clone();
+    let pc = post_count.clone();
+    let tamper_h = tamper.clone();
+
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                let hc = hc.clone();
+                let tamper = tamper_h.clone();
+                async move {
+                    let call_idx = hc.fetch_add(1, Ordering::SeqCst);
+                    let mut body = json!({
+                        "version": exp.version,
+                        "git_sha": exp.git_sha,
+                        "schema_digests": exp.schema_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "capability_level": "tool_only",
+                        "host_claims": "none (reference_host_structural_only)",
+                        "bank_epoch_id": null,
+                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                        "caller": {
+                            "actor": "claude-code",
+                            "role": "agent",
+                            "host_class": "claude-code",
+                            "ingress": "mcp_bridge"
+                        },
+                        "credential_isolation": "attribution_only",
+                        "self_approval_prevented": false,
+                        "credential_reachability": {"status": "unmeasured"},
+                        "eval_arm_sha256": null,
+                        "memory_banks": [{
+                            "bank_id": "bank-solo",
+                            "repo_id": "repo-1",
+                            "bank_label": "main",
+                            "bank_epoch_id": if call_idx == 0 { "epoch-001" } else { "epoch-002" },
+                            "state": "active"
+                        }],
+                        "delivery_mismatch": null
+                    });
+                    if call_idx >= 1 {
+                        tamper(&mut body);
+                    }
+                    Json(body)
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(move || {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error": {"code": "epoch_mismatch"}})),
+                    )
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec!["proj:custom1".into()],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let bridge = BridgeServer::new(startup)
+        .unwrap()
+        .with_stderr_sink(Arc::new(|_| {}));
+    let (mut client, handle) = spawn_bridge_duplex(bridge);
+    client.initialize().await;
+
+    let resp = client
+        .call_tool(
+            "evo_prepare",
+            json!({
+                "protocol_version": 2,
+                "request_key": format!("tamper-{case_name}"),
+                "goal": "reject tampered refresh health",
+                "capabilities": ["fs_read"]
+            }),
+        )
+        .await;
+    assert_eq!(
+        resp["result"]["isError"],
+        json!(true),
+        "{case_name}: must return structured error"
+    );
+    assert_eq!(
+        resp["result"]["structuredContent"]["error"]["code"], expected_error_code,
+        "{case_name}: must return exact startup error code"
+    );
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        1,
+        "{case_name}: must NOT send a second POST when re-read health identity differs"
+    );
+    assert_eq!(
+        health_calls.load(Ordering::SeqCst),
+        2,
+        "{case_name}: must have probed health once at startup and once on 409"
+    );
+
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn epoch_refresh_rechecks_version_field_and_blocks_second_post() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "version",
+        |body| {
+            body["version"] = json!("9.9.9");
+        },
+        "health_version_or_digest_mismatch",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_rechecks_git_sha_field_and_blocks_second_post() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "git_sha",
+        |body| {
+            body["git_sha"] = json!("ffffffffffffffffffffffffffffffffffffffff");
+        },
+        "health_version_or_digest_mismatch",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_rechecks_schema_digests_field_and_blocks_second_post() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "schema_digests",
+        |body| {
+            body["schema_digests"]["0001_runtime.sql"] = json!("0".repeat(64));
+        },
+        "health_version_or_digest_mismatch",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_rechecks_caller_absent_and_blocks_second_post() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "caller_null",
+        |body| {
+            body["caller"] = Value::Null;
+        },
+        "auth_or_caller_rejected",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_rechecks_caller_role_field_and_blocks_second_post() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "caller_role",
+        |body| {
+            body["caller"]["role"] = json!("admin");
+        },
+        "auth_or_caller_rejected",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_rechecks_caller_actor_field_and_blocks_second_post() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "caller_actor",
+        |body| {
+            body["caller"]["actor"] = json!("other-actor");
+        },
+        "auth_or_caller_rejected",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_rechecks_caller_host_class_field_and_blocks_second_post() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "caller_host_class",
+        |body| {
+            body["caller"]["host_class"] = json!("codex");
+        },
+        "auth_or_caller_rejected",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_rechecks_caller_ingress_field_and_blocks_second_post() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "caller_ingress",
+        |body| {
+            body["caller"]["ingress"] = json!("http");
+        },
+        "auth_or_caller_rejected",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn duplicate_inflight_jsonrpc_id_returns_error_immediately_without_second_post() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let exp_h = expected.clone();
+    let pc = post_count.clone();
+    let ent = entered.clone();
+    let rel = release.clone();
+
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                async move {
+                    Json(json!({
+                        "version": exp.version,
+                        "git_sha": exp.git_sha,
+                        "schema_digests": exp.schema_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "capability_level": "tool_only",
+                        "host_claims": "none (reference_host_structural_only)",
+                        "bank_epoch_id": null,
+                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                        "caller": {
+                            "actor": "claude-code",
+                            "role": "agent",
+                            "host_class": "claude-code",
+                            "ingress": "mcp_bridge"
+                        },
+                        "credential_isolation": "attribution_only",
+                        "self_approval_prevented": false,
+                        "credential_reachability": {"status": "unmeasured"},
+                        "eval_arm_sha256": null,
+                        "memory_banks": null,
+                        "delivery_mismatch": null
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(move |body: Bytes| {
+                let pc = pc.clone();
+                let ent = ent.clone();
+                let rel = rel.clone();
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    let n = pc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if parsed["request_key"] == "inflight-first" {
+                        ent.notify_one();
+                        rel.notified().await;
+                    }
+                    Json(json!({
+                        "run": {"id": format!("run-{n}"), "goal": parsed["goal"]},
+                        "skills": []
+                    }))
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec![],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let (mut client, handle) = spawn_bridge_duplex(BridgeServer::new(startup).unwrap());
+    client.initialize().await;
+
+    // 1. Send first request with id=77; wait until mock serve holds it in flight.
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "evo_prepare",
+                "arguments": {
+                    "request_key": "inflight-first",
+                    "goal": "first call",
+                    "capabilities": ["fs_read"]
+                }
+            }
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("first request must reach serve");
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    // 2. Send a second concurrent request with the SAME id=77.
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "evo_prepare",
+                "arguments": {
+                    "request_key": "inflight-duplicate",
+                    "goal": "duplicate call must not post",
+                    "capabilities": ["fs_read"]
+                }
+            }
+        }))
+        .await;
+    let dup_err = tokio::time::timeout(Duration::from_secs(2), client.read_json())
+        .await
+        .expect("duplicate id must get an immediate error response while first is still blocked");
+    assert_eq!(dup_err["id"], json!(77));
+    assert!(
+        dup_err.get("error").is_some(),
+        "duplicate in-flight id must return a JSON-RPC error: {dup_err}"
+    );
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        1,
+        "duplicate in-flight id must NOT trigger a second HTTP POST"
+    );
+
+    // 3. Release the first request -> it must still complete and deliver its normal result.
+    release.notify_one();
+    let first_resp = tokio::time::timeout(Duration::from_secs(2), client.read_json())
+        .await
+        .expect("first request must still receive its response");
+    assert_eq!(first_resp["id"], json!(77));
+    assert_eq!(first_resp["result"]["isError"], json!(false));
+    assert_eq!(
+        first_resp["result"]["structuredContent"]["run"]["goal"],
+        "first call"
+    );
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    // 4. After id=77 finishes, reusing id=77 sequentially succeeds cleanly.
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "evo_prepare",
+                "arguments": {
+                    "request_key": "after-complete-reuse-id",
+                    "goal": "sequential reuse ok",
+                    "capabilities": ["fs_read"]
+                }
+            }
+        }))
+        .await;
+    let reused_resp = tokio::time::timeout(Duration::from_secs(2), client.read_json())
+        .await
+        .expect("reused id after completion must succeed");
+    assert_eq!(reused_resp["id"], json!(77));
+    assert_eq!(reused_resp["result"]["isError"], json!(false));
+    assert_eq!(post_count.load(Ordering::SeqCst), 2);
+
     client.close().await;
     handle.await.unwrap().expect("clean shutdown");
     srv.abort();
