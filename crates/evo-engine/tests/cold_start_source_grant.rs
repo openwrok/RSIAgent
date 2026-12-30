@@ -323,10 +323,24 @@ async fn source_selection_grant_matches_frozen_vectors_writes_edges_and_replays_
     assert_eq!(data_version(&mut watcher).await, before_wm1_v);
 }
 
+async fn delete_watermark_rows(path: &Path, ns: &str) {
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+    let mut conn = sqlx::ConnectOptions::connect(&options).await.unwrap();
+    sqlx::query("DELETE FROM revoke_watermark WHERE namespace = ?")
+        .bind(ns)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+}
+
 #[tokio::test]
 async fn missing_watermark_row_is_409_conflict_never_treated_as_zero() {
     let world = world().await;
     store_trusted_run(&world, "run_vec_1", None).await;
+    // Storage seeds a level-0 watermark row on first write (plan2:D-119);
+    // remove it explicitly to verify missing rows still fail closed with 409.
+    delete_watermark_rows(&world.path, NS).await;
     let (mut watcher, before_v) = watch(&world.path).await;
 
     let err = world
