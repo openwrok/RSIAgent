@@ -18,8 +18,10 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import unittest
+from unittest import mock
+import urllib.error
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -291,6 +293,7 @@ def _make_proxy_factory_and_ledger(
 ) -> tuple[Any, Any, Any, Any, Path]:
     mp = runner_mod.metering_proxy
     dl = runner_mod.dispatch_ledger
+    tmp.mkdir(parents=True, exist_ok=True)
     cred_path = tmp / "provider.key"
     _write_0600(cred_path, b"sk-test-fixture-credential-0123456789abcdef")
     ledger_dir = tmp / dl.expected_dispatch_relative_dir(budget_line, registration_id)
@@ -327,7 +330,7 @@ def _make_proxy_factory_and_ledger(
         check=True,
         capture_output=True,
     )
-    proxy_factory = runner_mod.make_bound_proxy_factory(
+    proxy_factory = runner_mod.make_loopback_test_proxy_factory(
         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
         network_allowlist=(f"{upstream.host}:{upstream.port}",),
         prices=mp.PriceSnapshot.from_dict(_sample_price_snapshot()),
@@ -345,6 +348,7 @@ def _make_proxy_factory_and_ledger(
             "prompt",
             "temperature",
             "expected_answer",
+            "tools",
         ),
         allowed_request_headers=("content-type", "accept", "user-agent"),
         bind_host="127.0.0.1",
@@ -881,6 +885,7 @@ class TwoArmRunnerExecutionTests(unittest.TestCase):
                         part="arms",
                         c_cap_usd_micros=1_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=executor_fn,
                         memory_ingest_fn=memory_ingest_fn,
                     )
@@ -1027,6 +1032,7 @@ class TwoArmRunnerExecutionTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_budget,
                     )
                     plan = [
@@ -1115,6 +1121,7 @@ class TwoArmRunnerExecutionTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=250_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_mixed,
                         cap_in=40_000,
                         cap_out=100_000,
@@ -1196,6 +1203,7 @@ class TwoArmRunnerExecutionTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=50_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_flaky_infra,
                         cap_in=40_000,
                         cap_out=100_000,
@@ -1379,6 +1387,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_ok,
                     )
                     plan1 = [
@@ -1433,6 +1442,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_spawn,
                     )
                     plan_spawn = [
@@ -1483,6 +1493,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_track,
                     )
                     plan2 = [
@@ -1563,6 +1574,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=lambda _ctx: self.runner.ExecutorSessionResult(
                             transcript="ok", elapsed_ms=10
                         ),
@@ -1625,6 +1637,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                             part="main",
                             c_cap_usd_micros=10_000_000,
                             price_snapshot=_sample_price_snapshot(),
+                            expected_model_version="syn-model-20260101",
                             executor_fn=lambda _ctx: self.runner.ExecutorSessionResult("ok", 10),
                         )
 
@@ -1658,6 +1671,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_reappear,
                     )
                     plan = [
@@ -1728,6 +1742,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_never,
                         require_bwrap_isolation=True,
                         bwrap_forbidden_paths=(cred_file,),
@@ -1783,6 +1798,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_bwrap_cleanup_err,
                         require_bwrap_isolation=True,
                         bwrap_env_record_path=record_path,
@@ -1910,6 +1926,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                                     part="main",
                                     c_cap_usd_micros=10_000_000,
                                     price_snapshot=_sample_price_snapshot(),
+                                    expected_model_version="syn-model-20260101",
                                     executor_fn=lambda _ctx: self.runner.ExecutorSessionResult(transcript=""),
                                     require_bwrap_isolation=True,
                                     bwrap_executor_argv=bad_argv,
@@ -1933,6 +1950,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=lambda _ctx: self.runner.ExecutorSessionResult(transcript=""),
                         require_bwrap_isolation=True,
                     )
@@ -2007,6 +2025,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=_exec_via_bwrap,
                         max_infra_reruns=1,
                         require_bwrap_isolation=True,
@@ -2295,7 +2314,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                 )
                 ledger = dl.HardStopDispatchLedger.initialize_new(lcfg)
                 try:
-                    proxy_factory = self.runner.make_bound_proxy_factory(
+                    proxy_factory = self.runner.make_loopback_test_proxy_factory(
                         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
                         network_allowlist=(f"{upstream.host}:{upstream.port}",),
                         prices=_sample_price_snapshot(),
@@ -2353,6 +2372,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_call_proxy,
                     )
                     summary_bad = runner.run_all(
@@ -2399,7 +2419,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                 )
                 ledger2 = dl.HardStopDispatchLedger.initialize_new(lcfg2)
                 try:
-                    proxy_factory2 = self.runner.make_bound_proxy_factory(
+                    proxy_factory2 = self.runner.make_loopback_test_proxy_factory(
                         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
                         network_allowlist=(f"{upstream.host}:{upstream.port}",),
                         prices=_sample_price_snapshot(),
@@ -2447,6 +2467,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         part="main",
                         c_cap_usd_micros=10_000_000,
                         price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
                         executor_fn=exec_ok_call,
                     )
                     summary_ok = runner_ok.run_all(
@@ -2521,7 +2542,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
             ) as spy_proxy:
                 # Passing raw ledger via old dispatch_gate= kwarg fails immediately, opening zero ports.
                 with self.assertRaises(TypeError):
-                    self.runner.make_bound_proxy_factory(  # type: ignore[call-arg]
+                    self.runner.make_loopback_test_proxy_factory(  # type: ignore[call-arg]
                         model_endpoint="http://127.0.0.1:18080/v1/messages",
                         network_allowlist=("127.0.0.1:18080",),
                         prices=_sample_price_snapshot(),
@@ -2549,7 +2570,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
                 for bad_ledger in (_StubGate(), pre_wrapped, None, "not-a-ledger"):
                     with self.subTest(bad_ledger=type(bad_ledger).__name__):
                         with self.assertRaises(TypeError):
-                            self.runner.make_bound_proxy_factory(
+                            self.runner.make_loopback_test_proxy_factory(
                                 model_endpoint="http://127.0.0.1:18080/v1/messages",
                                 network_allowlist=("127.0.0.1:18080",),
                                 prices=_sample_price_snapshot(),
@@ -2565,7 +2586,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
 
                 # Invalid expected_main_commit raises ValueError at factory construction.
                 with self.assertRaises(ValueError):
-                    self.runner.make_bound_proxy_factory(
+                    self.runner.make_loopback_test_proxy_factory(
                         model_endpoint="http://127.0.0.1:18080/v1/messages",
                         network_allowlist=("127.0.0.1:18080",),
                         prices=_sample_price_snapshot(),
@@ -2581,7 +2602,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
                 self.assertEqual(spy_proxy.call_count, 0)
 
             # Valid ledger constructs GuardedDispatchGate internally; spawned proxy carries GuardedDispatchGate.
-            factory = self.runner.make_bound_proxy_factory(
+            factory = self.runner.make_loopback_test_proxy_factory(
                 model_endpoint="http://127.0.0.1:18080/v1/messages",
                 network_allowlist=("127.0.0.1:18080",),
                 prices=_sample_price_snapshot(),
@@ -2745,9 +2766,9 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
                         )
                         if rel == "runner.py":
                             self.assertIn(
-                                "make_bound_proxy_factory",
+                                "_make_bound_proxy_factory",
                                 next_stack,
-                                f"MeteringProxyServer() in runner.py must be inside make_bound_proxy_factory, got {next_stack}",
+                                f"MeteringProxyServer() in runner.py must be inside _make_bound_proxy_factory, got {next_stack}",
                             )
                         elif rel == "lc02a_smoke.py":
                             self.assertIn("127.0.0.1", text)
@@ -2837,7 +2858,7 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
                 with self.subTest(case=label):
                     state_file.write_text(json.dumps({"rc": rc, "report": report}), encoding="utf-8")
                     with mock.patch.object(
-                        self.runner, "make_bound_proxy_factory", wraps=self.runner.make_bound_proxy_factory
+                        self.runner, "_make_bound_proxy_factory", wraps=self.runner._make_bound_proxy_factory
                     ) as spy_factory:
                         with self.assertRaises(self.runner.PreDispatchCheckError):
                             self.runner.make_verified_bound_proxy_factory(
@@ -3009,6 +3030,1589 @@ class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
                 sys.modules["rsia_metering_proxy"] = prev
             else:
                 sys.modules.pop("rsia_metering_proxy", None)
+
+
+class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
+    """Hard-stop proxy authority, re-grade spend preservation, interlocks, no-resume, and canary stop tests."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.runner = _load_module("rsia_two_arm_runner", RUNNER_DIR / "runner.py")
+
+    def _build_answer_tasks(self, tmp: Path, *, name: str = "ans") -> tuple[str, Path, Path, tuple[Any, ...]]:
+        repo_src = tmp / f"repo-{name}"
+        base_commit = _create_fixture_git_repo(repo_src, with_host_configs=True)
+        expected_dir = tmp / f"expected-{name}"
+        expected_dir.mkdir(parents=True, exist_ok=True)
+        expected_path = expected_dir / "expected.txt"
+        expected_path.write_text("ok\n", encoding="utf-8")
+        tasks = tuple(
+            self.runner.SubtaskSpec(
+                subtask_id=f"s{i}",
+                prompt=f"step {i}",
+                answer_file=Path(f"ans_{i}.txt"),
+                expected_answer_path=expected_path,
+            )
+            for i in (1, 2, 3)
+        )
+        return base_commit, repo_src, expected_path, tasks
+
+    def _make_counting_proxy_factory(
+        self,
+        base_factory: Any,
+        *,
+        on_create: Callable[[Any], Any] | None = None,
+    ) -> tuple[Callable[[Any], Any], list[Any]]:
+        created: list[Any] = []
+
+        def _wrapped(bound_ctx: Any) -> Any:
+            p = base_factory(bound_ctx)
+            if on_create is not None:
+                p = on_create(p)
+            created.append(p)
+            return p
+
+        if hasattr(base_factory, "dispatch_gate"):
+            _wrapped.dispatch_gate = base_factory.dispatch_gate  # type: ignore[attr-defined]
+        if hasattr(base_factory, "recorded_arm_run_ids"):
+            _wrapped.recorded_arm_run_ids = base_factory.recorded_arm_run_ids  # type: ignore[attr-defined]
+        return _wrapped, created
+
+    def test_budget_stop_429_403_503_without_signal_and_pre_gate_400_413_do_not_stop(self) -> None:
+        # 1) 100-micro-USD cap: executor sees ONLY HTTP 429 and returns normally (no ProxyHardStopSignal).
+        #    Arm 1 -> invalid_reason=budget_stopped, y=None, NOT graded; run_all -> invalid_budget_stopped;
+        #    Arm 2 creates zero proxies, zero sandboxes, zero upstream requests.
+        upstream = _FakeModelUpstream(input_tokens=1_000, output_tokens=200)
+        self.addCleanup(upstream.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name="429")
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-429")
+            _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "l429",
+                runner_mod=self.runner,
+                upstream=upstream,
+                total_limit_micros=100,
+                part_limits={"main": 100},
+                budget_line="B-01",
+                registration_id="reg-429-nosig",
+            )
+            self.addCleanup(ledger.close)
+            proxy_factory, created_proxies = self._make_counting_proxy_factory(base_pf)
+            seen_statuses: list[int] = []
+            arms_executed: list[str] = []
+
+            def exec_return_normal_on_429(ctx: Any) -> Any:
+                arms_executed.append(ctx.arm)
+                req = urllib.request.Request(
+                    f"{ctx.proxy_url}/v1/messages",
+                    data=json.dumps({"model": upstream.model, "max_tokens": 2000}).encode("utf-8"),
+                    headers={"Host": f"{upstream.host}:{upstream.port}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        seen_statuses.append(resp.status)
+                except urllib.error.HTTPError as err:
+                    try:
+                        seen_statuses.append(err.code)
+                        err.read()
+                    finally:
+                        err.close()
+                # Deliberately write matching answers and return normally WITHOUT ProxyHardStopSignal.
+                (ctx.sandbox.worktree_dir / f"ans_{ctx.subtask.subtask_id[1:]}.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+                return self.runner.ExecutorSessionResult(transcript="returned-after-429", elapsed_ms=10)
+
+            eval_root = tmp / "eval-429"
+            mem_calls_429: list[str] = []
+            runner = self.runner.TwoArmRunner(
+                registration_id="reg-429-nosig",
+                level="gate0",
+                eval_root=eval_root,
+                outcomes_path=tmp / "outcomes-429.jsonl",
+                transcript_manifest_path=tmp / "manifest-429.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=proxy_factory,
+                arm_loopback_port=18971,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=upstream.model,
+                executor_fn=exec_return_normal_on_429,
+                memory_ingest_fn=lambda a, _id, s, _t: mem_calls_429.append(f"{a}:{s}"),
+            )
+            plan = [
+                self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, repo_src, base_commit, tasks),
+                self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, tasks),
+            ]
+            with mock.patch.object(runner, "_grade_subtask", wraps=runner._grade_subtask) as spy_grade:
+                summary = runner.run_all(plan)
+            self.assertEqual(seen_statuses, [429])
+            self.assertEqual(arms_executed, ["No-Mem-Matched"])
+            self.assertEqual(mem_calls_429, [])
+            self.assertEqual(len(created_proxies), 1)
+            self.assertEqual(spy_grade.call_count, 0)
+            self.assertEqual(len(upstream.requests), 0)
+            self.assertEqual(summary["result"], "invalid_budget_stopped")
+            self.assertEqual(summary["stopped_reason"], "budget_stopped")
+            self.assertEqual(len(summary["outcomes"]), 1)
+            self.assertEqual(summary["outcomes"][0]["invalid_reason"], "budget_stopped")
+            self.assertIsNone(summary["outcomes"][0]["y"])
+            self.assertIsNone(summary["outcomes"][0]["subtasks"])
+            runs_dir = eval_root / "reg-429-nosig" / "runs"
+            self.assertEqual(len(list(runs_dir.iterdir())), 1)
+
+        # 2) Gate 403 and Gate 503 refusals (executor returns normally) -> same budget_stopped + 0 Arm 2 upstream.
+        for label, mode in (("gate_403", 403), ("gate_503_exc", 503)):
+            with self.subTest(case=label):
+                up2 = _FakeModelUpstream(input_tokens=1_000, output_tokens=200)
+                self.addCleanup(up2.close)
+                with tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name=label)
+                    cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+                    agent_tok = tmp / "agent.token"
+                    _write_0600(agent_tok, b"tok-gate-refuse")
+                    _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                        tmp / f"l-{label}",
+                        runner_mod=self.runner,
+                        upstream=up2,
+                        total_limit_micros=500_000_000,
+                        part_limits={"main": 500_000_000},
+                        budget_line="B-01",
+                        registration_id=f"reg-{label}",
+                    )
+                    self.addCleanup(ledger.close)
+                    if mode == 403:
+                        # Tamper main ref check via before_forward returning 403.
+                        def _refuse_403(_ctx: Any) -> Any:
+                            return self.runner.metering_proxy.PreForwardDecision(
+                                allowed=False, http_status=403, reason="main_dispatch_mismatch", layers_hit=()
+                            )
+                        base_pf.dispatch_gate.before_forward = _refuse_403
+                    else:
+                        def _boom_503(_ctx: Any) -> Any:
+                            raise RuntimeError("gate backend failure")
+                        base_pf.dispatch_gate.before_forward = _boom_503
+
+                    proxy_factory, created_proxies = self._make_counting_proxy_factory(base_pf)
+                    got_codes: list[int] = []
+
+                    def exec_see_code(ctx: Any) -> Any:
+                        req = urllib.request.Request(
+                            f"{ctx.proxy_url}/v1/messages",
+                            data=json.dumps({"model": up2.model, "max_tokens": 500}).encode("utf-8"),
+                            headers={"Host": f"{up2.host}:{up2.port}", "Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        try:
+                            with urllib.request.urlopen(req, timeout=5) as resp:
+                                got_codes.append(resp.status)
+                        except urllib.error.HTTPError as err:
+                            try:
+                                got_codes.append(err.code)
+                                err.read()
+                            finally:
+                                err.close()
+                        return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+                    runner = self.runner.TwoArmRunner(
+                        registration_id=f"reg-{label}",
+                        level="gate0",
+                        eval_root=tmp / f"eval-{label}",
+                        outcomes_path=tmp / f"outcomes-{label}.jsonl",
+                        transcript_manifest_path=tmp / f"manifest-{label}.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=proxy_factory,
+                        arm_loopback_port=18972,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        expected_model_version=up2.model,
+                        executor_fn=exec_see_code,
+                    )
+                    plan = [
+                        self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, repo_src, base_commit, tasks),
+                        self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, tasks),
+                    ]
+                    with mock.patch.object(runner, "_grade_subtask", wraps=runner._grade_subtask) as spy_grade:
+                        summary = runner.run_all(plan)
+                    self.assertEqual(got_codes, [mode])
+                    self.assertEqual(len(created_proxies), 1)
+                    self.assertEqual(spy_grade.call_count, 0)
+                    self.assertEqual(len(up2.requests), 0)
+                    self.assertEqual(summary["result"], "invalid_budget_stopped")
+                    self.assertEqual(summary["outcomes"][0]["invalid_reason"], "budget_stopped")
+                    self.assertIsNone(summary["outcomes"][0]["y"])
+
+        # 3) Pre-stopped ledger caught at Site 1 BEFORE creating sandbox dir or writing exposure ledger.
+        up_pre = _FakeModelUpstream()
+        self.addCleanup(up_pre.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name="prestop")
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-prestop")
+            _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "lpre",
+                runner_mod=self.runner,
+                upstream=up_pre,
+                budget_line="B-07",
+                part_limits={"arms": 500_000_000},
+                registration_id="reg-prestop",
+            )
+            self.addCleanup(ledger.close)
+            with ledger._lock:
+                ledger.stopped = True
+                ledger.stop_reason = "prior_budget_exceeded"
+            proxy_factory, created_proxies = self._make_counting_proxy_factory(base_pf)
+            exp_path = tmp / "exposure-prestop.json"
+            eval_root = tmp / "eval-prestop"
+            runner = self.runner.TwoArmRunner(
+                registration_id="reg-prestop",
+                level="l2",
+                eval_root=eval_root,
+                outcomes_path=tmp / "outcomes-prestop.jsonl",
+                transcript_manifest_path=tmp / "manifest-prestop.json",
+                exposure_ledger_path=exp_path,
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=proxy_factory,
+                arm_loopback_port=18973,
+                agent_token_source=agent_tok,
+                budget_line="B-07",
+                part="arms",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=up_pre.model,
+                executor_fn=lambda _ctx: self.fail("executor must not run when ledger is already stopped"),
+            )
+            plan = [
+                self.runner.ArmRunSpec("syn/r", "c1", "A", 0, repo_src, base_commit, tasks),
+                self.runner.ArmRunSpec("syn/r", "c1", "B0", 0, repo_src, base_commit, tasks),
+            ]
+            summary = runner.run_all(plan)
+            self.assertEqual(summary["result"], "invalid_budget_stopped")
+            self.assertEqual(len(created_proxies), 1)
+            self.assertFalse(exp_path.exists())
+            self.assertFalse((eval_root / "reg-prestop" / "runs").exists())
+
+        # 4) Pure Layer 3 c_cap refusal without ProxyHardStopSignal -> truncated_cost_cap y=0, Arm 2 continues!
+        #    AND pre-gate proxy refusals (400 malformed body, 413 oversized body, 400 disallowed tool type)
+        #    NEVER stop the run and subsequent arms run normally!
+        up3 = _FakeModelUpstream(input_tokens=50_000, output_tokens=10_000)
+        self.addCleanup(up3.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name="pregate")
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-pregate")
+            _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "lpregate",
+                runner_mod=self.runner,
+                upstream=up3,
+                total_limit_micros=500_000_000,
+                part_limits={"main": 500_000_000},
+                budget_line="B-01",
+                registration_id="reg-pregate",
+            )
+            self.addCleanup(ledger.close)
+            pregate_codes: list[tuple[str, int]] = []
+
+            def exec_pregate_and_l3(ctx: Any) -> Any:
+                if ctx.cluster_id == "c-pre" and ctx.subtask.subtask_id == "s1":
+                    # Send (a) malformed body (400), (b) oversized request (413), (c) disallowed tool type (400).
+                    bad_payloads = [
+                        ("malformed", b"{not-json"),
+                        (
+                            "bad_tool",
+                            json.dumps(
+                                {
+                                    "model": up3.model,
+                                    "max_tokens": 100,
+                                    "tools": [{"type": "forbidden_web_search_2026"}],
+                                }
+                            ).encode("utf-8"),
+                        ),
+                    ]
+                    for tag, payload in bad_payloads:
+                        req = urllib.request.Request(
+                            f"{ctx.proxy_url}/v1/messages",
+                            data=payload,
+                            headers={"Host": f"{up3.host}:{up3.port}", "Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        try:
+                            with urllib.request.urlopen(req, timeout=5) as resp:
+                                pregate_codes.append((tag, resp.status))
+                        except urllib.error.HTTPError as err:
+                            try:
+                                pregate_codes.append((tag, err.code))
+                                err.read()
+                            finally:
+                                err.close()
+                    # Oversized Content-Length (> MAX_REQUEST_BODY_BYTES) -> 413 without streaming 10 MiB.
+                    parsed_p = urllib.parse.urlsplit(ctx.proxy_url)
+                    conn = http.client.HTTPConnection(parsed_p.hostname, parsed_p.port, timeout=5)
+                    try:
+                        conn.putrequest("POST", "/v1/messages")
+                        conn.putheader("Host", f"{up3.host}:{up3.port}")
+                        conn.putheader("Content-Type", "application/json")
+                        conn.putheader(
+                            "Content-Length",
+                            str(self.runner.metering_proxy.MAX_REQUEST_BODY_BYTES + 16),
+                        )
+                        conn.endheaders()
+                        r413 = conn.getresponse()
+                        r413.read()
+                        pregate_codes.append(("oversize", r413.status))
+                    finally:
+                        conn.close()
+                # Also make 1 valid model call on s1 (and on Mem-Min make 2 calls so 2nd hits Layer 3 c_cap;
+                # raising a generic exception after L3 429 proves Site 2 catches L3 even on executor exception!).
+                n_calls = 2 if (ctx.arm == "Mem-Min" and ctx.subtask.subtask_id == "s1") else 1
+                saw_l3_429 = False
+                for _ in range(n_calls):
+                    req = urllib.request.Request(
+                        f"{ctx.proxy_url}/v1/messages",
+                        data=json.dumps({"model": up3.model, "max_tokens": 100}).encode("utf-8"),
+                        headers={"Host": f"{up3.host}:{up3.port}", "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            resp.read()
+                    except urllib.error.HTTPError as err:
+                        try:
+                            if err.code == 429:
+                                saw_l3_429 = True
+                            err.read()
+                        finally:
+                            err.close()
+                if saw_l3_429:
+                    raise RuntimeError("executor aborted after L3 429")
+                (ctx.sandbox.worktree_dir / f"ans_{ctx.subtask.subtask_id[1:]}.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+                return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+            mem_calls_pregate: list[str] = []
+            runner = self.runner.TwoArmRunner(
+                registration_id="reg-pregate",
+                level="gate0",
+                eval_root=tmp / "eval-pregate",
+                outcomes_path=tmp / "outcomes-pregate.jsonl",
+                transcript_manifest_path=tmp / "manifest-pregate.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=base_pf,
+                arm_loopback_port=18974,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=250_000,  # 1st call costs 300k >= c_cap; 2nd call hits Layer 3 only!
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=up3.model,
+                executor_fn=exec_pregate_and_l3,
+                memory_ingest_fn=lambda a, _id, s, _t: mem_calls_pregate.append(f"{a}:{s}"),
+            )
+            plan = [
+                self.runner.ArmRunSpec("syn/r", "c-pre", "No-Mem-Matched", 0, repo_src, base_commit, (tasks[0],)),
+                self.runner.ArmRunSpec("syn/r", "c-l3", "Mem-Min", 0, repo_src, base_commit, (tasks[0],)),
+                self.runner.ArmRunSpec("syn/r", "c-after", "No-Mem-Matched", 0, repo_src, base_commit, (tasks[0],)),
+            ]
+            summary = runner.run_all(plan)
+            self.assertEqual(pregate_codes, [("malformed", 400), ("bad_tool", 400), ("oversize", 413)])
+            self.assertEqual(mem_calls_pregate, ["No-Mem-Matched:s1", "No-Mem-Matched:s1"])
+            self.assertIsNone(summary["result"])
+            self.assertEqual(len(summary["outcomes"]), 3)
+            self.assertEqual(summary["outcomes"][0]["invalid_reason"], "")
+            self.assertEqual(summary["outcomes"][0]["y"], 1)
+            self.assertEqual(summary["outcomes"][1]["invalid_reason"], "")
+            self.assertEqual(summary["outcomes"][1]["truncation_reason"], "truncated_cost_cap")
+            self.assertEqual(summary["outcomes"][1]["y"], 0)
+            self.assertEqual(summary["outcomes"][2]["invalid_reason"], "")
+            self.assertEqual(summary["outcomes"][2]["y"], 1)
+
+        # 5) Site 3 (ledger stops during memory_ingest before grading) and Site 4 (stops during proxy.close()):
+        #    BOTH must classify budget_stopped and halt subsequent arms!
+        for site_tag in ("site3_before_grade", "site4_after_close"):
+            with self.subTest(site=site_tag):
+                up_s = _FakeModelUpstream()
+                self.addCleanup(up_s.close)
+                with tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name=site_tag)
+                    cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+                    agent_tok = tmp / "agent.token"
+                    _write_0600(agent_tok, b"tok-s34")
+                    _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                        tmp / f"l-{site_tag}",
+                        runner_mod=self.runner,
+                        upstream=up_s,
+                        budget_line="B-01",
+                        registration_id=f"reg-{site_tag}",
+                    )
+                    self.addCleanup(ledger.close)
+
+                    def _mark_stopped() -> None:
+                        with ledger._lock:
+                            ledger.stopped = True
+                            ledger.stop_reason = f"stopped_at_{site_tag}"
+
+                    class _StopOnCloseProxy:
+                        def __init__(self, inner: Any) -> None:
+                            self._inner = inner
+                            self.config = inner.config
+                            self.base_url = inner.base_url
+                            self.upstream_is_loopback = inner.upstream_is_loopback
+
+                        def close(self) -> None:
+                            self._inner.close()
+                            _mark_stopped()
+
+                        def dispatch_stop_status(self, arm_run_id: str | None = None) -> dict[str, Any]:
+                            return self._inner.dispatch_stop_status(arm_run_id)
+
+                        def recorded_arm_run_ids(self) -> frozenset[str]:
+                            return self._inner.recorded_arm_run_ids()
+
+                        def arm_state(self, arm_run_id: str | None = None) -> Any:
+                            return self._inner.arm_state(arm_run_id)
+
+                    pf_use = (
+                        self._make_counting_proxy_factory(base_pf, on_create=_StopOnCloseProxy)[0]
+                        if site_tag == "site4_after_close"
+                        else base_pf
+                    )
+                    mem_fn = (
+                        (lambda _a, _id, _s, _t: _mark_stopped())
+                        if site_tag == "site3_before_grade"
+                        else None
+                    )
+                    r_s = self.runner.TwoArmRunner(
+                        registration_id=f"reg-{site_tag}",
+                        level="gate0",
+                        eval_root=tmp / f"eval-{site_tag}",
+                        outcomes_path=tmp / f"out-{site_tag}.jsonl",
+                        transcript_manifest_path=tmp / f"man-{site_tag}.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=pf_use,
+                        arm_loopback_port=18974,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        expected_model_version=up_s.model,
+                        executor_fn=lambda ctx: (
+                            (ctx.sandbox.worktree_dir / "ans_1.txt").write_text("ANSWER: ok\n", encoding="utf-8"),
+                            self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10),
+                        )[1],
+                        memory_ingest_fn=mem_fn,
+                    )
+                    plan_s = [
+                        self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, repo_src, base_commit, (tasks[0],)),
+                        self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, (tasks[0],)),
+                    ]
+                    with mock.patch.object(r_s, "_grade_subtask", wraps=r_s._grade_subtask) as spy_g:
+                        sum_s = r_s.run_all(plan_s)
+                    self.assertEqual(sum_s["result"], "invalid_budget_stopped")
+                    self.assertEqual(len(sum_s["outcomes"]), 1)
+                    self.assertEqual(sum_s["outcomes"][0]["invalid_reason"], "budget_stopped")
+                    self.assertIsNone(sum_s["outcomes"][0]["y"])
+                    if site_tag == "site3_before_grade":
+                        self.assertEqual(spy_g.call_count, 0)
+
+    def test_grader_timeout_regrades_without_redispatch_and_preserves_actual_spend(self) -> None:
+        # 1) Submission sleeps past grader_timeout_secs: re-grades on same worktree (3 grader calls total),
+        #    upstream request count stays 1, NO new proxy, final row is infra_failure WITH actual spend!
+        upstream = _FakeModelUpstream(input_tokens=1_000, output_tokens=200)
+        self.addCleanup(upstream.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo_src = tmp / "repo-sleep"
+            base_commit = _create_fixture_git_repo(repo_src, with_host_configs=True)
+            grader_dir = tmp / "grader-sleep"
+            grader_dir.mkdir()
+            test_file = grader_dir / "test_sleep.py"
+            test_file.write_text("import time; time.sleep(5)\n", encoding="utf-8")
+            task = self.runner.SubtaskSpec(
+                subtask_id="s1",
+                prompt="sleep test",
+                test_command=[sys.executable, "test_sleep.py"],
+                hidden_test_file=test_file,
+                grader_timeout_secs=0.35,
+            )
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-sleep")
+            _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "lsleep",
+                runner_mod=self.runner,
+                upstream=upstream,
+                budget_line="B-01",
+                registration_id="reg-sleep",
+            )
+            self.addCleanup(ledger.close)
+            proxy_factory, created_proxies = self._make_counting_proxy_factory(base_pf)
+            exec_calls = 0
+
+            def exec_once(ctx: Any) -> Any:
+                nonlocal exec_calls
+                exec_calls += 1
+                req = urllib.request.Request(
+                    f"{ctx.proxy_url}/v1/messages",
+                    data=json.dumps({"model": upstream.model, "max_tokens": 200}).encode("utf-8"),
+                    headers={"Host": f"{upstream.host}:{upstream.port}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=15)
+
+            runner = self.runner.TwoArmRunner(
+                registration_id="reg-sleep",
+                level="gate0",
+                eval_root=tmp / "eval-sleep",
+                outcomes_path=tmp / "outcomes-sleep.jsonl",
+                transcript_manifest_path=tmp / "manifest-sleep.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=proxy_factory,
+                arm_loopback_port=18975,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=upstream.model,
+                executor_fn=exec_once,
+            )
+            plan = [self.runner.ArmRunSpec("syn/r", "c-sleep", "Mem-Min", 0, repo_src, base_commit, (task,))]
+            with mock.patch.object(
+                self.runner.grader_mod, "grade_worktree_copy", wraps=self.runner.grader_mod.grade_worktree_copy
+            ) as spy_grade:
+                summary = runner.run_all(plan)
+            self.assertEqual(spy_grade.call_count, 3)  # 1 initial + 2 re-grades on same worktree
+            self.assertEqual(exec_calls, 1)  # NO whole-arm rerun!
+            self.assertEqual(len(created_proxies), 1)  # NO new proxy!
+            self.assertEqual(len(upstream.requests), 1)  # NO re-dispatch!
+            row = summary["outcomes"][0]
+            self.assertEqual(row["invalid_reason"], "infra_failure")
+            self.assertIsNone(row["y"])
+            self.assertGreater(row["cost_usd_micros"], 0)
+            self.assertEqual(row["input_tokens"], 1_000)
+            self.assertEqual(row["output_tokens"], 200)
+            self.assertEqual(row["usage_by_category"]["input"], 1_000)
+            self.assertEqual(row["usage_by_category"]["output"], 200)
+
+        # 2) Separate retry budgets: transient GraderError re-grade does NOT consume whole-arm rerun quota.
+        up2 = _FakeModelUpstream(input_tokens=500, output_tokens=100)
+        self.addCleanup(up2.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo_src = tmp / "repo-sep"
+            base_commit = _create_fixture_git_repo(repo_src, with_host_configs=True)
+            gdir = tmp / "g-sep"
+            gdir.mkdir()
+            tf = gdir / "t.py"
+            tf.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+            tasks = (
+                self.runner.SubtaskSpec("s1", "p1", test_command=[sys.executable, "t.py"], hidden_test_file=tf),
+                self.runner.SubtaskSpec("s2", "p2", test_command=[sys.executable, "t.py"], hidden_test_file=tf),
+            )
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-sep")
+            _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "lsep",
+                runner_mod=self.runner,
+                upstream=up2,
+                budget_line="B-01",
+                registration_id="reg-sep",
+            )
+            self.addCleanup(ledger.close)
+            s1_grade_calls = 0
+            attempts_seen: list[int] = []
+
+            def fake_grade(**kwargs: Any) -> Any:
+                nonlocal s1_grade_calls
+                s1_grade_calls += 1
+                if s1_grade_calls <= 2:
+                    raise self.runner.grader_mod.GraderError("transient grader glitch")
+                return self.runner.grader_mod.GradeOutcome(True, 0, 5, "", 0)
+
+            def exec_sep(ctx: Any) -> Any:
+                if ctx.subtask.subtask_id == "s2" and ctx.attempt_no < 2:
+                    attempts_seen.append(ctx.attempt_no)
+                    raise self.runner.InfraFailureError("transient arm infra")
+                if ctx.subtask.subtask_id == "s2":
+                    attempts_seen.append(ctx.attempt_no)
+                return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+            runner = self.runner.TwoArmRunner(
+                registration_id="reg-sep",
+                level="gate0",
+                eval_root=tmp / "eval-sep",
+                outcomes_path=tmp / "outcomes-sep.jsonl",
+                transcript_manifest_path=tmp / "manifest-sep.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=base_pf,
+                arm_loopback_port=18976,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=up2.model,
+                executor_fn=exec_sep,
+            )
+            with mock.patch.object(self.runner.grader_mod, "grade_worktree_copy", side_effect=fake_grade):
+                summary = runner.run_all([self.runner.ArmRunSpec("syn/r", "c-sep", "Mem-Min", 0, repo_src, base_commit, tasks)])
+            self.assertEqual(attempts_seen, [0, 1, 2])
+            self.assertEqual(summary["outcomes"][0]["y"], 1)
+            self.assertEqual(summary["outcomes"][0]["invalid_reason"], "")
+
+    def test_no_resume_guards_second_run_preexisting_dir_ledger_and_duplicate_keys(self) -> None:
+        upstream = _FakeModelUpstream(input_tokens=500, output_tokens=100)
+        self.addCleanup(upstream.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name="noresume")
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-noresume")
+            _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "lnr",
+                runner_mod=self.runner,
+                upstream=upstream,
+                budget_line="B-01",
+                registration_id="reg-nr",
+            )
+            self.addCleanup(ledger.close)
+
+            def exec_ok(ctx: Any) -> Any:
+                req = urllib.request.Request(
+                    f"{ctx.proxy_url}/v1/messages",
+                    data=json.dumps({"model": upstream.model, "max_tokens": 100}).encode("utf-8"),
+                    headers={"Host": f"{upstream.host}:{upstream.port}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                (ctx.sandbox.worktree_dir / f"ans_{ctx.subtask.subtask_id[1:]}.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+                return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+            outcomes_p = tmp / "outcomes-nr.jsonl"
+            runner = self.runner.TwoArmRunner(
+                registration_id="reg-nr",
+                level="gate0",
+                eval_root=tmp / "eval-nr",
+                outcomes_path=outcomes_p,
+                transcript_manifest_path=tmp / "manifest-nr.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=base_pf,
+                arm_loopback_port=18977,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=upstream.model,
+                executor_fn=exec_ok,
+            )
+            plan = [self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, (tasks[0],))]
+            # 1) Run plan twice -> second call refuses; upstream count and outcomes.jsonl line count unchanged!
+            runner.run_all(plan)
+            self.assertEqual(len(upstream.requests), 1)
+            lines_before = outcomes_p.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines_before), 1)
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                runner.run_all(plan)
+            self.assertEqual(len(upstream.requests), 1)
+            self.assertEqual(outcomes_p.read_text(encoding="utf-8").splitlines(), lines_before)
+
+            # 2) Direct _append_outcome_row re-checks duplicate key before appending!
+            existing_row = json.loads(lines_before[0])
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                runner._append_outcome_row(existing_row)
+            self.assertEqual(len(outcomes_p.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 3) Duplicate keys in existing outcomes.jsonl refused strictly!
+            dup_outcomes = tmp / "outcomes-dup.jsonl"
+            dup_outcomes.write_text(lines_before[0] + "\n" + lines_before[0] + "\n", encoding="utf-8")
+            runner_dup = self.runner.TwoArmRunner(
+                registration_id="reg-nr-dup",
+                level="gate0",
+                eval_root=tmp / "eval-nr-dup",
+                outcomes_path=dup_outcomes,
+                transcript_manifest_path=tmp / "manifest-nr-dup.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=base_pf,
+                arm_loopback_port=18977,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=upstream.model,
+                executor_fn=exec_ok,
+            )
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "duplicate"):
+                runner_dup.run_all(plan)
+
+            # 4) Pre-existing run directory (attempt 0 or attempt 2) refused with 0 dispatches and ZERO deletions!
+            for pre_attempt in (0, 2):
+                eval_pre = tmp / f"eval-predir-{pre_attempt}"
+                arm_id = self.runner.dispatch_ledger.derive_arm_run_id(
+                    registration_id=f"reg-predir-{pre_attempt}",
+                    cluster_id="c1",
+                    arm="Mem-Min",
+                    candidate_id=None,
+                    run_index=0,
+                    attempt_no=pre_attempt,
+                )
+                pre_dir = eval_pre / f"reg-predir-{pre_attempt}" / "runs" / arm_id
+                pre_dir.mkdir(parents=True)
+                keep_marker = pre_dir / "keep.txt"
+                keep_marker.write_text("do-not-delete\n", encoding="utf-8")
+                runner_pre = self.runner.TwoArmRunner(
+                    registration_id=f"reg-predir-{pre_attempt}",
+                    level="gate0",
+                    eval_root=eval_pre,
+                    outcomes_path=tmp / f"outcomes-predir-{pre_attempt}.jsonl",
+                    transcript_manifest_path=tmp / f"manifest-predir-{pre_attempt}.json",
+                    registration_repo_root=REPO_ROOT,
+                    registration_commit=_repo_head_sha(REPO_ROOT),
+                    shared_host_config_dir=cfg_dir,
+                    expected_hook_config_sha256=hook_sha,
+                    proxy_factory=base_pf,
+                    arm_loopback_port=18977,
+                    agent_token_source=agent_tok,
+                    budget_line="B-01",
+                    part="main",
+                    c_cap_usd_micros=10_000_000,
+                    price_snapshot=_sample_price_snapshot(),
+                    expected_model_version=upstream.model,
+                    executor_fn=exec_ok,
+                )
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "already exists"):
+                    runner_pre.run_all(plan)
+                self.assertTrue(keep_marker.exists())
+                self.assertEqual(len(upstream.requests), 1)
+
+            # 5) Ledger already has a dispatch row for planned arm_run_id (even with empty eval_root & no outcomes.jsonl)!
+            #    Preflight MUST catch this BEFORE opening any proxy socket!
+            counting_pf, ledger_dup_proxies = self._make_counting_proxy_factory(base_pf)
+            runner_ledger_dup = self.runner.TwoArmRunner(
+                registration_id="reg-nr",  # Same registration_id -> same arm_run_id already in ledger!
+                level="gate0",
+                eval_root=tmp / "eval-fresh-ledger-dup",
+                outcomes_path=tmp / "outcomes-fresh-ledger-dup.jsonl",
+                transcript_manifest_path=tmp / "manifest-fresh-ledger-dup.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=counting_pf,
+                arm_loopback_port=18977,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=upstream.model,
+                executor_fn=exec_ok,
+            )
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "dispatch ledger already contains"):
+                runner_ledger_dup.run_all(plan)
+            self.assertEqual(len(ledger_dup_proxies), 0)
+            self.assertEqual(len(upstream.requests), 1)
+
+            # 6) Any existing row in outcomes.jsonl (even for an UNRELATED cluster with fresh eval_root & fresh ledger)
+            #    refuses run_all (no resume in this PR)!
+            nonempty_out = tmp / "outcomes-other-cluster.jsonl"
+            other_row = dict(existing_row, cluster_id="c-unrelated")
+            nonempty_out.write_text(json.dumps(other_row, sort_keys=True) + "\n", encoding="utf-8")
+            runner_nonempty = self.runner.TwoArmRunner(
+                registration_id="reg-nr-other",
+                level="gate0",
+                eval_root=tmp / "eval-nr-other",
+                outcomes_path=nonempty_out,
+                transcript_manifest_path=tmp / "manifest-nr-other.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=base_pf,
+                arm_loopback_port=18977,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=upstream.model,
+                executor_fn=exec_ok,
+            )
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "resume is not enabled"):
+                runner_nonempty.run_all(plan)
+            self.assertEqual(len(upstream.requests), 1)
+
+    def test_non_loopback_interlock_four_violations_and_hidden_path_disjointness(self) -> None:
+        class _StubProxy:
+            def __init__(self, *, has_attr: bool, is_loopback: Any, expected_model: str = "syn-model-20260101") -> None:
+                self.base_url = "http://127.0.0.1:19999"
+                self.closed = False
+                self.config = type("Cfg", (), {"expected_model_version": expected_model})()
+                if has_attr:
+                    self.upstream_is_loopback = is_loopback
+
+            def close(self) -> None:
+                self.closed = True
+
+            def dispatch_stop_status(self, _arm_run_id: str | None = None) -> dict[str, Any]:
+                return {"ledger_stopped": False, "stop_reason": None, "gate_refusals": []}
+
+            def arm_state(self, _arm_run_id: str | None = None) -> dict[str, Any]:
+                return {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "usage_by_category": {"input": 0, "output": 0},
+                    "cost_usd_micros": 0,
+                    "usage_incomplete_requests": 0,
+                    "over_reserve_requests": 0,
+                    "unclassified_usage_requests": 0,
+                    "request_model_mismatch_requests": 0,
+                    "response_model_mismatch_requests": 0,
+                    "token_cap_exceeded": False,
+                    "truncation_reason": "none",
+                    "models_seen": [],
+                }
+
+        fake_env_rec = self.runner.bwrap_mod.BwrapEnvironmentRecord(
+            schema=self.runner.bwrap_mod.BWRAP_ENV_RECORD_SCHEMA,
+            bwrap_path="/usr/bin/bwrap",
+            bwrap_version="bubblewrap 0.9.0",
+            bwrap_sha256="c" * 64,
+            platform="linux",
+            self_check_ok=True,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, exp_ans, ans_tasks = self._build_answer_tasks(tmp, name="interlock")
+            gdir = tmp / "hidden-g"
+            gdir.mkdir()
+            htf = gdir / "test_h.py"
+            htf.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+            test_cmd_task = self.runner.SubtaskSpec(
+                subtask_id="s1",
+                prompt="cmd",
+                test_command=[sys.executable, "test_h.py"],
+                hidden_test_file=htf,
+            )
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-interlock")
+
+            # Verify real MeteringProxyServer.upstream_is_loopback property on loopback vs non-loopback.
+            up = _FakeModelUpstream()
+            self.addCleanup(up.close)
+            _, _, loop_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "lloop", runner_mod=self.runner, upstream=up, budget_line="B-01", registration_id="reg-il-prop"
+            )
+            self.addCleanup(ledger.close)
+            mp = self.runner.metering_proxy
+            bound = mp.BoundDispatchContext(
+                budget_line="B-01",
+                registration_id="reg-il-prop",
+                preimage=mp.ArmRunPreimage("reg-il-prop", "c1", "Mem-Min", None, 0, 0),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=1_000_000,
+            )
+            p_loop = loop_pf(bound)
+            try:
+                self.assertIs(p_loop.upstream_is_loopback, True)
+            finally:
+                p_loop.close()
+            p_rem = mp.MeteringProxyServer(
+                mp.MeteringProxyConfig(
+                    model_endpoint="https://api.example.invalid/v1/messages",
+                    network_allowlist=("api.example.invalid",),
+                    prices=mp.PriceSnapshot.from_dict(_sample_price_snapshot()),
+                    profile_max_output_tokens=2000,
+                    bound_context=bound,
+                    dispatch_gate=loop_pf.dispatch_gate,
+                    expected_model_version=up.model,
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                )
+            )
+            self.assertIs(p_rem.upstream_is_loopback, False)
+
+            # All 4 interlock violations -> proxy closed, PreDispatchCheckError, 0 executor calls!
+            violations = [
+                ("1_non_loopback_no_bwrap", True, False, False, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
+                ("2_non_loopback_external_executor", True, False, True, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
+                ("3_non_loopback_unisolated_test_command", True, False, True, False, None, (test_cmd_task,)),
+                ("4_missing_upstream_is_loopback_attr", False, None, False, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
+            ]
+            for idx, (label, has_attr, is_loop, req_bwrap, req_grader_bwrap, exec_fn, stasks) in enumerate(violations):
+                with self.subTest(violation=label):
+                    proxies_made: list[_StubProxy] = []
+
+                    def _pf(_b: Any, ha: bool = has_attr, il: Any = is_loop) -> _StubProxy:
+                        sp = _StubProxy(has_attr=ha, is_loopback=il)
+                        proxies_made.append(sp)
+                        return sp
+
+                    r = self.runner.TwoArmRunner(
+                        registration_id=f"reg-v-{idx}",
+                        level="gate0",
+                        eval_root=tmp / f"eval-v-{idx}",
+                        outcomes_path=tmp / f"out-v-{idx}.jsonl",
+                        transcript_manifest_path=tmp / f"man-v-{idx}.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=_pf,
+                        arm_loopback_port=18978,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
+                        executor_fn=exec_fn,
+                        require_bwrap_isolation=req_bwrap,
+                        require_grader_bwrap_isolation=req_grader_bwrap,
+                        bwrap_executor_argv=[sys.executable, "-c", "pass"] if req_bwrap else None,
+                    )
+                    plan = [self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, stasks)]
+                    with mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec):
+                        with self.assertRaises(self.runner.PreDispatchCheckError):
+                            r.run_all(plan)
+                    self.assertEqual(len(proxies_made), 1)
+                    self.assertTrue(proxies_made[0].closed)
+
+            # Positive control: non-loopback + require_bwrap_isolation + own run_bwrap_session + answer_file only PASSES interlock!
+            ok_proxy = _StubProxy(has_attr=True, is_loopback=False)
+            r_ok = self.runner.TwoArmRunner(
+                registration_id="reg-il-ok",
+                level="gate0",
+                eval_root=tmp / "eval-il-ok",
+                outcomes_path=tmp / "out-il-ok.jsonl",
+                transcript_manifest_path=tmp / "man-il-ok.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=lambda _b: ok_proxy,
+                arm_loopback_port=18978,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version="syn-model-20260101",
+                executor_fn=None,
+                require_bwrap_isolation=True,
+                bwrap_executor_argv=[sys.executable, "-c", "pass"],
+            )
+            r_ok._check_non_loopback_interlock(ok_proxy, plan_has_test_command=False)
+
+            # Hidden-test / expected-answer mount-source disjointness (all overlap directions refused!).
+            overlap_cases = [
+                ("hidden_file_under_ro", (gdir,), self.runner.SubtaskSpec("s1", "p", test_command=["true"], hidden_test_file=htf)),
+                ("hidden_dir_ancestor_of_ro", (gdir / "nested",), self.runner.SubtaskSpec("s1", "p", test_command=["true"], hidden_tests_dir=gdir)),
+                ("expected_ans_under_eval_root", (), self.runner.SubtaskSpec("s1", "p", answer_file=Path("a.txt"), expected_answer_path=tmp / "eval-ov" / "secret.txt")),
+                ("hidden_file_under_repo_source", (), self.runner.SubtaskSpec("s1", "p", test_command=["true"], hidden_test_file=repo_src / "hidden.py")),
+            ]
+            for label, ro_paths, bad_subtask in overlap_cases:
+                with self.subTest(overlap=label):
+                    r_ov = self.runner.TwoArmRunner(
+                        registration_id="reg-ov",
+                        level="gate0",
+                        eval_root=tmp / "eval-ov",
+                        outcomes_path=tmp / f"out-ov-{label}.jsonl",
+                        transcript_manifest_path=tmp / f"man-ov-{label}.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=lambda _b: self.fail("proxy must not be created on mount overlap"),
+                        arm_loopback_port=18978,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        expected_model_version="syn-model-20260101",
+                        executor_fn=lambda _c: self.fail("executor must not run"),
+                        bwrap_extra_ro_paths=ro_paths,
+                    )
+                    with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "overlaps"):
+                        r_ov.run_all([self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, (bad_subtask,))])
+
+    def test_auth_overrides_private_factory_model_version_and_pre_dispatch_hook(self) -> None:
+        # 1) make_bound_proxy_factory is private; make_loopback_test_proxy_factory rejects non-loopback.
+        self.assertFalse(hasattr(self.runner, "make_bound_proxy_factory"))
+        self.assertTrue(callable(getattr(self.runner, "_make_bound_proxy_factory", None)))
+
+        up = _FakeModelUpstream(model="syn-model-expected")
+        self.addCleanup(up.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, _exp, tasks = self._build_answer_tasks(tmp, name="auth")
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-auth")
+            _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "lauth", runner_mod=self.runner, upstream=up, budget_line="B-01", registration_id="reg-auth"
+            )
+            repo = base_pf.dispatch_gate._repo_root
+            main_sha = base_pf.dispatch_gate._expected_main_commit
+            self.addCleanup(ledger.close)
+
+            with self.assertRaisesRegex(ValueError, "loopback"):
+                self.runner.make_loopback_test_proxy_factory(
+                    model_endpoint="https://api.example.invalid/v1/messages",
+                    network_allowlist=("api.example.invalid",),
+                    prices=_sample_price_snapshot(),
+                    profile_max_output_tokens=2000,
+                    ledger=ledger,
+                    repo_root=repo,
+                    expected_main_commit=main_sha,
+                    expected_model_version="syn-model-expected",
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                )
+
+            # 2) make_verified_bound_proxy_factory rejects non-None validator_script and non-default main_ref on non-loopback!
+            fake_val = tmp / "fake_val.py"
+            fake_val.write_text("raise SystemExit(0)\n", encoding="utf-8")
+            with mock.patch.object(subprocess, "run") as spy_run:
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "validator_script"):
+                    self.runner.make_verified_bound_proxy_factory(
+                        ledger=ledger,
+                        repo_root=repo,
+                        authorization_file="docs/phase2/budget/auth.json",
+                        model_endpoint="https://api.example.invalid/v1/messages",
+                        network_allowlist=("api.example.invalid",),
+                        prices=_sample_price_snapshot(),
+                        profile_max_output_tokens=2000,
+                        expected_model_version="syn-model-expected",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        validator_script=fake_val,
+                    )
+                with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "main_ref"):
+                    self.runner.make_verified_bound_proxy_factory(
+                        ledger=ledger,
+                        repo_root=repo,
+                        authorization_file="docs/phase2/budget/auth.json",
+                        model_endpoint="https://api.example.invalid/v1/messages",
+                        network_allowlist=("api.example.invalid",),
+                        prices=_sample_price_snapshot(),
+                        profile_max_output_tokens=2000,
+                        expected_model_version="syn-model-expected",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        validator_script=None,
+                        main_ref="refs/heads/fake",
+                    )
+                self.assertEqual(spy_run.call_count, 0)
+
+            # 3) TwoArmRunner expected_model_version is mandatory non-empty and must match proxy config!
+            with self.assertRaises(TypeError):
+                self.runner.TwoArmRunner(  # type: ignore[call-arg]
+                    registration_id="reg-auth",
+                    level="gate0",
+                    eval_root=tmp / "eval-missing-m",
+                    outcomes_path=tmp / "o1.jsonl",
+                    transcript_manifest_path=tmp / "m1.json",
+                    registration_repo_root=REPO_ROOT,
+                    registration_commit=_repo_head_sha(REPO_ROOT),
+                    shared_host_config_dir=cfg_dir,
+                    expected_hook_config_sha256=hook_sha,
+                    proxy_factory=base_pf,
+                    arm_loopback_port=18979,
+                    agent_token_source=agent_tok,
+                    budget_line="B-01",
+                    part="main",
+                    c_cap_usd_micros=10_000_000,
+                    price_snapshot=_sample_price_snapshot(),
+                    executor_fn=lambda _c: self.runner.ExecutorSessionResult("ok", 10),
+                )
+            for bad_model in ("", "   ", None):
+                with self.assertRaises(ValueError):
+                    self.runner.TwoArmRunner(
+                        registration_id="reg-auth",
+                        level="gate0",
+                        eval_root=tmp / "eval-empty-m",
+                        outcomes_path=tmp / "o2.jsonl",
+                        transcript_manifest_path=tmp / "m2.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=base_pf,
+                        arm_loopback_port=18979,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        expected_model_version=bad_model,  # type: ignore[arg-type]
+                        executor_fn=lambda _c: self.runner.ExecutorSessionResult("ok", 10),
+                    )
+
+            # Proxy configured with "syn-model-expected" vs runner "syn-model-different" -> PreDispatchCheckError, 0 upstream!
+            r_diff = self.runner.TwoArmRunner(
+                registration_id="reg-auth-diff",
+                level="gate0",
+                eval_root=tmp / "eval-diff-m",
+                outcomes_path=tmp / "o-diff.jsonl",
+                transcript_manifest_path=tmp / "m-diff.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=base_pf,
+                arm_loopback_port=18979,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version="syn-model-different",
+                executor_fn=lambda _c: self.fail("must not run on proxy/runner expected_model_version mismatch"),
+            )
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "expected_model_version"):
+                r_diff.run_all([self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, (tasks[0],))])
+            self.assertEqual(len(up.requests), 0)
+
+            # 4) Request model mismatch (proxy request_model_mismatch_requests > 0, models_seen empty) -> model_mismatch
+            #    IMMEDIATELY after subtask 1 (subtask 2 never runs, subtask 1 never graded)!
+            req_mm_calls = 0
+
+            def exec_wrong_req_model(ctx: Any) -> Any:
+                nonlocal req_mm_calls
+                req_mm_calls += 1
+                req = urllib.request.Request(
+                    f"{ctx.proxy_url}/v1/messages",
+                    data=json.dumps({"model": "wrong-req-model", "max_tokens": 100}).encode("utf-8"),
+                    headers={"Host": f"{up.host}:{up.port}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        resp.read()
+                except urllib.error.HTTPError as err:
+                    try:
+                        self.assertEqual(err.code, 400)
+                        err.read()
+                    finally:
+                        err.close()
+                return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+            r_req_mm = self.runner.TwoArmRunner(
+                registration_id="reg-req-mm",
+                level="gate0",
+                eval_root=tmp / "eval-req-mm",
+                outcomes_path=tmp / "o-req-mm.jsonl",
+                transcript_manifest_path=tmp / "m-req-mm.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=base_pf,
+                arm_loopback_port=18979,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version="syn-model-expected",
+                executor_fn=exec_wrong_req_model,
+            )
+            with mock.patch.object(r_req_mm, "_grade_subtask", wraps=r_req_mm._grade_subtask) as spy_g_mm:
+                sum_req_mm = r_req_mm.run_all(
+                    [self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, (tasks[0], tasks[1]))]
+                )
+            self.assertEqual(req_mm_calls, 1)
+            self.assertEqual(spy_g_mm.call_count, 0)
+            self.assertEqual(sum_req_mm["outcomes"][0]["invalid_reason"], "model_mismatch")
+            self.assertIsNone(sum_req_mm["outcomes"][0]["y"])
+            self.assertEqual(len(up.requests), 0)
+
+            # 5) Response non-string model (proxy response_model_mismatch_requests > 0, models_seen empty) -> model_mismatch!
+            up_non_str = _FakeModelUpstream(
+                model="syn-model-expected",
+                model_override_fn=lambda _i, _b: 12345,  # type: ignore[return-value]
+            )
+            self.addCleanup(up_non_str.close)
+            _, _, pf_ns, ledger_ns, _ = _make_proxy_factory_and_ledger(
+                tmp / "lns", runner_mod=self.runner, upstream=up_non_str, budget_line="B-01", registration_id="reg-ns"
+            )
+            self.addCleanup(ledger_ns.close)
+
+            ns_calls = 0
+
+            def exec_call_ns(ctx: Any) -> Any:
+                nonlocal ns_calls
+                ns_calls += 1
+                req = urllib.request.Request(
+                    f"{ctx.proxy_url}/v1/messages",
+                    data=json.dumps({"model": "syn-model-expected", "max_tokens": 100}).encode("utf-8"),
+                    headers={"Host": f"{up_non_str.host}:{up_non_str.port}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+                return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+            r_ns = self.runner.TwoArmRunner(
+                registration_id="reg-ns",
+                level="gate0",
+                eval_root=tmp / "eval-ns",
+                outcomes_path=tmp / "o-ns.jsonl",
+                transcript_manifest_path=tmp / "m-ns.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=pf_ns,
+                arm_loopback_port=18979,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version="syn-model-expected",
+                executor_fn=exec_call_ns,
+            )
+            sum_ns = r_ns.run_all(
+                [self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, (tasks[0], tasks[1]))]
+            )
+            self.assertEqual(ns_calls, 1)
+            self.assertEqual(sum_ns["outcomes"][0]["invalid_reason"], "model_mismatch")
+            self.assertIsNone(sum_ns["outcomes"][0]["y"])
+
+            # 6) pre_first_dispatch_check raising aborts run_all with PreDispatchCheckError and 0 upstream dispatches!
+            pre_out = tmp / "o-prehook.jsonl"
+            r_hook = self.runner.TwoArmRunner(
+                registration_id="reg-prehook",
+                level="gate0",
+                eval_root=tmp / "eval-prehook",
+                outcomes_path=pre_out,
+                transcript_manifest_path=tmp / "m-prehook.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=lambda _b: self.fail("proxy must not be opened when pre_first_dispatch_check raises"),
+                arm_loopback_port=18979,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version="syn-model-expected",
+                executor_fn=lambda _c: self.fail("executor must not run"),
+                pre_first_dispatch_check=lambda: (_ for _ in ()).throw(RuntimeError("pre-dispatch refused")),
+            )
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "pre-dispatch refused"):
+                r_hook.run_all([self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, (tasks[0],))])
+            self.assertFalse(pre_out.exists())
+
+    def test_seven_regression_guards_and_canary_gate_refusal_stops_returning_completed(self) -> None:
+        # 1) Canary checkpoint stops IMMEDIATELY on 429, 403, and 503 gate refusals and RETURNS completed probes!
+        for label, mode in (("canary_429", 429), ("canary_403", 403), ("canary_503", 503)):
+            with self.subTest(canary=label):
+                up = _FakeModelUpstream(input_tokens=1_000, output_tokens=200, reply_text="4")
+                self.addCleanup(up.close)
+                with tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    probes = [
+                        {
+                            "probe_id": f"p-{i:02d}",
+                            "body": json.dumps(
+                                {
+                                    "model": up.model,
+                                    "max_tokens": 2000,
+                                    "messages": [{"role": "user", "content": f"2+2 #{i}"}],
+                                },
+                                separators=(",", ":"),
+                            ),
+                            "answer": "4",
+                        }
+                        for i in range(20)
+                    ]
+                    raw_set = json.dumps({"schema": "rsia.canary_probe_set.v1", "probes": probes}).encode("utf-8")
+                    pset_path = tmp / "probes.json"
+                    pset_path.write_bytes(raw_set)
+                    pset_sha = self.runner.canary_probes.probe_set_digest(raw_set)
+                    # Canary reserve = 4000*3 + 2000*15 = 42_000 micros; probe 1 settles 6_000 micros.
+                    # With limit=45_000: probe 1 (0+42_000<=45_000) succeeds; probe 2 (6_000+42_000>45_000) -> 429!
+                    limit_micros = 45_000 if mode == 429 else 500_000_000
+                    _, _, pf, ledger, _ = _make_proxy_factory_and_ledger(
+                        tmp / f"lc-{label}",
+                        runner_mod=self.runner,
+                        upstream=up,
+                        total_limit_micros=limit_micros,
+                        part_limits={"canary": limit_micros},
+                        budget_line="B-01",
+                        registration_id=f"reg-{label}",
+                    )
+                    self.addCleanup(ledger.close)
+                    if mode in (403, 503):
+                        orig_bf = pf.dispatch_gate.before_forward
+                        bf_count = 0
+
+                        def _fail_second(ctx: Any, _orig: Any = orig_bf, _mode: int = mode) -> Any:
+                            nonlocal bf_count
+                            bf_count += 1
+                            if bf_count >= 2:
+                                if _mode == 403:
+                                    return self.runner.metering_proxy.PreForwardDecision(
+                                        allowed=False, http_status=403, reason="main_dispatch_mismatch", layers_hit=()
+                                    )
+                                raise RuntimeError("gate down mid-canary")
+                            return _orig(ctx)
+
+                        pf.dispatch_gate.before_forward = _fail_second
+
+                    res = self.runner.run_canary_checkpoint(
+                        probe_set_path=pset_path,
+                        expected_probe_set_sha256=pset_sha,
+                        checkpoint_id=1,
+                        proxy_factory=pf,
+                        model_host=f"{up.host}:{up.port}",
+                        model_version_string=up.model,
+                        budget_line="B-01",
+                        registration_id=f"reg-{label}",
+                    )
+                    self.assertFalse(res["completed"])
+                    self.assertEqual(res["status"], "budget_stopped")
+                    self.assertTrue(bool(res["stopped_reason"]))
+                    self.assertEqual(res["total_runs"], 1)
+                    self.assertEqual(res["passed_runs"], 1)
+                    self.assertEqual(len(res["outcomes"]), 1)
+                    self.assertEqual(len(up.requests), 1)  # Stopped immediately; never ran remaining 59!
+
+        # 2) Reading settlement strictly AFTER proxy.close() + 3) rejected_reason forces failure
+        #    + 4) truncated forces y=0 even if final subtask passed + 5) y = final 3rd subtask ONLY!
+        up2 = _FakeModelUpstream(input_tokens=1_000, output_tokens=200)
+        self.addCleanup(up2.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_commit, repo_src, exp_ans, ans_tasks = self._build_answer_tasks(tmp, name="guards")
+            cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+            agent_tok = tmp / "agent.token"
+            _write_0600(agent_tok, b"tok-guards")
+            _, _, base_pf, ledger, _ = _make_proxy_factory_and_ledger(
+                tmp / "lguards", runner_mod=self.runner, upstream=up2, budget_line="B-01", registration_id="reg-guards"
+            )
+            self.addCleanup(ledger.close)
+
+            # Guard 2: Spy proxy returns 0 cost BEFORE close(), real settled cost ONLY AFTER close().
+            class _CloseOrderProxy:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+                    self.closed = False
+                    self.config = inner.config
+                    self.base_url = inner.base_url
+                    self.upstream_is_loopback = inner.upstream_is_loopback
+
+                def close(self) -> None:
+                    self._inner.close()
+                    self.closed = True
+
+                def dispatch_stop_status(self, arm_run_id: str | None = None) -> dict[str, Any]:
+                    return self._inner.dispatch_stop_status(arm_run_id)
+
+                def recorded_arm_run_ids(self) -> frozenset[str]:
+                    return self._inner.recorded_arm_run_ids()
+
+                def arm_state(self, arm_run_id: str | None = None) -> Any:
+                    st = self._inner.arm_state(arm_run_id)
+                    if not self.closed:
+                        st.cost_usd_micros = 0
+                    return st
+
+            close_pf, _ = self._make_counting_proxy_factory(base_pf, on_create=_CloseOrderProxy)
+
+            def exec_s1s2_pass_s3_fail(ctx: Any) -> Any:
+                req = urllib.request.Request(
+                    f"{ctx.proxy_url}/v1/messages",
+                    data=json.dumps({"model": up2.model, "max_tokens": 100}).encode("utf-8"),
+                    headers={"Host": f"{up2.host}:{up2.port}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+                # Cluster c-last-fail: s1, s2 write "ok", s3 writes "wrong" -> y MUST be 0 (kills any())!
+                # Cluster c-last-pass: s1, s2 write "wrong", s3 writes "ok" -> y MUST be 1 (kills all()/[0])!
+                if ctx.cluster_id == "c-last-fail":
+                    val = "ANSWER: wrong\n" if ctx.subtask.subtask_id == "s3" else "ANSWER: ok\n"
+                else:
+                    val = "ANSWER: ok\n" if ctx.subtask.subtask_id == "s3" else "ANSWER: wrong\n"
+                (ctx.sandbox.worktree_dir / f"ans_{ctx.subtask.subtask_id[1:]}.txt").write_text(val, encoding="utf-8")
+                return self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10)
+
+            r_guards = self.runner.TwoArmRunner(
+                registration_id="reg-guards",
+                level="gate0",
+                eval_root=tmp / "eval-guards",
+                outcomes_path=tmp / "out-guards.jsonl",
+                transcript_manifest_path=tmp / "man-guards.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=close_pf,
+                arm_loopback_port=18980,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=up2.model,
+                executor_fn=exec_s1s2_pass_s3_fail,
+            )
+            plan_y = [
+                self.runner.ArmRunSpec("syn/r", "c-last-fail", "Mem-Min", 0, repo_src, base_commit, ans_tasks),
+                self.runner.ArmRunSpec("syn/r", "c-last-pass", "Mem-Min", 0, repo_src, base_commit, ans_tasks),
+            ]
+            sum_y = r_guards.run_all(plan_y)
+            # Guard 2: post-close settled cost > 0 (would be 0 if read before close!).
+            self.assertGreater(sum_y["outcomes"][0]["cost_usd_micros"], 0)
+            # Guard 5: s1&s2 pass + s3 fail -> y=0; s1&s2 fail + s3 pass -> y=1!
+            self.assertEqual([s["passed"] for s in sum_y["outcomes"][0]["subtasks"]], [True, True, False])
+            self.assertEqual(sum_y["outcomes"][0]["y"], 0)
+            self.assertEqual([s["passed"] for s in sum_y["outcomes"][1]["subtasks"]], [False, False, True])
+            self.assertEqual(sum_y["outcomes"][1]["y"], 1)
+
+            # Guard 3: Non-empty rejected_reason MUST fail subtask even if GradeOutcome.passed is True!
+            t_rej = self.runner.SubtaskSpec("s1", "p", test_command=["true"])
+            with mock.patch.object(
+                self.runner.grader_mod,
+                "grade_worktree_copy",
+                return_value=self.runner.grader_mod.GradeOutcome(
+                    passed=True, returncode=0, duration_ms=5, rejected_reason="submission_symlink_escape", skipped_entries=0
+                ),
+            ):
+                passed_rej, _ = r_guards._grade_subtask(
+                    repo_src, t_rej, repo_source=repo_src, base_commit=base_commit
+                )
+            self.assertFalse(passed_rej)
+
+            # Guard 4: Truncation forces y=0 in BOTH _build_outcome_row and post-close runner path!
+            row_trunc = r_guards._build_outcome_row(
+                plan_y[0],
+                arm_run_id="arm-trunc-check",
+                y=1,
+                truncation_reason="truncated_wall_clock",
+                invalid_reason="",
+                moved_paths=(),
+                latency_ms=10,
+                subtasks=[{"subtask_id": "s3", "passed": True, "delivered_items": 0, "delivered_bytes": 0}],
+                metrics={
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "usage_by_category": {"input": 100, "output": 50},
+                    "cost_usd_micros": 1000,
+                    "usage_incomplete_requests": 0,
+                    "over_reserve_requests": 0,
+                    "unclassified_usage_requests": 0,
+                    "token_cap_exceeded": False,
+                },
+            )
+            self.assertEqual(row_trunc["y"], 0)
+
+            class _PostCloseTruncProxy(_CloseOrderProxy):
+                def arm_state(self, arm_run_id: str | None = None) -> Any:
+                    st = self._inner.arm_state(arm_run_id)
+                    if self.closed:
+                        st.truncation_reason = "truncated_cost_cap"
+                    return st
+
+            trunc_pf, _ = self._make_counting_proxy_factory(base_pf, on_create=_PostCloseTruncProxy)
+            r_trunc = self.runner.TwoArmRunner(
+                registration_id="reg-post-trunc",
+                level="gate0",
+                eval_root=tmp / "eval-post-trunc",
+                outcomes_path=tmp / "out-post-trunc.jsonl",
+                transcript_manifest_path=tmp / "man-post-trunc.json",
+                registration_repo_root=REPO_ROOT,
+                registration_commit=_repo_head_sha(REPO_ROOT),
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=trunc_pf,
+                arm_loopback_port=18980,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_sample_price_snapshot(),
+                expected_model_version=up2.model,
+                executor_fn=lambda ctx: (
+                    (ctx.sandbox.worktree_dir / "ans_1.txt").write_text("ANSWER: ok\n", encoding="utf-8"),
+                    self.runner.ExecutorSessionResult(transcript="ok", elapsed_ms=10),
+                )[1],
+            )
+            sum_tr = r_trunc.run_all([self.runner.ArmRunSpec("syn/r", "c-tr", "Mem-Min", 0, repo_src, base_commit, (ans_tasks[0],))])
+            self.assertEqual(sum_tr["outcomes"][0]["truncation_reason"], "truncated_cost_cap")
+            self.assertEqual(sum_tr["outcomes"][0]["y"], 0)
+
+            # Guard 6: Answer-file TWO symlink checks (each individually distinguishable inside worktree!).
+            wt = tmp / "wt-sym"
+            (wt / "real_dir").mkdir(parents=True)
+            (wt / "real_dir" / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+            # Check A (intermediate dir symlink pointing INSIDE worktree -> parent.resolve() stays inside wt!):
+            os.symlink(wt / "real_dir", wt / "dir_link")
+            # Check B (final answer file symlink pointing INSIDE worktree -> only O_NOFOLLOW catches it!):
+            os.symlink(wt / "real_dir" / "ans.txt", wt / "ans_link.txt")
+
+            st_ok = self.runner.SubtaskSpec("s1", "p", answer_file=Path("real_dir/ans.txt"), expected_answer_path=exp_ans)
+            st_dir_sym = self.runner.SubtaskSpec("s1", "p", answer_file=Path("dir_link/ans.txt"), expected_answer_path=exp_ans)
+            st_file_sym = self.runner.SubtaskSpec("s1", "p", answer_file=Path("ans_link.txt"), expected_answer_path=exp_ans)
+            self.assertEqual(r_guards._grade_subtask(wt, st_ok, repo_source=repo_src, base_commit=base_commit), (True, ""))
+            self.assertEqual(r_guards._grade_subtask(wt, st_dir_sym, repo_source=repo_src, base_commit=base_commit), (False, ""))
+            self.assertEqual(r_guards._grade_subtask(wt, st_file_sym, repo_source=repo_src, base_commit=base_commit), (False, ""))
 
 
 if __name__ == "__main__":

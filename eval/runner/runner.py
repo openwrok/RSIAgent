@@ -97,6 +97,7 @@ MONETARY_BUDGET_LINES = frozenset(
 ITEMIZED_BUDGET_LINES = frozenset({"B-01", "B-02", "B-07", "B-09", "B-12"})
 VALID_PARTS = frozenset({"smoke", "pilot", "canary", "main", "a0b", "m2", "arms"})
 MAX_INFRA_RERUNS = 2
+MAX_GRADER_RETRIES = 2
 DEFAULT_WALL_CLOCK_LIMIT_MS = 3_600_000
 DEFAULT_PILOT_INPUT_CAP = 3_000_000
 DEFAULT_PILOT_OUTPUT_CAP = 80_000
@@ -224,7 +225,7 @@ def make_guarded_dispatch_gate(
     )
 
 
-def make_bound_proxy_factory(
+def _make_bound_proxy_factory(
     *,
     model_endpoint: str,
     network_allowlist: Sequence[str],
@@ -247,7 +248,7 @@ def make_bound_proxy_factory(
     pilot_cap_in: int = DEFAULT_PILOT_INPUT_CAP,
     pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_CAP,
 ) -> Callable[[Any], Any]:
-    """Build a runner-side factory wrapping ledger in GuardedDispatchGate internally before opening any proxy."""
+    """Module-private factory wrapping ledger in GuardedDispatchGate before opening any proxy."""
     guarded_gate = make_guarded_dispatch_gate(
         ledger,
         repo_root=Path(repo_root),
@@ -287,7 +288,63 @@ def make_bound_proxy_factory(
         proxy.start()
         return proxy
 
+    _factory.dispatch_gate = guarded_gate  # type: ignore[attr-defined]
+    _factory.recorded_arm_run_ids = guarded_gate.recorded_arm_run_ids  # type: ignore[attr-defined]
     return _factory
+
+
+def make_loopback_test_proxy_factory(
+    *,
+    model_endpoint: str,
+    network_allowlist: Sequence[str],
+    prices: Any,
+    profile_max_output_tokens: int,
+    ledger: Any,
+    repo_root: Path,
+    expected_main_commit: str,
+    expected_model_version: str,
+    allowed_request_body_keys: Sequence[str] | frozenset[str],
+    allowed_request_headers: Sequence[str] | frozenset[str],
+    allowed_tool_types: Sequence[str] | frozenset[str] = (),
+    bind_host: str = "127.0.0.1",
+    credential_file: Path | None = None,
+    credential_header: str = "x-api-key",
+    credential_prefix: str = "",
+    wall_clock_limit_ms: int = DEFAULT_WALL_CLOCK_LIMIT_MS,
+    main_cap_in: int | None = None,
+    main_cap_out: int | None = None,
+    pilot_cap_in: int = DEFAULT_PILOT_INPUT_CAP,
+    pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_CAP,
+) -> Callable[[Any], Any]:
+    """Test-only proxy factory strictly restricted to loopback IP model endpoints."""
+    _scheme, host, _port, _path = metering_proxy._parse_http_url(model_endpoint)
+    if not metering_proxy._is_loopback_ip_literal(host):
+        raise ValueError(
+            "make_loopback_test_proxy_factory accepts loopback IP endpoints only; "
+            f"got {model_endpoint!r}"
+        )
+    return _make_bound_proxy_factory(
+        model_endpoint=model_endpoint,
+        network_allowlist=network_allowlist,
+        prices=prices,
+        profile_max_output_tokens=profile_max_output_tokens,
+        ledger=ledger,
+        repo_root=repo_root,
+        expected_main_commit=expected_main_commit,
+        expected_model_version=expected_model_version,
+        allowed_request_body_keys=allowed_request_body_keys,
+        allowed_request_headers=allowed_request_headers,
+        allowed_tool_types=allowed_tool_types,
+        bind_host=bind_host,
+        credential_file=credential_file,
+        credential_header=credential_header,
+        credential_prefix=credential_prefix,
+        wall_clock_limit_ms=wall_clock_limit_ms,
+        main_cap_in=main_cap_in,
+        main_cap_out=main_cap_out,
+        pilot_cap_in=pilot_cap_in,
+        pilot_cap_out=pilot_cap_out,
+    )
 
 
 def make_verified_bound_proxy_factory(
@@ -322,7 +379,9 @@ def make_verified_bound_proxy_factory(
     ``main_ref`` (which verifies against GitHub's live ``main`` head and owner
     approval comments), requires ``valid is True`` and ``effective is True`` for
     ``authorization_file``, and passes that exact verified ``main_commit`` SHA to
-    ``make_bound_proxy_factory``. Raises ``PreDispatchCheckError`` without
+    ``_make_bound_proxy_factory``. For non-loopback ``model_endpoint`` values,
+    ``validator_script`` MUST be ``None`` and ``main_ref`` MUST be the default
+    ``refs/remotes/origin/main``. Raises ``PreDispatchCheckError`` without
     constructing any gate or proxy on any refusal.
     """
     if not isinstance(ledger, _hard_stop_dispatch_ledger_classes()):
@@ -330,6 +389,20 @@ def make_verified_bound_proxy_factory(
             "ledger must be a HardStopDispatchLedger instance; "
             f"got {type(ledger).__name__}"
         )
+    try:
+        _scheme, _host, _port, _path = metering_proxy._parse_http_url(model_endpoint)
+    except ValueError as exc:
+        raise PreDispatchCheckError(f"invalid model_endpoint {model_endpoint!r}: {exc}") from exc
+    if not metering_proxy._is_loopback_ip_literal(_host):
+        if validator_script is not None:
+            raise PreDispatchCheckError(
+                "validator_script override is forbidden for non-loopback model_endpoint"
+            )
+        if main_ref != main_dispatch_verify_mod.MAIN_REF:
+            raise PreDispatchCheckError(
+                f"main_ref override ({main_ref!r}) is forbidden for non-loopback model_endpoint; "
+                f"must equal default {main_dispatch_verify_mod.MAIN_REF!r}"
+            )
     repo_root_path = Path(repo_root).resolve()
     raw_auth = Path(authorization_file)
     if raw_auth.is_absolute():
@@ -448,7 +521,7 @@ def make_verified_bound_proxy_factory(
             f"limit={cfg.limit_total_usd_micros})"
         )
 
-    factory = make_bound_proxy_factory(
+    factory = _make_bound_proxy_factory(
         model_endpoint=model_endpoint,
         network_allowlist=network_allowlist,
         prices=prices,
@@ -485,8 +558,12 @@ class CleanupHaltError(InfraFailureError):
     """Unconfirmed grader or sandbox descendant cleanup; halts all subsequent arm runs immediately."""
 
 
+class _GraderRetriesExhaustedError(RunnerError):
+    """Internal signal: grader retries on preserved worktree exhausted (no whole-arm rerun)."""
+
+
 class ProxyHardStopSignal(RunnerError):
-    """Raised by an executor callback when the metering proxy rejects a call with 429."""
+    """Optional executor hint when proxy returns 429; authoritative stop classification reads proxy state."""
 
     def __init__(self, reason: str, layers_hit: Sequence[int] = ()) -> None:
         super().__init__(reason)
@@ -1002,6 +1079,70 @@ def _extract_response_text(resp_obj: Mapping[str, Any]) -> str:
     return ""
 
 
+def _read_proxy_stop_status(proxy: Any, arm_run_id: str) -> dict[str, Any]:
+    """Read authoritative stop/refusal state from proxy.dispatch_stop_status(arm_run_id)."""
+    status_fn = getattr(proxy, "dispatch_stop_status", None)
+    if not callable(status_fn):
+        return {"ledger_stopped": False, "stop_reason": None, "gate_refusals": []}
+    raw = status_fn(arm_run_id)
+    if not isinstance(raw, Mapping):
+        raise RunnerError(f"proxy.dispatch_stop_status returned non-mapping: {type(raw).__name__}")
+    return {
+        "ledger_stopped": bool(raw.get("ledger_stopped", False)),
+        "stop_reason": raw.get("stop_reason"),
+        "gate_refusals": list(raw.get("gate_refusals") or ()),
+    }
+
+
+def _classify_stop_status(
+    stop_status: Mapping[str, Any],
+) -> tuple[bool, bool, str | None]:
+    """Classify proxy dispatch_stop_status into (budget_stopped, layer3_only_trunc, stop_reason).
+
+    Rules (plan2:D-105, plan2:D-116):
+      - ledger_stopped=True OR any dispatch-gate refusal whose layers_hit is not strictly {3}
+        (429/403/503/400/409 from gate.before_forward) -> budget_stopped=True.
+      - Otherwise, if any gate refusal has layers_hit strictly {3} -> layer3_only_trunc=True.
+      - Pre-gate proxy refusals (400 malformed body, 413 oversize, 403 non-allowlisted host,
+        503 proxy_closing) are not gate refusals and do not trigger budget_stopped.
+    """
+    ledger_stopped = bool(stop_status.get("ledger_stopped", False))
+    raw_reason = stop_status.get("stop_reason")
+    stop_reason = str(raw_reason) if raw_reason else None
+    raw_refusals = stop_status.get("gate_refusals") or ()
+    has_non_l3_refusal = False
+    has_l3_only_refusal = False
+    last_non_l3_reason: str | None = None
+    for item in raw_refusals:
+        if not isinstance(item, Mapping):
+            has_non_l3_refusal = True
+            continue
+        layers = {int(x) for x in (item.get("layers_hit") or ())}
+        if layers == {3}:
+            has_l3_only_refusal = True
+        else:
+            has_non_l3_refusal = True
+            r_txt = item.get("reason")
+            if r_txt:
+                last_non_l3_reason = str(r_txt)
+    if ledger_stopped or has_non_l3_refusal:
+        return True, False, stop_reason or last_non_l3_reason or "budget_stopped"
+    if has_l3_only_refusal:
+        return False, True, "truncated_cost_cap"
+    return False, False, None
+
+
+def _paths_overlap(path_a: Path, path_b: Path) -> bool:
+    """Return True if path_a and path_b are equal or either is an ancestor of the other."""
+    variants_a = (Path(os.path.abspath(str(path_a))), Path(os.path.realpath(str(path_a))))
+    variants_b = (Path(os.path.abspath(str(path_b))), Path(os.path.realpath(str(path_b))))
+    for va in variants_a:
+        for vb in variants_b:
+            if va == vb or va in vb.parents or vb in va.parents:
+                return True
+    return False
+
+
 def _strip_ascii_ws(text: str) -> str:
     return text.strip(" \t\r\n\x0b\x0c")
 
@@ -1052,6 +1193,7 @@ def run_canary_checkpoint(
             "checkpoint_id": checkpoint_id,
             "status": CANARY_OVERSIZE_CODE,
             "completed": False,
+            "stopped_reason": CANARY_OVERSIZE_CODE,
             "oversize_probes": oversize_probes,
             "total_runs": 0,
             "passed_runs": 0,
@@ -1093,49 +1235,106 @@ def run_canary_checkpoint(
             )
             cu_id = bound_ctx.unit_id
             proxy = proxy_factory(bound_ctx)
+            resp_obj: Any = None
+            stop_result: dict[str, Any] | None = None
             try:
-                req = urllib.request.Request(
-                    f"{proxy.base_url.rstrip('/')}{request_path}",
-                    data=body_bytes,
-                    headers={
-                        "Host": model_host,
-                        "Content-Type": "application/json",
-                    },
-                    method="POST",
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=60) as resp:
-                        resp_obj = json.loads(resp.read().decode("utf-8"))
-                except urllib.error.HTTPError as err:
-                    err_body = err.read().decode("utf-8", errors="replace")
+                pre_stop_st = _read_proxy_stop_status(proxy, cu_id)
+                pre_stopped, _, pre_reason = _classify_stop_status(pre_stop_st)
+                if pre_stopped:
+                    stop_result = {
+                        "checkpoint_id": checkpoint_id,
+                        "status": "budget_stopped",
+                        "completed": False,
+                        "stopped_reason": pre_reason or "budget_stopped",
+                        "total_runs": len(outcomes),
+                        "passed_runs": passed_runs,
+                        "model_mismatch_count": model_mismatch_count,
+                        "outcomes": outcomes,
+                    }
+                else:
+                    req = urllib.request.Request(
+                        f"{proxy.base_url.rstrip('/')}{request_path}",
+                        data=body_bytes,
+                        headers={
+                            "Host": model_host,
+                            "Content-Type": "application/json",
+                        },
+                        method="POST",
+                    )
                     try:
-                        err_json = json.loads(err_body)
-                    except ValueError:
-                        err_json = {}
-                    if err.code == 400 and err_json.get("error") == CANARY_OVERSIZE_CODE:
-                        return {
-                            "checkpoint_id": checkpoint_id,
-                            "status": CANARY_OVERSIZE_CODE,
-                            "completed": False,
-                            "oversize_probes": [probe_id],
-                            "total_runs": len(outcomes),
-                            "passed_runs": passed_runs,
-                            "model_mismatch_count": model_mismatch_count,
-                            "outcomes": outcomes,
-                        }
-                    if err.code == 429:
-                        return {
-                            "checkpoint_id": checkpoint_id,
-                            "status": "budget_stopped",
-                            "completed": False,
-                            "total_runs": len(outcomes),
-                            "passed_runs": passed_runs,
-                            "model_mismatch_count": model_mismatch_count,
-                            "outcomes": outcomes,
-                        }
-                    raise InfraFailureError(f"canary request failed with HTTP {err.code}") from err
+                        with urllib.request.urlopen(req, timeout=60) as resp:
+                            resp_obj = json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        try:
+                            err_body = err.read().decode("utf-8", errors="replace")
+                        finally:
+                            err.close()
+                        try:
+                            err_json = json.loads(err_body)
+                        except ValueError:
+                            err_json = {}
+                        if err.code == 400 and err_json.get("error") == CANARY_OVERSIZE_CODE:
+                            stop_result = {
+                                "checkpoint_id": checkpoint_id,
+                                "status": CANARY_OVERSIZE_CODE,
+                                "completed": False,
+                                "stopped_reason": CANARY_OVERSIZE_CODE,
+                                "oversize_probes": [probe_id],
+                                "total_runs": len(outcomes),
+                                "passed_runs": passed_runs,
+                                "model_mismatch_count": model_mismatch_count,
+                                "outcomes": outcomes,
+                            }
+                        else:
+                            err_stop_st = _read_proxy_stop_status(proxy, cu_id)
+                            err_stopped, err_l3, err_reason = _classify_stop_status(err_stop_st)
+                            if (
+                                err_stopped
+                                or err_l3
+                                or bool(err_stop_st.get("gate_refusals"))
+                                or err.code == 429
+                            ):
+                                reason_txt = (
+                                    err_reason
+                                    or (
+                                        str(err_json.get("error"))
+                                        if err_json.get("error")
+                                        else f"http_{err.code}"
+                                    )
+                                )
+                                stop_result = {
+                                    "checkpoint_id": checkpoint_id,
+                                    "status": "budget_stopped",
+                                    "completed": False,
+                                    "stopped_reason": reason_txt,
+                                    "total_runs": len(outcomes),
+                                    "passed_runs": passed_runs,
+                                    "model_mismatch_count": model_mismatch_count,
+                                    "outcomes": outcomes,
+                                }
+                            else:
+                                raise InfraFailureError(
+                                    f"canary request failed with HTTP {err.code}"
+                                ) from err
             finally:
                 proxy.close()
+
+            if stop_result is not None:
+                return stop_result
+
+            post_stop_st = _read_proxy_stop_status(proxy, cu_id)
+            post_stopped, _, post_reason = _classify_stop_status(post_stop_st)
+            if post_stopped:
+                return {
+                    "checkpoint_id": checkpoint_id,
+                    "status": "budget_stopped",
+                    "completed": False,
+                    "stopped_reason": post_reason or "budget_stopped",
+                    "total_runs": len(outcomes),
+                    "passed_runs": passed_runs,
+                    "model_mismatch_count": model_mismatch_count,
+                    "outcomes": outcomes,
+                }
 
             usage = resp_obj.get("usage") if isinstance(resp_obj, Mapping) else None
             in_tok = usage.get("input_tokens") if isinstance(usage, Mapping) else None
@@ -1144,6 +1343,7 @@ def run_canary_checkpoint(
                     "checkpoint_id": checkpoint_id,
                     "status": CANARY_OVERSIZE_CODE,
                     "completed": False,
+                    "stopped_reason": CANARY_OVERSIZE_CODE,
                     "oversize_probes": [probe_id],
                     "total_runs": len(outcomes),
                     "passed_runs": passed_runs,
@@ -1175,6 +1375,7 @@ def run_canary_checkpoint(
         "checkpoint_id": checkpoint_id,
         "status": "completed",
         "completed": True,
+        "stopped_reason": None,
         "total_runs": len(outcomes),
         "passed_runs": passed_runs,
         "model_mismatch_count": model_mismatch_count,
@@ -1354,23 +1555,25 @@ class TwoArmRunner:
         budget_line: str,
         part: str | None,
         price_snapshot: Mapping[str, Any],
-        executor_fn: Callable[[ExecutorContext], ExecutorSessionResult],
+        expected_model_version: str,
+        executor_fn: Callable[[ExecutorContext], ExecutorSessionResult] | None = None,
         host_config_paths_rel_path: str = "governance/host-config-paths.txt",
         c_cap_usd_micros: int | None = None,
         memory_ingest_fn: Callable[[str, str, str, str], None] | None = None,
         exposure_ledger_path: Path | None = None,
         forbidden_arm_names: Sequence[str] = (),
         bait_credential: str | None = None,
-        expected_model_version: str | None = None,
         cap_in: int | None = None,
         cap_out: int | None = None,
         pilot_cap_in: int = DEFAULT_PILOT_INPUT_CAP,
         pilot_cap_out: int = DEFAULT_PILOT_OUTPUT_CAP,
         wall_clock_limit_ms: int = DEFAULT_WALL_CLOCK_LIMIT_MS,
         max_infra_reruns: int = MAX_INFRA_RERUNS,
+        max_grader_retries: int = MAX_GRADER_RETRIES,
         pre_first_dispatch_check: Callable[[], None] | None = None,
         on_arm_complete: Callable[[dict[str, Any]], bool] | None = None,
         require_bwrap_isolation: bool = False,
+        require_grader_bwrap_isolation: bool | None = None,
         bwrap_path: Path = bwrap_mod.DEFAULT_BWRAP_PATH,
         bwrap_env_record_path: Path | None = None,
         bwrap_forbidden_paths: Sequence[Path] = (),
@@ -1391,6 +1594,16 @@ class TwoArmRunner:
         else:
             if not (type(c_cap_usd_micros) is int and c_cap_usd_micros > 0):
                 raise ValueError("non-pilot arm runs require positive integer c_cap_usd_micros")
+        if type(expected_model_version) is not str or not expected_model_version.strip():
+            raise ValueError("expected_model_version must be a non-empty string")
+        try:
+            expected_model_version.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("expected_model_version must be valid UTF-8") from exc
+        if not _is_nonneg_int(max_grader_retries):
+            raise ValueError("max_grader_retries must be a non-negative integer")
+        if executor_fn is None and not bool(require_bwrap_isolation):
+            raise ValueError("executor_fn is required when require_bwrap_isolation is False")
 
         eval_root_p = Path(eval_root)
         reg_repo_p = Path(registration_repo_root)
@@ -1422,23 +1635,31 @@ class TwoArmRunner:
         self.part = part
         self.c_cap_usd_micros = c_cap_usd_micros
         self.price_snapshot = price_snapshot
-        self.executor_fn = executor_fn
+        self.executor_fn: Callable[[ExecutorContext], ExecutorSessionResult] = (
+            self.run_bwrap_session if executor_fn is None else executor_fn
+        )
         self.memory_ingest_fn = memory_ingest_fn
         self.exposure_ledger = (
             ExposureLedger(exposure_ledger_path) if exposure_ledger_path is not None else None
         )
         self.forbidden_arm_names = tuple(forbidden_arm_names)
         self.bait_credential = bait_credential
-        self.expected_model_version = expected_model_version
+        self.expected_model_version: str = expected_model_version
         self.cap_in = cap_in
         self.cap_out = cap_out
         self.pilot_cap_in = pilot_cap_in
         self.pilot_cap_out = pilot_cap_out
         self.wall_clock_limit_ms = wall_clock_limit_ms
         self.max_infra_reruns = max_infra_reruns
+        self.max_grader_retries = max_grader_retries
         self.pre_first_dispatch_check = pre_first_dispatch_check
         self.on_arm_complete = on_arm_complete
         self.require_bwrap_isolation = bool(require_bwrap_isolation)
+        self._grader_isolation_enabled = (
+            bool(require_bwrap_isolation)
+            if require_grader_bwrap_isolation is None
+            else bool(require_grader_bwrap_isolation)
+        )
         self.bwrap_path = Path(bwrap_path)
         self.bwrap_env_record_path = (
             Path(bwrap_env_record_path) if bwrap_env_record_path is not None else None
@@ -1452,6 +1673,7 @@ class TwoArmRunner:
         )
         self.bwrap_env_record: dict[str, Any] | None = None
         self._first_dispatch_checked = False
+        self._plan_grader_forbidden_paths: tuple[Path, ...] = ()
         _, self.host_config_paths_sha256 = sandbox_mod.load_host_config_paths_from_git(
             self.registration_repo_root,
             self.registration_commit,
@@ -1562,6 +1784,228 @@ class TwoArmRunner:
         transcript = res.stdout.decode("utf-8", errors="replace")
         return ExecutorSessionResult(transcript=transcript, elapsed_ms=int(res.duration_ms))
 
+    def _is_own_bwrap_executor(self) -> bool:
+        fn = self.executor_fn
+        return (
+            getattr(fn, "__func__", None) is TwoArmRunner.run_bwrap_session
+            and getattr(fn, "__self__", None) is self
+            and self.bwrap_executor_argv is not None
+        )
+
+    def _check_non_loopback_interlock(
+        self,
+        proxy: Any,
+        *,
+        plan_has_test_command: bool,
+    ) -> None:
+        """Fail closed whenever proxy targets a non-loopback endpoint without full isolation."""
+        is_loopback = getattr(proxy, "upstream_is_loopback", False) is True
+        if is_loopback:
+            return
+        if not self.require_bwrap_isolation:
+            raise PreDispatchCheckError(
+                "non-loopback model endpoint requires require_bwrap_isolation=True"
+            )
+        if not self._is_own_bwrap_executor():
+            raise PreDispatchCheckError(
+                "non-loopback model endpoint requires runner's own run_bwrap_session executor "
+                "with pinned bwrap_executor_argv (external executor_fn is forbidden)"
+            )
+        if plan_has_test_command and not self._grader_isolation_enabled:
+            raise PreDispatchCheckError(
+                "non-loopback model endpoint forbids test_command subtasks while grader "
+                "bwrap isolation is not enabled"
+            )
+        if not callable(getattr(proxy, "dispatch_stop_status", None)):
+            raise PreDispatchCheckError(
+                "non-loopback model endpoint requires proxy.dispatch_stop_status()"
+            )
+
+    def _verify_proxy_before_arm_launch(
+        self,
+        proxy: Any,
+        *,
+        plan_has_test_command: bool,
+        preflight_planned_ids: frozenset[str] | None = None,
+    ) -> None:
+        """Enforce non-loopback interlock, expected_model_version equality, and ledger anti-duplicate check."""
+        self._check_non_loopback_interlock(
+            proxy, plan_has_test_command=plan_has_test_command
+        )
+        proxy_cfg = getattr(proxy, "config", None)
+        proxy_model = (
+            getattr(proxy_cfg, "expected_model_version", None)
+            if proxy_cfg is not None
+            else getattr(proxy, "expected_model_version", None)
+        )
+        if proxy_model != self.expected_model_version:
+            raise PreDispatchCheckError(
+                f"proxy expected_model_version ({proxy_model!r}) does not match "
+                f"runner expected_model_version ({self.expected_model_version!r})"
+            )
+        if preflight_planned_ids:
+            rec_fn = getattr(proxy, "recorded_arm_run_ids", None)
+            if callable(rec_fn):
+                existing_ids = frozenset(rec_fn())
+                overlap = sorted(preflight_planned_ids & existing_ids)
+                if overlap:
+                    raise PreDispatchCheckError(
+                        "dispatch ledger already contains rows for planned arm_run_id(s): "
+                        f"{overlap}; resume is not enabled"
+                    )
+
+    def _verify_hidden_paths_disjoint_from_mounts(
+        self, plan: Sequence[ArmRunSpec]
+    ) -> None:
+        """Refuse run_all if any hidden test or expected answer overlaps any sandbox mount source."""
+        mount_sources: list[tuple[str, Path]] = [
+            ("eval_root", self.eval_root),
+            ("shared_host_config_dir", self.shared_host_config_dir),
+            ("system_usr", Path("/usr")),
+        ]
+        for idx, ro_p in enumerate(self.bwrap_extra_ro_paths):
+            mount_sources.append((f"bwrap_extra_ro_paths[{idx}]", Path(ro_p)))
+        if self.bwrap_executor_argv is not None:
+            mount_sources.append(("bwrap_executor_argv[0]", Path(self.bwrap_executor_argv[0])))
+        for spec_idx, spec in enumerate(plan):
+            mount_sources.append((f"plan[{spec_idx}].repo_source", Path(spec.repo_source)))
+
+        for spec in plan:
+            for subtask in spec.subtasks:
+                for label, secret_p in (
+                    ("hidden_test_file", subtask.hidden_test_file),
+                    ("hidden_tests_dir", subtask.hidden_tests_dir),
+                    ("expected_answer_path", subtask.expected_answer_path),
+                ):
+                    if secret_p is None:
+                        continue
+                    sp = Path(secret_p)
+                    for m_label, mp in mount_sources:
+                        if _paths_overlap(sp, mp):
+                            raise PreDispatchCheckError(
+                                f"subtask {subtask.subtask_id!r} {label} ({sp}) overlaps "
+                                f"sandbox mount source {m_label} ({mp})"
+                            )
+
+    def _outcome_key_from_row(self, row: Mapping[str, Any]) -> tuple[Any, ...]:
+        cid = row.get("cluster_id")
+        arm = row.get("arm")
+        ridx = row.get("run_index")
+        if type(cid) is not str or not cid or type(arm) is not str or not arm or not _is_nonneg_int(ridx):
+            raise PreDispatchCheckError(
+                f"outcomes.jsonl row missing valid (cluster_id, arm, run_index): {row!r}"
+            )
+        if self.level == "l1":
+            return (cid, arm, ridx, row.get("candidate_id"))
+        return (cid, arm, ridx)
+
+    def _outcome_key_from_spec(self, spec: ArmRunSpec) -> tuple[Any, ...]:
+        if self.level == "l1":
+            return (spec.cluster_id, spec.arm, spec.run_index, spec.candidate_id)
+        return (spec.cluster_id, spec.arm, spec.run_index)
+
+    def _load_existing_outcome_rows_strict(
+        self,
+    ) -> tuple[list[dict[str, Any]], set[tuple[Any, ...]]]:
+        """Strictly parse outcomes.jsonl and fail closed on corruption or duplicate keys."""
+        if not os.path.lexists(self.outcomes_path):
+            return [], set()
+        if self.outcomes_path.is_symlink() or not self.outcomes_path.is_file():
+            raise PreDispatchCheckError(
+                f"outcomes_path is not a regular file: {self.outcomes_path}"
+            )
+        try:
+            raw = self.outcomes_path.read_bytes()
+        except OSError as exc:
+            raise PreDispatchCheckError(f"failed to read outcomes_path: {exc}") from exc
+        if not raw:
+            return [], set()
+        if not raw.endswith(b"\n"):
+            raise PreDispatchCheckError(
+                f"outcomes_path has truncated trailing line without newline: {self.outcomes_path}"
+            )
+        rows: list[dict[str, Any]] = []
+        seen_keys: set[tuple[Any, ...]] = set()
+        for line_no, raw_line in enumerate(raw.split(b"\n")[:-1], start=1):
+            if not raw_line.strip():
+                raise PreDispatchCheckError(
+                    f"outcomes_path line {line_no} is blank: {self.outcomes_path}"
+                )
+            try:
+                obj = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise PreDispatchCheckError(
+                    f"outcomes_path line {line_no} is invalid JSON: {exc}"
+                ) from exc
+            if not isinstance(obj, dict):
+                raise PreDispatchCheckError(
+                    f"outcomes_path line {line_no} is not a JSON object"
+                )
+            key = self._outcome_key_from_row(obj)
+            if key in seen_keys:
+                raise PreDispatchCheckError(
+                    f"outcomes_path contains duplicate outcome key {key!r} at line {line_no}"
+                )
+            seen_keys.add(key)
+            rows.append(obj)
+        return rows, seen_keys
+
+    def _collect_planned_arm_run_ids(self, plan: Sequence[ArmRunSpec]) -> frozenset[str]:
+        max_attempt = max(2, self.max_infra_reruns)
+        ids: set[str] = set()
+        for spec in plan:
+            for attempt_no in range(max_attempt + 1):
+                ids.add(
+                    dispatch_ledger.derive_arm_run_id(
+                        registration_id=self.registration_id,
+                        cluster_id=spec.cluster_id,
+                        arm=spec.arm,
+                        candidate_id=spec.candidate_id if self.level == "l1" else None,
+                        run_index=spec.run_index,
+                        attempt_no=attempt_no,
+                    )
+                )
+        return frozenset(ids)
+
+    def _preflight_no_resume_and_outcome_keys(
+        self, plan: Sequence[ArmRunSpec]
+    ) -> frozenset[str]:
+        """Refuse duplicate keys, non-empty outcomes.jsonl, pre-existing run dirs, or prior ledger dispatches."""
+        plan_keys: set[tuple[Any, ...]] = set()
+        for spec in plan:
+            key = self._outcome_key_from_spec(spec)
+            if key in plan_keys:
+                raise PreDispatchCheckError(f"plan contains duplicate outcome key: {key!r}")
+            plan_keys.add(key)
+
+        existing_rows, _existing_keys = self._load_existing_outcome_rows_strict()
+        if existing_rows:
+            raise PreDispatchCheckError(
+                f"outcomes_path already contains {len(existing_rows)} row(s); "
+                "resume is not enabled (refusing to overwrite or re-dispatch)"
+            )
+
+        planned_ids = self._collect_planned_arm_run_ids(plan)
+        runs_parent = self.eval_root / self.registration_id / "runs"
+        for arm_run_id in sorted(planned_ids):
+            run_dir = runs_parent / arm_run_id
+            if os.path.lexists(run_dir):
+                raise PreDispatchCheckError(
+                    f"run directory already exists for planned arm_run_id {arm_run_id!r}: "
+                    f"{run_dir}; refusing to run or delete existing artifacts"
+                )
+
+        rec_fn = getattr(self.proxy_factory, "recorded_arm_run_ids", None)
+        if callable(rec_fn):
+            existing_ids = frozenset(rec_fn())
+            overlap = sorted(planned_ids & existing_ids)
+            if overlap:
+                raise PreDispatchCheckError(
+                    "dispatch ledger already contains rows for planned arm_run_id(s): "
+                    f"{overlap}; refusing to run or re-dispatch"
+                )
+        return planned_ids
+
     def _run_pre_first_dispatch_once(self) -> None:
         if self._first_dispatch_checked:
             return
@@ -1572,6 +2016,48 @@ class TwoArmRunner:
                 raise PreDispatchCheckError(str(exc)) from exc
         self._first_dispatch_checked = True
 
+    def _collect_grader_forbidden_paths(
+        self, proxy: Any | None = None
+    ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+        forb: list[Path] = [
+            self.eval_root,
+            self.outcomes_path,
+            self.outcomes_path.parent,
+            self.shared_host_config_dir,
+            self.agent_token_source,
+            *self.bwrap_forbidden_paths,
+            *self._plan_grader_forbidden_paths,
+        ]
+        if self.exposure_ledger is not None:
+            exp_path = getattr(self.exposure_ledger, "path", None)
+            if exp_path is not None:
+                forb.append(Path(exp_path))
+        if proxy is not None:
+            p_cfg = getattr(proxy, "config", None)
+            for attr_holder in (proxy, p_cfg, getattr(p_cfg, "dispatch_gate", None)):
+                if attr_holder is None:
+                    continue
+                for attr_name in ("ledger_path", "wal_path"):
+                    val = getattr(attr_holder, attr_name, None)
+                    if val is not None:
+                        forb.append(Path(val))
+                inner_gate = getattr(attr_holder, "_inner_gate", None)
+                if inner_gate is not None:
+                    icfg = getattr(inner_gate, "config", None)
+                    if icfg is not None:
+                        for attr_name in ("ledger_path", "wal_path"):
+                            val = getattr(icfg, attr_name, None)
+                            if val is not None:
+                                forb.append(Path(val))
+        dedup: list[Path] = []
+        seen: set[Path] = set()
+        for p in forb:
+            if p not in seen:
+                seen.add(p)
+                dedup.append(p)
+        ancestors = (self.eval_root, self.outcomes_path.parent, self.shared_host_config_dir)
+        return tuple(dedup), ancestors
+
     def _grade_subtask(
         self,
         worktree_dir: Path,
@@ -1579,22 +2065,41 @@ class TwoArmRunner:
         *,
         repo_source: Path | str,
         base_commit: str,
+        proxy: Any | None = None,
     ) -> tuple[bool, str]:
         if subtask.test_command is not None:
-            try:
-                outcome = grader_mod.grade_worktree_copy(
-                    repo_source=repo_source,
-                    base_commit=base_commit,
-                    worktree_dir=worktree_dir,
-                    test_command=subtask.test_command,
-                    timeout_secs=subtask.grader_timeout_secs,
-                    hidden_test_file=subtask.hidden_test_file,
-                    hidden_tests_dir=subtask.hidden_tests_dir,
-                )
-            except grader_mod.GraderCleanupError as exc:
-                raise CleanupHaltError(f"grader cleanup unconfirmed: {exc}") from exc
-            except (grader_mod.GraderTimeoutError, grader_mod.GraderError) as exc:
-                raise InfraFailureError(f"grader failed: {exc}") from exc
+            outcome: Any = None
+            grader_extra_kwargs: dict[str, Any] = {}
+            if self._grader_isolation_enabled:
+                forb_paths, forb_ancestors = self._collect_grader_forbidden_paths(proxy)
+                grader_extra_kwargs = {
+                    "use_bwrap": True,
+                    "bwrap_path": self.bwrap_path,
+                    "bwrap_extra_ro_paths": self.bwrap_extra_ro_paths,
+                    "bwrap_forbidden_paths": forb_paths,
+                    "bwrap_forbidden_ancestors": forb_ancestors,
+                }
+            for grade_try in range(self.max_grader_retries + 1):
+                try:
+                    outcome = grader_mod.grade_worktree_copy(
+                        repo_source=repo_source,
+                        base_commit=base_commit,
+                        worktree_dir=worktree_dir,
+                        test_command=subtask.test_command,
+                        timeout_secs=subtask.grader_timeout_secs,
+                        hidden_test_file=subtask.hidden_test_file,
+                        hidden_tests_dir=subtask.hidden_tests_dir,
+                        **grader_extra_kwargs,
+                    )
+                    break
+                except grader_mod.GraderCleanupError as exc:
+                    raise CleanupHaltError(f"grader cleanup unconfirmed: {exc}") from exc
+                except (grader_mod.GraderTimeoutError, grader_mod.GraderError) as exc:
+                    if grade_try < self.max_grader_retries:
+                        continue
+                    raise _GraderRetriesExhaustedError(
+                        f"grader failed after {grade_try + 1} attempts on preserved worktree: {exc}"
+                    ) from exc
             # Non-empty rejected_reason or spawn_errno_name is always a task failure, never passed or infra_failure.
             rejected_reason = str(getattr(outcome, "rejected_reason", "") or "")
             spawn_errno_name = str(getattr(outcome, "spawn_errno_name", "") or "")
@@ -1666,12 +2171,17 @@ class TwoArmRunner:
                 "usage_incomplete_requests": 0,
                 "over_reserve_requests": 0,
                 "unclassified_usage_requests": 0,
+                "request_model_mismatch_requests": 0,
+                "response_model_mismatch_requests": 0,
                 "token_cap_exceeded": False,
                 "truncation_reason": "none",
                 "models_seen": [],
             }
         if isinstance(st, Mapping):
-            return dict(st)
+            out = dict(st)
+            out.setdefault("request_model_mismatch_requests", 0)
+            out.setdefault("response_model_mismatch_requests", 0)
+            return out
         return {
             "input_tokens": int(getattr(st, "input_tokens", 0)),
             "output_tokens": int(getattr(st, "output_tokens", 0)),
@@ -1682,6 +2192,12 @@ class TwoArmRunner:
             "usage_incomplete_requests": int(getattr(st, "usage_incomplete_requests", 0)),
             "over_reserve_requests": int(getattr(st, "over_reserve_requests", 0)),
             "unclassified_usage_requests": int(getattr(st, "unclassified_usage_requests", 0)),
+            "request_model_mismatch_requests": int(
+                getattr(st, "request_model_mismatch_requests", 0)
+            ),
+            "response_model_mismatch_requests": int(
+                getattr(st, "response_model_mismatch_requests", 0)
+            ),
             "token_cap_exceeded": bool(getattr(st, "token_cap_exceeded", False)),
             "truncation_reason": str(getattr(st, "truncation_reason", "none")),
             "models_seen": list(getattr(st, "models_seen", ())),
@@ -1762,7 +2278,12 @@ class TwoArmRunner:
         return row
 
     def _run_one_attempt(
-        self, spec: ArmRunSpec, *, attempt_no: int
+        self,
+        spec: ArmRunSpec,
+        *,
+        attempt_no: int,
+        plan_has_test_command: bool = False,
+        preflight_planned_ids: frozenset[str] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
         """Run one arm attempt on a dedicated runner-bound proxy. Returns (outcome_row, transcript_hashes, budget_stopped)."""
         preimage = metering_proxy.ArmRunPreimage(
@@ -1783,214 +2304,299 @@ class TwoArmRunner:
         )
         arm_run_id = bound_ctx.unit_id
         proxy = self.proxy_factory(bound_ctx)
+        moved_paths_set: set[str] = set()
+        cumulative_exec_ms = 0
+        subtask_results: list[dict[str, Any]] = []
+        transcript_hashes: list[dict[str, Any]] = []
+        truncation_reason = "none"
+        invalid_reason = ""
+        budget_stopped = False
+        propagating_exc: BaseException | None = None
         try:
-            try:
-                sb = sandbox_mod.prepare_sandbox(
-                    sandbox_mod.SandboxSpec(
-                        eval_root=self.eval_root,
-                        registration_id=self.registration_id,
-                        arm_run_id=arm_run_id,
-                        repo_source=spec.repo_source,
-                        base_commit=spec.base_commit,
-                        registration_repo_root=self.registration_repo_root,
-                        registration_commit=self.registration_commit,
-                        host_config_paths_rel_path=self.host_config_paths_rel_path,
-                        shared_host_config_dir=self.shared_host_config_dir,
-                        expected_hook_config_sha256=self.expected_hook_config_sha256,
-                        proxy_url=proxy.base_url,
-                        arm_loopback_port=self.arm_loopback_port,
-                        agent_token_source=self.agent_token_source,
-                        forbidden_arm_names=self.forbidden_arm_names,
-                        bait_credential=self.bait_credential,
-                    )
-                )
-            except sandbox_mod.SandboxSetupError as exc:
-                raise InfraFailureError(f"sandbox setup failed: {exc}") from exc
+            self._verify_proxy_before_arm_launch(
+                proxy,
+                plan_has_test_command=plan_has_test_command,
+                preflight_planned_ids=preflight_planned_ids,
+            )
 
-            # Record L1/L2 exposure STRICTLY BEFORE launching executor.
-            if self.exposure_ledger is not None and self.level in ("l1", "l2"):
-                self.exposure_ledger.record_before_launch(
-                    cluster_id=spec.cluster_id,
-                    registration_id=self.registration_id,
-                    level=self.level,
-                    arm=spec.arm,
-                    candidate_id=spec.candidate_id,
-                    run_index=spec.run_index,
-                    arm_run_id=arm_run_id,
-                )
-
-            exec_env = sandbox_mod.build_executor_env(sb)
-            moved_paths_set: set[str] = set(sb.moved_paths)
-            cumulative_exec_ms = 0
-            subtask_results: list[dict[str, Any]] = []
-            transcript_hashes: list[dict[str, Any]] = []
-            truncation_reason = "none"
-            invalid_reason = ""
-            budget_stopped = False
-
-            for subtask_idx, subtask in enumerate(spec.subtasks):
-                remaining_ms = self.wall_clock_limit_ms - cumulative_exec_ms
-                if remaining_ms <= 0:
-                    truncation_reason = "truncated_wall_clock"
-                    break
-
-                # Before starting session 2/3 in a preserved worktree, remove any reappeared host configs.
-                if subtask_idx > 0:
-                    try:
-                        reappeared = sandbox_mod.remove_reappeared_host_configs(sb)
-                    except sandbox_mod.SandboxSetupError as exc:
-                        raise InfraFailureError(
-                            f"failed to remove reappeared host configs before subtask {subtask.subtask_id}: {exc}"
-                        ) from exc
-                    moved_paths_set.update(reappeared)
-
-                session_id = f"{arm_run_id}-{subtask.subtask_id}-{uuid.uuid4().hex[:8]}"
-                bwrap_cfg = (
-                    self.build_bwrap_config(sb, timeout_secs=max(1.0, remaining_ms / 1000.0))
-                    if self.require_bwrap_isolation
-                    else None
-                )
-                ctx = ExecutorContext(
-                    registration_id=self.registration_id,
-                    cluster_id=spec.cluster_id,
-                    arm=spec.arm,
-                    run_index=spec.run_index,
-                    attempt_no=attempt_no,
-                    arm_run_id=arm_run_id,
-                    session_id=session_id,
-                    subtask=subtask,
-                    sandbox=sb,
-                    env=dict(exec_env),
-                    proxy_url=proxy.base_url,
-                    budget_line=self.budget_line,
-                    part=self.part,
-                    remaining_wall_clock_ms=remaining_ms,
-                    bwrap_config=bwrap_cfg,
-                )
-                t0 = time.monotonic_ns()
+            # Site 1: Check proxy stop/refusal state BEFORE creating sandbox or writing exposure ledger.
+            pre_stopped, pre_l3, _ = _classify_stop_status(
+                _read_proxy_stop_status(proxy, arm_run_id)
+            )
+            if pre_stopped:
+                invalid_reason = "budget_stopped"
+                budget_stopped = True
+            elif pre_l3:
+                truncation_reason = "truncated_cost_cap"
+            else:
                 try:
-                    exec_res = self.executor_fn(ctx)
-                except bwrap_mod.BwrapCleanupError as exc:
-                    # Unconfirmed bwrap cleanup: halt immediately without grading, rollback, or reading worktree.
-                    raise CleanupHaltError(f"bwrap cleanup unconfirmed: {exc}") from exc
-                except bwrap_mod.BwrapTimeoutError as exc:
-                    exc_dur = getattr(exc, "duration_ms", None)
-                    elapsed = (
-                        int(exc_dur)
-                        if isinstance(exc_dur, int) and exc_dur > 0
-                        else int((time.monotonic_ns() - t0) // 1_000_000)
-                    )
-                    cumulative_exec_ms += max(0, elapsed)
-                    partial_out = getattr(exc, "stdout", b"")
-                    if isinstance(partial_out, (bytes, bytearray)) and partial_out:
-                        transcript_hashes.append(
-                            {
-                                "subtask_id": subtask.subtask_id,
-                                "session_id": session_id,
-                                "sha256": hashlib.sha256(bytes(partial_out)).hexdigest(),
-                                "bytes": len(partial_out),
-                            }
+                    sb = sandbox_mod.prepare_sandbox(
+                        sandbox_mod.SandboxSpec(
+                            eval_root=self.eval_root,
+                            registration_id=self.registration_id,
+                            arm_run_id=arm_run_id,
+                            repo_source=spec.repo_source,
+                            base_commit=spec.base_commit,
+                            registration_repo_root=self.registration_repo_root,
+                            registration_commit=self.registration_commit,
+                            host_config_paths_rel_path=self.host_config_paths_rel_path,
+                            shared_host_config_dir=self.shared_host_config_dir,
+                            expected_hook_config_sha256=self.expected_hook_config_sha256,
+                            proxy_url=proxy.base_url,
+                            arm_loopback_port=self.arm_loopback_port,
+                            agent_token_source=self.agent_token_source,
+                            forbidden_arm_names=self.forbidden_arm_names,
+                            bait_credential=self.bait_credential,
                         )
-                    truncation_reason = "truncated_wall_clock"
-                    break
-                except bwrap_mod.BwrapIsolationError as exc:
-                    raise InfraFailureError(f"bwrap isolation failed: {exc}") from exc
-                except ProxyHardStopSignal as stop_sig:
-                    elapsed = (time.monotonic_ns() - t0) // 1_000_000
-                    cumulative_exec_ms += int(elapsed)
-                    layers = set(stop_sig.layers_hit)
-                    if 3 in layers and 1 not in layers and 2 not in layers:
-                        truncation_reason = "truncated_cost_cap"
-                    elif (
-                        "arm_run_cost_cap" in stop_sig.reason
-                        or "c_cap" in stop_sig.reason
-                    ) and 1 not in layers and 2 not in layers:
-                        truncation_reason = "truncated_cost_cap"
-                    else:
+                    )
+                except sandbox_mod.SandboxSetupError as exc:
+                    raise InfraFailureError(f"sandbox setup failed: {exc}") from exc
+
+                # Record L1/L2 exposure STRICTLY BEFORE launching executor.
+                if self.exposure_ledger is not None and self.level in ("l1", "l2"):
+                    self.exposure_ledger.record_before_launch(
+                        cluster_id=spec.cluster_id,
+                        registration_id=self.registration_id,
+                        level=self.level,
+                        arm=spec.arm,
+                        candidate_id=spec.candidate_id,
+                        run_index=spec.run_index,
+                        arm_run_id=arm_run_id,
+                    )
+
+                exec_env = sandbox_mod.build_executor_env(sb)
+                moved_paths_set.update(sb.moved_paths)
+
+                for subtask_idx, subtask in enumerate(spec.subtasks):
+                    remaining_ms = self.wall_clock_limit_ms - cumulative_exec_ms
+                    if remaining_ms <= 0:
+                        truncation_reason = "truncated_wall_clock"
+                        break
+
+                    # Before starting session 2/3 in a preserved worktree, remove any reappeared host configs.
+                    if subtask_idx > 0:
+                        try:
+                            reappeared = sandbox_mod.remove_reappeared_host_configs(sb)
+                        except sandbox_mod.SandboxSetupError as exc:
+                            raise InfraFailureError(
+                                f"failed to remove reappeared host configs before subtask {subtask.subtask_id}: {exc}"
+                            ) from exc
+                        moved_paths_set.update(reappeared)
+
+                    session_id = f"{arm_run_id}-{subtask.subtask_id}-{uuid.uuid4().hex[:8]}"
+                    bwrap_cfg = (
+                        self.build_bwrap_config(sb, timeout_secs=max(1.0, remaining_ms / 1000.0))
+                        if self.require_bwrap_isolation
+                        else None
+                    )
+                    ctx = ExecutorContext(
+                        registration_id=self.registration_id,
+                        cluster_id=spec.cluster_id,
+                        arm=spec.arm,
+                        run_index=spec.run_index,
+                        attempt_no=attempt_no,
+                        arm_run_id=arm_run_id,
+                        session_id=session_id,
+                        subtask=subtask,
+                        sandbox=sb,
+                        env=dict(exec_env),
+                        proxy_url=proxy.base_url,
+                        budget_line=self.budget_line,
+                        part=self.part,
+                        remaining_wall_clock_ms=remaining_ms,
+                        bwrap_config=bwrap_cfg,
+                    )
+                    t0 = time.monotonic_ns()
+                    exec_res: ExecutorSessionResult | None = None
+                    exec_exc: BaseException | None = None
+                    try:
+                        exec_res = self.executor_fn(ctx)
+                    except bwrap_mod.BwrapCleanupError as exc:
+                        # Unconfirmed bwrap cleanup: halt immediately without grading, rollback, or reading worktree.
+                        raise CleanupHaltError(f"bwrap cleanup unconfirmed: {exc}") from exc
+                    except Exception as exc:
+                        exec_exc = exc
+
+                    # Site 2: ALWAYS read proxy stop/refusal state after executor returns OR raises ANY exception.
+                    post_exec_stopped, post_exec_l3, _ = _classify_stop_status(
+                        _read_proxy_stop_status(proxy, arm_run_id)
+                    )
+                    if post_exec_stopped:
+                        elapsed_now = (
+                            int(exec_res.elapsed_ms)
+                            if (exec_res is not None and exec_res.elapsed_ms is not None)
+                            else int((time.monotonic_ns() - t0) // 1_000_000)
+                        )
+                        cumulative_exec_ms += max(0, elapsed_now)
                         invalid_reason = "budget_stopped"
                         budget_stopped = True
-                    break
-                except ModelMismatchError:
-                    elapsed = (time.monotonic_ns() - t0) // 1_000_000
-                    cumulative_exec_ms += int(elapsed)
-                    invalid_reason = "model_mismatch"
-                    break
+                        break
+                    if post_exec_l3:
+                        elapsed_now = (
+                            int(exec_res.elapsed_ms)
+                            if (exec_res is not None and exec_res.elapsed_ms is not None)
+                            else int((time.monotonic_ns() - t0) // 1_000_000)
+                        )
+                        cumulative_exec_ms += max(0, elapsed_now)
+                        truncation_reason = "truncated_cost_cap"
+                        break
 
-                elapsed_ms = (
-                    int(exec_res.elapsed_ms)
-                    if exec_res.elapsed_ms is not None
-                    else int((time.monotonic_ns() - t0) // 1_000_000)
-                )
-                cumulative_exec_ms += max(0, elapsed_ms)
+                    if exec_exc is not None:
+                        if isinstance(exec_exc, bwrap_mod.BwrapTimeoutError):
+                            exc_dur = getattr(exec_exc, "duration_ms", None)
+                            elapsed = (
+                                int(exc_dur)
+                                if isinstance(exc_dur, int) and exc_dur > 0
+                                else int((time.monotonic_ns() - t0) // 1_000_000)
+                            )
+                            cumulative_exec_ms += max(0, elapsed)
+                            partial_out = getattr(exec_exc, "stdout", b"")
+                            if isinstance(partial_out, (bytes, bytearray)) and partial_out:
+                                transcript_hashes.append(
+                                    {
+                                        "subtask_id": subtask.subtask_id,
+                                        "session_id": session_id,
+                                        "sha256": hashlib.sha256(bytes(partial_out)).hexdigest(),
+                                        "bytes": len(partial_out),
+                                    }
+                                )
+                            truncation_reason = "truncated_wall_clock"
+                            break
+                        if isinstance(exec_exc, bwrap_mod.BwrapIsolationError):
+                            raise InfraFailureError(
+                                f"bwrap isolation failed: {exec_exc}"
+                            ) from exec_exc
+                        if isinstance(exec_exc, ModelMismatchError):
+                            elapsed = (time.monotonic_ns() - t0) // 1_000_000
+                            cumulative_exec_ms += max(0, int(elapsed))
+                            invalid_reason = "model_mismatch"
+                            break
+                        if isinstance(exec_exc, ProxyHardStopSignal):
+                            # Hint only: authoritative classification came from proxy.dispatch_stop_status above.
+                            elapsed = (time.monotonic_ns() - t0) // 1_000_000
+                            cumulative_exec_ms += max(0, int(elapsed))
+                            break
+                        raise exec_exc
 
-                transcript_bytes = exec_res.transcript.encode("utf-8")
-                transcript_hashes.append(
-                    {
-                        "subtask_id": subtask.subtask_id,
-                        "session_id": session_id,
-                        "sha256": hashlib.sha256(transcript_bytes).hexdigest(),
-                        "bytes": len(transcript_bytes),
-                    }
-                )
+                    assert exec_res is not None
+                    elapsed_ms = (
+                        int(exec_res.elapsed_ms)
+                        if exec_res.elapsed_ms is not None
+                        else int((time.monotonic_ns() - t0) // 1_000_000)
+                    )
+                    cumulative_exec_ms += max(0, elapsed_ms)
 
-                # Check model mismatch from executor or proxy state.
-                metrics_now = self._extract_proxy_metrics(proxy, arm_run_id)
-                if exec_res.model_mismatch or (
-                    self.expected_model_version is not None
-                    and any(m != self.expected_model_version for m in metrics_now["models_seen"])
-                ):
-                    invalid_reason = "model_mismatch"
-                    break
-
-                # Check wall-clock limit (executor-only cumulative duration).
-                if cumulative_exec_ms >= self.wall_clock_limit_ms:
-                    truncation_reason = "truncated_wall_clock"
-                    break
-
-                # Check proxy-reported truncation (e.g. Layer 3 c_cap or pilot cap).
-                if metrics_now["truncation_reason"] != "none":
-                    truncation_reason = metrics_now["truncation_reason"]
-                    break
-
-                # Check pilot token truncation (plan2:D-66).
-                if self.part == "pilot" and (
-                    metrics_now["input_tokens"] >= self.pilot_cap_in
-                    or metrics_now["output_tokens"] >= self.pilot_cap_out
-                ):
-                    truncation_reason = "truncated_pilot"
-                    break
-
-                # Feed transcript to arm memory module BEFORE grading (grader output never enters memory).
-                if self.memory_ingest_fn is not None:
-                    self.memory_ingest_fn(
-                        spec.arm, arm_run_id, subtask.subtask_id, exec_res.transcript
+                    transcript_bytes = exec_res.transcript.encode("utf-8")
+                    transcript_hashes.append(
+                        {
+                            "subtask_id": subtask.subtask_id,
+                            "session_id": session_id,
+                            "sha256": hashlib.sha256(transcript_bytes).hexdigest(),
+                            "bytes": len(transcript_bytes),
+                        }
                     )
 
-                # Grade isolated copy of worktree; grader time is EXCLUDED from executor wall clock.
-                passed, spawn_errno_name = self._grade_subtask(
-                    sb.worktree_dir,
-                    subtask,
-                    repo_source=spec.repo_source,
-                    base_commit=spec.base_commit,
-                )
-                deliv_items, deliv_bytes, _ = count_transcript_deliveries(exec_res.transcript)
-                st_entry: dict[str, Any] = {
-                    "subtask_id": subtask.subtask_id,
-                    "passed": bool(passed),
-                    "delivered_items": deliv_items,
-                    "delivered_bytes": deliv_bytes,
-                }
-                if spawn_errno_name:
-                    st_entry["spawn_errno_name"] = spawn_errno_name
-                subtask_results.append(st_entry)
+                    # Check model mismatch from executor or proxy request/response mismatch counters.
+                    metrics_now = self._extract_proxy_metrics(proxy, arm_run_id)
+                    if (
+                        exec_res.model_mismatch
+                        or metrics_now["request_model_mismatch_requests"] > 0
+                        or metrics_now["response_model_mismatch_requests"] > 0
+                    ):
+                        invalid_reason = "model_mismatch"
+                        break
+
+                    # Check wall-clock limit (executor-only cumulative duration).
+                    if cumulative_exec_ms >= self.wall_clock_limit_ms:
+                        truncation_reason = "truncated_wall_clock"
+                        break
+
+                    # Check proxy-reported truncation (e.g. Layer 3 c_cap or pilot cap).
+                    if metrics_now["truncation_reason"] != "none":
+                        truncation_reason = metrics_now["truncation_reason"]
+                        break
+
+                    # Check pilot token truncation (plan2:D-66).
+                    if self.part == "pilot" and (
+                        metrics_now["input_tokens"] >= self.pilot_cap_in
+                        or metrics_now["output_tokens"] >= self.pilot_cap_out
+                    ):
+                        truncation_reason = "truncated_pilot"
+                        break
+
+                    # Feed transcript to arm memory module BEFORE grading (grader output never enters memory).
+                    if self.memory_ingest_fn is not None:
+                        self.memory_ingest_fn(
+                            spec.arm, arm_run_id, subtask.subtask_id, exec_res.transcript
+                        )
+
+                    # Site 3: Check proxy stop/refusal state strictly BEFORE grading.
+                    pre_grade_stopped, pre_grade_l3, _ = _classify_stop_status(
+                        _read_proxy_stop_status(proxy, arm_run_id)
+                    )
+                    if pre_grade_stopped:
+                        invalid_reason = "budget_stopped"
+                        budget_stopped = True
+                        break
+                    if pre_grade_l3:
+                        truncation_reason = "truncated_cost_cap"
+                        break
+
+                    # Grade isolated copy of worktree; grader retries stay on the same worktree with zero re-dispatch.
+                    try:
+                        passed, spawn_errno_name = self._grade_subtask(
+                            sb.worktree_dir,
+                            subtask,
+                            repo_source=spec.repo_source,
+                            base_commit=spec.base_commit,
+                            proxy=proxy,
+                        )
+                    except _GraderRetriesExhaustedError:
+                        invalid_reason = "infra_failure"
+                        break
+
+                    deliv_items, deliv_bytes, _ = count_transcript_deliveries(exec_res.transcript)
+                    st_entry: dict[str, Any] = {
+                        "subtask_id": subtask.subtask_id,
+                        "passed": bool(passed),
+                        "delivered_items": deliv_items,
+                        "delivered_bytes": deliv_bytes,
+                    }
+                    if spawn_errno_name:
+                        st_entry["spawn_errno_name"] = spawn_errno_name
+                    subtask_results.append(st_entry)
+        except BaseException as exc:
+            propagating_exc = exc
+            raise
         finally:
             proxy.close()
+            if isinstance(propagating_exc, InfraFailureError):
+                try:
+                    propagating_exc._settled_metrics = self._extract_proxy_metrics(proxy, arm_run_id)  # type: ignore[attr-defined]
+                    propagating_exc._moved_paths = sorted(moved_paths_set)  # type: ignore[attr-defined]
+                    propagating_exc._latency_ms = cumulative_exec_ms  # type: ignore[attr-defined]
+                except Exception:
+                    pass
 
-        # Read final settled proxy metrics strictly after proxy.close() drains in-flight calls.
+        # Site 4: Read authoritative stop status & settled metrics strictly AFTER proxy.close() drains in-flight calls.
+        post_close_stopped, post_close_l3, _ = _classify_stop_status(
+            _read_proxy_stop_status(proxy, arm_run_id)
+        )
         metrics_final = self._extract_proxy_metrics(proxy, arm_run_id)
-        if not invalid_reason and truncation_reason == "none":
-            if metrics_final["truncation_reason"] != "none":
-                truncation_reason = metrics_final["truncation_reason"]
+        if post_close_stopped:
+            invalid_reason = "budget_stopped"
+            budget_stopped = True
+        elif not invalid_reason:
+            if (
+                metrics_final["request_model_mismatch_requests"] > 0
+                or metrics_final["response_model_mismatch_requests"] > 0
+            ):
+                invalid_reason = "model_mismatch"
+            elif truncation_reason == "none":
+                if post_close_l3:
+                    truncation_reason = "truncated_cost_cap"
+                elif metrics_final["truncation_reason"] != "none":
+                    truncation_reason = metrics_final["truncation_reason"]
 
         if invalid_reason:
             y_val: int | None = None
@@ -2014,6 +2620,12 @@ class TwoArmRunner:
         return row, transcript_hashes, budget_stopped
 
     def _append_outcome_row(self, row: Mapping[str, Any]) -> None:
+        key = self._outcome_key_from_row(row)
+        _existing_rows, existing_keys = self._load_existing_outcome_rows_strict()
+        if key in existing_keys:
+            raise PreDispatchCheckError(
+                f"refusing to append duplicate outcome key {key!r} to {self.outcomes_path}"
+            )
         self.outcomes_path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
         with self.outcomes_path.open("a", encoding="utf-8") as handle:
@@ -2034,7 +2646,20 @@ class TwoArmRunner:
 
     def run_all(self, plan: Sequence[ArmRunSpec]) -> dict[str, Any]:
         """Execute scheduled arm runs strictly serially and persist final outcomes."""
-        if self.require_bwrap_isolation:
+        self._verify_hidden_paths_disjoint_from_mounts(plan)
+        plan_hidden: list[Path] = []
+        for sp in plan:
+            for st in sp.subtasks:
+                for p in (st.hidden_test_file, st.hidden_tests_dir, st.expected_answer_path):
+                    if p is not None:
+                        plan_hidden.append(Path(p))
+        self._plan_grader_forbidden_paths = tuple(plan_hidden)
+        planned_arm_run_ids = self._preflight_no_resume_and_outcome_keys(plan)
+        plan_has_test_command = any(
+            subtask.test_command is not None for spec in plan for subtask in spec.subtasks
+        )
+
+        if self.require_bwrap_isolation or self._grader_isolation_enabled:
             rec = bwrap_mod.self_check_bwrap(self.bwrap_path)
             self.bwrap_env_record = rec.to_dict() if hasattr(rec, "to_dict") else dict(rec)
             if self.bwrap_env_record_path is not None:
@@ -2050,6 +2675,7 @@ class TwoArmRunner:
         stopped_reason: str | None = None
         result_label: str | None = None
         halted_unconfirmed_cleanup = False
+        first_proxy_ledger_checked = False
 
         for spec in plan:
             final_row: dict[str, Any] | None = None
@@ -2060,12 +2686,19 @@ class TwoArmRunner:
             for attempt_no in range(self.max_infra_reruns + 1):
                 try:
                     row, hashes, budget_stopped = self._run_one_attempt(
-                        spec, attempt_no=attempt_no
+                        spec,
+                        attempt_no=attempt_no,
+                        plan_has_test_command=plan_has_test_command,
+                        preflight_planned_ids=(
+                            None if first_proxy_ledger_checked else planned_arm_run_ids
+                        ),
                     )
+                    first_proxy_ledger_checked = True
                     final_row = row
                     final_hashes = hashes
                     break
-                except CleanupHaltError:
+                except CleanupHaltError as exc:
+                    first_proxy_ledger_checked = True
                     arm_run_id = dispatch_ledger.derive_arm_run_id(
                         registration_id=self.registration_id,
                         cluster_id=spec.cluster_id,
@@ -2080,15 +2713,16 @@ class TwoArmRunner:
                         y=None,
                         truncation_reason="none",
                         invalid_reason="infra_failure",
-                        moved_paths=(),
-                        latency_ms=None,
+                        moved_paths=getattr(exc, "_moved_paths", ()),
+                        latency_ms=getattr(exc, "_latency_ms", None),
                         subtasks=None,
-                        metrics=None,
+                        metrics=getattr(exc, "_settled_metrics", None),
                     )
                     final_hashes = []
                     cleanup_halted = True
                     break
-                except InfraFailureError:
+                except InfraFailureError as exc:
+                    first_proxy_ledger_checked = True
                     if attempt_no >= self.max_infra_reruns:
                         arm_run_id = dispatch_ledger.derive_arm_run_id(
                             registration_id=self.registration_id,
@@ -2104,10 +2738,10 @@ class TwoArmRunner:
                             y=None,
                             truncation_reason="none",
                             invalid_reason="infra_failure",
-                            moved_paths=(),
-                            latency_ms=None,
+                            moved_paths=getattr(exc, "_moved_paths", ()),
+                            latency_ms=getattr(exc, "_latency_ms", None),
                             subtasks=None,
-                            metrics=None,
+                            metrics=getattr(exc, "_settled_metrics", None),
                         )
                         final_hashes = []
                         break

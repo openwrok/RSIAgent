@@ -1477,6 +1477,7 @@ class ArmMeteringState:
     sessions_ms: list[tuple[int, int]] = field(default_factory=list)
     active_session_start_ms: int | None = None
     escalations: list[dict[str, Any]] = field(default_factory=list)
+    gate_refusals: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1722,6 +1723,79 @@ class MeteringProxyServer:
     def bound_context(self) -> BoundDispatchContext:
         return self._bound_context
 
+    @property
+    def upstream_is_loopback(self) -> bool:
+        """Return True iff the configured model_endpoint host is a loopback IP literal."""
+        return _is_loopback_ip_literal(self._model_host)
+
+    def dispatch_stop_status(self, arm_run_id: str | None = None) -> dict[str, Any]:
+        """Read-only snapshot of ledger hard-stop state and per-arm dispatch-gate refusals.
+
+        Reads ledger stopped/stop_reason under the ledger lock (when backed by a
+        HardStopDispatchLedger or GuardedDispatchGate). gate_refusals includes ONLY
+        refusals produced by dispatch_gate.before_forward (disallowed decision,
+        raised exception, or invalid return type), never pre-gate proxy request checks.
+        """
+        target_id = self._resolve_arm_id_arg(arm_run_id)
+        gate = self.config.dispatch_gate
+        snap_fn = getattr(gate, "ledger_stop_snapshot", None)
+        if callable(snap_fn):
+            ledger_stopped, stop_reason = snap_fn()
+            ledger_stopped = bool(ledger_stopped)
+        else:
+            inner = getattr(gate, "_inner_gate", gate)
+            inner_lock = getattr(inner, "_lock", None)
+            if inner_lock is not None and hasattr(inner, "stopped"):
+                with inner_lock:
+                    ledger_stopped = bool(inner.stopped)
+                    stop_reason = getattr(inner, "stop_reason", None)
+            else:
+                ledger_stopped = bool(getattr(inner, "stopped", False))
+                stop_reason = getattr(inner, "stop_reason", None)
+        with self._lock:
+            state = self._get_or_create_arm_locked(target_id)
+            refusals = [
+                {
+                    "http_status": int(item["http_status"]),
+                    "reason": str(item["reason"]),
+                    "layers_hit": [int(x) for x in item["layers_hit"]],
+                }
+                for item in state.gate_refusals
+            ]
+        return {
+            "ledger_stopped": ledger_stopped,
+            "stop_reason": stop_reason,
+            "gate_refusals": refusals,
+        }
+
+    def recorded_arm_run_ids(self) -> frozenset[str]:
+        """Return all arm_run_id values recorded in the backing dispatch ledger (if any)."""
+        gate = self.config.dispatch_gate
+        rec_fn = getattr(gate, "recorded_arm_run_ids", None)
+        if callable(rec_fn):
+            return frozenset(rec_fn())
+        inner = getattr(gate, "_inner_gate", gate)
+        inner_lock = getattr(inner, "_lock", None)
+        if inner_lock is not None and hasattr(inner, "_rows"):
+            with inner_lock:
+                ids: set[str] = set()
+                for row in getattr(inner, "_rows", ()):
+                    val = row.get("arm_run_id") if isinstance(row, Mapping) else None
+                    if isinstance(val, str) and val:
+                        ids.add(val)
+                for row in getattr(inner, "_prior_external_rows", ()):
+                    val = row.get("arm_run_id") if isinstance(row, Mapping) else None
+                    if isinstance(val, str) and val:
+                        ids.add(val)
+                inflight = getattr(inner, "_inflight", None)
+                if isinstance(inflight, Mapping):
+                    for entry in inflight.values():
+                        val = getattr(entry, "arm_run_id", None)
+                        if isinstance(val, str) and val:
+                            ids.add(val)
+                return frozenset(ids)
+        return frozenset()
+
     def _resolve_arm_id_arg(self, arm_run_id: str | None) -> str:
         if arm_run_id is None:
             return self._bound_unit_id
@@ -1789,6 +1863,14 @@ class MeteringProxyServer:
                 sessions_ms=list(state.sessions_ms),
                 active_session_start_ms=state.active_session_start_ms,
                 escalations=list(state.escalations),
+                gate_refusals=[
+                    {
+                        "http_status": int(item["http_status"]),
+                        "reason": str(item["reason"]),
+                        "layers_hit": [int(x) for x in item["layers_hit"]],
+                    }
+                    for item in state.gate_refusals
+                ],
             )
 
     @property
@@ -2462,6 +2544,13 @@ class MeteringProxyServer:
                     arm.escalations.append(
                         {"reason": "dispatch_gate_error", "detail": str(exc)}
                     )
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": 503,
+                            "reason": "dispatch_gate_error",
+                            "layers_hit": [],
+                        }
+                    )
                 self._write_json(
                     handler,
                     503,
@@ -2478,6 +2567,13 @@ class MeteringProxyServer:
                             "got_type": type(gate_decision).__name__,
                         }
                     )
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": 503,
+                            "reason": "dispatch_gate_invalid_decision",
+                            "layers_hit": [],
+                        }
+                    )
                 self._write_json(
                     handler,
                     503,
@@ -2486,18 +2582,27 @@ class MeteringProxyServer:
                 )
                 return
             if not gate_decision.allowed:
-                layers_hit = gate_decision.layers_hit
-                if 3 in layers_hit:
-                    with self._lock:
-                        arm = self._get_or_create_arm_locked(arm_run_id)
+                layers_hit = [int(x) for x in gate_decision.layers_hit]
+                reason = str(gate_decision.reason or "dispatch_refused")
+                http_status = int(gate_decision.http_status)
+                with self._lock:
+                    arm = self._get_or_create_arm_locked(arm_run_id)
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": http_status,
+                            "reason": reason,
+                            "layers_hit": list(layers_hit),
+                        }
+                    )
+                    if 3 in layers_hit:
                         if arm.truncation_reason == "none":
                             arm.truncation_reason = "truncated_cost_cap"
                             arm.y_forced = 0
                 self._write_json(
                     handler,
-                    gate_decision.http_status,
+                    http_status,
                     {
-                        "error": gate_decision.reason or "dispatch_refused",
+                        "error": reason,
                         "layers_hit": list(layers_hit),
                     },
                 )
