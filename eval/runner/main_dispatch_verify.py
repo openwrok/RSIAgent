@@ -1,25 +1,48 @@
 """Pre-first-dispatch verification of dispatch records against Git origin/main.
 
-Before the first paid dispatch under an authorization (authorization_seq = k),
-every canonical dispatch file derived from HardStopDispatchLedger.config is
-verified against `refs/remotes/origin/main` (pinned to a mandatory
-`expected_main_commit` obtained from GitHub):
+Any MeteringProxyServer configured with `GuardedDispatchGate` as its
+`dispatch_gate` refuses to forward the first call under `authorization_seq = k`
+until canonical dispatch files derived from `HardStopDispatchLedger.config` and
+all series authorization files on `refs/remotes/origin/main` (pinned to a
+mandatory `expected_main_commit` obtained from GitHub) pass verification.
+This module alone does not force runners to attach `GuardedDispatchGate`;
+mandatory wiring belongs to the runner integration layer.
 
-  - The full bytes on `refs/remotes/origin/main` MUST be an exact byte-for-byte
-    prefix of both the local working-tree file and the proxy-persisted file.
-  - Rows with `authorization_seq == k` are permitted ONLY in the current
-    authorization's dispatch file (allowing safe resume after interruption).
-  - Rows with `authorization_seq > k` are refused everywhere (main, local, or
-    proxy), preventing superseded authorizations from ever dispatching again.
-  - Rows with `authorization_seq < k` MUST match identically in count, order,
-    and raw bytes across `refs/remotes/origin/main`, local, and proxy.
-  - The verified proxy rows on disk MUST match the inner HardStopDispatchLedger
-    in-memory rows loaded at open/recover time.
+Rules enforced before forwarding:
+
+  1. Prefix chain (`main <= local <= proxy`, byte-for-byte):
+     - The full bytes on `refs/remotes/origin/main` MUST be an exact prefix of
+       the local working-tree file, AND the local working-tree file MUST be an
+       exact prefix of the proxy-persisted file.
+     - If the file is absent on `refs/remotes/origin/main`, a missing local
+       working-tree file (`FileNotFoundError`, never a symlink) is treated as
+       empty `b""`; if present on `main`, a missing local file is refused.
+  2. Within the series' dispatch files:
+     - Rows with `authorization_seq == k` are permitted ONLY in the current
+       authorization's dispatch file (allowing safe resume after interruption).
+     - Rows with `authorization_seq > k` are refused within the series'
+       dispatch files.
+     - Rows with `authorization_seq < k` MUST match identically in count,
+       order, and raw bytes across `main`, local, and proxy.
+  3. Series authorization rule on pinned `expected_main_commit`:
+     - All authorization JSON files under `eval/budget/` and `eval/gate0/`
+       (`budget-auth-*.json`) are read and strictly parsed; any unreadable,
+       symlinked, or malformed file refuses fail-closed.
+     - Exactly one current authorization file `(budget_line, registration_id,
+       authorization_seq)` MUST exist on `main`, its `limit_usd_micros` and
+       `parts` MUST match `HardStopConfig`, every prior `1..k-1` of the same
+       series MUST exist with matching `registration_id`, and ANY successor
+       file (`authorization_seq > k`) in the same series is refused.
+  4. In-memory ledger consistency:
+     - Verified proxy rows on disk MUST match the inner `HardStopDispatchLedger`
+       pinned handle, `backfill_done`/`damaged` state, `_rows`,
+       `_prior_external_rows`, and `_settled_total_current`.
 
 Git queries run read-only with scrubbed `GIT_*` environment, disabled global
-and system configs, `GIT_NO_REPLACE_OBJECTS=1`, `core.fsmonitor=false`,
-`core.hooksPath=/dev/null`, and fail-closed refusal of repositories with
-`info/grafts` or `objects/info/alternates`.
+and system configs, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_NO_LAZY_FETCH=1`,
+`GIT_ALLOW_PROTOCOL=none`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
+and fail-closed refusal of repositories with `info/grafts`,
+`objects/info/alternates`, or `objects/info/http-alternates`.
 
 Python 3.12 standard library only. Covers plan2:P0-5, plan2:D-79, plan2:D-117,
 and plan2:D-121.
@@ -35,7 +58,7 @@ import stat
 import subprocess
 import sys
 import threading
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 MAIN_REF = "refs/remotes/origin/main"
 
@@ -75,11 +98,11 @@ class MainDispatchVerifyError(Exception):
 
 
 class MainDispatchUnreadableError(MainDispatchVerifyError):
-    """Raised fail-closed when Git origin/main or a required dispatch file cannot be read safely."""
+    """Raised fail-closed when Git origin/main or a required file cannot be read safely."""
 
 
 class MainDispatchMismatchError(MainDispatchVerifyError):
-    """Raised when local, proxy, or in-memory dispatch records diverge from Git origin/main."""
+    """Raised when dispatch records, series authorizations, or ledger memory diverge from origin/main."""
 
 
 @dataclass(frozen=True)
@@ -118,6 +141,30 @@ def _safe_git_env() -> dict[str, str]:
     return env
 
 
+def _is_authorization_path(rel: str) -> bool:
+    """Repository paths that contain budget authorization JSON files."""
+    name = rel.rsplit("/", 1)[-1]
+    if not name.endswith(".json"):
+        return False
+    return rel.startswith("eval/budget/") or (
+        rel.startswith("eval/gate0/") and name.startswith("budget-auth-")
+    )
+
+
+def _series_key(doc: Mapping[str, Any]) -> tuple[str, int | None]:
+    """Series key (budget_line, attempt-if-Gate0-else-None) matching budget validator."""
+    line = doc.get("budget_line")
+    attempt = doc.get("attempt")
+    return (
+        line if type(line) is str else "",
+        attempt
+        if type(line) is str
+        and line in dispatch_ledger.GATE0_BUDGET_LINES
+        and type(attempt) is int
+        else None,
+    )
+
+
 def _validate_rel_path(rel_path: str) -> str:
     if (
         type(rel_path) is not str
@@ -140,7 +187,9 @@ def _validate_rel_path(rel_path: str) -> str:
     return rel_path
 
 
-def _read_regular_file_bytes(path: Path, *, label: str) -> bytes:
+def _read_regular_file_bytes(
+    path: Path, *, label: str, allow_missing: bool = False
+) -> bytes:
     try:
         fd = os.open(
             os.fsencode(str(path)),
@@ -161,6 +210,10 @@ def _read_regular_file_bytes(path: Path, *, label: str) -> bytes:
             os.close(fd)
     except MainDispatchUnreadableError:
         raise
+    except FileNotFoundError as exc:
+        if allow_missing and not path.is_symlink():
+            return b""
+        raise MainDispatchUnreadableError(f"cannot read {label} {path}: {exc}") from exc
     except OSError as exc:
         raise MainDispatchUnreadableError(f"cannot read {label} {path}: {exc}") from exc
 
@@ -408,6 +461,14 @@ def _validate_verify_args(
         raise ValueError("expected_main_commit must be a 40-char lowercase hex SHA")
 
 
+def _prior_registration_id(config: Any, spec: Any) -> str | None:
+    if spec.registration_id is not None:
+        return str(spec.registration_id)
+    if config.budget_line in dispatch_ledger.BUDGET_LINES_REQUIRING_REGISTRATION_ID:
+        return config.registration_id
+    return None
+
+
 def targets_from_ledger_config(
     config: Any,
     *,
@@ -453,15 +514,7 @@ def targets_from_ledger_config(
             raise ValueError(
                 f"prior authorization_seq {spec.authorization_seq} dispatches_path must not be a symlink"
             )
-        prior_reg = (
-            spec.registration_id
-            if spec.registration_id is not None
-            else (
-                config.registration_id
-                if config.budget_line in dispatch_ledger.BUDGET_LINES_REQUIRING_REGISTRATION_ID
-                else None
-            )
-        )
+        prior_reg = _prior_registration_id(config, spec)
         prior_rel = (
             dispatch_ledger.expected_dispatch_relative_dir(config.budget_line, prior_reg)
             / "dispatches.jsonl"
@@ -491,6 +544,197 @@ def targets_from_ledger_config(
             )
         )
     return tuple(result)
+
+
+def _read_and_parse_main_authorizations(
+    repo_root: Path, main_commit: str
+) -> list[tuple[str, dict[str, Any]]]:
+    """Read and strictly validate all authorization files under eval/budget and eval/gate0 on main_commit."""
+    ls_res = _run_git_readonly(
+        repo_root,
+        ("ls-tree", "-r", "-z", main_commit, "--", "eval/budget", "eval/gate0"),
+        text=False,
+    )
+    if ls_res.returncode != 0:
+        raise MainDispatchUnreadableError(
+            f"failed to list authorization files on main ({main_commit[:12]})"
+        )
+
+    entries = [e for e in ls_res.stdout.split(b"\x00") if e]
+    parsed: list[tuple[str, dict[str, Any]]] = []
+    for entry in entries:
+        if b"\t" not in entry:
+            raise MainDispatchUnreadableError(
+                f"malformed ls-tree entry while scanning authorizations on main ({main_commit[:12]})"
+            )
+        meta_b, path_b = entry.split(b"\t", 1)
+        meta_parts = meta_b.decode("ascii", errors="replace").split()
+        if len(meta_parts) != 3:
+            raise MainDispatchUnreadableError(
+                f"malformed ls-tree metadata while scanning authorizations on main ({main_commit[:12]})"
+            )
+        mode, obj_type, obj_sha = meta_parts
+        rel = path_b.decode("utf-8", errors="replace")
+        if rel in ("eval/budget", "eval/gate0"):
+            raise MainDispatchUnreadableError(
+                f"authorization root {rel!r} is not a directory on main (mode={mode}, type={obj_type})"
+            )
+        if not _is_authorization_path(rel):
+            continue
+        if obj_type != "blob" or mode not in ("100644", "100755"):
+            raise MainDispatchUnreadableError(
+                f"authorization entry is not a regular file blob (mode={mode}, type={obj_type}): {rel}"
+            )
+        show_res = _run_git_readonly(repo_root, ("cat-file", "blob", obj_sha), text=False)
+        if show_res.returncode != 0:
+            raise MainDispatchUnreadableError(
+                f"failed to read authorization blob {rel} from main ({main_commit[:12]})"
+            )
+        try:
+            doc = dispatch_ledger._strict_json_loads(show_res.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise MainDispatchMismatchError(
+                f"main:{rel}: invalid strict JSON in authorization file: {exc}"
+            ) from exc
+        if not isinstance(doc, dict):
+            raise MainDispatchMismatchError(
+                f"main:{rel}: authorization file must be a JSON object"
+            )
+
+        # Every authorization file MUST expose the 4 classification keys cleanly so
+        # no successor for this series can hide behind a malformed file.
+        for key in ("budget_line", "attempt", "registration_id", "authorization_seq"):
+            if key not in doc:
+                raise MainDispatchMismatchError(
+                    f"main:{rel}: authorization file missing required key {key!r}"
+                )
+        line = doc["budget_line"]
+        attempt = doc["attempt"]
+        reg_id = doc["registration_id"]
+        seq = doc["authorization_seq"]
+        if type(line) is not str or not line:
+            raise MainDispatchMismatchError(f"main:{rel}: invalid budget_line {line!r}")
+        if line in dispatch_ledger.GATE0_BUDGET_LINES:
+            if type(attempt) is not int or attempt < 1:
+                raise MainDispatchMismatchError(
+                    f"main:{rel}: Gate 0 authorization requires positive integer attempt, got {attempt!r}"
+                )
+        else:
+            if attempt is not None:
+                raise MainDispatchMismatchError(
+                    f"main:{rel}: non-Gate0 authorization requires attempt=null, got {attempt!r}"
+                )
+        if reg_id is not None and (type(reg_id) is not str or not reg_id):
+            raise MainDispatchMismatchError(f"main:{rel}: invalid registration_id {reg_id!r}")
+        if type(seq) is not int or seq < 1:
+            raise MainDispatchMismatchError(f"main:{rel}: invalid authorization_seq {seq!r}")
+
+        parsed.append((rel, doc))
+    return parsed
+
+
+def _parse_authorization_parts(doc: Mapping[str, Any], *, rel: str) -> dict[str, int]:
+    if "parts" not in doc or not isinstance(doc["parts"], list):
+        raise MainDispatchMismatchError(f"main:{rel}: authorization file missing list 'parts'")
+    parsed_parts: dict[str, int] = {}
+    for idx, item in enumerate(doc["parts"]):
+        if not isinstance(item, dict) or set(item.keys()) != {"part", "limit_usd_micros"}:
+            raise MainDispatchMismatchError(
+                f"main:{rel}: malformed parts[{idx}] entry in authorization file"
+            )
+        part_name = item["part"]
+        part_limit = item["limit_usd_micros"]
+        if type(part_name) is not str or not part_name:
+            raise MainDispatchMismatchError(f"main:{rel}: invalid parts[{idx}].part")
+        if type(part_limit) is not int or part_limit < 0:
+            raise MainDispatchMismatchError(
+                f"main:{rel}: invalid parts[{idx}].limit_usd_micros"
+            )
+        if part_name in parsed_parts:
+            raise MainDispatchMismatchError(
+                f"main:{rel}: duplicate part {part_name!r} in authorization file"
+            )
+        parsed_parts[part_name] = part_limit
+    return parsed_parts
+
+
+def _verify_series_authorizations_on_main(
+    *,
+    repo_root: Path,
+    main_commit: str,
+    config: Any,
+) -> dict[str, Any]:
+    """Verify current, prior, successor, and amount invariants across authorization files on main."""
+    auth_docs = _read_and_parse_main_authorizations(repo_root, main_commit)
+
+    # Step 2: Current authorization file MUST exist uniquely on main.
+    current_matches = [
+        (rel, doc)
+        for rel, doc in auth_docs
+        if doc["budget_line"] == config.budget_line
+        and doc["registration_id"] == config.registration_id
+        and doc["authorization_seq"] == config.authorization_seq
+    ]
+    if len(current_matches) != 1:
+        raise MainDispatchMismatchError(
+            f"expected exactly 1 authorization file on {MAIN_REF} for "
+            f"({config.budget_line}, {config.registration_id!r}, seq={config.authorization_seq}), "
+            f"found {len(current_matches)}"
+        )
+    current_rel, current_doc = current_matches[0]
+    series = _series_key(current_doc)
+
+    # Step 3: Refuse if ANY successor (authorization_seq > k) exists in the same series on main.
+    for rel, doc in auth_docs:
+        if _series_key(doc) == series and doc["authorization_seq"] > config.authorization_seq:
+            raise MainDispatchMismatchError(
+                f"series {series!r} already has successor authorization seq={doc['authorization_seq']} "
+                f"on {MAIN_REF} ({rel}); refusing dispatch under superseded seq={config.authorization_seq}"
+            )
+
+    # Step 4: Every prior j in 1..k-1 of the same series MUST exist uniquely and match config registration_id.
+    prior_reg_by_seq = {
+        spec.authorization_seq: _prior_registration_id(config, spec)
+        for spec in config.prior_authorizations
+    }
+    for prior_seq in range(1, config.authorization_seq):
+        prior_matches = [
+            (rel, doc)
+            for rel, doc in auth_docs
+            if _series_key(doc) == series and doc["authorization_seq"] == prior_seq
+        ]
+        if len(prior_matches) != 1:
+            raise MainDispatchMismatchError(
+                f"series {series!r} expected exactly 1 prior authorization file for seq={prior_seq} "
+                f"on {MAIN_REF}, found {len(prior_matches)}"
+            )
+        prior_rel, prior_doc = prior_matches[0]
+        expected_reg = prior_reg_by_seq.get(prior_seq)
+        if prior_doc["registration_id"] != expected_reg:
+            raise MainDispatchMismatchError(
+                f"series {series!r} prior seq={prior_seq} authorization on {MAIN_REF} ({prior_rel}) "
+                f"has registration_id={prior_doc['registration_id']!r}, expected {expected_reg!r}"
+            )
+
+    # Step 5: Current authorization file total limit and parts MUST match HardStopConfig exactly.
+    auth_limit = current_doc.get("limit_usd_micros")
+    if type(auth_limit) is not int or auth_limit < 1 or auth_limit != config.limit_total_usd_micros:
+        raise MainDispatchMismatchError(
+            f"main:{current_rel}: limit_usd_micros={auth_limit!r} does not match "
+            f"ledger config limit_total_usd_micros={config.limit_total_usd_micros}"
+        )
+    auth_parts = _parse_authorization_parts(current_doc, rel=current_rel)
+    if auth_parts != dict(config.part_limits_usd_micros):
+        raise MainDispatchMismatchError(
+            f"main:{current_rel}: authorization parts {auth_parts!r} do not match "
+            f"ledger config part_limits_usd_micros {dict(config.part_limits_usd_micros)!r}"
+        )
+
+    return {
+        "series": series,
+        "current_authorization_path": current_rel,
+        "checked_authorization_files": len(auth_docs),
+    }
 
 
 def _verify_targets_against_main(
@@ -537,7 +781,16 @@ def _verify_targets_against_main(
             allow_current_seq_rows=target.allow_current_seq_rows,
         )
 
-        local_bytes = _read_regular_file_bytes(target.local_path, label="local dispatches")
+        # Read local BEFORE proxy: when local_path and proxy_path are the same file
+        # (ledger_root == repo_root) and an already-verified gate appends concurrently,
+        # reading proxy second preserves the monotonic proxy_bytes.startswith(local_bytes)
+        # invariant. Missing local file is treated as empty ONLY when main_blob is None
+        # (never for symlinks, non-regular files, or permission errors).
+        local_bytes = _read_regular_file_bytes(
+            target.local_path,
+            label="local dispatches",
+            allow_missing=(main_blob is None),
+        )
         proxy_bytes = _read_regular_file_bytes(target.proxy_path, label="proxy dispatches")
 
         local_prior, _local_rows = _parse_dispatch_lines(
@@ -560,6 +813,25 @@ def _verify_targets_against_main(
         if not proxy_bytes.startswith(main_bytes):
             raise MainDispatchMismatchError(
                 f"{rel_path}: proxy dispatches does not start with exact {MAIN_REF} bytes"
+            )
+        if not proxy_bytes.startswith(local_bytes):
+            if local_bytes.startswith(proxy_bytes):
+                raise MainDispatchMismatchError(
+                    f"{rel_path}: local dispatches contains rows missing from proxy ledger "
+                    "(proxy storage may be a fresh disk or restored stale backup; stop dispatch "
+                    "under this authorization and escalate for ruling; do not overwrite local with proxy)"
+                )
+            local_lines = local_bytes.split(b"\n")[:-1]
+            proxy_lines = proxy_bytes.split(b"\n")[:-1]
+            diverge_line = min(len(local_lines), len(proxy_lines)) + 1
+            for idx, (loc_ln, prx_ln) in enumerate(zip(local_lines, proxy_lines), 1):
+                if loc_ln != prx_ln:
+                    diverge_line = idx
+                    break
+            raise MainDispatchMismatchError(
+                f"{rel_path}: local and proxy dispatches diverge at line {diverge_line} "
+                "(if uncommitted on main, re-copy local from proxy as authoritative upper bound; "
+                "if already committed on main, escalate for ruling)"
             )
 
         _compare_lines_strict(
@@ -598,10 +870,10 @@ def verify_prior_dispatches_against_main(
     """Low-level comparator verifying explicit targets against refs/remotes/origin/main.
 
     NOTE: This function is NOT a dispatch gate because it accepts caller-supplied
-    `targets` and `authorization_seq`. Production dispatch enforcement MUST use
-    `GuardedDispatchGate` wrapping a `HardStopDispatchLedger`, which derives
-    canonical targets and `authorization_seq` solely from `inner.config` and
-    cross-checks the ledger's in-memory rows against disk.
+    `targets` and `authorization_seq` and does not check series authorization
+    files or ledger memory. Production proxies SHOULD attach `GuardedDispatchGate`
+    wrapping a `HardStopDispatchLedger`, which derives targets from `inner.config`,
+    enforces the series authorization rule, and cross-checks ledger memory.
     """
     report, _ = _verify_targets_against_main(
         repo_root=repo_root,
@@ -613,17 +885,22 @@ def verify_prior_dispatches_against_main(
 
 
 class GuardedDispatchGate:
-    """Thread-safe DispatchGate enforcing origin/main verification before the first call.
+    """Thread-safe DispatchGate wrapper enforcing origin/main verification before first call.
 
     Accepts ONLY a `dispatch_ledger.HardStopDispatchLedger` instance and derives
     `authorization_seq` and all canonical verification targets exclusively from
-    `inner_gate.config`. Before forwarding the first request, verifies that:
+    `inner_gate.config`. A proxy using this gate as its `dispatch_gate` refuses
+    to forward the first request unless:
 
       1. `refs/remotes/origin/main` in `repo_root` equals `expected_main_commit`
          (with `GIT_NO_REPLACE_OBJECTS=1` and zero `grafts`/`alternates`),
-      2. every canonical target obeys the byte-prefix and `authorization_seq`
-         rules across `refs/remotes/origin/main`, local working tree, and proxy,
-      3. the verified proxy files on disk match `inner_gate`'s in-memory rows.
+      2. every canonical target obeys the byte-prefix chain (`main <= local <= proxy`)
+         and within-series `authorization_seq` rules,
+      3. all authorization files on `expected_main_commit` satisfy the series rule
+         (current file present and amount-matched, complete matching priors `1..k-1`,
+         and zero successor files `> k` in the same series), and
+      4. the verified proxy files on disk match `inner_gate`'s pinned handle and
+         in-memory rows/totals.
 
     Any failure latches the gate permanently closed with zero upstream calls or
     ledger writes.
@@ -761,6 +1038,12 @@ class GuardedDispatchGate:
                         targets=targets,
                         expected_main_commit=self._expected_main_commit,
                     )
+                    series_info = _verify_series_authorizations_on_main(
+                        repo_root=self._repo_root,
+                        main_commit=report["main_commit"],
+                        config=self._inner_gate.config,
+                    )
+                    report["series_authorization"] = series_info
                     self._verify_inner_ledger_matches_disk(proxy_rows_by_resolved)
                 except MainDispatchUnreadableError as exc:
                     self._refusal_error = exc

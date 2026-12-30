@@ -5,9 +5,10 @@ use evo_core::evidence::{
 use evo_core::hash;
 use evo_core::optimization::{
     ApplicationObservation, EditSuggestion, ModelInputPart, ModelInputRole, ModelRequest,
-    ModelRequestContext, ModelStage, OptimizationTrace, ReflectionBatchKind, RuleHypothesis,
-    RuleHypothesisKind, SelectionEvidence, SkillFailureKind, TraceOutcome, TrustedSourceBinding,
-    build_reflection_batches, diagnose_application, merge_suggestions,
+    ModelRequestContext, ModelStage, OptimizationTrace, ReflectionBatchKind,
+    ReflectionBatchOverflow, ReflectionSlot, RuleHypothesis, RuleHypothesisKind, SelectionEvidence,
+    SkillFailureKind, TraceOutcome, TrustedSourceBinding, build_reflection_batches,
+    diagnose_application, merge_suggestions, reflection_slots,
 };
 use evo_core::skill_edit::{EvidenceRef, SkillTextEdit, SkillTextField, TextEditOperation};
 
@@ -321,4 +322,71 @@ fn v094_model_request_cache_identity_binds_payload_and_world_inputs() {
     .unwrap();
     assert_ne!(first.input_digest, changed_payload.input_digest);
     assert_ne!(first.cache_key_digest, changed_payload.cache_key_digest);
+}
+
+#[test]
+fn every_outcome_and_diagnosis_kind_has_one_reflection_slot() {
+    use SkillFailureKind as Kind;
+    let kinds = [
+        None,
+        Some(Kind::NotSelected),
+        Some(Kind::NotAttached),
+        Some(Kind::ContextMismatch),
+        Some(Kind::ExecutionLapse),
+        Some(Kind::SkillDefect),
+        Some(Kind::EnvironmentOrCapability),
+        Some(Kind::Uncertain),
+    ];
+    for outcome in [
+        TraceOutcome::Success,
+        TraceOutcome::TaskFailure,
+        TraceOutcome::EnvironmentFailure,
+        TraceOutcome::Invalid,
+        TraceOutcome::Incomplete,
+    ] {
+        for kind in kinds {
+            let expected = match (outcome, kind) {
+                (TraceOutcome::Success, _) => ReflectionSlot::Success,
+                (TraceOutcome::TaskFailure, Some(Kind::ExecutionLapse | Kind::SkillDefect)) => {
+                    ReflectionSlot::Failure
+                }
+                _ => ReflectionSlot::Excluded,
+            };
+            assert_eq!(
+                reflection_slots([(outcome, kind)]),
+                Ok(vec![expected]),
+                "{outcome:?} {kind:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reflection_slots_cap_each_batch_and_report_failure_first() {
+    let success = (TraceOutcome::Success, None);
+    let failure = (
+        TraceOutcome::TaskFailure,
+        Some(SkillFailureKind::ExecutionLapse),
+    );
+    let excluded = (TraceOutcome::Invalid, None);
+    let mut runs = vec![success; 8];
+    runs.extend([failure; 8]);
+    runs.extend([excluded; 9]);
+    assert_eq!(reflection_slots(runs.clone()).unwrap().len(), 25);
+    runs.push(success);
+    assert_eq!(
+        reflection_slots(runs.clone()),
+        Err(ReflectionBatchOverflow {
+            batch: ReflectionBatchKind::Success,
+            actual: 9
+        })
+    );
+    runs.extend([failure; 2]);
+    assert_eq!(
+        reflection_slots(runs),
+        Err(ReflectionBatchOverflow {
+            batch: ReflectionBatchKind::Failure,
+            actual: 10
+        })
+    );
 }
