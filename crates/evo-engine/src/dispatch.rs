@@ -38,6 +38,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+pub use views::{VIEW_REQUEST_MAX_BYTES, ViewContext, is_view_wired};
 
 const JOB_SCHEMA: &str = "rsia.management_job.v2";
 const INPUT_SCHEMA: &str = "rsia.management_private_input.v1";
@@ -755,10 +756,16 @@ pub struct ManagementDispatcher {
     trusted_contexts: Arc<Vec<Context>>,
     recovery_started: Arc<AtomicBool>,
     active_workers: Arc<Mutex<BTreeSet<String>>>,
-    optimization_runtime: Option<Arc<crate::optimization::ManagementOptimizationRuntime>>,
+    optimization_runtime: Option<Arc<OptimizationSource>>,
     /// The largest job record a ledger closing may write: the store's bound.
     record_limit: usize,
     command_config: CommandConfig,
+}
+
+/// Where a claimed step takes its runtime from.
+enum OptimizationSource {
+    Fixed(Box<crate::optimization::ManagementOptimizationRuntime>),
+    PerJob(Box<crate::optimization::RoutedRuntimeFactory>),
 }
 
 const JOB_RECORD_LIMIT: usize = 4 * 1024 * 1024;
@@ -810,10 +817,24 @@ impl ManagementDispatcher {
             trusted_contexts: Arc::new(unique),
             recovery_started: Arc::new(AtomicBool::new(false)),
             active_workers: Arc::new(Mutex::new(BTreeSet::new())),
-            optimization_runtime: runtime.map(Arc::new),
+            optimization_runtime: runtime
+                .map(|runtime| Arc::new(OptimizationSource::Fixed(Box::new(runtime)))),
             record_limit: JOB_RECORD_LIMIT,
             command_config: CommandConfig::default(),
         })
+    }
+
+    /// Each step runs on the routing policy bound when it was accepted, built
+    /// by `factory` when the job is claimed.
+    pub fn with_optimization_runtime_factory(
+        store: Store,
+        trusted_contexts: Vec<Context>,
+        factory: crate::optimization::RoutedRuntimeFactory,
+    ) -> Result<Self> {
+        let mut dispatcher = Self::with_optimization_runtime(store, trusted_contexts, None)?;
+        dispatcher.optimization_runtime =
+            Some(Arc::new(OptimizationSource::PerJob(Box::new(factory))));
+        Ok(dispatcher)
     }
 
     /// Lets a test reach the oversized closing without millions of ledger rows.
@@ -1141,6 +1162,35 @@ impl ManagementDispatcher {
         Ok(record)
     }
 
+    /// Executes a registered synchronous read-only view under `ctx` using a
+    /// strictly read-only storage handle (`plan2:H1-02`, `plan2:H1-09`).
+    pub async fn execute_view(
+        &self,
+        ctx: &ViewContext,
+        operation: &str,
+        request: &Value,
+        request_bytes: usize,
+    ) -> Result<Value> {
+        let entry = evo_core::management_registry::lookup(operation)
+            .ok_or_else(|| Error::Invalid("unknown_management_operation".into()))?;
+        if entry.plane != evo_core::management_registry::Plane::Dispatch {
+            return Err(Error::Invalid("management_operation_plane_mismatch".into()));
+        }
+        if entry.execution != evo_core::management_registry::ExecutionKind::SyncReadonlyView
+            || entry.role != evo_core::management_registry::RoleRequirement::ViewReader
+        {
+            return Err(Error::Invalid(
+                "management operation requires dedicated route".into(),
+            ));
+        }
+        if !views::is_view_wired(entry.name) {
+            return Err(Error::Invalid("management_operation_not_wired".into()));
+        }
+        let as_of_ms = self.store.now_millis()?;
+        let readonly = evo_storage::views::ReadOnlyStore::from_store(&self.store);
+        views::execute_view(ctx, &readonly, entry.name, request, request_bytes, as_of_ms).await
+    }
+
     fn spawn_job(&self, job_id: String) -> Result<()> {
         if !self
             .active_workers
@@ -1443,9 +1493,7 @@ impl ManagementDispatcher {
                 let mut job = record.into_unfinished_v2()?;
                 now()?;
                 job.state = ManagementJobState::Draining;
-                session
-                    .put(trusted, "job", &job.id, trusted.actor(), &job)
-                    .await?;
+                put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
                 session
                     .audit(trusted, "management.job.unknown_continuation", &job.id)
                     .await?;
@@ -1468,9 +1516,7 @@ impl ManagementDispatcher {
                     job.state = ManagementJobState::Failed;
                     job.step = phase.into();
                     job.error_code = Some(code.into());
-                    session
-                        .put(trusted, "job", &job.id, trusted.actor(), &job)
-                        .await?;
+                    put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
                     session
                         .audit(trusted, "management.job.private_input_failed", &job.id)
                         .await?;
@@ -1499,9 +1545,7 @@ impl ManagementDispatcher {
                 job.state = ManagementJobState::Failed;
                 job.step = "failed".into();
                 job.error_code = Some(error_code(&error).into());
-                session
-                    .put(trusted, "job", &job.id, trusted.actor(), &job)
-                    .await?;
+                put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
                 session
                     .audit(trusted, "management.job.admission_failed", &job.id)
                     .await?;
@@ -1545,9 +1589,7 @@ impl ManagementDispatcher {
                 .ok_or_else(|| Error::Invalid("management lease clock exceeds i64".into()))?;
             job.state = ManagementJobState::Running;
             job.step = "claimed".into();
-            session
-                .put(trusted, "job", &job.id, trusted.actor(), &job)
-                .await?;
+            put_management_job(&mut session, trusted, trusted.actor(), &mut job).await?;
             session
                 .audit(trusted, "management.job.claim", &job.id)
                 .await?;
@@ -1633,9 +1675,7 @@ impl ManagementDispatcher {
                     job.state = ManagementJobState::Draining;
                 }
             }
-            session
-                .put(context, "job", &job.id, context.actor(), &job)
-                .await?;
+            put_management_job(&mut session, context, context.actor(), &mut job).await?;
             session
                 .audit(context, "management.job.background_failed", &job.id)
                 .await?;
@@ -1710,10 +1750,16 @@ async fn persist_management(
     }
     // Phase-2 names are registered and not yet wired (plan2:A0A-10): refused
     // before payload parsing or any write. The views check the role first, so
-    // that Agent and Host get `forbidden` (plan2:AM-27).
+    // that Agent and Host get `forbidden` (plan2:AM-27); wired views require
+    // the synchronous read-only entry rather than async job submission.
     if entry.plan2_clause.is_some() {
         if entry.role == evo_core::management_registry::RoleRequirement::ViewReader {
             ctx.require(&[Role::Admin, Role::Evaluator])?;
+            if views::is_view_wired(entry.name) {
+                return Err(Error::Invalid(
+                    "management operation requires dedicated route".into(),
+                ));
+            }
         }
         return Err(Error::Invalid("management_operation_not_wired".into()));
     }
@@ -1802,6 +1848,25 @@ async fn persist_management(
         ParsedRequest::OptimizationStep(step) => Some(step.development_control_id.clone()),
         _ => None,
     };
+    // The route of a step is the one bound when the step is accepted.
+    let route = match &request {
+        ParsedRequest::OptimizationStep(_) => {
+            crate::boxed(|| session.current_routing_binding(ctx)).await?
+        }
+        _ => None,
+    };
+    let (routing_policy_digest, routing_model_digest) = match route {
+        Some(binding) => {
+            let models = binding
+                .services
+                .into_iter()
+                .map(|(id, service)| (id, service.model_digest))
+                .collect();
+            let models = evo_core::routing::model_digest(&binding.policy, &models)?;
+            (Some(binding.policy_digest), Some(models))
+        }
+        None => (None, None),
+    };
     let job = ManagementJobV2 {
         id: job_id.clone(),
         schema_version: JOB_SCHEMA.into(),
@@ -1821,12 +1886,13 @@ async fn persist_management(
         generation: 0,
         diagnostics: Vec::new(),
         created_at: now()?,
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,
         backup: None,
-        routing_policy_digest: None,
-        routing_model_digest: None,
+        routing_policy_digest,
+        routing_model_digest,
         development_control_id,
     };
     session
@@ -2179,7 +2245,7 @@ async fn drain_for_closing(
 ) -> Result<(Context, Claimed)> {
     keep_end_reason(&mut job, reason, at);
     job.state = ManagementJobState::Draining;
-    session.put(ctx, "job", &job.id, ctx.actor(), &job).await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut job).await?;
     session
         .audit(ctx, "management.job.draining", &job.id)
         .await?;
@@ -2399,12 +2465,19 @@ impl ManagementOptimizationClaim {
                 "management_optimization_origin_unknown".into(),
             ));
         }
-        // Written with the first stage record, so before any dispatch.
-        if job.routing_policy_digest.is_none() {
-            job.routing_policy_digest = self.routing_policy_digest.clone();
-        }
-        if job.routing_model_digest.is_none() {
-            job.routing_model_digest = self.routing_model_digest.clone();
+        // A routed job carries its route from acceptance on. A fixed runtime
+        // names its own only for a job accepted without a binding.
+        for (bound, running) in [
+            (&mut job.routing_policy_digest, &self.routing_policy_digest),
+            (&mut job.routing_model_digest, &self.routing_model_digest),
+        ] {
+            if bound.is_none() {
+                bound.clone_from(running);
+            } else if bound != running {
+                return Err(Error::Conflict(
+                    "management_optimization_origin_unknown".into(),
+                ));
+            }
         }
         let digest = hash(row.body.as_bytes());
         match &job.optimization {
@@ -2475,9 +2548,7 @@ impl ManagementOptimizationClaim {
             input_digest: fact.input_digest.clone(),
             generation: self.job.generation,
         });
-        session
-            .put(&self.caller, "job", &job.id, self.caller.actor(), &job)
-            .await?;
+        put_management_job(session, &self.caller, self.caller.actor(), &mut job).await?;
         session
             .put_edge(&self.caller, "job", &job.id, "artifact", &fact.artifact_id)
             .await?;
@@ -2548,9 +2619,7 @@ impl ManagementOptimizationClaim {
             job.result = outcome.result;
             job.error_code = outcome.error_code;
         }
-        session
-            .put(&self.caller, "job", &job.id, self.caller.actor(), &job)
-            .await?;
+        put_management_job(session, &self.caller, self.caller.actor(), &mut job).await?;
         session
             .put_edge(&self.caller, "job", &job.id, "artifact", &fact.artifact_id)
             .await?;
@@ -2771,9 +2840,7 @@ impl ManagementOptimizationClaim {
             if old.lease_token != call.lease_token || old.lease_epoch != call.lease_epoch {
                 old.lease_token = call.lease_token.clone();
                 old.lease_epoch = call.lease_epoch;
-                session
-                    .put(&self.caller, "job", &job.id, self.caller.actor(), &job)
-                    .await?;
+                put_management_job(session, &self.caller, self.caller.actor(), &mut job).await?;
                 session
                     .audit(
                         &self.caller,
@@ -2825,9 +2892,7 @@ impl ManagementOptimizationClaim {
             .ok_or(Error::Internal)?
             .calls
             .push(reference);
-        session
-            .put(&self.caller, "job", &job.id, self.caller.actor(), &job)
-            .await?;
+        put_management_job(session, &self.caller, self.caller.actor(), &mut job).await?;
         session
             .audit(&self.caller, "management.optimization.call", &job.id)
             .await
@@ -2897,7 +2962,7 @@ async fn execute_request(
     claimed: &ManagementJobV2,
     request: ParsedRequest,
     control: &WorkerControl,
-    optimization_runtime: Option<&crate::optimization::ManagementOptimizationRuntime>,
+    optimization_runtime: Option<&OptimizationSource>,
 ) -> Result<ObservedWorkerExit> {
     let mut job = claimed.clone();
     let result = match request {
@@ -3088,10 +3153,44 @@ async fn run_optimization_management(
     job: &mut ManagementJobV2,
     request: OptimizationStepManagementRequest,
     control: &WorkerControl,
-    runtime: Option<&crate::optimization::ManagementOptimizationRuntime>,
+    source: Option<&OptimizationSource>,
 ) -> Result<()> {
     crate::boxed(|| checkpoint_claim(ctx, store, job, "before_optimization_resolve", control))
         .await?;
+    let built;
+    let runtime = match source {
+        // A fixed runtime cannot stand in for the route a job is bound to.
+        Some(OptimizationSource::Fixed(runtime))
+            if job.routing_policy_digest.is_none()
+                || (job.routing_policy_digest.as_deref() == runtime.routing_policy_digest()
+                    && job.routing_model_digest.as_deref() == runtime.routing_model_digest()) =>
+        {
+            Some(runtime.as_ref())
+        }
+        Some(OptimizationSource::PerJob(factory)) => match &job.routing_policy_digest {
+            Some(digest) => match crate::boxed(|| factory.runtime(ctx, store, digest)).await {
+                Ok(runtime) => {
+                    built = runtime;
+                    built.as_ref()
+                }
+                // These two keep their names as the job's error code.
+                Err(Error::Conflict(code))
+                    if matches!(
+                        code.as_str(),
+                        "routing_service_retired" | "routing_service_code_changed"
+                    ) =>
+                {
+                    job.state = ManagementJobState::Failed;
+                    job.step = "failed".into();
+                    job.error_code = Some(code);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            },
+            None => None,
+        },
+        _ => None,
+    };
     let Some(runtime) = runtime else {
         job.state = ManagementJobState::Blocked;
         job.step = "optimization_backend_unconfigured".into();
@@ -3301,9 +3400,7 @@ async fn run_experiment_register_current(
     if current.cancel_requested && !already_registered {
         current.cancel_arrival = Some(ManagementCancelArrival::AfterSideEffect);
     }
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.job.checkpoint", &current.id)
         .await?;
@@ -3537,9 +3634,7 @@ async fn trace_export_prepare_in_session(
             candidate_digest: record.candidate_digest,
         },
     ));
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.job.finish", &current.id)
         .await?;
@@ -3623,9 +3718,7 @@ async fn run_trace_export_publish(
             receipt_digest: receipt.completion_receipt_digest,
         },
     ));
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.job.finish", &current.id)
         .await?;
@@ -3663,9 +3756,7 @@ async fn trace_export_publish_decision(
     )
     .await?;
     current.step = "trace_export_publishing".into();
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.job.checkpoint", &current.id)
         .await?;
@@ -3715,9 +3806,7 @@ async fn trace_export_abort_in_session(
     current.error_code = outcome.error_code.clone();
     current.lease_token = None;
     current.lease_until = 0;
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.job.finish", &current.id)
         .await?;
@@ -3771,9 +3860,7 @@ async fn run_budget_root_authorize(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -3823,9 +3910,7 @@ async fn run_budget_stage_plan_bind(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -3875,9 +3960,7 @@ async fn run_budget_calls_list_open(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4009,9 +4092,7 @@ async fn run_budget_call_reconcile(
             error_code,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4077,9 +4158,7 @@ async fn run_import_register(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4146,9 +4225,7 @@ async fn run_import_execute(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4273,9 +4350,7 @@ async fn run_asset_stage(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4314,9 +4389,7 @@ async fn run_asset_abort(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4384,9 +4457,7 @@ async fn run_asset_handoff(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4453,9 +4524,7 @@ async fn run_export_prepare(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4489,9 +4558,7 @@ async fn run_export_complete(
                     begin_management_step(ctx, &mut session, &claimed, control).await?;
                 let outcome = export_completed_outcome(&completion)?;
                 apply_completed_outcome(&mut current, &outcome)?;
-                session
-                    .put(ctx, "job", &current.id, ctx.actor(), &current)
-                    .await?;
+                put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
                 session
                     .audit(ctx, "management.job.finish", &current.id)
                     .await?;
@@ -4525,9 +4592,7 @@ async fn run_export_complete(
                 };
                 let outcome = export_completed_outcome(&completion)?;
                 apply_completed_outcome(&mut current, &outcome)?;
-                session
-                    .put(ctx, "job", &current.id, ctx.actor(), &current)
-                    .await?;
+                put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
                 session
                     .audit(ctx, "management.job.finish", &current.id)
                     .await?;
@@ -4579,9 +4644,7 @@ async fn run_export_abort(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4631,9 +4694,7 @@ async fn run_monitoring_drift_record(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4731,9 +4792,7 @@ async fn run_consolidation_trigger(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4780,9 +4839,7 @@ async fn run_probe_compose_enable(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4816,9 +4873,7 @@ async fn run_probe_compose_disable(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4875,9 +4930,7 @@ async fn run_source_revoke(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -4944,9 +4997,7 @@ async fn run_cleanup_continue(
             error_code: failed.then(|| "blocked_unknown_scope".into()),
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -5101,9 +5152,7 @@ async fn run_seed_install(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -5150,9 +5199,7 @@ async fn run_seed_reset_stage(
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -5765,9 +5812,7 @@ async fn checkpoint_claim(
     let mut session = store.session().await?;
     let mut current = begin_management_step(ctx, &mut session, claimed, control).await?;
     current.step = step.into();
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.job.checkpoint", &current.id)
         .await?;
@@ -7845,9 +7890,7 @@ async fn finish_claim(
     let mut current = record.into_unfinished_v2()?;
     ensure_fence(&current, claimed)?;
     apply_completed_outcome(&mut current, &outcome)?;
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.job.finish", &current.id)
         .await?;
@@ -8022,9 +8065,7 @@ impl ManagementDispatcher {
                 }
                 apply_completed_outcome(&mut current, &outcome)?;
                 now()?;
-                session
-                    .put(ctx, "job", &current.id, ctx.actor(), &current)
-                    .await?;
+                put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
                 session
                     .audit(ctx, "management.job.finish", &current.id)
                     .await?;
@@ -8061,9 +8102,7 @@ impl ManagementDispatcher {
                 current.step = step.into();
             }
             now()?;
-            session
-                .put(ctx, "job", &current.id, ctx.actor(), &current)
-                .await?;
+            put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
             session
                 .audit(ctx, "management.job.draining", &current.id)
                 .await?;
@@ -8103,9 +8142,7 @@ impl ManagementDispatcher {
             .await?;
         let outcome = export_completed_outcome(&completion)?;
         apply_completed_outcome(&mut current, &outcome)?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(ctx, "management.job.finish", &current.id)
             .await?;
@@ -8115,6 +8152,42 @@ impl ManagementDispatcher {
 }
 
 impl ManagementDispatcher {
+    /// The outcome of a step that was running when the process ended and whose
+    /// route this build must not send on (plan2:H2-09). `None` leaves the
+    /// restart as it was observed. What was already sent settles as stored.
+    async fn route_of_another_build(
+        &self,
+        ctx: &Context,
+        claimed: &ManagementJobV2,
+        observed: &ObservedWorkerExit,
+    ) -> Result<Option<ObservedWorkerExit>> {
+        if !matches!(observed, ObservedWorkerExit::Restarted)
+            || claimed.operation != "optimization.step"
+            || claimed.state != ManagementJobState::Running
+            || claimed.cancel_requested
+            || claimed.error_code.is_some()
+        {
+            return Ok(None);
+        }
+        let (Some(OptimizationSource::PerJob(factory)), Some(digest)) = (
+            self.optimization_runtime.as_deref(),
+            &claimed.routing_policy_digest,
+        ) else {
+            return Ok(None);
+        };
+        match factory.runtime(ctx, &self.store, digest).await {
+            Err(Error::Conflict(code)) if code == "routing_service_code_changed" => {
+                Ok(Some(ObservedWorkerExit::Completed(JobOutcome {
+                    state: ManagementJobState::Failed,
+                    step: "failed".into(),
+                    result: None,
+                    error_code: Some(code),
+                })))
+            }
+            _ => Ok(None),
+        }
+    }
+
     async fn finish_observed_worker(
         &self,
         ctx: &Context,
@@ -8124,6 +8197,8 @@ impl ManagementDispatcher {
         if claimed.operation == "backup.create" {
             return backup::finish_observed(ctx, &self.store, claimed, observed).await;
         }
+        let lost = crate::boxed(|| self.route_of_another_build(ctx, claimed, observed)).await?;
+        let observed = lost.as_ref().unwrap_or(observed);
         if claimed.operation == "optimization.step" {
             let current = load_job_record(ctx, &self.store, &claimed.id).await?;
             if is_terminal(current.identity().state) {
@@ -8237,9 +8312,7 @@ impl ManagementDispatcher {
                     }
                     if fingerprint(&current)? != before {
                         now()?;
-                        session
-                            .put(ctx, "job", &current.id, ctx.actor(), &current)
-                            .await?;
+                        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
                         session
                             .audit(
                                 ctx,
@@ -8331,9 +8404,7 @@ impl ManagementDispatcher {
                 }
                 if fingerprint(&current)? != before {
                     now()?;
-                    session
-                        .put(ctx, "job", &current.id, ctx.actor(), &current)
-                        .await?;
+                    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
                     session
                         .audit(ctx, "management.job.draining", &current.id)
                         .await?;
@@ -8444,9 +8515,7 @@ impl ManagementDispatcher {
             return Ok(state);
         }
         now()?;
-        session
-            .put(ctx, "job", &current.id, ctx.actor(), &current)
-            .await?;
+        put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
         session
             .audit(
                 ctx,
@@ -8530,9 +8599,7 @@ impl ManagementDispatcher {
         if facts.rows().any(ledger_row_open) {
             current.state = ManagementJobState::Draining;
             if fingerprint(&current)? != before {
-                session
-                    .put(ctx, "job", &current.id, ctx.actor(), &current)
-                    .await?;
+                put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
                 session
                     .audit(ctx, "management.job.draining", &current.id)
                     .await?;
@@ -8599,6 +8666,7 @@ impl ManagementDispatcher {
         terminal.pending_terminal_state = None;
         terminal.lease_token = None;
         terminal.lease_until = 0;
+        terminal.finished_at = terminal.finished_at.or(Some(at));
         let fits = serde_json::to_string(&terminal)
             .map_err(|_| Error::Internal)?
             .len()
@@ -8620,9 +8688,7 @@ impl ManagementDispatcher {
             if !(missing_audited && code == LEDGER_MISSING_CODE) {
                 session.audit(ctx, &audit, &terminal.id).await?;
             }
-            session
-                .put(ctx, "job", &terminal.id, ctx.actor(), &terminal)
-                .await?;
+            put_management_job(&mut session, ctx, ctx.actor(), &mut terminal).await?;
             session
                 .audit(ctx, "management.job.finish", &terminal.id)
                 .await?;
@@ -8653,9 +8719,7 @@ impl ManagementDispatcher {
             push_ledger_diagnostic(&mut current, code, at, ledger);
         }
         if fingerprint(&current)? != before {
-            session
-                .put(ctx, "job", &current.id, ctx.actor(), &current)
-                .await?;
+            put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
             session
                 .audit(ctx, "management.job.draining", &current.id)
                 .await?;
@@ -8755,6 +8819,7 @@ async fn cancel_job_atomic(
         now()?;
         job.cancel_requested = true;
         job.cancel_arrival = Some(ManagementCancelArrival::AfterSideEffect);
+        // Already terminal: preserve existing finished_at (including None on legacy records).
         session.put(ctx, "job", &job.id, ctx.actor(), &job).await?;
         session.audit(ctx, "management.job.cancel", &job.id).await?;
         session.commit().await?;
@@ -8820,7 +8885,7 @@ async fn cancel_job_atomic(
             job.cancel_arrival = Some(ManagementCancelArrival::AfterSideEffect);
         }
     }
-    session.put(ctx, "job", &job.id, ctx.actor(), &job).await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut job).await?;
     session.audit(ctx, "management.job.cancel", &job.id).await?;
     session.commit().await?;
     Ok(VersionedManagementJob::V2(job))
@@ -8845,9 +8910,7 @@ async fn renew_claim(ctx: &Context, store: &Store, claimed: &ManagementJobV2) ->
     current.lease_until = at
         .checked_add(60)
         .ok_or_else(|| Error::Invalid("management lease clock exceeds i64".into()))?;
-    session
-        .put(ctx, "job", &current.id, ctx.actor(), &current)
-        .await?;
+    put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
     session
         .audit(ctx, "management.job.renew", &current.id)
         .await?;
@@ -8895,6 +8958,20 @@ fn is_terminal(state: ManagementJobState) -> bool {
             | ManagementJobState::Cancelled
             | ManagementJobState::Blocked
     )
+}
+
+/// Persists a management job record and stamps `finished_at` on the first write
+/// of any terminal state (`plan2:H1-02`).
+pub(super) async fn put_management_job(
+    session: &mut Session,
+    ctx: &Context,
+    owner: &str,
+    job: &mut ManagementJobV2,
+) -> Result<()> {
+    if is_terminal(job.state) && job.finished_at.is_none() {
+        job.finished_at = Some(now()?);
+    }
+    session.put(ctx, "job", &job.id, owner, &*job).await
 }
 
 fn ensure_owner(ctx: &Context, job: &ManagementJob) -> Result<()> {
@@ -10787,6 +10864,7 @@ mod tests {
             generation: 1,
             diagnostics: vec![],
             created_at: 1,
+            finished_at: None,
             cancel_arrival: None,
             pending_terminal_state: None,
             optimization: None,
@@ -10825,6 +10903,7 @@ mod tests {
             generation: 2,
             diagnostics: vec![],
             created_at: 1,
+            finished_at: None,
             cancel_arrival: None,
             pending_terminal_state: None,
             optimization: None,
@@ -11074,6 +11153,7 @@ print(json.dumps(result,sort_keys=True))
             generation: 2,
             diagnostics: vec![],
             created_at: 1,
+            finished_at: None,
             cancel_arrival: None,
             pending_terminal_state: None,
             optimization: None,
@@ -11139,6 +11219,67 @@ print(json.dumps(result,sort_keys=True))
             );
             store.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn put_management_job_stamps_finished_at_only_on_first_terminal_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("finished-at-unit.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+
+        for non_terminal in [
+            ManagementJobState::Queued,
+            ManagementJobState::Running,
+            ManagementJobState::Draining,
+        ] {
+            let mut job = ag129_unit_job(non_terminal);
+            job.id = format!("non-terminal-{non_terminal:?}");
+            let mut session = store.session().await.unwrap();
+            put_management_job(&mut session, &admin, admin.actor(), &mut job)
+                .await
+                .unwrap();
+            let row = session
+                .object_row(&admin, "job", &job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            session.commit().await.unwrap();
+            assert_eq!(job.finished_at, None);
+            assert!(!row.body.contains("finished_at"));
+        }
+
+        for terminal in [
+            ManagementJobState::Succeeded,
+            ManagementJobState::Failed,
+            ManagementJobState::Cancelled,
+            ManagementJobState::Blocked,
+        ] {
+            let mut job = ag129_unit_job(terminal);
+            job.id = format!("terminal-{terminal:?}");
+            let mut session = store.session().await.unwrap();
+            put_management_job(&mut session, &admin, admin.actor(), &mut job)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+            let first_ts = job
+                .finished_at
+                .expect("terminal state must stamp finished_at");
+            assert!(first_ts >= job.created_at);
+
+            // Re-persisting with an existing finished_at preserves the earlier timestamp.
+            let pinned = first_ts - 10;
+            job.finished_at = Some(pinned);
+            let mut session = store.session().await.unwrap();
+            put_management_job(&mut session, &admin, admin.actor(), &mut job)
+                .await
+                .unwrap();
+            let reloaded: ManagementJobV2 = session.need(&admin, "job", &job.id).await.unwrap();
+            session.commit().await.unwrap();
+            assert_eq!(reloaded.finished_at, Some(pinned));
+        }
+        store.close().await;
     }
 }
 

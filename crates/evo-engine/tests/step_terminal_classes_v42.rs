@@ -1608,6 +1608,38 @@ async fn run(name: &'static str, setup: Setup, expect: Expect) -> (&'static str,
 }
 
 #[tokio::test]
+async fn a_recorded_ranking_answer_is_replayed_without_another_call() {
+    for (answer, code) in [
+        ("not a list", "suggestion_shape_invalid"),
+        // Two insertions at one position: the compiler's to refuse.
+        (
+            r#"["reflection-failure:repair-content-0","reflection-failure:repair-content-1"]"#,
+            "edit_compile_failed",
+        ),
+    ] {
+        let driven = Setup {
+            model: ModelScript::Many(3),
+            allow_rank_call: true,
+            rank: Some(answer.into()),
+            fault: JournalFault::Crash {
+                kind: StageFactKind::ResponseObserved,
+                stage: Some(OptimizationJournalStage::Rank),
+                message: "journal stopped".into(),
+            },
+            ..Setup::default()
+        }
+        .drive()
+        .await;
+        let Ok(OptimizationStepOutcome::Rejected { class }) = &driven.outcome else {
+            panic!("{code}: {:?}", driven.outcome)
+        };
+        assert_eq!(class.code(), code);
+        // Two reflection calls and one ranking call, none of them sent again.
+        assert_eq!(driven.model_calls, 3, "{code}");
+    }
+}
+
+#[tokio::test]
 async fn every_exit_of_a_step_ends_in_a_fixed_code_and_a_typed_class() {
     let mut findings = Findings::default();
     let mut cases = Vec::new();
@@ -1899,12 +1931,10 @@ async fn every_exit_of_a_step_ends_in_a_fixed_code_and_a_typed_class() {
             },
             Expect::new(
                 Kind::Rejected,
-                "step_error_invalid",
-                json!({"class": "step_error", "error": "invalid"}),
+                "suggestion_shape_invalid",
+                class("suggestion_shape_invalid"),
             )
-            .is(StepTerminalClass::StepError {
-                error: StepErrorKind::Invalid,
-            })
+            .is(StepTerminalClass::SuggestionShapeInvalid)
             .forbidding(&["ranking selected invalid suggestion ids"]),
         )
         .await,
@@ -1920,13 +1950,14 @@ async fn every_exit_of_a_step_ends_in_a_fixed_code_and_a_typed_class() {
             },
             Expect::new(
                 Kind::Rejected,
-                "step_error_invalid",
-                json!({"class": "step_error", "error": "invalid"}),
+                "suggestion_shape_invalid",
+                class("suggestion_shape_invalid"),
             )
-            .is(StepTerminalClass::StepError {
-                error: StepErrorKind::Invalid,
-            })
-            .forbidding(&["invalid ranking response", "expected value at line"]),
+            .is(StepTerminalClass::SuggestionShapeInvalid)
+            .forbidding(&["invalid ranking response", "expected value at line"])
+            // As for candidate generation, the answer is kept only in the facts
+            // of the call it was the answer to.
+            .journaled_only_in(MARK, &["dispatch_observed", "response_observed"]),
         )
         .await,
     );
