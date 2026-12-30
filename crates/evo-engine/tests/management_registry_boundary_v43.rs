@@ -490,8 +490,14 @@ async fn unwired_views_refuse_agent_and_host_before_not_wired() {
                     entry.name
                 );
                 let view_ctx = evo_engine::dispatch::ViewContext::new(caller.namespace()).unwrap();
+                let payload = match entry.name {
+                    "view.skills.list" => json!({"profile_id": "default"}),
+                    "view.skills.search" => json!({"profile_id": "default", "query": "skill"}),
+                    _ => json!({}),
+                };
+                let raw = serde_json::to_vec(&payload).unwrap();
                 let page = dispatcher
-                    .execute_view(&view_ctx, entry.name, &json!({}), 2)
+                    .execute_view(&view_ctx, entry.name, &payload, raw.len())
                     .await
                     .unwrap();
                 assert!(page["items"].is_array(), "{}: {page}", entry.name);

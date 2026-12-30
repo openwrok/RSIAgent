@@ -593,7 +593,7 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         })
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(unwired_views.len(), 11);
+    assert_eq!(unwired_views.len(), 9);
     for op in unwired_views {
         let uri = format!("/v1/manage/{op}");
         for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {

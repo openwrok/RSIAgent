@@ -835,7 +835,12 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
     let mut wired_plane = 0;
     for op in names {
         let uri = format!("/v1/manage/{}", op.name);
-        let (status, answer) = send(&app, "POST", &uri, ADMIN_TOKEN, "{}").await;
+        let req_body = match op.name {
+            "view.skills.list" => r#"{"profile_id":"default"}"#,
+            "view.skills.search" => r#"{"profile_id":"default","query":"skill"}"#,
+            _ => "{}",
+        };
+        let (status, answer) = send(&app, "POST", &uri, ADMIN_TOKEN, req_body).await;
         if op.plane == Plane::Dispatch && evo_engine::dispatch::is_view_wired(op.name) {
             wired_plane += 1;
             assert_eq!(status, StatusCode::OK, "{}: {answer}", op.name);

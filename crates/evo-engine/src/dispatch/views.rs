@@ -8,6 +8,7 @@ use serde_json::Map;
 
 mod candidate_diff;
 mod jobs_budget;
+mod skills;
 
 pub(super) const OPERATIONS: [&str; 13] = [
     "view.budget.summary",
@@ -133,7 +134,10 @@ pub const VIEW_REQUEST_MAX_BYTES: usize = REQUEST_MAX_BYTES;
 /// Reports whether a registered `view.*` operation has a live handler wired.
 #[must_use]
 pub fn is_view_wired(operation: &str) -> bool {
-    matches!(operation, "view.jobs.list" | "view.budget.summary")
+    matches!(
+        operation,
+        "view.jobs.list" | "view.budget.summary" | "view.skills.list" | "view.skills.search"
+    )
 }
 
 /// Executes a wired synchronous read-only view strictly against a
@@ -152,6 +156,12 @@ pub(super) async fn execute_view(
         }
         "view.budget.summary" => {
             jobs_budget::budget_summary(ctx, store, request, request_bytes, as_of_ms).await
+        }
+        "view.skills.list" => {
+            skills::skills_list(ctx, store, request, request_bytes, as_of_ms).await
+        }
+        "view.skills.search" => {
+            skills::skills_search(ctx, store, request, request_bytes, as_of_ms).await
         }
         op if OPERATIONS.contains(&op) => {
             Err(Error::Invalid("management_operation_not_wired".into()))
