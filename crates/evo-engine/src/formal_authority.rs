@@ -22529,7 +22529,15 @@ mod peer_identity_serving_uid_tests {
                 &candidate.id,
                 &candidate_val,
                 "stage",
-                fingerprint(&candidate).unwrap(),
+                FormalOperatorCommand::StageByReference {
+                    request: StageByReferenceRequest {
+                        schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                        candidate_id: candidate.id.clone(),
+                        bundle_digest: candidate.bundle_digest.clone(),
+                    },
+                }
+                .authentication_digest()
+                .unwrap(),
             )
             .await;
             let control_val = serde_json::to_value(&control).unwrap();
