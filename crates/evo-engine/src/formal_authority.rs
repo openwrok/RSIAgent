@@ -973,6 +973,7 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
                 | "rsia.trusted_resource_meter.v1"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
+                | DELIVERY_SURFACE_SCHEMA
                 | "rsia.run_application.v1"
                 | "rsia.run_application.v2"
                 | "rsia.run_application.v3"
@@ -1052,6 +1053,8 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.release_candidate.v2"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
+                | DELIVERY_SURFACE_SCHEMA
+                | DELIVERY_SURFACE_SELECTION_SCHEMA
                 | "rsia.run_application.v1"
                 | "rsia.run_application.v2"
                 | "rsia.run_application.v3"
@@ -1220,6 +1223,22 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
         "rsia.host_surface_record.v2" => {
             let record: crate::release_store::HostSurfaceRecordV2 = decode(body.clone())?;
             crate::release_store::validate_host_record_v2_source(&record)?;
+        }
+        DELIVERY_SURFACE_SCHEMA => {
+            let record: DeliverySurfaceRecordV1 = decode(body.clone())?;
+            if record.id != id {
+                return Err(Error::Conflict("delivery surface id alias".into()));
+            }
+            record.validate_self()?;
+        }
+        DELIVERY_SURFACE_SELECTION_SCHEMA => {
+            let selection: DeliverySurfaceSelectionV1 = decode(body.clone())?;
+            if selection.id != id {
+                return Err(Error::Conflict(
+                    "delivery surface selection id alias".into(),
+                ));
+            }
+            selection.validate_self()?;
         }
         "rsia.run_application.v1" => {
             let _: crate::release_store::RunApplicationSnapshot = decode(body.clone())?;
@@ -1394,7 +1413,9 @@ pub async fn read_typed_closure(
             | "rsia.persistent_release.v1"
             | "rsia.profile_pointer.v1"
             | "rsia.host_surface_record.v1"
-            | "rsia.host_surface_record.v2" => Some(Role::Admin),
+            | "rsia.host_surface_record.v2"
+            | DELIVERY_SURFACE_SCHEMA
+            | DELIVERY_SURFACE_SELECTION_SCHEMA => Some(Role::Admin),
             FORMAL_SCHEMA | CURRENT_FORMAL_SCHEMA | "rsia.independent_grade_capture.v1" => {
                 Some(Role::Evaluator)
             }
@@ -3853,7 +3874,7 @@ impl ApproveResponse {
             approval_presence: None,
             canary_presence: None,
             activate_presence: None,
-            delivery_environment_digest: None,
+            delivery_environment_digest: release.delivery_environment_digest,
             lineage_parent,
         }
     }
@@ -4861,6 +4882,363 @@ impl FinalizeResponse {
 
 pub const ENVIRONMENT_SIGNATURE_SCHEMA: &str = "rsia.environment_signature.v1";
 pub const ENVIRONMENT_SIGNATURE_ID_SCHEMA: &str = "rsia.environment_signature_id.v1";
+pub const DELIVERY_SURFACE_SCHEMA: &str = "rsia.delivery_surface.v1";
+pub const DELIVERY_SURFACE_SELECTION_SCHEMA: &str = "rsia.delivery_surface_selection.v1";
+
+/// Delivery surface record written by `rsia serve` and referenced by V3 frozen
+/// compiler profiles (`plan2:UV-42`, `plan2:H2-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliverySurfaceRecordV1 {
+    pub schema_version: String,
+    pub id: String,
+    pub namespace: String,
+    pub profile_id: String,
+    pub host_id: String,
+    pub host_surface_projection_digest: String,
+    pub model_id: String,
+    pub mandatory_context_digest: String,
+    pub tool_source: evo_core::contract::ToolSourceV1,
+    pub host_capabilities: HostCapabilities,
+    pub capability_level: evo_core::contract::CapabilityLevel,
+}
+
+/// Per-pointer current delivery surface selection (`delivery-current-<profile_id>`,
+/// `plan2:UV-42`, `plan2:H2-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliverySurfaceSelectionV1 {
+    pub id: String,
+    pub schema_version: String,
+    pub profile_id: String,
+    pub record_id: String,
+}
+
+impl DeliverySurfaceRecordV1 {
+    pub fn delivery_environment_digest(&self) -> Result<String> {
+        let mut value = serde_json::to_value(self).map_err(|_| Error::Internal)?;
+        value.as_object_mut().ok_or(Error::Internal)?.remove("id");
+        evo_core::canonical_fingerprint(&(DELIVERY_SURFACE_SCHEMA, value))
+    }
+
+    pub fn validate_self(&self) -> Result<()> {
+        if self.schema_version != DELIVERY_SURFACE_SCHEMA {
+            return Err(Error::Conflict("delivery surface schema mismatch".into()));
+        }
+        identifier(&self.id)?;
+        identifier(&self.namespace)?;
+        identifier(&self.profile_id)?;
+        identifier(&self.host_id)?;
+        digest(&self.host_surface_projection_digest)?;
+        digest(&self.mandatory_context_digest)?;
+        evo_core::text(&self.model_id, "model_id", 128)?;
+        self.tool_source.validate()?;
+        for cap in self
+            .host_capabilities
+            .available
+            .iter()
+            .chain(&self.host_capabilities.granted)
+        {
+            identifier(cap)?;
+        }
+        if !self
+            .host_capabilities
+            .granted
+            .is_subset(&self.host_capabilities.available)
+        {
+            return Err(Error::Conflict(
+                "delivery surface granted capabilities exceed available".into(),
+            ));
+        }
+        let expected_digest = self.delivery_environment_digest()?;
+        if self.id != format!("delivery-surface-{expected_digest}") {
+            return Err(Error::Conflict("delivery surface id mismatch".into()));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, expected_namespace: &str) -> Result<()> {
+        self.validate_self()?;
+        if self.namespace != expected_namespace {
+            return Err(Error::Conflict(
+                "delivery surface namespace mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl DeliverySurfaceSelectionV1 {
+    pub fn validate_self(&self) -> Result<()> {
+        if self.schema_version != DELIVERY_SURFACE_SELECTION_SCHEMA {
+            return Err(Error::Conflict(
+                "delivery surface selection schema mismatch".into(),
+            ));
+        }
+        identifier(&self.id)?;
+        identifier(&self.profile_id)?;
+        identifier(&self.record_id)?;
+        if self.id != format!("delivery-current-{}", self.profile_id) {
+            return Err(Error::Conflict(
+                "delivery surface selection id mismatch".into(),
+            ));
+        }
+        let Some(suffix) = self.record_id.strip_prefix("delivery-surface-") else {
+            return Err(Error::Conflict(
+                "delivery surface selection target id invalid".into(),
+            ));
+        };
+        digest(suffix)?;
+        Ok(())
+    }
+}
+
+async fn verify_freeze_profile_delivery_surface_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    host: &LoadedRegisteredFormalHost,
+    profile: &LoadedFrozenCompilerProfile,
+) -> std::result::Result<(), OperatorOutcome> {
+    let delivery_refs: Vec<&TypedContentRef> = profile
+        .dependencies
+        .iter()
+        .filter(|dep| dep.kind == "artifact" && dep.schema_version == DELIVERY_SURFACE_SCHEMA)
+        .collect();
+    // (a) Non-V3 host must not reference a delivery surface record; if none, skip (b)-(h).
+    if host.serving().is_none() {
+        if !delivery_refs.is_empty() {
+            return Err(OperatorOutcome::Coded(
+                FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                    DeliverySurfaceIncompatibleCause::HostNotV3,
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    // (b) V3 host with zero delivery surface references -> no_reference.
+    if delivery_refs.is_empty() {
+        return Err(OperatorOutcome::Coded(
+            FormalOperatorRefusal::DeliverySurfaceMissing(DeliverySurfaceMissingCause::NoReference),
+        ));
+    }
+    // (c) V3 host with two or more delivery surface references (including duplicates) -> multiple_references.
+    if delivery_refs.len() > 1 {
+        return Err(OperatorOutcome::Coded(
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::MultipleReferences,
+            ),
+        ));
+    }
+    let dep = delivery_refs[0];
+    // (d) Referenced record must exist in this namespace.
+    let raw_body = match s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &dep.id)
+        .await
+    {
+        Ok(Some(v)) => v.0,
+        Ok(None) => {
+            return Err(OperatorOutcome::Coded(
+                FormalOperatorRefusal::DeliverySurfaceMissing(
+                    DeliverySurfaceMissingCause::RecordAbsent,
+                ),
+            ));
+        }
+        Err(_) => {
+            return Err(OperatorOutcome::Coded(
+                FormalOperatorRefusal::DeliverySurfaceMissing(
+                    DeliverySurfaceMissingCause::RecordUnreadable,
+                ),
+            ));
+        }
+    };
+    // (e) Stored object must strictly parse as DeliverySurfaceRecordV1, recompute matching id,
+    //     belong to this namespace, match dep.content_digest, and carry an Admin content witness.
+    let record = match serde_json::from_value::<DeliverySurfaceRecordV1>(raw_body.clone()) {
+        Ok(r)
+            if r.id == dep.id
+                && r.validate(ctx.namespace()).is_ok()
+                && fingerprint(&raw_body).ok().as_deref() == Some(dep.content_digest.as_str()) =>
+        {
+            r
+        }
+        _ => {
+            return Err(OperatorOutcome::Coded(
+                FormalOperatorRefusal::DeliverySurfaceMissing(
+                    DeliverySurfaceMissingCause::RecordUnreadable,
+                ),
+            ));
+        }
+    };
+    if require_content_witness(s, ctx, "artifact", &dep.id, &raw_body, Role::Admin)
+        .await
+        .is_err()
+    {
+        return Err(OperatorOutcome::Coded(
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordUnreadable,
+            ),
+        ));
+    }
+    // (f) Record's profile_id must match the frozen profile's profile_id.
+    if record.profile_id != profile.profile_id {
+        return Err(OperatorOutcome::Coded(
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::ProfileIdDiffers,
+            ),
+        ));
+    }
+    // (g) Referenced record must be the current selection at delivery-current-<profile_id>.
+    let selection_id = format!("delivery-current-{}", profile.profile_id);
+    let selected_ok = match s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &selection_id)
+        .await
+    {
+        Ok(Some(sel_val)) => {
+            let sel_body = sel_val.0;
+            if require_content_witness(s, ctx, "artifact", &selection_id, &sel_body, Role::Admin)
+                .await
+                .is_err()
+            {
+                false
+            } else {
+                match serde_json::from_value::<DeliverySurfaceSelectionV1>(sel_body) {
+                    Ok(sel) => {
+                        sel.validate_self().is_ok()
+                            && sel.profile_id == profile.profile_id
+                            && sel.record_id == record.id
+                    }
+                    Err(_) => false,
+                }
+            }
+        }
+        _ => false,
+    };
+    if !selected_ok {
+        return Err(OperatorOutcome::Coded(
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+        ));
+    }
+    // (h) Record's host_capabilities must equal the frozen profile's capabilities.
+    if record.host_capabilities != profile.capabilities {
+        return Err(OperatorOutcome::Coded(
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::CapabilitiesDiffer,
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn extract_profile_delivery_surface_record_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    host: &LoadedRegisteredFormalHost,
+    profile: &LoadedFrozenCompilerProfile,
+) -> Result<Option<(DeliverySurfaceRecordV1, String)>> {
+    if host.serving().is_none() {
+        return Ok(None);
+    }
+    let refs: Vec<&TypedContentRef> = profile
+        .dependencies
+        .iter()
+        .filter(|dep| dep.kind == "artifact" && dep.schema_version == DELIVERY_SURFACE_SCHEMA)
+        .collect();
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    if refs.len() > 1 {
+        return Err(Error::Conflict("delivery_surface_incompatible".into()));
+    }
+    let dep = refs[0];
+    let body = s
+        .need::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &dep.id)
+        .await?
+        .0;
+    require_content_witness(s, ctx, "artifact", &dep.id, &body, Role::Admin).await?;
+    if fingerprint(&body)? != dep.content_digest {
+        return Err(Error::Conflict(
+            "delivery surface dependency digest mismatch".into(),
+        ));
+    }
+    let record: DeliverySurfaceRecordV1 = serde_json::from_value(body)
+        .map_err(|_| Error::Conflict("delivery surface invalid".into()))?;
+    if record.id != dep.id {
+        return Err(Error::Conflict("delivery surface id mismatch".into()));
+    }
+    record.validate(ctx.namespace())?;
+    if record.profile_id != profile.profile_id {
+        return Err(Error::Conflict("delivery_surface_not_current".into()));
+    }
+    let env_digest = record.delivery_environment_digest()?;
+    Ok(Some((record, env_digest)))
+}
+
+async fn load_current_delivery_surface_digest_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    profile_id: &str,
+) -> Result<Option<String>> {
+    identifier(profile_id)?;
+    let selection_id = format!("delivery-current-{profile_id}");
+    let Some(sel_val) = s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &selection_id)
+        .await?
+        .map(|v| v.0)
+    else {
+        return Ok(None);
+    };
+    require_content_witness(s, ctx, "artifact", &selection_id, &sel_val, Role::Admin).await?;
+    let selection: DeliverySurfaceSelectionV1 = serde_json::from_value(sel_val)
+        .map_err(|_| Error::Conflict("delivery surface selection invalid".into()))?;
+    selection.validate_self()?;
+    if selection.profile_id != profile_id {
+        return Err(Error::Conflict("delivery_surface_not_current".into()));
+    }
+    let Some(rec_val) = s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &selection.record_id)
+        .await?
+        .map(|v| v.0)
+    else {
+        return Ok(None);
+    };
+    require_content_witness(
+        s,
+        ctx,
+        "artifact",
+        &selection.record_id,
+        &rec_val,
+        Role::Admin,
+    )
+    .await?;
+    let record: DeliverySurfaceRecordV1 = serde_json::from_value(rec_val)
+        .map_err(|_| Error::Conflict("delivery surface record invalid".into()))?;
+    if record.id != selection.record_id {
+        return Err(Error::Conflict("delivery surface id mismatch".into()));
+    }
+    record.validate(ctx.namespace())?;
+    if record.profile_id != profile_id {
+        return Err(Error::Conflict("delivery_surface_not_current".into()));
+    }
+    Ok(Some(record.delivery_environment_digest()?))
+}
+
+async fn check_release_delivery_surface_current_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    release: &crate::release_store::PersistentRelease,
+) -> std::result::Result<(), OperatorOutcome> {
+    let Some(expected) = release.delivery_environment_digest.as_deref() else {
+        return Ok(());
+    };
+    match load_current_delivery_surface_digest_in_session(s, ctx, &release.profile_id).await {
+        Ok(Some(current)) if current == expected => Ok(()),
+        _ => Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+            FormalRefusalCode::DeliverySurfaceChanged,
+        ))),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -5225,6 +5603,58 @@ pub(crate) async fn write_formal_report_environment_signature_in_session(
         compute_tool_surface_digest(&serving_host.snapshot.tool_source.definitions)?;
     let (routing_policy_digest, routing_component_sha256, routing_model_digest) =
         collect_candidate_routing_fields_in_session(s, ctx, &candidate.id).await?;
+    let delivery_info =
+        extract_profile_delivery_surface_record_in_session(s, ctx, &host, &profile).await?;
+    let (
+        sig_host_class,
+        sig_ingress,
+        sig_host_surface_id,
+        sig_host_surface_digest,
+        sig_delivery_env_digest,
+    ) = if let Some((delivery_rec, delivery_digest)) = delivery_info {
+        let ingress = match delivery_rec.tool_source.domain.as_str() {
+            "http_protocol" => Some("http".to_owned()),
+            "mcp_protocol" => Some("mcp_bridge".to_owned()),
+            _ => None,
+        };
+        let mut hs_id = None;
+        let mut hs_digest = None;
+        if profile.profile_id.contains(':') {
+            for (dst_kind, dst_id) in s
+                .outgoing_edges_bounded(ctx, "artifact", &delivery_rec.id, 64)
+                .await?
+            {
+                if dst_kind == "artifact"
+                    && let Some(raw_hs) = s
+                        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &dst_id)
+                        .await?
+                        .map(|v| v.0)
+                    && raw_hs.get("schema_version").and_then(Value::as_str)
+                        == Some("rsia.host_surface_record.v2")
+                    && require_content_witness(s, ctx, "artifact", &dst_id, &raw_hs, Role::Admin)
+                        .await
+                        .is_ok()
+                    && let Ok(hs) =
+                        serde_json::from_value::<crate::release_store::HostSurfaceRecordV2>(raw_hs)
+                    && hs.id == dst_id
+                    && crate::release_store::validate_host_record_v2_source(&hs).is_ok()
+                {
+                    hs_id = Some(hs.id);
+                    hs_digest = Some(hs.manifest_digest);
+                    break;
+                }
+            }
+        }
+        (
+            Some(delivery_rec.host_id),
+            ingress,
+            hs_id,
+            hs_digest,
+            Some(delivery_digest),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
     let signature = EnvironmentSignatureV1 {
         schema_version: ENVIRONMENT_SIGNATURE_SCHEMA.into(),
         id: sig_id.clone(),
@@ -5234,10 +5664,10 @@ pub(crate) async fn write_formal_report_environment_signature_in_session(
             id: ticket.id.clone(),
             digest: report_digest.into(),
         },
-        host_class: None,
-        ingress: None,
-        host_surface_id: None,
-        host_surface_digest: None,
+        host_class: sig_host_class,
+        ingress: sig_ingress,
+        host_surface_id: sig_host_surface_id,
+        host_surface_digest: sig_host_surface_digest,
         harness: EnvironmentSignatureHarnessV1 {
             name: host.host_id.clone(),
             version: host.host_version.clone(),
@@ -5255,7 +5685,7 @@ pub(crate) async fn write_formal_report_environment_signature_in_session(
         execution_profile_sha256: "unknown".into(),
         grader_isolation: Some("distinct_uid".into()),
         evaluation_environment_digest: profile.environment_digest.clone(),
-        delivery_environment_digest: None,
+        delivery_environment_digest: sig_delivery_env_digest,
     };
     put_environment_signature_in_session(s, ctx, &signature).await?;
     Ok(sig_id)
@@ -6627,8 +7057,14 @@ impl PrincipalAuthorityService {
             return OperatorOutcome::Complete(Value::Null);
         }
 
-        // Step (3): delivery-surface correspondence seam (plan2:UV-42) followed by
-        // generic dependency verification; runs strictly before step (4).
+        // Step (3): delivery-surface correspondence (plan2:UV-42) strictly before
+        // generic dependency verification and step (4) version check.
+        if let Err(refusal) =
+            verify_freeze_profile_delivery_surface_in_session(&mut s, ctx, &host, &loaded_profile)
+                .await
+        {
+            return refusal;
+        }
         if let Err(err) = verify_refs(&mut s, ctx, &loaded_profile.dependencies).await {
             return OperatorOutcome::Error(err);
         }
@@ -7446,7 +7882,7 @@ impl PrincipalAuthorityService {
         ctx: &Context,
         candidate_id: String,
         report_id: String,
-        expectations: crate::release_store::ApprovalExpectations,
+        mut expectations: crate::release_store::ApprovalExpectations,
     ) -> OperatorOutcome {
         {
             let mut s = match store.session().await {
@@ -7503,6 +7939,41 @@ impl PrincipalAuthorityService {
                 .await
                 {
                     return refusal;
+                }
+                if let Some(pinned_id) = pinned.as_deref()
+                    && let Ok(pinned_profile) = attested_read::<LoadedFrozenCompilerProfile>(
+                        &mut s,
+                        ctx,
+                        "artifact",
+                        pinned_id,
+                        Role::Admin,
+                    )
+                    .await
+                    && let Ok(pinned_host) = attested_read::<LoadedRegisteredFormalHost>(
+                        &mut s,
+                        ctx,
+                        "artifact",
+                        &pinned_profile.host_registration_id,
+                        Role::Admin,
+                    )
+                    .await
+                {
+                    match extract_profile_delivery_surface_record_in_session(
+                        &mut s,
+                        ctx,
+                        &pinned_host,
+                        &pinned_profile,
+                    )
+                    .await
+                    {
+                        Ok(Some((_, delivery_digest))) => {
+                            expectations.delivery_environment_digest = Some(delivery_digest);
+                        }
+                        Ok(None) => {
+                            expectations.delivery_environment_digest = None;
+                        }
+                        Err(err) => return OperatorOutcome::Error(err),
+                    }
                 }
             }
         }
@@ -7582,6 +8053,7 @@ impl PrincipalAuthorityService {
                 pinned.as_deref(),
             )
             .await?;
+            check_release_delivery_surface_current_in_session(&mut s, ctx, &release).await?;
         }
         Ok(())
     }
@@ -7727,6 +8199,15 @@ impl PrincipalAuthorityService {
                         }
                     }
                 }
+            }
+            if let Ok(Some(target)) = s
+                .get::<crate::release_store::PersistentRelease>(ctx, "release", &target_release_id)
+                .await
+                && target.profile_id == profile_id
+                && let Err(refusal) =
+                    check_release_delivery_surface_current_in_session(&mut s, ctx, &target).await
+            {
+                return refusal;
             }
         }
         OperatorOutcome::from(
@@ -34586,6 +35067,15 @@ mod registration_version_chain_freeze_tests {
 
         seed_v3_host_and_prov(&store, &host_a, &set_a, &loaded_a, &prov_a).await;
         seed_v3_host_and_prov(&store, &host_b, &set_b, &loaded_b, &prov_b).await;
+        let (_, _, ds_chain_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            "prof-chain-1",
+            "delivery-host-chain",
+            &host_a.capabilities,
+            "chain-1",
+        )
+        .await;
 
         let service_a = PrincipalAuthorityService::new(loaded_a.clone(), set_a.clone()).unwrap();
         let service_b = PrincipalAuthorityService::new(loaded_b.clone(), set_b.clone()).unwrap();
@@ -34709,7 +35199,7 @@ mod registration_version_chain_freeze_tests {
                 2,
                 &host_a,
                 &prov_a,
-                vec![],
+                vec![ds_chain_dep.clone()],
             );
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": admin_secret,
@@ -34743,7 +35233,7 @@ mod registration_version_chain_freeze_tests {
             1,
             &host_a,
             &prov_a,
-            vec![],
+            vec![ds_chain_dep.clone()],
         );
         {
             let env_bytes = serde_json::to_vec(&json!({
@@ -34834,7 +35324,7 @@ mod registration_version_chain_freeze_tests {
                 9,
                 &host_b,
                 &prov_b,
-                vec![bad_dep],
+                vec![ds_chain_dep.clone(), bad_dep],
             );
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": admin_secret,
@@ -34849,8 +35339,14 @@ mod registration_version_chain_freeze_tests {
 
         // 7) Version conflict (reusing v1 with different content on same or new host, or skipping to v3) -> profile_version_not_next!
         {
-            let mut same_host_dup =
-                make_profile_v2("dup-same-host", "prof-chain-1", 1, &host_a, &prov_a, vec![]);
+            let mut same_host_dup = make_profile_v2(
+                "dup-same-host",
+                "prof-chain-1",
+                1,
+                &host_a,
+                &prov_a,
+                vec![ds_chain_dep.clone()],
+            );
             same_host_dup.purpose = Purpose::Generation;
             same_host_dup.id = same_host_dup.recompute_id().unwrap();
             let env_bytes = serde_json::to_vec(&json!({
@@ -34874,7 +35370,14 @@ mod registration_version_chain_freeze_tests {
             );
         }
         for (pid, ver) in [("prof-chain-1-dupv1", 1), ("prof-chain-1-skip3", 3)] {
-            let bad_ver = make_profile_v2(pid, "prof-chain-1", ver, &host_b, &prov_b, vec![]);
+            let bad_ver = make_profile_v2(
+                pid,
+                "prof-chain-1",
+                ver,
+                &host_b,
+                &prov_b,
+                vec![ds_chain_dep.clone()],
+            );
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": admin_secret,
                 "command": FormalOperatorCommand::FreezeProfileComplete { profile: Box::new(bad_ver) },
@@ -34903,7 +35406,7 @@ mod registration_version_chain_freeze_tests {
             2,
             &host_b,
             &prov_b,
-            vec![],
+            vec![ds_chain_dep.clone()],
         );
         {
             let env_bytes = serde_json::to_vec(&json!({
@@ -35314,6 +35817,15 @@ mod registration_version_chain_freeze_tests {
             })
             .unwrap();
         seed_v3_host_and_prov(&store, &host_c, &set_c, &loaded_c, &prov_c).await;
+        let (_, _, ds_upgrade_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            legacy_profile_id,
+            "delivery-host-upgrade",
+            &host_c.capabilities,
+            "upgrade-1",
+        )
+        .await;
         let service_c = PrincipalAuthorityService::new(loaded_c.clone(), set_c.clone()).unwrap();
 
         let prof_v4 = make_profile_v2(
@@ -35322,7 +35834,7 @@ mod registration_version_chain_freeze_tests {
             4,
             &host_c,
             &prov_c,
-            vec![],
+            vec![ds_upgrade_dep.clone()],
         );
         {
             let env_bytes = serde_json::to_vec(&json!({
@@ -35444,7 +35956,7 @@ mod registration_version_chain_freeze_tests {
                 5,
                 &host_c,
                 &prov_c,
-                vec![],
+                vec![ds_upgrade_dep.clone()],
             );
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": admin_secret,
@@ -35528,7 +36040,7 @@ mod registration_version_chain_freeze_tests {
                 5,
                 &host_c,
                 &prov_c,
-                vec![],
+                vec![ds_upgrade_dep.clone()],
             );
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": admin_secret,
@@ -35949,10 +36461,25 @@ mod registration_version_chain_freeze_tests {
                 })
                 .unwrap();
             seed_v3_host_and_prov(&store, &host_d, &set_d, &loaded_d, &prov_d).await;
+            let (_, _, ds_cap_dep) = seed_test_delivery_surface(
+                &store,
+                &admin_ctx,
+                backfill_cap_pid,
+                "delivery-host-cap",
+                &host_d.capabilities,
+                "cap-1",
+            )
+            .await;
             let service_d =
                 PrincipalAuthorityService::new(loaded_d.clone(), set_d.clone()).unwrap();
-            let prof_d_v2 =
-                make_profile_v2("prof-d-v2", backfill_cap_pid, 2, &host_d, &prov_d, vec![]);
+            let prof_d_v2 = make_profile_v2(
+                "prof-d-v2",
+                backfill_cap_pid,
+                2,
+                &host_d,
+                &prov_d,
+                vec![ds_cap_dep],
+            );
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": admin_secret,
                 "command": FormalOperatorCommand::FreezeProfileComplete { profile: Box::new(prof_d_v2) },
@@ -36006,7 +36533,7 @@ mod registration_version_chain_freeze_tests {
                 3,
                 &host_b,
                 &prov_b,
-                vec![],
+                vec![ds_chain_dep.clone()],
             );
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": admin_secret,
@@ -36535,6 +37062,15 @@ mod registration_version_new_facts_rollback_read_tests {
 
         seed_v3_env(&store, &host_a, &set_a, &loaded_a, &prov_a, &meter_a).await;
         seed_v3_env(&store, &host_b, &set_b, &loaded_b, &prov_b, &meter_b).await;
+        let (_, _, ds_nf_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-nf",
+            &host_a.capabilities,
+            "nf-1",
+        )
+        .await;
 
         let service_a = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded_a.clone(), set_a.clone()).unwrap(),
@@ -36564,7 +37100,7 @@ mod registration_version_new_facts_rollback_read_tests {
                     .unwrap(),
                 baseline_skill: SkillSnapshot::empty(),
                 baseline_strategy: Strategy::default(),
-                dependencies: vec![],
+                dependencies: vec![ds_nf_dep.clone()],
                 purpose: Purpose::Development,
                 application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
                 authorized_by: set_a.administrator.actor.clone(),
@@ -39337,6 +39873,15 @@ mod stage_by_reference_approve_pricing_tests {
             s.commit().await.unwrap();
         }
 
+        let (_, _, ds_sbr_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-sbr",
+            &host.capabilities,
+            "sbr-1",
+        )
+        .await;
         let service = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
         );
@@ -39358,7 +39903,7 @@ mod stage_by_reference_approve_pricing_tests {
                 .unwrap(),
             baseline_skill: SkillSnapshot::empty(),
             baseline_strategy: Strategy::default(),
-            dependencies: vec![],
+            dependencies: vec![ds_sbr_dep],
             purpose: Purpose::Development,
             application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
             authorized_by: set.administrator.actor.clone(),
@@ -42039,6 +42584,15 @@ mod prepare_execution_preflight_tests {
             )
         })
         .await;
+        let (_, _, ds_pe_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-pe",
+            &host.capabilities,
+            "pe-1",
+        )
+        .await;
         let service = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
         );
@@ -42062,7 +42616,7 @@ mod prepare_execution_preflight_tests {
                 .unwrap(),
             baseline_skill,
             baseline_strategy: Strategy::default(),
-            dependencies: vec![],
+            dependencies: vec![ds_pe_dep],
             purpose: Purpose::Development,
             application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
             authorized_by: set.administrator.actor.clone(),
@@ -43851,6 +44405,15 @@ mod prepare_execution_preflight_tests {
                 )
             })
             .await;
+            seed_test_delivery_surface(
+                &v1_prov_store,
+                &admin_ctx,
+                profile_id,
+                "delivery-host-pe",
+                &host.capabilities,
+                "pe-1",
+            )
+            .await;
             let v1_prov = RegisteredExternalProvider {
                 id: "prov-pe-v1-legacy".into(),
                 schema_version: PROVIDER_SCHEMA.into(),
@@ -44067,6 +44630,15 @@ mod prepare_execution_preflight_tests {
                     &cwd_str,
                 )
             })
+            .await;
+            seed_test_delivery_surface(
+                &pricing_store,
+                &admin_ctx,
+                profile_id,
+                "delivery-host-pe",
+                &host.capabilities,
+                "pe-1",
+            )
             .await;
             let mut prof_p = prof.clone();
             prof_p.baseline_skill = SkillSnapshot::empty();
@@ -44851,6 +45423,15 @@ mod prepare_execution_reserve_dispatch_tests {
             )
         })
         .await;
+        let (_, _, ds_ped_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-ped",
+            &host.capabilities,
+            "ped-1",
+        )
+        .await;
         let service = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
         );
@@ -44874,7 +45455,7 @@ mod prepare_execution_reserve_dispatch_tests {
                 .unwrap(),
             baseline_skill,
             baseline_strategy: Strategy::default(),
-            dependencies: vec![],
+            dependencies: vec![ds_ped_dep],
             purpose: Purpose::Development,
             application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
             authorized_by: set.administrator.actor.clone(),
@@ -46203,6 +46784,15 @@ mod commit_execution_tests {
             )
         })
         .await;
+        let (_, _, ds_ce_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-ce",
+            &host.capabilities,
+            "ce-1",
+        )
+        .await;
         let service = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
         );
@@ -46224,7 +46814,7 @@ mod commit_execution_tests {
                 .unwrap(),
             baseline_skill: SkillSnapshot::empty(),
             baseline_strategy: Strategy::default(),
-            dependencies: vec![],
+            dependencies: vec![ds_ce_dep],
             purpose: Purpose::Development,
             application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
             authorized_by: set.administrator.actor.clone(),
@@ -47275,6 +47865,15 @@ mod commit_execution_tests {
                     &cwd_str,
                 )
             })
+            .await;
+            seed_test_delivery_surface(
+                &mm_store,
+                &admin_ctx,
+                profile_id,
+                "delivery-host-ce",
+                &host.capabilities,
+                "ce-1",
+            )
             .await;
             for cmd in [
                 FormalOperatorCommand::FreezeProfileComplete {
@@ -48766,6 +49365,15 @@ mod prepare_commit_grade_tests {
             )
         })
         .await;
+        let (_, _, ds_pcg_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-pcg",
+            &host.capabilities,
+            "pcg-1",
+        )
+        .await;
         let service = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
         );
@@ -48787,7 +49395,7 @@ mod prepare_commit_grade_tests {
                 .unwrap(),
             baseline_skill: SkillSnapshot::empty(),
             baseline_strategy: Strategy::default(),
-            dependencies: vec![],
+            dependencies: vec![ds_pcg_dep],
             purpose: Purpose::Development,
             application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
             authorized_by: set.administrator.actor.clone(),
@@ -50702,6 +51310,15 @@ mod seal_budget_tests {
             )
         })
         .await;
+        let (_, _, ds_sb_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-sb",
+            &host.capabilities,
+            "sb-1",
+        )
+        .await;
         let service = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
         );
@@ -50723,7 +51340,7 @@ mod seal_budget_tests {
                 .unwrap(),
             baseline_skill: SkillSnapshot::empty(),
             baseline_strategy: Strategy::default(),
-            dependencies: vec![],
+            dependencies: vec![ds_sb_dep],
             purpose: Purpose::Development,
             application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
             authorized_by: set.administrator.actor.clone(),
@@ -52800,6 +53417,15 @@ mod capture_record_cost_tests {
             )
         })
         .await;
+        let (_, _, ds_crc_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-crc",
+            &host.capabilities,
+            "crc-1",
+        )
+        .await;
         let service = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
         );
@@ -52821,7 +53447,7 @@ mod capture_record_cost_tests {
                 .unwrap(),
             baseline_skill: SkillSnapshot::empty(),
             baseline_strategy: Strategy::default(),
-            dependencies: vec![],
+            dependencies: vec![ds_crc_dep],
             purpose: Purpose::Development,
             application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
             authorized_by: set.administrator.actor.clone(),
@@ -54593,6 +55219,15 @@ mod finalize_environment_signature_tests {
             )
         })
         .await;
+        let (ds_fin_rec, ds_fin_digest, ds_fin_dep) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "delivery-host-fin",
+            &host.capabilities,
+            "fin-1",
+        )
+        .await;
         let service = std::sync::Arc::new(
             PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
         );
@@ -54614,7 +55249,7 @@ mod finalize_environment_signature_tests {
                 .unwrap(),
             baseline_skill: SkillSnapshot::empty(),
             baseline_strategy: Strategy::default(),
-            dependencies: vec![],
+            dependencies: vec![ds_fin_dep],
             purpose: Purpose::Development,
             application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
             authorized_by: set.administrator.actor.clone(),
@@ -55153,8 +55788,11 @@ mod finalize_environment_signature_tests {
         assert_eq!(stored_sig.subject.kind, "formal_report");
         assert_eq!(stored_sig.subject.id, ticket_1.id);
         assert_eq!(stored_sig.subject.digest, fin_resp.report_digest);
-        assert_eq!(stored_sig.host_class, None);
-        assert_eq!(stored_sig.ingress, None);
+        assert_eq!(
+            stored_sig.host_class.as_deref(),
+            Some(ds_fin_rec.host_id.as_str())
+        );
+        assert_eq!(stored_sig.ingress.as_deref(), Some("http"));
         assert_eq!(stored_sig.host_surface_id, None);
         assert_eq!(stored_sig.host_surface_digest, None);
         assert_eq!(stored_sig.harness.name, host.host_id);
@@ -55175,7 +55813,10 @@ mod finalize_environment_signature_tests {
             stored_sig.evaluation_environment_digest,
             prof.environment_digest
         );
-        assert_eq!(stored_sig.delivery_environment_digest, None);
+        assert_eq!(
+            stored_sig.delivery_environment_digest.as_deref(),
+            Some(ds_fin_digest.as_str())
+        );
 
         // One signature per formal report: identical write is no-op, differing content conflicts.
         let audit_after_finalize = store.verify_audit(&admin_ctx).await.unwrap();
@@ -55686,6 +56327,2230 @@ mod finalize_environment_signature_tests {
             before_v2
         );
         v2_store.close().await;
+
+        store.close().await;
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+fn test_delivery_tool_source_http() -> evo_core::contract::ToolSourceV1 {
+    evo_core::contract::ToolSourceV1 {
+        schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+        domain: "http_protocol".into(),
+        producer_id: "evo-http.typed_routes".into(),
+        producer_version: "rsia.http_typed_routes.v1".into(),
+        definitions: evo_core::contract::MODEL_TOOLS
+            .into_iter()
+            .zip([
+                "/v1/tools/prepare",
+                "/v1/tools/feedback",
+                "/v1/tools/propose",
+                "/v1/tools/inspect",
+            ])
+            .map(|(name, path)| {
+                serde_json::json!({
+                    "name": name,
+                    "path": path,
+                    "method": "POST",
+                    "input_schema": {"type": "object"}
+                })
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+fn test_delivery_tool_source_mcp() -> evo_core::contract::ToolSourceV1 {
+    evo_core::contract::ToolSourceV1 {
+        schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+        domain: "mcp_protocol".into(),
+        producer_id: "rmcp.ToolRouter.list_all".into(),
+        producer_version: "rmcp-3.3.0".into(),
+        definitions: serde_json::from_str(include_str!(
+            "../tests/fixtures/ag168-actual-mcp-descriptors.json"
+        ))
+        .unwrap(),
+    }
+}
+
+#[cfg(test)]
+async fn seed_test_delivery_surface_with_source(
+    store: &Store,
+    admin_ctx: &Context,
+    profile_id: &str,
+    host_id: &str,
+    capabilities: &HostCapabilities,
+    tool_source: evo_core::contract::ToolSourceV1,
+    tag: &str,
+) -> (DeliverySurfaceRecordV1, String, TypedContentRef) {
+    let mut record = DeliverySurfaceRecordV1 {
+        schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+        id: String::new(),
+        namespace: admin_ctx.namespace().into(),
+        profile_id: profile_id.into(),
+        host_id: host_id.into(),
+        host_surface_projection_digest: evo_core::hash(format!("ds-proj-{tag}").as_bytes()),
+        model_id: format!("delivery-model-{tag}"),
+        mandatory_context_digest: evo_core::hash(format!("ds-ctx-{tag}").as_bytes()),
+        tool_source,
+        host_capabilities: capabilities.clone(),
+        capability_level: evo_core::contract::CapabilityLevel::ToolOnly,
+    };
+    let delivery_digest = record.delivery_environment_digest().unwrap();
+    record.id = format!("delivery-surface-{delivery_digest}");
+    record.validate(admin_ctx.namespace()).unwrap();
+    let selection = DeliverySurfaceSelectionV1 {
+        id: format!("delivery-current-{profile_id}"),
+        schema_version: DELIVERY_SURFACE_SELECTION_SCHEMA.into(),
+        profile_id: profile_id.into(),
+        record_id: record.id.clone(),
+    };
+    selection.validate_self().unwrap();
+    let mut s = store.session().await.unwrap();
+    s.put(
+        admin_ctx,
+        "artifact",
+        &record.id,
+        admin_ctx.actor(),
+        &record,
+    )
+    .await
+    .unwrap();
+    attest_content(&mut s, admin_ctx, "artifact", &record.id, &record)
+        .await
+        .unwrap();
+    s.put(
+        admin_ctx,
+        "artifact",
+        &selection.id,
+        admin_ctx.actor(),
+        &selection,
+    )
+    .await
+    .unwrap();
+    s.put_edge(admin_ctx, "artifact", &selection.id, "artifact", &record.id)
+        .await
+        .unwrap();
+    attest_content(&mut s, admin_ctx, "artifact", &selection.id, &selection)
+        .await
+        .unwrap();
+    s.commit().await.unwrap();
+    let dep = TypedContentRef {
+        kind: "artifact".into(),
+        id: record.id.clone(),
+        schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+        content_digest: content_digest(&record).unwrap(),
+    };
+    (record, delivery_digest, dep)
+}
+
+#[cfg(test)]
+async fn seed_test_delivery_surface(
+    store: &Store,
+    admin_ctx: &Context,
+    profile_id: &str,
+    host_id: &str,
+    capabilities: &HostCapabilities,
+    tag: &str,
+) -> (DeliverySurfaceRecordV1, String, TypedContentRef) {
+    seed_test_delivery_surface_with_source(
+        store,
+        admin_ctx,
+        profile_id,
+        host_id,
+        capabilities,
+        test_delivery_tool_source_http(),
+        tag,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod delivery_surface_correspondence_tests {
+    use super::*;
+    use crate::formal_authority::formal_socket_transport_status_tests::{
+        decode_framed_wire, exchange_frame,
+    };
+    use crate::formal_authority::prepare_execution_preflight_tests::{
+        authorize_root_and_plan, make_control, register_holdout_and_issue_ticket, seed_source_run,
+        seed_v3_host_store,
+    };
+    use crate::formal_authority::serving_witness_observation_tests::valid_v2_host_and_set;
+    use crate::streaming_evaluator::ExecutionSide;
+    use evo_core::contract::PatchOp;
+    use evo_core::contract::{
+        HostSurfaceClassificationV2, HostSurfaceRegistrationV2, ReviewedHostSourceEnvelopeV1,
+        SurfaceCoverage,
+    };
+    use serde_json::json;
+
+    async fn send_freeze(
+        svc: &PrincipalAuthorityService,
+        st: &Store,
+        peer: crate::executor::ObservedPeerIdentity,
+        cred: &str,
+        cmd: FormalOperatorCommand,
+    ) -> (Result<Value>, Vec<u8>) {
+        let bytes = serde_json::to_vec(&json!({
+            "credential": cred,
+            "command": cmd,
+        }))
+        .unwrap();
+        exchange_frame(svc, st, peer, &bytes).await
+    }
+
+    fn assert_coded_refusal_wire_and_client(
+        raw: &[u8],
+        expected_code: &str,
+        expected_cause: Option<&str>,
+    ) {
+        let wire = decode_framed_wire(raw);
+        let expected_wire = match expected_cause {
+            Some(cause) => json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": expected_code,
+                    "details": {"cause": cause}
+                }
+            }),
+            None => json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": expected_code
+                }
+            }),
+        };
+        assert_eq!(wire, expected_wire);
+        let frame_body = &raw[4..];
+        let decoded = decode_formal_operator_response_typed(frame_body).unwrap_err();
+        let DecodedOperatorError::Coded(refusal) = decoded else {
+            panic!("expected Coded refusal, got {decoded:?}");
+        };
+        let expected_client = match expected_cause {
+            Some(cause) => json!({
+                "status": "refused",
+                "reason": "conflict",
+                "details": {"error_code": expected_code, "cause": cause}
+            }),
+            None => json!({
+                "status": "refused",
+                "reason": "conflict",
+                "details": {"error_code": expected_code}
+            }),
+        };
+        assert_eq!(refusal.to_client_refusal(), expected_client);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_v2_host_and_prov(
+        store: &Store,
+        admin_ctx: &Context,
+        grader_ctx: &Context,
+        v2_host: &RegisteredFormalHostV2,
+        v2_loaded: &LoadedRegisteredFormalHost,
+        v2_set: &RegisteredPrincipalSet,
+        v2_prov: &RegisteredExternalProviderV3,
+        self_uid: u32,
+        exe_digest: &str,
+        cwd_str: &str,
+    ) {
+        let obs = PrincipalSetObservation {
+            id: v2_set.id.clone(),
+            schema_version: "rsia.formal_principal_set_observation.v1".into(),
+            namespace: v2_host.namespace.clone(),
+            host_digest: fingerprint(v2_loaded).unwrap(),
+            principals: v2_set.clone(),
+            grader_pid: std::process::id(),
+            grader_uid: self_uid,
+            grader_executable_digest: exe_digest.into(),
+            grader_workspace: cwd_str.into(),
+        };
+        let mut s = store.session().await.unwrap();
+        immutable(&mut s, admin_ctx, "artifact", &v2_loaded.id, v2_loaded)
+            .await
+            .unwrap();
+        write_content_witness(&mut s, admin_ctx, "artifact", &v2_loaded.id, v2_loaded)
+            .await
+            .unwrap();
+        immutable(&mut s, admin_ctx, "artifact", &obs.id, &obs)
+            .await
+            .unwrap();
+        write_content_witness(&mut s, admin_ctx, "artifact", &obs.id, &obs)
+            .await
+            .unwrap();
+        write_content_witness(&mut s, grader_ctx, "artifact", &obs.id, &obs)
+            .await
+            .unwrap();
+        immutable(&mut s, admin_ctx, "artifact", &v2_prov.id, v2_prov)
+            .await
+            .unwrap();
+        write_content_witness(&mut s, admin_ctx, "artifact", &v2_prov.id, v2_prov)
+            .await
+            .unwrap();
+        for (subj_id, subj_dig, op, req_d) in [
+            (
+                v2_loaded.id.clone(),
+                content_digest(v2_loaded).unwrap(),
+                "bootstrap",
+                FormalOperatorCommand::Bootstrap
+                    .authentication_digest()
+                    .unwrap(),
+            ),
+            (
+                v2_prov.id.clone(),
+                content_digest(v2_prov).unwrap(),
+                "register_provider",
+                provider_v3_command_digest(v2_prov).unwrap(),
+            ),
+        ] {
+            let act = PrincipalAction {
+                id: principal_action_id("artifact", &subj_id, Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v2_host.namespace.clone(),
+                host_registration_id: v2_loaded.id.clone(),
+                host_digest: fingerprint(v2_loaded).unwrap(),
+                principal_set_digest: v2_set.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v2_set.administrator.actor.clone(),
+                uid: v2_set.administrator.uid,
+                principal: v2_set.administrator.principal.clone(),
+                credential_digest: v2_set.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: subj_id.clone(),
+                subject_content_digest: subj_dig,
+                operation: op.into(),
+                authenticated_request_digest: req_d,
+                peer_uid: v2_set.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(95100),
+                authority_pid: std::process::id(),
+                authority_uid: self_uid,
+                authority_executable_digest: exe_digest.into(),
+            };
+            immutable(&mut s, grader_ctx, "artifact", &act.id, &act)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, grader_ctx, "artifact", &act.id, &act)
+                .await
+                .unwrap();
+        }
+        s.commit().await.unwrap();
+    }
+
+    /// Covers all eight `FreezeProfile` delivery-surface causes `(a)-(h)`, both
+    /// ordering cases (before `profile_version_not_next` and before generic
+    /// dependency verification), positive V3 freeze with differing execution vs
+    /// delivery fields, exact replay after selection changes, legacy V1 profile
+    /// refusal + continued readability, and positive V2 freeze without delivery
+    /// reference (`plan2:UV-42`, `plan2:H2-12`).
+    #[tokio::test]
+    async fn delivery_surface_freeze_profile_eight_causes_order_replay_and_legacy_v1() {
+        const CHILD: &str = "RSIA_DS_FREEZE_CHILD";
+        const SERVING_KEY: &str = "RSIA_DS_FREEZE_SERVING_KEY";
+        const SERVING_SECRET: &str = "ds-freeze-serving-secret-32-bytes!!";
+        const V2_GRADER_KEY: &str = "RSIA_DS_FREEZE_V2_GRADER_KEY";
+        const V2_GRADER_SECRET: &str = "ds-freeze-v2-grader-secret-32bytes!";
+        const ADMIN_SECRET: &str = "ds-freeze-admin-secret-32-bytes-01!";
+        const DONE: &str = "DS_FREEZE_SUITE_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::delivery_surface_correspondence_tests::delivery_surface_freeze_profile_eight_causes_order_replay_and_legacy_v1",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .env(V2_GRADER_KEY, V2_GRADER_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let self_uid = std::fs::metadata(&cwd).unwrap().uid();
+        let self_obs = observe_current_formal_client_self().unwrap();
+        let exe_digest = self_obs.code_digest;
+        let cwd_str = self_obs.workspace;
+        let mut other = (33_001_u32..).filter(|u| *u != self_uid);
+        let (host_uid, grader_uid, admin_uid) = (
+            other.next().unwrap(),
+            other.next().unwrap(),
+            other.next().unwrap(),
+        );
+        let profile_id = "prof-ds-freeze";
+
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: host_uid,
+                actor: "ds-host".into(),
+                principal: hash(b"ds-host-prov-key"),
+                credential_digest: hash(b"ds-host-sock-secret-32-bytes-0001"),
+            },
+            grader: RegisteredPrincipal {
+                uid: grader_uid,
+                actor: "ds-grader".into(),
+                principal: hash(b"ds-grader-principal"),
+                credential_digest: hash(b"ds-grader-sock-secret-32-bytes-01"),
+            },
+            administrator: RegisteredPrincipal {
+                uid: admin_uid,
+                actor: "ds-admin".into(),
+                principal: hash(b"ds-admin-principal"),
+                credential_digest: hash(ADMIN_SECRET.as_bytes()),
+            },
+            worker: RegisteredPrincipal {
+                uid: self_uid,
+                actor: "ds-worker".into(),
+                principal: hash(b"ds-worker-principal"),
+                credential_digest: hash(b"ds-worker-sock-secret-32-bytes-01"),
+            },
+        };
+        let caps = HostCapabilities {
+            available: ["fs_read".into()].into(),
+            granted: ["fs_read".into()].into(),
+        };
+        let snapshot = evo_core::contract::SystemSnapshotV3 {
+            schema_version: evo_core::contract::SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+            profile_id: profile_id.into(),
+            host_id: "formal-exec-host".into(),
+            host_version: "3.0.0".into(),
+            model_id: "eval-model-v3".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(b"eval-only-mandatory-context"),
+            tool_source: evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+        };
+        let mut host = RegisteredFormalHostV3 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V3.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"ds-host-bin"),
+            grader_code_digest: hash(b"ds-grader-bin"),
+            host_uid,
+            grader_uid,
+            administrator_uid: admin_uid,
+            host_workspace: "/tmp/ds-host-ws".into(),
+            grader_workspace: "/tmp/ds-grader-ws".into(),
+            grader_credential_environment_key: "RSIA_DS_UNUSED_GRADER".into(),
+            host_principal: set.host.principal.clone(),
+            grader_principal: set.grader.principal.clone(),
+            administrator_principal: set.administrator.principal.clone(),
+            worker_principal: set.worker.principal.clone(),
+            credential_binding_digest: set.credential_binding_digest_v2().unwrap(),
+            isolated_workspace_digest: hash(b"ds-host-ws-d"),
+            grader_workspace_digest: hash(b"ds-grader-ws-d"),
+            snapshot: snapshot.clone(),
+            capabilities: caps.clone(),
+            host_surface_digest: hash(b"ds-surface"),
+            adapter_digest: hash(b"ds-adapter"),
+            authorized_by: set.administrator.actor.clone(),
+            serving_principal: ServingPrincipal {
+                uid: self_uid,
+                actor: "ds-serving".into(),
+                code_digest: exe_digest.clone(),
+                workspace: cwd_str.clone(),
+                principal: hash(SERVING_SECRET.as_bytes()),
+                credential_environment_key: SERVING_KEY.into(),
+            },
+        };
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+        let loaded: LoadedRegisteredFormalHost = host.clone().into();
+        let prov = RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+            id: "ds-prov-v3".into(),
+            schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://provider.ds.invalid/v1/chat/completions".into(),
+            provider_model: "eval-model-v3".into(),
+            model_digest: hash(b"unused"),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+            credential_environment_key: "RSIA_DS_UNUSED_PROV".into(),
+            credential_principal: host.host_principal.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1_000,
+            output_micros_per_million_tokens: 2_000,
+            max_output_tokens: 128,
+            authorized_by: set.administrator.actor.clone(),
+            service_category: ExternalServiceCategory::Model,
+            protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+            sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            )
+            .unwrap(),
+            request_timeout_seconds: 30,
+        })
+        .unwrap();
+
+        let store = Store::open(&cwd.join("ds-freeze.sqlite3")).await.unwrap();
+        let admin_ctx = Context::new("n", &set.administrator.actor, Role::Admin).unwrap();
+        crate::boxed(|| {
+            seed_v3_host_store(
+                &store,
+                &admin_ctx,
+                &host,
+                &loaded,
+                &set,
+                Some(&prov),
+                None,
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+            )
+        })
+        .await;
+        let service = std::sync::Arc::new(
+            PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
+        );
+        let admin_peer =
+            crate::executor::ObservedPeerIdentity::for_test(admin_uid, 100, Some(95001));
+
+        let make_v3_prof = |version: u64, deps: Vec<TypedContentRef>| {
+            let mut p = FrozenCompilerProfileV2 {
+                id: String::new(),
+                schema_version: PROFILE_SCHEMA_V2.into(),
+                namespace: "n".into(),
+                profile_id: profile_id.into(),
+                version,
+                host_registration_id: host.id.clone(),
+                provider_registration_id: prov.id.clone(),
+                resource_instrumentation_id: None,
+                system_snapshot: snapshot.clone(),
+                capabilities: caps.clone(),
+                environment_digest: snapshot.environment_digest(&caps).unwrap(),
+                baseline_skill: SkillSnapshot::empty(),
+                baseline_strategy: Strategy::default(),
+                dependencies: deps,
+                purpose: Purpose::Development,
+                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+                authorized_by: set.administrator.actor.clone(),
+            };
+            p.id = p.recompute_id().unwrap();
+            p
+        };
+
+        // --- Seed a valid current delivery surface record (ds_cur) with MCP bridge
+        //     tool_source and differing host_id/model_id/mandatory_context_digest ---
+        let (ds_old, _d_old, dep_old) = seed_test_delivery_surface_with_source(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "claude-code",
+            &caps,
+            test_delivery_tool_source_mcp(),
+            "old-1",
+        )
+        .await;
+        let (ds_cur, _d_cur, dep_cur) = seed_test_delivery_surface_with_source(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "claude-code",
+            &caps,
+            test_delivery_tool_source_mcp(),
+            "cur-2",
+        )
+        .await;
+        assert_ne!(ds_old.id, ds_cur.id);
+
+        // --- Cause (a): Non-V3 (V2) host WITH a delivery surface ref -> host_not_v3 (0 writes);
+        //     AND Positive V2 host WITHOUT delivery surface ref -> succeeds ---
+        let v2_store = Store::open(&cwd.join("ds-v2.sqlite3")).await.unwrap();
+        let v2_pid = "prof-ds-v2";
+        let (mut v2_host, mut v2_set) = valid_v2_host_and_set(
+            self_uid,
+            exe_digest.clone(),
+            cwd_str.clone(),
+            V2_GRADER_KEY,
+            V2_GRADER_SECRET,
+        );
+        v2_host.snapshot.profile_id = v2_pid.into();
+        v2_host.id = v2_host.recompute_id().unwrap();
+        v2_set.host_registration_id = v2_host.id.clone();
+        v2_set.id = format!("formal-principals-{}", v2_host.id);
+        let v2_admin_secret = "admin-fixture-secret-32-bytes-min-00!";
+        v2_set.administrator.credential_digest = hash(v2_admin_secret.as_bytes());
+        v2_host.credential_binding_digest = v2_set.credential_binding_digest_v2().unwrap();
+        v2_host.id = v2_host.recompute_id().unwrap();
+        v2_set.host_registration_id = v2_host.id.clone();
+        v2_set.id = format!("formal-principals-{}", v2_host.id);
+        let v2_loaded: LoadedRegisteredFormalHost = v2_host.clone().into();
+        let v2_admin_ctx =
+            Context::new(&v2_host.namespace, &v2_set.administrator.actor, Role::Admin).unwrap();
+        let v2_grader_ctx =
+            Context::new(&v2_host.namespace, &v2_set.grader.actor, Role::Evaluator).unwrap();
+        let v2_prov =
+            RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+                id: "ds-prov-v2".into(),
+                schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+                namespace: v2_host.namespace.clone(),
+                host_registration_id: v2_host.id.clone(),
+                endpoint: "https://provider.ds-v2.invalid/v1/chat/completions".into(),
+                provider_model: v2_host.snapshot.model_id.clone(),
+                model_digest: hash(b"unused"),
+                transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+                credential_environment_key: "RSIA_DS_V2_UNUSED_PROV".into(),
+                credential_principal: v2_host.host_principal.clone(),
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                input_micros_per_million_tokens: 1_000,
+                output_micros_per_million_tokens: 2_000,
+                max_output_tokens: 128,
+                authorized_by: v2_set.administrator.actor.clone(),
+                service_category: ExternalServiceCategory::Model,
+                protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+                sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                    evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                    evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+                )
+                .unwrap(),
+                request_timeout_seconds: 30,
+            })
+            .unwrap();
+        seed_v2_host_and_prov(
+            &v2_store,
+            &v2_admin_ctx,
+            &v2_grader_ctx,
+            &v2_host,
+            &v2_loaded,
+            &v2_set,
+            &v2_prov,
+            self_uid,
+            &exe_digest,
+            &cwd_str,
+        )
+        .await;
+        let v2_service = PrincipalAuthorityService::new(v2_loaded, v2_set.clone()).unwrap();
+        let v2_admin_peer = crate::executor::ObservedPeerIdentity::for_test(
+            v2_set.administrator.uid,
+            100,
+            Some(95002),
+        );
+        let make_v2_prof = |deps: Vec<TypedContentRef>| {
+            let mut p = FrozenCompilerProfileV2 {
+                id: String::new(),
+                schema_version: PROFILE_SCHEMA_V2.into(),
+                namespace: v2_host.namespace.clone(),
+                profile_id: v2_pid.into(),
+                version: 1,
+                host_registration_id: v2_host.id.clone(),
+                provider_registration_id: v2_prov.id.clone(),
+                resource_instrumentation_id: None,
+                system_snapshot: v2_host.snapshot.clone(),
+                capabilities: v2_host.capabilities.clone(),
+                environment_digest: v2_host
+                    .snapshot
+                    .environment_digest(&v2_host.capabilities)
+                    .unwrap(),
+                baseline_skill: SkillSnapshot::empty(),
+                baseline_strategy: Strategy::default(),
+                dependencies: deps,
+                purpose: Purpose::Development,
+                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+                authorized_by: v2_set.administrator.actor.clone(),
+            };
+            p.id = p.recompute_id().unwrap();
+            p
+        };
+        let v2_audit_before = v2_store.verify_audit(&v2_admin_ctx).await.unwrap();
+        let (res_a, raw_a) = send_freeze(
+            &v2_service,
+            &v2_store,
+            v2_admin_peer.clone(),
+            v2_admin_secret,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(make_v2_prof(vec![dep_cur.clone()])),
+            },
+        )
+        .await;
+        assert!(res_a.is_err());
+        assert_coded_refusal_wire_and_client(
+            &raw_a,
+            "delivery_surface_incompatible",
+            Some("host_not_v3"),
+        );
+        assert_eq!(
+            v2_store.verify_audit(&v2_admin_ctx).await.unwrap(),
+            v2_audit_before
+        );
+        // Positive V2 host without delivery ref succeeds.
+        let (res_v2_ok, raw_v2_ok) = send_freeze(
+            &v2_service,
+            &v2_store,
+            v2_admin_peer,
+            v2_admin_secret,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(make_v2_prof(vec![])),
+            },
+        )
+        .await;
+        res_v2_ok.unwrap();
+        assert_eq!(
+            decode_framed_wire(&raw_v2_ok),
+            json!({"status": "complete", "value": null})
+        );
+        v2_store.close().await;
+
+        // --- Cause (b): V3 host with 0 delivery surface refs -> no_reference (0 writes) ---
+        let audit_0 = store.verify_audit(&admin_ctx).await.unwrap();
+        let (res_b, raw_b) = send_freeze(
+            &service,
+            &store,
+            admin_peer.clone(),
+            ADMIN_SECRET,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(make_v3_prof(1, vec![])),
+            },
+        )
+        .await;
+        assert!(res_b.is_err());
+        assert_coded_refusal_wire_and_client(
+            &raw_b,
+            "delivery_surface_missing",
+            Some("no_reference"),
+        );
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_0);
+
+        // --- Cause (c): V3 host with 2 delivery surface refs (distinct AND duplicate) -> multiple_references (0 writes) ---
+        for two_refs in [
+            vec![dep_old.clone(), dep_cur.clone()],
+            vec![dep_cur.clone(), dep_cur.clone()],
+        ] {
+            let (res_c, raw_c) = send_freeze(
+                &service,
+                &store,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(make_v3_prof(1, two_refs)),
+                },
+            )
+            .await;
+            assert!(res_c.is_err());
+            assert_coded_refusal_wire_and_client(
+                &raw_c,
+                "delivery_surface_incompatible",
+                Some("multiple_references"),
+            );
+            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_0);
+        }
+
+        // --- Cause (d): Absent record id -> record_absent (0 writes) ---
+        let absent_dep = TypedContentRef {
+            kind: "artifact".into(),
+            id: format!("delivery-surface-{}", hash(b"absent-ds")),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: hash(b"absent-ds-body"),
+        };
+        let (res_d, raw_d) = send_freeze(
+            &service,
+            &store,
+            admin_peer.clone(),
+            ADMIN_SECRET,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(make_v3_prof(1, vec![absent_dep.clone()])),
+            },
+        )
+        .await;
+        assert!(res_d.is_err());
+        assert_coded_refusal_wire_and_client(
+            &raw_d,
+            "delivery_surface_missing",
+            Some("record_absent"),
+        );
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_0);
+
+        // --- Ordering case 2: absent delivery surface + missing ordinary dep -> record_absent (NOT bare ref error) ---
+        {
+            let missing_ordinary = TypedContentRef {
+                kind: "artifact".into(),
+                id: "missing-ordinary-dep".into(),
+                schema_version: HOST_SCHEMA_V3.into(),
+                content_digest: hash(b"missing-ordinary"),
+            };
+            let (res_ord2, raw_ord2) = send_freeze(
+                &service,
+                &store,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(make_v3_prof(1, vec![absent_dep.clone(), missing_ordinary])),
+                },
+            )
+            .await;
+            assert!(res_ord2.is_err());
+            assert_coded_refusal_wire_and_client(
+                &raw_ord2,
+                "delivery_surface_missing",
+                Some("record_absent"),
+            );
+            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_0);
+        }
+
+        // --- Cause (e): Unreadable / invalid stored delivery surface (all 5 sub-cases) -> record_unreadable (0 writes) ---
+        // (e1) content_digest mismatch
+        {
+            let mut wrong_digest = dep_cur.clone();
+            wrong_digest.content_digest = hash(b"wrong-content-digest");
+            let (res_e1, raw_e1) = send_freeze(
+                &service,
+                &store,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(make_v3_prof(1, vec![wrong_digest])),
+                },
+            )
+            .await;
+            assert!(res_e1.is_err());
+            assert_coded_refusal_wire_and_client(
+                &raw_e1,
+                "delivery_surface_missing",
+                Some("record_unreadable"),
+            );
+            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_0);
+        }
+        // (e2) strict parse failure (extra unknown field)
+        let bad_parse_id = format!("delivery-surface-{}", hash(b"bad-parse"));
+        let bad_parse_val = json!({
+            "schema_version": DELIVERY_SURFACE_SCHEMA,
+            "id": bad_parse_id,
+            "namespace": "n",
+            "profile_id": profile_id,
+            "host_id": "claude-code",
+            "host_surface_projection_digest": hash(b"p"),
+            "model_id": "m",
+            "mandatory_context_digest": hash(b"c"),
+            "tool_source": test_delivery_tool_source_http(),
+            "host_capabilities": caps,
+            "capability_level": "tool_only",
+            "unexpected_extra_field": true
+        });
+        // (e3) id != delivery-surface-<recomputed digest>
+        let mut wrong_id_rec = ds_cur.clone();
+        wrong_id_rec.id = format!("delivery-surface-{}", hash(b"wrong-id-target"));
+        let wrong_id_val = serde_json::to_value(&wrong_id_rec).unwrap();
+        // (e4) record namespace differs from ctx.namespace()
+        let mut other_ns_rec = ds_cur.clone();
+        other_ns_rec.namespace = "other-ns".into();
+        let other_ns_digest = other_ns_rec.delivery_environment_digest().unwrap();
+        other_ns_rec.id = format!("delivery-surface-{other_ns_digest}");
+        let other_ns_val = serde_json::to_value(&other_ns_rec).unwrap();
+        // (e5) missing Admin content witness
+        let mut unwitnessed_rec = ds_cur.clone();
+        unwitnessed_rec.model_id = "unwitnessed-model".into();
+        let unwitnessed_digest = unwitnessed_rec.delivery_environment_digest().unwrap();
+        unwitnessed_rec.id = format!("delivery-surface-{unwitnessed_digest}");
+        let unwitnessed_val = serde_json::to_value(&unwitnessed_rec).unwrap();
+        {
+            let mut s = store.session().await.unwrap();
+            for (rid, val, write_witness) in [
+                (&bad_parse_id, &bad_parse_val, true),
+                (&wrong_id_rec.id, &wrong_id_val, true),
+                (&other_ns_rec.id, &other_ns_val, true),
+                (&unwitnessed_rec.id, &unwitnessed_val, false),
+            ] {
+                s.put(&admin_ctx, "artifact", rid, admin_ctx.actor(), val)
+                    .await
+                    .unwrap();
+                if write_witness {
+                    attest_content(&mut s, &admin_ctx, "artifact", rid, val)
+                        .await
+                        .unwrap();
+                }
+            }
+            s.commit().await.unwrap();
+        }
+        let audit_e = store.verify_audit(&admin_ctx).await.unwrap();
+        for (rid, val) in [
+            (&bad_parse_id, &bad_parse_val),
+            (&wrong_id_rec.id, &wrong_id_val),
+            (&other_ns_rec.id, &other_ns_val),
+            (&unwitnessed_rec.id, &unwitnessed_val),
+        ] {
+            let dep = TypedContentRef {
+                kind: "artifact".into(),
+                id: rid.clone(),
+                schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+                content_digest: content_digest(val).unwrap(),
+            };
+            let (res_e, raw_e) = send_freeze(
+                &service,
+                &store,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(make_v3_prof(1, vec![dep])),
+                },
+            )
+            .await;
+            assert!(res_e.is_err());
+            assert_coded_refusal_wire_and_client(
+                &raw_e,
+                "delivery_surface_missing",
+                Some("record_unreadable"),
+            );
+            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_e);
+        }
+
+        // --- Cause (f): Referenced record belongs to another profile_id -> profile_id_differs (0 writes) ---
+        let (_, _, dep_other_profile) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            "other-pointer-id",
+            "claude-code",
+            &caps,
+            "other-ptr",
+        )
+        .await;
+        let audit_f = store.verify_audit(&admin_ctx).await.unwrap();
+        let (res_f, raw_f) = send_freeze(
+            &service,
+            &store,
+            admin_peer.clone(),
+            ADMIN_SECRET,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(make_v3_prof(1, vec![dep_other_profile])),
+            },
+        )
+        .await;
+        assert!(res_f.is_err());
+        assert_coded_refusal_wire_and_client(
+            &raw_f,
+            "delivery_surface_not_current",
+            Some("profile_id_differs"),
+        );
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_f);
+
+        // --- Cause (g): Not currently selected at delivery-current-<profile_id> ---
+        // (g1) Points to a different (newer) record (dep_old is no longer current)
+        let (res_g1, raw_g1) = send_freeze(
+            &service,
+            &store,
+            admin_peer.clone(),
+            ADMIN_SECRET,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(make_v3_prof(1, vec![dep_old.clone()])),
+            },
+        )
+        .await;
+        assert!(res_g1.is_err());
+        assert_coded_refusal_wire_and_client(
+            &raw_g1,
+            "delivery_surface_not_current",
+            Some("not_selected"),
+        );
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_f);
+
+        // --- Ordering case 1: not_selected + skipped version 9 -> not_selected beats profile_version_not_next (0 writes) ---
+        {
+            let (res_ord1, raw_ord1) = send_freeze(
+                &service,
+                &store,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(make_v3_prof(9, vec![dep_old.clone()])),
+                },
+            )
+            .await;
+            assert!(res_ord1.is_err());
+            assert_coded_refusal_wire_and_client(
+                &raw_ord1,
+                "delivery_surface_not_current",
+                Some("not_selected"),
+            );
+            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_f);
+        }
+
+        // (g2) Selection record absent (separate store without delivery-current-<profile_id>)
+        {
+            let no_sel_store = Store::open(&cwd.join("ds-no-sel.sqlite3")).await.unwrap();
+            crate::boxed(|| {
+                seed_v3_host_store(
+                    &no_sel_store,
+                    &admin_ctx,
+                    &host,
+                    &loaded,
+                    &set,
+                    Some(&prov),
+                    None,
+                    self_uid,
+                    &exe_digest,
+                    &cwd_str,
+                )
+            })
+            .await;
+            {
+                let mut s = no_sel_store.session().await.unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    &ds_cur.id,
+                    admin_ctx.actor(),
+                    &ds_cur,
+                )
+                .await
+                .unwrap();
+                attest_content(&mut s, &admin_ctx, "artifact", &ds_cur.id, &ds_cur)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let audit_nosel = no_sel_store.verify_audit(&admin_ctx).await.unwrap();
+            let (res_g2, raw_g2) = send_freeze(
+                &service,
+                &no_sel_store,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(make_v3_prof(1, vec![dep_cur.clone()])),
+                },
+            )
+            .await;
+            assert!(res_g2.is_err());
+            assert_coded_refusal_wire_and_client(
+                &raw_g2,
+                "delivery_surface_not_current",
+                Some("not_selected"),
+            );
+            assert_eq!(
+                no_sel_store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_nosel
+            );
+            // (g3) Selection record exists without Admin witness -> still not_selected (0 writes)
+            {
+                let sel_id = format!("delivery-current-{profile_id}");
+                let sel = DeliverySurfaceSelectionV1 {
+                    id: sel_id.clone(),
+                    schema_version: DELIVERY_SURFACE_SELECTION_SCHEMA.into(),
+                    profile_id: profile_id.into(),
+                    record_id: ds_cur.id.clone(),
+                };
+                let mut s = no_sel_store.session().await.unwrap();
+                s.put(&admin_ctx, "artifact", &sel_id, admin_ctx.actor(), &sel)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let audit_unw = no_sel_store.verify_audit(&admin_ctx).await.unwrap();
+            let (res_g3, raw_g3) = send_freeze(
+                &service,
+                &no_sel_store,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(make_v3_prof(1, vec![dep_cur.clone()])),
+                },
+            )
+            .await;
+            assert!(res_g3.is_err());
+            assert_coded_refusal_wire_and_client(
+                &raw_g3,
+                "delivery_surface_not_current",
+                Some("not_selected"),
+            );
+            assert_eq!(
+                no_sel_store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_unw
+            );
+            no_sel_store.close().await;
+        }
+
+        // --- Cause (h): Record host_capabilities differs from profile.capabilities -> capabilities_differ (0 writes) ---
+        let diff_caps = HostCapabilities {
+            available: ["fs_read".into(), "net_read".into()].into(),
+            granted: ["fs_read".into()].into(),
+        };
+        let (_, _, dep_diff_caps) = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "claude-code",
+            &diff_caps,
+            "diff-caps",
+        )
+        .await;
+        let audit_h = store.verify_audit(&admin_ctx).await.unwrap();
+        let (res_h, raw_h) = send_freeze(
+            &service,
+            &store,
+            admin_peer.clone(),
+            ADMIN_SECRET,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(make_v3_prof(1, vec![dep_diff_caps])),
+            },
+        )
+        .await;
+        assert!(res_h.is_err());
+        assert_coded_refusal_wire_and_client(
+            &raw_h,
+            "delivery_surface_incompatible",
+            Some("capabilities_differ"),
+        );
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_h);
+
+        // --- Positive V3 FreezeProfile with differing host_id/model_id/tool_source/mandatory_context_digest ---
+        let (_ds_ok, _d_ok, dep_ok) = seed_test_delivery_surface_with_source(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "claude-code",
+            &caps,
+            test_delivery_tool_source_mcp(),
+            "ok-final",
+        )
+        .await;
+        let prof_v1 = make_v3_prof(1, vec![dep_ok]);
+        let (res_ok, raw_ok) = send_freeze(
+            &service,
+            &store,
+            admin_peer.clone(),
+            ADMIN_SECRET,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof_v1.clone()),
+            },
+        )
+        .await;
+        res_ok.unwrap();
+        assert_eq!(
+            decode_framed_wire(&raw_ok),
+            json!({"status": "complete", "value": null})
+        );
+
+        // --- Replay after delivery-current-<profile_id> changes STILL succeeds with zero writes ---
+        let _ = seed_test_delivery_surface(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "claude-code",
+            &caps,
+            "after-freeze-rotated",
+        )
+        .await;
+        let audit_before_replay = store.verify_audit(&admin_ctx).await.unwrap();
+        let (res_rep, raw_rep) = send_freeze(
+            &service,
+            &store,
+            admin_peer.clone(),
+            ADMIN_SECRET,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof_v1),
+            },
+        )
+        .await;
+        res_rep.unwrap();
+        assert_eq!(
+            decode_framed_wire(&raw_rep),
+            json!({"status": "complete", "value": null})
+        );
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_replay
+        );
+
+        // --- Legacy V1 FreezeProfile refused with legacy_profile_not_accepted (0 writes);
+        //     existing stored legacy V1 profile & release remain readable ---
+        let legacy_prof = FrozenCompilerProfile {
+            id: "legacy-v1-prof".into(),
+            schema_version: PROFILE_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_id: "legacy-ptr".into(),
+            version: 1,
+            host_registration_id: host.id.clone(),
+            provider_registration_id: prov.id.clone(),
+            resource_instrumentation_id: None,
+            system_snapshot: SystemSnapshot {
+                schema_version: "rsia.system_snapshot.v1".into(),
+                profile_id: "legacy-ptr".into(),
+                host_id: host.host_id.clone(),
+                host_version: host.host_version.clone(),
+                model_id: snapshot.model_id.clone(),
+                tools: vec![],
+                mandatory_context_digest: snapshot.mandatory_context_digest.clone(),
+            },
+            capabilities: caps.clone(),
+            environment_digest: hash(b"legacy-v1-env"),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: set.administrator.actor.clone(),
+        };
+        let (res_leg, raw_leg) = send_freeze(
+            &service,
+            &store,
+            admin_peer,
+            ADMIN_SECRET,
+            FormalOperatorCommand::FreezeProfile {
+                profile: Box::new(legacy_prof.clone()),
+            },
+        )
+        .await;
+        assert!(res_leg.is_err());
+        assert_coded_refusal_wire_and_client(&raw_leg, "legacy_profile_not_accepted", None);
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_replay
+        );
+        // Pre-existing legacy V1 profile + legacy PersistentRelease (no delivery_environment_digest key) remain readable.
+        {
+            let legacy_rel = crate::release_store::PersistentRelease {
+                id: "rel-legacy-v1".into(),
+                schema_version: crate::release_store::PERSISTENT_RELEASE_SCHEMA.into(),
+                candidate_id: "cand-legacy-v1".into(),
+                bundle_digest: hash(b"b-leg"),
+                environment_digest: legacy_prof.environment_digest.clone(),
+                profile_id: "legacy-ptr".into(),
+                parent_digest: hash(b"p-leg"),
+                baseline_bundle_digest: hash(b"base-leg"),
+                report_id: "rep-leg".into(),
+                report_digest: hash(b"repd-leg"),
+                proposer_actor: set.worker.actor.clone(),
+                evaluator_actor: set.grader.actor.clone(),
+                approved_by: set.administrator.actor.clone(),
+                expected_parent_release_id: None,
+                expected_pointer_epoch: 0,
+                state: crate::release_store::PersistentReleaseState::Active,
+                delivery_environment_digest: None,
+            };
+            let rel_json = serde_json::to_value(&legacy_rel).unwrap();
+            assert!(rel_json.get("delivery_environment_digest").is_none());
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &legacy_prof.id,
+                admin_ctx.actor(),
+                &legacy_prof,
+            )
+            .await
+            .unwrap();
+            s.put(
+                &admin_ctx,
+                "release",
+                &legacy_rel.id,
+                admin_ctx.actor(),
+                &legacy_rel,
+            )
+            .await
+            .unwrap();
+            let loaded_legacy: LoadedFrozenCompilerProfile = s
+                .need(&admin_ctx, "artifact", &legacy_prof.id)
+                .await
+                .unwrap();
+            assert_eq!(loaded_legacy.id, legacy_prof.id);
+            let read_rel: crate::release_store::PersistentRelease =
+                s.need(&admin_ctx, "release", &legacy_rel.id).await.unwrap();
+            assert_eq!(read_rel.delivery_environment_digest, None);
+            // Legacy release with None delivery_environment_digest passes delivery check unchanged.
+            check_release_delivery_surface_current_in_session(&mut s, &admin_ctx, &read_rel)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        store.close().await;
+        println!("{DONE}");
+    }
+
+    /// Covers end-to-end V3 `Finalize` `EnvironmentSignatureV1` delivery fields
+    /// (suffixed pointer with `HostSurfaceRecordV2` + `mcp_protocol`), `Approve`
+    /// persisting `delivery_environment_digest` (and V2 omitting the key), and
+    /// `delivery_surface_changed` on `Canary`, `Activate`, and `Rollback` with
+    /// zero writes and unchanged pointer epoch (`plan2:UV-42`, `plan2:H2-12`).
+    #[tokio::test]
+    async fn delivery_surface_approve_env_sig_and_canary_activate_rollback_changed() {
+        const CHILD: &str = "RSIA_DS_LIFECYCLE_CHILD";
+        const SERVING_KEY: &str = "RSIA_DS_LC_SERVING_KEY";
+        const SERVING_SECRET: &str = "ds-lc-serving-secret-32-bytes-0001!";
+        const DONE: &str = "DS_LIFECYCLE_SUITE_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::delivery_surface_correspondence_tests::delivery_surface_approve_env_sig_and_canary_activate_rollback_changed",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let self_uid = std::fs::metadata(&cwd).unwrap().uid();
+        let self_obs = observe_current_formal_client_self().unwrap();
+        let exe_digest = self_obs.code_digest;
+        let cwd_str = self_obs.workspace;
+        let mut other = (34_001_u32..).filter(|u| *u != self_uid);
+        let (host_uid, grader_uid, admin_uid) = (
+            other.next().unwrap(),
+            other.next().unwrap(),
+            other.next().unwrap(),
+        );
+        let worker_uid = self_uid;
+        let admin_secret = "ds-lc-admin-secret-32-bytes-00001";
+        let worker_secret = "ds-lc-worker-secret-32-bytes-0001";
+        let grader_secret = "ds-lc-grader-secret-32-bytes-0001";
+        let host_secret = "ds-lc-host-secret-32-bytes-000001";
+        let profile_id = "default:reference-host:mcp_bridge";
+        let mandatory_context = "ds-lifecycle-mandatory-context";
+        let principal = |uid: u32, actor: &str, secret: &str| RegisteredPrincipal {
+            uid,
+            actor: actor.into(),
+            principal: hash(format!("principal-{actor}").as_bytes()),
+            credential_digest: hash(secret.as_bytes()),
+        };
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: principal(host_uid, "ds-lc-host", host_secret),
+            grader: principal(grader_uid, "ds-lc-grader", grader_secret),
+            administrator: principal(admin_uid, "ds-lc-admin", admin_secret),
+            worker: principal(worker_uid, "ds-lc-worker", worker_secret),
+        };
+        let caps = HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        };
+        let snapshot = evo_core::contract::SystemSnapshotV3 {
+            schema_version: evo_core::contract::SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+            profile_id: profile_id.into(),
+            host_id: "formal-exec-host".into(),
+            host_version: "3.0.0".into(),
+            model_id: "model-v3".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(mandatory_context.as_bytes()),
+            tool_source: evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+        };
+        let mut host = RegisteredFormalHostV3 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V3.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"ds-lc-host-code"),
+            grader_code_digest: hash(b"ds-lc-grader-code"),
+            host_uid,
+            grader_uid,
+            administrator_uid: admin_uid,
+            host_workspace: "/opt/rsia/ds-lc-host".into(),
+            grader_workspace: "/opt/rsia/ds-lc-grader".into(),
+            grader_credential_environment_key: "RSIA_DS_LC_UNUSED_GRADER".into(),
+            host_principal: set.host.principal.clone(),
+            grader_principal: set.grader.principal.clone(),
+            administrator_principal: set.administrator.principal.clone(),
+            worker_principal: set.worker.principal.clone(),
+            credential_binding_digest: set.credential_binding_digest_v2().unwrap(),
+            isolated_workspace_digest: hash(b"ds-lc-host-ws"),
+            grader_workspace_digest: hash(b"ds-lc-grader-ws"),
+            snapshot: snapshot.clone(),
+            capabilities: caps.clone(),
+            host_surface_digest: hash(b"ds-lc-surface"),
+            adapter_digest: hash(b"ds-lc-adapter"),
+            authorized_by: set.administrator.actor.clone(),
+            serving_principal: ServingPrincipal {
+                uid: self_uid,
+                actor: "ds-lc-serving".into(),
+                code_digest: exe_digest.clone(),
+                workspace: cwd_str.clone(),
+                principal: hash(SERVING_SECRET.as_bytes()),
+                credential_environment_key: SERVING_KEY.into(),
+            },
+        };
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+        let loaded: LoadedRegisteredFormalHost = host.clone().into();
+        let prov = RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+            id: "prov-ds-lc-1".into(),
+            schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://provider.ds-lc.invalid/v1/chat/completions".into(),
+            provider_model: "model-v3".into(),
+            model_digest: hash(b"unused"),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+            credential_environment_key: "RSIA_DS_LC_UNUSED_PROV".into(),
+            credential_principal: host.host_principal.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1_000,
+            output_micros_per_million_tokens: 2_000,
+            max_output_tokens: 128,
+            authorized_by: set.administrator.actor.clone(),
+            service_category: ExternalServiceCategory::Model,
+            protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+            sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            )
+            .unwrap(),
+            request_timeout_seconds: 30,
+        })
+        .unwrap();
+        let meter = RegisteredResourceInstrumentation {
+            id: "meter-ds-lc-1".into(),
+            schema_version: METER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://meter.ds-lc.invalid/v1/measure".into(),
+            instrumentation_code_digest: hash(b"meter-ds-lc-code"),
+            credential_environment_key: "RSIA_DS_LC_UNUSED_METER".into(),
+            credential_principal: host.host_principal.clone(),
+            authorized_by: set.administrator.actor.clone(),
+        };
+
+        let store = Store::open(&cwd.join("ds-lc.sqlite3")).await.unwrap();
+        let admin_ctx = Context::new("n", &set.administrator.actor, Role::Admin).unwrap();
+        let worker_ctx = Context::new("n", &set.worker.actor, Role::Worker).unwrap();
+        let grader_ctx = Context::new("n", &set.grader.actor, Role::Evaluator).unwrap();
+        let host_ctx = Context::new("n", &set.host.actor, Role::Host).unwrap();
+        let peer_for = |uid: u32, pid: u32| {
+            crate::executor::ObservedPeerIdentity::for_test(uid, 100, Some(pid))
+        };
+        let admin_peer = peer_for(admin_uid, 96001);
+        let worker_peer = peer_for(worker_uid, 96002);
+        let grader_peer = peer_for(grader_uid, 96003);
+        let host_peer = peer_for(host_uid, 96004);
+
+        let src_1_id = "run-dslc-src-1";
+        let src_1_digest = seed_source_run(&store, &host_ctx, src_1_id, "trusted dslc src").await;
+        let watermark_seq = {
+            let mut s = store.session().await.unwrap();
+            let wm = s
+                .bump_watermark(&host_ctx, &hash(b"dslc-wm"))
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            u64::try_from(wm).unwrap()
+        };
+        crate::boxed(|| {
+            seed_v3_host_store(
+                &store,
+                &admin_ctx,
+                &host,
+                &loaded,
+                &set,
+                Some(&prov),
+                Some(&meter),
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+            )
+        })
+        .await;
+
+        // Register real HostSurfaceRecordV2 and link ds1 -> hs1 (same edge rsia serve writes).
+        let hs1 = crate::release_store::ReleaseStore::register_host_surface_from_source(
+            &admin_ctx,
+            &store,
+            "hs-ds-lc-1",
+            ReviewedHostSourceEnvelopeV1 {
+                schema_version: "rsia.host_source_envelope.v1".into(),
+                source_kind: "reviewed_fixture".into(),
+                source_schema: "rsia.host_reviewed_declarations.v1".into(),
+                extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+                original_utf8: concat!(
+                    "{\"schema_version\":\"rsia.host_reviewed_declarations.v1\",",
+                    "\"host\":\"reference-host\",\"host_version\":\"1.0.0\",\"declarations\":[",
+                    "{\"name\":\"model\",\"value_type\":\"string\",\"enum_values\":[],",
+                    "\"default\":{\"kind\":\"none\"}}]}"
+                )
+                .into(),
+            },
+            HostSurfaceRegistrationV2 {
+                adapter_version: "adapter-v1".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::RuntimeOwned,
+                    mapped_field: None,
+                    consumer: None,
+                    reason: "runtime owned model".into(),
+                    renamed_from: None,
+                    test_ref: None,
+                    capability: None,
+                }],
+                retired: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (ds1, d1, dep1) = seed_test_delivery_surface_with_source(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "reference-host",
+            &caps,
+            test_delivery_tool_source_mcp(),
+            "lc-v1",
+        )
+        .await;
+        {
+            let mut s = store.session().await.unwrap();
+            s.put_edge(&admin_ctx, "artifact", &ds1.id, "artifact", &hs1.id)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        let service = std::sync::Arc::new(
+            PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
+        );
+
+        let send_wire_with = |svc: std::sync::Arc<PrincipalAuthorityService>,
+                              st: Store,
+                              peer: crate::executor::ObservedPeerIdentity,
+                              cred: &str,
+                              cmd: FormalOperatorCommand| {
+            let cred = cred.to_owned();
+            async move {
+                let bytes = serde_json::to_vec(&json!({
+                    "credential": cred,
+                    "command": cmd,
+                }))
+                .unwrap();
+                exchange_frame(&svc, &st, peer, &bytes).await
+            }
+        };
+
+        let make_prof = |version: u64, dep: TypedContentRef| {
+            let mut p = FrozenCompilerProfileV2 {
+                id: String::new(),
+                schema_version: PROFILE_SCHEMA_V2.into(),
+                namespace: "n".into(),
+                profile_id: profile_id.into(),
+                version,
+                host_registration_id: host.id.clone(),
+                provider_registration_id: prov.id.clone(),
+                resource_instrumentation_id: Some(meter.id.clone()),
+                system_snapshot: snapshot.clone(),
+                capabilities: caps.clone(),
+                environment_digest: snapshot.environment_digest(&caps).unwrap(),
+                baseline_skill: SkillSnapshot::empty(),
+                baseline_strategy: Strategy::default(),
+                dependencies: vec![dep],
+                purpose: Purpose::Development,
+                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+                authorized_by: set.administrator.actor.clone(),
+            };
+            p.id = p.recompute_id().unwrap();
+            p
+        };
+
+        let prof_1 = make_prof(1, dep1.clone());
+        let loaded_prof_1: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&prof_1).unwrap()).unwrap();
+        let root_1 = EmptyRootAuthorization {
+            id: "empty-root-dslc-1".into(),
+            schema_version: ROOT_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_registration_id: prof_1.id.clone(),
+            profile_digest: fingerprint(&loaded_prof_1).unwrap(),
+            host_registration_id: prof_1.host_registration_id.clone(),
+            skill: SkillSnapshot::empty(),
+            strategy: empty_root_strategy(),
+            authorized_by: prof_1.authorized_by.clone(),
+        };
+        for cmd in [
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof_1.clone()),
+            },
+            FormalOperatorCommand::EmptyRoot {
+                root: Box::new(root_1.clone()),
+            },
+        ] {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                cmd,
+            )
+            .await;
+            res.unwrap();
+        }
+
+        // Helper: compile -> stage -> evaluate -> seal -> record cost -> finalize -> approve
+        let produce_approved_release =
+            |tag: &'static str,
+             prof: FrozenCompilerProfileV2,
+             parent_digest: String,
+             parent_skill: SkillSnapshot,
+             parent_strategy: Strategy,
+             expected_active: Option<String>,
+             expected_epoch: u64,
+             skill_text: &'static str| {
+                let store = store.clone();
+                let service = service.clone();
+                let admin_ctx = admin_ctx.clone();
+                let worker_ctx = worker_ctx.clone();
+                let grader_ctx = grader_ctx.clone();
+                let admin_peer = admin_peer.clone();
+                let worker_peer = worker_peer.clone();
+                let grader_peer = grader_peer.clone();
+                let host_peer = host_peer.clone();
+                let host = host.clone();
+                let set = set.clone();
+                let meter = meter.clone();
+                let src_1_digest = src_1_digest.clone();
+                async move {
+                    let loaded_p: LoadedFrozenCompilerProfile =
+                        serde_json::from_value(serde_json::to_value(&prof).unwrap()).unwrap();
+                    let bundle = {
+                        let mut s = store.session().await.unwrap();
+                        let req = CompilerInputRequest {
+                            profile: Profile {
+                                id: prof.profile_id.clone(),
+                                evolution_enabled: true,
+                                parent_digest: parent_digest.clone(),
+                                baseline_digest: loaded_p.baseline_digest().unwrap(),
+                            },
+                            search_parent: parent_skill,
+                            baseline: prof.baseline_skill.clone(),
+                            search_parent_strategy: parent_strategy,
+                            expected_parent_strategy_digest: None,
+                            baseline_strategy: prof.baseline_strategy.clone(),
+                            capabilities: prof.capabilities.clone(),
+                            environment_digest: prof.environment_digest.clone(),
+                            purpose: Purpose::Development,
+                            revoke_watermark: watermark_seq,
+                        };
+                        let inputs = crate::boxed(|| {
+                            resolve_current_compiler_inputs(&mut s, &worker_ctx, &req)
+                        })
+                        .await
+                        .unwrap();
+                        let b = inputs
+                            .compile(
+                                &SkillPatch {
+                                    content: PatchOp::Set {
+                                        value: skill_text.into(),
+                                    },
+                                    ..Default::default()
+                                },
+                                &ImproverPatch::default(),
+                            )
+                            .unwrap();
+                        s.commit().await.unwrap();
+                        b
+                    };
+                    let cid = hash(format!("cand-{tag}").as_bytes());
+                    let sbr_resp: StageByReferenceResponse = {
+                        let mut s = store.session().await.unwrap();
+                        crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                        &admin_ctx,
+                        &mut s,
+                        crate::release_store::CurrentStageBundleRequest {
+                            candidate_id: cid.clone(),
+                            bundle: bundle.clone(),
+                            environment_digest: prof.environment_digest.clone(),
+                            proposer_actor: set.worker.actor.clone(),
+                            sources: vec![crate::release_store::TypedSourceRef {
+                                kind: "run".into(),
+                                id: src_1_id.into(),
+                                content_digest: src_1_digest.clone(),
+                            }],
+                            revoke_watermark: watermark_seq,
+                        },
+                        &format!("job-{tag}"),
+                        1_000,
+                    )
+                    .await
+                    .unwrap();
+                        s.commit().await.unwrap();
+                        let (res, _) = send_wire_with(
+                            service.clone(),
+                            store.clone(),
+                            worker_peer.clone(),
+                            worker_secret,
+                            FormalOperatorCommand::StageByReference {
+                                request: StageByReferenceRequest {
+                                    schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                                    candidate_id: cid.clone(),
+                                    bundle_digest: bundle.digest.clone(),
+                                },
+                            },
+                        )
+                        .await;
+                        serde_json::from_value(res.unwrap()).unwrap()
+                    };
+                    let ctrl = make_control(
+                        &set,
+                        &format!("ctrl-{tag}"),
+                        &format!("att-{tag}"),
+                        &format!("scope-{tag}"),
+                        &format!("fam-{tag}"),
+                    );
+                    authorize_root_and_plan(&store, &admin_ctx, &ctrl, "USD", "pricing-v1", true)
+                        .await;
+                    let (rc_res, _) = send_wire_with(
+                        service.clone(),
+                        store.clone(),
+                        grader_peer.clone(),
+                        grader_secret,
+                        FormalOperatorCommand::RegisterControlCurrent {
+                            control: Box::new(ctrl.clone()),
+                        },
+                    )
+                    .await;
+                    rc_res.unwrap();
+                    let (ticket, _, _) = crate::boxed(|| {
+                        register_holdout_and_issue_ticket(
+                            &store,
+                            &grader_ctx,
+                            &ctrl,
+                            tag,
+                            &cid,
+                            parent_digest,
+                            &bundle.digest,
+                            &sbr_resp.baseline_bundle_digest,
+                            &prof.environment_digest,
+                        )
+                    })
+                    .await;
+                    for target in &ticket.targets {
+                        let mut rcpts = Vec::new();
+                        for (side, stag) in [
+                            (ExecutionSide::Candidate, "c"),
+                            (ExecutionSide::Baseline, "b"),
+                        ] {
+                            let (pr, _) = send_wire_with(
+                                service.clone(),
+                                store.clone(),
+                                host_peer.clone(),
+                                host_secret,
+                                FormalOperatorCommand::PrepareExecution {
+                                    ticket_id: ticket.id.clone(),
+                                    target_id: target.target_id.clone(),
+                                    side,
+                                    mandatory_context: mandatory_context.into(),
+                                    task_input_utf8: format!(
+                                        "task-input-{tag}-{}",
+                                        target.target_id
+                                    ),
+                                    max_cost_micros: 50,
+                                    lease_seconds: 3_600,
+                                    client_code_digest: host.code_digest.clone(),
+                                    client_workspace: host.host_workspace.clone(),
+                                },
+                            )
+                            .await;
+                            let prep: PrepareExecutionResponse =
+                                serde_json::from_value(pr.unwrap()).unwrap();
+                            let answer = match (&target.kind, side) {
+                                (
+                                    crate::streaming_evaluator::EvaluationTargetKind::Rotating {
+                                        ..
+                                    },
+                                    ExecutionSide::Baseline,
+                                ) => r#"{"answer":"no"}"#,
+                                _ => r#"{"answer":"ok"}"#,
+                            };
+                            let body = json!({
+                                "id": format!("chatcmpl-{tag}-{}-{stag}", target.target_id),
+                                "model": "model-v3",
+                                "choices": [{"message": {"role": "assistant", "content": answer}}],
+                                "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+                            })
+                            .to_string();
+                            let (cr, _) = send_wire_with(
+                                service.clone(),
+                                store.clone(),
+                                host_peer.clone(),
+                                host_secret,
+                                FormalOperatorCommand::CommitExecution {
+                                    ticket_id: ticket.id.clone(),
+                                    target_id: target.target_id.clone(),
+                                    side,
+                                    dispatch_id: prep.dispatch_id,
+                                    latency_micros: 500,
+                                    client_code_digest: host.code_digest.clone(),
+                                    client_workspace: host.host_workspace.clone(),
+                                    outcome: CommitExecutionOutcome::Response {
+                                        response_utf8: body,
+                                    },
+                                },
+                            )
+                            .await;
+                            let com: CommitExecutionResponse =
+                                serde_json::from_value(cr.unwrap()).unwrap();
+                            rcpts.push(com.receipt_id.unwrap());
+                        }
+                        let (cg, _) = send_wire_with(
+                            service.clone(),
+                            store.clone(),
+                            grader_peer.clone(),
+                            grader_secret,
+                            FormalOperatorCommand::CommitGrade {
+                                ticket_id: ticket.id.clone(),
+                                target_id: target.target_id.clone(),
+                                candidate_execution_receipt_id: rcpts[0].clone(),
+                                baseline_execution_receipt_id: rcpts[1].clone(),
+                                client_code_digest: host.grader_code_digest.clone(),
+                                client_workspace: host.grader_workspace.clone(),
+                            },
+                        )
+                        .await;
+                        cg.unwrap();
+                    }
+                    let (sb, _) = send_wire_with(
+                        service.clone(),
+                        store.clone(),
+                        admin_peer.clone(),
+                        admin_secret,
+                        FormalOperatorCommand::SealBudget {
+                            ticket_id: ticket.id.clone(),
+                            reason: format!("seal-{tag}"),
+                        },
+                    )
+                    .await;
+                    sb.unwrap();
+                    let (cc, _) = send_wire_with(
+                        service.clone(),
+                        store.clone(),
+                        host_peer.clone(),
+                        host_secret,
+                        FormalOperatorCommand::CaptureCost {
+                            ticket_id: ticket.id.clone(),
+                            profile_registration_id: prof.id.clone(),
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                        },
+                    )
+                    .await;
+                    let cap: CaptureCostResponse = serde_json::from_value(cc.unwrap()).unwrap();
+                    let meter_body = json!({
+                        "id": format!("meter-resp-{tag}"),
+                        "schema_version": "rsia.episode_resource_measurements.v1",
+                        "request_digest": cap.request_digest,
+                        "episode_id": cap.request.episode_id,
+                        "root_budget_id": cap.request.root_budget_id,
+                        "root_snapshot_digest": cap.request.root_snapshot_digest,
+                        "complete_episode_root": true,
+                        "instrumentation_code_digest": meter.instrumentation_code_digest,
+                        "cpu_nanoseconds": 1_000,
+                        "storage_byte_seconds": 2_000,
+                        "retained_history_bytes": 3_000,
+                        "human_nanoseconds": 4_000,
+                        "gray_release_nanoseconds": 5_000,
+                    })
+                    .to_string();
+                    let (rc, _) = send_wire_with(
+                        service.clone(),
+                        store.clone(),
+                        host_peer.clone(),
+                        host_secret,
+                        FormalOperatorCommand::RecordCost {
+                            ticket_id: ticket.id.clone(),
+                            profile_registration_id: prof.id.clone(),
+                            meter_response_utf8: meter_body,
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                        },
+                    )
+                    .await;
+                    rc.unwrap();
+                    let (fin_res, _) = send_wire_with(
+                        service.clone(),
+                        store.clone(),
+                        grader_peer.clone(),
+                        grader_secret,
+                        FormalOperatorCommand::Finalize {
+                            ticket_id: ticket.id.clone(),
+                        },
+                    )
+                    .await;
+                    let fin: FinalizeResponse = serde_json::from_value(fin_res.unwrap()).unwrap();
+                    let edit_digest = {
+                        let mut s = store.session().await.unwrap();
+                        let cand: crate::release_store::ReadCandidate =
+                            s.need(&admin_ctx, "artifact", &cid).await.unwrap();
+                        crate::release_store::candidate_edit_manifest_digest(&cand).unwrap()
+                    };
+                    let (app_res, _) = send_wire_with(
+                        service.clone(),
+                        store.clone(),
+                        admin_peer.clone(),
+                        admin_secret,
+                        FormalOperatorCommand::Approve {
+                            candidate_id: cid,
+                            report_id: fin.report_id.clone(),
+                            expected_bundle_digest: bundle.digest.clone(),
+                            expected_edit_manifest_digest: edit_digest,
+                            expected_report_digest: fin.report_digest.clone(),
+                            expected_active_release_id: expected_active,
+                            expected_pointer_epoch: expected_epoch,
+                        },
+                    )
+                    .await;
+                    let app_val = app_res.unwrap();
+                    let app: ApproveResponse = serde_json::from_value(app_val.clone()).unwrap();
+                    (fin, app_val, app, bundle)
+                }
+            };
+
+        let (fin1, app1_val, app1, bundle1) = produce_approved_release(
+            "dslc1",
+            prof_1.clone(),
+            root_1.digest().unwrap(),
+            SkillSnapshot::empty(),
+            empty_root_strategy(),
+            None,
+            0,
+            "dslc release 1 skill",
+        )
+        .await;
+
+        // 1) Verify EnvironmentSignatureV1 populated ALL delivery fields (suffixed pointer + mcp_bridge + HostSurfaceRecordV2)!
+        let sig1: EnvironmentSignatureV1 = {
+            let mut s = store.session().await.unwrap();
+            attested_read(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &fin1.environment_signature_id,
+                Role::Evaluator,
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(sig1.host_class.as_deref(), Some("reference-host"));
+        assert_eq!(sig1.ingress.as_deref(), Some("mcp_bridge"));
+        assert_eq!(sig1.host_surface_id.as_deref(), Some(hs1.id.as_str()));
+        assert_eq!(
+            sig1.host_surface_digest.as_deref(),
+            Some(hs1.manifest_digest.as_str())
+        );
+        assert_eq!(
+            sig1.delivery_environment_digest.as_deref(),
+            Some(d1.as_str())
+        );
+
+        // 2) Verify Approve persisted delivery_environment_digest in BOTH ApproveResponse AND PersistentRelease!
+        assert_eq!(app1_val["delivery_environment_digest"], json!(d1));
+        assert_eq!(
+            app1.delivery_environment_digest.as_deref(),
+            Some(d1.as_str())
+        );
+        let rel1: crate::release_store::PersistentRelease = {
+            let mut s = store.session().await.unwrap();
+            s.need(&admin_ctx, "release", &app1.id).await.unwrap()
+        };
+        assert_eq!(
+            rel1.delivery_environment_digest.as_deref(),
+            Some(d1.as_str())
+        );
+
+        // 3) Rotate delivery-current-<profile_id> to ds2 -> Canary refused with delivery_surface_changed (0 writes)!
+        let (ds2, d2, dep2) = seed_test_delivery_surface_with_source(
+            &store,
+            &admin_ctx,
+            profile_id,
+            "reference-host",
+            &caps,
+            test_delivery_tool_source_mcp(),
+            "lc-v2",
+        )
+        .await;
+        assert_ne!(d1, d2);
+        let audit_before_canary = store.verify_audit(&admin_ctx).await.unwrap();
+        let (can_err, can_raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: rel1.id.clone(),
+            },
+        )
+        .await;
+        assert!(can_err.is_err());
+        assert_coded_refusal_wire_and_client(&can_raw, "delivery_surface_changed", None);
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_canary
+        );
+
+        let set_current_selection = |target_record_id: String, with_witness: bool| {
+            let store = store.clone();
+            let admin_ctx = admin_ctx.clone();
+            async move {
+                let sel_id = format!("delivery-current-{profile_id}");
+                let sel = DeliverySurfaceSelectionV1 {
+                    id: sel_id.clone(),
+                    schema_version: DELIVERY_SURFACE_SELECTION_SCHEMA.into(),
+                    profile_id: profile_id.into(),
+                    record_id: target_record_id.clone(),
+                };
+                let mut s = store.session().await.unwrap();
+                s.put(&admin_ctx, "artifact", &sel_id, admin_ctx.actor(), &sel)
+                    .await
+                    .unwrap();
+                if with_witness {
+                    attest_content(&mut s, &admin_ctx, "artifact", &sel_id, &sel)
+                        .await
+                        .unwrap();
+                }
+                s.commit().await.unwrap();
+            }
+        };
+
+        // 4) Restore ds1 -> Canary succeeds! Then rotate to ds2 -> Activate refused with delivery_surface_changed (0 writes, epoch 0)!
+        set_current_selection(ds1.id.clone(), true).await;
+        let (can_ok, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: rel1.id.clone(),
+            },
+        )
+        .await;
+        can_ok.unwrap();
+
+        set_current_selection(ds2.id.clone(), true).await;
+        let audit_before_act = store.verify_audit(&admin_ctx).await.unwrap();
+        let (act_err, act_raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: rel1.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        assert!(act_err.is_err());
+        assert_coded_refusal_wire_and_client(&act_raw, "delivery_surface_changed", None);
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_act
+        );
+        // Unwitnessed selection pointing at ds1 is ALSO refused with delivery_surface_changed!
+        set_current_selection(ds1.id.clone(), false).await;
+        let audit_before_unw_act = store.verify_audit(&admin_ctx).await.unwrap();
+        let (act_unw_err, act_unw_raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: rel1.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        assert!(act_unw_err.is_err());
+        assert_coded_refusal_wire_and_client(&act_unw_raw, "delivery_surface_changed", None);
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_unw_act
+        );
+
+        // 5) Restore witnessed ds1 -> Activate rel1 succeeds (pointer epoch -> 1)!
+        set_current_selection(ds1.id.clone(), true).await;
+        let (act_ok, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: rel1.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        act_ok.unwrap();
+
+        // 6) Rotate to ds2, freeze prof_2 referencing ds2 + EmptyRoot(root_2), approve+canary+activate rel2 (pointer epoch -> 2, rel1 Superseded)!
+        set_current_selection(ds2.id.clone(), true).await;
+        let prof_2 = make_prof(2, dep2);
+        let loaded_prof_2: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&prof_2).unwrap()).unwrap();
+        let root_2 = EmptyRootAuthorization {
+            id: "empty-root-dslc-2".into(),
+            schema_version: ROOT_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_registration_id: prof_2.id.clone(),
+            profile_digest: fingerprint(&loaded_prof_2).unwrap(),
+            host_registration_id: prof_2.host_registration_id.clone(),
+            skill: SkillSnapshot::empty(),
+            strategy: empty_root_strategy(),
+            authorized_by: prof_2.authorized_by.clone(),
+        };
+        for cmd in [
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof_2.clone()),
+            },
+            FormalOperatorCommand::EmptyRoot {
+                root: Box::new(root_2.clone()),
+            },
+        ] {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                cmd,
+            )
+            .await;
+            res.unwrap();
+        }
+        let (_fin2, app2_val, app2, _bundle2) = produce_approved_release(
+            "dslc2",
+            prof_2,
+            root_2.digest().unwrap(),
+            SkillSnapshot::empty(),
+            empty_root_strategy(),
+            Some(rel1.id.clone()),
+            1,
+            "dslc release 2 skill",
+        )
+        .await;
+        let _ = bundle1;
+        assert_eq!(app2_val["delivery_environment_digest"], json!(d2));
+        for cmd in [
+            FormalOperatorCommand::Canary {
+                release_id: app2.id.clone(),
+            },
+            FormalOperatorCommand::Activate {
+                release_id: app2.id.clone(),
+                expected_pointer_epoch: 1,
+            },
+        ] {
+            let (res, _) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                cmd,
+            )
+            .await;
+            res.unwrap();
+        }
+
+        // 7) Rollback to rel1 (carries old d1 while current selection is ds2/d2)
+        //    -> delivery_surface_changed (0 writes, pointer epoch stays 2)!
+        let audit_before_rb = store.verify_audit(&admin_ctx).await.unwrap();
+        let (rb_err, rb_raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Rollback {
+                profile_id: profile_id.into(),
+                target_release_id: rel1.id.clone(),
+                expected_pointer_epoch: 2,
+                environment_digest: rel1.environment_digest.clone(),
+            },
+        )
+        .await;
+        assert!(rb_err.is_err());
+        assert_coded_refusal_wire_and_client(&rb_raw, "delivery_surface_changed", None);
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_rb
+        );
+        let ptr_id = format!("profile-pointer-{profile_id}");
+        let ptr_before_rb: crate::release_store::PersistentProfilePointer = {
+            let mut s = store.session().await.unwrap();
+            s.need(&admin_ctx, "pointer", &ptr_id).await.unwrap()
+        };
+        assert_eq!(ptr_before_rb.epoch, 2);
+        assert_eq!(
+            ptr_before_rb.active_release_id.as_deref(),
+            Some(app2.id.as_str())
+        );
+
+        // 8) Restore ds1 -> Rollback to rel1 succeeds (pointer epoch -> 3)!
+        set_current_selection(ds1.id.clone(), true).await;
+        let (rb_ok, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            admin_peer,
+            admin_secret,
+            FormalOperatorCommand::Rollback {
+                profile_id: profile_id.into(),
+                target_release_id: rel1.id.clone(),
+                expected_pointer_epoch: 2,
+                environment_digest: rel1.environment_digest.clone(),
+            },
+        )
+        .await;
+        rb_ok.unwrap();
+        let ptr_after_rb: crate::release_store::PersistentProfilePointer = {
+            let mut s = store.session().await.unwrap();
+            s.need(&admin_ctx, "pointer", &ptr_id).await.unwrap()
+        };
+        assert_eq!(ptr_after_rb.epoch, 3);
+        assert_eq!(
+            ptr_after_rb.active_release_id.as_deref(),
+            Some(rel1.id.as_str())
+        );
+
+        // 9) V2 / legacy ApproveResponse omits the delivery_environment_digest key completely.
+        {
+            let mut legacy_rel = rel1.clone();
+            legacy_rel.delivery_environment_digest = None;
+            let legacy_resp = ApproveResponse::from_release_and_parent(
+                legacy_rel,
+                ApproveLineageParent::EmptyRoot {
+                    id: root_1.id.clone(),
+                },
+            );
+            let legacy_json = serde_json::to_value(&legacy_resp).unwrap();
+            assert!(legacy_json.get("delivery_environment_digest").is_none());
+        }
 
         store.close().await;
         println!("{DONE}");
