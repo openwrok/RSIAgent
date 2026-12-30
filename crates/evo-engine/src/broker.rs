@@ -287,6 +287,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         namespace: &str,
         request: crate::model::FormalTaskRequest,
     ) -> Result<crate::streaming_evaluator::ExecutionReceiptV2> {
+        crate::optimization::refuse_job_group(&request.task.ticket_id)?;
         let ctx = self.broker_context(namespace)?;
         let capability = self.transport.formal_capability().ok_or(Error::Forbidden)?;
         let now = self.now()?;
@@ -924,6 +925,32 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         })
     }
 
+    /// Why a reservation that was never dispatched must not be sent any more.
+    /// Read in the Session that releases it, so that the answer and the release
+    /// are one write.
+    async fn unsent_refusal(
+        &self,
+        session: &mut Session,
+        ctx: &Context,
+        request: &ModelRequest,
+        call: &BudgetCallRecord,
+    ) -> Result<Option<&'static str>> {
+        if call.state != BudgetCallState::Reserved || call.dispatch_id.is_some() {
+            return Ok(None);
+        }
+        if self.unserved_model_refusal(request).is_some() {
+            return Ok(Some("configuration_mismatch"));
+        }
+        let Some(service_id) = self.transport.service_id() else {
+            return Ok(None);
+        };
+        Ok(match session.service_state(ctx, service_id).await? {
+            ServiceState::Active => None,
+            ServiceState::Retired => Some("routing_service_retired"),
+            ServiceState::Unregistered => Some("configuration_mismatch"),
+        })
+    }
+
     async fn release_pre_dispatch(
         &self,
         mut session: Session,
@@ -997,6 +1024,7 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
         {
             return Err(Error::Forbidden);
         }
+        crate::optimization::refuse_job_group(&request.episode_id)?;
         if let Err(error) = request.validate() {
             return Ok(ModelResponse::Rejected {
                 request_id: request.request_id,
@@ -1054,7 +1082,8 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
                 dispatch: RejectedDispatch::NotDispatched,
             });
         };
-        // A call already on the ledger is not judged again: it may be paid for.
+        // A call already on the ledger is judged only once it is known to be
+        // unsent: a dispatched one may be paid for.
         if !recorded && let Some(refusal) = self.unserved_model_refusal(&request) {
             return Ok(refusal);
         }
@@ -1151,19 +1180,17 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             .root_budget(&ctx, &self.config.billing_scope)
             .await?
             .ok_or(Error::Budget)?;
-        if root.currency != self.config.currency
-            || root.pricing_version != self.config.pricing_version
-            || self.config.max_cost_micros > root.per_call_cap_micros
-        {
+        let unsent = self
+            .unsent_refusal(&mut session, &ctx, &request, &call)
+            .await?;
+        if let Some(code) = unsent.or_else(|| {
+            (root.currency != self.config.currency
+                || root.pricing_version != self.config.pricing_version
+                || self.config.max_cost_micros > root.per_call_cap_micros)
+                .then_some("configuration_mismatch")
+        }) {
             return self
-                .release_pre_dispatch(
-                    session,
-                    &ctx,
-                    &request,
-                    &root,
-                    &fence,
-                    "configuration_mismatch",
-                )
+                .release_pre_dispatch(session, &ctx, &request, &root, &fence, code)
                 .await;
         }
         let decision = match self
@@ -1274,6 +1301,9 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
     ) -> Result<ModelResponse> {
         bound.validate()?;
         let request = bound.request.clone();
+        if management.is_none() {
+            crate::optimization::refuse_job_group(&request.episode_id)?;
+        }
         let ctx = self.broker_context(&request.namespace)?;
         let now = self.now()?;
         let lease_until = now
@@ -1471,14 +1501,14 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             lease_epoch: call.lease_epoch,
             now,
         };
-        let refusal = if root.currency != self.config.currency
-            || root.pricing_version != self.config.pricing_version
-            || self.config.max_cost_micros > root.per_call_cap_micros
-        {
-            Some("configuration_mismatch".to_string())
-        } else {
-            None
-        };
+        let unsent =
+            crate::boxed(|| self.unsent_refusal(&mut session, &ctx, &request, &call)).await?;
+        let refusal = unsent.or_else(|| {
+            (root.currency != self.config.currency
+                || root.pricing_version != self.config.pricing_version
+                || self.config.max_cost_micros > root.per_call_cap_micros)
+                .then_some("configuration_mismatch")
+        });
         let decision = if let Some(reason) = refusal {
             let released = session
                 .release_undispatched_budget_call(
@@ -1638,6 +1668,41 @@ fn configuration_mismatch_refusal(request_id: String) -> ModelResponse {
         reason: format!("{PRE_DISPATCH_REASON_PREFIX}configuration_mismatch"),
         dispatch: RejectedDispatch::NotDispatched,
     }
+}
+
+/// Releases what an interrupted owner reserved for `request` on a service that
+/// has since been retired. A dispatched call is left to settle.
+pub(crate) async fn release_retired_reservation(
+    store: &Store,
+    ctx: &Context,
+    billing_scope: &str,
+    request: &ModelRequest,
+) -> Result<()> {
+    let mut session = store.session().await?;
+    let Some(call) = session
+        .budget_call(ctx, billing_scope, &request.request_id)
+        .await?
+    else {
+        return Ok(());
+    };
+    if call.state != BudgetCallState::Reserved
+        || call.dispatch_id.is_some()
+        || call.actual_input_digest != request.cache_key_digest
+    {
+        return Ok(());
+    }
+    let fence = BudgetCallFence {
+        billing_scope: call.billing_scope,
+        call_id: call.call_id,
+        actual_input_digest: call.actual_input_digest,
+        lease_token: call.lease_token,
+        lease_epoch: call.lease_epoch,
+        now: evo_core::now()?,
+    };
+    session
+        .release_undispatched_budget_call(ctx, &fence, RETIRED_SERVICE_REASON)
+        .await?;
+    session.commit().await
 }
 
 pub(crate) fn retired_service_refusal(request_id: String) -> ModelResponse {
@@ -2128,7 +2193,8 @@ fn undispatched_terminal_response(
                 "source_revoked"
                 | "unauthorized"
                 | "group_namespace_mismatch"
-                | "configuration_mismatch" => ModelRejectionKind::Unauthorized,
+                | "configuration_mismatch"
+                | "routing_service_retired" => ModelRejectionKind::Unauthorized,
                 "root_concurrency_limit"
                 | "root_authorization_missing"
                 | "per_call_cap_exceeded"

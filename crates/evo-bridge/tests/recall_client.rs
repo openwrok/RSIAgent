@@ -460,13 +460,13 @@ async fn recall_end_to_end_delivers_three_segments_persists_state_handles_compac
     let status1: Value = serde_json::from_str(res1.stderr_lines.last().unwrap()).unwrap();
     assert_eq!(status1["status"], "delivered");
 
-    // Verify sent prepare payload redacted goal secret and sent v2 memory block with mode="query".
+    // Verify sent prepare payload redacted goal secret and sent v2 memory block with mode="relevance".
     {
         let sent = &captured_prepares.lock().unwrap()[0];
         assert_eq!(sent["protocol_version"], 2);
         assert_eq!(sent["capabilities"], json!(["fs_read"]));
         assert_eq!(sent["memory"]["bank_id"], "bank-one");
-        assert_eq!(sent["memory"]["mode"], "query");
+        assert_eq!(sent["memory"]["mode"], "relevance");
         assert!(
             !sent["goal"]
                 .as_str()
@@ -804,4 +804,266 @@ fn compact_count_state_file_matches_state_counters_norm_vectors() {
         .join(format!("{}.compact.json", sid.as_str()));
     let written = std::fs::read_to_string(&compact_path).unwrap();
     assert_eq!(written, expected_wire);
+}
+
+const RECALL_PROXY_CHILD_ENDPOINT: &str = "RSIA_TEST_RECALL_PROXY_ENDPOINT";
+const RECALL_PROXY_CHILD_TOKEN_FILE: &str = "RSIA_TEST_RECALL_PROXY_TOKEN_FILE";
+const RECALL_PROXY_CHILD_STATE_DIR: &str = "RSIA_TEST_RECALL_PROXY_STATE_DIR";
+
+#[tokio::test]
+async fn recall_ignores_http_https_all_proxy_env_vars() {
+    use axum::http::header;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if let (Ok(ep), Ok(tok_file), Ok(state_dir)) = (
+        std::env::var(RECALL_PROXY_CHILD_ENDPOINT),
+        std::env::var(RECALL_PROXY_CHILD_TOKEN_FILE),
+        std::env::var(RECALL_PROXY_CHILD_STATE_DIR),
+    ) {
+        let rules = TripwireSet::from_rules(vec![]);
+        let opts = RecallRequestOptions {
+            endpoint: ep,
+            token_file: PathBuf::from(tok_file),
+            tool: Tool::Generic,
+            part: RecallPart::All,
+            state_dir: PathBuf::from(&state_dir),
+            bank_id: None,
+            scopes: vec!["proj:testscope".into()],
+        };
+        let input = json!({
+            "schema": "rsia.hook_input.v1",
+            "session_id": "sess-proxy-child-1",
+            "prompt": "direct loopback",
+            "event": "user_prompt",
+            "cwd": state_dir,
+            "host_model": null,
+            "host_version": null
+        });
+        let res = run_recall(
+            &opts,
+            input.to_string().as_bytes(),
+            &rules,
+            RECALL_TOTAL_TIMEOUT,
+        )
+        .await;
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.stdout.contains("<rsia_memory_context "),
+            "recall child must reach direct serve ignoring proxy env vars: {res:?}"
+        );
+        return;
+    }
+
+    let tok = "tok_recall_proxy_secret_0123456789abcdef";
+    let dir = TempDir::new().unwrap();
+    let tok_file = write_token_file(dir.path(), "agent.tok", &format!("{tok}\n"));
+    let state_root = dir.path().join("st-proxy");
+
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_tok_hits = Arc::new(AtomicUsize::new(0));
+    let ph = proxy_hits.clone();
+    let pth = proxy_tok_hits.clone();
+    let proxy_app = Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+        let ph = ph.clone();
+        let pth = pth.clone();
+        async move {
+            ph.fetch_add(1, Ordering::SeqCst);
+            if req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains(tok))
+            {
+                pth.fetch_add(1, Ordering::SeqCst);
+            }
+            StatusCode::BAD_GATEWAY
+        }
+    });
+    let proxy_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://127.0.0.1:{}", proxy_l.local_addr().unwrap().port());
+    let proxy_srv = tokio::spawn(async move {
+        let _ = axum::serve(proxy_l, proxy_app).await;
+    });
+
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let dh = direct_hits.clone();
+    let direct_app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let dh = dh.clone();
+                async move {
+                    dh.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "caller": {"role": "agent", "ingress": "mcp_bridge"},
+                            "memory_banks": [{"bank_id": "bank_1", "bank_epoch_id": "bep_1", "state": "active"}]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "run": {"id": "run_proxy_direct_1"},
+                        "skills": [],
+                        "memory_context": {
+                            "receipt_id": "rcpt_proxy_1",
+                            "text": "<rsia_memory_context watermark=\"rsia-derived:0000000000000000000000000000000000000000000000000000000000000000\">\nok\n</rsia_memory_context>"
+                        }
+                    })),
+                )
+            }),
+        );
+    let direct_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_ep = format!("http://127.0.0.1:{}", direct_l.local_addr().unwrap().port());
+    let direct_srv = tokio::spawn(async move {
+        let _ = axum::serve(direct_l, direct_app).await;
+    });
+
+    let tok_str = tok_file.to_string_lossy().into_owned();
+    let st_str = state_root.to_string_lossy().into_owned();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "recall_ignores_http_https_all_proxy_env_vars",
+                "--nocapture",
+            ])
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env(RECALL_PROXY_CHILD_ENDPOINT, &direct_ep)
+            .env(RECALL_PROXY_CHILD_TOKEN_FILE, &tok_str)
+            .env(RECALL_PROXY_CHILD_STATE_DIR, &st_str)
+            .output()
+            .expect("spawn child recall proxy test")
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        out.status.success(),
+        "recall proxy child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "recall must never contact HTTP_PROXY/HTTPS_PROXY/ALL_PROXY"
+    );
+    assert_eq!(
+        proxy_tok_hits.load(Ordering::SeqCst),
+        0,
+        "recall must never send token to proxy"
+    );
+
+    direct_srv.abort();
+    proxy_srv.abort();
+}
+
+#[tokio::test]
+async fn recall_refuses_307_and_302_redirects_without_forwarding_token() {
+    use axum::http::header;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tok = "tok_recall_redir_secret_0123456789abcdef";
+    let dir = TempDir::new().unwrap();
+    let tok_file = write_token_file(dir.path(), "agent.tok", &format!("{tok}\n"));
+    let rules = TripwireSet::from_rules(vec![]);
+
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let second_tok_hits = Arc::new(AtomicUsize::new(0));
+    let sh = second_hits.clone();
+    let sth = second_tok_hits.clone();
+    let second_app = Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+        let sh = sh.clone();
+        let sth = sth.clone();
+        async move {
+            sh.fetch_add(1, Ordering::SeqCst);
+            if req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains(tok))
+            {
+                sth.fetch_add(1, Ordering::SeqCst);
+            }
+            StatusCode::OK
+        }
+    });
+    let second_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_url = format!("http://127.0.0.1:{}", second_l.local_addr().unwrap().port());
+    let second_srv = tokio::spawn(async move {
+        let _ = axum::serve(second_l, second_app).await;
+    });
+
+    for code in [StatusCode::TEMPORARY_REDIRECT, StatusCode::FOUND] {
+        let target = format!("{second_url}/v2/health");
+        let redir_app = Router::new().fallback(move || {
+            let target = target.clone();
+            async move { (code, [(header::LOCATION, target)], "") }
+        });
+        let redir_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_ep = format!("http://127.0.0.1:{}", redir_l.local_addr().unwrap().port());
+        let redir_srv = tokio::spawn(async move {
+            let _ = axum::serve(redir_l, redir_app).await;
+        });
+
+        let st = dir.path().join(format!("st-redir-{}", code.as_u16()));
+        let opts = RecallRequestOptions {
+            endpoint: redir_ep,
+            token_file: tok_file.clone(),
+            tool: Tool::Generic,
+            part: RecallPart::All,
+            state_dir: st,
+            bank_id: None,
+            scopes: vec!["proj:testscope".into()],
+        };
+        let input = json!({
+            "schema": "rsia.hook_input.v1",
+            "session_id": format!("sess-redir-{}", code.as_u16()),
+            "prompt": "check redirect",
+            "event": "user_prompt",
+            "cwd": dir.path().to_str().unwrap(),
+            "host_model": null,
+            "host_version": null
+        });
+        let res = run_recall(
+            &opts,
+            input.to_string().as_bytes(),
+            &rules,
+            RECALL_TOTAL_TIMEOUT,
+        )
+        .await;
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.is_empty());
+        assert_eq!(
+            second_hits.load(Ordering::SeqCst),
+            0,
+            "recall must not follow {code} redirect to second address"
+        );
+        assert_eq!(
+            second_tok_hits.load(Ordering::SeqCst),
+            0,
+            "recall must not leak token across {code} redirect"
+        );
+        redir_srv.abort();
+    }
+
+    second_srv.abort();
 }

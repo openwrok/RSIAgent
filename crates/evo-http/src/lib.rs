@@ -15,7 +15,8 @@ use evo_core::{
     Context, Error, Feedback, Inspect, Prepare, Proposal, Role, Validate, hash, identifier,
 };
 use evo_engine::dispatch::{
-    CommandError, CommandRefusal, ManagementOutcome, authorize_command, command_refusal,
+    CommandError, CommandRefusal, ManagementOutcome, VIEW_REQUEST_MAX_BYTES, ViewContext,
+    authorize_command, command_refusal, is_view_wired,
 };
 use evo_engine::evidence::StoredTraceAuthority;
 use evo_engine::release_store::{AppliedRequestMaterial, TrustedHostExecutionEvidence};
@@ -1074,7 +1075,15 @@ async fn management(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let identity = state.auth.authenticate_identity(&headers)?;
+    if let Some(entry) = evo_core::management_registry::lookup(&operation)
+        && entry.plane == evo_core::management_registry::Plane::Dispatch
+        && entry.execution == evo_core::management_registry::ExecutionKind::SyncReadonlyView
+        && entry.role == evo_core::management_registry::RoleRequirement::ViewReader
+    {
+        return management_view(&state, identity, entry.name, body).await;
+    }
+    let caller = identity.context()?;
     if matches!(
         operation.as_str(),
         "backup.create"
@@ -1090,6 +1099,59 @@ async fn management(
     reject_body_identity(&body)?;
     let outcome = state.management.execute(&caller, &operation, body).await;
     management_response(&operation, outcome)
+}
+
+async fn management_view(
+    state: &HttpState,
+    identity: &AuthIdentity,
+    operation: &str,
+    body: Bytes,
+) -> std::result::Result<Json<Value>, HttpError> {
+    // Role check runs before wiring lookup, the 16 KiB view body-size limit,
+    // and JSON parsing so Agent, Host, and Worker receive 403 forbidden on
+    // payloads within the outer 64 KiB HTTP limit (plan2:AM-27, plan2:H1-02).
+    // The outer 64 KiB RequestBodyLimitLayer and body read run before role
+    // checking, matching every other route on this server.
+    if !identity.role().can_read_views() {
+        return Err(HttpError::new(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    if !is_view_wired(operation) {
+        return Err(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "management_operation_not_wired",
+        ));
+    }
+    if body.len() > VIEW_REQUEST_MAX_BYTES {
+        return Err(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "view_bound_exceeded",
+        ));
+    }
+    let value = parse_unique_value(&body, "invalid_input")?;
+    reject_body_identity(&value)?;
+    let view_ctx = ViewContext::new(identity.namespace())?;
+    let response = state
+        .management
+        .execute_view(&view_ctx, operation, &value, body.len())
+        .await
+        .map_err(view_error)?;
+    Ok(Json(response))
+}
+
+fn view_error(error: Error) -> HttpError {
+    match error {
+        Error::Invalid(message) if message == "view_bound_exceeded" => {
+            HttpError::new(StatusCode::BAD_REQUEST, "view_bound_exceeded")
+        }
+        Error::Invalid(message) if message == "invalid_cursor" => {
+            HttpError::new(StatusCode::BAD_REQUEST, "invalid_cursor")
+        }
+        Error::Invalid(message) if message == "management_operation_not_wired" => {
+            HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
+        }
+        Error::Invalid(_) => HttpError::new(StatusCode::BAD_REQUEST, "invalid_input"),
+        other => other.into(),
+    }
 }
 
 /// The answer to what `execute` returned for `operation`.

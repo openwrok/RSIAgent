@@ -310,7 +310,7 @@ fn current_euid() -> Result<u32, CaptureError> {
     }
 }
 
-/// Ensures `dir` exists as a non-symlink directory owned by the current euid
+/// Ensures `dir` exists as a non-symlink directory owned by `expected_uid`
 /// with exact mode `0700`, creating it with `0700` if absent (plan2:RV-73,
 /// plan2:RV-80).
 ///
@@ -318,7 +318,9 @@ fn current_euid() -> Result<u32, CaptureError> {
 ///
 /// Returns [`CaptureError::StateDirInvalid`] if an existing path is a symlink,
 /// non-directory, wrong owner, or not mode `0700`.
-pub fn ensure_state_dir(dir: &Path) -> Result<(), CaptureError> {
+pub(crate) fn ensure_state_dir_for_uid(dir: &Path, expected_uid: u32) -> Result<(), CaptureError> {
+    #[cfg(not(unix))]
+    let _ = expected_uid;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -326,8 +328,7 @@ pub fn ensure_state_dir(dir: &Path) -> Result<(), CaptureError> {
             }
             #[cfg(unix)]
             {
-                let euid = current_euid()?;
-                if meta.uid() != euid || (meta.permissions().mode() & 0o7777) != 0o700 {
+                if meta.uid() != expected_uid || (meta.permissions().mode() & 0o7777) != 0o700 {
                     return Err(CaptureError::StateDirInvalid);
                 }
             }
@@ -353,6 +354,87 @@ pub fn ensure_state_dir(dir: &Path) -> Result<(), CaptureError> {
     }
 }
 
+/// Ensures `dir` exists as a non-symlink directory owned by the current euid
+/// with exact mode `0700`, creating it with `0700` if absent (plan2:RV-73,
+/// plan2:RV-80).
+///
+/// # Errors
+///
+/// Returns [`CaptureError::StateDirInvalid`] if an existing path is a symlink,
+/// non-directory, wrong owner, or not mode `0700`.
+pub fn ensure_state_dir(dir: &Path) -> Result<(), CaptureError> {
+    #[cfg(unix)]
+    let expected_uid = current_euid()?;
+    #[cfg(not(unix))]
+    let expected_uid = 0;
+    ensure_state_dir_for_uid(dir, expected_uid)
+}
+
+/// Verifies that if `path` exists, it is a regular non-symlink file owned by
+/// `expected_uid` (plan2:RV-73, plan2:RV-80).
+///
+/// Returns `Ok(false)` when `path` does not exist, `Ok(true)` when valid, and
+/// `Err(CaptureError::StateDirInvalid)` on symlink, non-file, or owner mismatch.
+pub(crate) fn verify_existing_state_file_for_uid(
+    path: &Path,
+    expected_uid: u32,
+) -> Result<bool, CaptureError> {
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CaptureError::StateDirInvalid);
+            }
+            #[cfg(unix)]
+            {
+                if meta.uid() != expected_uid {
+                    return Err(CaptureError::StateDirInvalid);
+                }
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(CaptureError::StateDirInvalid),
+    }
+}
+
+/// Verifies that if `path` exists, it is a regular non-symlink file owned by
+/// the current effective UID (plan2:RV-73, plan2:RV-80).
+pub(crate) fn verify_existing_state_file(path: &Path) -> Result<bool, CaptureError> {
+    #[cfg(unix)]
+    let expected_uid = current_euid()?;
+    #[cfg(not(unix))]
+    let expected_uid = 0;
+    verify_existing_state_file_for_uid(path, expected_uid)
+}
+
+pub(crate) fn open_state_file_read_nofollow(path: &Path) -> Result<Option<File>, CaptureError> {
+    if !verify_existing_state_file(path)? {
+        return Ok(None);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(OPEN_NOFOLLOW_CLOEXEC);
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CaptureError::StateDirInvalid),
+    };
+    let meta = file.metadata().map_err(|_| CaptureError::StateDirInvalid)?;
+    if !meta.file_type().is_file() {
+        return Err(CaptureError::StateDirInvalid);
+    }
+    #[cfg(unix)]
+    {
+        if meta.uid() != current_euid()? {
+            return Err(CaptureError::StateDirInvalid);
+        }
+    }
+    Ok(Some(file))
+}
+
 pub(crate) fn ensure_state_tree(state_root: &Path, tool_dir: &Path) -> Result<(), CaptureError> {
     ensure_state_dir(state_root)?;
     ensure_state_dir(tool_dir)?;
@@ -368,11 +450,7 @@ pub(crate) fn acquire_session_lock(
     lock_path: &Path,
     timeout: Duration,
 ) -> Result<SessionLockGuard, CaptureError> {
-    if let Ok(meta) = fs::symlink_metadata(lock_path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(CaptureError::StateDirInvalid);
-    }
+    let _ = verify_existing_state_file(lock_path)?;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -395,7 +473,27 @@ pub(crate) fn acquire_session_lock(
     }
 }
 
-pub(crate) fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
+pub(crate) fn sync_parent_dir(dir: &Path) -> Result<(), CaptureError> {
+    let dir_file = File::open(dir).map_err(|_| CaptureError::IoError)?;
+    dir_file.sync_all().map_err(|_| CaptureError::IoError)
+}
+
+pub(crate) fn remove_file_and_sync_dir(path: &Path) -> Result<(), CaptureError> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(CaptureError::IoError),
+    }
+    if let Some(parent) = path.parent() {
+        sync_parent_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn atomic_write_0600_with<F>(path: &Path, write_fn: F) -> Result<(), CaptureError>
+where
+    F: FnOnce(&mut File) -> std::io::Result<()>,
+{
     let parent = path.parent().ok_or(CaptureError::IoError)?;
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -406,7 +504,7 @@ pub(crate) fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), Capture
     #[cfg(unix)]
     opts.mode(0o600).custom_flags(OPEN_NOFOLLOW_CLOEXEC);
     let mut file = opts.open(&tmp).map_err(|_| CaptureError::IoError)?;
-    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+    if write_fn(&mut file).is_err() || file.sync_all().is_err() {
         let _ = fs::remove_file(&tmp);
         return Err(CaptureError::IoError);
     }
@@ -422,7 +520,12 @@ pub(crate) fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), Capture
         let _ = fs::remove_file(&tmp);
         return Err(CaptureError::IoError);
     }
+    sync_parent_dir(parent)?;
     Ok(())
+}
+
+pub(crate) fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
+    atomic_write_0600_with(path, |file| file.write_all(bytes))
 }
 
 /// Outcome of appending events to the locked session buffer.
@@ -451,16 +554,11 @@ pub fn append_buffer_events(
     lock_timeout: Duration,
 ) -> Result<(usize, usize), CaptureError> {
     let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
-    if let Ok(meta) = fs::symlink_metadata(&paths.events)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(CaptureError::StateDirInvalid);
+    let mut existing = Vec::new();
+    if let Some(mut f) = open_state_file_read_nofollow(&paths.events)? {
+        f.read_to_end(&mut existing)
+            .map_err(|_| CaptureError::IoError)?;
     }
-    let mut existing = match fs::read(&paths.events) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(_) => return Err(CaptureError::IoError),
-    };
     for ev in events {
         existing.extend_from_slice(ev.to_buffer_line_utf8().as_bytes());
     }
@@ -474,7 +572,8 @@ pub fn append_buffer_events(
 ///
 /// # Errors
 ///
-/// Returns [`CaptureError::LockContended`] or [`CaptureError::IoError`].
+/// Returns [`CaptureError::LockContended`], [`CaptureError::StateDirInvalid`],
+/// or [`CaptureError::IoError`].
 pub fn read_buffer_events(
     paths: &StatePaths,
     lock_timeout: Duration,
@@ -483,16 +582,16 @@ pub fn read_buffer_events(
     read_buffer_events_unlocked(&paths.events)
 }
 
-fn read_buffer_events_unlocked(events_path: &Path) -> Result<Vec<BufferEvent>, CaptureError> {
+pub(crate) fn read_buffer_bytes_and_events_unlocked(
+    events_path: &Path,
+) -> Result<(usize, Vec<BufferEvent>), CaptureError> {
+    let Some(mut f) = open_state_file_read_nofollow(events_path)? else {
+        return Ok((0, Vec::new()));
+    };
     let mut raw = String::new();
-    match File::open(events_path) {
-        Ok(mut f) => {
-            f.read_to_string(&mut raw)
-                .map_err(|_| CaptureError::IoError)?;
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(CaptureError::IoError),
-    }
+    f.read_to_string(&mut raw)
+        .map_err(|_| CaptureError::IoError)?;
+    let raw_bytes = raw.len();
     let mut out = Vec::new();
     for line in raw.lines() {
         if line.is_empty() {
@@ -502,7 +601,62 @@ fn read_buffer_events_unlocked(events_path: &Path) -> Result<Vec<BufferEvent>, C
             serde_json::from_str(line).map_err(|_| CaptureError::PayloadSchemaChanged)?;
         out.push(ev);
     }
-    Ok(out)
+    Ok((raw_bytes, out))
+}
+
+fn read_buffer_events_unlocked(events_path: &Path) -> Result<Vec<BufferEvent>, CaptureError> {
+    read_buffer_bytes_and_events_unlocked(events_path).map(|(_, events)| events)
+}
+
+pub(crate) fn write_remaining_events_unlocked(
+    paths: &StatePaths,
+    remaining: &[BufferEvent],
+) -> Result<(), CaptureError> {
+    if remaining.is_empty() {
+        remove_file_and_sync_dir(&paths.events)
+    } else {
+        let mut rest_bytes = Vec::new();
+        for ev in remaining {
+            rest_bytes.extend_from_slice(ev.to_buffer_line_utf8().as_bytes());
+        }
+        atomic_write_0600(&paths.events, &rest_bytes)
+    }
+}
+
+/// Checks whether `<session_id>.events.jsonl` has reached the flush threshold
+/// WITHOUT truncating or modifying `events.jsonl` (plan2:RV-80, plan2:D-115).
+pub(crate) fn peek_flush_threshold(
+    paths: &StatePaths,
+    lock_timeout: Duration,
+) -> Result<bool, CaptureError> {
+    let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
+    let (buffered_bytes, events) = read_buffer_bytes_and_events_unlocked(&paths.events)?;
+    Ok(events.len() >= FLUSH_THRESHOLD_EVENTS || buffered_bytes >= FLUSH_THRESHOLD_BYTES)
+}
+
+/// Counts buffered events under lock while enforcing symlink/owner validation.
+pub(crate) fn count_buffer_events_locked(
+    paths: &StatePaths,
+    lock_timeout: Duration,
+) -> Result<usize, CaptureError> {
+    let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
+    let (_, events) = read_buffer_bytes_and_events_unlocked(&paths.events)?;
+    Ok(events.len())
+}
+
+/// Removes `<session_id>.events.jsonl` under lock ONLY if it is absent or empty.
+/// Returns `Ok(true)` if empty/removed, or `Ok(false)` if new events are present.
+pub(crate) fn remove_empty_buffer_locked(
+    paths: &StatePaths,
+    lock_timeout: Duration,
+) -> Result<bool, CaptureError> {
+    let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
+    let (_, events) = read_buffer_bytes_and_events_unlocked(&paths.events)?;
+    if !events.is_empty() {
+        return Ok(false);
+    }
+    remove_file_and_sync_dir(&paths.events)?;
+    Ok(true)
 }
 
 /// Runs `rsia capture --phase event` strictly offline (ZERO network I/O):
@@ -605,18 +759,7 @@ pub fn prepare_flush_batch(
     lock_timeout: Duration,
 ) -> Result<FlushDecision, CaptureError> {
     let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
-    let raw = match fs::read(&paths.events) {
-        Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(FlushDecision::BelowThreshold {
-                buffered_events: 0,
-                buffered_bytes: 0,
-            });
-        }
-        Err(_) => return Err(CaptureError::IoError),
-    };
-    let buffered_bytes = raw.len();
-    let events = read_buffer_events_unlocked(&paths.events)?;
+    let (buffered_bytes, events) = read_buffer_bytes_and_events_unlocked(&paths.events)?;
     let buffered_events = events.len();
     if buffered_events < FLUSH_THRESHOLD_EVENTS && buffered_bytes < FLUSH_THRESHOLD_BYTES {
         return Ok(FlushDecision::BelowThreshold {
@@ -838,4 +981,121 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_and_file_owner_check_rejects_mismatched_uid_on_valid_modes() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("owned-dir");
+        fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let state_file = state_dir.join("session.events.jsonl");
+        fs::write(&state_file, b"{}\n").unwrap();
+        fs::set_permissions(&state_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let my_uid = current_euid().unwrap();
+        let foreign_uid = my_uid.wrapping_add(1);
+
+        // Matching UID succeeds on real 0700 dir and 0600 file.
+        ensure_state_dir_for_uid(&state_dir, my_uid).unwrap();
+        assert!(verify_existing_state_file_for_uid(&state_file, my_uid).unwrap());
+
+        // Mismatched UID MUST fail even when permissions are strictly 0700 / 0600.
+        assert_eq!(
+            ensure_state_dir_for_uid(&state_dir, foreign_uid),
+            Err(CaptureError::StateDirInvalid)
+        );
+        assert_eq!(
+            verify_existing_state_file_for_uid(&state_file, foreign_uid),
+            Err(CaptureError::StateDirInvalid)
+        );
+    }
+
+    #[test]
+    fn atomic_write_mid_write_and_rename_failures_leave_no_partial_or_tmp_files() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("state.json");
+        atomic_write_0600(&dest, b"ORIGINAL_COMPLETE").unwrap();
+
+        // 1. Mid-write failure after writing partial bytes preserves original file and leaves 0 tmp files.
+        let mid_err = atomic_write_0600_with(&dest, |f| {
+            f.write_all(b"HALF_WRITTEN_")?;
+            Err(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "simulated disk full",
+            ))
+        });
+        assert_eq!(mid_err, Err(CaptureError::IoError));
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"ORIGINAL_COMPLETE",
+            "mid-write failure must never corrupt or leave a half-written target file"
+        );
+
+        // 2. Rename failure (target is an existing non-empty directory) leaves 0 tmp files.
+        let dir_target = tmp.path().join("occupied-dir");
+        fs::create_dir(&dir_target).unwrap();
+        fs::write(dir_target.join("keep"), b"x").unwrap();
+        let ren_err = atomic_write_0600(&dir_target, b"NEW_DATA");
+        assert_eq!(ren_err, Err(CaptureError::IoError));
+        assert!(dir_target.is_dir());
+
+        let leftovers: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with(".rsia-capture-tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic write failures must leave zero temp files: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn remove_empty_buffer_locked_preserves_non_empty_events_file() {
+        let tmp = TempDir::new().unwrap();
+        let st = tmp.path().join("state");
+        let sid = scope::derive_session_id(Tool::ClaudeCode, "sess-rm-empty").unwrap();
+        let paths = StatePaths::new(&st, Tool::ClaudeCode, &sid);
+        ensure_state_tree(&st, &paths.tool_dir).unwrap();
+
+        let ev = BufferEvent {
+            call_id: Some("c1".into()),
+            command: Some("echo keep".into()),
+            content: Some("keep".into()),
+            exit_code: Some(0),
+            kind: crate::capture::convert::EventKind::ToolResult,
+            outcome: Some(Outcome::Ok),
+            path: None,
+            role: None,
+            tool_class: Some(crate::capture::convert::ToolClass::Exec),
+        };
+        append_buffer_events(&paths, &[ev], Duration::from_secs(1)).unwrap();
+
+        assert!(
+            !remove_empty_buffer_locked(&paths, Duration::from_secs(1)).unwrap(),
+            "non-empty events.jsonl must NEVER be removed"
+        );
+        assert!(paths.events.exists());
+        assert_eq!(
+            read_buffer_events(&paths, Duration::from_secs(1))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Once empty, remove_empty_buffer_locked deletes it cleanly.
+        atomic_write_0600(&paths.events, b"").unwrap();
+        assert!(remove_empty_buffer_locked(&paths, Duration::from_secs(1)).unwrap());
+        assert!(!paths.events.exists());
+    }
 }
