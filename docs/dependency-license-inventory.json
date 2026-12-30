@@ -1,13 +1,13 @@
 {
   "inputs": {
-    "cargo_lock_sha256": "293496500abd018f9cb4c24c90dc3b14eda2086713b87415853a785f427064d6",
+    "cargo_lock_sha256": "7e7ca587576e07cd1ae589a49ab968c1e84b1eeb26906fd7bda168480f1b6b30",
     "manifests": {
       "Cargo.toml": "2694682937a02cc7b0a76b7ced7a72bf5dcb1a2a61068e9d12b2dd3b8ec97c70",
       "apps/rsia-bench/Cargo.toml": "cdbe6d5a83c9db70671cf446f65779cb400792900aeb9a04415e3bdafe8c4196",
       "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
       "crates/evo-bridge/Cargo.toml": "feb75b357bc0142ee65a982b9e42b47257eebadc4c35a68cd7971fcc0fe6105a",
       "crates/evo-core/Cargo.toml": "8590eff19bfdfb84533c5ba625f6878cbea53658ebcac06f78a6370ca6890dbd",
-      "crates/evo-engine/Cargo.toml": "f113680f8179d1b8089df666e6d6aa8b4034cab65575e340ee153b8c9afd7d73",
+      "crates/evo-engine/Cargo.toml": "ce6d51fc5842d3b12bb0f7bdd72250e2ea4818415e3521a17e66b2a9cc7dc6d4",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
       "crates/evo-mcp-schema/Cargo.toml": "3d410d4f3b0a2c01fa65f3cb5172de9f83612ff3d4a0e78e90588b2fdcc08821",
       "crates/evo-mcp/Cargo.toml": "c2b9950af91ececea3a9ccdc5f051c2308552f7cdc208f5f192a7ed9a7c4c680",

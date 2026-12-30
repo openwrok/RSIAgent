@@ -107,6 +107,19 @@ pub fn echo_spans_json(spans: &[EchoSpan]) -> Result<(String, bool)> {
 /// section; a closing tag found first takes the whole section, because the lines
 /// above it may be the rest of an injected block. No spans and no gaps.
 pub fn strip_diff(diff: &str) -> StrippedDiff {
+    let mut text = String::with_capacity(diff.len());
+    let mut end = 0;
+    for range in diff_removed(diff) {
+        text.push_str(&diff[end..range.start]);
+        end = range.end;
+    }
+    text.push_str(&diff[end..]);
+    let changed = text != diff;
+    StrippedDiff { text, changed }
+}
+
+/// The byte ranges `strip_diff` removes, ordered and disjoint.
+pub(crate) fn diff_removed(diff: &str) -> Vec<Range<usize>> {
     // Only LF ends a line.
     let mut starts = vec![0];
     starts.extend(
@@ -115,23 +128,23 @@ pub fn strip_diff(diff: &str) -> StrippedDiff {
             .filter(|&at| at > 0 && diff.as_bytes()[at - 1] == b'\n'),
     );
     starts.push(diff.len());
-    let mut text = String::with_capacity(diff.len());
+    let mut removed = Vec::new();
     for bounds in starts.windows(2) {
-        let scan = scan(&diff[bounds[0]..bounds[1]]);
-        match scan.cut {
-            Some(cut) if cut.closing => {}
-            Some(_) => {
-                text.push_str(&scan.kept);
-                // The next file header must stay at the start of a line.
-                if bounds[1] < diff.len() {
-                    text.push('\n');
-                }
-            }
-            None => text.push_str(&scan.kept),
+        let (start, end) = (bounds[0], bounds[1]);
+        let scan = scan(&diff[start..end]);
+        if matches!(scan.cut, Some(Cut { closing: true, .. })) {
+            removed.push(start..end);
+            continue;
+        }
+        for wrapper in &scan.wrappers {
+            removed.push(start + wrapper.range.start..start + wrapper.range.end);
+        }
+        if let Some(cut) = scan.cut {
+            // The next file header must stay at the start of a line.
+            removed.push(start + cut.at..end - usize::from(end < diff.len()));
         }
     }
-    let changed = text != diff;
-    StrippedDiff { text, changed }
+    removed
 }
 
 /// Whether a hand-written correction holds the start of a wrapper tag, which
