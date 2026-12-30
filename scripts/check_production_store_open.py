@@ -14,9 +14,14 @@ CHAR_START = re.compile("'(?:\\\\(?:u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|.)|[^'\\
 
 SITES = {
     ("apps/rsia/src/main.rs", "bootstrap"): 1,
+    ("apps/rsia/src/main.rs", "upgrade_snapshot"): 1,
     ("crates/evo-engine/src/formal_authority.rs", "serve_owned"): 1,
     # The benchmark's own temporary database, never a data directory.
     ("apps/rsia-bench/src/capacity.rs", "fresh_store"): 1,
+}
+
+NON_MIGRATING_OPENERS = {
+    ("crates/evo-storage/src/upgrade_snapshot.rs", "open_upgrade_database"),
 }
 
 
@@ -194,8 +199,43 @@ def check_tree(root: Path) -> list[str]:
             names.update(re.findall(r"\btype\s+([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*\s*::\s*)*" + name + r"\s*;", joined))
         if names == previous: break
     regex = r"\b(" + "|".join(sorted(names)) + r")\s*(?:>\s*)?::\s*open\b"
+    non_mig_names = {"open_upgrade_database"}
+    while True:
+        previous = set(non_mig_names)
+        for name in previous:
+            non_mig_names.update(re.findall(r"\b" + name + r"\s+as\s+([A-Za-z_]\w*)", joined))
+        if non_mig_names == previous: break
+    non_mig_regex = r"\b(" + "|".join(sorted(non_mig_names)) + r")\b"
+    non_mig_defs = []
     for relative, code in contents.items():
         spans = functions(code)
+        for name, start, end in spans:
+            if name in non_mig_names:
+                non_mig_defs.append((relative, name, code[start:end]))
+        for match in re.finditer(non_mig_regex, code):
+            # Ignore `use ...::open_upgrade_database` import paths and the single definition header.
+            line_start = code.rfind("\n", 0, match.start()) + 1
+            line_prefix = code[line_start:match.start()]
+            if re.search(r"\b(?:pub\s+)?use\b", line_prefix) or re.search(r"\bfn\s+$", line_prefix):
+                continue
+            owners = [(name, start, end) for name, start, end in spans if start < match.start() < end]
+            owner = min(owners, key=lambda x: x[2]-x[1]) if owners else ("<outside function>", 0, len(code))
+            key = (relative, owner[0])
+            if match.group(1) != "open_upgrade_database" or key != ("apps/rsia/src/main.rs", "upgrade_snapshot") or not re.match(r"\s*\(", code[match.end():]):
+                errors.append(f"{relative}:{owner[0]}: unregistered or aliased open_upgrade_database")
+                continue
+            counts[key] += 1
+            body = code[owner[1]:owner[2]]
+            offset = match.start() - owner[1]
+            gate = re.search(r"\bmount_gate\s*\(\s*&db_path\s*,\s*None\s*\)", body)
+            if gate is None or gate.start() >= offset:
+                errors.append(f"{relative}:{owner[0]}: open_upgrade_database precedes shared mount_gate")
+            if len(re.findall(r"\b_data_lock\b", body)) != 1:
+                errors.append(f"{relative}:{owner[0]}: _data_lock must remain held to function return")
+            if gate is not None and body[:gate.start()].count("{") - body[:gate.start()].count("}") != 1:
+                errors.append(f"{relative}:{owner[0]}: _data_lock must be owned by the function scope")
+            if not re.search(r"\bhandle\s*\.\s*close\s*\(\s*\)\s*\.\s*await", body[offset:]):
+                errors.append(f"{relative}:{owner[0]}: missing handle.close().await before guard release")
         for match in re.finditer(regex, code):
             owners = [(name, start, end) for name, start, end in spans if start < match.start() < end]
             owner = min(owners, key=lambda x: x[2]-x[1]) if owners else ("<outside function>",0,len(code))
@@ -284,6 +324,12 @@ def check_tree(root: Path) -> list[str]:
         body = re.sub(r"\s+", "", open_bodies[0])
         if ".connect_lazy_with(opts)" not in body or closing not in body:
             errors.append("Store::open must await pool close on connection or migration error")
+    if len(non_mig_defs) != 1 or (non_mig_defs[0][0], non_mig_defs[0][1]) not in NON_MIGRATING_OPENERS:
+        errors.append("storage must have one reviewed open_upgrade_database implementation")
+    else:
+        nm_body = re.sub(r"\s+", "", non_mig_defs[0][2])
+        if ".create_if_missing(false)" not in nm_body or ".read_only(true)" not in nm_body or "migrate!" in nm_body:
+            errors.append("open_upgrade_database must be read-only, non-creating, and non-migrating")
     return errors
 
 

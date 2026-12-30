@@ -231,6 +231,12 @@ async fn submit_stays_fail_closed_with_zero_writes_for_registered_but_unimplemen
                 ("development.probe_compose.enable" | "development.probe_compose.disable", _) => {
                     "invalid management payload"
                 }
+                // host_surface.register migrated from the unwired set to its
+                // strict rsia.host_surface_register.v1 wire (plan2:D-57,
+                // plan2:AM-41, plan2:H2-10): this boundary payload carries
+                // schema_version instead of schema, so it is refused before any
+                // session with zero writes.
+                ("host_surface.register", _) => "unsupported management payload schema",
                 // monitoring.environment.record stays unwired in this
                 // drift-only range: its Host entry and same-session registered
                 // control source are not implemented here.

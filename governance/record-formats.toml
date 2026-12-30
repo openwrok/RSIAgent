@@ -475,6 +475,11 @@ reason = "the digest input of the host capability surface projection; never stor
 anchor = "plan2:AM-41"
 
 [[not_a_format_added]]
+name = "rsia.host_surface_register.v1"
+reason = "request payload schema for host_surface.register; stored inside rsia.management_private_input.v1 rather than as a standalone object"
+anchor = "plan2:AM-41"
+
+[[not_a_format_added]]
 name = "rsia.identities.v1"
 reason = "local startup identity configuration file read by rsia serve; never stored in SQLite"
 anchor = "plan2:AM-22"

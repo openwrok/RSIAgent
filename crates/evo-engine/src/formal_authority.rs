@@ -1014,14 +1014,22 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
         }
         return Ok("rsia.legacy_source_selection.v1".into());
     }
+    if kind == "artifact"
+        && body.get("schema_version").is_none()
+        && body.get("schema").and_then(Value::as_str)
+            == Some(crate::host_certification::HOST_CERTIFICATION_SCHEMA)
+    {
+        let raw = serde_json::to_string(body).map_err(|_| Error::Internal)?;
+        let cert = crate::host_certification::HostCertificationV1::parse(&raw)
+            .map_err(|_| Error::Conflict("invalid host certification dependency".into()))?;
+        if cert.id != id {
+            return Err(Error::Conflict("host certification identity alias".into()));
+        }
+        return Ok(crate::host_certification::HOST_CERTIFICATION_SCHEMA.into());
+    }
     let schema = body
         .get("schema_version")
         .and_then(Value::as_str)
-        .or_else(|| {
-            body.get("schema")
-                .and_then(Value::as_str)
-                .filter(|s| *s == crate::host_certification::HOST_CERTIFICATION_SCHEMA)
-        })
         .ok_or_else(|| Error::Conflict("dependency missing typed schema".into()))?;
     let supported = match kind {
         "run" => schema == "rsia.optimization.source.v1",
@@ -1060,7 +1068,6 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.release_candidate.v2"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
-                | crate::host_certification::HOST_CERTIFICATION_SCHEMA
                 | DELIVERY_SURFACE_SCHEMA
                 | DELIVERY_SURFACE_SELECTION_SCHEMA
                 | "rsia.run_application.v1"
@@ -1232,13 +1239,6 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
         "rsia.host_surface_record.v2" => {
             let record: crate::release_store::HostSurfaceRecordV2 = decode(body.clone())?;
             crate::release_store::validate_host_record_v2_source(&record)?;
-        }
-        crate::host_certification::HOST_CERTIFICATION_SCHEMA => {
-            let cert: crate::host_certification::HostCertificationV1 = decode(body.clone())?;
-            if cert.schema != crate::host_certification::HOST_CERTIFICATION_SCHEMA || cert.id != id
-            {
-                return Err(Error::Conflict("host certification id alias".into()));
-            }
         }
         DELIVERY_SURFACE_SCHEMA => {
             let record: DeliverySurfaceRecordV1 = decode(body.clone())?;
@@ -1430,9 +1430,9 @@ pub async fn read_typed_closure(
             | "rsia.profile_pointer.v1"
             | "rsia.host_surface_record.v1"
             | "rsia.host_surface_record.v2"
-            | crate::host_certification::HOST_CERTIFICATION_SCHEMA
             | DELIVERY_SURFACE_SCHEMA
-            | DELIVERY_SURFACE_SELECTION_SCHEMA => Some(Role::Admin),
+            | DELIVERY_SURFACE_SELECTION_SCHEMA
+            | crate::host_certification::HOST_CERTIFICATION_SCHEMA => Some(Role::Admin),
             FORMAL_SCHEMA | CURRENT_FORMAL_SCHEMA | "rsia.independent_grade_capture.v1" => {
                 Some(Role::Evaluator)
             }
@@ -46615,6 +46615,164 @@ c.close()
         println!("{DONE}");
     }
 
+    /// Pins that `FormalRegistry::freeze_profile` (`freeze_profile_original`)
+    /// refuses to endorse a same-`id` profile body that was mutated in place
+    /// in SQLite: returns `Forbidden`, leaves full-database zero writes, and
+    /// does not attest the tampered body (plan2:D-124).
+    #[tokio::test]
+    async fn t6b_freeze_profile_original_refuses_tampered_same_id_preimage_with_zero_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("t6b_tampered_same_id.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin_v1 = Context::new("n", "t6b-admin", Role::Admin).unwrap();
+        let host_v1 = RegisteredFormalHost {
+            id: "host-t6b-v1".into(),
+            schema_version: HOST_SCHEMA.into(),
+            namespace: "n".into(),
+            host_id: "h-t6b".into(),
+            host_version: "1.0".into(),
+            code_digest: hash(b"t6b-host-code"),
+            grader_code_digest: hash(b"t6b-grader-code"),
+            host_uid: 1001,
+            grader_uid: 1002,
+            administrator_uid: 1003,
+            host_workspace: "/tmp/t6b-host".into(),
+            grader_workspace: "/tmp/t6b-grader".into(),
+            grader_credential_environment_key: "RSIA_GRADER_KEY".into(),
+            host_principal: hash(b"t6b-host-p"),
+            grader_principal: hash(b"t6b-grader-p"),
+            administrator_principal: hash(b"t6b-admin-p"),
+            worker_principal: hash(b"t6b-worker-p"),
+            credential_binding_digest: hash(b"t6b-cred-bind"),
+            isolated_workspace_digest: hash(b"t6b-iso-ws"),
+            grader_workspace_digest: hash(b"t6b-g-ws"),
+            snapshot: SystemSnapshot {
+                schema_version: "rsia.system_snapshot.v1".into(),
+                profile_id: "prof-t6b-v1".into(),
+                host_id: "h-t6b".into(),
+                host_version: "1.0".into(),
+                model_id: "m1".into(),
+                tools: vec![],
+                mandatory_context_digest: hash(b"mc"),
+            },
+            capabilities: evo_core::contract::HostCapabilities {
+                available: Default::default(),
+                granted: Default::default(),
+            },
+            host_surface_digest: hash(b"hs"),
+            adapter_digest: hash(b"ad"),
+            authorized_by: "t6b-admin".into(),
+        };
+        let prov_v1 = RegisteredExternalProvider {
+            id: "prov-t6b-v1".into(),
+            schema_version: PROVIDER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host_v1.id.clone(),
+            endpoint: "https://provider.invalid/v1".into(),
+            provider_model: "m1".into(),
+            model_digest: hash(b"m1"),
+            transport_code_digest: hash(b"tc"),
+            credential_environment_key: "RSIA_P".into(),
+            credential_principal: host_v1.host_principal.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1,
+            output_micros_per_million_tokens: 1,
+            max_output_tokens: 128,
+            authorized_by: "t6b-admin".into(),
+        };
+        FormalRegistry::register_host(&admin_v1, &store, host_v1.clone())
+            .await
+            .unwrap();
+        FormalRegistry::register_provider(&admin_v1, &store, prov_v1.clone())
+            .await
+            .unwrap();
+        let prof_v1 = FrozenCompilerProfile {
+            id: "prof-reg-t6b-1".into(),
+            schema_version: PROFILE_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_id: "prof-t6b-v1".into(),
+            version: 1,
+            host_registration_id: host_v1.id.clone(),
+            provider_registration_id: prov_v1.id.clone(),
+            resource_instrumentation_id: None,
+            system_snapshot: host_v1.snapshot.clone(),
+            capabilities: host_v1.capabilities.clone(),
+            environment_digest: hash(b"t6b-env"),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: "t6b-admin".into(),
+        };
+        FormalRegistry::freeze_profile(&admin_v1, &store, prof_v1.clone())
+            .await
+            .unwrap();
+
+        // Confirm initial profile verifies cleanly before in-place tampering.
+        {
+            let mut s = store.session().await.unwrap();
+            let closure = read_typed_closure(
+                &mut s,
+                &admin_v1,
+                &[("artifact".into(), prof_v1.id.clone())],
+            )
+            .await
+            .unwrap();
+            assert!(closure.nodes.iter().any(|n| n.id == prof_v1.id));
+            s.commit().await.unwrap();
+        }
+
+        // Mutate the stored profile body in place under the exact same id.
+        let mut tampered = prof_v1.clone();
+        tampered.authorized_by = "different-admin".into();
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_v1,
+                "artifact",
+                &tampered.id,
+                admin_v1.actor(),
+                &tampered,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        // Re-invoking freeze_profile on the mutated same-id body must return
+        // Forbidden and write nothing across all SQLite tables.
+        let dump_before = dump_sqlite_all_tables(&db_path);
+        let changed_admin = Context::new("n", "different-admin", Role::Admin).unwrap();
+        let res = FormalRegistry::freeze_profile(&changed_admin, &store, tampered.clone()).await;
+        assert!(
+            matches!(res, Err(Error::Forbidden)),
+            "expected Forbidden when freeze_profile is called on tampered same-id body, got {res:?}"
+        );
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            dump_before,
+            "refused freeze_profile on tampered same-id body must leave zero writes"
+        );
+        {
+            let mut s = store.session().await.unwrap();
+            assert!(
+                read_typed_closure(
+                    &mut s,
+                    &admin_v1,
+                    &[("artifact".into(), tampered.id.clone())],
+                )
+                .await
+                .is_err(),
+                "tampered profile body must remain unattested after refused freeze_profile"
+            );
+            s.commit().await.unwrap();
+        }
+
+        store.close().await;
+    }
+
     /// T7 (plan2:UV-38): All seven commands routed directly through
     /// `PrincipalAuthorityService::execute` enforce Check 1
     /// (`registration_not_latest`) and Check 2 (`registration_stale`) / chain
@@ -78146,10 +78304,10 @@ mod lc_05_and_socket_ancestor_tests {
             );
             assert_eq!(
                 String::from_utf8_lossy(&ok_out.stdout).trim(),
-                "PRODUCTION_STORE_OPEN_OK sites=3 shared_lock=true"
+                "PRODUCTION_STORE_OPEN_OK sites=4 shared_lock=true"
             );
 
-            // Copy the six inspected production files into a temporary tree to test CLI exit != 0.
+            // Copy the seven inspected production files into a temporary tree to test CLI exit != 0.
             let tmp_repo = cwd.join("lc05-sites-copy");
             let inspected = [
                 "apps/rsia/src/main.rs",
@@ -78157,6 +78315,7 @@ mod lc_05_and_socket_ancestor_tests {
                 "crates/evo-engine/src/formal_authority.rs",
                 "crates/evo-engine/src/data_directory_lock.rs",
                 "crates/evo-storage/src/lib.rs",
+                "crates/evo-storage/src/upgrade_snapshot.rs",
                 "apps/rsia-bench/src/capacity.rs",
             ];
             for rel in inspected {
