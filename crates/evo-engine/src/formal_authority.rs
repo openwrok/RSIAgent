@@ -44607,6 +44607,89 @@ mod commit_execution_tests {
         ));
         assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_scan);
 
+        // 5d) within lease AND scanned by recover_interrupted_dispatches (simulated serve restart, plan2:H2-12)
+        // -> dispatched formal call is preserved, and CommitExecution succeeds with Combination 1 receipt + capture!
+        let (ticket_live, target_live, input_live) =
+            make_ticket("ce11", "billing-ce-11", "ctrl-ce-11").await;
+        let prep_live = run_prepare_at(
+            &ticket_live.id,
+            &target_live,
+            ExecutionSide::Candidate,
+            &input_live,
+            50,
+            3_600,
+            29_700,
+        )
+        .await;
+        let recovered_live = store.recover_interrupted_dispatches(29_750).await.unwrap();
+        assert!(
+            !recovered_live
+                .iter()
+                .any(|k| k.call_id == prep_live.call_id)
+        );
+        let pre_commit_call = store
+            .budget_call(&admin_ctx, "billing-ce-11", &prep_live.call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pre_commit_call.state,
+            evo_storage::budget::BudgetCallState::Dispatched
+        );
+        assert!(!pre_commit_call.execution_closed);
+        let out_live = run_commit_at(
+            host_peer.clone(),
+            &ticket_live.id,
+            &target_live,
+            ExecutionSide::Candidate,
+            &prep_live.dispatch_id,
+            420,
+            CommitExecutionOutcome::Response {
+                response_utf8: make_provider_body(
+                    "resp-ce-live-restart",
+                    "model-v3",
+                    "survived in-lease restart",
+                    1_000,
+                    100,
+                ),
+            },
+            29_800,
+        )
+        .await;
+        let OperatorOutcome::Complete(live_val) = out_live else {
+            panic!(
+                "in-lease CommitExecution after startup recovery must succeed, got {out_live:?}"
+            );
+        };
+        let live_resp: CommitExecutionResponse = serde_json::from_value(live_val).unwrap();
+        live_resp.validate_shape().unwrap();
+        assert_eq!(
+            live_resp.receipt_id.as_deref(),
+            Some(
+                formal_execution_receipt_id(&prep_live.dispatch_id)
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            live_resp.capture_id.as_deref(),
+            Some(formal_capture_id(&prep_live.dispatch_id).unwrap().as_str())
+        );
+        assert_eq!(live_resp.call_state, CommitExecutionCallState::Finalized);
+        assert_eq!(live_resp.response_usable, Some(true));
+        assert_eq!(live_resp.block_reason, None);
+        let post_commit_call = store
+            .budget_call(&admin_ctx, "billing-ce-11", &prep_live.call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            post_commit_call.state,
+            evo_storage::budget::BudgetCallState::Finalized
+        );
+        assert!(post_commit_call.execution_closed);
+        assert_eq!(post_commit_call.response_usable, Some(true));
+
         // --- PART 6: Post-receipt source_revoked redaction (Combination 2), Security gates, and V2 invariance ---
         crate::lifecycle::LifecycleCoordinator::revoke_source(
             &admin_ctx,
