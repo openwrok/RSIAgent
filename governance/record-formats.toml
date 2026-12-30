@@ -517,22 +517,12 @@ occurrence_time = "none"
 
 [[format]]
 schema = "rsia.development_step_control.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "keep_metadata"
-occurrence_time = ""
-[format.named_only]
-reason = "the record type and its checks exist; nothing writes or reads it yet"
-anchor = "plan2:D-123"
-pattern = 'rsia\.development_step_control\.v1|\bSTEP_CONTROL_SCHEMA\b|\bDevelopmentStepControlV1\b'
-[format.named_only.sites]
-"crates/evo-engine/src/step_control.rs::build" = 1
-"crates/evo-engine/src/step_control.rs::const STEP_CONTROL_SCHEMA" = 1
-"crates/evo-engine/src/step_control.rs::impl DevelopmentStepControlV1" = 1
-"crates/evo-engine/src/step_control.rs::struct DevelopmentStepControlV1" = 1
-"crates/evo-engine/src/step_control.rs::validate" = 1
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.model_projection_control.v1"
