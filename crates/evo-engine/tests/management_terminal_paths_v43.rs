@@ -56,7 +56,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     (
         "dispatch.rs",
         "run_optimization_management",
-        4,
+        6,
         AfterClosing(
             "worker outcome, persisted only by finish_observed_worker; a route that cannot be \
              built ends here",
