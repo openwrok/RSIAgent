@@ -437,7 +437,8 @@ try:
     _start_listener(proxy_port, proxy_sock_path)
     _start_listener(arm_port, arm_sock_path)
     proc = subprocess.Popen(cmd_argv, cwd=cwd, stdin=subprocess.DEVNULL)
-    rc = int(proc.wait())
+    raw_rc = int(proc.wait())
+    rc = (128 + (-raw_rc)) if raw_rc < 0 else raw_rc
 finally:
     stop_event.set()
     for srv in listeners:
@@ -558,8 +559,10 @@ def _require_linux() -> None:
 def resolve_sandbox_executable(raw_exe: str | Path) -> str:
     """Resolve a host executable path via os.path.realpath so /etc symlinks land directly under /usr.
 
-    Container-local paths (/workspace, /home/sandbox, /tmp, /run/rsia-sock) and
-    bare command names (no slash) are returned verbatim.
+    Container-local paths (/workspace, /home/sandbox, /run/rsia-sock), nonexistent
+    container /tmp paths, and bare command names (no slash) are returned verbatim.
+    Existing host entries under /tmp/... are resolved via os.path.realpath so symlinks
+    staged under /tmp still resolve to their real host target.
     """
     exe_str = str(raw_exe)
     if not exe_str or "\x00" in exe_str:
@@ -570,11 +573,14 @@ def resolve_sandbox_executable(raw_exe: str | Path) -> str:
         CONTAINER_WORKSPACE,
         CONTAINER_HOME,
         CONTAINER_SOCK_DIR,
-        "/tmp",
     )
     for prefix in container_prefixes:
         if exe_str == prefix or exe_str.startswith(prefix + "/"):
             return exe_str
+    if exe_str == "/tmp":
+        return exe_str
+    if exe_str.startswith("/tmp/") and not os.path.lexists(exe_str):
+        return exe_str
     return os.path.realpath(exe_str)
 
 
@@ -1281,9 +1287,17 @@ class HostTwoPortSocketBridge:
         sel = selectors.DefaultSelector()
         try:
             for srv, port in self._servers:
-                sel.register(srv, selectors.EVENT_READ, data=port)
+                if self._stop.is_set() or srv.fileno() < 0:
+                    return
+                try:
+                    sel.register(srv, selectors.EVENT_READ, data=port)
+                except (OSError, ValueError):
+                    return
             while not self._stop.is_set():
-                events = sel.select(timeout=0.05)
+                try:
+                    events = sel.select(timeout=0.05)
+                except (OSError, ValueError):
+                    break
                 for key, _ in events:
                     srv = key.fileobj
                     assert isinstance(srv, socket.socket)
@@ -1308,13 +1322,13 @@ class HostTwoPortSocketBridge:
             return
         self._closed = True
         self._stop.set()
+        if self._loop_thread is not None:
+            self._loop_thread.join(timeout=2.0)
         for srv, _ in self._servers:
             try:
                 srv.close()
             except OSError:
                 pass
-        if self._loop_thread is not None:
-            self._loop_thread.join(timeout=2.0)
         with self._active_lock:
             active = list(self._active_sockets)
             client_threads = list(self._threads)

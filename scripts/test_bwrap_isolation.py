@@ -779,6 +779,88 @@ class BwrapMountEnvAndBridgeTests(unittest.TestCase):
         self.assertIn("--dev /dev", joined)
         self.assertIn("--tmpfs /tmp", joined)
 
+    def test_resolve_tmp_host_symlink_and_bridge_signal_exit_code(self) -> None:
+        import json as _json
+        import signal as _signal
+        import socket as _socket
+        import subprocess as _subprocess
+        import threading as _threading
+
+        # 1) Existing host symlink under /tmp/... resolves to its real target (Linux TemporaryDirectory
+        #    lives under /tmp), while nonexistent container-local /tmp/... paths stay verbatim.
+        tmp_dir = tempfile.TemporaryDirectory(dir="/tmp", prefix="rsia-tmp-resolve-")
+        self.addCleanup(tmp_dir.cleanup)
+        tmp_name = Path(tmp_dir.name).name
+        real_target = Path(tmp_dir.name) / "python3.12"
+        real_target.write_text("#!/bin/sh\n", encoding="utf-8")
+        link_in_tmp = Path(tmp_dir.name) / "python3"
+        link_in_tmp.symlink_to(real_target)
+
+        raw_tmp_link = f"/tmp/{tmp_name}/python3"
+        self.assertEqual(
+            self.bi.resolve_sandbox_executable(raw_tmp_link),
+            os.path.realpath(real_target),
+        )
+        self.assertEqual(
+            self.bi.resolve_sandbox_executable("/tmp/rsia-nonexistent-in-sandbox-tool"),
+            "/tmp/rsia-nonexistent-in-sandbox-tool",
+        )
+        self.assertEqual(self.bi.resolve_sandbox_executable("/tmp"), "/tmp")
+
+        # 2) _SANDBOX_PID1_BRIDGE_SCRIPT maps negative signal wait codes (-sig) to POSIX 128 + sig
+        #    instead of letting SystemExit(-sig) wrap to (-sig) & 0xFF (e.g. -31 -> 159, not 225).
+        class _FakeSrv:
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                self._closed = _threading.Event()
+
+            def setsockopt(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            def bind(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            def listen(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            def accept(self) -> tuple[Any, Any]:
+                self._closed.wait(timeout=2.0)
+                raise OSError("closed")
+
+            def close(self) -> None:
+                self._closed.set()
+
+        cfg_arg = _json.dumps(
+            {
+                "proxy_port": 18080,
+                "arm_port": 19090,
+                "proxy_sock": "/run/rsia-sock/proxy.sock",
+                "arm_sock": "/run/rsia-sock/arm.sock",
+                "argv": ["/usr/bin/true"],
+                "cwd": "/workspace",
+            }
+        )
+        for wait_rc, expected_exit in ((0, 0), (7, 7), (-9, 137), (-31, 159)):
+            with self.subTest(wait_rc=wait_rc):
+                fake_proc = mock.MagicMock()
+                fake_proc.wait.return_value = wait_rc
+                kill_calls: list[tuple[int, int]] = []
+                with (
+                    mock.patch.object(_socket, "socket", _FakeSrv),
+                    mock.patch.object(_subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(
+                        os, "kill", side_effect=lambda pid, sig: kill_calls.append((pid, sig))
+                    ),
+                    mock.patch.object(os, "waitpid", side_effect=ChildProcessError),
+                    mock.patch.object(sys, "argv", ["bridge", cfg_arg]),
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        exec(
+                            compile(self.bi._SANDBOX_PID1_BRIDGE_SCRIPT, "<bridge>", "exec"),
+                            {},
+                        )
+                self.assertEqual(cm.exception.code, expected_exit)
+                self.assertEqual(kill_calls, [(-1, _signal.SIGKILL)])
+
 
 if __name__ == "__main__":
     unittest.main()
