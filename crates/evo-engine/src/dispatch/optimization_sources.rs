@@ -9,6 +9,7 @@
 
 use super::*;
 use evo_core::contract::{ImproverPatch, PatchOp};
+use evo_core::evidence::{Purpose, SourceSelection};
 use evo_core::skill_edit::{
     MAX_EDITS_PER_BATCH, SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_SCHEMA, SkillEditBatch,
     TextEditOperation,
@@ -32,9 +33,7 @@ pub(super) async fn run(
     match operation {
         "development.edit_template.register" => register_edit_template(ctx, store, payload).await,
         "development.improver_patch.register" => register_improver_patch(ctx, store, payload).await,
-        "optimization.source_selection.grant" => {
-            Err(Error::Invalid("management_operation_not_wired".into()).into())
-        }
+        "optimization.source_selection.grant" => grant_source_selection(ctx, store, payload).await,
         _ => Err(Error::Internal.into()),
     }
 }
@@ -282,5 +281,116 @@ async fn register_improver_patch(
     Ok(serde_json::json!({
         "improver_patch_ref": ref_id,
         "replayed": replayed,
+    }))
+}
+
+async fn grant_source_selection(
+    ctx: &Context,
+    store: &Store,
+    payload: Value,
+) -> std::result::Result<Value, CommandError> {
+    let map = payload.as_object().ok_or_else(invalid_input)?;
+    if map
+        .keys()
+        .any(|key| !matches!(key.as_str(), "request_key" | "selection"))
+    {
+        return Err(invalid_input());
+    }
+    parse_request_key(map)?;
+    let raw_selection = map.get("selection").ok_or_else(invalid_input)?;
+    if !raw_selection.is_object() {
+        return Err(invalid_input());
+    }
+    let selection: SourceSelection =
+        serde_json::from_value(raw_selection.clone()).map_err(|_| invalid_input())?;
+    let reserialized = serde_json::to_value(&selection).map_err(|_| Error::Internal)?;
+    if has_dropped_keys(raw_selection, &reserialized) {
+        return Err(invalid_input());
+    }
+
+    // 1. Outbound grant and structural validation (Forbidden -> 400 invalid_input).
+    selection.validate().map_err(|_| invalid_input())?;
+    if selection.purpose != Purpose::Development || !selection.allow_model_excerpts {
+        return Err(invalid_input());
+    }
+
+    let ref_id = format!("optgrant-{}", fingerprint(&selection)?);
+
+    // 2. Single write session: read current watermark row (missing -> 409 conflict;
+    //    never treat a missing row as level 0 per plan2:D-119 / plan2:RV-114).
+    let mut session = store.session().await?;
+    let watermark = session
+        .watermark(ctx)
+        .await?
+        .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+    let revoke_watermark = u64::try_from(watermark.0).map_err(|_| Error::Internal)?;
+
+    // 3. Source revocation (direct runs and their upstream closure) before
+    //    existence and diagnosis checks (409 source_revoked).
+    let runs: Vec<(String, String)> = selection
+        .run_ids
+        .iter()
+        .map(|run_id| ("run".to_owned(), run_id.clone()))
+        .collect();
+    if crate::revocation_gate::judge_upstream(ctx, &mut session, &runs)
+        .await?
+        .is_some()
+    {
+        return Err(CommandError::refusal("source_revoked"));
+    }
+
+    // 4. Every referenced run must exist and be a valid trusted source (404 / 400)
+    //    before checking diagnosis across all loaded authorities.
+    let mut loaded = Vec::with_capacity(selection.run_ids.len());
+    for run_id in &selection.run_ids {
+        let authority = match crate::evidence::load_stored_source(&mut session, ctx, run_id).await {
+            Ok(authority) => authority,
+            Err(Error::NotFound) => return Err(Error::NotFound.into()),
+            Err(Error::Invalid(_) | Error::Forbidden) => return Err(invalid_input()),
+            Err(other) => return Err(other.into()),
+        };
+        loaded.push((run_id.as_str(), authority));
+    }
+
+    // 5. Reject any source carrying a non-empty `trace.diagnosis` (400 naming only run_id,
+    //    never echoing diagnosis text; kept out of `evidence::store_source_selection`).
+    for (run_id, authority) in &loaded {
+        if authority.trace.diagnosis.is_some() {
+            return Err(CommandError::detailed(
+                "invalid_input",
+                [("field", serde_json::json!(run_id))],
+            ));
+        }
+    }
+
+    // 6. Content-addressed replay: identical existing artifact -> zero writes.
+    if let Some(existing) = session.get::<Value>(ctx, "artifact", &ref_id).await? {
+        if existing == reserialized {
+            return Ok(serde_json::json!({
+                "source_selection_ref": ref_id,
+                "revoke_watermark": revoke_watermark,
+                "replayed": true,
+            }));
+        }
+        return Err(CommandError::refusal("already_exists"));
+    }
+
+    // 7. Store artifact, dependency edges to each run, and audit row atomically.
+    session
+        .put(ctx, "artifact", &ref_id, ctx.actor(), &selection)
+        .await?;
+    for run_id in &selection.run_ids {
+        session
+            .put_edge(ctx, "artifact", &ref_id, "run", run_id)
+            .await?;
+    }
+    session
+        .audit(ctx, "optimization.source.grant", &ref_id)
+        .await?;
+    session.commit().await?;
+    Ok(serde_json::json!({
+        "source_selection_ref": ref_id,
+        "revoke_watermark": revoke_watermark,
+        "replayed": false,
     }))
 }

@@ -140,6 +140,9 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ),
     ("development.improver_patch.register", "invalid_input", 400),
     ("development.improver_patch.register", "already_exists", 409),
+    ("optimization.source_selection.grant", "invalid_input", 400),
+    ("optimization.source_selection.grant", "source_revoked", 409),
+    ("optimization.source_selection.grant", "already_exists", 409),
 ];
 
 /// Submit-time structured refusals for wired `AsyncJob` operations whose
@@ -354,12 +357,11 @@ mod tests {
 
     /// The families whose `run` still refuses. Wiring one takes it out of this
     /// list, and the register check then asks for all of its codes.
-    const UNWIRED: [&[&str]; 8] = [
+    const UNWIRED: [&[&str]; 7] = [
         &memory_bank::OPERATIONS,
         &memory_records_correct::OPERATIONS,
         &budget_amend::OPERATIONS,
         &service_routing::OPERATIONS,
-        &["optimization.source_selection.grant"],
         &memory_policy::OPERATIONS,
         &dev_channel::OPERATIONS,
         &findings_ack::OPERATIONS,
