@@ -807,7 +807,6 @@ where
     F: FnOnce(&Path),
 {
     use std::fs::OpenOptions;
-    use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     // Architecture-specific POSIX open(2) flags and ELOOP errno so we verify
@@ -934,19 +933,38 @@ where
             entry_index,
         ));
     }
-    if meta.len() > max_bytes as u64 {
+    read_bounded_private_bytes(file, meta.len(), max_bytes, too_large_class, entry_index)
+}
+
+/// Three defense-in-depth length guards for private credential/identity reads:
+/// 1. `reported_len > max_bytes`: reject oversized files via `fstat` metadata
+///    before allocating or reading a single byte.
+/// 2. `reader.take(max_bytes + 1)`: cap heap allocation even if the file grows
+///    concurrently after `fstat` or reports a smaller synthetic `st_size`.
+/// 3. `buffer.len() > max_bytes`: reject any read that exceeded `max_bytes`
+///    after `fstat` passed.
+fn read_bounded_private_bytes<R: std::io::Read>(
+    reader: R,
+    reported_len: u64,
+    max_bytes: usize,
+    too_large_class: IdentityErrorClass,
+    entry_index: Option<usize>,
+) -> Result<Vec<u8>, IdentityError> {
+    if reported_len > max_bytes as u64 {
         return Err(IdentityError::new(too_large_class, entry_index));
     }
 
     let mut buffer = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buffer)
-        .map_err(|_| {
-            IdentityError::new(
-                IdentityErrorClass::IdentityFileInvalidPermissions,
-                entry_index,
-            )
-        })?;
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(reader, (max_bytes + 1) as u64),
+        &mut buffer,
+    )
+    .map_err(|_| {
+        IdentityError::new(
+            IdentityErrorClass::IdentityFileInvalidPermissions,
+            entry_index,
+        )
+    })?;
     if buffer.len() > max_bytes {
         return Err(IdentityError::new(too_large_class, entry_index));
     }
@@ -1484,5 +1502,87 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.class(), IdentityErrorClass::IdentityFileOwnerMismatch);
         }
+    }
+
+    #[test]
+    fn bounded_read_guard_1_rejects_fstat_len_before_touching_reader() {
+        struct PanicReader;
+        impl std::io::Read for PanicReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("guard 1 must reject oversized reported_len before reading");
+            }
+        }
+        let err = read_bounded_private_bytes(
+            PanicReader,
+            65,
+            64,
+            IdentityErrorClass::IdentityTokenInvalid,
+            Some(2),
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityTokenInvalid);
+        assert_eq!(err.entry_index(), Some(2));
+    }
+
+    #[test]
+    fn bounded_read_guard_2_take_caps_bytes_pulled_from_oversized_stream() {
+        struct CountingReader {
+            remaining: usize,
+            bytes_pulled: usize,
+        }
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.remaining);
+                for slot in &mut buf[..n] {
+                    *slot = b'a';
+                }
+                self.remaining -= n;
+                self.bytes_pulled += n;
+                Ok(n)
+            }
+        }
+        let mut reader = CountingReader {
+            remaining: 512,
+            bytes_pulled: 0,
+        };
+        let err = read_bounded_private_bytes(
+            &mut reader,
+            0,
+            32,
+            IdentityErrorClass::IdentitySchemaInvalid,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentitySchemaInvalid);
+        assert_eq!(reader.bytes_pulled, 33);
+    }
+
+    #[test]
+    fn bounded_read_guard_3_rejects_concurrent_growth_after_fstat() {
+        // reported_len == max_bytes (passes guard 1), reader yields max_bytes + 1
+        // bytes (fits within take(max_bytes + 1), caught by guard 3).
+        let bytes = vec![b'x'; 65];
+        let err = read_bounded_private_bytes(
+            std::io::Cursor::new(bytes),
+            64,
+            64,
+            IdentityErrorClass::IdentityTokenInvalid,
+            Some(0),
+        )
+        .unwrap_err();
+        assert_eq!(err.class(), IdentityErrorClass::IdentityTokenInvalid);
+        assert_eq!(err.entry_index(), Some(0));
+
+        // Exact boundary max_bytes passes all three guards.
+        let exact = vec![b'x'; 64];
+        let ok = read_bounded_private_bytes(
+            std::io::Cursor::new(exact.clone()),
+            64,
+            64,
+            IdentityErrorClass::IdentityTokenInvalid,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok, exact);
     }
 }
