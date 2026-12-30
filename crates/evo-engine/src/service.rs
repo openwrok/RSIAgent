@@ -471,9 +471,9 @@ impl HostService {
         ensure_unique(&request.evidence_refs, "duplicate evidence reference")?;
         ensure_unique(&request.dependencies, "duplicate dependency")?;
         for evidence_id in &request.evidence_refs {
-            let feedback = session
-                .get::<FeedbackRecord>(caller, "feedback", evidence_id)
-                .await?;
+            let feedback =
+                live_record::<FeedbackRecord>(&mut session, caller, "feedback", evidence_id)
+                    .await?;
             let Some(feedback) = feedback else {
                 if request.kind == evo_core::ArtifactKind::Skill {
                     reject_tool_only_skill_evidence(
@@ -494,7 +494,10 @@ impl HostService {
             }
         }
         for dependency_id in &request.dependencies {
-            let dependency: Candidate = session.need(caller, "candidate", dependency_id).await?;
+            let dependency =
+                live_record::<Candidate>(&mut session, caller, "candidate", dependency_id)
+                    .await?
+                    .ok_or(Error::NotFound)?;
             caller.owns(&dependency.owner)?;
             if matches!(
                 dependency.state,
@@ -959,6 +962,27 @@ fn project_current_skill_material(
         applicability: bundle.skill.applicability,
         counterexample: bundle.skill.counterexample,
     }])
+}
+
+/// A feedback or candidate record to build on. The placeholder that a
+/// revocation cleanup left in its place is refused by name, to its owner only.
+async fn live_record<T: serde::de::DeserializeOwned>(
+    session: &mut Session,
+    caller: &Context,
+    kind: &str,
+    id: &str,
+) -> Result<Option<T>> {
+    let Some(row) = session.object_row(caller, kind, id).await? else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_str(&row.body).map_err(|_| Error::Internal)?;
+    if value["schema_version"] == "rsia.redacted.v1" {
+        caller.owns(&row.owner)?;
+        return Err(Error::Conflict(format!("{kind} {id} was revoked")));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|_| Error::Internal)
 }
 
 async fn owned_value<T>(
