@@ -430,6 +430,11 @@ reason = "preimage of the price version inside a service registration; nothing s
 anchor = "plan2:D-70"
 
 [[not_a_format_added]]
+name = "rsia.memory_ingest.v1"
+reason = "HTTP request wire schema for POST /v1/host/memory/ingest_trace; only its payload_sha256 and extracted records are stored"
+anchor = "plan2:D-64"
+
+[[not_a_format_added]]
 name = "rsia.view_cursor.v1"
 reason = "version inside a paging cursor handed to the caller; nothing stores it"
 anchor = "plan2:H1-04"
