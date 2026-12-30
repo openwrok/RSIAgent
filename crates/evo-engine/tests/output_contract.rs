@@ -732,6 +732,65 @@ async fn an_answer_that_fails_by_itself_is_one_call_and_shape_invalid() {
     }
 }
 
+/// Each refused spelling next to the closest one the contract allows.
+#[tokio::test]
+async fn a_boundary_answer_is_refused_where_its_neighbour_is_taken() {
+    let appended = |at: Value| failure_edit(json!({"op": "insert", "at": at, "text": "x"}));
+    let cases = [
+        (
+            "field name carrying a null",
+            patched(good(), "/edit/field", json!("content")),
+            patched(good(), "/edit/field", json!({"content": null})),
+        ),
+        (
+            "end position carrying a null",
+            appended(json!("end")),
+            appended(json!({"end": null})),
+        ),
+        (
+            "start position carrying a null",
+            appended(json!("start")),
+            appended(json!({"start": null})),
+        ),
+        (
+            "operation name carrying a null",
+            appended(json!("end")),
+            patched(
+                appended(json!("end")),
+                "/edit/operation/op",
+                json!({"insert": null}),
+            ),
+        ),
+        // The batch prefix and its colon take 19 of the 128 bytes of an identifier.
+        (
+            "id one byte too long",
+            patched(good(), "/id", json!("i".repeat(109))),
+            patched(good(), "/id", json!("i".repeat(110))),
+        ),
+    ];
+    for (name, taken, refused) in cases {
+        let world = World::new(skill(PARENT), 1);
+        let model = answering(json!([taken]));
+        let (outcome, _) = world.run(&model).await;
+        assert!(
+            matches!(outcome, OptimizationStepOutcome::CurrentCandidate { .. }),
+            "{name}: {}",
+            class_of(&outcome)
+        );
+
+        let model = answering(json!([refused]));
+        let (outcome, facts) = world.run(&model).await;
+        assert!(
+            matches!(outcome, OptimizationStepOutcome::Rejected { .. }),
+            "{name}: {}",
+            class_of(&outcome)
+        );
+        assert_eq!(class_of(&outcome), "suggestion_shape_invalid", "{name}");
+        assert_eq!(model.requests().len(), 1, "{name}");
+        assert!(compiled_output(&facts).is_none(), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn what_only_the_compiler_can_see_is_edit_compile_failed() {
     let pair = |first: Value, second: Value| {

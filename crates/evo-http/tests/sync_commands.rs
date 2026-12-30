@@ -143,7 +143,8 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         // A wired command refuses the empty body at its own parser.
         let code = match name {
-            "service.routing.bind"
+            "budget.root.amend"
+            | "service.routing.bind"
             | "development.edit_template.register"
             | "development.improver_patch.register"
             | "optimization.source_selection.grant" => "invalid_input",

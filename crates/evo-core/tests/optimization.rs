@@ -8,7 +8,7 @@ use evo_core::optimization::{
     ModelRequestContext, ModelStage, OptimizationTrace, ReflectionBatchKind,
     ReflectionBatchOverflow, ReflectionSlot, RuleHypothesis, RuleHypothesisKind, SelectionEvidence,
     SkillFailureKind, TraceOutcome, TrustedSourceBinding, build_reflection_batches,
-    diagnose_application, merge_suggestions, reflection_slots,
+    diagnose_application, merge_suggestions, parse_model_suggestions, reflection_slots,
 };
 use evo_core::skill_edit::{EvidenceRef, SkillTextEdit, SkillTextField, TextEditOperation};
 
@@ -389,6 +389,26 @@ fn reflection_slots_cap_each_batch_and_report_failure_first() {
             actual: 10
         })
     );
+}
+
+#[test]
+fn a_name_is_read_only_where_it_is_written_as_a_string() {
+    let taken = |field: serde_json::Value, at: serde_json::Value| {
+        let answer = serde_json::json!([{
+            "id": "s", "hypothesis": "h", "batch_ids": [],
+            "support": [], "counterexamples": [], "dependencies": [],
+            "edit": {"field": field, "operation": {"op": "insert", "at": at, "text": "x"}},
+        }]);
+        parse_model_suggestions(&answer.to_string()).is_ok()
+    };
+    for at in ["start", "end"] {
+        assert!(taken("content".into(), at.into()), "{at}");
+        assert!(
+            !taken("content".into(), serde_json::json!({ at: null })),
+            "{at}"
+        );
+    }
+    assert!(!taken(serde_json::json!({"content": null}), "end".into()));
 }
 
 /// A build over `count` successful traces of one family, after `spoil`.
