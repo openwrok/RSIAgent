@@ -1970,35 +1970,6 @@ async fn program_fixture_report_rows_match_the_view() {
     )
     .await
     .unwrap();
-    let live_view = IndependentEvaluationControl::verified_report_view(
-        &current.evaluator,
-        &current.store,
-        &current.ticket_id,
-    )
-    .await
-    .unwrap();
-    {
-        use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
-        let mut conn =
-            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&current.db_path))
-                .await
-                .unwrap();
-        let live_digest: String = sqlx::query_scalar(
-            "SELECT report_digest FROM view_report_index WHERE namespace=? AND report_id=?",
-        )
-        .bind(current.evaluator.namespace())
-        .bind(&current.ticket_id)
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-        assert_eq!(live_digest, live_view.report_digest);
-        // Clear view_report_index so the legacy backfill + untimed path is also verified.
-        sqlx::query("DELETE FROM view_report_index")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-    }
     compare(
         &current.store,
         &current.db_path,

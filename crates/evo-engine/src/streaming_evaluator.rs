@@ -4188,13 +4188,6 @@ impl IndependentEvaluationControl {
             )
             .await?;
         }
-        evo_storage::projection::project_formal_report_in_session(
-            &mut session,
-            ctx,
-            ticket_id,
-            true,
-        )
-        .await?;
         session.commit().await?;
         Ok(formal)
     }
@@ -8751,8 +8744,6 @@ async fn invalidate_in_session(
         &raw_formal,
     )
     .await?;
-    evo_storage::projection::project_formal_report_in_session(session, ctx, &ticket.id, false)
-        .await?;
     Ok(formal)
 }
 
@@ -8805,8 +8796,6 @@ async fn maybe_store_early_formal(
             &raw_formal,
         )
         .await?;
-        evo_storage::projection::project_formal_report_in_session(session, ctx, &ticket.id, false)
-            .await?;
     }
     Ok(())
 }
@@ -11028,13 +11017,6 @@ impl IndependentEvaluationControl {
             &logical_id,
             ctx.actor(),
             &candidate.payload,
-        )
-        .await?;
-        evo_storage::projection::project_formal_report_in_session(
-            &mut session,
-            ctx,
-            &logical_id,
-            false,
         )
         .await?;
         put_fact_edges(&mut session, ctx, &candidate.physical_id, edges).await?;

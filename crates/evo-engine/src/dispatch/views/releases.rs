@@ -179,6 +179,10 @@ struct EvaluatedRelease {
     /// `Some(parent_opt)` when the release record itself decoded and passed its
     /// Admin witness; `None` when the release record itself is unreadable.
     next_parent: Option<Option<String>>,
+    /// `true` when the release failed format, witness, or candidate integrity checks
+    /// and yielded an `unreadable` stub; `false` for verified releases (including
+    /// witnessed `revoked` stubs).
+    is_unreadable: bool,
 }
 
 #[cfg(test)]
@@ -197,6 +201,7 @@ async fn evaluate_release_record(
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent: None,
+            is_unreadable: true,
         });
     };
     if !validate_release_wire(rel_id, profile_id, &release)
@@ -207,6 +212,7 @@ async fn evaluate_release_record(
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent: None,
+            is_unreadable: true,
         });
     }
 
@@ -216,6 +222,7 @@ async fn evaluate_release_record(
         return Ok(EvaluatedRelease {
             item: revoked_stub(rel_id),
             next_parent,
+            is_unreadable: false,
         });
     }
 
@@ -239,11 +246,15 @@ async fn evaluate_release_record(
 
     let Some(cand_kind) = cand_kind else {
         let rev_roots = vec![("artifact".to_owned(), release.candidate_id.clone())];
-        let item = match check_two_stage_revocation(tx, &rev_roots).await {
-            Ok(true) => revoked_stub(rel_id),
-            _ => unreadable_stub(rel_id),
+        let (item, is_unreadable) = match check_two_stage_revocation(tx, &rev_roots).await {
+            Ok(true) => (revoked_stub(rel_id), false),
+            _ => (unreadable_stub(rel_id), true),
         };
-        return Ok(EvaluatedRelease { item, next_parent });
+        return Ok(EvaluatedRelease {
+            item,
+            next_parent,
+            is_unreadable,
+        });
     };
 
     let cand_roots = vec![(cand_kind.to_owned(), release.candidate_id.clone())];
@@ -252,12 +263,14 @@ async fn evaluate_release_record(
             return Ok(EvaluatedRelease {
                 item: revoked_stub(rel_id),
                 next_parent,
+                is_unreadable: false,
             });
         }
         Err(_) => {
             return Ok(EvaluatedRelease {
                 item: unreadable_stub(rel_id),
                 next_parent,
+                is_unreadable: true,
             });
         }
         Ok(false) => {}
@@ -270,18 +283,21 @@ async fn evaluate_release_record(
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent,
+            is_unreadable: true,
         });
     };
     let Ok(candidate) = decode_candidate_record(&release.candidate_id, cand_val) else {
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent,
+            is_unreadable: true,
         });
     };
     if candidate.bundle_digest != release.bundle_digest || candidate.profile_id != profile_id {
         return Ok(EvaluatedRelease {
             item: unreadable_stub(rel_id),
             next_parent,
+            is_unreadable: true,
         });
     }
 
@@ -296,12 +312,14 @@ async fn evaluate_release_record(
                 return Ok(EvaluatedRelease {
                     item: revoked_stub(rel_id),
                     next_parent,
+                    is_unreadable: false,
                 });
             }
             Err(_) => {
                 return Ok(EvaluatedRelease {
                     item: unreadable_stub(rel_id),
                     next_parent,
+                    is_unreadable: true,
                 });
             }
             Ok(false) => {}
@@ -396,6 +414,7 @@ async fn evaluate_release_record(
     Ok(EvaluatedRelease {
         item: Value::Object(obj),
         next_parent,
+        is_unreadable: false,
     })
 }
 
@@ -479,8 +498,10 @@ async fn load_releases_chain(tx: &mut ReadOnlyTx, profile_id: &str) -> Result<Ch
 
     // 3. Scan remaining releases in objects(namespace, kind='release') by id ASC, max 1,000 rows.
     // Pre-filter already-visited lineage nodes, surface unparseable release records via
-    // `truncated = true`, sort by (readable expected_pointer_epoch DESC, id ASC; unreadable last),
-    // truncate to remaining output slots, and evaluate ONLY the items actually returned.
+    // `truncated = true`, sort candidates by (readable expected_pointer_epoch DESC, id ASC;
+    // unreadable last), then evaluate one by one: verified releases fill remaining output slots
+    // first and stop as soon as slots are full, while failing/unwitnessed (`unreadable`) records
+    // are deferred and appended at the end only if slots remain.
     let mut scanned = tx.list_release_objects(MAX_REMAINING_SCAN_ROWS + 1).await?;
     if scanned.len() > MAX_REMAINING_SCAN_ROWS {
         truncated = true;
@@ -528,14 +549,36 @@ async fn load_releases_chain(tx: &mut ReadOnlyTx, profile_id: &str) -> Result<Ch
     });
 
     let remaining_slots = MAX_CHAIN_NODES.saturating_sub(items.len());
-    if remaining_candidates.len() > remaining_slots {
-        truncated = true;
-        remaining_candidates.truncate(remaining_slots);
-    }
+    let mut good_items: Vec<Value> = Vec::with_capacity(remaining_slots);
+    let mut bad_items: Vec<Value> = Vec::new();
+    let mut candidates_iter = remaining_candidates.into_iter();
 
-    for (_, id, raw_val) in remaining_candidates {
-        let eval = evaluate_release_record(tx, &id, profile_id, raw_val).await?;
-        items.push(eval.item);
+    if remaining_slots == 0 {
+        if candidates_iter.next().is_some() {
+            truncated = true;
+        }
+    } else {
+        while let Some((_, id, raw_val)) = candidates_iter.next() {
+            let eval = evaluate_release_record(tx, &id, profile_id, raw_val).await?;
+            if eval.is_unreadable {
+                bad_items.push(eval.item);
+            } else {
+                good_items.push(eval.item);
+                if good_items.len() == remaining_slots {
+                    if candidates_iter.next().is_some() {
+                        truncated = true;
+                    }
+                    break;
+                }
+            }
+        }
+        items.extend(good_items);
+        let slots_left = MAX_CHAIN_NODES.saturating_sub(items.len());
+        if bad_items.len() > slots_left {
+            truncated = true;
+            bad_items.truncate(slots_left);
+        }
+        items.extend(bad_items);
     }
 
     Ok(ChainSnapshot {
@@ -641,28 +684,363 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn presorts_remaining_releases_and_evaluates_only_output_subset() {
+    async fn verified_releases_precede_bad_high_epoch_records_stop_early_and_subtract_lineage() {
+        use crate::formal_authority::content_digest;
+        use crate::release_store::{
+            PersistentRelease, RELEASE_CANDIDATE_SCHEMA, ReleaseCandidateRecord,
+        };
+        use evo_core::contract::{
+            CompileParts, HostCapabilities, ImproverPatch, Profile, SkillPatch, SkillSnapshot,
+            compile_bundle,
+        };
+        use evo_core::{Context, Role, Strategy, fingerprint, hash};
         use evo_storage::{Store, sqlx};
         use std::sync::atomic::Ordering;
 
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("releases_lazy_eval.sqlite3");
+        let db_path = dir.path().join("releases_verified_first.sqlite3");
         let store = Store::open(&db_path).await.unwrap();
-        let ns = "releases-lazy-ns";
-        let prof = "prof-lazy";
+        let ns = "releases-verified-ns";
+        let admin = Context::new(ns, "admin-1", Role::Admin).unwrap();
 
-        // Seed 300 releases with epochs 1..=300 plus 2 unreadable-epoch releases.
+        async fn seed_candidate(
+            store: &Store,
+            admin: &Context,
+            cand_id: &str,
+            profile_id: &str,
+        ) -> String {
+            let profile = Profile {
+                id: profile_id.into(),
+                evolution_enabled: true,
+                parent_digest: hash(b"parent"),
+                baseline_digest: hash(b"baseline"),
+            };
+            let parent_skill = SkillSnapshot {
+                content: format!("skill content for {cand_id}"),
+                applicability: "applies".into(),
+                counterexample: "counter".into(),
+                required_capabilities: vec![],
+                dependencies: vec![],
+            };
+            let bundle = compile_bundle(CompileParts {
+                profile: &profile,
+                parent: &parent_skill,
+                baseline: &SkillSnapshot::empty(),
+                parent_strategy: &Strategy::default(),
+                baseline_strategy: &Strategy::default(),
+                skill_patch: &SkillPatch::default(),
+                improver_patch: &ImproverPatch::default(),
+                caps: &HostCapabilities {
+                    available: BTreeSet::new(),
+                    granted: BTreeSet::new(),
+                },
+                revoked: &BTreeSet::new(),
+            })
+            .unwrap();
+            let bundle_digest = bundle.digest.clone();
+            let cand = ReleaseCandidateRecord {
+                id: cand_id.into(),
+                schema_version: RELEASE_CANDIDATE_SCHEMA.into(),
+                bundle,
+                bundle_digest: bundle_digest.clone(),
+                environment_digest: hash(b"env"),
+                profile_id: profile_id.into(),
+                parent_digest: hash(b"parent"),
+                proposer_actor: "proposer-1".into(),
+                sources: vec![],
+                revoke_watermark: 0,
+            };
+            let cand_val = serde_json::to_value(&cand).unwrap();
+            decode_candidate_record(cand_id, cand_val).expect("fixture candidate must decode");
+            let mut s = store.session().await.unwrap();
+            s.put(admin, "artifact", cand_id, admin.actor(), &cand)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            bundle_digest
+        }
+
+        struct SeedTarget<'a> {
+            profile_id: &'a str,
+            cand_id: &'a str,
+            bundle_digest: &'a str,
+        }
+
+        async fn seed_witnessed_release(
+            s: &mut evo_storage::Session,
+            admin: &Context,
+            target: &SeedTarget<'_>,
+            rel_id: &str,
+            epoch: u64,
+            parent_rel: Option<String>,
+            state: PersistentReleaseState,
+        ) {
+            let rel = PersistentRelease {
+                id: rel_id.into(),
+                schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+                candidate_id: target.cand_id.into(),
+                bundle_digest: target.bundle_digest.into(),
+                environment_digest: hash(b"env"),
+                profile_id: target.profile_id.into(),
+                parent_digest: hash(b"parent"),
+                baseline_bundle_digest: hash(b"baseline"),
+                report_id: format!("rep-{rel_id}"),
+                report_digest: hash(format!("rep-{rel_id}").as_bytes()),
+                proposer_actor: "proposer-1".into(),
+                evaluator_actor: "eval-1".into(),
+                approved_by: admin.actor().into(),
+                expected_parent_release_id: parent_rel,
+                expected_pointer_epoch: epoch,
+                state,
+            };
+            s.put(admin, "release", &rel.id, admin.actor(), &rel)
+                .await
+                .unwrap();
+            let op = format!(
+                "formal.admin.content.v1.{}",
+                fingerprint(&(admin.namespace(), "release", rel_id)).unwrap()
+            );
+            let entity = fingerprint(&(
+                admin.namespace(),
+                "release",
+                rel_id,
+                content_digest(&rel).unwrap(),
+            ))
+            .unwrap();
+            s.audit(admin, &op, &entity).await.unwrap();
+        }
+
+        // --- Profile 1: 300 real witnessed releases + 5 bad high-epoch releases ---
+        let prof_big = "prof-300-good-5-bad";
+        let bundle_big = seed_candidate(&store, &admin, "cand-big", prof_big).await;
+        let target_big = SeedTarget {
+            profile_id: prof_big,
+            cand_id: "cand-big",
+            bundle_digest: &bundle_big,
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            for i in 1..=300u64 {
+                let id = format!("rel-real-{i:04}");
+                seed_witnessed_release(
+                    &mut s,
+                    &admin,
+                    &target_big,
+                    &id,
+                    i,
+                    None,
+                    PersistentReleaseState::Approved,
+                )
+                .await;
+            }
+            s.commit().await.unwrap();
+        }
+
+        // --- Profile 2: fewer than 200 real releases + bad high/low/unreadable epoch ---
+        let prof_few = "prof-few-good";
+        let bundle_few = seed_candidate(&store, &admin, "cand-few", prof_few).await;
+        let target_few = SeedTarget {
+            profile_id: prof_few,
+            cand_id: "cand-few",
+            bundle_digest: &bundle_few,
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            for (id, ep) in [
+                ("rel-good-10", 10u64),
+                ("rel-good-30", 30),
+                ("rel-good-20", 20),
+            ] {
+                seed_witnessed_release(
+                    &mut s,
+                    &admin,
+                    &target_few,
+                    id,
+                    ep,
+                    None,
+                    PersistentReleaseState::Approved,
+                )
+                .await;
+            }
+            s.commit().await.unwrap();
+        }
+
+        // --- Profile 3: 3-node active lineage + 205 remaining real releases ---
+        let prof_lin = "prof-lineage-slots";
+        let bundle_lin = seed_candidate(&store, &admin, "cand-lin", prof_lin).await;
+        let target_lin = SeedTarget {
+            profile_id: prof_lin,
+            cand_id: "cand-lin",
+            bundle_digest: &bundle_lin,
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            seed_witnessed_release(
+                &mut s,
+                &admin,
+                &target_lin,
+                "rel-lin-1",
+                1,
+                None,
+                PersistentReleaseState::Superseded,
+            )
+            .await;
+            seed_witnessed_release(
+                &mut s,
+                &admin,
+                &target_lin,
+                "rel-lin-2",
+                2,
+                Some("rel-lin-1".into()),
+                PersistentReleaseState::Superseded,
+            )
+            .await;
+            seed_witnessed_release(
+                &mut s,
+                &admin,
+                &target_lin,
+                "rel-lin-3",
+                3,
+                Some("rel-lin-2".into()),
+                PersistentReleaseState::Active,
+            )
+            .await;
+            let ptr_id = format!("profile-pointer-{prof_lin}");
+            let ptr = PersistentProfilePointer {
+                id: ptr_id.clone(),
+                schema_version: PROFILE_POINTER_SCHEMA.into(),
+                profile_id: prof_lin.into(),
+                active_release_id: Some("rel-lin-3".into()),
+                active_bundle_digest: Some(bundle_lin.clone()),
+                epoch: 3,
+            };
+            s.put(&admin, "pointer", &ptr.id, admin.actor(), &ptr)
+                .await
+                .unwrap();
+            let op = format!(
+                "formal.admin.content.v1.{}",
+                fingerprint(&(admin.namespace(), "pointer", ptr_id.as_str())).unwrap()
+            );
+            let entity = fingerprint(&(
+                admin.namespace(),
+                "pointer",
+                ptr_id.as_str(),
+                content_digest(&ptr).unwrap(),
+            ))
+            .unwrap();
+            s.audit(&admin, &op, &entity).await.unwrap();
+            for i in 10..=214u64 {
+                let id = format!("rel-rem-{i:04}");
+                seed_witnessed_release(
+                    &mut s,
+                    &admin,
+                    &target_lin,
+                    &id,
+                    100 + i,
+                    None,
+                    PersistentReleaseState::Approved,
+                )
+                .await;
+            }
+            s.commit().await.unwrap();
+        }
+
+        // --- Profile 4: exact 200 real witnessed releases + 1 bad high-epoch release ---
+        let prof_exact = "prof-200-good-1-bad";
+        let bundle_exact = seed_candidate(&store, &admin, "cand-exact", prof_exact).await;
+        let target_exact = SeedTarget {
+            profile_id: prof_exact,
+            cand_id: "cand-exact",
+            bundle_digest: &bundle_exact,
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            for i in 1..=200u64 {
+                let id = format!("rel-ex-{i:04}");
+                seed_witnessed_release(
+                    &mut s,
+                    &admin,
+                    &target_exact,
+                    &id,
+                    i,
+                    None,
+                    PersistentReleaseState::Approved,
+                )
+                .await;
+            }
+            s.commit().await.unwrap();
+        }
+
+        // Insert bad / unwitnessed / malformed rows directly via SQLite so they fail
+        // format or witness validation despite carrying huge expected_pointer_epoch values.
         let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
             .await
             .unwrap();
         let mut tx = pool.begin().await.unwrap();
-        for i in 1..=300usize {
-            let id = format!("rel-z-{i:04}");
+        for (idx, ep) in [
+            u64::MAX,
+            u64::MAX - 1,
+            u64::MAX - 2,
+            9_000_000_000u64,
+            8_000_000_000u64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad_id = format!("rel-bad-huge-{idx}");
+            let body = if idx == 0 {
+                // Valid wire fields but missing Admin content witness
+                serde_json::to_string(&PersistentRelease {
+                    id: bad_id.clone(),
+                    schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+                    candidate_id: "cand-big".into(),
+                    bundle_digest: bundle_big.clone(),
+                    environment_digest: hash(b"env"),
+                    profile_id: prof_big.into(),
+                    parent_digest: hash(b"parent"),
+                    baseline_bundle_digest: hash(b"baseline"),
+                    report_id: "rep-bad".into(),
+                    report_digest: hash(b"rep-bad"),
+                    proposer_actor: "proposer-1".into(),
+                    evaluator_actor: "eval-1".into(),
+                    approved_by: admin.actor().into(),
+                    expected_parent_release_id: None,
+                    expected_pointer_epoch: ep,
+                    state: PersistentReleaseState::Approved,
+                })
+                .unwrap()
+            } else {
+                // Missing required wire fields
+                json!({
+                    "id": bad_id,
+                    "schema_version": PERSISTENT_RELEASE_SCHEMA,
+                    "profile_id": prof_big,
+                    "expected_pointer_epoch": ep,
+                })
+                .to_string()
+            };
+            sqlx::query(
+                "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+                 VALUES (?1, 'release', ?2, 'admin-1', ?3, 1)",
+            )
+            .bind(ns)
+            .bind(&bad_id)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        // Bad rows for prof_few (huge epoch, low epoch, unreadable epoch)
+        for (id, ep_val) in [
+            ("rel-bad-huge", json!(999_999u64)),
+            ("rel-bad-low", json!(5u64)),
+            ("rel-bad-unreadable", json!("nope")),
+        ] {
             let body = json!({
                 "id": id,
                 "schema_version": PERSISTENT_RELEASE_SCHEMA,
-                "profile_id": prof,
-                "expected_pointer_epoch": i,
+                "profile_id": prof_few,
+                "expected_pointer_epoch": ep_val,
             })
             .to_string();
             sqlx::query(
@@ -670,32 +1048,13 @@ mod tests {
                  VALUES (?1, 'release', ?2, 'admin-1', ?3, 1)",
             )
             .bind(ns)
-            .bind(&id)
+            .bind(id)
             .bind(&body)
             .execute(&mut *tx)
             .await
             .unwrap();
         }
-        for bad_id in ["rel-a-bad-epoch-b", "rel-a-bad-epoch-a"] {
-            let body = json!({
-                "id": bad_id,
-                "schema_version": PERSISTENT_RELEASE_SCHEMA,
-                "profile_id": prof,
-                "expected_pointer_epoch": "bad",
-            })
-            .to_string();
-            sqlx::query(
-                "INSERT INTO objects (namespace, kind, id, owner, body, revision)
-                 VALUES (?1, 'release', ?2, 'admin-1', ?3, 1)",
-            )
-            .bind(ns)
-            .bind(bad_id)
-            .bind(&body)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        }
-        // Also seed a small profile with tied epochs and unreadable epochs to verify exact ordering.
+        // Tie-break & unreadable-epoch ordering when all rows are bad
         for (id, ep_val) in [
             ("rel-tie-b", json!(7)),
             ("rel-tie-a", json!(7)),
@@ -721,26 +1080,101 @@ mod tests {
             .await
             .unwrap();
         }
+        // Single bad high-epoch row for prof_exact (tests truncated=true when candidates_iter is exhausted)
+        sqlx::query(
+            "INSERT INTO objects (namespace, kind, id, owner, body, revision)
+             VALUES (?1, 'release', 'rel-ex-bad-top', 'admin-1', ?2, 1)",
+        )
+        .bind(ns)
+        .bind(
+            json!({
+                "id": "rel-ex-bad-top",
+                "schema_version": PERSISTENT_RELEASE_SCHEMA,
+                "profile_id": prof_exact,
+                "expected_pointer_epoch": u64::MAX,
+            })
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         pool.close().await;
 
         let ro = ReadOnlyStore::from_store(&store);
         let mut rtx = ro.begin_read(ns).await.unwrap();
+
+        // 1. 300 real + 5 huge-epoch bad -> all 200 returned are real, truncated=true, early stop at 205 evals.
         TEST_EVALUATE_RELEASE_CALLS.store(0, Ordering::SeqCst);
-        let snap = load_releases_chain(&mut rtx, prof).await.unwrap();
-        let eval_calls = TEST_EVALUATE_RELEASE_CALLS.load(Ordering::SeqCst);
-        let order_snap = load_releases_chain(&mut rtx, "prof-order").await.unwrap();
-        rtx.close().await.unwrap();
-
-        assert_eq!(snap.items.len(), MAX_CHAIN_NODES);
-        assert!(snap.truncated);
-        assert_eq!(
-            eval_calls, MAX_CHAIN_NODES,
-            "must evaluate only the {MAX_CHAIN_NODES} output releases, not all 302 scanned"
+        let snap_big = load_releases_chain(&mut rtx, prof_big).await.unwrap();
+        let eval_big = TEST_EVALUATE_RELEASE_CALLS.load(Ordering::SeqCst);
+        assert_eq!(snap_big.items.len(), MAX_CHAIN_NODES);
+        assert!(snap_big.truncated);
+        assert!(
+            snap_big.items.iter().all(|it| it["state"] == "approved"),
+            "no bad release may evict real releases from the 200-item page: first={:?}",
+            snap_big.items.first()
         );
-        assert_eq!(snap.items[0]["id"], "rel-z-0300");
-        assert_eq!(snap.items[MAX_CHAIN_NODES - 1]["id"], "rel-z-0101");
+        assert_eq!(snap_big.items[0]["id"], "rel-real-0300");
+        assert_eq!(snap_big.items[MAX_CHAIN_NODES - 1]["id"], "rel-real-0101");
+        assert_eq!(
+            eval_big,
+            MAX_CHAIN_NODES + 5,
+            "must stop immediately once {MAX_CHAIN_NODES} good releases are found (5 bad + 200 good, not all 305)"
+        );
 
+        // 2. Fewer than 200 real releases -> good items first (epoch DESC), bad items at the end.
+        let snap_few = load_releases_chain(&mut rtx, prof_few).await.unwrap();
+        assert!(!snap_few.truncated);
+        let few_ids: Vec<&str> = snap_few
+            .items
+            .iter()
+            .map(|it| it["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            few_ids,
+            vec![
+                "rel-good-30",
+                "rel-good-20",
+                "rel-good-10",
+                "rel-bad-huge",
+                "rel-bad-low",
+                "rel-bad-unreadable",
+            ]
+        );
+        assert_eq!(snap_few.items[0]["state"], "approved");
+        assert_eq!(snap_few.items[2]["state"], "approved");
+        assert_eq!(snap_few.items[3]["state"], "unreadable");
+        assert_eq!(snap_few.items[5]["state"], "unreadable");
+
+        // 3. Remaining slots MUST subtract active lineage length (3 lineage + 197 remaining = 200).
+        TEST_EVALUATE_RELEASE_CALLS.store(0, Ordering::SeqCst);
+        let snap_lin = load_releases_chain(&mut rtx, prof_lin).await.unwrap();
+        let eval_lin = TEST_EVALUATE_RELEASE_CALLS.load(Ordering::SeqCst);
+        assert_eq!(
+            snap_lin.items.len(),
+            MAX_CHAIN_NODES,
+            "total items (lineage + remaining) must not exceed {MAX_CHAIN_NODES}"
+        );
+        assert!(snap_lin.truncated);
+        assert_eq!(eval_lin, MAX_CHAIN_NODES);
+        assert_eq!(snap_lin.items[0]["id"], "rel-lin-3");
+        assert_eq!(snap_lin.items[1]["id"], "rel-lin-2");
+        assert_eq!(snap_lin.items[2]["id"], "rel-lin-1");
+        assert_eq!(snap_lin.items[3]["id"], "rel-rem-0214");
+        assert_eq!(snap_lin.items[MAX_CHAIN_NODES - 1]["id"], "rel-rem-0018");
+
+        // 4. Exact 200 real + 1 bad high-epoch -> 200 real items and truncated=true (bad record didn't fit).
+        let snap_exact = load_releases_chain(&mut rtx, prof_exact).await.unwrap();
+        assert_eq!(snap_exact.items.len(), MAX_CHAIN_NODES);
+        assert!(
+            snap_exact.truncated,
+            "omitting a deferred bad record when 200 good records fill all slots must set truncated=true"
+        );
+        assert!(snap_exact.items.iter().all(|it| it["state"] == "approved"));
+
+        // 5. Tie-break & unreadable-last ordering among bad rows.
+        let order_snap = load_releases_chain(&mut rtx, "prof-order").await.unwrap();
         let ordered_ids: Vec<&str> = order_snap
             .items
             .iter()
@@ -757,6 +1191,7 @@ mod tests {
             ]
         );
 
+        rtx.close().await.unwrap();
         store.close().await;
     }
 }

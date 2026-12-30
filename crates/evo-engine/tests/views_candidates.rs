@@ -1017,11 +1017,32 @@ async fn candidate_views_zero_leak_on_revocation_and_conflict_on_tamper_or_missi
         .unwrap();
     }
 
-    // stage_current_bundle live-projects all four staged candidates into view_candidate_index
-    // as pending (`plan2:A1-16`, `plan2:D-82`). Open a read-write pool for tamper checks below.
+    // Seed view_candidate_index rows for cand-revoked and cand-live (both still pending).
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
+    for (seq, cid, bundle) in [
+        (1i64, &rev_cid, &rev_bundle),
+        (2i64, &live_cid, &live_bundle),
+    ] {
+        sqlx::query(
+            "INSERT INTO view_candidate_index
+             (namespace, seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest,
+              report_id, report_digest, profile_id, proposer_actor, state, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, 'proposer-1', 'pending', ?8)",
+        )
+        .bind(NS)
+        .bind(seq)
+        .bind(cid)
+        .bind(&bundle.parent_digest)
+        .bind(&bundle.digest)
+        .bind(d(&format!("em-{cid}")))
+        .bind(profile_id)
+        .bind(1_700_000_000_000 + seq * 1_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
 
     // Revoke rev_src AND unrelated_src (before cleanup runs).
     let rev_job = LifecycleStore::begin_revoke(
