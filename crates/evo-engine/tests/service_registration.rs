@@ -1566,3 +1566,60 @@ async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopbac
         assert_eq!(reqs.lock().unwrap().len(), 1);
     }
 }
+
+/// A stopped parent root cannot fund or create a one-off smoke sub-authorization:
+/// both `begin_smoke_test` and `run_remote_smoke_registration` refuse with
+/// `smoke_parent_exhausted`, zero writes, zero sub-root rows, and zero sends
+/// (plan2:H2-07, plan2:H2-09).
+#[tokio::test]
+async fn a_stopped_parent_root_cannot_open_a_smoke_sub_authorization() {
+    let (dir, store) = funded().await;
+    store
+        .stop_root_budget(&admin(NS), PARENT, "operator_halt", 3)
+        .await
+        .unwrap();
+    let before = ledger(&dir).await;
+
+    // 1. Direct begin_smoke_test refuses with smoke_parent_exhausted and creates no sub-root.
+    let body_begin = priced("reg-stopped-begin", "svc-stopped-begin", 1_000_000, 500_000);
+    conflict(
+        begin(&store, NS, &body_begin).await.map(|_| ()),
+        "smoke_parent_exhausted",
+    );
+    let scope_begin =
+        smoke_billing_scope(NS, "admin-1", "svc-stopped-begin", "reg-stopped-begin").unwrap();
+    assert!(
+        store
+            .root_budget(&admin(NS), &scope_begin)
+            .await
+            .unwrap()
+            .is_none(),
+        "stopped parent must never create a smoke sub-authorization"
+    );
+    assert_eq!(ledger(&dir).await, before);
+
+    // 2. Full run_remote_smoke_registration refuses before any sub-root, call, or send.
+    let body_run = priced("reg-stopped-run", "svc-stopped-run", 1_000_000, 500_000);
+    let sends = Arc::new(AtomicUsize::new(0));
+    let transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: sends.clone(),
+        handler: Arc::new(|_| panic!("smoke transport must never run for a stopped parent root")),
+    };
+    conflict(
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body_run), &transport).await,
+        "smoke_parent_exhausted",
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    let scope_run =
+        smoke_billing_scope(NS, "admin-1", "svc-stopped-run", "reg-stopped-run").unwrap();
+    assert!(
+        store
+            .root_budget(&admin(NS), &scope_run)
+            .await
+            .unwrap()
+            .is_none(),
+        "stopped parent must never create a smoke sub-authorization"
+    );
+    assert_eq!(ledger(&dir).await, before);
+}
