@@ -16,7 +16,7 @@ class ProductionOpenTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="rsia-writer-inventory-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        for relative in ("apps/rsia/src/main.rs", "crates/evo-engine/src/bin/formal_local_host.rs", "crates/evo-engine/src/formal_authority.rs", "crates/evo-engine/src/data_directory_lock.rs", "crates/evo-storage/src/lib.rs"):
+        for relative in ("apps/rsia/src/main.rs", "crates/evo-engine/src/bin/formal_local_host.rs", "crates/evo-engine/src/formal_authority.rs", "crates/evo-engine/src/data_directory_lock.rs", "crates/evo-storage/src/lib.rs", "apps/rsia-bench/src/capacity.rs"):
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text((ROOT / relative).read_text())
@@ -34,6 +34,35 @@ class ProductionOpenTests(unittest.TestCase):
         path.unlink(missing_ok=True)
         self.assertEqual(check_tree(self.root), [])
         path.write_text(text)
+
+    def test_benchmark_opens_only_its_own_temporary_database(self):
+        path = self.root / "apps/rsia-bench/src/capacity.rs"
+        original = path.read_text()
+        for old, new in (
+            ('Store::open(&directory.path().join("rsia.sqlite3"))', "Store::open(std::path::Path::new(&data))"),
+            ("tempfile::tempdir().map_err(failed)?", "existing_directory()?"),
+            ("async fn fresh_store()", "async fn other_store()"),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new, 1))
+                self.assertTrue(check_tree(self.root))
+                path.write_text(original)
+                self.assertEqual(check_tree(self.root), [])
+
+    def test_benchmark_opens_no_second_database(self):
+        path = self.root / "apps/rsia-bench/src/capacity.rs"
+        original = path.read_text()
+        again = 'Store::open(&directory.path().join("rsia.sqlite3")).await?;'
+        self.assertEqual(original.count(again), 1)
+        for text in (
+            original.replace(again, again + "\n    let other = " + again),
+            original + "\nasync fn other() { let directory = fresh_store().await?.0; let store = " + again + " }\n",
+        ):
+            path.write_text(text)
+            self.assertTrue(check_tree(self.root))
+        path.write_text(original)
+        self.assertEqual(check_tree(self.root), [])
 
     def test_current_production_tree_is_registered(self):
         self.assertEqual(check_tree(ROOT), [])
