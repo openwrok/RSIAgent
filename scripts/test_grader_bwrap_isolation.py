@@ -301,7 +301,12 @@ class GraderBwrapIsolationOfflineTests(unittest.TestCase):
             self.assertNotIn("proxy_sock", launcher_cfg)
             self.assertNotIn("arm_sock", launcher_cfg)
             self.assertTrue(launcher_cfg["discard_output"])
-            self.assertEqual(launcher_cfg["argv"], ok_cmd)
+            expected_cmd0 = (
+                self.bi.resolve_sandbox_executable(ok_cmd[0])
+                if os.path.isabs(ok_cmd[0])
+                else ok_cmd[0]
+            )
+            self.assertEqual(launcher_cfg["argv"], [expected_cmd0, *ok_cmd[1:]])
 
         # Escaping or tmp/home/sock command paths are still refused even with allow_workspace_command=True.
         for bad_cmd in (
