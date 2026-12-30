@@ -95,6 +95,8 @@ pub struct PersistentRelease {
     pub expected_parent_release_id: Option<String>,
     pub expected_pointer_epoch: u64,
     pub state: PersistentReleaseState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_environment_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -766,6 +768,7 @@ impl ReleaseStore {
             expected_parent_release_id: pointer.active_release_id,
             expected_pointer_epoch: pointer.epoch,
             state: PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
         };
         let release = put_release_approval_idempotent(&mut session, ctx, release).await?;
         crate::formal_authority::record_parent_approval(&mut session, ctx, &release).await?;
@@ -872,6 +875,7 @@ impl ReleaseStore {
             expected_parent_release_id: expectations.expected_active_release_id.clone(),
             expected_pointer_epoch: expectations.expected_pointer_epoch,
             state: PersistentReleaseState::Approved,
+            delivery_environment_digest: expectations.delivery_environment_digest.clone(),
         };
 
         // Step (3): existing release idempotency replay vs conflict; never re-compare
@@ -2095,6 +2099,7 @@ fn same_release_approval_identity(left: &PersistentRelease, right: &PersistentRe
         && left.proposer_actor == right.proposer_actor
         && left.evaluator_actor == right.evaluator_actor
         && left.approved_by == right.approved_by
+        && left.delivery_environment_digest == right.delivery_environment_digest
 }
 
 fn validate_stored_release_identity(
@@ -2685,6 +2690,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         assert!(validate_persisted_approval_binding(&release, &candidate).is_ok());
         assert!(validate_stored_release_identity(&release, &candidate, &view).is_ok());
@@ -2852,6 +2858,7 @@ mod tests {
                 expected_parent_release_id: pointer.active_release_id.clone(),
                 expected_pointer_epoch: pointer.epoch,
                 state: PersistentReleaseState::Active,
+                delivery_environment_digest: None,
             };
             write_release_content(&mut session, &self.admin, &release)
                 .await
@@ -3421,6 +3428,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         let mut session = store.session().await.unwrap();
         // This fixture exercises the actual private content/idempotence primitives,
@@ -3480,6 +3488,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
         };
         let mut prior = None;
         for state in [
@@ -3597,6 +3606,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
         };
         let mut session = store.session().await.unwrap();
         write_release_content(&mut session, &admin, &component)
@@ -3934,6 +3944,7 @@ pub(crate) struct ApprovalExpectations {
     pub expected_report_digest: String,
     pub expected_active_release_id: Option<String>,
     pub expected_pointer_epoch: u64,
+    pub delivery_environment_digest: Option<String>,
 }
 
 #[derive(Debug)]

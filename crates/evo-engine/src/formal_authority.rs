@@ -3877,6 +3877,7 @@ impl ApproveResponse {
             expected_parent_release_id: self.expected_parent_release_id,
             expected_pointer_epoch: self.expected_pointer_epoch,
             state: self.state,
+            delivery_environment_digest: self.delivery_environment_digest,
         }
     }
 }
@@ -6289,6 +6290,7 @@ impl PrincipalAuthorityService {
                             expected_report_digest,
                             expected_active_release_id,
                             expected_pointer_epoch,
+                            delivery_environment_digest: None,
                         },
                     )
                 })
@@ -11612,6 +11614,7 @@ impl PrincipalAuthorityService {
                             expected_report_digest,
                             expected_active_release_id,
                             expected_pointer_epoch,
+                            delivery_environment_digest: None,
                         },
                     )
                 })
@@ -43473,6 +43476,7 @@ mod prepare_execution_preflight_tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: crate::release_store::PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
         };
         {
             let serving_ctx =
