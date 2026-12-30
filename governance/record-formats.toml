@@ -536,12 +536,12 @@ pattern = 'rsia\.development_step_control\.v1|\bSTEP_CONTROL_SCHEMA\b|\bDevelopm
 
 [[format]]
 schema = "rsia.model_projection_control.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.registered_formal_host.v3"
