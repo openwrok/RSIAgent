@@ -602,6 +602,7 @@ version = "0.2.0"
 dependencies = [
  "evo-core",
  "evo-engine",
+ "evo-mcp-schema",
  "evo-storage",
  "rmcp",
  "serde",

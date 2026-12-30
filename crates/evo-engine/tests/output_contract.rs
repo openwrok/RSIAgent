@@ -38,6 +38,36 @@ const NAMESPACE: &str = "tenant";
 const MARK: &str = "RAW-ANSWER-MARK";
 const PARENT: &str = "打开账本。\n记金额。\n";
 
+/// The frozen file and the constant hold the same bytes; a changed text needs a new constant.
+#[test]
+fn the_contract_text_is_the_frozen_one() {
+    let frozen: Value = serde_json::from_str(include_str!(
+        "../../../docs/phase2/norms/n6-control-plane/vectors/output-contract.json"
+    ))
+    .unwrap();
+    assert_eq!(frozen["constant"], "OUTPUT_CONTRACT_V1");
+    assert_eq!(frozen["text"], OUTPUT_CONTRACT_V1);
+    assert_eq!(frozen["utf8_bytes"], OUTPUT_CONTRACT_V1.len());
+    assert_eq!(frozen["sha256"], hash(OUTPUT_CONTRACT_V1.as_bytes()));
+}
+
+/// The frozen file also names the place, role and label the text has in the request.
+#[tokio::test]
+async fn the_frozen_text_names_its_place_in_the_request() {
+    let frozen: Value = serde_json::from_str(include_str!(
+        "../../../docs/phase2/norms/n6-control-plane/vectors/output-contract.json"
+    ))
+    .unwrap();
+    let world = World::new(skill(PARENT), 1);
+    let model = answering(json!([good()]));
+    world.run(&model).await;
+    let input = &model.requests()[0].input;
+    let part = &input[frozen["position"].as_u64().unwrap() as usize - 1];
+    assert_eq!(serde_json::to_value(part.role).unwrap(), frozen["role"]);
+    assert_eq!(part.label, frozen["message_label"].as_str().unwrap());
+    assert_eq!(part.content, frozen["text"].as_str().unwrap());
+}
+
 // ---------------------------------------------------------------------------
 // The step harness
 // ---------------------------------------------------------------------------
