@@ -598,6 +598,74 @@ async fn register_config_projection_control_in_session(
     Ok(())
 }
 
+/// Registers a basic config-projection control inside a management job write
+/// transaction (plan2:D-58, plan2:D-123). Requires empty `source_ids`, checks
+/// the persisted root budget, and returns `(control_digest, already_registered)`
+/// with zero control writes when an identical control (modulo `created_at_unix_seconds`)
+/// is already stored under the same id.
+pub(crate) async fn register_config_projection_control_from_management_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    record: ConfigProjectionControlV1,
+) -> Result<(String, bool)> {
+    ctx.require(&[Role::Admin])?;
+    let control = ConfigControl::decode(record)?;
+    let c = &control.record;
+    if c.namespace != ctx.namespace()
+        || ctx.actor() == c.executor_actor
+        || ctx.actor() == c.grader_actor
+    {
+        return Err(Error::Forbidden);
+    }
+    if !c.source_ids.is_empty() {
+        return Err(Error::Invalid(
+            "basic development control must have empty source_ids".into(),
+        ));
+    }
+    let root = s
+        .root_budget(ctx, &c.billing_scope)
+        .await?
+        .ok_or(Error::Budget)?;
+    if root.root_budget_id != c.root_budget_id {
+        return Err(Error::Conflict(
+            "control root budget differs from the persisted billing scope".into(),
+        ));
+    }
+    if let Some(old_value) = get_record::<serde_json::Value>(s, ctx, CONTROL_KIND, &c.id).await? {
+        let old: ConfigProjectionControlV1 = serde_json::from_value(old_value).map_err(|_| {
+            Error::Conflict("development control already registered with different content".into())
+        })?;
+        let old_decoded = ConfigControl::decode(old.clone()).map_err(|_| {
+            Error::Conflict("development control already registered with different content".into())
+        })?;
+        let mut expected = c.clone();
+        expected.created_at_unix_seconds = old.created_at_unix_seconds;
+        if serde_json::to_value(&old).map_err(|_| Error::Internal)?
+            != serde_json::to_value(&expected).map_err(|_| Error::Internal)?
+        {
+            return Err(Error::Conflict(
+                "development control already registered with different content".into(),
+            ));
+        }
+        return Ok((old_decoded.digest, true));
+    }
+    register_config_projection_control_in_session(s, ctx, &control).await?;
+    if s.active_root_stage_plan(ctx, &c.billing_scope)
+        .await?
+        .is_some()
+    {
+        s.record_root_stage_plan_control(
+            ctx,
+            &c.billing_scope,
+            CONTROL_KIND,
+            &c.id,
+            &control.digest,
+        )
+        .await?;
+    }
+    Ok((control.digest, false))
+}
+
 pub async fn load_config_projection_control(
     store: &Store,
     ctx: &Context,
