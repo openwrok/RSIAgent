@@ -138,6 +138,60 @@ pub(crate) fn validate_registerable_host_v2(host: &str, version: &str) -> Result
     Ok(())
 }
 
+/// Admits a host surface v2 manifest either via the unchanged uncertified gate
+/// [`validate_registerable_host_v2`] or via a stored, Admin-witnessed
+/// `rsia.host_certification.v1` record under prefix
+/// `hostcert-<manifest.host>-<minor>-` whose `manifest_digest` matches
+/// `fingerprint(manifest)` (plan2:D-57, plan2:AM-41, plan2:H2-10).
+pub(crate) async fn validate_registerable_or_certified_host_v2(
+    session: &mut evo_storage::Session,
+    ctx: &Context,
+    manifest: &evo_core::contract::HostSurfaceManifestV2,
+) -> Result<()> {
+    let Err(uncertified_error) =
+        validate_registerable_host_v2(&manifest.host, &manifest.host_version)
+    else {
+        return Ok(());
+    };
+    if manifest
+        .host_version
+        .to_ascii_lowercase()
+        .starts_with("unverified-")
+    {
+        return Err(uncertified_error);
+    }
+    let Some(prefix) = crate::host_certification::host_certification_prefix(
+        &manifest.host,
+        &manifest.host_version,
+    ) else {
+        return Err(uncertified_error);
+    };
+    let expected_manifest_digest = evo_core::fingerprint(manifest)?;
+    let rows = session.artifacts_with_id_prefix(ctx, &prefix).await?;
+    for (cert_id, raw_body) in rows {
+        if crate::host_certification::certification_id_n(&cert_id, &prefix).is_none() {
+            continue;
+        }
+        let Ok(cert) = crate::host_certification::HostCertificationV1::parse(&raw_body) else {
+            continue;
+        };
+        if cert.id != cert_id
+            || cert.host_id != manifest.host
+            || cert.host_class != manifest.host
+            || cert.semver_exact != manifest.host_version
+            || cert.manifest_digest != expected_manifest_digest
+        {
+            continue;
+        }
+        if crate::release_store::has_admin_body_witness(session, ctx, "artifact", &cert_id, &cert)
+            .await?
+        {
+            return Ok(());
+        }
+    }
+    Err(uncertified_error)
+}
+
 /// Exact envelope decoder; classification/role authority remains in the
 /// existing ReleaseStore/Session path, not in the source or this DTO parse.
 pub async fn register_reviewed_host_surface_json(
@@ -157,6 +211,128 @@ pub async fn register_reviewed_host_surface_json(
         source,
         registration,
         predecessor_surface_id,
+    )
+    .await
+}
+
+/// Registers a host surface together with an Admin-witnessed
+/// `rsia.host_certification.v1` record in a single SQLite write transaction
+/// (plan2:D-57, plan2:AM-41, plan2:H2-10).
+#[allow(clippy::too_many_arguments)]
+pub async fn register_certified_host_surface_json(
+    ctx: &Context,
+    store: &Store,
+    id: &str,
+    source_json: &str,
+    registration: evo_core::contract::HostSurfaceRegistrationV2,
+    predecessor_surface_id: Option<String>,
+    certification_json: &str,
+    approval_presence: crate::host_certification::ApprovalPresence,
+) -> Result<(
+    crate::release_store::HostSurfaceRecordV2,
+    crate::host_certification::HostCertificationV1,
+)> {
+    register_certified_host_surface_json_impl(
+        ctx,
+        store,
+        id,
+        source_json,
+        registration,
+        predecessor_surface_id,
+        certification_json,
+        approval_presence,
+        false,
+    )
+    .await
+}
+
+/// Test-only fault-injection entry point proving that a failure after writing
+/// the certification record rolls back both the certification and the host
+/// surface in the same SQLite transaction (plan2:H2-10).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn register_certified_host_surface_json_with_fault(
+    ctx: &Context,
+    store: &Store,
+    id: &str,
+    source_json: &str,
+    registration: evo_core::contract::HostSurfaceRegistrationV2,
+    predecessor_surface_id: Option<String>,
+    certification_json: &str,
+    approval_presence: crate::host_certification::ApprovalPresence,
+) -> Result<(
+    crate::release_store::HostSurfaceRecordV2,
+    crate::host_certification::HostCertificationV1,
+)> {
+    register_certified_host_surface_json_impl(
+        ctx,
+        store,
+        id,
+        source_json,
+        registration,
+        predecessor_surface_id,
+        certification_json,
+        approval_presence,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_certified_host_surface_json_impl(
+    ctx: &Context,
+    store: &Store,
+    id: &str,
+    source_json: &str,
+    registration: evo_core::contract::HostSurfaceRegistrationV2,
+    predecessor_surface_id: Option<String>,
+    certification_json: &str,
+    approval_presence: crate::host_certification::ApprovalPresence,
+    fail_after_certification: bool,
+) -> Result<(
+    crate::release_store::HostSurfaceRecordV2,
+    crate::host_certification::HostCertificationV1,
+)> {
+    ctx.require(&[Role::Admin])?;
+    let source = evo_core::contract::parse_reviewed_host_source_json(source_json)?.source;
+    let certification_value: serde_json::Value =
+        serde_json::from_str(certification_json).map_err(|_| {
+            Error::Conflict(crate::host_certification::HOST_CERTIFICATION_INVALID.into())
+        })?;
+    let mut session = store.session().await?;
+    let result = ReleaseStore::register_certified_host_surface_in_session(
+        ctx,
+        &mut session,
+        id,
+        source,
+        registration,
+        predecessor_surface_id,
+        &certification_value,
+        approval_presence,
+        fail_after_certification,
+    )
+    .await?;
+    session.commit().await?;
+    Ok(result)
+}
+
+/// Collects Admin-witnessed, non-expired `rsia.host_certification.v1` rankings
+/// keyed by `host_class` for D-59 item 2 selection (plan2:D-57, plan2:D-59,
+/// plan2:AM-41, plan2:H2-10).
+///
+/// Must be called only at startup or upon surface registration refresh, never
+/// on the `prepare` hot path.
+pub async fn collect_certified_surface_ranks_for_classes(
+    admin: &Context,
+    store: &Store,
+    host_classes: &BTreeSet<String>,
+    now_unix_seconds: i64,
+) -> Result<BTreeMap<String, Vec<CertifiedSurfaceRank>>> {
+    ReleaseStore::list_certified_surface_ranks_by_class(
+        admin,
+        store,
+        host_classes,
+        now_unix_seconds,
     )
     .await
 }
@@ -308,9 +484,9 @@ pub fn select_latest_host_surface_v2(
     if candidates.is_empty() {
         return None;
     }
-    let by_id: BTreeMap<&str, &HostSurfaceRecordV2> = candidates
+    let by_id: BTreeMap<&str, (&HostSurfaceRecordV2, i64)> = candidates
         .iter()
-        .map(|(record, _)| (record.id.as_str(), *record))
+        .map(|(record, seq)| (record.id.as_str(), (*record, *seq)))
         .collect();
 
     if let Some(best_certified) = certifications
@@ -319,17 +495,30 @@ pub fn select_latest_host_surface_v2(
             cert.certified_at_unix <= now_unix_seconds && now_unix_seconds < cert.expires_at_unix
         })
         .filter_map(|cert| {
-            let record = by_id.get(cert.surface_id.as_str())?;
-            Some(((cert.certified_at_unix, cert.certification_n), *record))
+            let (record, seq) = by_id.get(cert.surface_id.as_str())?;
+            Some((
+                (cert.certified_at_unix, cert.certification_n),
+                *seq,
+                *record,
+            ))
         })
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, record)| record.clone())
+        .max_by(|(rank_a, seq_a, rec_a), (rank_b, seq_b, rec_b)| {
+            rank_a
+                .cmp(rank_b)
+                .then_with(|| seq_a.cmp(seq_b))
+                .then_with(|| rec_a.id.cmp(&rec_b.id))
+        })
+        .map(|(_, _, record)| record.clone())
     {
         return Some(best_certified);
     }
 
     candidates
         .iter()
+        .filter(|(record, _)| {
+            validate_registerable_host_v2(&record.manifest.host, &record.manifest.host_version)
+                .is_ok()
+        })
         .max_by(|(rec_a, seq_a), (rec_b, seq_b)| {
             seq_a.cmp(seq_b).then_with(|| rec_a.id.cmp(&rec_b.id))
         })
@@ -1066,5 +1255,179 @@ mod tests {
             "storage error must propagate instead of falling back to gateway, got: {err:?}"
         );
         reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn validate_registerable_or_certified_rejects_mismatched_manifest_digest_and_semver_exact()
+     {
+        use crate::host_certification::{
+            ApprovalPresence, HOST_CERTIFICATION_SCHEMA, HostCertificationV1, TermsSnapshot,
+            capability_surface_digest, capability_surface_from_manifest,
+        };
+        use evo_core::contract::host_surface_v2_from_source;
+        use evo_core::fingerprint;
+
+        let admin = Context::new("d57-cert-mismatch-ns", "service-admin", Role::Admin).unwrap();
+        let original = serde_json::json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "claude-code",
+            "host_version": "2.1.3",
+            "declarations": [{
+                "name": "model_selection",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "none"}
+            }]
+        });
+        let source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&original).unwrap(),
+        };
+        let registration = HostSurfaceRegistrationV2 {
+            adapter_version: "0.2.0".into(),
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "model_selection".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "host controlled".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+            retired: vec![],
+        };
+        let (manifest, extracted_typed) =
+            host_surface_v2_from_source(&source, &registration).unwrap();
+        let surface = capability_surface_from_manifest(&manifest, &extracted_typed).unwrap();
+        let manifest_digest = fingerprint(&manifest).unwrap();
+        let cap_digest = capability_surface_digest(&manifest, &surface).unwrap();
+        let hex = |c: char| std::iter::repeat_n(c, 64).collect::<String>();
+
+        let make_cert = |id: &str, semver_exact: &str, digest: &str| HostCertificationV1 {
+            schema: HOST_CERTIFICATION_SCHEMA.into(),
+            id: id.into(),
+            host_id: "claude-code".into(),
+            host_class: "claude-code".into(),
+            semver_exact: semver_exact.into(),
+            binary_sha256: hex('a'),
+            mcp_protocol_version: "2025-06-18".into(),
+            capability_surface_digest: cap_digest.clone(),
+            terms_snapshot: vec![TermsSnapshot {
+                url: "https://example.test/terms".into(),
+                retrieved_at_utc: "2027-03-01T00:00:00Z".into(),
+                sha256: hex('b'),
+                source_grade: "first_hand".into(),
+            }],
+            credential_reachability: hex('c'),
+            certified_at_utc: "2027-03-01T00:00:00Z".into(),
+            expires_at_utc: "2027-05-30T00:00:00Z".into(),
+            manifest_digest: digest.into(),
+            smoke_receipts_sha256: hex('d'),
+            approval_presence: ApprovalPresence::Unenforced,
+            renewal_of: None,
+        };
+
+        // 1. Admin-witnessed certification with matching semver_exact ("2.1.3")
+        //    and MISMATCHED manifest_digest must be refused.
+        let dir_digest = tempfile::tempdir().unwrap();
+        let store_digest = Store::open(&dir_digest.path().join("digest-mm.sqlite3"))
+            .await
+            .unwrap();
+        let bad_digest_cert = make_cert("hostcert-claude-code-2.1-1", "2.1.3", &hex('f'));
+        {
+            let mut session = store_digest.session().await.unwrap();
+            session
+                .put(
+                    &admin,
+                    "artifact",
+                    &bad_digest_cert.id,
+                    admin.actor(),
+                    &bad_digest_cert,
+                )
+                .await
+                .unwrap();
+            crate::formal_authority::attest_content(
+                &mut session,
+                &admin,
+                "artifact",
+                &bad_digest_cert.id,
+                &bad_digest_cert,
+            )
+            .await
+            .unwrap();
+            let err = validate_registerable_or_certified_host_v2(&mut session, &admin, &manifest)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Invalid(_)),
+                "mismatched manifest_digest must be refused even with Admin witness: {err:?}"
+            );
+            session.commit().await.unwrap();
+        }
+        store_digest.close().await;
+
+        // 2. Admin-witnessed certification under the SAME minor prefix ("2.1")
+        //    with matching manifest_digest and MISMATCHED semver_exact ("2.1.4"
+        //    vs "2.1.3") must be refused.
+        let dir_semver = tempfile::tempdir().unwrap();
+        let store_semver = Store::open(&dir_semver.path().join("semver-mm.sqlite3"))
+            .await
+            .unwrap();
+        let bad_semver_cert = make_cert("hostcert-claude-code-2.1-1", "2.1.4", &manifest_digest);
+        {
+            let mut session = store_semver.session().await.unwrap();
+            session
+                .put(
+                    &admin,
+                    "artifact",
+                    &bad_semver_cert.id,
+                    admin.actor(),
+                    &bad_semver_cert,
+                )
+                .await
+                .unwrap();
+            crate::formal_authority::attest_content(
+                &mut session,
+                &admin,
+                "artifact",
+                &bad_semver_cert.id,
+                &bad_semver_cert,
+            )
+            .await
+            .unwrap();
+            let err = validate_registerable_or_certified_host_v2(&mut session, &admin, &manifest)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Invalid(_)),
+                "mismatched semver_exact must be refused even with Admin witness and matching manifest_digest: {err:?}"
+            );
+
+            // Positive control: adding an Admin-witnessed cert with matching
+            // semver_exact ("2.1.3") and matching manifest_digest admits it.
+            let good_cert = make_cert("hostcert-claude-code-2.1-2", "2.1.3", &manifest_digest);
+            session
+                .put(&admin, "artifact", &good_cert.id, admin.actor(), &good_cert)
+                .await
+                .unwrap();
+            crate::formal_authority::attest_content(
+                &mut session,
+                &admin,
+                "artifact",
+                &good_cert.id,
+                &good_cert,
+            )
+            .await
+            .unwrap();
+            validate_registerable_or_certified_host_v2(&mut session, &admin, &manifest)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+        }
+        store_semver.close().await;
     }
 }
