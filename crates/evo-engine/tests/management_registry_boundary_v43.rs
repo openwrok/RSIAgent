@@ -231,6 +231,12 @@ async fn submit_stays_fail_closed_with_zero_writes_for_registered_but_unimplemen
                 ("development.probe_compose.enable" | "development.probe_compose.disable", _) => {
                     "invalid management payload"
                 }
+                // host_surface.register migrated from the unwired set to its
+                // strict rsia.host_surface_register.v1 wire (plan2:D-57,
+                // plan2:AM-41, plan2:H2-10): this boundary payload carries
+                // schema_version instead of schema, so it is refused before any
+                // session with zero writes.
+                ("host_surface.register", _) => "unsupported management payload schema",
                 // monitoring.environment.record stays unwired in this
                 // drift-only range: its Host entry and same-session registered
                 // control source are not implemented here.
@@ -493,16 +499,26 @@ async fn unwired_views_refuse_agent_and_host_before_not_wired() {
                 let payload = match entry.name {
                     "view.skills.list" => json!({"profile_id": "default"}),
                     "view.skills.search" => json!({"profile_id": "default", "query": "skill"}),
+                    "view.candidate.diff" => json!({"candidate_id": "nonexistent"}),
+                    "view.releases.chain" => json!({"profile_id": "default"}),
                     _ => json!({}),
                 };
                 let raw = serde_json::to_vec(&payload).unwrap();
-                let page = dispatcher
+                let res = dispatcher
                     .execute_view(&view_ctx, entry.name, &payload, raw.len())
-                    .await
-                    .unwrap();
-                assert!(page["items"].is_array(), "{}: {page}", entry.name);
-                assert!(page["next_cursor"].is_null(), "{}: {page}", entry.name);
-                assert!(page["as_of_ms"].is_i64(), "{}: {page}", entry.name);
+                    .await;
+                if entry.name == "view.candidate.diff" {
+                    assert!(
+                        matches!(res, Err(Error::NotFound)),
+                        "{}: {res:?}",
+                        entry.name
+                    );
+                } else {
+                    let page = res.unwrap();
+                    assert!(page["items"].is_array(), "{}: {page}", entry.name);
+                    assert!(page["next_cursor"].is_null(), "{}: {page}", entry.name);
+                    assert!(page["as_of_ms"].is_i64(), "{}: {page}", entry.name);
+                }
             } else {
                 assert!(
                     matches!(&error, Error::Invalid(m) if m == "management_operation_not_wired"),
