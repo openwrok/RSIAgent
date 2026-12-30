@@ -1320,7 +1320,7 @@ impl ManagementDispatcher {
                     }
                 };
             match crate::boxed(|| {
-                execute_request(
+                execute_request_with_smoke_transport(
                     &worker_ctx,
                     &store,
                     &worker_job,
@@ -2976,7 +2976,29 @@ enum ObservedWorkerExit {
     Restarted,
 }
 
+#[cfg(test)]
 async fn execute_request(
+    ctx: &Context,
+    store: &Store,
+    claimed: &ManagementJobV2,
+    request: ParsedRequest,
+    control: &WorkerControl,
+    optimization_runtime: Option<&OptimizationSource>,
+) -> Result<ObservedWorkerExit> {
+    let transport = crate::service_registration::BoundedChatSmokeTransport::new();
+    execute_request_with_smoke_transport(
+        ctx,
+        store,
+        claimed,
+        request,
+        control,
+        optimization_runtime,
+        &transport,
+    )
+    .await
+}
+
+async fn execute_request_with_smoke_transport(
     ctx: &Context,
     store: &Store,
     claimed: &ManagementJobV2,
