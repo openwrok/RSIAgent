@@ -292,11 +292,210 @@ impl ModelTransport for DisabledModelTransport {
     }
 }
 
+/// Server-side source registration policy enforced inside the broker's
+/// reservation transaction (plan2:D-123, plan2:LC-06a).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StepSourceRegistration {
+    /// Legacy callers. If a `DevelopmentControlSelector` names a persisted
+    /// `DevelopmentStepControlV1`, step-control containment and registration
+    /// are still enforced automatically.
+    #[default]
+    Legacy,
+    /// `optimization.step` (v2) or non-improver `exploration.step`: requires a
+    /// valid persisted `DevelopmentStepControlV1` and registers exact
+    /// `step.source_ids` without modifying the model request, `input_digest`,
+    /// or `cache_key_digest`.
+    RequiredStepControl {
+        step_control_id: String,
+        required_parent_sources: Vec<String>,
+    },
+    /// A step whose frozen decision is `Stop`: any reservation attempt is
+    /// refused as corrupt (`Error::Conflict`) with zero writes and zero calls.
+    StopDecisionForbidden,
+    /// An improver-world step: reads run dependencies from the persisted
+    /// `ExplorationWorldV1` inside the reservation transaction, requires exact
+    /// equality with `request.source_closure`, verifies liveness, and registers
+    /// them.
+    ImproverWorld { world_id: String },
+}
+
+enum ReservationSourcesOutcome {
+    Sources(Vec<String>),
+    RevokedRefusal,
+}
+
+async fn resolve_reservation_sources_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    registration: &StepSourceRegistration,
+    request: &ModelRequest,
+    bound: Option<&crate::model::ReadBoundModelRequest>,
+    development_control: Option<&DevelopmentControlSelector>,
+) -> Result<ReservationSourcesOutcome> {
+    let mut request_sources: Vec<String> = request
+        .source_closure
+        .iter()
+        .map(|source| source.id.clone())
+        .collect();
+    request_sources.sort();
+    request_sources.dedup();
+    let binding_closure_runs = bound
+        .map(crate::model::ReadBoundModelRequest::binding_closure_run_ids)
+        .unwrap_or_default();
+
+    match registration {
+        StepSourceRegistration::StopDecisionForbidden => Err(Error::Conflict(
+            "stop_decision_reservation_forbidden".into(),
+        )),
+        StepSourceRegistration::RequiredStepControl {
+            step_control_id,
+            required_parent_sources,
+        } => {
+            if let Some(selector) = development_control
+                && selector.id != *step_control_id
+            {
+                return Err(Error::Conflict("step_control_selector_mismatch".into()));
+            }
+            let resolved = match crate::step_control::load_required_step_control_in_session(
+                session,
+                ctx,
+                step_control_id,
+                crate::step_control::ControlReadMode::AccountingReadOnly,
+            )
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(Error::Conflict(code)) if code == crate::step_control::SOURCE_REVOKED_CODE => {
+                    return Ok(ReservationSourcesOutcome::RevokedRefusal);
+                }
+                Err(error) => return Err(error),
+            };
+            let step = resolved.step_control.ok_or(Error::Internal)?;
+            let mut parent_sources = required_parent_sources.clone();
+            if let Some(parent_id) = bound.and_then(|b| b.parent_authorization_id()) {
+                let lineage_l =
+                    crate::step_control::parent_source_set_l_in_session(session, ctx, parent_id)
+                        .await?;
+                parent_sources.extend(lineage_l);
+            }
+            parent_sources.sort();
+            parent_sources.dedup();
+            crate::step_control::check_step_source_containment(
+                &step,
+                &request_sources,
+                &binding_closure_runs,
+                &parent_sources,
+            )?;
+            match crate::step_control::require_step_sources_live_in_session(
+                session,
+                ctx,
+                &step.source_ids,
+            )
+            .await
+            {
+                Ok(()) => Ok(ReservationSourcesOutcome::Sources(step.source_ids)),
+                Err(Error::Conflict(code)) if code == crate::step_control::SOURCE_REVOKED_CODE => {
+                    Ok(ReservationSourcesOutcome::RevokedRefusal)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        StepSourceRegistration::ImproverWorld { world_id } => {
+            let world_runs =
+                crate::exploration::world_run_dependencies_in_session(session, ctx, world_id)
+                    .await?;
+            if request_sources != world_runs {
+                return Err(Error::Conflict(
+                    "improver_world_source_closure_mismatch".into(),
+                ));
+            }
+            match crate::step_control::require_step_sources_live_in_session(
+                session,
+                ctx,
+                &world_runs,
+            )
+            .await
+            {
+                Ok(()) => Ok(ReservationSourcesOutcome::Sources(world_runs)),
+                Err(Error::Conflict(code)) if code == crate::step_control::SOURCE_REVOKED_CODE => {
+                    Ok(ReservationSourcesOutcome::RevokedRefusal)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        StepSourceRegistration::Legacy => {
+            if let Some(selector) = development_control
+                && selector.kind == crate::development::CONTROL_KIND
+            {
+                match crate::step_control::try_load_step_control_in_session(
+                    session,
+                    ctx,
+                    &selector.id,
+                    crate::step_control::ControlReadMode::AccountingReadOnly,
+                )
+                .await
+                {
+                    Ok(Some(resolved)) => {
+                        let step = resolved.step_control.ok_or(Error::Internal)?;
+                        let parent_sources = match bound.and_then(|b| b.parent_authorization_id()) {
+                            Some(parent_id) => {
+                                crate::step_control::parent_source_set_l_in_session(
+                                    session, ctx, parent_id,
+                                )
+                                .await?
+                            }
+                            None => Vec::new(),
+                        };
+                        crate::step_control::check_step_source_containment(
+                            &step,
+                            &request_sources,
+                            &binding_closure_runs,
+                            &parent_sources,
+                        )?;
+                        match crate::step_control::require_step_sources_live_in_session(
+                            session,
+                            ctx,
+                            &step.source_ids,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                return Ok(ReservationSourcesOutcome::Sources(step.source_ids));
+                            }
+                            Err(Error::Conflict(code))
+                                if code == crate::step_control::SOURCE_REVOKED_CODE =>
+                            {
+                                return Ok(ReservationSourcesOutcome::RevokedRefusal);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(Error::Conflict(code))
+                        if code == crate::step_control::SOURCE_REVOKED_CODE =>
+                    {
+                        return Ok(ReservationSourcesOutcome::RevokedRefusal);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(ReservationSourcesOutcome::Sources(
+                request
+                    .source_closure
+                    .iter()
+                    .map(|source| source.id.clone())
+                    .collect(),
+            ))
+        }
+    }
+}
+
 pub struct PersistentModelBroker<T> {
     store: Store,
     transport: T,
     config: BrokerSettings,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
+    step_registration: StepSourceRegistration,
 }
 
 impl PersistentModelBroker<DisabledModelTransport> {
@@ -313,7 +512,13 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             transport,
             config: config.into(),
             clock: Arc::new(evo_core::now),
+            step_registration: StepSourceRegistration::Legacy,
         })
+    }
+
+    pub fn with_step_source_registration(mut self, registration: StepSourceRegistration) -> Self {
+        self.step_registration = registration;
+        self
     }
 
     pub(crate) fn with_live_cap(store: Store, transport: T, config: LiveCapConfig) -> Result<Self> {
@@ -336,6 +541,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             transport,
             config,
             clock: Arc::new(evo_core::now),
+            step_registration: StepSourceRegistration::Legacy,
         })
     }
 
@@ -351,6 +557,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             transport,
             config: config.into(),
             clock: Arc::new(move || Ok(clock())),
+            step_registration: StepSourceRegistration::Legacy,
         })
     }
 
@@ -1150,6 +1357,50 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
 #[async_trait]
 impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
     async fn dispatch(&self, request: ModelRequest) -> Result<ModelResponse> {
+        self.dispatch_with_step_registration(request, &self.step_registration)
+            .await
+    }
+    async fn dispatch_bound(
+        &self,
+        bound: crate::model::BoundModelRequest,
+    ) -> Result<ModelResponse> {
+        self.dispatch_compiler_bound(crate::model::ReadBoundModelRequest::from_legacy(bound)?)
+            .await
+    }
+    async fn dispatch_compiler_bound(
+        &self,
+        bound: crate::model::ReadBoundModelRequest,
+    ) -> Result<ModelResponse> {
+        self.dispatch_management_bound_with_step_registration(
+            bound,
+            None,
+            None,
+            &self.step_registration,
+        )
+        .await
+    }
+
+    async fn dispatch_compiler_bound_with_development_control(
+        &self,
+        bound: crate::model::ReadBoundModelRequest,
+        selector: Option<DevelopmentControlSelector>,
+    ) -> Result<ModelResponse> {
+        self.dispatch_management_bound_with_step_registration(
+            bound,
+            None,
+            selector.as_ref(),
+            &self.step_registration,
+        )
+        .await
+    }
+}
+
+impl<T: ModelTransport> PersistentModelBroker<T> {
+    pub(crate) async fn dispatch_with_step_registration(
+        &self,
+        request: ModelRequest,
+        step_registration: &StepSourceRegistration,
+    ) -> Result<ModelResponse> {
         // The legacy API is a diagnostic/fixture API. A registered external
         // capability must enter through dispatch_bound or dispatch_formal_task,
         // and so must a registered service outside this machine (plan2:AM-49).
@@ -1158,6 +1409,14 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             return Err(Error::Forbidden);
         }
         crate::optimization::refuse_job_group(&request.episode_id)?;
+        if matches!(
+            step_registration,
+            StepSourceRegistration::StopDecisionForbidden
+        ) {
+            return Err(Error::Conflict(
+                "stop_decision_reservation_forbidden".into(),
+            ));
+        }
         if let Err(error) = request.validate() {
             return Ok(ModelResponse::Rejected {
                 request_id: request.request_id,
@@ -1234,12 +1493,25 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
             )
             .as_bytes(),
         );
-        let source_ids = request
-            .source_closure
-            .iter()
-            .map(|source| source.id.clone())
-            .collect::<Vec<_>>();
         let mut session = self.store.session().await?;
+        let source_ids = match resolve_reservation_sources_in_session(
+            &mut session,
+            &ctx,
+            step_registration,
+            &request,
+            None,
+            None,
+        )
+        .await?
+        {
+            ReservationSourcesOutcome::Sources(ids) => ids,
+            ReservationSourcesOutcome::RevokedRefusal => {
+                return Ok(pre_dispatch_refusal(
+                    &request,
+                    &BudgetPreDispatchRefusal::SourceRevoked,
+                ));
+            }
+        };
         // Asked again here: the call may have been reserved since the read above.
         let on_ledger = session
             .budget_call(&ctx, &self.config.billing_scope, &request.request_id)
@@ -1368,28 +1640,6 @@ impl<T: ModelTransport> ModelPort for PersistentModelBroker<T> {
         self.execute_committed_model(ctx, request, root, decision, fence, provenance)
             .await
     }
-    async fn dispatch_bound(
-        &self,
-        bound: crate::model::BoundModelRequest,
-    ) -> Result<ModelResponse> {
-        self.dispatch_compiler_bound(crate::model::ReadBoundModelRequest::from_legacy(bound)?)
-            .await
-    }
-    async fn dispatch_compiler_bound(
-        &self,
-        bound: crate::model::ReadBoundModelRequest,
-    ) -> Result<ModelResponse> {
-        self.dispatch_management_bound(bound, None, None).await
-    }
-
-    async fn dispatch_compiler_bound_with_development_control(
-        &self,
-        bound: crate::model::ReadBoundModelRequest,
-        selector: Option<DevelopmentControlSelector>,
-    ) -> Result<ModelResponse> {
-        self.dispatch_management_bound(bound, None, selector.as_ref())
-            .await
-    }
 }
 
 impl<T: ModelTransport> PersistentModelBroker<T> {
@@ -1455,16 +1705,25 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         Ok(())
     }
 
-    async fn dispatch_management_bound(
+    pub(crate) async fn dispatch_management_bound_with_step_registration(
         &self,
         bound: crate::model::ReadBoundModelRequest,
         management: Option<&crate::dispatch::ManagementOptimizationClaim>,
         development_control: Option<&DevelopmentControlSelector>,
+        step_registration: &StepSourceRegistration,
     ) -> Result<ModelResponse> {
         bound.validate()?;
         let request = bound.request.clone();
         if management.is_none() {
             crate::optimization::refuse_job_group(&request.episode_id)?;
+        }
+        if matches!(
+            step_registration,
+            StepSourceRegistration::StopDecisionForbidden
+        ) {
+            return Err(Error::Conflict(
+                "stop_decision_reservation_forbidden".into(),
+            ));
         }
         let ctx = self.broker_context(&request.namespace)?;
         let now = self.now()?;
@@ -1618,11 +1877,31 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             }),
             None => StagePlanAttribution::Unattributed,
         };
+        let registered_source_ids = match crate::boxed(|| {
+            resolve_reservation_sources_in_session(
+                &mut session,
+                &ctx,
+                step_registration,
+                &request,
+                Some(&bound),
+                development_control,
+            )
+        })
+        .await?
+        {
+            ReservationSourcesOutcome::Sources(ids) => ids,
+            ReservationSourcesOutcome::RevokedRefusal => {
+                return Ok(pre_dispatch_refusal(
+                    &request,
+                    &BudgetPreDispatchRefusal::SourceRevoked,
+                ));
+            }
+        };
         let mut call = match crate::boxed(|| {
             session.reserve_budget_call_with_stage_plan_typed(
                 &ctx,
                 &reservation,
-                &source_ids,
+                &registered_source_ids,
                 &attribution,
             )
         })
@@ -1921,15 +2200,18 @@ fn management_pre_commit_refusal(request: &ModelRequest, error: &Error) -> Optio
 pub(crate) struct ManagementOptimizationModelPort<T> {
     broker: Arc<PersistentModelBroker<T>>,
     claim: Arc<crate::dispatch::ManagementOptimizationClaim>,
+    step_registration: StepSourceRegistration,
 }
 impl<T: ModelTransport> PersistentModelBroker<T> {
-    pub(crate) fn for_management(
+    pub(crate) fn for_management_with_step_registration(
         self: &Arc<Self>,
         claim: Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: StepSourceRegistration,
     ) -> ManagementOptimizationModelPort<T> {
         ManagementOptimizationModelPort {
             broker: self.clone(),
             claim,
+            step_registration,
         }
     }
 }
@@ -1943,7 +2225,12 @@ impl<T: ModelTransport> ModelPort for ManagementOptimizationModelPort<T> {
         bound: crate::model::ReadBoundModelRequest,
     ) -> Result<ModelResponse> {
         self.broker
-            .dispatch_management_bound(bound, Some(&self.claim), None)
+            .dispatch_management_bound_with_step_registration(
+                bound,
+                Some(&self.claim),
+                None,
+                &self.step_registration,
+            )
             .await
     }
 
@@ -1953,7 +2240,12 @@ impl<T: ModelTransport> ModelPort for ManagementOptimizationModelPort<T> {
         selector: Option<DevelopmentControlSelector>,
     ) -> Result<ModelResponse> {
         self.broker
-            .dispatch_management_bound(bound, Some(&self.claim), selector.as_ref())
+            .dispatch_management_bound_with_step_registration(
+                bound,
+                Some(&self.claim),
+                selector.as_ref(),
+                &self.step_registration,
+            )
             .await
     }
 }
@@ -2742,6 +3034,7 @@ mod pre_dispatch_tests {
                                 lease_seconds: 60,
                             },
                             clock: Arc::new(|| Ok(10)),
+                            step_registration: StepSourceRegistration::Legacy,
                         };
                         let settled = sibling.dispatch(request).await.unwrap();
                         let amend =
@@ -2779,6 +3072,7 @@ mod pre_dispatch_tests {
                 lease_seconds: 60,
             },
             clock,
+            step_registration: StepSourceRegistration::Legacy,
         };
 
         let replayed = broker.dispatch(fixture.request.clone()).await.unwrap();
@@ -2984,6 +3278,7 @@ mod pre_dispatch_tests {
             transport: Q03ClockTransport,
             config: fixture.broker.config.clone(),
             clock: Arc::new(|| Err(Error::ClockRegressed)),
+            step_registration: StepSourceRegistration::Legacy,
         };
         let call = broker
             .store

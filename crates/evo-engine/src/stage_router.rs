@@ -6,7 +6,7 @@
 //! anything is reserved, and no failure is retried or moved to another service.
 use crate::broker::{
     BudgetPortBinding, LiveCapConfig, ManagementOptimizationModelPort, PersistentModelBroker,
-    release_retired_reservation, retired_service_refusal,
+    StepSourceRegistration, release_retired_reservation, retired_service_refusal,
 };
 use crate::dispatch::ManagementOptimizationClaim;
 use crate::model::{
@@ -86,6 +86,7 @@ pub struct StageBrokerRouter {
     routing_model_digest: String,
     routing_policy_digest: String,
     pricing_version: String,
+    step_registration: StepSourceRegistration,
 }
 
 impl std::fmt::Debug for StageBrokerRouter {
@@ -260,7 +261,13 @@ impl StageBrokerRouter {
             routing_model_digest: model_digest(policy, &models)?,
             routing_policy_digest: policy.digest()?,
             pricing_version,
+            step_registration: StepSourceRegistration::Legacy,
         })
+    }
+
+    pub fn with_step_source_registration(mut self, registration: StepSourceRegistration) -> Self {
+        self.step_registration = registration;
+        self
     }
 
     /// The service model and sampling digests that a request of each configured
@@ -332,11 +339,17 @@ impl StageBrokerRouter {
     }
 
     /// Every slot behind the job's own claim.
-    pub(crate) fn for_management(
+    pub(crate) fn for_management_with_step_registration(
         &self,
         claim: Arc<ManagementOptimizationClaim>,
+        step_registration: StepSourceRegistration,
     ) -> ManagementStageBrokerPort {
-        let port = |slot: &Slot| slot.map(|broker| broker.for_management(claim.clone()));
+        let port = |slot: &Slot| {
+            slot.map(|broker| {
+                broker
+                    .for_management_with_step_registration(claim.clone(), step_registration.clone())
+            })
+        };
         ManagementStageBrokerPort {
             reflection: port(&self.reflection),
             merge: port(&self.merge),
@@ -408,21 +421,32 @@ fn no_service(request_id: String) -> ModelResponse {
 impl ModelPort for StageBrokerRouter {
     async fn dispatch(&self, request: ModelRequest) -> Result<ModelResponse> {
         match self.slot(request.stage) {
-            Slot::Ready(broker) => broker.dispatch(request).await,
+            Slot::Ready(broker) => {
+                broker
+                    .dispatch_with_step_registration(request, &self.step_registration)
+                    .await
+            }
             other => self.refuse(other, &request).await,
         }
     }
 
     async fn dispatch_bound(&self, bound: BoundModelRequest) -> Result<ModelResponse> {
-        match self.slot(bound.request.stage) {
-            Slot::Ready(broker) => broker.dispatch_bound(bound).await,
-            other => self.refuse(other, &bound.request).await,
-        }
+        self.dispatch_compiler_bound(ReadBoundModelRequest::from_legacy(bound)?)
+            .await
     }
 
     async fn dispatch_compiler_bound(&self, bound: ReadBoundModelRequest) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
-            Slot::Ready(broker) => broker.dispatch_compiler_bound(bound).await,
+            Slot::Ready(broker) => {
+                broker
+                    .dispatch_management_bound_with_step_registration(
+                        bound,
+                        None,
+                        None,
+                        &self.step_registration,
+                    )
+                    .await
+            }
             other => self.refuse(other, &bound.request).await,
         }
     }
@@ -435,7 +459,12 @@ impl ModelPort for StageBrokerRouter {
         match self.slot(bound.request.stage) {
             Slot::Ready(broker) => {
                 broker
-                    .dispatch_compiler_bound_with_development_control(bound, selector)
+                    .dispatch_management_bound_with_step_registration(
+                        bound,
+                        None,
+                        selector.as_ref(),
+                        &self.step_registration,
+                    )
                     .await
             }
             other => self.refuse(other, &bound.request).await,

@@ -2724,6 +2724,7 @@ trait ManagementOptimizationBackend: Send + Sync {
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort>;
     /// The routed `development_execution` transport for model-backed evaluators.
     fn development_transport(
@@ -2751,8 +2752,12 @@ impl<T: crate::broker::ModelTransport + 'static> ManagementOptimizationBackend
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort> {
-        std::sync::Arc::new(self.broker.for_management(claim))
+        std::sync::Arc::new(
+            self.broker
+                .for_management_with_step_registration(claim, step_registration),
+        )
     }
 }
 
@@ -2772,8 +2777,12 @@ impl ManagementOptimizationBackend for RoutedOptimizationBackends {
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort> {
-        std::sync::Arc::new(self.router.for_management(claim))
+        std::sync::Arc::new(
+            self.router
+                .for_management_with_step_registration(claim, step_registration),
+        )
     }
     fn development_transport(
         &self,
@@ -2923,6 +2932,47 @@ impl ManagementOptimizationRuntime {
             request.compiler.revoke_watermark,
         )
         .await?;
+        let binding_closure_runs: Vec<String> = current
+            .binding()
+            .closure
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "run")
+            .map(|node| node.id.clone())
+            .collect();
+        if let Some(step) = &control.step_control {
+            if step.source_ids.is_empty() {
+                return Err(Error::Conflict(
+                    "step_control_source_containment_mismatch".into(),
+                ));
+            }
+            let parent_source_set_l = crate::step_control::parent_source_set_l_in_session(
+                &mut session,
+                caller,
+                &request.compiler.profile.parent_digest,
+            )
+            .await?;
+            crate::step_control::check_step_source_containment(
+                step,
+                &selection.run_ids,
+                &binding_closure_runs,
+                &parent_source_set_l,
+            )?;
+            crate::step_control::require_step_sources_live_in_session(
+                &mut session,
+                caller,
+                &step.source_ids,
+            )
+            .await?;
+        } else if !control.source_ids.is_empty() {
+            for source_id in selection.run_ids.iter().chain(&binding_closure_runs) {
+                if !control.source_ids.contains(source_id) {
+                    return Err(Error::Conflict(
+                        "development_control_source_containment_mismatch".into(),
+                    ));
+                }
+            }
+        }
         let mut records = Vec::new();
         let mut bindings = Vec::new();
         let mut traces = Vec::new();
@@ -3086,7 +3136,14 @@ impl ManagementOptimizationRuntime {
         inputs: &OptimizationStepOwnedInputs,
         evaluator: &crate::development::JobEvaluator,
     ) -> Result<(StageFact, Vec<StageFact>)> {
-        let model = self.backend.model(claim.clone());
+        let step_registration = match &evaluator.control.step_control {
+            Some(step) => crate::broker::StepSourceRegistration::RequiredStepControl {
+                step_control_id: step.id.clone(),
+                required_parent_sources: Vec::new(),
+            },
+            None => crate::broker::StepSourceRegistration::Legacy,
+        };
+        let model = self.backend.model(claim.clone(), step_registration);
         let runner = evaluator.runner.for_management(claim.clone());
         let journal = StoreOptimizationJournal::new(
             store.clone(),

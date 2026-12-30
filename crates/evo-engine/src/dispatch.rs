@@ -3605,9 +3605,17 @@ fn execution_outcome(mut job: ManagementJobV2, result: Result<()>) -> Result<Job
         result => result,
     };
     if let Err(error) = result {
+        let code = match &error {
+            Error::Conflict(reason) if reason == SOURCE_REVOKED_CODE => SOURCE_REVOKED_CODE,
+            _ => error_code(&error),
+        };
         job.state = ManagementJobState::Failed;
-        job.step = "failed".into();
-        job.error_code = Some(error_code(&error).into());
+        job.step = if code == SOURCE_REVOKED_CODE {
+            SOURCE_REVOKED_CODE.into()
+        } else {
+            "failed".into()
+        };
+        job.error_code = Some(code.into());
     }
     Ok(JobOutcome {
         state: job.state,
@@ -12213,6 +12221,57 @@ print(json.dumps(result,sort_keys=True))
                 .iter()
                 .any(|entry| entry.code == ZERO_SKILL_MISSING_CODE)
         );
+    }
+
+    #[test]
+    fn execution_outcome_preserves_source_revoked_and_separates_conflict() {
+        let base_job = ManagementJobV2 {
+            id: "management-job-rev-outcome".into(),
+            schema_version: "rsia.management_job.v2".into(),
+            operation: "optimization.step".into(),
+            request_key: "req-rev-outcome".into(),
+            payload_digest: hash(b"payload"),
+            owner_actor: "admin".into(),
+            owner_role: Role::Admin,
+            state: ManagementJobState::Running,
+            step: "running".into(),
+            private_input_ref: "management-input-rev-outcome".into(),
+            result: None,
+            error_code: None,
+            cancel_requested: false,
+            lease_token: None,
+            lease_until: 0,
+            generation: 1,
+            diagnostics: vec![],
+            created_at: 1,
+            finished_at: None,
+            cancel_arrival: None,
+            pending_terminal_state: None,
+            optimization: None,
+            backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
+        };
+        let revoked = execution_outcome(
+            base_job.clone(),
+            Err(Error::Conflict(SOURCE_REVOKED_CODE.into())),
+        )
+        .unwrap();
+        assert_eq!(revoked.state, ManagementJobState::Failed);
+        assert_eq!(revoked.step, SOURCE_REVOKED_CODE);
+        assert_eq!(revoked.error_code.as_deref(), Some(SOURCE_REVOKED_CODE));
+
+        let corrupt = execution_outcome(
+            base_job,
+            Err(Error::Conflict(
+                "step control base_control_digest mismatch".into(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(corrupt.state, ManagementJobState::Failed);
+        assert_eq!(corrupt.step, "failed");
+        assert_eq!(corrupt.error_code.as_deref(), Some("conflict"));
     }
 }
 

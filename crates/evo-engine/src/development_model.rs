@@ -309,6 +309,19 @@ struct ModelControl {
     record: ModelProjectionControlV1,
     cases: Vec<GeneratedConfigCase>,
     digest: String,
+    step_control: Option<crate::step_control::DevelopmentStepControlV1>,
+}
+
+pub(crate) fn validate_model_control_record(record: &ModelProjectionControlV1) -> Result<String> {
+    Ok(ModelControl::decode(record.clone())?.digest)
+}
+
+fn receipt_scope_id<'a>(c: &'a ModelControl, request: &'a DevelopmentRunRequest) -> &'a str {
+    if c.step_control.is_some() {
+        &c.record.id
+    } else {
+        &request.request_id
+    }
 }
 
 impl ModelControl {
@@ -407,6 +420,7 @@ impl ModelControl {
             record,
             cases,
             digest,
+            step_control: None,
         })
     }
 
@@ -439,13 +453,44 @@ impl ModelControl {
     }
 }
 
+async fn require_model_control_live_sources(
+    s: &mut Session,
+    ctx: &Context,
+    c: &ModelControl,
+    watermark: u64,
+) -> Result<()> {
+    if c.step_control.is_some() {
+        crate::step_control::require_step_sources_live_in_session(s, ctx, &c.record.source_ids)
+            .await?;
+        let actual = s
+            .watermark(ctx)
+            .await?
+            .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+        if u64::try_from(actual.0).ok() != Some(watermark) {
+            return Err(Error::Conflict("source revoke watermark changed".into()));
+        }
+        return Ok(());
+    }
+    require_live_sources(s, ctx, &c.record.source_ids, watermark).await
+}
+
 async fn need_model_control(s: &mut Session, ctx: &Context, id: &str) -> Result<ModelControl> {
-    identifier(id)?;
-    let value: serde_json::Value = need_record(s, ctx, CONTROL_KIND, id).await?;
-    let record = serde_json::from_value(value).map_err(|_| Error::Forbidden)?;
-    let control = ModelControl::decode(record)?;
-    if control.record.id != id || control.record.namespace != ctx.namespace() {
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        s,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::ModelProjection(record) = resolved.base else {
         return Err(Error::Forbidden);
+    };
+    let mut control = ModelControl::decode(*record)?;
+    if let Some(step) = resolved.step_control {
+        control.record.id = step.id.clone();
+        control.record.source_ids = step.source_ids.clone();
+        control.digest = resolved.effective_digest;
+        control.step_control = Some(step);
     }
     Ok(control)
 }
@@ -636,8 +681,17 @@ pub async fn load_model_projection_control(
 }
 
 pub(crate) async fn is_model_control(s: &mut Session, ctx: &Context, id: &str) -> Result<bool> {
-    let raw: serde_json::Value = need_record(s, ctx, CONTROL_KIND, id).await?;
-    Ok(raw["schema_version"] == MODEL_PROJECTION_CONTROL_SCHEMA)
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        s,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    Ok(matches!(
+        resolved.base,
+        crate::step_control::ResolvedBaseControl::ModelProjection(_)
+    ))
 }
 
 pub(super) async fn management_control_in_session(
@@ -645,7 +699,8 @@ pub(super) async fn management_control_in_session(
     ctx: &Context,
     id: &str,
 ) -> Result<super::ManagementControl> {
-    let record = need_model_control(s, ctx, id).await?.record;
+    let control = need_model_control(s, ctx, id).await?;
+    let record = control.record;
     Ok(super::ManagementControl {
         manifest: record.manifest()?,
         id: record.id,
@@ -659,6 +714,8 @@ pub(super) async fn management_control_in_session(
         grader_digest: record.grader_digest,
         rules_digest: record.rules_digest,
         tools_digest: record.tools_digest,
+        source_ids: record.source_ids,
+        step_control: control.step_control,
     })
 }
 
@@ -704,13 +761,20 @@ pub(super) fn validate_execution_envelope(
 ) -> Result<()> {
     let receipt: DevelopmentExecutionReceiptV1 =
         serde_json::from_value(payload).map_err(|_| Error::Forbidden)?;
+    let matches_request_scope = receipt.receipt_id
+        == model_projection_execution_receipt_id(
+            &receipt.request_id,
+            &receipt.task_id,
+            &receipt.bundle_digest,
+        )?;
+    let matches_control_scope = receipt.receipt_id
+        == model_projection_execution_receipt_id(
+            &receipt.control_id,
+            &receipt.task_id,
+            &receipt.bundle_digest,
+        )?;
     if receipt.schema_version != DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA_V2
-        || receipt.receipt_id
-            != model_projection_execution_receipt_id(
-                &receipt.request_id,
-                &receipt.task_id,
-                &receipt.bundle_digest,
-            )?
+        || (!matches_request_scope && !matches_control_scope)
         || storage_id(kind, &receipt.receipt_id)? != id
     {
         return Err(Error::Forbidden);
@@ -863,7 +927,7 @@ async fn replay_bundles(
     request: &DevelopmentRunRequest,
 ) -> Result<Box<ModelBundles>> {
     c.bind(request)?;
-    crate::boxed(|| require_live_sources(s, ctx, &c.record.source_ids, request.revoke_watermark))
+    crate::boxed(|| require_model_control_live_sources(s, ctx, c, request.revoke_watermark))
         .await?;
     let request_fact_id = crate::boxed(|| require_request_fact(s, ctx, request)).await?;
     let mut records = Vec::with_capacity(2);
@@ -1080,26 +1144,31 @@ async fn verify_side(
 ) -> Result<VerifiedModelSide> {
     let (task, case) = task_case;
     let bundle_digest = side_bundle_digest(request, requested_side);
-    let receipt_id =
-        model_projection_execution_receipt_id(&request.request_id, &task.task_id, bundle_digest)?;
+    let receipt_id = model_projection_execution_receipt_id(
+        receipt_scope_id(c, request),
+        &task.task_id,
+        bundle_digest,
+    )?;
     let receipt: DevelopmentExecutionReceiptV1 =
         crate::boxed(|| need_record(s, ctx, EXECUTION_RECEIPT_KIND, &receipt_id)).await?;
+    let same_request_required = c.step_control.is_none();
     if receipt.schema_version != DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA_V2
         || receipt.receipt_id != receipt_id
         || receipt.control_id != c.record.id
         || receipt.namespace != ctx.namespace()
-        || receipt.episode_id != request.episode_id
-        || receipt.step != request.step
-        || receipt.attempt != request.attempt
-        || receipt.request_id != request.request_id
+        || (same_request_required
+            && (receipt.episode_id != request.episode_id
+                || receipt.step != request.step
+                || receipt.attempt != request.attempt
+                || receipt.request_id != request.request_id))
         || receipt.task_id != task.task_id
         || receipt.input_digest != task.input_digest
         || receipt.bundle_digest != bundle_digest
         || receipt.environment_digest != request.environment_digest
         || receipt.budget_call_id
-            != execution_budget_call_id(&request.request_id, &task.task_id, receipt.side)?
+            != execution_budget_call_id(&receipt.request_id, &task.task_id, receipt.side)?
         || receipt.output_artifact_id
-            != execution_output_id(&request.request_id, &task.task_id, receipt.side)?
+            != execution_output_id(&receipt.request_id, &task.task_id, receipt.side)?
         || receipt.execution_provenance != DevelopmentExecutionProvenance::RegisteredPureFunction
         || receipt.revoke_watermark != request.revoke_watermark
         || receipt.source_ids != c.record.source_ids
@@ -1115,7 +1184,7 @@ async fn verify_side(
     crate::boxed(|| require_call_sources(s, ctx, c, &call, false)).await?;
     if call.namespace != ctx.namespace()
         || call.billing_scope != c.record.billing_scope
-        || call.dispatch_group_id != request.episode_id
+        || call.dispatch_group_id != receipt.episode_id
         || call.stage != BudgetStage::DevelopmentExecution
         || call.actual_input_digest != receipt.request_digest
         || !call.execution_closed
@@ -1149,7 +1218,7 @@ async fn verify_side(
         || stored.control_digest != c.digest
         || stored.root_budget_id != c.record.root_budget_id
         || stored.executor_actor != c.record.executor_actor
-        || stored.request_fact_id != bundles.request_fact_id
+        || (same_request_required && stored.request_fact_id != bundles.request_fact_id)
         || stored.task_id != task.task_id
         || stored.side != receipt.side
         || stored.bundle_digest != bundle_digest
@@ -1561,8 +1630,11 @@ async fn adopt_side(
 ) -> Result<Option<DevelopmentExecutionReceiptV1>> {
     let (task, case, side) = side_case;
     let bundle_digest = side_bundle_digest(request, side);
-    let receipt_id =
-        model_projection_execution_receipt_id(&request.request_id, &task.task_id, bundle_digest)?;
+    let receipt_id = model_projection_execution_receipt_id(
+        receipt_scope_id(c, request),
+        &task.task_id,
+        bundle_digest,
+    )?;
     let mut s = crate::boxed(|| store.session()).await?;
     if crate::boxed(|| {
         get_record::<serde_json::Value>(&mut s, ctx, EXECUTION_RECEIPT_KIND, &receipt_id)
@@ -2079,13 +2151,14 @@ async fn record_side(
     let request_digest = fingerprint(frozen)?;
     let call_id = execution_budget_call_id(&request.request_id, &task.task_id, side)?;
     let bundle_digest = side_bundle_digest(request, side);
-    let receipt_id =
-        model_projection_execution_receipt_id(&request.request_id, &task.task_id, bundle_digest)?;
+    let receipt_id = model_projection_execution_receipt_id(
+        receipt_scope_id(c, request),
+        &task.task_id,
+        bundle_digest,
+    )?;
     let mut s = crate::boxed(|| store.session()).await?;
-    crate::boxed(|| {
-        require_live_sources(&mut s, ctx, &c.record.source_ids, request.revoke_watermark)
-    })
-    .await?;
+    crate::boxed(|| require_model_control_live_sources(&mut s, ctx, c, request.revoke_watermark))
+        .await?;
     let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id))
         .await?
         .ok_or(Error::NotFound)?;
@@ -2397,10 +2470,10 @@ impl DevRunner for ModelProjectionDevelopmentRunner {
         .await?
         {
             crate::boxed(|| {
-                require_live_sources(
+                require_model_control_live_sources(
                     &mut s,
                     &self.executor,
-                    &c.record.source_ids,
+                    &c,
                     request.revoke_watermark,
                 )
             })
@@ -2534,16 +2607,49 @@ pub(super) async fn verify_observed_report_in_session(
             ));
         }
     }
-    let sources: BTreeSet<_> = observed
-        .dependencies
-        .iter()
-        .filter(|edge| edge.kind == "run")
-        .map(|edge| edge.id.as_str())
-        .collect();
-    if sources != c.record.source_ids.iter().map(String::as_str).collect() {
-        return Err(Error::Conflict(
-            "development observation sources differ from the registered control".into(),
-        ));
+    if let Some(step) = &c.step_control {
+        let observed_runs: Vec<String> = observed
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind == "run")
+            .map(|edge| edge.id.clone())
+            .collect();
+        let candidate_closure_runs: Vec<String> = bundles
+            .candidate
+            .binding
+            .closure
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "run")
+            .map(|node| node.id.clone())
+            .collect();
+        let parent_source_set_l = crate::step_control::parent_source_set_l_in_session(
+            s,
+            ctx,
+            &bundles.candidate.input.profile.parent_digest,
+        )
+        .await?;
+        crate::step_control::verify_step_observation_gate_in_session(
+            s,
+            ctx,
+            &step.id,
+            &observed_runs,
+            &candidate_closure_runs,
+            &parent_source_set_l,
+        )
+        .await?;
+    } else {
+        let sources: BTreeSet<_> = observed
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind == "run")
+            .map(|edge| edge.id.as_str())
+            .collect();
+        if sources != c.record.source_ids.iter().map(String::as_str).collect() {
+            return Err(Error::Conflict(
+                "development observation sources differ from the registered control".into(),
+            ));
+        }
     }
     for edge in observed
         .dependencies

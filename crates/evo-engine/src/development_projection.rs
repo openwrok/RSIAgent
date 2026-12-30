@@ -393,6 +393,11 @@ struct ConfigControl {
     record: ConfigProjectionControlV1,
     cases: Vec<GeneratedConfigCase>,
     digest: String,
+    step_control: Option<crate::step_control::DevelopmentStepControlV1>,
+}
+
+pub(crate) fn validate_config_control_record(record: &ConfigProjectionControlV1) -> Result<String> {
+    Ok(ConfigControl::decode(record.clone())?.digest)
 }
 
 impl ConfigControl {
@@ -493,6 +498,7 @@ impl ConfigControl {
             record,
             cases,
             digest,
+            step_control: None,
         })
     }
 
@@ -525,13 +531,44 @@ impl ConfigControl {
     }
 }
 
+async fn require_config_control_live_sources(
+    s: &mut Session,
+    ctx: &Context,
+    c: &ConfigControl,
+    watermark: u64,
+) -> Result<()> {
+    if c.step_control.is_some() {
+        crate::step_control::require_step_sources_live_in_session(s, ctx, &c.record.source_ids)
+            .await?;
+        let actual = s
+            .watermark(ctx)
+            .await?
+            .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+        if u64::try_from(actual.0).ok() != Some(watermark) {
+            return Err(Error::Conflict("source revoke watermark changed".into()));
+        }
+        return Ok(());
+    }
+    require_live_sources(s, ctx, &c.record.source_ids, watermark).await
+}
+
 async fn need_config_control(s: &mut Session, ctx: &Context, id: &str) -> Result<ConfigControl> {
-    identifier(id)?;
-    let value: serde_json::Value = need_record(s, ctx, CONTROL_KIND, id).await?;
-    let record = serde_json::from_value(value).map_err(|_| Error::Forbidden)?;
-    let control = ConfigControl::decode(record)?;
-    if control.record.id != id || control.record.namespace != ctx.namespace() {
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        s,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::ConfigProjection(record) = resolved.base else {
         return Err(Error::Forbidden);
+    };
+    let mut control = ConfigControl::decode(*record)?;
+    if let Some(step) = resolved.step_control {
+        control.record.id = step.id.clone();
+        control.record.source_ids = step.source_ids.clone();
+        control.digest = resolved.effective_digest;
+        control.step_control = Some(step);
     }
     Ok(control)
 }
@@ -730,7 +767,8 @@ pub(super) async fn management_control_in_session(
     ctx: &Context,
     id: &str,
 ) -> Result<super::ManagementControl> {
-    let record = need_config_control(s, ctx, id).await?.record;
+    let control = need_config_control(s, ctx, id).await?;
+    let record = control.record;
     Ok(super::ManagementControl {
         manifest: record.manifest()?,
         id: record.id,
@@ -744,6 +782,8 @@ pub(super) async fn management_control_in_session(
         grader_digest: record.grader_digest,
         rules_digest: record.rules_digest,
         tools_digest: record.tools_digest,
+        source_ids: record.source_ids,
+        step_control: control.step_control,
     })
 }
 
@@ -958,7 +998,7 @@ async fn replay_bundles(
     request: &DevelopmentRunRequest,
 ) -> Result<Box<ConfigBundles>> {
     c.bind(request)?;
-    crate::boxed(|| require_live_sources(s, ctx, &c.record.source_ids, request.revoke_watermark))
+    crate::boxed(|| require_config_control_live_sources(s, ctx, c, request.revoke_watermark))
         .await?;
     let (request_fact_id, practice_closure) =
         crate::boxed(|| require_request_fact(s, ctx, c, request)).await?;
@@ -2026,10 +2066,8 @@ async fn record_side(
     let receipt_id =
         config_projection_execution_receipt_id(&request.request_id, &task.task_id, side)?;
     let mut s = crate::boxed(|| store.session()).await?;
-    crate::boxed(|| {
-        require_live_sources(&mut s, ctx, &c.record.source_ids, request.revoke_watermark)
-    })
-    .await?;
+    crate::boxed(|| require_config_control_live_sources(&mut s, ctx, c, request.revoke_watermark))
+        .await?;
     let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id))
         .await?
         .ok_or(Error::NotFound)?;
@@ -2615,10 +2653,10 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
         .await?
         {
             crate::boxed(|| {
-                require_live_sources(
+                require_config_control_live_sources(
                     &mut s,
                     &self.executor,
-                    &c.record.source_ids,
+                    &c,
                     request.revoke_watermark,
                 )
             })
@@ -2682,8 +2720,17 @@ impl crate::monitoring::ConsolidationDevRunner for ConfigProjectionDevelopmentRu
 }
 
 pub(crate) async fn is_config_control(s: &mut Session, ctx: &Context, id: &str) -> Result<bool> {
-    let raw: serde_json::Value = need_record(s, ctx, CONTROL_KIND, id).await?;
-    Ok(raw["schema_version"] == CONFIG_PROJECTION_CONTROL_SCHEMA)
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        s,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    Ok(matches!(
+        resolved.base,
+        crate::step_control::ResolvedBaseControl::ConfigProjection(_)
+    ))
 }
 
 pub(super) fn validate_control_envelope(
@@ -2812,16 +2859,49 @@ pub(super) async fn verify_observed_report_in_session(
             ));
         }
     }
-    let sources: BTreeSet<_> = observed
-        .dependencies
-        .iter()
-        .filter(|edge| edge.kind == "run")
-        .map(|edge| edge.id.as_str())
-        .collect();
-    if sources != c.record.source_ids.iter().map(String::as_str).collect() {
-        return Err(Error::Conflict(
-            "development observation sources differ from the registered control".into(),
-        ));
+    if let Some(step) = &c.step_control {
+        let observed_runs: Vec<String> = observed
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind == "run")
+            .map(|edge| edge.id.clone())
+            .collect();
+        let candidate_closure_runs: Vec<String> = bundles
+            .candidate
+            .binding
+            .closure
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "run")
+            .map(|node| node.id.clone())
+            .collect();
+        let parent_source_set_l = crate::step_control::parent_source_set_l_in_session(
+            s,
+            ctx,
+            &bundles.candidate.input.profile.parent_digest,
+        )
+        .await?;
+        crate::step_control::verify_step_observation_gate_in_session(
+            s,
+            ctx,
+            &step.id,
+            &observed_runs,
+            &candidate_closure_runs,
+            &parent_source_set_l,
+        )
+        .await?;
+    } else {
+        let sources: BTreeSet<_> = observed
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind == "run")
+            .map(|edge| edge.id.as_str())
+            .collect();
+        if sources != c.record.source_ids.iter().map(String::as_str).collect() {
+            return Err(Error::Conflict(
+                "development observation sources differ from the registered control".into(),
+            ));
+        }
     }
     for edge in observed
         .dependencies

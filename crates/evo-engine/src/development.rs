@@ -122,6 +122,13 @@ pub(crate) fn validate_content_envelope(id: &str, body: &serde_json::Value) -> R
     }
     let (payload_id, schema) = match e.record_kind.as_str() {
         CONTROL_KIND => {
+            if e.payload["schema_version"] == crate::step_control::STEP_CONTROL_SCHEMA {
+                return crate::step_control::validate_step_control_envelope(
+                    id,
+                    &e.record_kind,
+                    e.payload,
+                );
+            }
             if e.payload["schema_version"] == projection::CONFIG_PROJECTION_CONTROL_SCHEMA {
                 return projection::validate_control_envelope(id, &e.record_kind, e.payload);
             }
@@ -1359,13 +1366,21 @@ async fn need_control(
     ctx: &Context,
     control_id: &str,
 ) -> Result<DevelopmentControlV1> {
-    identifier(control_id)?;
-    let control: DevelopmentControlV1 = need_record(session, ctx, CONTROL_KIND, control_id).await?;
-    control.validate()?;
-    if control.id != control_id || control.namespace != ctx.namespace() {
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        session,
+        ctx,
+        control_id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::IdentityOnly(mut control) = resolved.base else {
         return Err(Error::Forbidden);
+    };
+    if let Some(step) = resolved.step_control {
+        control.id = step.id;
+        control.source_ids = step.source_ids;
     }
-    Ok(control)
+    Ok(*control)
 }
 
 fn budget_call_ref_id(ctx: &Context, billing_scope: &str, call_id: &str) -> Result<String> {
@@ -2567,9 +2582,12 @@ pub(crate) struct ManagementControl {
     pub rules_digest: String,
     pub tools_digest: String,
     pub manifest: DevelopmentManifest,
+    pub source_ids: Vec<String>,
+    pub step_control: Option<crate::step_control::DevelopmentStepControlV1>,
 }
 
-/// Each type is read by its own strict parser.
+/// Each type is read by its own strict parser through the unified control
+/// resolver (plan2:D-123).
 pub(crate) async fn management_control_in_session(
     session: &mut Session,
     ctx: &Context,
@@ -2581,7 +2599,20 @@ pub(crate) async fn management_control_in_session(
     if model_projection::is_model_control(session, ctx, id).await? {
         return model_projection::management_control_in_session(session, ctx, id).await;
     }
-    let control = need_control(session, ctx, id).await?;
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        session,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::IdentityOnly(mut control) = resolved.base else {
+        return Err(Error::Forbidden);
+    };
+    if let Some(step) = &resolved.step_control {
+        control.id = step.id.clone();
+        control.source_ids = step.source_ids.clone();
+    }
     Ok(ManagementControl {
         manifest: control.manifest()?,
         id: control.id,
@@ -2595,6 +2626,8 @@ pub(crate) async fn management_control_in_session(
         grader_digest: control.grader_digest,
         rules_digest: control.rules_digest,
         tools_digest: control.tools_digest,
+        source_ids: control.source_ids,
+        step_control: resolved.step_control,
     })
 }
 
