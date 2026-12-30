@@ -116,12 +116,14 @@ async fn install(store: &Store, admin: &Context, table: &RoutingTable) {
 
 /// A world whose root budget is at the price version of `table`.
 async fn world(table: &RoutingTable) -> PaidWorld {
-    paid_world(
+    let mut world = paid_world(
         &table.price_version(),
         ROUTED_CAP,
         &["run-failure", "run-success"],
     )
-    .await
+    .await;
+    world._dir.take_turn();
+    world
 }
 
 fn settings() -> RoutedOptimizationSettings {
