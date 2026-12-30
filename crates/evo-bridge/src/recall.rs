@@ -695,6 +695,8 @@ fn atomic_write_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    let dir_file = fs::File::open(parent)?;
+    dir_file.sync_all()?;
     Ok(())
 }
 

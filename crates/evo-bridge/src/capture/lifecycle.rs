@@ -8,11 +8,14 @@
 
 use crate::bridge::read_token_file;
 use crate::capture::buffer::{
-    CapturePhase, FlushDecision, LOCK_WAIT_TIMEOUT, MAX_INGEST_REQUEST_BYTES, MEMORY_INGEST_SCHEMA,
-    PrintRequestOptions, STALE_STATE_AGE, StatePaths, acquire_session_lock, atomic_write_0600,
-    attestation_digest, build_print_request, derive_ingest_id, derive_intent_id, ensure_state_dir,
-    ensure_state_tree, plan_batches, prepare_flush_batch, prune_stale_state_files,
-    read_buffer_events, run_compact_phase, run_event_phase, validate_capture_scopes,
+    CapturePhase, FLUSH_THRESHOLD_BYTES, FLUSH_THRESHOLD_EVENTS, LOCK_WAIT_TIMEOUT,
+    MAX_EVENTS_PER_BATCH, MAX_INGEST_REQUEST_BYTES, MEMORY_INGEST_SCHEMA, PrintRequestOptions,
+    STALE_STATE_AGE, StatePaths, acquire_session_lock, atomic_write_0600, attestation_digest,
+    build_print_request, count_buffer_events_locked, derive_ingest_id, derive_intent_id,
+    ensure_state_dir, ensure_state_tree, open_state_file_read_nofollow, peek_flush_threshold,
+    prune_stale_state_files, read_buffer_bytes_and_events_unlocked, remove_empty_buffer_locked,
+    remove_file_and_sync_dir, run_compact_phase, run_event_phase, sync_parent_dir,
+    validate_capture_scopes, verify_existing_state_file, write_remaining_events_unlocked,
 };
 use crate::capture::convert::{
     BufferEvent, CaptureError, GenericEventKind, MAX_HOOK_INPUT_BYTES, Outcome, TraceEvent,
@@ -78,18 +81,6 @@ const MAX_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
 
 /// Maximum promoted records per `promote_scope` call (schema `maxItems: 50`).
 const MAX_PROMOTE_RECORDS: usize = 50;
-
-const GIT_CLEARED_ENV_VARS: [&str; 9] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_EXTERNAL_DIFF",
-];
 
 /// CLI argument validation error for `rsia capture`. Always maps to exit code 1
 /// (NEVER 2) (plan2:D-121).
@@ -309,9 +300,13 @@ pub fn resolve_session_run_id(paths: &StatePaths) -> Option<(RunIdSource, String
         (RunIdSource::Skills, &paths.recall_skills),
     ];
     for (source, path) in candidates {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(Some(mut file)) = open_state_file_read_nofollow(path) else {
             continue;
         };
+        let mut raw = String::new();
+        if file.read_to_string(&mut raw).is_err() {
+            continue;
+        }
         let Ok(parsed) = serde_json::from_str::<RecallRunIdView>(&raw) else {
             continue;
         };
@@ -380,6 +375,8 @@ pub fn compute_promotion_payload_sha256(
 pub struct CaptureSessionState {
     pub schema: String,
     pub next_batch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trimmed_batch: Option<u64>,
     pub ended: bool,
     pub worktree_root: Option<String>,
     pub checkpoint_state_dir: Option<String>,
@@ -396,6 +393,7 @@ impl Default for CaptureSessionState {
         Self {
             schema: HOOK_CAPTURE_STATE_SCHEMA.to_owned(),
             next_batch: 1,
+            last_trimmed_batch: None,
             ended: false,
             worktree_root: None,
             checkpoint_state_dir: None,
@@ -417,33 +415,27 @@ const MAX_CAPTURE_STATE_BYTES: u64 = 64 * 1024;
 pub const CAPTURE_STATE_INVALID_DIAGNOSTIC: &str = "capture_state_invalid_ignored";
 
 fn load_capture_state(path: &Path, stderr_lines: &mut Vec<String>) -> CaptureSessionState {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return CaptureSessionState::default();
-        }
+    let mut file = match open_state_file_read_nofollow(path) {
+        Ok(Some(f)) => f,
+        Ok(None) => return CaptureSessionState::default(),
         Err(_) => {
             stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
             return CaptureSessionState::default();
         }
     };
-    if meta.file_type().is_symlink()
-        || !meta.file_type().is_file()
-        || meta.len() > MAX_CAPTURE_STATE_BYTES
-    {
+    let Ok(meta) = file.metadata() else {
+        stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
+        return CaptureSessionState::default();
+    };
+    if meta.len() > MAX_CAPTURE_STATE_BYTES {
         stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
         return CaptureSessionState::default();
     }
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return CaptureSessionState::default();
-        }
-        Err(_) => {
-            stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
-            return CaptureSessionState::default();
-        }
-    };
+    let mut raw = String::new();
+    if file.read_to_string(&mut raw).is_err() {
+        stderr_lines.push(CAPTURE_STATE_INVALID_DIAGNOSTIC.into());
+        return CaptureSessionState::default();
+    }
     match serde_json::from_str::<CaptureSessionState>(&raw) {
         Ok(state) if state.schema == HOOK_CAPTURE_STATE_SCHEMA && state.next_batch >= 1 => state,
         _ => {
@@ -579,19 +571,30 @@ fn parse_phase_meta(
     })
 }
 
+fn clear_git_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+fn git_command_sanitized(worktree: impl AsRef<Path>) -> Command {
+    let mut cmd = Command::new("git");
+    clear_git_env(&mut cmd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(worktree.as_ref())
+        .stdin(Stdio::null());
+    cmd
+}
+
 fn resolve_worktree_for_cwd(cwd: Option<&str>) -> Option<String> {
     let dir = cwd
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())?;
-    let mut cmd = Command::new("git");
-    for var in GIT_CLEARED_ENV_VARS {
-        cmd.env_remove(var);
-    }
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(&dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
+    let mut cmd = git_command_sanitized(&dir);
+    cmd.args(["rev-parse", "--show-toplevel"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let output = cmd.output().ok()?;
@@ -608,13 +611,29 @@ fn resolve_worktree_for_cwd(cwd: Option<&str>) -> Option<String> {
         .and_then(|p| p.to_str().map(str::to_owned))
 }
 
-fn derive_target_scope(explicit: Option<&ScopeId>, cwd: Option<&str>) -> Option<String> {
+fn resolve_legacy_target_scope(saved_scope: Option<&str>) -> Option<String> {
+    saved_scope
+        .and_then(|raw| scope::validate_user_scope_id(raw).ok())
+        .map(|s| s.as_str().to_owned())
+}
+
+fn resolve_active_target_scope(
+    explicit: Option<&ScopeId>,
+    hook_cwd: Option<&str>,
+    saved_scope: Option<&str>,
+) -> Option<String> {
     if let Some(s) = explicit {
         return Some(s.as_str().to_owned());
     }
-    let dir = cwd
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())?;
+    if let Some(dir) = hook_cwd
+        && let Ok(s) = scope::derive_project_scope_from_cwd(Path::new(dir))
+    {
+        return Some(s.as_str().to_owned());
+    }
+    if let Some(saved) = resolve_legacy_target_scope(saved_scope) {
+        return Some(saved);
+    }
+    let dir = std::env::current_dir().ok()?;
     scope::derive_project_scope_from_cwd(&dir)
         .ok()
         .map(|s| s.as_str().to_owned())
@@ -635,9 +654,9 @@ fn resolve_checkpoint_bin(runtime: &CaptureRuntimeConfig) -> PathBuf {
     PathBuf::from("rsia-checkpoint")
 }
 
-/// Runs `rsia-checkpoint` with isolated `RSIA_CHECKPOINT_STATE_DIR` and stderr
-/// discarded (`Stdio::null()`) so checkpoint stderr is NEVER captured or
-/// uploaded (plan2:D-37, plan2:RV-77).
+/// Runs `rsia-checkpoint` with isolated `RSIA_CHECKPOINT_STATE_DIR`, cleared
+/// inherited `GIT_*` variables, and stderr discarded (`Stdio::null()`) so
+/// checkpoint stderr is NEVER captured or uploaded (plan2:D-37, plan2:RV-77).
 fn run_checkpoint_cmd(
     bin: &Path,
     ckpt_state_dir: &Path,
@@ -651,7 +670,9 @@ fn run_checkpoint_cmd(
         return None;
     }
     let mut cmd = Command::new(bin);
-    cmd.env("RSIA_CHECKPOINT_STATE_DIR", ckpt_state_dir)
+    clear_git_env(&mut cmd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("RSIA_CHECKPOINT_STATE_DIR", ckpt_state_dir)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -692,20 +713,116 @@ fn run_checkpoint_cmd(
     Some((st.code().unwrap_or(1), out_bytes))
 }
 
-fn git_update_ref(worktree: &str, args: &[&str]) {
-    let mut cmd = Command::new("git");
-    for var in GIT_CLEARED_ENV_VARS {
-        cmd.env_remove(var);
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitRefState {
+    Absent,
+    Direct(String),
+    Symbolic,
+    Error,
+}
+
+fn is_valid_git_oid(raw: &str) -> bool {
+    (raw.len() == 40 || raw.len() == 64)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn inspect_git_ref(worktree: &str, ref_name: &str) -> GitRefState {
+    if !ref_name.starts_with("refs/rsia/checkpoints/") {
+        return GitRefState::Error;
     }
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(worktree)
-        .arg("update-ref")
-        .args(args)
-        .stdin(Stdio::null())
+    let in_repo = git_command_sanitized(worktree)
+        .args(["rev-parse", "--git-dir"])
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let _ = cmd.status();
+        .stderr(Stdio::null())
+        .status();
+    if !matches!(in_repo, Ok(st) if st.success()) {
+        return GitRefState::Error;
+    }
+    let sym = git_command_sanitized(worktree)
+        .args(["symbolic-ref", "--quiet", ref_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if matches!(sym, Ok(st) if st.success()) {
+        return GitRefState::Symbolic;
+    }
+    let show = git_command_sanitized(worktree)
+        .args(["show-ref", "--verify", "--hash", ref_name])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match show {
+        Ok(out) if out.status.success() => {
+            let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if is_valid_git_oid(&oid) {
+                GitRefState::Direct(oid)
+            } else {
+                GitRefState::Error
+            }
+        }
+        Ok(_) => GitRefState::Absent,
+        Err(_) => GitRefState::Error,
+    }
+}
+
+fn safe_delete_checkpoint_ref(
+    worktree: &str,
+    ref_name: &str,
+    expected_oid: Option<&str>,
+    stderr_lines: &mut Vec<String>,
+) -> bool {
+    match inspect_git_ref(worktree, ref_name) {
+        GitRefState::Absent => true,
+        GitRefState::Symbolic => {
+            stderr_lines.push("checkpoint_ref_symbolic_refused".into());
+            false
+        }
+        GitRefState::Error => {
+            stderr_lines.push("checkpoint_ref_inspect_failed".into());
+            false
+        }
+        GitRefState::Direct(actual_oid) => {
+            if expected_oid != Some(actual_oid.as_str()) {
+                stderr_lines.push("checkpoint_ref_oid_mismatch".into());
+                return false;
+            }
+            let status = git_command_sanitized(worktree)
+                .args(["update-ref", "--no-deref", "-d", ref_name, &actual_oid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            matches!(status, Ok(st) if st.success())
+        }
+    }
+}
+
+fn safe_restore_checkpoint_ref(
+    worktree: &str,
+    ref_name: &str,
+    old_oid: &str,
+    stderr_lines: &mut Vec<String>,
+) {
+    if !is_valid_git_oid(old_oid) {
+        stderr_lines.push("checkpoint_ref_restore_refused".into());
+        return;
+    }
+    match inspect_git_ref(worktree, ref_name) {
+        GitRefState::Absent => {
+            let _ = git_command_sanitized(worktree)
+                .args(["update-ref", "--no-deref", ref_name, old_oid, ""])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        GitRefState::Symbolic => {
+            stderr_lines.push("checkpoint_ref_symbolic_refused".into());
+        }
+        GitRefState::Direct(_) | GitRefState::Error => {
+            stderr_lines.push("checkpoint_ref_restore_refused".into());
+        }
+    }
 }
 
 fn checkpoint_ref_name(session_id: &str, phase: &str) -> String {
@@ -717,7 +834,25 @@ fn capture_pre_checkpoint(
     paths: &StatePaths,
     worktree: &str,
     deadline: Instant,
+    stderr_lines: &mut Vec<String>,
 ) -> Option<String> {
+    let pre_ref = checkpoint_ref_name(paths.session_id.as_str(), "pre");
+    match inspect_git_ref(worktree, &pre_ref) {
+        GitRefState::Absent => {}
+        GitRefState::Symbolic => {
+            stderr_lines.push("checkpoint_ref_symbolic_refused".into());
+            return None;
+        }
+        GitRefState::Direct(_) => {
+            stderr_lines.push("checkpoint_ref_unexpected_exists".into());
+            return None;
+        }
+        GitRefState::Error => {
+            stderr_lines.push("checkpoint_ref_inspect_failed".into());
+            return None;
+        }
+    }
+
     let rem = deadline.saturating_duration_since(Instant::now());
     let budget = runtime.checkpoint_timeout.min(rem);
     let bin = resolve_checkpoint_bin(runtime);
@@ -759,6 +894,7 @@ fn capture_post_checkpoint(
     worktree: &str,
     prior_post_tree: Option<&str>,
     deadline: Instant,
+    stderr_lines: &mut Vec<String>,
 ) -> Option<PostCheckpointInfo> {
     let rem = deadline.saturating_duration_since(Instant::now());
     let budget = runtime.checkpoint_timeout.min(rem);
@@ -766,11 +902,24 @@ fn capture_post_checkpoint(
     let ckpt_dir = paths.checkpoint_state_dir();
     let post_ref = checkpoint_ref_name(paths.session_id.as_str(), "post");
 
-    // `rsia-checkpoint capture-post` refuses overwriting an existing `post` ref (exit 11).
-    // Remove the prior turn-end `post` ref before capturing and restore it on failure/timeout.
-    if prior_post_tree.is_some() {
-        git_update_ref(worktree, &["-d", &post_ref]);
-    }
+    // Inspect write side first: refuse symbolic refs or unowned/mismatched direct refs.
+    let had_deleted_prior = match inspect_git_ref(worktree, &post_ref) {
+        GitRefState::Absent => false,
+        GitRefState::Symbolic => {
+            stderr_lines.push("checkpoint_ref_symbolic_refused".into());
+            return None;
+        }
+        GitRefState::Error => {
+            stderr_lines.push("checkpoint_ref_inspect_failed".into());
+            return None;
+        }
+        GitRefState::Direct(_) => {
+            if !safe_delete_checkpoint_ref(worktree, &post_ref, prior_post_tree, stderr_lines) {
+                return None;
+            }
+            true
+        }
+    };
 
     let result = run_checkpoint_cmd(
         &bin,
@@ -817,8 +966,8 @@ fn capture_post_checkpoint(
             None
         }
         _ => {
-            if let Some(old_tree) = prior_post_tree {
-                git_update_ref(worktree, &[&post_ref, old_tree]);
+            if had_deleted_prior && let Some(old_tree) = prior_post_tree {
+                safe_restore_checkpoint_ref(worktree, &post_ref, old_tree, stderr_lines);
             }
             None
         }
@@ -916,20 +1065,40 @@ fn build_workspace_diff_attachment(
     }))
 }
 
-/// Deletes both `refs/rsia/checkpoints/<sid>/session/0/{pre,post}` Git refs AND
-/// the entire per-session `RSIA_CHECKPOINT_STATE_DIR` directory so no
-/// ignored-filename checkpoint record survives after session end (plan2:D-37).
-pub fn cleanup_session_checkpoints(paths: &StatePaths, worktree_root: Option<&str>) {
-    if let Some(wt) = worktree_root {
+fn cleanup_session_checkpoints_checked(
+    paths: &StatePaths,
+    state: &CaptureSessionState,
+    stderr_lines: &mut Vec<String>,
+) {
+    if let Some(wt) = state.worktree_root.as_deref() {
         let pre_ref = checkpoint_ref_name(paths.session_id.as_str(), "pre");
         let post_ref = checkpoint_ref_name(paths.session_id.as_str(), "post");
-        git_update_ref(wt, &["-d", &pre_ref]);
-        git_update_ref(wt, &["-d", &post_ref]);
+        let _ =
+            safe_delete_checkpoint_ref(wt, &pre_ref, state.pre_tree_sha.as_deref(), stderr_lines);
+        let _ =
+            safe_delete_checkpoint_ref(wt, &post_ref, state.post_tree_sha.as_deref(), stderr_lines);
     }
     let ckpt_dir = paths.checkpoint_state_dir();
-    if ckpt_dir.exists() {
+    if let Ok(meta) = fs::symlink_metadata(&ckpt_dir)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_dir()
+    {
         let _ = fs::remove_dir_all(&ckpt_dir);
     }
+}
+
+/// Deletes verified `refs/rsia/checkpoints/<sid>/session/0/{pre,post}` Git refs
+/// (direct refs whose OID matches the session's recorded tree SHA, never
+/// dereferencing symbolic refs) AND the per-session `RSIA_CHECKPOINT_STATE_DIR`
+/// directory so no ignored-filename checkpoint record survives after session
+/// end (plan2:D-37).
+pub fn cleanup_session_checkpoints(paths: &StatePaths, worktree_root: Option<&str>) {
+    let mut stderr_lines = Vec::new();
+    let mut state = load_capture_state(&paths.capture_state(), &mut stderr_lines);
+    if worktree_root.is_some() {
+        state.worktree_root = worktree_root.map(str::to_owned);
+    }
+    cleanup_session_checkpoints_checked(paths, &state, &mut stderr_lines);
 }
 
 #[derive(Deserialize)]
@@ -1215,6 +1384,7 @@ pub fn quarantine_rejected_pending(tool_dir: &Path, pending_path: &Path) -> Opti
     if fs::rename(pending_path, &dest).is_err() {
         return None;
     }
+    let _ = sync_parent_dir(tool_dir);
     existing.push((next_seq, dest.clone()));
     if existing.len() > MAX_REJECTED_PENDING_FILES {
         let remove_count = existing.len() - MAX_REJECTED_PENDING_FILES;
@@ -1502,10 +1672,229 @@ fn parse_pending_filename(name: &str) -> Option<(SessionId, u64)> {
     Some((sid, batch))
 }
 
+fn list_session_pending_files(paths: &StatePaths) -> Vec<(u64, PathBuf)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&paths.tool_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some((sid, batch)) = parse_pending_filename(name_str)
+                && sid == paths.session_id
+            {
+                out.push((batch, entry.path()));
+            }
+        }
+    }
+    out.sort_by_key(|(batch, _)| *batch);
+    out
+}
+
+fn session_has_pending_files(paths: &StatePaths) -> bool {
+    !list_session_pending_files(paths).is_empty()
+}
+
+fn next_available_batch_num(paths: &StatePaths, state_next_batch: u64) -> u64 {
+    let max_existing = list_session_pending_files(paths)
+        .into_iter()
+        .map(|(b, _)| b)
+        .max()
+        .unwrap_or(0);
+    state_next_batch.max(1).max(max_existing.saturating_add(1))
+}
+
+fn trace_event_matches_buffer_event(ev: &BufferEvent, trace_val: &Value) -> bool {
+    let Ok(ev_val) = serde_json::to_value(ev.clone().into_trace_event(0)) else {
+        return false;
+    };
+    let (Some(ev_obj), Some(tr_obj)) = (ev_val.as_object(), trace_val.as_object()) else {
+        return false;
+    };
+    for key in [
+        "call_id",
+        "command",
+        "exit_code",
+        "kind",
+        "outcome",
+        "path",
+        "role",
+        "tool_class",
+    ] {
+        if ev_obj.get(key) != tr_obj.get(key) {
+            return false;
+        }
+    }
+    match (ev_obj.get("content"), tr_obj.get("content")) {
+        (a, b) if a == b => true,
+        (Some(Value::String(ev_c)), Some(Value::String(tr_c)))
+            if ev.outcome == Some(Outcome::Ok) =>
+        {
+            ev_c.starts_with(tr_c.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// Removes buffered lines already covered by an existing `<sid>.<batch>.pending.json`
+/// written before a crash prior to buffer trimming (plan2:D-115, plan2:RV-80).
+fn dedup_buffer_against_session_pending(
+    paths: &StatePaths,
+    state: &mut CaptureSessionState,
+    lock_timeout: Duration,
+) -> Result<usize, CaptureError> {
+    let candidates: Vec<(u64, PathBuf)> = list_session_pending_files(paths)
+        .into_iter()
+        .filter(|(batch, _)| state.last_trimmed_batch.is_none_or(|lt| *batch > lt))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
+    let (_, mut events) = read_buffer_bytes_and_events_unlocked(&paths.events)?;
+    if events.is_empty() {
+        return Ok(0);
+    }
+
+    let mut removed = 0usize;
+    let mut max_trimmed: Option<u64> = None;
+
+    for (batch, path) in candidates {
+        let Ok(Some(mut file)) = open_state_file_read_nofollow(&path) else {
+            continue;
+        };
+        let mut raw = Vec::new();
+        if file.read_to_end(&mut raw).is_err() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        let Some(trace_events) = val.get("trace_events").and_then(Value::as_array) else {
+            continue;
+        };
+        if trace_events.is_empty() {
+            continue;
+        }
+        let k = trace_events.len();
+        let window = events.len().min(MAX_EVENTS_PER_BATCH);
+        if k > window {
+            continue;
+        }
+        for drop_prefix in 0..=(window - k) {
+            if (0..k).all(|j| {
+                trace_event_matches_buffer_event(&events[drop_prefix + j], &trace_events[j])
+            }) {
+                let drop_len = drop_prefix + k;
+                events.drain(0..drop_len);
+                removed += drop_len;
+                max_trimmed = Some(max_trimmed.map_or(batch, |m| m.max(batch)));
+                break;
+            }
+        }
+    }
+
+    if removed > 0 {
+        write_remaining_events_unlocked(paths, &events)?;
+        if let Some(b) = max_trimmed {
+            state.last_trimmed_batch = Some(state.last_trimmed_batch.map_or(b, |lt| lt.max(b)));
+            state.next_batch = state.next_batch.max(b.saturating_add(1));
+            let _ = save_capture_state(&paths.capture_state(), state);
+        }
+    }
+
+    Ok(removed)
+}
+
+struct StagedPendingBatch {
+    batch_num: u64,
+    pending_path: PathBuf,
+    body_bytes: Vec<u8>,
+    trace_events: Vec<TraceEvent>,
+}
+
+/// Atomically stages the next batch from `<sid>.events.jsonl` under exclusive
+/// session lock:
+/// 1. Reads fresh `events.jsonl` (never a stale pre-upload snapshot);
+/// 2. Atomically writes `<sid>.<batch>.pending.json` (tmp -> fsync -> rename -> fsync dir);
+/// 3. ONLY AFTER `pending` is durable on disk, trims those exact lines from `events.jsonl`;
+/// 4. Persists updated `next_batch` and `last_trimmed_batch`.
+#[allow(clippy::too_many_arguments)]
+fn stage_next_pending_batch_locked(
+    paths: &StatePaths,
+    state: &mut CaptureSessionState,
+    bank: &SelectedBank,
+    run_id: &str,
+    diff_attachment: &mut Option<Value>,
+    require_flush_threshold: bool,
+    lock_timeout: Duration,
+    stderr_lines: &mut Vec<String>,
+) -> Result<Option<StagedPendingBatch>, &'static str> {
+    let _guard = acquire_session_lock(&paths.lock, lock_timeout).map_err(|err| err.code())?;
+    let (raw_bytes, events) =
+        read_buffer_bytes_and_events_unlocked(&paths.events).map_err(|err| err.code())?;
+    if events.is_empty() {
+        return Ok(None);
+    }
+    if require_flush_threshold
+        && events.len() < FLUSH_THRESHOLD_EVENTS
+        && raw_bytes < FLUSH_THRESHOLD_BYTES
+    {
+        return Ok(None);
+    }
+
+    let take = events.len().min(MAX_EVENTS_PER_BATCH);
+    let slice = events[..take].to_vec();
+    let remaining = &events[take..];
+    let batch_diff = if remaining.is_empty() {
+        diff_attachment.take()
+    } else {
+        None
+    };
+
+    let batch_num = next_available_batch_num(paths, state.next_batch);
+    let ingest_id = derive_ingest_id(paths.session_id.as_str(), batch_num);
+    let (body_bytes, trace_events) = build_ingest_payload_bytes(
+        bank,
+        &ingest_id,
+        run_id,
+        "@session",
+        slice,
+        batch_diff,
+        stderr_lines,
+    );
+
+    let pending_path = paths.pending(batch_num);
+    // Step 1: Durably persist pending payload (tmp -> fsync -> rename -> fsync dir) BEFORE trimming buffer.
+    atomic_write_0600(&pending_path, &body_bytes).map_err(|_| "state_write_failed")?;
+    // Step 2: Trim ONLY the staged prefix from fresh `events.jsonl` while still holding the lock.
+    write_remaining_events_unlocked(paths, remaining).map_err(|_| "state_write_failed")?;
+    // Step 3: Record batch progress so retries never reuse batch_num or mis-dedup future events.
+    state.next_batch = batch_num.saturating_add(1);
+    state.last_trimmed_batch = Some(batch_num);
+    let _ = save_capture_state(&paths.capture_state(), state);
+
+    Ok(Some(StagedPendingBatch {
+        batch_num,
+        pending_path,
+        body_bytes,
+        trace_events,
+    }))
+}
+
+struct PendingResendSummary {
+    current_session_transient_failed: bool,
+    any_committed: bool,
+    current_session_rejected_code: Option<&'static str>,
+}
+
 /// Resends existing `<sid>.<batch>.pending.json` files in `tool_dir` verbatim
 /// before constructing any new batch (plan2:D-115, plan2:ER-27).
 ///
-/// Returns `(all_settled, any_committed)`.
+/// Foreign sessions and legacy sweeps NEVER inherit the current invocation's
+/// `current_target_scope`; transient failures of other sessions NEVER block
+/// cleanup of `current_session_id`.
 #[allow(clippy::too_many_arguments)]
 async fn resend_existing_pending_files(
     client: &reqwest::Client,
@@ -1514,13 +1903,16 @@ async fn resend_existing_pending_files(
     requested_bank_id: Option<&str>,
     bank: &mut SelectedBank,
     tool_dir: &Path,
-    default_target_scope: Option<&str>,
+    current_session_id: &SessionId,
+    is_legacy_sweep: bool,
+    current_target_scope: Option<&str>,
     runtime: &CaptureRuntimeConfig,
     deadline: Instant,
     stderr_lines: &mut Vec<String>,
-) -> (bool, bool) {
-    let mut all_settled = true;
+) -> PendingResendSummary {
+    let mut current_session_transient_failed = false;
     let mut any_committed = false;
+    let mut current_session_rejected_code: Option<&'static str> = None;
     let mut pending_files: Vec<(SessionId, u64, PathBuf)> = Vec::new();
     if let Ok(entries) = fs::read_dir(tool_dir) {
         for entry in entries.flatten() {
@@ -1535,19 +1927,31 @@ async fn resend_existing_pending_files(
     }
     pending_files.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then(a.1.cmp(&b.1)));
 
-    for (sid, batch, path) in pending_files {
+    for (idx, (sid, batch, path)) in pending_files.iter().enumerate() {
+        let is_own = sid == current_session_id;
         if Instant::now() >= deadline {
-            all_settled = false;
+            if pending_files[idx..]
+                .iter()
+                .any(|(s, _, _)| s == current_session_id)
+            {
+                current_session_transient_failed = true;
+            }
             break;
         }
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-        {
-            continue;
-        }
-        let Ok(mut body_bytes) = fs::read(&path) else {
+        let Ok(Some(mut file)) = open_state_file_read_nofollow(path) else {
+            if is_own {
+                stderr_lines.push("state_dir_invalid".into());
+                current_session_transient_failed = true;
+            }
             continue;
         };
+        let mut body_bytes = Vec::new();
+        if file.read_to_end(&mut body_bytes).is_err() {
+            if is_own {
+                current_session_transient_failed = true;
+            }
+            continue;
+        }
 
         let run_id_from_pending = serde_json::from_slice::<Value>(&body_bytes)
             .ok()
@@ -1560,7 +1964,7 @@ async fn resend_existing_pending_files(
             requested_bank_id,
             bank,
             tool_dir,
-            &path,
+            path,
             &mut body_bytes,
             runtime,
             deadline,
@@ -1569,12 +1973,19 @@ async fn resend_existing_pending_files(
         {
             IngestPostResult::Succeeded(resp) => {
                 if resp.status == "committed" {
-                    any_committed = true;
+                    if is_own {
+                        any_committed = true;
+                    }
                     let cap_state_path = tool_dir.join(format!("{}.capture.json", sid.as_str()));
                     let cap_state = load_capture_state(&cap_state_path, stderr_lines);
-                    let target = cap_state.scope_id.as_deref().or(default_target_scope);
+                    let saved = resolve_legacy_target_scope(cap_state.scope_id.as_deref());
+                    let target = if !is_legacy_sweep && is_own {
+                        current_target_scope.map(str::to_owned).or(saved)
+                    } else {
+                        saved
+                    };
                     if let (Some(run_id), Some(target_scope)) =
-                        (run_id_from_pending.as_deref(), target)
+                        (run_id_from_pending.as_deref(), target.as_deref())
                         && let Err(code) = promote_committed_records(
                             client,
                             endpoint,
@@ -1582,7 +1993,7 @@ async fn resend_existing_pending_files(
                             requested_bank_id,
                             bank,
                             sid.as_str(),
-                            batch,
+                            *batch,
                             run_id,
                             target_scope,
                             &body_bytes,
@@ -1592,26 +2003,38 @@ async fn resend_existing_pending_files(
                         .await
                     {
                         stderr_lines.push(code.into());
-                        all_settled = false;
+                        if is_own {
+                            current_session_transient_failed = true;
+                        }
                         continue;
                     }
                 }
-                let _ = fs::remove_file(&path);
+                let _ = remove_file_and_sync_dir(path);
             }
             IngestPostResult::RejectedPermanent(code) => {
                 stderr_lines.push(code.into());
+                if is_own {
+                    current_session_rejected_code = Some(code);
+                }
             }
             IngestPostResult::TransientFailed(code) => {
                 stderr_lines.push(code.into());
-                all_settled = false;
+                if is_own {
+                    current_session_transient_failed = true;
+                }
             }
         }
     }
-    (all_settled, any_committed)
+    PendingResendSummary {
+        current_session_transient_failed,
+        any_committed,
+        current_session_rejected_code,
+    }
 }
 
 /// Prunes unlinked event buffers (no `run_id` in recall state) older than
-/// `max_age` (default 7 days) (plan2:D-115).
+/// `max_age` (default 7 days) AND deletes the pruned session's verified
+/// checkpoint refs and `.ckpt` directory (plan2:D-115).
 pub fn prune_unlinked_buffers(
     tool_dir: &Path,
     tool: Tool,
@@ -1646,6 +2069,16 @@ pub fn prune_unlinked_buffers(
         }
         let paths = StatePaths::new(state_root, tool, &sid);
         if resolve_session_run_id(&paths).is_none() && fs::remove_file(entry.path()).is_ok() {
+            let mut diag = Vec::new();
+            let mut state = load_capture_state(&paths.capture_state(), &mut diag);
+            cleanup_session_checkpoints_checked(&paths, &state, &mut diag);
+            if verify_existing_state_file(&paths.capture_state()).unwrap_or(false) {
+                state.pre_tree_sha = None;
+                state.post_tree_sha = None;
+                state.post_worktree_state_sha256 = None;
+                state.post_gap_reasons.clear();
+                let _ = save_capture_state(&paths.capture_state(), &state);
+            }
             removed += 1;
         }
     }
@@ -1653,8 +2086,8 @@ pub fn prune_unlinked_buffers(
 }
 
 /// Finds the oldest idle legacy session (distinct from `current_sid`, no end
-/// marker, latest state write older than `idle_age`) for `start` sweep
-/// (plan2:D-115).
+/// marker — or ended with remaining pending — latest state write older than
+/// `idle_age`) for `start` sweep (plan2:D-115).
 fn find_oldest_legacy_session(
     state_root: &Path,
     tool: Tool,
@@ -1683,12 +2116,25 @@ fn find_oldest_legacy_session(
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
         let Ok(modified) = meta.modified() else {
             continue;
         };
+
+        if suffix == "ckpt" && meta.is_dir() {
+            latest_by_sid
+                .entry(prefix.to_owned())
+                .and_modify(|cur| {
+                    if modified > *cur {
+                        *cur = modified;
+                    }
+                })
+                .or_insert(modified);
+            continue;
+        }
+
+        if !meta.is_file() {
+            continue;
+        }
 
         let relevant = matches!(suffix, "events.jsonl" | "capture.json")
             || parse_pending_filename(name_str).is_some();
@@ -1712,9 +2158,6 @@ fn find_oldest_legacy_session(
 
     let mut candidates: Vec<(SystemTime, SessionId)> = Vec::new();
     for (sid_str, last_mod) in latest_by_sid {
-        if !has_work.contains(&sid_str) {
-            continue;
-        }
         let age = now.duration_since(last_mod).unwrap_or(Duration::ZERO);
         if age < idle_age {
             continue;
@@ -1724,17 +2167,14 @@ fn find_oldest_legacy_session(
         };
         let paths = StatePaths::new(state_root, tool, &sid);
         let state = load_capture_state(&paths.capture_state(), stderr_lines);
-        let has_pending = fs::read_dir(&tool_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| {
-                e.file_name()
-                    .to_str()
-                    .and_then(parse_pending_filename)
-                    .is_some_and(|(s, _)| s.as_str() == sid_str)
-            });
+        let has_pending = session_has_pending_files(&paths);
+        let has_uncleaned_ckpt = !state.ended
+            && (paths.checkpoint_state_dir().exists()
+                || state.pre_tree_sha.is_some()
+                || state.post_tree_sha.is_some());
+        if !has_work.contains(&sid_str) && !has_uncleaned_ckpt {
+            continue;
+        }
         if state.ended && !has_pending {
             continue;
         }
@@ -1766,12 +2206,24 @@ async fn finalize_session_end(
     let client = build_http_client()?;
 
     let mut state = load_capture_state(&paths.capture_state(), stderr_lines);
-    let target_scope = derive_target_scope(opts.scope.as_ref(), cwd)
-        .or_else(|| state.scope_id.clone())
-        .ok_or("scope_unavailable")?;
-    state.scope_id = Some(target_scope.clone());
+    let target_scope: Option<String> = if is_legacy_sweep {
+        // Legacy sweep MUST use ONLY the orphan session's own validated scope,
+        // never the current invocation's `--scope` or `cwd`.
+        resolve_legacy_target_scope(state.scope_id.as_deref())
+    } else {
+        let resolved =
+            resolve_active_target_scope(opts.scope.as_ref(), cwd, state.scope_id.as_deref())
+                .ok_or("scope_unavailable")?;
+        state.scope_id = Some(resolved.clone());
+        Some(resolved)
+    };
 
-    // Step 0 (check if work exists and whether run_id exists BEFORE touching network when no pending files exist).
+    // Crash-recovery dedup: strip buffered events already covered by an existing
+    // `<sid>.<batch>.pending.json` written before buffer trimming.
+    dedup_buffer_against_session_pending(paths, &mut state, runtime.lock_timeout)
+        .map_err(|err| err.code())?;
+
+    // Step 0: Check buffer & pending BEFORE touching network when no pending files exist.
     let has_any_pending = fs::read_dir(&paths.tool_dir)
         .ok()
         .into_iter()
@@ -1783,25 +2235,30 @@ async fn finalize_session_end(
                 .and_then(parse_pending_filename)
                 .is_some()
         });
-    let buffered_events =
-        read_buffer_events(paths, runtime.lock_timeout).map_err(|err| err.code())?;
+    let buffered_len =
+        count_buffer_events_locked(paths, runtime.lock_timeout).map_err(|err| err.code())?;
 
     let resolved_run_id = resolve_session_run_id(paths);
-    if !buffered_events.is_empty() && resolved_run_id.is_none() && !has_any_pending {
+    if buffered_len > 0 && resolved_run_id.is_none() && !has_any_pending {
         // Keep buffer untouched and make ZERO network requests (plan2:A2-12).
         return Err("run_id_unavailable");
     }
 
-    if buffered_events.is_empty() && !has_any_pending {
-        // Nothing to upload; still clean up checkpoints and mark ended.
-        cleanup_session_checkpoints(paths, state.worktree_root.as_deref());
-        state.ended = true;
-        state.pre_tree_sha = None;
-        state.post_tree_sha = None;
-        state.post_worktree_state_sha256 = None;
-        state.post_gap_reasons.clear();
-        let _ = save_capture_state(&paths.capture_state(), &state);
-        return Ok("skipped");
+    if buffered_len == 0 && !has_any_pending {
+        if matches!(
+            remove_empty_buffer_locked(paths, runtime.lock_timeout),
+            Ok(true)
+        ) {
+            cleanup_session_checkpoints_checked(paths, &state, stderr_lines);
+            state.ended = true;
+            state.pre_tree_sha = None;
+            state.post_tree_sha = None;
+            state.post_worktree_state_sha256 = None;
+            state.post_gap_reasons.clear();
+            let _ = save_capture_state(&paths.capture_state(), &state);
+            return Ok("skipped");
+        }
+        return Err("capture_incomplete");
     }
 
     let mut bank = fetch_host_bank(
@@ -1814,7 +2271,7 @@ async fn finalize_session_end(
     .await?;
 
     // Step 1: Resend any existing pending requests in this tool directory verbatim first.
-    let (pending_all_settled, mut any_committed) = if has_any_pending {
+    let resend = if has_any_pending {
         resend_existing_pending_files(
             &client,
             endpoint,
@@ -1822,228 +2279,213 @@ async fn finalize_session_end(
             opts.bank_id.as_deref(),
             &mut bank,
             &paths.tool_dir,
-            Some(&target_scope),
+            &paths.session_id,
+            is_legacy_sweep,
+            target_scope.as_deref(),
             runtime,
             deadline,
             stderr_lines,
         )
         .await
     } else {
-        (true, false)
-    };
-
-    if buffered_events.is_empty() {
-        if pending_all_settled {
-            cleanup_session_checkpoints(paths, state.worktree_root.as_deref());
-            state.ended = true;
-            state.pre_tree_sha = None;
-            state.post_tree_sha = None;
-            state.post_worktree_state_sha256 = None;
-            state.post_gap_reasons.clear();
-            let _ = save_capture_state(&paths.capture_state(), &state);
-            return Ok(if any_committed {
-                "committed"
-            } else {
-                "no_candidates"
-            });
+        PendingResendSummary {
+            current_session_transient_failed: false,
+            any_committed: false,
+            current_session_rejected_code: None,
         }
-        return Err("capture_incomplete");
-    }
-
-    let Some((_, run_id)) = resolved_run_id else {
-        return Err("run_id_unavailable");
     };
 
-    // For direct session_end (NOT legacy sweep), capture final turn-end checkpoint before diffing.
-    if !is_legacy_sweep
-        && !opts.no_diff
-        && state.pre_tree_sha.is_some()
-        && let Some(wt) = state.worktree_root.clone()
-        && let Some(post_info) = capture_post_checkpoint(
-            runtime,
-            paths,
-            &wt,
-            state.post_tree_sha.as_deref(),
-            deadline,
-        )
-    {
-        state.post_tree_sha = Some(post_info.tree_sha);
-        state.post_worktree_state_sha256 = post_info.worktree_state_sha256;
-        state.post_gap_reasons = post_info.gap_reasons;
-    }
+    let mut own_transient_failed = resend.current_session_transient_failed;
+    let mut own_rejected_code = resend.current_session_rejected_code;
+    let mut any_committed = resend.any_committed;
 
-    let diff_attachment = if !opts.no_diff {
-        build_workspace_diff_attachment(runtime, paths, &state, deadline, stderr_lines)
-    } else {
-        None
-    };
+    let current_buffered_len =
+        count_buffer_events_locked(paths, runtime.lock_timeout).map_err(|err| err.code())?;
+    if current_buffered_len > 0 {
+        let Some((_, run_id)) = resolved_run_id else {
+            return Err("run_id_unavailable");
+        };
 
-    // Step 2: Split buffer into batches of <= 2,000 events; attach diff only to final batch.
-    let plan = plan_batches(buffered_events.len());
-    let mut offset = 0usize;
-    let mut all_batches_succeeded = pending_all_settled;
+        // For direct session_end (NOT legacy sweep), capture final turn-end checkpoint before diffing.
+        if !is_legacy_sweep
+            && !opts.no_diff
+            && state.pre_tree_sha.is_some()
+            && let Some(wt) = state.worktree_root.clone()
+            && let Some(post_info) = capture_post_checkpoint(
+                runtime,
+                paths,
+                &wt,
+                state.post_tree_sha.as_deref(),
+                deadline,
+                stderr_lines,
+            )
+        {
+            state.post_tree_sha = Some(post_info.tree_sha);
+            state.post_worktree_state_sha256 = post_info.worktree_state_sha256;
+            state.post_gap_reasons = post_info.gap_reasons;
+        }
 
-    for (batch_num, (idx, &size)) in
-        (state.next_batch.max(1)..).zip(plan.batch_sizes.iter().enumerate())
-    {
-        let is_last = plan.diff_on_batch == Some(idx + 1);
-        let slice = buffered_events[offset..offset + size].to_vec();
-        let next_offset = offset + size;
-
-        let ingest_id = derive_ingest_id(paths.session_id.as_str(), batch_num);
-        let batch_diff = if is_last {
-            diff_attachment.clone()
+        let mut diff_attachment = if !opts.no_diff {
+            build_workspace_diff_attachment(runtime, paths, &state, deadline, stderr_lines)
         } else {
             None
         };
 
-        let (mut body_bytes, trace_events) = build_ingest_payload_bytes(
-            &bank,
-            &ingest_id,
-            &run_id,
-            "@session",
-            slice,
-            batch_diff,
-            stderr_lines,
-        );
-
-        let pending_path = paths.pending(batch_num);
-        if atomic_write_0600(&pending_path, &body_bytes).is_err() {
-            all_batches_succeeded = false;
-            stderr_lines.push("state_write_failed".into());
-            break;
-        }
-        // Durable pending file now owns this batch; trim the sliced prefix from `events.jsonl`
-        // and advance `next_batch` so retries resend the exact pending file verbatim and
-        // permanently rejected (400/413) batches are never rebuilt or resent.
-        if let Ok(_guard) = acquire_session_lock(&paths.lock, runtime.lock_timeout) {
-            let remaining = &buffered_events[next_offset..];
-            if remaining.is_empty() {
-                let _ = fs::remove_file(&paths.events);
-            } else {
-                let mut rest = Vec::new();
-                for ev in remaining {
-                    rest.extend_from_slice(ev.to_buffer_line_utf8().as_bytes());
+        // Step 2: Dynamically stage and upload batches of <= 2,000 events from fresh `events.jsonl`
+        // under lock: write pending durably FIRST, then trim only the staged slice.
+        while Instant::now() < deadline {
+            let staged = match stage_next_pending_batch_locked(
+                paths,
+                &mut state,
+                &bank,
+                &run_id,
+                &mut diff_attachment,
+                false,
+                runtime.lock_timeout,
+                stderr_lines,
+            ) {
+                Ok(Some(s)) => s,
+                Ok(None) => break,
+                Err(code) => {
+                    own_transient_failed = true;
+                    stderr_lines.push(code.into());
+                    break;
                 }
-                let _ = atomic_write_0600(&paths.events, &rest);
-            }
-        }
-        offset = next_offset;
-        state.next_batch = batch_num + 1;
-        let _ = save_capture_state(&paths.capture_state(), &state);
+            };
 
-        let ingest_resp = match post_ingest_with_retries(
-            &client,
-            endpoint,
-            token.as_str(),
-            opts.bank_id.as_deref(),
-            &mut bank,
-            &paths.tool_dir,
-            &pending_path,
-            &mut body_bytes,
-            runtime,
-            deadline,
-        )
-        .await
-        {
-            IngestPostResult::Succeeded(r) => r,
-            IngestPostResult::RejectedPermanent(code) | IngestPostResult::TransientFailed(code) => {
-                all_batches_succeeded = false;
-                stderr_lines.push(code.into());
-                break;
-            }
-        };
-
-        // Step 3: On `committed`, promote active records from `@session` to `target_scope`.
-        if ingest_resp.status == "committed" {
-            any_committed = true;
-            if let Err(code) = promote_committed_records(
+            let mut body_bytes = staged.body_bytes;
+            let ingest_resp = match post_ingest_with_retries(
                 &client,
                 endpoint,
                 token.as_str(),
                 opts.bank_id.as_deref(),
                 &mut bank,
-                paths.session_id.as_str(),
-                batch_num,
-                &run_id,
-                &target_scope,
-                &body_bytes,
-                &ingest_resp.records,
+                &paths.tool_dir,
+                &staged.pending_path,
+                &mut body_bytes,
+                runtime,
                 deadline,
             )
             .await
             {
-                all_batches_succeeded = false;
-                stderr_lines.push(code.into());
-                break;
+                IngestPostResult::Succeeded(r) => r,
+                IngestPostResult::RejectedPermanent(code) => {
+                    own_rejected_code = Some(code);
+                    stderr_lines.push(code.into());
+                    break;
+                }
+                IngestPostResult::TransientFailed(code) => {
+                    own_transient_failed = true;
+                    stderr_lines.push(code.into());
+                    break;
+                }
+            };
+
+            // Step 3: On `committed`, promote active records from `@session` to `target_scope`
+            // (skipped for orphans with missing/invalid saved scope).
+            if ingest_resp.status == "committed" {
+                any_committed = true;
+                if let Some(ref scope_str) = target_scope
+                    && let Err(code) = promote_committed_records(
+                        &client,
+                        endpoint,
+                        token.as_str(),
+                        opts.bank_id.as_deref(),
+                        &mut bank,
+                        paths.session_id.as_str(),
+                        staged.batch_num,
+                        &run_id,
+                        scope_str,
+                        &body_bytes,
+                        &ingest_resp.records,
+                        deadline,
+                    )
+                    .await
+                {
+                    own_transient_failed = true;
+                    stderr_lines.push(code.into());
+                    break;
+                }
             }
-        }
 
-        // Step 4 (per batch): Remove pending file; remove buffer & checkpoints on final batch.
-        let _ = fs::remove_file(&pending_path);
+            // Step 4 (per batch): Remove pending file once ingest + promotion completed.
+            let _ = remove_file_and_sync_dir(&staged.pending_path);
 
-        // Step 5: Submit trusted trace on `committed` or `no_candidates` (when `!no_trace`).
-        if !opts.no_trace && matches!(ingest_resp.status.as_str(), "committed" | "no_candidates") {
-            submit_trusted_trace_step(
-                &client,
-                endpoint,
-                token.as_str(),
-                opts.tool,
-                &paths.tool_dir,
-                paths.session_id.as_str(),
-                batch_num,
-                &target_scope,
-                &run_id,
-                &trace_events,
-                tripwire,
-                runtime,
-                deadline,
-                stderr_lines,
-            )
-            .await;
+            // Step 5: Submit trusted trace on `committed` or `no_candidates` (when `!no_trace`
+            // and a valid project scope is known).
+            if !opts.no_trace
+                && matches!(ingest_resp.status.as_str(), "committed" | "no_candidates")
+                && let Some(ref scope_str) = target_scope
+            {
+                submit_trusted_trace_step(
+                    &client,
+                    endpoint,
+                    token.as_str(),
+                    opts.tool,
+                    &paths.tool_dir,
+                    paths.session_id.as_str(),
+                    staged.batch_num,
+                    scope_str,
+                    &run_id,
+                    &staged.trace_events,
+                    tripwire,
+                    runtime,
+                    deadline,
+                    stderr_lines,
+                )
+                .await;
+            }
         }
     }
 
-    if all_batches_succeeded {
-        // Delete buffer under exclusive session lock, delete checkpoint refs + state dir,
-        // and persist end marker + incremented next_batch.
-        if let Ok(_guard) = acquire_session_lock(&paths.lock, runtime.lock_timeout) {
-            let _ = fs::remove_file(&paths.events);
-        }
-        cleanup_session_checkpoints(paths, state.worktree_root.as_deref());
+    // Step 4 (session end): Clean up ONLY when THIS session has no transient/promote failure,
+    // zero own `.pending.json` files (400/413 quarantine is terminal), AND `events.jsonl` is
+    // verified empty under lock (never deleting concurrently appended events!).
+    let own_pending_empty = !session_has_pending_files(paths);
+    let own_buffer_empty = if !own_transient_failed && own_pending_empty {
+        matches!(
+            remove_empty_buffer_locked(paths, runtime.lock_timeout),
+            Ok(true)
+        )
+    } else {
+        false
+    };
+
+    if !own_transient_failed && own_pending_empty && own_buffer_empty {
+        cleanup_session_checkpoints_checked(paths, &state, stderr_lines);
         state.ended = true;
         state.pre_tree_sha = None;
         state.post_tree_sha = None;
         state.post_worktree_state_sha256 = None;
         state.post_gap_reasons.clear();
         let _ = save_capture_state(&paths.capture_state(), &state);
-        Ok(if any_committed {
-            "committed"
+        if let Some(code) = own_rejected_code {
+            Err(code)
+        } else if any_committed {
+            Ok("committed")
         } else {
-            "no_candidates"
-        })
+            Ok("no_candidates")
+        }
     } else {
         let _ = save_capture_state(&paths.capture_state(), &state);
-        Err("capture_incomplete")
+        Err(own_rejected_code.unwrap_or("capture_incomplete"))
     }
 }
 
-/// Flushes one sliced batch (up to 2,000 events) during `--phase flush` or
-/// `--tool pi` threshold-triggered `event` without setting the end marker or
-/// deleting session checkpoints.
+/// Flushes one batch (up to 2,000 events) during `--phase flush` or `--tool pi`
+/// threshold-triggered `event` without setting the end marker or deleting
+/// session checkpoints. Performs ALL precondition and network health checks
+/// BEFORE staging `<sid>.<batch>.pending.json` and trimming `events.jsonl`.
 #[allow(clippy::too_many_arguments)]
 async fn upload_flush_batch(
     opts: &CaptureCliOptions,
     paths: &StatePaths,
     cwd: Option<&str>,
-    events: Vec<BufferEvent>,
     runtime: &CaptureRuntimeConfig,
     deadline: Instant,
     stderr_lines: &mut Vec<String>,
 ) -> Result<&'static str, &'static str> {
     let Some((_, run_id)) = resolve_session_run_id(paths) else {
-        // Put events back at the front so nothing is lost.
-        let _ = prepend_events_on_rollback(paths, &events, runtime.lock_timeout);
         return Err("run_id_unavailable");
     };
     let endpoint = opts.endpoint.as_deref().ok_or("missing_endpoint")?;
@@ -2063,26 +2505,29 @@ async fn upload_flush_batch(
     .await?;
 
     let mut state = load_capture_state(&paths.capture_state(), stderr_lines);
-    let target_scope = derive_target_scope(opts.scope.as_ref(), cwd)
-        .or_else(|| state.scope_id.clone())
-        .ok_or("scope_unavailable")?;
-    let batch_num = state.next_batch.max(1);
-    let ingest_id = derive_ingest_id(paths.session_id.as_str(), batch_num);
-
-    let (mut body_bytes, _trace_events) = build_ingest_payload_bytes(
-        &bank,
-        &ingest_id,
-        &run_id,
-        "@session",
-        events,
-        None,
-        stderr_lines,
-    );
-    let pending_path = paths.pending(batch_num);
-    atomic_write_0600(&pending_path, &body_bytes).map_err(|_| "state_write_failed")?;
-    state.next_batch = batch_num + 1;
+    let target_scope =
+        resolve_active_target_scope(opts.scope.as_ref(), cwd, state.scope_id.as_deref())
+            .ok_or("scope_unavailable")?;
     state.scope_id = Some(target_scope.clone());
-    let _ = save_capture_state(&paths.capture_state(), &state);
+
+    dedup_buffer_against_session_pending(paths, &mut state, runtime.lock_timeout)
+        .map_err(|err| err.code())?;
+
+    let mut no_diff: Option<Value> = None;
+    let Some(staged) = stage_next_pending_batch_locked(
+        paths,
+        &mut state,
+        &bank,
+        &run_id,
+        &mut no_diff,
+        true,
+        runtime.lock_timeout,
+        stderr_lines,
+    )?
+    else {
+        return Ok("skipped");
+    };
+    let mut body_bytes = staged.body_bytes;
 
     match post_ingest_with_retries(
         &client,
@@ -2091,7 +2536,7 @@ async fn upload_flush_batch(
         opts.bank_id.as_deref(),
         &mut bank,
         &paths.tool_dir,
-        &pending_path,
+        &staged.pending_path,
         &mut body_bytes,
         runtime,
         deadline,
@@ -2107,7 +2552,7 @@ async fn upload_flush_batch(
                     opts.bank_id.as_deref(),
                     &mut bank,
                     paths.session_id.as_str(),
-                    batch_num,
+                    staged.batch_num,
                     &run_id,
                     &target_scope,
                     &body_bytes,
@@ -2116,7 +2561,7 @@ async fn upload_flush_batch(
                 )
                 .await?;
             }
-            let _ = fs::remove_file(&pending_path);
+            let _ = remove_file_and_sync_dir(&staged.pending_path);
             Ok(if resp.status == "committed" {
                 "committed"
             } else {
@@ -2127,21 +2572,6 @@ async fn upload_flush_batch(
             Err(code)
         }
     }
-}
-
-fn prepend_events_on_rollback(
-    paths: &StatePaths,
-    prefix: &[BufferEvent],
-    lock_timeout: Duration,
-) -> Result<(), CaptureError> {
-    let _guard = acquire_session_lock(&paths.lock, lock_timeout)?;
-    let existing = fs::read(&paths.events).unwrap_or_default();
-    let mut combined = Vec::new();
-    for ev in prefix {
-        combined.extend_from_slice(ev.to_buffer_line_utf8().as_bytes());
-    }
-    combined.extend_from_slice(&existing);
-    atomic_write_0600(&paths.events, &combined)
 }
 
 /// Executes one `rsia capture` invocation across all five phases (`start`,
@@ -2265,28 +2695,54 @@ pub async fn run_capture(
                 }
             };
 
-            // If events arrive after a previous `end`, clear the end marker so
-            // the new batch (next_batch already incremented by `end`, no start checkpoint)
-            // will be finalized on the next end/legacy sweep.
+            // Persist session's own explicit worktree/scope metadata when provided by the
+            // hook or `--scope` (never inventing state from ambient cwd when omitted), and
+            // if events arrive after a previous `end`, clear the end marker so the new batch
+            // (next_batch already incremented by `end`, no start checkpoint) will be finalized
+            // on the next end/legacy sweep.
             let mut state = load_capture_state(&paths.capture_state(), &mut stderr_lines);
+            let mut state_dirty = false;
+            if meta.cwd.is_some() && state.worktree_root.is_none() && worktree_root.is_some() {
+                state.worktree_root = worktree_root;
+                state_dirty = true;
+            }
+            if state.scope_id.is_none()
+                && (meta.cwd.is_some()
+                    || (opts.scope.is_some()
+                        && verify_existing_state_file(&paths.capture_state()).unwrap_or(false)))
+            {
+                let explicit_or_cwd_scope = opts
+                    .scope
+                    .as_ref()
+                    .map(|s| s.as_str().to_owned())
+                    .or_else(|| {
+                        meta.cwd
+                            .as_deref()
+                            .and_then(|d| scope::derive_project_scope_from_cwd(Path::new(d)).ok())
+                            .map(|s| s.as_str().to_owned())
+                    });
+                if explicit_or_cwd_scope.is_some() {
+                    state.scope_id = explicit_or_cwd_scope;
+                    state_dirty = true;
+                }
+            }
             if state.ended {
                 state.ended = false;
                 state.pre_tree_sha = None;
                 state.post_tree_sha = None;
+                state_dirty = true;
+            }
+            if state_dirty {
                 let _ = save_capture_state(&paths.capture_state(), &state);
             }
 
             // ONLY `--tool pi` checks flush thresholds during `tool_result`;
             // turn-end checkpoint is NOT updated for pi (plan2:D-96, plan2:D-115).
-            if outcome.should_flush
-                && let Ok(FlushDecision::ReadyBatch { events, .. }) =
-                    prepare_flush_batch(&paths, runtime.lock_timeout)
-            {
+            if outcome.should_flush {
                 match upload_flush_batch(
                     opts,
                     &paths,
                     meta.cwd.as_deref(),
-                    events,
                     runtime,
                     deadline,
                     &mut stderr_lines,
@@ -2333,6 +2789,7 @@ pub async fn run_capture(
                     &wt,
                     state.post_tree_sha.as_deref(),
                     deadline,
+                    &mut stderr_lines,
                 )
             {
                 state.post_tree_sha = Some(post_info.tree_sha);
@@ -2341,13 +2798,12 @@ pub async fn run_capture(
                 let _ = save_capture_state(&paths.capture_state(), &state);
             }
 
-            match prepare_flush_batch(&paths, runtime.lock_timeout) {
-                Ok(FlushDecision::ReadyBatch { events, .. }) => {
+            match peek_flush_threshold(&paths, runtime.lock_timeout) {
+                Ok(true) => {
                     match upload_flush_batch(
                         opts,
                         &paths,
                         meta.cwd.as_deref(),
-                        events,
                         runtime,
                         deadline,
                         &mut stderr_lines,
@@ -2370,7 +2826,7 @@ pub async fn run_capture(
                         }
                     }
                 }
-                Ok(FlushDecision::BelowThreshold { .. }) => {
+                Ok(false) => {
                     finish_capture(opts.tool, 0, String::new(), stderr_lines, "skipped", None)
                 }
                 Err(err) => {
@@ -2393,10 +2849,15 @@ pub async fn run_capture(
             let mut state = load_capture_state(&paths.capture_state(), &mut stderr_lines);
             let worktree = resolve_worktree_for_cwd(meta.cwd.as_deref());
             state.worktree_root = worktree.clone();
-            state.scope_id = derive_target_scope(opts.scope.as_ref(), meta.cwd.as_deref());
+            state.scope_id = resolve_active_target_scope(
+                opts.scope.as_ref(),
+                meta.cwd.as_deref(),
+                state.scope_id.as_deref(),
+            );
             if !opts.no_diff
                 && let Some(ref wt) = worktree
-                && let Some(pre_sha) = capture_pre_checkpoint(runtime, &paths, wt, deadline)
+                && let Some(pre_sha) =
+                    capture_pre_checkpoint(runtime, &paths, wt, deadline, &mut stderr_lines)
             {
                 state.pre_tree_sha = Some(pre_sha);
                 state.checkpoint_state_dir =
@@ -2426,7 +2887,7 @@ pub async fn run_capture(
                 if let Err(code) = finalize_session_end(
                     opts,
                     &legacy_paths,
-                    meta.cwd.as_deref(),
+                    None,
                     true,
                     tripwire,
                     runtime,
@@ -2455,9 +2916,11 @@ pub async fn run_capture(
                     Some("run_id_unavailable"),
                 );
             };
-            let Some(target_scope) = derive_target_scope(opts.scope.as_ref(), meta.cwd.as_deref())
-                .or_else(|| state.scope_id.clone())
-            else {
+            let Some(target_scope) = resolve_active_target_scope(
+                opts.scope.as_ref(),
+                meta.cwd.as_deref(),
+                state.scope_id.as_deref(),
+            ) else {
                 stderr_lines.push("scope_unavailable".into());
                 return finish_capture(
                     opts.tool,
