@@ -259,7 +259,7 @@ mod tests {
                 "created_at_ms": ts,
                 "subject": {"kind": "formal_report", "id": subj, "digest": hash(subj.as_bytes())},
                 "host_class": "claude-code",
-                "host_model": "claude-opus-4",
+                "host_model": "model-alpha-v1",
                 "effort": effort,
                 "execution_profile_sha256": hash(b"exec-1"),
                 "routing_policy_digest": hash(b"route-1"),

@@ -366,6 +366,10 @@ async fn reports_list_paginates_1050_rows_across_16_record_kinds_and_passes_expl
     assert_reports_response_schema(&fp2);
     let fi2 = fp2["items"].as_array().unwrap();
     assert_eq!(fi2.len(), 100);
+    assert!(
+        fi2.iter().all(|it| it["report_kind"] == "formal"),
+        "filtered continuation page must preserve report_kind=formal"
+    );
     let formal_seen: BTreeSet<&str> = fi1
         .iter()
         .chain(fi2.iter())
@@ -389,14 +393,30 @@ async fn reports_list_paginates_1050_rows_across_16_record_kinds_and_passes_expl
         .await
         .unwrap();
     assert_reports_response_schema(&dp1);
-    assert_eq!(dp1["items"].as_array().unwrap().len(), 10);
+    let di1 = dp1["items"].as_array().unwrap();
+    assert_eq!(di1.len(), 10);
+    assert!(di1.iter().all(|it| it["report_kind"] == "descriptive"));
+    let dc1 = dp1["next_cursor"].as_str().unwrap();
+
+    let dp2 = call_view(
+        &dispatcher,
+        json!({"kind": "descriptive", "page_size": 10, "cursor": dc1}),
+    )
+    .await
+    .unwrap();
+    assert_reports_response_schema(&dp2);
+    let di2 = dp2["items"].as_array().unwrap();
+    assert_eq!(di2.len(), 10);
     assert!(
-        dp1["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|it| it["report_kind"] == "descriptive")
+        di2.iter().all(|it| it["report_kind"] == "descriptive"),
+        "filtered continuation page must preserve report_kind=descriptive"
     );
+    let desc_seen: BTreeSet<&str> = di1
+        .iter()
+        .chain(di2.iter())
+        .map(|it| it["report_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(desc_seen.len(), 20);
 
     // Rejection cases: out-of-domain kind, null kind, unknown key, bounds, filter-mismatch cursor.
     for bad in [
@@ -485,21 +505,21 @@ async fn reports_list_projects_environment_signature_flags_unrecorded_and_model_
         "envsig-aaaa",
         "rep-env-a",
         1_700_000_001_000,
-        "claude-opus-4",
+        "model-alpha-v1",
         &routing_sha_1,
     );
     let sig_b = env_common(
         "envsig-bbbb",
         "rep-env-b",
         1_700_000_009_000,
-        "claude-opus-4",
+        "model-alpha-v1",
         &routing_sha_1,
     );
     let sig_diff = env_common(
         "envsig-cccc",
         "rep-env-diff",
         1_700_000_010_000,
-        "claude-opus-4",
+        "model-alpha-v1",
         &routing_sha_2,
     );
     let sig_unknown = env_common(
@@ -519,7 +539,7 @@ async fn reports_list_projects_environment_signature_flags_unrecorded_and_model_
 
     let preprojected = json!({
         "host_class": "reference-host",
-        "host_model": "sonnet-4",
+        "host_model": "model-beta-v1",
         "exec_profile_digest": d("exec-pre"),
         "routing_policy_digest": Value::Null,
         "environment_signature_digest": d("preprojected-envsig"),
@@ -624,6 +644,22 @@ async fn reports_list_projects_environment_signature_flags_unrecorded_and_model_
         1_700_000_006_000,
     )
     .await;
+    insert_report_row(
+        &rw_pool,
+        NS,
+        7,
+        "rep-row-unverified",
+        &d("rep-row-unverified"),
+        "formal_evaluation_v2",
+        "formal",
+        "accept",
+        Some("distinct_uid"),
+        &sig_a.to_string(),
+        1,
+        "active",
+        1_700_000_007_000,
+    )
+    .await;
     rw_pool.close().await;
 
     let before_snap = persistent_snapshot(&db_path).await;
@@ -632,7 +668,7 @@ async fn reports_list_projects_environment_signature_flags_unrecorded_and_model_
     let resp = call_view(&dispatcher, json!({})).await.unwrap();
     assert_reports_response_schema(&resp);
     let items = resp["items"].as_array().unwrap();
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.len(), 7);
     let by_id = |id: &str| {
         items
             .iter()
@@ -652,7 +688,7 @@ async fn reports_list_projects_environment_signature_flags_unrecorded_and_model_
         b["applicable_config"]["environment_signature_digest"]
     );
     assert_eq!(a["applicable_config"]["host_class"], "claude-code");
-    assert_eq!(a["applicable_config"]["host_model"], "claude-opus-4");
+    assert_eq!(a["applicable_config"]["host_model"], "model-alpha-v1");
     assert_eq!(a["applicable_config"]["exec_profile_digest"], exec_sha);
     assert_eq!(
         a["applicable_config"]["routing_policy_digest"],
@@ -678,6 +714,11 @@ async fn reports_list_projects_environment_signature_flags_unrecorded_and_model_
     let unk = by_id("rep-unknown-model");
     assert_eq!(unk["applicable_config"]["host_model"], "unknown");
     assert_eq!(unk["model_unverified"], true);
+
+    // Row-level model_unverified == 1 -> model_unverified == true even when host_model is known.
+    let row_unv = by_id("rep-row-unverified");
+    assert_eq!(row_unv["applicable_config"]["host_model"], "model-alpha-v1");
+    assert_eq!(row_unv["model_unverified"], true);
 
     // Legacy report without environment signature -> applicable_config=null + environment_unrecorded=true.
     let leg = by_id("rep-legacy");
@@ -881,6 +922,254 @@ async fn reports_list_redacts_revoked_rows_before_and_after_cleanup_with_zero_se
         json!({"id": "rep-proj-revoked", "state": "revoked"})
     );
     assert_eq!(items_post[2]["report_id"], "rep-live");
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn reports_list_redacts_directly_redacted_artifacts_without_any_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("reports_direct_redacted.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = ctx("admin-1", Role::Admin);
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin]).unwrap();
+
+    let sentinel = "SENTINEL_DIRECT_REDACTED_NO_TOMBSTONE";
+    let sentinel_cfg = json!({
+        "host_class": sentinel,
+        "host_model": sentinel,
+        "exec_profile_digest": d("exec-direct"),
+        "routing_policy_digest": sentinel,
+        "environment_signature_digest": d("sig-direct"),
+    })
+    .to_string();
+
+    let phys_id = format!(
+        "e05-{}",
+        fingerprint(&("formal_evaluation_v2", "rep-direct-phys")).unwrap()
+    );
+
+    let rw_pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    // Direct redacted artifact by report_id (first half of direct check).
+    sqlx::query(
+        "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES(?1,'artifact',?2,'admin-1',?3,1)",
+    )
+    .bind(NS)
+    .bind("rep-direct-id")
+    .bind(
+        json!({
+            "schema_version": "rsia.redacted.v1",
+            "id": "rep-direct-id"
+        })
+        .to_string(),
+    )
+    .execute(&rw_pool)
+    .await
+    .unwrap();
+    // Direct redacted artifact by formal physical id (second half of direct check).
+    sqlx::query(
+        "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES(?1,'artifact',?2,'admin-1',?3,1)",
+    )
+    .bind(NS)
+    .bind(&phys_id)
+    .bind(
+        json!({
+            "schema_version": "rsia.redacted.v1",
+            "id": phys_id
+        })
+        .to_string(),
+    )
+    .execute(&rw_pool)
+    .await
+    .unwrap();
+
+    insert_report_row(
+        &rw_pool,
+        NS,
+        1,
+        "rep-live-no-ts",
+        &d("rep-live-no-ts"),
+        "formal_evaluation_v2",
+        "formal",
+        "accept",
+        Some("distinct_uid"),
+        "null",
+        0,
+        "active",
+        1_700_000_001_000,
+    )
+    .await;
+    insert_report_row(
+        &rw_pool,
+        NS,
+        2,
+        "rep-direct-id",
+        &d("rep-direct-id"),
+        "formal_evaluation_v2",
+        "formal",
+        sentinel,
+        Some("distinct_uid"),
+        &sentinel_cfg,
+        0,
+        "active",
+        1_700_000_002_000,
+    )
+    .await;
+    insert_report_row(
+        &rw_pool,
+        NS,
+        3,
+        "rep-direct-phys",
+        &d("rep-direct-phys"),
+        "formal_evaluation_v2",
+        "formal",
+        sentinel,
+        Some("distinct_uid"),
+        &sentinel_cfg,
+        0,
+        "active",
+        1_700_000_003_000,
+    )
+    .await;
+
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM objects WHERE namespace = ?1 AND kind = 'tombstone'",
+    )
+    .bind(NS)
+    .fetch_one(&rw_pool)
+    .await
+    .unwrap();
+    assert_eq!(tombstones, 0, "namespace must contain zero tombstones");
+    rw_pool.close().await;
+
+    let before_snap = persistent_snapshot(&db_path).await;
+    let before_ver = data_version(&db_path).await;
+
+    let resp = call_view(&dispatcher, json!({})).await.unwrap();
+    assert_reports_response_schema(&resp);
+    assert!(
+        !resp.to_string().contains(sentinel),
+        "sentinel leaked despite direct redacted artifact: {resp}"
+    );
+    let items = resp["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items[0],
+        json!({"id": "rep-direct-phys", "state": "revoked"})
+    );
+    assert_eq!(items[1], json!({"id": "rep-direct-id", "state": "revoked"}));
+    assert_eq!(items[2]["report_id"], "rep-live-no-ts");
+    assert_eq!(items[2]["verdict"], "accept");
+    assert_eq!(data_version(&db_path).await, before_ver, "zero writes");
+    assert_eq!(
+        persistent_snapshot(&db_path).await,
+        before_snap,
+        "zero writes"
+    );
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn reports_list_fails_closed_to_revoked_stub_when_revocation_check_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("reports_revocation_err.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = ctx("admin-1", Role::Admin);
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+
+    let sentinel = "SENTINEL_REVOCATION_ERROR_FAIL_CLOSED";
+    let sentinel_cfg = json!({
+        "host_class": sentinel,
+        "host_model": sentinel,
+        "exec_profile_digest": d("exec-err"),
+        "routing_policy_digest": sentinel,
+        "environment_signature_digest": d("sig-err"),
+    })
+    .to_string();
+
+    let err_rep_id = "rep-upstream-corrupt-ts";
+    let err_phys_id = format!(
+        "e05-{}",
+        fingerprint(&("formal_evaluation_v2", err_rep_id)).unwrap()
+    );
+
+    let mut session = store.session().await.unwrap();
+    session
+        .put_edge(&admin, "artifact", &err_phys_id, "run", "run-corrupt-ts")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    let rw_pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    // Corrupt tombstone causes check_two_stage_revocation to return Err(Conflict("unreadable upstream revocation state")).
+    sqlx::query(
+        "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES(?1,'tombstone','run-corrupt-ts','admin-1',?2,1)",
+    )
+    .bind(NS)
+    .bind(json!({"id": "run-corrupt-ts", "broken": true}).to_string())
+    .execute(&rw_pool)
+    .await
+    .unwrap();
+
+    insert_report_row(
+        &rw_pool,
+        NS,
+        1,
+        "rep-healthy",
+        &d("rep-healthy"),
+        "formal_evaluation_v2",
+        "formal",
+        "accept",
+        Some("distinct_uid"),
+        "null",
+        0,
+        "active",
+        1_700_000_001_000,
+    )
+    .await;
+    insert_report_row(
+        &rw_pool,
+        NS,
+        2,
+        err_rep_id,
+        &d(err_rep_id),
+        "formal_evaluation_v2",
+        "formal",
+        sentinel,
+        Some("distinct_uid"),
+        &sentinel_cfg,
+        0,
+        "active",
+        1_700_000_002_000,
+    )
+    .await;
+    rw_pool.close().await;
+
+    let before_snap = persistent_snapshot(&db_path).await;
+    let before_ver = data_version(&db_path).await;
+
+    let resp = call_view(&dispatcher, json!({})).await.unwrap();
+    assert_reports_response_schema(&resp);
+    assert!(
+        !resp.to_string().contains(sentinel),
+        "sentinel leaked when revocation check errored: {resp}"
+    );
+    let items = resp["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0], json!({"id": err_rep_id, "state": "revoked"}));
+    assert_eq!(items[1]["report_id"], "rep-healthy");
+    assert_eq!(items[1]["verdict"], "accept");
+    assert_eq!(data_version(&db_path).await, before_ver, "zero writes");
+    assert_eq!(
+        persistent_snapshot(&db_path).await,
+        before_snap,
+        "zero writes"
+    );
 
     store.close().await;
 }
