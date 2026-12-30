@@ -15,6 +15,7 @@ use std::{
     fmt,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::atomic::{Ordering, compiler_fence},
 };
 
@@ -22,6 +23,7 @@ pub(crate) const EXIT_OK: i32 = 0;
 pub(crate) const EXIT_ERROR: i32 = 1;
 pub(crate) const EXIT_INVALID_ARGS: i32 = 2;
 pub(crate) const EXIT_REQUEST_DIGEST_MISMATCH: i32 = 5;
+pub(crate) const EXIT_CREDENTIAL_ACCESS_DENIED: i32 = 6;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 128;
@@ -80,10 +82,24 @@ fn scrub_bytes(bytes: &mut Vec<u8>) {
     bytes.clear();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CredentialSource {
+    OsKeychain,
+    Environment,
+}
+
+#[derive(Debug)]
+pub(crate) struct LoadedCredential {
+    pub token: SecretToken,
+    pub source: CredentialSource,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CredentialError {
     Missing,
     InvalidEnvironment(&'static str),
+    AccessDenied,
+    InvalidKeychainValue,
 }
 
 impl fmt::Display for CredentialError {
@@ -93,32 +109,232 @@ impl fmt::Display for CredentialError {
             Self::InvalidEnvironment(name) => {
                 write!(f, "invalid authentication environment: {name}")
             }
+            Self::AccessDenied => f.write_str("credential_access_denied"),
+            Self::InvalidKeychainValue => f.write_str("invalid OS keychain credential"),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeychainOutcome {
+    Found(String),
+    NotFound,
+    BackendUnavailable,
+    AccessDenied,
+    InvalidValue,
+}
+
+pub(crate) trait KeychainBackend {
+    fn read_entry(&self, entry: &str) -> KeychainOutcome;
+}
+
+pub(crate) trait EnvTokenBackend {
+    fn read_management_token(&self) -> Result<Option<String>, &'static str>;
+}
+
+pub(crate) fn keychain_entry_name(namespace: &str) -> String {
+    format!("rsia-admin:{namespace}")
+}
+
+pub(crate) struct KeychainWithEnvProvider<K, E> {
+    keychain: K,
+    env: E,
+}
+
+impl<K, E> KeychainWithEnvProvider<K, E> {
+    pub(crate) fn new(keychain: K, env: E) -> Self {
+        Self { keychain, env }
+    }
+}
+
+impl<K: KeychainBackend, E: EnvTokenBackend> CredentialProvider for KeychainWithEnvProvider<K, E> {
+    fn load(&self, namespace: &str) -> Result<LoadedCredential, CredentialError> {
+        let entry = keychain_entry_name(namespace);
+        match self.keychain.read_entry(&entry) {
+            KeychainOutcome::Found(raw) => {
+                let token =
+                    SecretToken::new(raw).map_err(|_| CredentialError::InvalidKeychainValue)?;
+                Ok(LoadedCredential {
+                    token,
+                    source: CredentialSource::OsKeychain,
+                })
+            }
+            KeychainOutcome::AccessDenied => Err(CredentialError::AccessDenied),
+            KeychainOutcome::InvalidValue => Err(CredentialError::InvalidKeychainValue),
+            KeychainOutcome::NotFound | KeychainOutcome::BackendUnavailable => {
+                const KEY: &str = "RSIA_MANAGEMENT_TOKEN";
+                let Some(raw) = self
+                    .env
+                    .read_management_token()
+                    .map_err(CredentialError::InvalidEnvironment)?
+                else {
+                    return Err(CredentialError::Missing);
+                };
+                let token =
+                    SecretToken::new(raw).map_err(|_| CredentialError::InvalidEnvironment(KEY))?;
+                Ok(LoadedCredential {
+                    token,
+                    source: CredentialSource::Environment,
+                })
+            }
+        }
+    }
+}
+
+pub(crate) struct ProcessEnvBackend;
+
+impl EnvTokenBackend for ProcessEnvBackend {
+    fn read_management_token(&self) -> Result<Option<String>, &'static str> {
+        const KEY: &str = "RSIA_MANAGEMENT_TOKEN";
+        match std::env::var(KEY) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(KEY),
+        }
+    }
+}
+
+pub(crate) struct OsKeychainBackend;
+
+impl KeychainBackend for OsKeychainBackend {
+    fn read_entry(&self, entry: &str) -> KeychainOutcome {
+        #[cfg(target_os = "macos")]
+        {
+            match Command::new("/usr/bin/security")
+                .args(["find-generic-password", "-s", entry, "-w"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+            {
+                Ok(output) => classify_macos_security_output(
+                    output.status.code(),
+                    output.stdout,
+                    &output.stderr,
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    KeychainOutcome::BackendUnavailable
+                }
+                Err(_) => KeychainOutcome::AccessDenied,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let has_bus =
+                std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
+            if !has_bus {
+                return KeychainOutcome::BackendUnavailable;
+            }
+            match Command::new("secret-tool")
+                .args(["lookup", "service", entry])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+            {
+                Ok(output) => classify_linux_secret_tool_output(
+                    output.status.code(),
+                    output.stdout,
+                    &output.stderr,
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    KeychainOutcome::BackendUnavailable
+                }
+                Err(_) => KeychainOutcome::AccessDenied,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = entry;
+            KeychainOutcome::BackendUnavailable
+        }
+    }
+}
+
+fn decode_keychain_stdout(mut stdout: Vec<u8>) -> KeychainOutcome {
+    match String::from_utf8(stdout) {
+        Ok(mut text) => {
+            if text.ends_with('\n') {
+                text.pop();
+                if text.ends_with('\r') {
+                    text.pop();
+                }
+            }
+            KeychainOutcome::Found(text)
+        }
+        Err(error) => {
+            stdout = error.into_bytes();
+            scrub_bytes(&mut stdout);
+            KeychainOutcome::InvalidValue
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_macos_security_output(
+    code: Option<i32>,
+    mut stdout: Vec<u8>,
+    stderr: &[u8],
+) -> KeychainOutcome {
+    if code == Some(0) {
+        return decode_keychain_stdout(stdout);
+    }
+    scrub_bytes(&mut stdout);
+    let err_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    match code {
+        Some(44) => KeychainOutcome::NotFound,
+        Some(50) => KeychainOutcome::BackendUnavailable,
+        Some(128) | Some(36) | Some(51) => KeychainOutcome::AccessDenied,
+        _ if err_lower.contains("could not be found") => KeychainOutcome::NotFound,
+        _ if err_lower.contains("no such keychain") => KeychainOutcome::BackendUnavailable,
+        _ => KeychainOutcome::AccessDenied,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_linux_secret_tool_output(
+    code: Option<i32>,
+    mut stdout: Vec<u8>,
+    stderr: &[u8],
+) -> KeychainOutcome {
+    if code == Some(0) {
+        if stdout.is_empty() {
+            return KeychainOutcome::NotFound;
+        }
+        return decode_keychain_stdout(stdout);
+    }
+    scrub_bytes(&mut stdout);
+    let err_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if err_lower.contains("dismissed")
+        || err_lower.contains("denied")
+        || err_lower.contains("cancel")
+        || err_lower.contains("not authorized")
+        || err_lower.contains("notauthorized")
+        || err_lower.contains("permission")
+        || err_lower.contains("locked")
+        || err_lower.contains("unlock")
+    {
+        return KeychainOutcome::AccessDenied;
+    }
+    if err_lower.contains("cannot autolaunch")
+        || err_lower.contains("failed to connect")
+        || err_lower.contains("no such interface")
+        || err_lower.contains("not provided by any .service")
+        || err_lower.contains("d-bus")
+        || err_lower.contains("dbus")
+        || err_lower.contains("connection refused")
+        || err_lower.contains("no display")
+    {
+        return KeychainOutcome::BackendUnavailable;
+    }
+    if code == Some(1) && err_lower.trim().is_empty() {
+        return KeychainOutcome::NotFound;
+    }
+    KeychainOutcome::AccessDenied
 }
 
 pub(crate) trait CredentialProvider {
-    fn load(&self, namespace: &str) -> Result<SecretToken, CredentialError>;
-}
-
-pub(crate) struct ProcessEnvProvider;
-
-impl CredentialProvider for ProcessEnvProvider {
-    fn load(&self, _namespace: &str) -> Result<SecretToken, CredentialError> {
-        load_environment_management_token()
-    }
-}
-
-pub(crate) fn load_environment_management_token() -> Result<SecretToken, CredentialError> {
-    const KEY: &str = "RSIA_MANAGEMENT_TOKEN";
-    let raw = match std::env::var(KEY) {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => return Err(CredentialError::Missing),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(CredentialError::InvalidEnvironment(KEY));
-        }
-    };
-    SecretToken::new(raw).map_err(|_| CredentialError::InvalidEnvironment(KEY))
+    fn load(&self, namespace: &str) -> Result<LoadedCredential, CredentialError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +404,7 @@ pub(crate) async fn run_manage(args: ManageArgs) -> i32 {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let provider = ProcessEnvProvider;
+    let provider = KeychainWithEnvProvider::new(OsKeychainBackend, ProcessEnvBackend);
     let transport = ReqwestTransport;
     let code = run_with_deps(
         args,
@@ -420,10 +636,16 @@ fn load_credentials<P: CredentialProvider>(
     provider: &P,
     namespace: &str,
     stderr: &mut dyn Write,
-) -> Result<SecretToken, i32> {
-    provider.load(namespace).map_err(|error| {
-        let _ = writeln!(stderr, "Error: {error}");
-        EXIT_ERROR
+) -> Result<LoadedCredential, i32> {
+    provider.load(namespace).map_err(|error| match error {
+        CredentialError::AccessDenied => {
+            let _ = writeln!(stderr, "credential_access_denied");
+            EXIT_CREDENTIAL_ACCESS_DENIED
+        }
+        other => {
+            let _ = writeln!(stderr, "Error: {other}");
+            EXIT_ERROR
+        }
     })
 }
 
@@ -443,10 +665,14 @@ fn emit_static_refusal(operation: &str, reason: &str, stderr: &mut dyn Write) {
 async fn dispatch_http<T: ManageTransport>(
     transport: &T,
     request: HttpRequest,
-    token: SecretToken,
+    cred: LoadedCredential,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    let LoadedCredential { token, source } = cred;
+    if source == CredentialSource::Environment {
+        let _ = writeln!(stderr, "credential_source=env");
+    }
     let response = transport.send(request, &token).await;
     // Zeroize token immediately after transport completes.
     drop(token);
@@ -865,10 +1091,13 @@ mod tests {
     }
 
     impl CredentialProvider for CountingProvider {
-        fn load(&self, namespace: &str) -> Result<SecretToken, CredentialError> {
+        fn load(&self, namespace: &str) -> Result<LoadedCredential, CredentialError> {
             self.calls.lock().unwrap().push(namespace.to_owned());
             match &self.response {
-                Ok(token) => Ok(SecretToken::new(token.clone()).unwrap()),
+                Ok(token) => Ok(LoadedCredential {
+                    token: SecretToken::new(token.clone()).unwrap(),
+                    source: CredentialSource::Environment,
+                }),
                 Err(err) => Err(err.clone()),
             }
         }
@@ -1061,5 +1290,472 @@ mod tests {
         let mut buf = b"very-secret-management-token-012345".to_vec();
         scrub_bytes(&mut buf);
         assert!(buf.is_empty());
+    }
+
+    struct StubKeychain {
+        reads: Mutex<Vec<String>>,
+        outcome: KeychainOutcome,
+    }
+
+    impl StubKeychain {
+        fn new(outcome: KeychainOutcome) -> Self {
+            Self {
+                reads: Mutex::new(Vec::new()),
+                outcome,
+            }
+        }
+
+        fn reads(&self) -> Vec<String> {
+            self.reads.lock().unwrap().clone()
+        }
+    }
+
+    impl KeychainBackend for StubKeychain {
+        fn read_entry(&self, entry: &str) -> KeychainOutcome {
+            self.reads.lock().unwrap().push(entry.to_owned());
+            self.outcome.clone()
+        }
+    }
+
+    struct StubEnv {
+        reads: Mutex<usize>,
+        value: Result<Option<String>, &'static str>,
+    }
+
+    impl StubEnv {
+        fn some(token: &str) -> Self {
+            Self {
+                reads: Mutex::new(0),
+                value: Ok(Some(token.to_owned())),
+            }
+        }
+
+        fn none() -> Self {
+            Self {
+                reads: Mutex::new(0),
+                value: Ok(None),
+            }
+        }
+
+        fn reads(&self) -> usize {
+            *self.reads.lock().unwrap()
+        }
+    }
+
+    impl EnvTokenBackend for StubEnv {
+        fn read_management_token(&self) -> Result<Option<String>, &'static str> {
+            *self.reads.lock().unwrap() += 1;
+            self.value.clone()
+        }
+    }
+
+    const ACK_BODY: &[u8] = br#"{"finding_key":"00000000000000000000000000000000","note":"seen","request_key":"ack-1"}"#;
+    const ACK_DIGEST: &str = "508372fbc288444309ad560b775beb0e255207d477633163d73c72cc6d26bfed";
+    const KEYCHAIN_TOKEN: &str = "keychain-admin-secret-token-0123456789";
+    const ENV_TOKEN: &str = "env-fallback-admin-secret-token-012345";
+
+    #[tokio::test]
+    async fn keychain_stub_not_called_on_digest_mismatch() {
+        let provider = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+            StubEnv::some(ENV_TOKEN),
+        );
+        let transport = CountingTransport::ok(r#"{"ok":true}"#);
+        let mut stdin = io::Cursor::new(ACK_BODY);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with_deps(
+            base_args(Some(&"f".repeat(64))),
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+
+        assert_eq!(code, EXIT_REQUEST_DIGEST_MISMATCH);
+        assert!(String::from_utf8_lossy(&stderr).contains("request_digest_mismatch"));
+        assert!(provider.keychain.reads().is_empty());
+        assert_eq!(provider.env.reads(), 0);
+        assert_eq!(transport.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn keychain_entry_found_uses_namespaced_entry_without_reading_env() {
+        for (ns, expected_entry) in [
+            ("default", "rsia-admin:default"),
+            ("ns_a", "rsia-admin:ns_a"),
+        ] {
+            let provider = KeychainWithEnvProvider::new(
+                StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+                StubEnv::some(ENV_TOKEN),
+            );
+            let transport = CountingTransport::ok(r#"{"acked":true}"#);
+            let mut args = base_args(Some(ACK_DIGEST));
+            args.namespace = ns.to_owned();
+            let mut stdin = io::Cursor::new(ACK_BODY);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            let code = run_with_deps(
+                args,
+                &provider,
+                &transport,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+
+            let err_text = String::from_utf8_lossy(&stderr);
+            let out_text = String::from_utf8_lossy(&stdout);
+            assert_eq!(code, EXIT_OK, "ns={ns} stderr={err_text}");
+            assert_eq!(provider.keychain.reads(), vec![expected_entry]);
+            assert_eq!(
+                provider.env.reads(),
+                0,
+                "must not read env when keychain hit"
+            );
+            assert!(!err_text.contains("credential_source=env"));
+            assert!(!err_text.contains(KEYCHAIN_TOKEN));
+            assert!(!out_text.contains(KEYCHAIN_TOKEN));
+            let sent = transport.requests.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].token, KEYCHAIN_TOKEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn keychain_not_found_and_backend_unavailable_fallback_to_env_with_marker() {
+        for outcome in [
+            KeychainOutcome::NotFound,
+            KeychainOutcome::BackendUnavailable,
+        ] {
+            let provider = KeychainWithEnvProvider::new(
+                StubKeychain::new(outcome.clone()),
+                StubEnv::some(ENV_TOKEN),
+            );
+            let transport = CountingTransport::ok(r#"{"acked":true}"#);
+            let mut args = base_args(Some(ACK_DIGEST));
+            args.namespace = "ns_a".to_owned();
+            let mut stdin = io::Cursor::new(ACK_BODY);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            let code = run_with_deps(
+                args,
+                &provider,
+                &transport,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+
+            let err_text = String::from_utf8_lossy(&stderr);
+            assert_eq!(code, EXIT_OK, "outcome={outcome:?} stderr={err_text}");
+            assert_eq!(provider.keychain.reads(), vec!["rsia-admin:ns_a"]);
+            assert_eq!(provider.env.reads(), 1);
+            assert!(
+                err_text.contains("credential_source=env"),
+                "missing credential_source=env: {err_text}"
+            );
+            assert!(!err_text.contains(ENV_TOKEN));
+            let sent = transport.requests.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].token, ENV_TOKEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn keychain_access_denied_exits_6_without_reading_env_or_transport() {
+        let provider = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::AccessDenied),
+            StubEnv::some(ENV_TOKEN),
+        );
+        let transport = CountingTransport::ok(r#"{"acked":true}"#);
+        let mut args = base_args(Some(ACK_DIGEST));
+        args.namespace = "ns_a".to_owned();
+        let mut stdin = io::Cursor::new(ACK_BODY);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with_deps(
+            args,
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+
+        let err_text = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, EXIT_CREDENTIAL_ACCESS_DENIED, "stderr={err_text}");
+        assert!(stdout.is_empty());
+        assert!(
+            err_text.contains("credential_access_denied"),
+            "missing credential_access_denied: {err_text}"
+        );
+        assert!(!err_text.contains("credential_source=env"));
+        assert!(!err_text.contains(ENV_TOKEN));
+        assert_eq!(provider.keychain.reads(), vec!["rsia-admin:ns_a"]);
+        assert_eq!(
+            provider.env.reads(),
+            0,
+            "must not fall back to env when user denied keychain access"
+        );
+        assert_eq!(transport.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn keychain_invalid_value_refuses_without_env_fallback_or_leak() {
+        let bad_secret = "short";
+        let provider = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::Found(bad_secret.to_owned())),
+            StubEnv::some(ENV_TOKEN),
+        );
+        let transport = CountingTransport::ok(r#"{"acked":true}"#);
+        let mut stdin = io::Cursor::new(ACK_BODY);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with_deps(
+            base_args(Some(ACK_DIGEST)),
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+
+        let err_text = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(!err_text.contains(bad_secret));
+        assert!(!err_text.contains("credential_source=env"));
+        assert_eq!(provider.env.reads(), 0);
+        assert_eq!(transport.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn keychain_missing_and_env_missing_refuses_without_env_source_marker() {
+        let provider = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::NotFound),
+            StubEnv::none(),
+        );
+        let transport = CountingTransport::ok(r#"{"acked":true}"#);
+        let mut stdin = io::Cursor::new(ACK_BODY);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with_deps(
+            base_args(Some(ACK_DIGEST)),
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+
+        let err_text = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(err_text.contains("RSIA_MANAGEMENT_TOKEN is required"));
+        assert!(!err_text.contains("credential_source=env"));
+        assert_eq!(provider.keychain.reads(), vec!["rsia-admin:default"]);
+        assert_eq!(provider.env.reads(), 1);
+        assert_eq!(transport.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn job_status_and_cancel_follow_keychain_order_and_exit_6_on_denial() {
+        for op in ["job.status", "job.cancel"] {
+            let mut args = ManageArgs {
+                operation: op.to_owned(),
+                url: "http://127.0.0.1:7788".to_owned(),
+                request_file: None,
+                expect_digest: None,
+                namespace: "ns_a".to_owned(),
+                job_id: Some("job-1".to_owned()),
+            };
+            let provider = KeychainWithEnvProvider::new(
+                StubKeychain::new(KeychainOutcome::AccessDenied),
+                StubEnv::some(ENV_TOKEN),
+            );
+            let transport = CountingTransport::ok(r#"{"state":"queued"}"#);
+            let mut stdin = io::Cursor::new(b"");
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_with_deps(
+                args.clone(),
+                &provider,
+                &transport,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+            assert_eq!(code, EXIT_CREDENTIAL_ACCESS_DENIED, "op={op}");
+            assert_eq!(provider.keychain.reads(), vec!["rsia-admin:ns_a"]);
+            assert_eq!(provider.env.reads(), 0);
+            assert_eq!(transport.count(), 0);
+
+            args.namespace = "default".to_owned();
+            let fallback_provider = KeychainWithEnvProvider::new(
+                StubKeychain::new(KeychainOutcome::NotFound),
+                StubEnv::some(ENV_TOKEN),
+            );
+            let transport2 = CountingTransport::ok(r#"{"state":"queued"}"#);
+            let mut stdout2 = Vec::new();
+            let mut stderr2 = Vec::new();
+            let code2 = run_with_deps(
+                args,
+                &fallback_provider,
+                &transport2,
+                &mut stdin,
+                &mut stdout2,
+                &mut stderr2,
+            )
+            .await;
+            assert_eq!(code2, EXIT_OK, "op={op}");
+            assert_eq!(
+                fallback_provider.keychain.reads(),
+                vec!["rsia-admin:default"]
+            );
+            assert!(String::from_utf8_lossy(&stderr2).contains("credential_source=env"));
+            assert_eq!(transport2.count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_operation_env_fallback_preserves_first_line_refusal_json() {
+        let provider = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::BackendUnavailable),
+            StubEnv::some(ENV_TOKEN),
+        );
+        let transport = CountingTransport::ok("{}");
+        let args = ManageArgs {
+            operation: "unknown.management".to_owned(),
+            url: "http://127.0.0.1:7788".to_owned(),
+            request_file: None,
+            expect_digest: None,
+            namespace: "default".to_owned(),
+            job_id: None,
+        };
+        let mut stdin = io::Cursor::new(b"");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_with_deps(
+            args,
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, EXIT_ERROR);
+        let err_text = String::from_utf8_lossy(&stderr);
+        let first_line: Value = serde_json::from_str(err_text.lines().next().unwrap()).unwrap();
+        assert_eq!(first_line["reason"], "unknown_management_operation");
+        assert_eq!(transport.count(), 0);
+    }
+
+    #[test]
+    fn macos_security_output_classifier_covers_all_outcomes() {
+        assert_eq!(
+            classify_macos_security_output(
+                Some(0),
+                format!("{KEYCHAIN_TOKEN}\n").into_bytes(),
+                b""
+            ),
+            KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())
+        );
+        assert_eq!(
+            classify_macos_security_output(
+                Some(0),
+                format!("{KEYCHAIN_TOKEN}\r\n").into_bytes(),
+                b""
+            ),
+            KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())
+        );
+        assert_eq!(
+            classify_macos_security_output(Some(0), vec![0xFF, 0xFE], b""),
+            KeychainOutcome::InvalidValue
+        );
+        assert_eq!(
+            classify_macos_security_output(
+                Some(44),
+                Vec::new(),
+                b"security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n"
+            ),
+            KeychainOutcome::NotFound
+        );
+        assert_eq!(
+            classify_macos_security_output(Some(50), Vec::new(), b"No such keychain"),
+            KeychainOutcome::BackendUnavailable
+        );
+        for code in [128, 36, 51] {
+            assert_eq!(
+                classify_macos_security_output(Some(code), Vec::new(), b"User canceled"),
+                KeychainOutcome::AccessDenied,
+                "code={code}"
+            );
+        }
+        assert_eq!(
+            classify_macos_security_output(
+                Some(1),
+                Vec::new(),
+                b"User interaction is not allowed."
+            ),
+            KeychainOutcome::AccessDenied
+        );
+    }
+
+    #[test]
+    fn linux_secret_tool_output_classifier_covers_all_outcomes() {
+        assert_eq!(
+            classify_linux_secret_tool_output(
+                Some(0),
+                format!("{KEYCHAIN_TOKEN}\n").into_bytes(),
+                b""
+            ),
+            KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())
+        );
+        assert_eq!(
+            classify_linux_secret_tool_output(Some(0), Vec::new(), b""),
+            KeychainOutcome::NotFound
+        );
+        assert_eq!(
+            classify_linux_secret_tool_output(Some(1), Vec::new(), b""),
+            KeychainOutcome::NotFound
+        );
+        assert_eq!(
+            classify_linux_secret_tool_output(
+                Some(1),
+                Vec::new(),
+                b"secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY\n"
+            ),
+            KeychainOutcome::BackendUnavailable
+        );
+        assert_eq!(
+            classify_linux_secret_tool_output(
+                Some(1),
+                Vec::new(),
+                b"secret-tool: Prompt was dismissed by user\n"
+            ),
+            KeychainOutcome::AccessDenied
+        );
+        assert_eq!(
+            classify_linux_secret_tool_output(
+                Some(1),
+                Vec::new(),
+                b"secret-tool: Collection is locked / permission denied\n"
+            ),
+            KeychainOutcome::AccessDenied
+        );
     }
 }
