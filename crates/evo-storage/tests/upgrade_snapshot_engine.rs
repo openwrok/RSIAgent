@@ -2,8 +2,8 @@ use evo_core::{Context, Role, hash};
 use evo_storage::Store;
 use evo_storage::upgrade_scan::UpgradeScanOptions;
 use evo_storage::upgrade_snapshot::{
-    UPGRADE_SNAPSHOT_AUDIT_OPERATION, UpgradeSnapshotRequest, open_upgrade_database,
-    run_upgrade_snapshot_with_hook,
+    UPGRADE_SNAPSHOT_AUDIT_OPERATION, UpgradeSnapshotHooks, UpgradeSnapshotRequest,
+    open_upgrade_database, run_upgrade_snapshot_with_hook, run_upgrade_snapshot_with_hooks,
 };
 use serde_json::{Value, json};
 use sqlx::{ConnectOptions, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
@@ -763,5 +763,501 @@ async fn non_empty_wal_checkpoints_into_snapshot_and_busy_reader_fails_cleanly_t
                 .join("backups/busy-snap.revoke-delta.json")
                 .exists()
         );
+    }
+}
+
+fn assert_no_staging_temps(root: &Path) {
+    let backups = root.join("backups");
+    if !backups.exists() {
+        return;
+    }
+    let leftover: Vec<String> = fs::read_dir(&backups)
+        .expect("read backups")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with(".upgrade-snapshot-tmp-") || name.contains(".revoke-delta-tmp-")
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "staging temp artifacts leaked under {}: {leftover:?}",
+        backups.display()
+    );
+}
+
+#[tokio::test]
+async fn single_transaction_backfill_rolls_back_first_namespace_on_second_failure() {
+    let fix = Phase1Fixture::new().await;
+    let mut conn = fix.open_rw().await;
+    fix.insert_object(&mut conn, "ns_1", "artifact", "o1", &json!({"k": 1}))
+        .await;
+    fix.insert_object(&mut conn, "ns_2", "artifact", "o2", &json!({"k": 2}))
+        .await;
+    fix.close_clean(conn).await;
+
+    let mut handle = open_upgrade_database(&fix.db_path()).await.expect("open");
+    let req = UpgradeSnapshotRequest {
+        name: "tx-rollback".into(),
+        check_only: false,
+        accept_listed: None,
+        scan_options: UpgradeScanOptions {
+            now_ms: Some(FIXED_NOW_MS),
+            current_tool_sources: Vec::new(),
+        },
+    };
+    let hooks = UpgradeSnapshotHooks {
+        after_backfill_namespace: Some(Box::new(|idx, _ns| {
+            if idx == 2 {
+                Err(evo_core::Error::Conflict(
+                    "injected failure at 2nd namespace".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })),
+        ..Default::default()
+    };
+    let res = run_upgrade_snapshot_with_hooks(&mut handle, &req, hooks).await;
+    handle.close().await.expect("close");
+    assert!(res.is_err(), "expected injected 2nd-namespace error");
+
+    let mut conn = fix.open_rw().await;
+    let wm_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM revoke_watermark")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    fix.close_clean(conn).await;
+    assert_eq!(
+        wm_count, 0,
+        "1st namespace watermark must roll back when 2nd namespace fails"
+    );
+    assert_eq!(
+        audit_count, 0,
+        "1st namespace audit row must roll back when 2nd namespace fails"
+    );
+    assert!(!fix.path().join("backups").exists());
+}
+
+#[tokio::test]
+async fn post_checkpoint_non_empty_wal_and_bad_snapshot_header_refuse_with_clean_staging() {
+    // 1. Non-empty -wal remaining after wal_checkpoint(TRUNCATE) returns busy == 0 -> refuses, no snapshot, no temp files
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(&mut conn, "ns_wal2", "artifact", "o1", &json!({"k": 1}))
+            .await;
+        fix.close_clean(conn).await;
+
+        let mut handle = open_upgrade_database(&fix.db_path()).await.expect("open");
+        let req = UpgradeSnapshotRequest {
+            name: "wal-lingers".into(),
+            check_only: false,
+            accept_listed: None,
+            scan_options: UpgradeScanOptions {
+                now_ms: Some(FIXED_NOW_MS),
+                current_tool_sources: Vec::new(),
+            },
+        };
+        let hooks = UpgradeSnapshotHooks {
+            after_checkpoint: Some(Box::new(|db_path| {
+                let mut wal = db_path.as_os_str().to_os_string();
+                wal.push("-wal");
+                fs::write(PathBuf::from(wal), b"lingering-wal-frame").unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let res = run_upgrade_snapshot_with_hooks(&mut handle, &req, hooks).await;
+        handle.close().await.expect("close");
+        assert!(res.is_err(), "non-empty -wal after checkpoint must refuse");
+        assert!(!fix.path().join("backups/wal-lingers").exists());
+        assert!(
+            !fix.path()
+                .join("backups/wal-lingers.revoke-delta.json")
+                .exists()
+        );
+        assert_no_staging_temps(fix.path());
+    }
+
+    // 2. Snapshot SQLite header byte 18 != 1 and byte 19 != 1 -> both refuse with clean staging
+    for bad_offset in [18usize, 19usize] {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(&mut conn, "ns_hdr", "artifact", "o1", &json!({"k": 1}))
+            .await;
+        fix.close_clean(conn).await;
+
+        let mut handle = open_upgrade_database(&fix.db_path()).await.expect("open");
+        let req = UpgradeSnapshotRequest {
+            name: format!("bad-hdr-{bad_offset}"),
+            check_only: false,
+            accept_listed: None,
+            scan_options: UpgradeScanOptions {
+                now_ms: Some(FIXED_NOW_MS),
+                current_tool_sources: Vec::new(),
+            },
+        };
+        let hooks = UpgradeSnapshotHooks {
+            after_vacuum_into: Some(Box::new(move |snap_db| {
+                let mut bytes = fs::read(snap_db).unwrap();
+                bytes[bad_offset] = 2;
+                fs::write(snap_db, bytes).unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let res = run_upgrade_snapshot_with_hooks(&mut handle, &req, hooks).await;
+        handle.close().await.expect("close");
+        assert!(
+            res.is_err(),
+            "mutated header byte {bad_offset} must fail: {res:?}"
+        );
+        assert!(
+            !fix.path()
+                .join(format!("backups/bad-hdr-{bad_offset}"))
+                .exists()
+        );
+        assert!(
+            !fix.path()
+                .join(format!("backups/bad-hdr-{bad_offset}.revoke-delta.json"))
+                .exists()
+        );
+        assert_no_staging_temps(fix.path());
+    }
+}
+
+#[tokio::test]
+async fn manifest_readback_mismatch_self_checks_and_delta_publish_rollback_leave_clean_backups() {
+    // 1. Item 4: disk readback of backup-manifest.json differs from in-memory digest -> fails, clean staging
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(&mut conn, "ns_m", "artifact", "o1", &json!({"k": 1}))
+            .await;
+        fix.close_clean(conn).await;
+
+        let mut handle = open_upgrade_database(&fix.db_path()).await.expect("open");
+        let req = UpgradeSnapshotRequest {
+            name: "manifest-tamper".into(),
+            check_only: false,
+            accept_listed: None,
+            scan_options: UpgradeScanOptions {
+                now_ms: Some(FIXED_NOW_MS),
+                current_tool_sources: Vec::new(),
+            },
+        };
+        let hooks = UpgradeSnapshotHooks {
+            after_manifest_write: Some(Box::new(|manifest_path| {
+                let mut raw = fs::read(manifest_path).unwrap();
+                raw.push(b'\n');
+                fs::write(manifest_path, raw).unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let res = run_upgrade_snapshot_with_hooks(&mut handle, &req, hooks).await;
+        handle.close().await.expect("close");
+        let err = res.expect_err("tampered manifest on disk must fail readback check");
+        assert!(
+            err.to_string()
+                .contains("digest mismatch after disk readback"),
+            "{err}"
+        );
+        assert!(!fix.path().join("backups/manifest-tamper").exists());
+        assert!(
+            !fix.path()
+                .join("backups/manifest-tamper.revoke-delta.json")
+                .exists()
+        );
+        assert_no_staging_temps(fix.path());
+    }
+
+    // 2. Self-check step A (verify_backup_members): extra unlisted file in staged dir -> fails, clean staging
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(&mut conn, "ns_sa", "artifact", "o1", &json!({"k": 1}))
+            .await;
+        fix.close_clean(conn).await;
+
+        let mut handle = open_upgrade_database(&fix.db_path()).await.expect("open");
+        let req = UpgradeSnapshotRequest {
+            name: "self-check-a".into(),
+            check_only: false,
+            accept_listed: None,
+            scan_options: UpgradeScanOptions {
+                now_ms: Some(FIXED_NOW_MS),
+                current_tool_sources: Vec::new(),
+            },
+        };
+        let hooks = UpgradeSnapshotHooks {
+            before_self_verify: Some(Box::new(|temp_dir| {
+                let stray = temp_dir.join("unlisted.txt");
+                fs::write(&stray, b"stray").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&stray, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let res = run_upgrade_snapshot_with_hooks(&mut handle, &req, hooks).await;
+        handle.close().await.expect("close");
+        assert!(
+            res.is_err(),
+            "unlisted member must fail verify_backup_members"
+        );
+        assert!(!fix.path().join("backups/self-check-a").exists());
+        assert_no_staging_temps(fix.path());
+    }
+
+    // 3. Self-check step B (self_verify_snapshot_db): corrupt SQLite page after header (so header & verify_backup_members pass!) -> fails integrity_check
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(&mut conn, "ns_sb", "artifact", "o1", &json!({"k": 1}))
+            .await;
+        fix.close_clean(conn).await;
+
+        let mut handle = open_upgrade_database(&fix.db_path()).await.expect("open");
+        let req = UpgradeSnapshotRequest {
+            name: "self-check-b".into(),
+            check_only: false,
+            accept_listed: None,
+            scan_options: UpgradeScanOptions {
+                now_ms: Some(FIXED_NOW_MS),
+                current_tool_sources: Vec::new(),
+            },
+        };
+        let hooks = UpgradeSnapshotHooks {
+            after_vacuum_into: Some(Box::new(|snap_db| {
+                let mut bytes = fs::read(snap_db).unwrap();
+                let len = bytes.len();
+                assert!(len > 4096);
+                // Corrupt page 1 B-tree header (bytes 100..256, immediately after the 100-byte
+                // SQLite file header) so SQLite header bytes 0..100 stay valid (1,1) and
+                // manifest.database matches the corrupted file, isolating self_verify_snapshot_db.
+                for byte in &mut bytes[100..256] {
+                    *byte ^= 0xFF;
+                }
+                fs::write(snap_db, bytes).unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let res = run_upgrade_snapshot_with_hooks(&mut handle, &req, hooks).await;
+        handle.close().await.expect("close");
+        assert!(
+            res.is_err(),
+            "corrupt snapshot B-tree must fail self_verify_snapshot_db"
+        );
+        assert!(!fix.path().join("backups/self-check-b").exists());
+        assert_no_staging_temps(fix.path());
+    }
+
+    // 4. Delta publish failure after snapshot dir publish -> snapshot dir is rolled back and zero temp files remain
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(&mut conn, "ns_dp", "artifact", "o1", &json!({"k": 1}))
+            .await;
+        fix.close_clean(conn).await;
+
+        let mut handle = open_upgrade_database(&fix.db_path()).await.expect("open");
+        let req = UpgradeSnapshotRequest {
+            name: "delta-fail".into(),
+            check_only: false,
+            accept_listed: None,
+            scan_options: UpgradeScanOptions {
+                now_ms: Some(FIXED_NOW_MS),
+                current_tool_sources: Vec::new(),
+            },
+        };
+        let hooks = UpgradeSnapshotHooks {
+            before_delta_publish: Some(Box::new(|dest_dir, delta_dest| {
+                // Confirm snapshot dir was published right before delta publish fails with EEXIST
+                assert!(dest_dir.exists());
+                fs::write(delta_dest, b"collision").unwrap();
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let res = run_upgrade_snapshot_with_hooks(&mut handle, &req, hooks).await;
+        handle.close().await.expect("close");
+        assert!(res.is_err(), "delta publish collision must fail");
+        assert!(
+            !fix.path().join("backups/delta-fail").exists(),
+            "snapshot directory must be removed when delta publication fails"
+        );
+        assert_no_staging_temps(fix.path());
+    }
+}
+
+#[tokio::test]
+async fn prewrite_env_checks_refuse_before_commit_in_both_check_and_normal_modes() {
+    let valid_hex = "b".repeat(64);
+    let make_req = |name: &str, check_only: bool| UpgradeSnapshotRequest {
+        name: name.into(),
+        check_only,
+        accept_listed: None,
+        scan_options: UpgradeScanOptions {
+            now_ms: Some(FIXED_NOW_MS),
+            current_tool_sources: Vec::new(),
+        },
+    };
+
+    // 2a: Empty DB (no watermark rows, no active namespaces) refuses before commit
+    {
+        let fix = Phase1Fixture::new().await;
+        for check_only in [true, false] {
+            let mut handle = open_upgrade_database(&fix.db_path()).await.unwrap();
+            let err = run_upgrade_snapshot_with_hooks(
+                &mut handle,
+                &make_req("empty", check_only),
+                UpgradeSnapshotHooks::default(),
+            )
+            .await
+            .expect_err("empty DB must refuse");
+            handle.close().await.unwrap();
+            assert!(err.to_string().contains(fix.db_path().to_str().unwrap()));
+            assert!(!fix.path().join("backups").exists());
+        }
+    }
+
+    // 2b & Item 6: destination exists (both, dir-only, delta-only) -> 0 level-0 rows committed
+    {
+        let fix = Phase1Fixture::new().await;
+        let mut conn = fix.open_rw().await;
+        fix.insert_object(&mut conn, "ns_e", "artifact", "o1", &json!({"k": 1}))
+            .await;
+        fix.close_clean(conn).await;
+
+        let backups = fix.path().join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backups, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let dir_only = backups.join("interrupted-dir");
+        fs::create_dir_all(&dir_only).unwrap();
+        let delta_only = backups.join("interrupted-delta.revoke-delta.json");
+        fs::write(&delta_only, "{}").unwrap();
+
+        for (name, expected_path) in [
+            ("interrupted-dir", dir_only.clone()),
+            ("interrupted-delta", delta_only.clone()),
+        ] {
+            for check_only in [true, false] {
+                let mut handle = open_upgrade_database(&fix.db_path()).await.unwrap();
+                let err = run_upgrade_snapshot_with_hooks(
+                    &mut handle,
+                    &make_req(name, check_only),
+                    UpgradeSnapshotHooks::default(),
+                )
+                .await
+                .expect_err("interrupted publish must refuse");
+                handle.close().await.unwrap();
+                assert!(
+                    err.to_string().contains("interrupted")
+                        && err.to_string().contains(expected_path.to_str().unwrap()),
+                    "{err}"
+                );
+            }
+        }
+        let mut conn = fix.open_rw().await;
+        let wm_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM revoke_watermark")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        fix.close_clean(conn).await;
+        assert_eq!(wm_count, 0);
+    }
+
+    // 2c & 2d & unsafe data_dir directly via engine (bypassing mount_gate)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Unsafe data_dir (0755)
+        let fix_unsafe = Phase1Fixture::new().await;
+        let mut conn = fix_unsafe.open_rw().await;
+        fix_unsafe
+            .insert_object(&mut conn, "ns_u", "artifact", "o1", &json!({"k": 1}))
+            .await;
+        fix_unsafe.close_clean(conn).await;
+        fs::set_permissions(fix_unsafe.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut handle = open_upgrade_database(&fix_unsafe.db_path()).await.unwrap();
+        let err = run_upgrade_snapshot_with_hooks(
+            &mut handle,
+            &make_req("s-u", true),
+            UpgradeSnapshotHooks::default(),
+        )
+        .await
+        .expect_err("unsafe data_dir must refuse");
+        handle.close().await.unwrap();
+        fs::set_permissions(fix_unsafe.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(err.to_string().contains("data_directory_insecure"));
+
+        // 2d: root file, nested dir, and leftover .tmp under blobs/
+        for case in ["root-file", "nested-dir", "leftover-tmp"] {
+            let fix = Phase1Fixture::new().await;
+            let mut conn = fix.open_rw().await;
+            fix.insert_object(&mut conn, "ns_b", "artifact", "o1", &json!({"k": 1}))
+                .await;
+            fix.close_clean(conn).await;
+            let blobs = fix.path().join("blobs");
+            let part = blobs.join("ns_b");
+            fs::create_dir_all(&part).unwrap();
+            fs::set_permissions(&blobs, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&part, fs::Permissions::from_mode(0o700)).unwrap();
+            let bad_path = match case {
+                "root-file" => {
+                    let p = blobs.join("stray.tmp");
+                    fs::write(&p, b"x").unwrap();
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+                    p
+                }
+                "nested-dir" => {
+                    let p = part.join("nested");
+                    fs::create_dir_all(&p).unwrap();
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+                    p
+                }
+                _ => {
+                    let p = part.join(format!("{valid_hex}.tmp"));
+                    fs::write(&p, b"x").unwrap();
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+                    p
+                }
+            };
+            let mut handle = open_upgrade_database(&fix.db_path()).await.unwrap();
+            let err = run_upgrade_snapshot_with_hooks(
+                &mut handle,
+                &make_req("s-b", false),
+                UpgradeSnapshotHooks::default(),
+            )
+            .await
+            .expect_err("bad blobs entry must refuse");
+            handle.close().await.unwrap();
+            assert!(
+                err.to_string().contains(bad_path.to_str().unwrap()),
+                "case={case} err={err}"
+            );
+            let mut conn = fix.open_rw().await;
+            let wm_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM revoke_watermark")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            fix.close_clean(conn).await;
+            assert_eq!(wm_count, 0, "case={case} wrote level-0 row before refusal");
+        }
     }
 }

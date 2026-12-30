@@ -579,6 +579,29 @@ async fn async_main(command: Command) -> Result<()> {
     Ok(())
 }
 
+fn collect_upgrade_tool_sources_with<FHttp, FMcp>(
+    load_http: FHttp,
+    load_mcp: FMcp,
+) -> evo_core::Result<Vec<evo_core::contract::ToolSourceV1>>
+where
+    FHttp: FnOnce() -> evo_core::Result<evo_core::contract::ToolSourceV1>,
+    FMcp: FnOnce() -> evo_core::Result<evo_core::contract::ToolSourceV1>,
+{
+    let http_source = load_http().map_err(|error| {
+        evo_core::Error::Conflict(format!(
+            "cannot load current HTTP route tool definitions: {error}"
+        ))
+    })?;
+    let mcp_source = load_mcp().map_err(|error| {
+        evo_core::Error::Conflict(format!("cannot load current MCP tool definitions: {error}"))
+    })?;
+    Ok(vec![
+        http_source,
+        mcp_source,
+        evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+    ])
+}
+
 async fn upgrade_snapshot(
     data_dir: PathBuf,
     name: String,
@@ -628,19 +651,25 @@ async fn upgrade_snapshot(
         match evo_engine::data_directory_lock::mount_gate(&db_path, None).await {
             Ok(mounted) => mounted,
             Err(error) => {
-                emit_refusal(&error.to_string());
+                let detail = evo_storage::upgrade_snapshot::enrich_mount_gate_error(
+                    &data_dir,
+                    &error.to_string(),
+                );
+                emit_refusal(&detail);
                 return 1;
             }
         };
 
-    let mut current_tool_sources = Vec::new();
-    if let Ok(http_source) = evo_http::typed_route_tool_source() {
-        current_tool_sources.push(http_source);
-    }
-    if let Ok(mcp_source) = evo_mcp::current_tool_source() {
-        current_tool_sources.push(mcp_source);
-    }
-    current_tool_sources.push(evo_core::model_protocol::registered_chat_wire_v1_tool_source());
+    let current_tool_sources = match collect_upgrade_tool_sources_with(
+        evo_http::typed_route_tool_source,
+        evo_mcp::current_tool_source,
+    ) {
+        Ok(sources) => sources,
+        Err(error) => {
+            emit_refusal(&error.to_string());
+            return 1;
+        }
+    };
 
     let mut handle = match evo_storage::upgrade_snapshot::open_upgrade_database(&db_path).await {
         Ok(handle) => handle,
@@ -662,6 +691,11 @@ async fn upgrade_snapshot(
     let close_result = handle.close().await;
     match (result, close_result) {
         (Ok(outcome), Ok(())) => {
+            if outcome.exit_code == 1
+                && let Some(msg) = outcome.error.as_deref()
+            {
+                eprintln!("error: {msg}");
+            }
             match serde_json::to_string(&outcome) {
                 Ok(line) => println!("{line}"),
                 Err(error) => {
@@ -1333,5 +1367,35 @@ mod ag168_complete_binding_tests {
                 stack.push(sub.clone());
             }
         }
+    }
+
+    #[test]
+    fn upgrade_snapshot_tool_source_loader_refuses_missing_http_or_mcp_definitions() {
+        let ok = collect_upgrade_tool_sources_with(
+            evo_http::typed_route_tool_source,
+            evo_mcp::current_tool_source,
+        )
+        .expect("all current tool sources");
+        let domains: std::collections::BTreeSet<&str> =
+            ok.iter().map(|s| s.domain.as_str()).collect();
+        assert_eq!(
+            domains,
+            std::collections::BTreeSet::from([
+                "http_protocol",
+                "mcp_protocol",
+                "registered_chat_wire_v1_adapter",
+            ])
+        );
+
+        let err_http = collect_upgrade_tool_sources_with(
+            || Err(evo_core::Error::Conflict("http source broken".into())),
+            evo_mcp::current_tool_source,
+        );
+        assert!(err_http.is_err(), "HTTP tool source failure must refuse");
+
+        let err_mcp = collect_upgrade_tool_sources_with(evo_http::typed_route_tool_source, || {
+            Err(evo_core::Error::Conflict("mcp source broken".into()))
+        });
+        assert!(err_mcp.is_err(), "MCP tool source failure must refuse");
     }
 }

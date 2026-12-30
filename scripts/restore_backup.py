@@ -771,6 +771,16 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
         unwatermarked_state=sorted(backup_state-base.keys())
         if unwatermarked_state:
             names=", ".join(unwatermarked_state)
+            already_backfilled=[
+                ns for ns in unwatermarked_state
+                if trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone() == (0,"0"*64)
+            ]
+            if already_backfilled:
+                raise IsolationError(
+                    f"backup has namespace(s) with state and no revoke watermark ({names}); "
+                    "this older backup cannot be restored because the trusted database already "
+                    "backfilled level-0 watermarks; use the snapshot produced by `rsia upgrade-snapshot` instead"
+                )
             raise IsolationError(
                 f"backup has namespace(s) with state and no revoke watermark ({names}); "
                 "restore with the older script and program that produced this backup, "
