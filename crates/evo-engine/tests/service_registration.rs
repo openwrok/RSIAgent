@@ -2,21 +2,28 @@
 //! retirement, and the pure smoke-test figures (plan2:AM-38, plan2:RV-130,
 //! plan2:RV-131, plan2:RV-133, plan2:RV-134, plan2:RV-135; acceptance
 //! plan2:H2-02, plan2:H2-09).
-//! The last part bills the smoke test around a call that is never sent.
+//! The last part bills and runs the smoke test over local fixtures and doubles.
+use async_trait::async_trait;
 use evo_core::routing::RoutingStage;
 use evo_core::{Context, Error, Result, Role, hash};
 use evo_engine::service_registration::{
-    ServiceRegisterRequest, SmokeOutcome, apply_loopback_request, begin_smoke_test,
+    BoundedChatSmokeTransport, ServiceRegisterRequest, SmokeFinishOutcome, SmokeOutcome,
+    SmokeRequestSpec, SmokeTransport, abort_smoke_test, apply_loopback_request, begin_smoke_test,
     check_smoke_budget, finish_smoke_test, parse_service_register_request, registration_record,
-    smoke_billing_scope, smoke_cost_micros, transport_code_digest, verify_stored_registration,
+    run_remote_smoke_registration, smoke_billing_scope, smoke_cost_micros, smoke_request_spec,
+    smoke_request_wire, transport_code_digest, verify_stored_registration,
 };
 use evo_storage::budget::{
-    BudgetCallFence, BudgetCallReservation, BudgetCallState, BudgetStage, RootBudgetAuthorization,
-    RootBudgetRecord, UsageCharge,
+    BudgetCallFence, BudgetCallReservation, BudgetCallState, BudgetPreDispatchRefusal, BudgetStage,
+    RootBudgetAuthorization, RootBudgetRecord, UsageCharge,
 };
 use evo_storage::routing::{ServiceRegistration, parse_routing_bind_request};
 use evo_storage::{Store, sqlx};
 use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const NS: &str = "default";
 const BUILD: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -663,11 +670,13 @@ async fn finish(
     body: &Value,
     fence: &BudgetCallFence,
     outcome: &SmokeOutcome,
-) -> Result<()> {
+) -> Result<SmokeFinishOutcome> {
     let request = accepted(body);
     let mut session = store.session().await?;
-    finish_smoke_test(&mut session, &admin(NS), &request, fence, outcome, NOW).await?;
-    session.commit().await
+    let finished =
+        finish_smoke_test(&mut session, &admin(NS), &request, fence, outcome, NOW).await?;
+    session.commit().await?;
+    Ok(finished)
 }
 
 /// Reserves and dispatches the one call of `root`; nothing is sent.
@@ -849,16 +858,23 @@ async fn the_admission_checks_come_before_the_parent_is_charged() {
 
 #[tokio::test]
 async fn only_a_passed_test_registers_the_service() {
-    for (outcome_of, state, registered) in [
+    for (outcome_of, state, expected_finish, registered) in [
         (
             SmokeOutcome::Passed as fn(UsageCharge) -> SmokeOutcome,
             BudgetCallState::Finalized,
+            SmokeFinishOutcome::Registered,
             true,
         ),
-        (SmokeOutcome::Failed, BudgetCallState::Finalized, false),
+        (
+            SmokeOutcome::Failed,
+            BudgetCallState::Finalized,
+            SmokeFinishOutcome::Failed,
+            false,
+        ),
         (
             |_| SmokeOutcome::Uncertain,
             BudgetCallState::Uncertain,
+            SmokeFinishOutcome::Uncertain,
             false,
         ),
     ] {
@@ -867,7 +883,8 @@ async fn only_a_passed_test_registers_the_service() {
         let root = begin(&store, NS, &body).await.unwrap();
         let fence = dispatch(&store, &root).await;
         let outcome = outcome_of(bill(&root));
-        finish(&store, &body, &fence, &outcome).await.unwrap();
+        let finished = finish(&store, &body, &fence, &outcome).await.unwrap();
+        assert_eq!(finished, expected_finish, "{outcome:?}");
 
         let ended = store
             .budget_call(&admin(NS), &root.billing_scope, "smoke-call")
@@ -893,7 +910,10 @@ async fn only_a_passed_test_registers_the_service() {
         }
 
         let before = ledger(&dir).await;
-        conflict(finish(&store, &body, &fence, &outcome).await, "conflict");
+        conflict(
+            finish(&store, &body, &fence, &outcome).await.map(drop),
+            "conflict",
+        );
         assert_eq!(ledger(&dir).await, before);
     }
 }
@@ -935,14 +955,17 @@ async fn an_end_for_another_request_or_without_a_test_writes_nothing() {
             &fence,
             &SmokeOutcome::Uncertain,
         )
-        .await,
+        .await
+        .map(drop),
         "conflict",
     );
     let other = priced("reg-2", "svc-a", 1_000_000, 0);
     begin(&store, NS, &other).await.unwrap();
     let after_second = ledger(&dir).await;
     conflict(
-        finish(&store, &other, &fence, &SmokeOutcome::Uncertain).await,
+        finish(&store, &other, &fence, &SmokeOutcome::Uncertain)
+            .await
+            .map(drop),
         "conflict",
     );
     assert_eq!(ledger(&dir).await, after_second);
@@ -960,4 +983,586 @@ async fn an_end_for_another_request_or_without_a_test_writes_nothing() {
         ));
     }
     assert_eq!(ledger(&dir).await, after_second);
+}
+
+#[tokio::test]
+async fn an_accounting_overflow_leaves_the_call_uncertain_and_does_not_register() {
+    let (dir, store) = funded().await;
+    let body = priced("reg-ovf", "svc-ovf", 1_000_000, 0);
+    let root = begin(&store, NS, &body).await.unwrap();
+    let fence = dispatch(&store, &root).await;
+    // Seed spent_micros = 1 so adding i64::MAX overflows checked_add.
+    sqlx::query("UPDATE root_budgets SET spent_micros = 1 WHERE billing_scope = ?")
+        .bind(&root.billing_scope)
+        .execute(&sql(&dir).await)
+        .await
+        .unwrap();
+    let mut overflow_bill = bill(&root);
+    overflow_bill.amount_micros = i64::MAX;
+    let finished = finish(&store, &body, &fence, &SmokeOutcome::Passed(overflow_bill))
+        .await
+        .unwrap();
+    assert_eq!(finished, SmokeFinishOutcome::Uncertain);
+
+    let ended = store
+        .budget_call(&admin(NS), &root.billing_scope, "smoke-call")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.state, BudgetCallState::Uncertain);
+    assert_eq!(
+        ended.terminal_reason.as_deref(),
+        Some("cost_accounting_overflow")
+    );
+    let after = store
+        .root_budget(&admin(NS), &root.billing_scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.stopped);
+    assert_eq!(
+        after.stop_reason.as_deref(),
+        Some("cost_accounting_overflow")
+    );
+    // Overflow must never write a registration row.
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-ovf")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    // Duplicate close after overflow must fail with conflict and zero writes.
+    let before = ledger(&dir).await;
+    conflict(
+        finish(&store, &body, &fence, &SmokeOutcome::Uncertain)
+            .await
+            .map(drop),
+        "conflict",
+    );
+    assert_eq!(ledger(&dir).await, before);
+}
+
+#[tokio::test]
+async fn a_cost_overrun_does_not_register_and_keeps_cost_overrun_stop_reason() {
+    let (dir, store) = funded().await;
+    let body = priced("reg-over", "svc-over", 1_000_000, 0);
+    let root = begin(&store, NS, &body).await.unwrap();
+    let fence = dispatch(&store, &root).await;
+    let mut overrun_bill = bill(&root);
+    overrun_bill.amount_micros = root.total_limit_micros + 1;
+    let finished = finish(&store, &body, &fence, &SmokeOutcome::Passed(overrun_bill))
+        .await
+        .unwrap();
+    assert_eq!(finished, SmokeFinishOutcome::Failed);
+
+    let ended = store
+        .budget_call(&admin(NS), &root.billing_scope, "smoke-call")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.state, BudgetCallState::Finalized);
+    assert_eq!(ended.actual_cost_micros, Some(root.total_limit_micros + 1));
+    assert_eq!(ended.terminal_reason.as_deref(), Some("cost_overrun"));
+    let after = store
+        .root_budget(&admin(NS), &root.billing_scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.stopped);
+    assert_eq!(after.stop_reason.as_deref(), Some("cost_overrun"));
+    // Cost overrun marks the response unusable, so no registration row is written.
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-over")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let before = ledger(&dir).await;
+    conflict(
+        finish(&store, &body, &fence, &SmokeOutcome::Uncertain)
+            .await
+            .map(drop),
+        "conflict",
+    );
+    assert_eq!(ledger(&dir).await, before);
+}
+
+#[tokio::test]
+async fn an_unusable_finalized_response_never_registers_the_service() {
+    // 1. Lease expired before finish.
+    let (_dir, store) = funded().await;
+    let body = priced("reg-exp", "svc-exp", 1_000_000, 0);
+    let root = begin(&store, NS, &body).await.unwrap();
+    let mut fence = dispatch(&store, &root).await;
+    fence.now = 201;
+    let finished = finish(&store, &body, &fence, &SmokeOutcome::Passed(bill(&root)))
+        .await
+        .unwrap();
+    assert_eq!(finished, SmokeFinishOutcome::Failed);
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-exp")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    // 2. Root stopped before finish.
+    let (_dir, store) = funded().await;
+    let body = priced("reg-stop", "svc-stop", 1_000_000, 0);
+    let root = begin(&store, NS, &body).await.unwrap();
+    let fence = dispatch(&store, &root).await;
+    store
+        .stop_root_budget(&admin(NS), &root.billing_scope, "halt", 7)
+        .await
+        .unwrap();
+    let finished = finish(&store, &body, &fence, &SmokeOutcome::Passed(bill(&root)))
+        .await
+        .unwrap();
+    assert_eq!(finished, SmokeFinishOutcome::Failed);
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-stop")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn abort_smoke_test_closes_pre_dispatch_failure_and_refuses_mismatches() {
+    let (dir, store) = funded().await;
+    let body = priced("reg-abort", "svc-abort", 1_000_000, 0);
+    let root = begin(&store, NS, &body).await.unwrap();
+    // Wrong price version fails closed with zero writes.
+    let before = ledger(&dir).await;
+    {
+        let mut session = store.session().await.unwrap();
+        let err = abort_smoke_test(
+            &mut session,
+            &admin(NS),
+            &accepted(&priced("reg-abort", "svc-abort", 2_000_000, 0)),
+            None,
+            8,
+        )
+        .await
+        .unwrap_err();
+        conflict(Err(err), "conflict");
+    }
+    assert_eq!(ledger(&dir).await, before);
+    // Matching request stops the one-off root with zero registrations.
+    {
+        let mut session = store.session().await.unwrap();
+        abort_smoke_test(&mut session, &admin(NS), &accepted(&body), None, 8)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let after = store
+        .root_budget(&admin(NS), &root.billing_scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.stopped);
+    assert_eq!(after.stop_reason.as_deref(), Some("smoke_complete"));
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-abort")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+struct StubSmokeTransport {
+    prepare_err: bool,
+    sends: Arc<AtomicUsize>,
+    handler: Arc<dyn Fn(&SmokeRequestSpec) -> SmokeOutcome + Send + Sync>,
+}
+
+#[async_trait]
+impl SmokeTransport for StubSmokeTransport {
+    fn prepare(&self, _spec: &SmokeRequestSpec) -> Result<()> {
+        if self.prepare_err {
+            Err(Error::Forbidden)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn send(&self, spec: &SmokeRequestSpec) -> SmokeOutcome {
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        (self.handler)(spec)
+    }
+}
+
+#[tokio::test]
+async fn run_remote_smoke_registration_covers_pass_fail_uncertain_abort_and_rollback() {
+    // 1. Passing smoke test registers service, closes execution, stops sub-root.
+    let (_dir, store) = funded().await;
+    let body = priced("reg-pass", "svc-pass", 1_000_000, 500_000);
+    let sends = Arc::new(AtomicUsize::new(0));
+    let seen_spec: Arc<Mutex<Option<SmokeRequestSpec>>> = Arc::new(Mutex::new(None));
+    let seen_clone = seen_spec.clone();
+    let transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: sends.clone(),
+        handler: Arc::new(move |spec| {
+            *seen_clone.lock().unwrap() = Some(spec.clone());
+            SmokeOutcome::Passed(UsageCharge {
+                amount_micros: 12,
+                currency: "USD".into(),
+                pricing_version: spec.pricing_version.clone(),
+                provider_request_id: "prov-pass".into(),
+                usage_record_id: "usage-pass".into(),
+                output_digest: Some(hash(b"ok")),
+            })
+        }),
+    };
+    run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport)
+        .await
+        .unwrap();
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    let spec = seen_spec.lock().unwrap().take().unwrap();
+    let wire: Value = serde_json::from_slice(&spec.wire).unwrap();
+    assert_eq!(wire["max_tokens"], json!(16));
+    assert_eq!(wire["model"], json!("example-model"));
+    assert!(wire.get("temperature").is_none());
+    let scope = smoke_billing_scope(NS, "admin-1", "svc-pass", "reg-pass").unwrap();
+    let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+    let call = store
+        .budget_call(&admin(NS), &scope, &call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.state, BudgetCallState::Finalized);
+    assert_eq!(call.actual_cost_micros, Some(12));
+    assert!(call.execution_closed);
+    let sub_root = store
+        .root_budget(&admin(NS), &scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sub_root.stopped);
+    assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+    let stored = bind(&store, "svc-pass", &transport_code_digest())
+        .await
+        .unwrap();
+    verify_stored_registration(NS, &stored).unwrap();
+
+    // 2. Pre-dispatch failure stops sub-root with zero sends and returns smoke_failed.
+    let (_dir, store) = funded().await;
+    let body = priced("reg-pre", "svc-pre", 1_000_000, 0);
+    let sends = Arc::new(AtomicUsize::new(0));
+    let transport = StubSmokeTransport {
+        prepare_err: true,
+        sends: sends.clone(),
+        handler: Arc::new(|_| panic!("must not send on prepare failure")),
+    };
+    conflict(
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+        "smoke_failed",
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    let scope = smoke_billing_scope(NS, "admin-1", "svc-pre", "reg-pre").unwrap();
+    let sub_root = store
+        .root_budget(&admin(NS), &scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sub_root.stopped);
+    assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+    let worker = Context::new(NS, "worker-1", Role::Worker).unwrap();
+    let refusal = store
+        .reserve_budget_call_typed(
+            &worker,
+            &BudgetCallReservation {
+                billing_scope: scope.clone(),
+                call_id: "late".into(),
+                dispatch_group_id: "late-g".into(),
+                stage: BudgetStage::DevelopmentExecution,
+                actual_input_digest: hash(b"late"),
+                request_artifact: None,
+                max_cost_micros: 1,
+                lease_token: "t".into(),
+                lease_until: 999,
+                now: 10,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal, BudgetPreDispatchRefusal::RootStopped);
+
+    // 3. Cost overrun returns smoke_failed, keeps cost_overrun stop reason, closes execution, no registration.
+    let (_dir, store) = funded().await;
+    let body = priced("reg-ovr", "svc-ovr", 1_000_000, 0);
+    let transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: Arc::new(AtomicUsize::new(0)),
+        handler: Arc::new(|spec| {
+            SmokeOutcome::Passed(UsageCharge {
+                amount_micros: 999,
+                currency: "USD".into(),
+                pricing_version: spec.pricing_version.clone(),
+                provider_request_id: "prov-ovr".into(),
+                usage_record_id: "usage-ovr".into(),
+                output_digest: Some(hash(b"ok")),
+            })
+        }),
+    };
+    conflict(
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+        "smoke_failed",
+    );
+    let scope = smoke_billing_scope(NS, "admin-1", "svc-ovr", "reg-ovr").unwrap();
+    let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+    let call = store
+        .budget_call(&admin(NS), &scope, &call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.state, BudgetCallState::Finalized);
+    assert_eq!(call.actual_cost_micros, Some(999));
+    assert_eq!(call.terminal_reason.as_deref(), Some("cost_overrun"));
+    assert!(call.execution_closed);
+    let sub_root = store
+        .root_budget(&admin(NS), &scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sub_root.stop_reason.as_deref(), Some("cost_overrun"));
+    let mut session = store.session().await.unwrap();
+    session
+        .check_service_admissible(&admin(NS), "svc-ovr")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    // 4. Uncertain outcome returns smoke_uncertain, holds reservation, closes execution; retry with new key charges again.
+    let (_dir, store) = funded().await;
+    let first_body = priced("reg-unc-1", "svc-unc", 1_000_000, 0);
+    let uncertain_transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: Arc::new(AtomicUsize::new(0)),
+        handler: Arc::new(|_| SmokeOutcome::Uncertain),
+    };
+    conflict(
+        run_remote_smoke_registration(
+            &store,
+            &admin(NS),
+            &accepted(&first_body),
+            &uncertain_transport,
+        )
+        .await,
+        "smoke_uncertain",
+    );
+    let scope = smoke_billing_scope(NS, "admin-1", "svc-unc", "reg-unc-1").unwrap();
+    let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+    let call = store
+        .budget_call(&admin(NS), &scope, &call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.state, BudgetCallState::Uncertain);
+    assert_eq!(call.actual_cost_micros, None);
+    assert!(call.execution_closed);
+    assert_eq!(parent_total(&store).await, PARENT_TOTAL - 200);
+    let retry_body = priced("reg-unc-2", "svc-unc", 1_000_000, 0);
+    let pass_transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: Arc::new(AtomicUsize::new(0)),
+        handler: Arc::new(|spec| {
+            SmokeOutcome::Passed(UsageCharge {
+                amount_micros: 15,
+                currency: "USD".into(),
+                pricing_version: spec.pricing_version.clone(),
+                provider_request_id: "prov-retry".into(),
+                usage_record_id: "usage-retry".into(),
+                output_digest: Some(hash(b"ok")),
+            })
+        }),
+    };
+    run_remote_smoke_registration(&store, &admin(NS), &accepted(&retry_body), &pass_transport)
+        .await
+        .unwrap();
+    assert_eq!(parent_total(&store).await, PARENT_TOTAL - 400);
+
+    // 5. Registration insert failure rolls back TX 2, then fallback TX 2b books the real charge and closes execution.
+    let (dir, store) = funded().await;
+    let body = priced("reg-insfail", "svc-insfail", 1_000_000, 0);
+    sqlx::query(
+        "CREATE TRIGGER fail_reg_insert BEFORE INSERT ON model_service_registrations
+         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&sql(&dir).await)
+    .await
+    .unwrap();
+    let transport = StubSmokeTransport {
+        prepare_err: false,
+        sends: Arc::new(AtomicUsize::new(0)),
+        handler: Arc::new(|spec| {
+            SmokeOutcome::Passed(UsageCharge {
+                amount_micros: 37,
+                currency: "USD".into(),
+                pricing_version: spec.pricing_version.clone(),
+                provider_request_id: "prov-insfail".into(),
+                usage_record_id: "usage-insfail".into(),
+                output_digest: Some(hash(b"ok")),
+            })
+        }),
+    };
+    assert!(matches!(
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
+        Err(Error::Internal)
+    ));
+    let scope = smoke_billing_scope(NS, "admin-1", "svc-insfail", "reg-insfail").unwrap();
+    let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
+    let call = store
+        .budget_call(&admin(NS), &scope, &call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.state, BudgetCallState::Finalized);
+    assert_eq!(call.actual_cost_micros, Some(37));
+    assert!(call.execution_closed);
+    let sub_root = store
+        .root_budget(&admin(NS), &scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sub_root.stopped);
+    assert_eq!(sub_root.spent_micros, 37);
+    assert_eq!(sub_root.reserved_micros, 0);
+    assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
+}
+
+/// Spawns a one-shot loopback HTTP server that records the raw request and
+/// writes the exact HTTP response bytes.
+fn one_shot_http(response: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+            }
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&bytes).into_owned());
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopback_fixture() {
+    // 1. Wire builder respects temperature_zero_v1-only vs vendor_default_v1.
+    let temp_only_wire: Value =
+        serde_json::from_slice(&smoke_request_wire("m-1", false).unwrap()).unwrap();
+    assert_eq!(temp_only_wire["temperature"], json!(0));
+    assert_eq!(temp_only_wire["max_tokens"], json!(16));
+
+    // 2. Credential validation rejects missing, empty, and newline headers before sending.
+    let body = priced("reg-bct", "svc-bct", 1_000_000, 2_000_000);
+    let base_spec = smoke_request_spec(NS, &accepted(&body)).unwrap();
+    for bad in [None, Some(""), Some("tok\nnewline")] {
+        let val = bad.map(str::to_owned);
+        let transport = BoundedChatSmokeTransport::with_credential_lookup(move |_| val.clone());
+        assert!(matches!(
+            transport.prepare(&base_spec),
+            Err(Error::Forbidden)
+        ));
+    }
+
+    // 3. Valid 200 response via real `send_bounded_chat` against local loopback fixture.
+    let ok_json = json!({
+        "id": "chatcmpl-smoke-1",
+        "model": "example-model",
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    })
+    .to_string();
+    let ok_http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_json}",
+        ok_json.len()
+    );
+    let (endpoint, seen) = one_shot_http(ok_http);
+    let mut spec = base_spec.clone();
+    spec.endpoint = endpoint;
+    let transport = BoundedChatSmokeTransport::with_credential_lookup(|key| {
+        (key == "EXAMPLE_API_KEY").then(|| "smoke-secret".into())
+    });
+    transport.prepare(&spec).unwrap();
+    let outcome = transport.send(&spec).await;
+    // 10 * 1_000_000 + 5 * 2_000_000 = 20_000_000 -> ceil(/ 1_000_000) = 20 micros.
+    let SmokeOutcome::Passed(charge) = outcome else {
+        panic!("expected Passed, got {outcome:?}");
+    };
+    assert_eq!(charge.amount_micros, 20);
+    assert_eq!(charge.currency, "USD");
+    assert_eq!(charge.pricing_version, spec.pricing_version);
+    assert_eq!(charge.provider_request_id, "chatcmpl-smoke-1");
+    {
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].contains("Bearer smoke-secret"));
+    }
+
+    // 4. 302 redirect, HTTP 503, model mismatch, and empty content (under
+    // frozen `bounded_chat.rs`) all return Uncertain after 1 request.
+    let mismatch_json = json!({
+        "id": "chatcmpl-smoke-2",
+        "model": "other-model",
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    })
+    .to_string();
+    let empty_content_json = json!({
+        "id": "chatcmpl-smoke-3",
+        "model": "example-model",
+        "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+    })
+    .to_string();
+    for http_resp in [
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mismatch_json}",
+            mismatch_json.len()
+        ),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_content_json}",
+            empty_content_json.len()
+        ),
+    ] {
+        let (ep, reqs) = one_shot_http(http_resp);
+        let mut s = base_spec.clone();
+        s.endpoint = ep;
+        assert_eq!(transport.send(&s).await, SmokeOutcome::Uncertain);
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+    }
 }

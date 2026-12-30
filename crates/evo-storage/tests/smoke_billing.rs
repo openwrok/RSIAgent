@@ -7,7 +7,7 @@ use evo_core::{Context, Error, Role, hash};
 use evo_storage::budget::{
     BudgetCallFence, BudgetCallRecord, BudgetCallReservation, BudgetCallState,
     BudgetPreDispatchRefusal, BudgetStage, RootBudgetAuthorization, RootBudgetRecord,
-    RootBudgetUnresolvedReason, SmokeCallSettlement, SmokeRootRequest, UsageCharge,
+    RootBudgetUnresolvedReason, SmokeCallSettlement, SmokeRootClose, SmokeRootRequest, UsageCharge,
     parse_root_budget_amend,
 };
 use evo_storage::{Store, sqlx};
@@ -178,13 +178,13 @@ impl Fixture {
         &self,
         fence: &BudgetCallFence,
         settlement: &SmokeCallSettlement,
-    ) -> Result<BudgetCallRecord, Error> {
+    ) -> Result<SmokeRootClose, Error> {
         let mut session = self.store.session().await?;
-        let call = session
+        let closed = session
             .close_smoke_root(&admin(), fence, settlement)
             .await?;
         session.commit().await?;
-        Ok(call)
+        Ok(closed)
     }
 
     /// Refused, and nothing is written even if the caller commits.
@@ -467,8 +467,10 @@ async fn a_charged_end_settles_the_call_and_stops_the_root_once() {
         .close_smoke(&fence(&call), &settlement)
         .await
         .unwrap();
-    assert_eq!(ended.state, BudgetCallState::Finalized);
-    assert_eq!(ended.actual_cost_micros, Some(4));
+    assert!(ended.response_usable());
+    assert_eq!(ended.block_reason, None);
+    assert_eq!(ended.call.state, BudgetCallState::Finalized);
+    assert_eq!(ended.call.actual_cost_micros, Some(4));
     let root = fixture.root(SMOKE).await;
     assert_eq!((root.spent_micros, root.reserved_micros), (4, 0));
     assert!(root.stopped);
@@ -496,10 +498,13 @@ async fn a_charged_end_settles_the_call_and_stops_the_root_once() {
 async fn an_overrun_is_booked_and_still_ends_the_test_once() {
     let (fixture, call) = Fixture::sent().await;
     let settlement = SmokeCallSettlement::Charged(charge(11, "smoke-price"));
-    fixture
+    let ended = fixture
         .close_smoke(&fence(&call), &settlement)
         .await
         .unwrap();
+    assert!(!ended.response_usable());
+    assert_eq!(ended.call.state, BudgetCallState::Finalized);
+    assert_eq!(ended.block_reason.as_deref(), Some("cost_overrun"));
     let root = fixture.root(SMOKE).await;
     assert_eq!(root.spent_micros, 11);
     assert_eq!(root.stop_reason.as_deref(), Some("cost_overrun"));
@@ -513,14 +518,238 @@ async fn an_overrun_is_booked_and_still_ends_the_test_once() {
 }
 
 #[tokio::test]
+async fn an_accounting_overflow_marks_uncertain_unusable_and_ends_once() {
+    let (fixture, call) = Fixture::sent().await;
+    sqlx::query("UPDATE root_budgets SET spent_micros = 1 WHERE billing_scope = ?")
+        .bind(SMOKE)
+        .execute(&fixture.sql)
+        .await
+        .unwrap();
+    let ended = fixture
+        .close_smoke(
+            &fence(&call),
+            &SmokeCallSettlement::Charged(charge(i64::MAX, "smoke-price")),
+        )
+        .await
+        .unwrap();
+    assert!(!ended.response_usable());
+    assert_eq!(ended.call.state, BudgetCallState::Uncertain);
+    assert_eq!(
+        ended.call.terminal_reason.as_deref(),
+        Some("cost_accounting_overflow")
+    );
+    assert_eq!(
+        ended.block_reason.as_deref(),
+        Some("cost_accounting_overflow")
+    );
+    let root = fixture.root(SMOKE).await;
+    assert!(root.stopped);
+    assert_eq!(
+        root.stop_reason.as_deref(),
+        Some("cost_accounting_overflow")
+    );
+    let before = fixture.dump().await;
+    for again in [
+        SmokeCallSettlement::Charged(charge(4, "smoke-price")),
+        SmokeCallSettlement::Unknown,
+    ] {
+        let error = fixture
+            .close_smoke(&fence(&call), &again)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "conflict");
+        assert_eq!(fixture.dump().await, before);
+    }
+}
+
+#[tokio::test]
+async fn lease_expiry_and_preexisting_stops_mark_response_unusable() {
+    // 1. Lease expired at settlement time.
+    let (fixture, call) = Fixture::sent().await;
+    let mut expired = fence(&call);
+    expired.now = call.lease_until + 1;
+    let ended = fixture
+        .close_smoke(
+            &expired,
+            &SmokeCallSettlement::Charged(charge(4, "smoke-price")),
+        )
+        .await
+        .unwrap();
+    assert!(!ended.response_usable());
+    assert_eq!(ended.call.state, BudgetCallState::Finalized);
+    assert_eq!(ended.block_reason.as_deref(), Some("lease_expired"));
+
+    // 2. Root already stopped by another admin before settlement.
+    let (fixture, call) = Fixture::sent().await;
+    fixture
+        .store
+        .stop_root_budget(&admin(), SMOKE, "halt", 3)
+        .await
+        .unwrap();
+    let ended = fixture
+        .close_smoke(
+            &fence(&call),
+            &SmokeCallSettlement::Charged(charge(4, "smoke-price")),
+        )
+        .await
+        .unwrap();
+    assert!(!ended.response_usable());
+    assert_eq!(ended.call.state, BudgetCallState::Finalized);
+    assert_eq!(ended.block_reason.as_deref(), Some("root_stopped"));
+    assert_eq!(
+        fixture.root(SMOKE).await.stop_reason.as_deref(),
+        Some("halt")
+    );
+
+    // 3. Dispatch group already stopped before settlement.
+    let (fixture, call) = Fixture::sent().await;
+    fixture
+        .store
+        .stop_dispatch_group(&admin(), SMOKE, &call.dispatch_group_id, "halt_group", 3)
+        .await
+        .unwrap();
+    let ended = fixture
+        .close_smoke(
+            &fence(&call),
+            &SmokeCallSettlement::Charged(charge(4, "smoke-price")),
+        )
+        .await
+        .unwrap();
+    assert!(!ended.response_usable());
+    assert_eq!(ended.call.state, BudgetCallState::Finalized);
+    assert_eq!(
+        ended.block_reason.as_deref(),
+        Some("dispatch_group_stopped")
+    );
+}
+
+#[tokio::test]
+async fn abort_smoke_root_stops_unsent_root_and_refuses_dispatched_calls() {
+    // 1. Pre-dispatch failure with no reservation stops the one-off root once.
+    let fixture = Fixture::new(1_000, 100).await;
+    fixture.open_smoke(&admin(), &smoke(10)).await.unwrap();
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        let stopped = session
+            .abort_smoke_root(&admin(), SMOKE, None, 6)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        assert!(stopped.stopped);
+        assert_eq!(stopped.stop_reason.as_deref(), Some("smoke_complete"));
+    }
+    let refusal = fixture
+        .store
+        .reserve_budget_call_typed(&worker(), &reservation(SMOKE, "after-abort", 1))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal, BudgetPreDispatchRefusal::RootStopped);
+    let before = fixture.dump().await;
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        let error = session
+            .abort_smoke_root(&admin(), SMOKE, None, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "conflict");
+    }
+    assert_eq!(fixture.dump().await, before);
+
+    // 2. Pre-dispatch failure with a Reserved call refuses None, releases with fence.
+    let fixture = Fixture::new(1_000, 100).await;
+    fixture.open_smoke(&admin(), &smoke(10)).await.unwrap();
+    let reserved = fixture
+        .store
+        .reserve_budget_call(&worker(), &reservation(SMOKE, "unsent", 10))
+        .await
+        .unwrap();
+    let before = fixture.dump().await;
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        let error = session
+            .abort_smoke_root(&admin(), SMOKE, None, 6)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "conflict");
+    }
+    assert_eq!(fixture.dump().await, before);
+    let reserved_fence = fence(&reserved);
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        let stopped = session
+            .abort_smoke_root(&admin(), SMOKE, Some(&reserved_fence), 6)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        assert!(stopped.stopped);
+        assert_eq!(stopped.reserved_micros, 0);
+        assert_eq!(stopped.spent_micros, 0);
+        assert_eq!(stopped.stop_reason.as_deref(), Some("smoke_complete"));
+    }
+    let released = fixture
+        .store
+        .budget_call(&admin(), SMOKE, "unsent")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(released.state, BudgetCallState::Released);
+    let before = fixture.dump().await;
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        let error = session
+            .abort_smoke_root(&admin(), SMOKE, Some(&reserved_fence), 7)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "conflict");
+    }
+    assert_eq!(fixture.dump().await, before);
+
+    // 3. Once dispatched, abort is refused with or without fence, zero writes.
+    let (fixture, call) = Fixture::sent().await;
+    let call_fence = fence(&call);
+    let before = fixture.dump().await;
+    for maybe_fence in [None, Some(&call_fence)] {
+        let mut session = fixture.store.session().await.unwrap();
+        let error = session
+            .abort_smoke_root(&admin(), SMOKE, maybe_fence, 6)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "conflict");
+    }
+    assert_eq!(fixture.dump().await, before);
+
+    // 4. Ordinary root and non-Admin caller are refused with zero writes.
+    let before = fixture.dump().await;
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        let error = session
+            .abort_smoke_root(&admin(), PARENT, None, 6)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "invalid_input");
+    }
+    {
+        let mut session = fixture.store.session().await.unwrap();
+        let error = session
+            .abort_smoke_root(&worker(), SMOKE, None, 6)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Forbidden), "{error:?}");
+    }
+    assert_eq!(fixture.dump().await, before);
+}
+
+#[tokio::test]
 async fn an_unknown_cost_stays_uncertain_and_held() {
     let (fixture, call) = Fixture::sent().await;
     let ended = fixture
         .close_smoke(&fence(&call), &SmokeCallSettlement::Unknown)
         .await
         .unwrap();
-    assert_eq!(ended.state, BudgetCallState::Uncertain);
-    assert_eq!(ended.actual_cost_micros, None);
+    assert!(!ended.response_usable());
+    assert_eq!(ended.call.state, BudgetCallState::Uncertain);
+    assert_eq!(ended.call.actual_cost_micros, None);
     let root = fixture.root(SMOKE).await;
     assert_eq!((root.spent_micros, root.reserved_micros), (0, 10));
     assert_eq!(root.stop_reason.as_deref(), Some("smoke_complete"));
@@ -574,7 +803,8 @@ async fn a_call_recovered_as_uncertain_can_still_be_ended_with_its_bill() {
         )
         .await
         .unwrap();
-    assert_eq!(ended.state, BudgetCallState::Finalized);
+    assert!(ended.response_usable());
+    assert_eq!(ended.call.state, BudgetCallState::Finalized);
     assert_eq!(fixture.events(SMOKE, "cost_reconciled").await.len(), 1);
     assert!(fixture.root(SMOKE).await.stopped);
 }

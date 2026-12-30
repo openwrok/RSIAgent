@@ -1206,9 +1206,27 @@ pub enum SmokeCallSettlement {
     Unknown,
 }
 
+/// Outcome of closing a one-off smoke root (plan2:AM-38).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmokeRootClose {
+    pub call: BudgetCallRecord,
+    /// Present whenever the call did not finalize with a usable response
+    /// (`cost_accounting_overflow`, `cost_overrun`, `lease_expired`,
+    /// `root_stopped`, `dispatch_group_stopped`, or `smoke_uncertain`).
+    pub block_reason: Option<String>,
+}
+
+impl SmokeRootClose {
+    /// Whether the smoke call finalized with a usable response.
+    pub fn response_usable(&self) -> bool {
+        self.call.state == BudgetCallState::Finalized && self.block_reason.is_none()
+    }
+}
+
 const SMOKE_SCOPE_PREFIX: &str = "smoke:";
 const SMOKE_STOP_REASON: &str = "smoke_complete";
 const SMOKE_UNKNOWN_REASON: &str = "smoke_uncertain";
+const SMOKE_PRE_DISPATCH_ABORT_REASON: &str = "smoke_aborted_before_dispatch";
 
 impl Store {
     pub async fn authorize_root_budget(
@@ -3074,8 +3092,23 @@ impl Session {
         ctx: &Context,
         fence: &BudgetCallFence,
         settlement: &SmokeCallSettlement,
-    ) -> Result<BudgetCallRecord> {
+    ) -> Result<SmokeRootClose> {
         close_smoke_root_in_tx(&mut self.tx, ctx, fence, settlement).await
+    }
+
+    /// Ends a smoke test that failed before any request was dispatched: releases
+    /// an undispatched `Reserved` call named by `fence` (if any), refuses if any
+    /// call was already dispatched or ended (or if an open call exists without
+    /// its fence), and stops the one-off root so its balance cannot be reused.
+    /// The caller rolls back on an error.
+    pub async fn abort_smoke_root(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        fence: Option<&BudgetCallFence>,
+        now: i64,
+    ) -> Result<RootBudgetRecord> {
+        abort_smoke_root_in_tx(&mut self.tx, ctx, billing_scope, fence, now).await
     }
 
     /// Stops new reservations and dispatches on the same transaction fence.
@@ -6037,7 +6070,7 @@ async fn close_smoke_root_in_tx(
     ctx: &Context,
     fence: &BudgetCallFence,
     settlement: &SmokeCallSettlement,
-) -> Result<BudgetCallRecord> {
+) -> Result<SmokeRootClose> {
     ctx.require(&[Role::Admin])?;
     validate_fence(fence)?;
     if !fence.billing_scope.starts_with(SMOKE_SCOPE_PREFIX) {
@@ -6055,6 +6088,7 @@ async fn close_smoke_root_in_tx(
     // reason, so the call's own marks count too.
     if call.state == BudgetCallState::Finalized
         || call.terminal_reason.as_deref() == Some(SMOKE_UNKNOWN_REASON)
+        || call.terminal_reason.as_deref() == Some("cost_accounting_overflow")
         || root.stop_reason.as_deref() == Some(SMOKE_STOP_REASON)
     {
         return Err(Error::Conflict("conflict".into()));
@@ -6062,7 +6096,25 @@ async fn close_smoke_root_in_tx(
     if call.stage != BudgetStage::DevelopmentExecution {
         return Err(Error::Invalid("invalid_input".into()));
     }
-    let call = match settlement {
+    let group_stopped: i64 = sqlx::query_scalar(
+        "SELECT stopped FROM root_budget_dispatch_groups
+         WHERE billing_scope=? AND dispatch_group_id=?",
+    )
+    .bind(&fence.billing_scope)
+    .bind(&call.dispatch_group_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let preexisting_block = if fence.now > call.lease_until {
+        Some("lease_expired")
+    } else if root.stopped {
+        Some("root_stopped")
+    } else if group_stopped != 0 {
+        Some("dispatch_group_stopped")
+    } else {
+        None
+    };
+    let (call, block_reason) = match settlement {
         SmokeCallSettlement::Charged(charge) => {
             validate_charge(charge)?;
             let event = match call.state {
@@ -6071,18 +6123,97 @@ async fn close_smoke_root_in_tx(
                 _ => return Err(Error::Conflict("finalize_requires_dispatched_call".into())),
             };
             // An accounting overflow keeps its facts and leaves the call
-            // uncertain; it is not rolled back here.
-            apply_charge(tx, &call, charge, fence.now, event).await?;
-            load_call(tx, &fence.billing_scope, &fence.call_id)
+            // uncertain; it is not rolled back here. Overrun, overflow, and
+            // preexisting stops/expiry mark the response unusable (plan2:AM-38).
+            let accounting_overflow = apply_charge(tx, &call, charge, fence.now, event).await?;
+            let block_reason = if accounting_overflow {
+                Some("cost_accounting_overflow")
+            } else if charge.amount_micros > call.reserved_micros {
+                Some("cost_overrun")
+            } else {
+                preexisting_block
+            };
+            let updated = load_call(tx, &fence.billing_scope, &fence.call_id)
                 .await?
-                .ok_or(Error::Internal)?
+                .ok_or(Error::Internal)?;
+            (updated, block_reason)
         }
-        SmokeCallSettlement::Unknown => {
-            mark_uncertain_in_tx(tx, call, fence.now, SMOKE_UNKNOWN_REASON).await?
-        }
+        SmokeCallSettlement::Unknown => (
+            mark_uncertain_in_tx(tx, call, fence.now, SMOKE_UNKNOWN_REASON).await?,
+            Some(SMOKE_UNKNOWN_REASON),
+        ),
     };
     stop_root_budget_in_tx(tx, ctx, &fence.billing_scope, SMOKE_STOP_REASON, fence.now).await?;
-    Ok(call)
+    Ok(SmokeRootClose {
+        call,
+        block_reason: block_reason.map(str::to_owned),
+    })
+}
+
+async fn abort_smoke_root_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    billing_scope: &str,
+    fence: Option<&BudgetCallFence>,
+    now: i64,
+) -> Result<RootBudgetRecord> {
+    ctx.require(&[Role::Admin])?;
+    identifier(billing_scope)?;
+    valid_time(now)?;
+    if !billing_scope.starts_with(SMOKE_SCOPE_PREFIX) {
+        return Err(Error::Invalid("invalid_input".into()));
+    }
+    let root = root_budget_in_tx(tx, ctx, billing_scope)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if root.stop_reason.as_deref() == Some(SMOKE_STOP_REASON) {
+        return Err(Error::Conflict("conflict".into()));
+    }
+    if let Some(fence) = fence {
+        validate_fence(fence)?;
+        if fence.billing_scope != billing_scope {
+            return Err(Error::Invalid("invalid_input".into()));
+        }
+        let call = load_call(tx, billing_scope, &fence.call_id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        require_call_access(tx, ctx, &call).await?;
+        if call.stage != BudgetStage::DevelopmentExecution {
+            return Err(Error::Invalid("invalid_input".into()));
+        }
+        if call.state != BudgetCallState::Reserved {
+            return Err(Error::Conflict("conflict".into()));
+        }
+        let other_open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM root_budget_calls
+             WHERE billing_scope=? AND call_id<>? AND state NOT IN ('released','cancelled')",
+        )
+        .bind(billing_scope)
+        .bind(&fence.call_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if other_open > 0 {
+            return Err(Error::Conflict("conflict".into()));
+        }
+        release_undispatched_in_tx(tx, ctx, fence, SMOKE_PRE_DISPATCH_ABORT_REASON).await?;
+    } else {
+        if root.stopped {
+            return Err(Error::Conflict("conflict".into()));
+        }
+        let open_calls: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM root_budget_calls
+             WHERE billing_scope=? AND state NOT IN ('released','cancelled')",
+        )
+        .bind(billing_scope)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if open_calls > 0 {
+            return Err(Error::Conflict("conflict".into()));
+        }
+    }
+    stop_root_budget_in_tx(tx, ctx, billing_scope, SMOKE_STOP_REASON, now).await
 }
 
 fn validate_authorization(ctx: &Context, value: &RootBudgetAuthorization) -> Result<Vec<String>> {

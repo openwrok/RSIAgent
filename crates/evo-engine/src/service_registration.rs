@@ -1,17 +1,22 @@
 //! The local part of `service.register` (plan2:AM-38): the closed request, the
 //! values the server derives, loopback registration and retirement, and the
-//! figures and billing of the smoke test. Nothing here sends a request.
+//! figures, billing, and bounded send flow of the smoke test.
+use crate::bounded_chat::{BoundedChatCall, bounded_chat_request, send_bounded_chat};
+use async_trait::async_trait;
 use evo_core::routing::{RoutingPolicy, RoutingStage, ServiceFacts};
-use evo_core::{Context, Error, Result, canonical_fingerprint, hash, identifier};
-use evo_storage::Session;
+use evo_core::{Context, Error, Result, canonical_fingerprint, fingerprint, hash, identifier};
 use evo_storage::budget::{
-    BudgetCallFence, RootBudgetRecord, SmokeCallSettlement, SmokeRootRequest, UsageCharge,
+    BudgetCallFence, BudgetCallReservation, BudgetCallState, BudgetStage, RootBudgetRecord,
+    SmokeCallSettlement, SmokeRootRequest, UsageCharge,
 };
 use evo_storage::routing::{
     ServiceRegistration, StoredRegistration, check_registration, model_identity_digest,
 };
+use evo_storage::{Session, Store};
+use reqwest::header::HeaderValue;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const REGISTRATION_SCHEMA: &str = "rsia.model_service_registration.v1";
 const PRICE_SCHEMA: &str = "rsia.single_service_price.v1";
@@ -24,7 +29,10 @@ const MAX_PRICE: u64 = 1_000_000_000_000;
 const MAX_REGISTRATION_BYTES: usize = 16_384;
 const SMOKE_INPUT_TOKENS: u128 = 200;
 const SMOKE_OUTPUT_TOKENS: u128 = 16;
+const SMOKE_MAX_TOKENS: u64 = 16;
+const SMOKE_PROMPT: &str = "Reply with ok.";
 const MAX_SMOKE_COST_MICROS: u64 = 5_000_000;
+const CURRENCY: &str = "USD";
 
 /// The keys of a registration besides `parent_billing_scope`, all required.
 const REGISTER_KEYS: [&str; 13] = [
@@ -424,6 +432,187 @@ pub enum SmokeOutcome {
     Uncertain,
 }
 
+/// How the second write transaction of a remote smoke test ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmokeFinishOutcome {
+    /// Call finalized with a usable response and passed the protocol check;
+    /// revision 1 was written in the same transaction.
+    Registered,
+    /// Call finalized without registering (failed check, cost overrun, or
+    /// unusable response); no registration row was written.
+    Failed,
+    /// Call ended `uncertain` (unknown usage or accounting overflow); no
+    /// registration row was written and its reservation remains held.
+    Uncertain,
+}
+
+/// Parameters of the one bounded chat request a remote smoke test sends
+/// (plan2:AM-38).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmokeRequestSpec {
+    pub endpoint: String,
+    pub model: String,
+    pub credential_environment_key: String,
+    pub timeout_ms: u64,
+    pub input_micros_per_mtok: u64,
+    pub output_micros_per_mtok: u64,
+    pub pricing_version: String,
+    pub wire: Vec<u8>,
+}
+
+/// Fixed smoke request body: <= 200 input tokens and `max_tokens = 16`.
+/// Includes `temperature: 0` only when the service does not declare
+/// `vendor_default_v1` support.
+pub fn smoke_request_wire(model: &str, supports_vendor_default: bool) -> Result<Vec<u8>> {
+    let mut payload = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": SMOKE_PROMPT}],
+        "max_tokens": SMOKE_MAX_TOKENS,
+    });
+    if !supports_vendor_default {
+        payload["temperature"] = json!(0);
+    }
+    serde_json::to_vec(&payload).map_err(|_| Error::Internal)
+}
+
+/// Injectable transport boundary for the remote smoke test so tests verify the
+/// full billing and registration flow without external network calls
+/// (plan2:H2-09).
+#[async_trait]
+pub trait SmokeTransport: Send + Sync {
+    /// Validates credentials and request construction before the budget call is
+    /// dispatched. Any failure here aborts and stops the one-off root with zero
+    /// network traffic.
+    fn prepare(&self, spec: &SmokeRequestSpec) -> Result<()>;
+
+    /// Sends the single bounded chat request after dispatch has committed.
+    async fn send(&self, spec: &SmokeRequestSpec) -> SmokeOutcome;
+}
+
+type CredentialLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn usable_smoke_credential(value: Option<String>) -> Result<String> {
+    value
+        .filter(|value| !value.is_empty() && HeaderValue::from_str(value).is_ok())
+        .ok_or(Error::Forbidden)
+}
+
+/// Production smoke transport backed by [`send_bounded_chat`].
+pub struct BoundedChatSmokeTransport {
+    lookup: CredentialLookup,
+}
+
+impl Default for BoundedChatSmokeTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoundedChatSmokeTransport {
+    pub fn new() -> Self {
+        Self {
+            lookup: Arc::new(|key| std::env::var(key).ok()),
+        }
+    }
+
+    pub fn with_credential_lookup(
+        lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            lookup: Arc::new(lookup),
+        }
+    }
+}
+
+#[async_trait]
+impl SmokeTransport for BoundedChatSmokeTransport {
+    fn prepare(&self, spec: &SmokeRequestSpec) -> Result<()> {
+        let credential = usable_smoke_credential((self.lookup)(&spec.credential_environment_key))?;
+        bounded_chat_request(&spec.endpoint, &credential, &spec.wire, spec.timeout_ms)?;
+        Ok(())
+    }
+
+    async fn send(&self, spec: &SmokeRequestSpec) -> SmokeOutcome {
+        let Ok(credential) =
+            usable_smoke_credential((self.lookup)(&spec.credential_environment_key))
+        else {
+            return SmokeOutcome::Uncertain;
+        };
+        let Ok(response) = send_bounded_chat(BoundedChatCall {
+            endpoint: &spec.endpoint,
+            credential: &credential,
+            wire: &spec.wire,
+            timeout_ms: spec.timeout_ms,
+            expected_model: &spec.model,
+            input_micros_per_million_tokens: spec.input_micros_per_mtok,
+            output_micros_per_million_tokens: spec.output_micros_per_mtok,
+        })
+        .await
+        else {
+            return SmokeOutcome::Uncertain;
+        };
+        let Ok(usage) = fingerprint(&(response.id.as_str(), &response.usage)) else {
+            return SmokeOutcome::Uncertain;
+        };
+        SmokeOutcome::Passed(UsageCharge {
+            amount_micros: response.actual_cost_micros,
+            currency: CURRENCY.into(),
+            pricing_version: spec.pricing_version.clone(),
+            provider_request_id: response.id,
+            usage_record_id: format!("usage-{}", &usage[..32]),
+            output_digest: Some(hash(response.output.as_bytes())),
+        })
+    }
+}
+
+/// Builds the bounded chat request specification for a remote registration.
+pub fn smoke_request_spec(
+    namespace: &str,
+    request: &ServiceRegisterRequest,
+) -> Result<SmokeRequestSpec> {
+    let (description, _) = smoked(request)?;
+    let record = registration_record(namespace, description, &transport_code_digest())?;
+    let endpoint = description
+        .fields
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .ok_or(Error::Internal)?
+        .to_owned();
+    let model = description
+        .fields
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or(Error::Internal)?
+        .to_owned();
+    let credential_environment_key = description
+        .fields
+        .get("credential_environment_key")
+        .and_then(Value::as_str)
+        .ok_or(Error::Internal)?
+        .to_owned();
+    let timeout_ms = description
+        .fields
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .ok_or(Error::Internal)?;
+    let supports_vendor_default = description
+        .fields
+        .get("sampling_support")
+        .and_then(Value::as_array)
+        .is_some_and(|profiles| profiles.iter().any(|p| p == SAMPLING_PROFILES[0]));
+    let wire = smoke_request_wire(&model, supports_vendor_default)?;
+    Ok(SmokeRequestSpec {
+        endpoint,
+        model,
+        credential_environment_key,
+        timeout_ms,
+        input_micros_per_mtok: description.input_micros_per_mtok,
+        output_micros_per_mtok: description.output_micros_per_mtok,
+        pricing_version: record.pricing_version,
+        wire,
+    })
+}
+
 /// A request that needs a smoke test, and the parent that pays for it.
 fn smoked(request: &ServiceRegisterRequest) -> Result<(&ServiceDescription, &str)> {
     match request {
@@ -476,10 +665,43 @@ pub async fn begin_smoke_test(
         .await
 }
 
+/// Ends a remote smoke test that failed before any request was dispatched:
+/// releases any undispatched reservation named by `fence` and stops the one-off
+/// root. Writes no registration row. The caller owns the transaction and rolls
+/// it back on an error.
+pub async fn abort_smoke_test(
+    session: &mut Session,
+    ctx: &Context,
+    request: &ServiceRegisterRequest,
+    fence: Option<&BudgetCallFence>,
+    now: i64,
+) -> Result<()> {
+    let (description, _) = smoked(request)?;
+    let scope = smoke_billing_scope(
+        ctx.namespace(),
+        ctx.actor(),
+        &description.service_id,
+        &description.request_key,
+    )?;
+    let record = registration_record(ctx.namespace(), description, &transport_code_digest())?;
+    let root = session
+        .root_budget(ctx, &scope)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if root.pricing_version != record.pricing_version
+        || fence.is_some_and(|f| f.billing_scope != scope)
+    {
+        return Err(Error::Conflict("conflict".into()));
+    }
+    session.abort_smoke_root(ctx, &scope, fence, now).await?;
+    Ok(())
+}
+
 /// The second write transaction: settles the call named by `fence`, stops the
-/// one-off root and, only for a passed test, writes revision 1. `request` is
-/// the one the test began with. The caller owns the transaction and rolls it
-/// back on an error, which leaves all three undone.
+/// one-off root and, only when the call finalized with a usable response and
+/// the smoke check passed, writes revision 1. `request` is the one the test
+/// began with. The caller owns the transaction and rolls it back on an error,
+/// which leaves all three undone.
 pub async fn finish_smoke_test(
     session: &mut Session,
     ctx: &Context,
@@ -487,7 +709,7 @@ pub async fn finish_smoke_test(
     fence: &BudgetCallFence,
     outcome: &SmokeOutcome,
     now_ms: i64,
-) -> Result<()> {
+) -> Result<SmokeFinishOutcome> {
     let (description, _) = smoked(request)?;
     let scope = smoke_billing_scope(
         ctx.namespace(),
@@ -509,9 +731,15 @@ pub async fn finish_smoke_test(
         }
         SmokeOutcome::Uncertain => SmokeCallSettlement::Unknown,
     };
-    session.close_smoke_root(ctx, fence, &settlement).await?;
-    if !matches!(outcome, SmokeOutcome::Passed(_)) {
-        return Ok(());
+    let closed = session.close_smoke_root(ctx, fence, &settlement).await?;
+    let registered = matches!(outcome, SmokeOutcome::Passed(_))
+        && closed.call.state == BudgetCallState::Finalized
+        && closed.response_usable();
+    if !registered {
+        return Ok(match closed.call.state {
+            BudgetCallState::Finalized => SmokeFinishOutcome::Failed,
+            _ => SmokeFinishOutcome::Uncertain,
+        });
     }
     session
         .insert_service_registration(
@@ -523,5 +751,189 @@ pub async fn finish_smoke_test(
             &description.request_sha256,
             now_ms,
         )
-        .await
+        .await?;
+    Ok(SmokeFinishOutcome::Registered)
+}
+
+async fn abort_unsent_smoke(
+    store: &Store,
+    ctx: &Context,
+    request: &ServiceRegisterRequest,
+) -> Result<()> {
+    let abort_now = store.now()?;
+    let mut session = store.session().await?;
+    abort_smoke_test(&mut session, ctx, request, None, abort_now).await?;
+    session.commit().await?;
+    Ok(())
+}
+
+/// Runs the full remote smoke-test flow around `transport` (plan2:AM-38,
+/// plan2:H2-09):
+/// 1. TX 1 opens the one-off root (admission checks before touching parent).
+/// 2. Pre-dispatch preparation + TX 1b reserves and commits dispatch; any
+///    failure before dispatch commits aborts and stops the one-off root.
+/// 3. Sends one bounded chat request outside any DB transaction.
+/// 4. TX 2 settles/marks-uncertain, stops the one-off root, and (only when
+///    passed, finalized, and usable) inserts revision 1. If TX 2 fails during
+///    row insertion after a passing response, TX 2 rolls back leaving the
+///    dispatched reservation intact, then a fallback TX settles the real charge
+///    as `Failed` and stops the root so spend is never dropped.
+/// 5. Closes execution via `close_budget_call_execution`.
+pub async fn run_remote_smoke_registration(
+    store: &Store,
+    ctx: &Context,
+    request: &ServiceRegisterRequest,
+    transport: &dyn SmokeTransport,
+) -> Result<()> {
+    let spec = smoke_request_spec(ctx.namespace(), request)?;
+    let start_now = store.now()?;
+    let root = {
+        let mut session = store.session().await?;
+        let root = begin_smoke_test(&mut session, ctx, request, start_now).await?;
+        session.commit().await?;
+        root
+    };
+    if transport.prepare(&spec).is_err() {
+        abort_unsent_smoke(store, ctx, request).await?;
+        return Err(Error::Conflict("smoke_failed".into()));
+    }
+
+    let scope_digest = hash(root.billing_scope.as_bytes());
+    let call_id = format!("smoke-call-{}", &scope_digest[..32]);
+    let dispatch_group_id = format!("smoke-group-{}", &scope_digest[..32]);
+    let lease_seconds = i64::try_from(spec.timeout_ms.div_ceil(1_000))
+        .unwrap_or(600)
+        .max(60);
+    let dispatch_now = store.now()?;
+    let lease_until = dispatch_now
+        .checked_add(lease_seconds)
+        .ok_or(Error::Budget)?;
+    let lease_token =
+        hash(format!("{}\n{}\n{}", ctx.actor(), root.billing_scope, call_id).as_bytes());
+    let reservation = BudgetCallReservation {
+        billing_scope: root.billing_scope.clone(),
+        call_id: call_id.clone(),
+        dispatch_group_id,
+        stage: BudgetStage::DevelopmentExecution,
+        actual_input_digest: hash(&spec.wire),
+        request_artifact: None,
+        max_cost_micros: root.total_limit_micros,
+        lease_token,
+        lease_until,
+        now: dispatch_now,
+    };
+    let dispatched = {
+        let mut session = store.session().await?;
+        let reserved = match session.reserve_budget_call_typed(ctx, &reservation).await? {
+            Ok(call) => call,
+            Err(_) => {
+                drop(session);
+                abort_unsent_smoke(store, ctx, request).await?;
+                return Err(Error::Conflict("smoke_failed".into()));
+            }
+        };
+        let fence = BudgetCallFence {
+            billing_scope: reserved.billing_scope.clone(),
+            call_id: reserved.call_id.clone(),
+            actual_input_digest: reserved.actual_input_digest.clone(),
+            lease_token: reserved.lease_token.clone(),
+            lease_epoch: reserved.lease_epoch,
+            now: dispatch_now,
+        };
+        match session.begin_budget_dispatch_typed(ctx, &fence).await? {
+            Ok(decision) => {
+                session.commit().await?;
+                (fence, decision.call)
+            }
+            Err(_) => {
+                drop(session);
+                abort_unsent_smoke(store, ctx, request).await?;
+                return Err(Error::Conflict("smoke_failed".into()));
+            }
+        }
+    };
+    let (fence, call) = dispatched;
+    let dispatch_id = call.dispatch_id.ok_or(Error::Internal)?;
+
+    let outcome = transport.send(&spec).await;
+
+    let end_now = store.now()?;
+    let end_now_ms = store.now_millis()?;
+    let end_fence = BudgetCallFence {
+        now: end_now,
+        ..fence
+    };
+    let finish_result = {
+        let mut session = store.session().await?;
+        let result =
+            finish_smoke_test(&mut session, ctx, request, &end_fence, &outcome, end_now_ms).await;
+        match result {
+            Ok(finished) => {
+                session.commit().await?;
+                Ok(finished)
+            }
+            Err(error) => {
+                drop(session);
+                Err(error)
+            }
+        }
+    };
+
+    match finish_result {
+        Ok(finished) => {
+            let close_reason = match finished {
+                SmokeFinishOutcome::Registered => "smoke_registered",
+                SmokeFinishOutcome::Failed => "smoke_failed",
+                SmokeFinishOutcome::Uncertain => "smoke_uncertain",
+            };
+            store
+                .close_budget_call_execution(
+                    ctx,
+                    &root.billing_scope,
+                    &call_id,
+                    &dispatch_id,
+                    close_reason,
+                    end_now,
+                )
+                .await?;
+            match finished {
+                SmokeFinishOutcome::Registered => Ok(()),
+                SmokeFinishOutcome::Failed => Err(Error::Conflict("smoke_failed".into())),
+                SmokeFinishOutcome::Uncertain => Err(Error::Conflict("smoke_uncertain".into())),
+            }
+        }
+        Err(finish_err) => {
+            // If TX 2 rolled back during row insertion after a paid passing
+            // response, the dispatched call and its reservation are still open.
+            // Settle the real charge as `Failed` and stop the one-off root so
+            // spend is recorded accurately and never treated as unspent.
+            if let SmokeOutcome::Passed(charge) = &outcome {
+                let mut session = store.session().await?;
+                if finish_smoke_test(
+                    &mut session,
+                    ctx,
+                    request,
+                    &end_fence,
+                    &SmokeOutcome::Failed(charge.clone()),
+                    end_now_ms,
+                )
+                .await
+                .is_ok()
+                {
+                    session.commit().await?;
+                    store
+                        .close_budget_call_execution(
+                            ctx,
+                            &root.billing_scope,
+                            &call_id,
+                            &dispatch_id,
+                            "smoke_registration_insert_failed",
+                            end_now,
+                        )
+                        .await?;
+                }
+            }
+            Err(finish_err)
+        }
+    }
 }
