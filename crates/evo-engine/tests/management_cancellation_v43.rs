@@ -252,6 +252,17 @@ async fn legacy(case: &str) -> LegacyFixture {
             LEGACY_CONTROL_AUDIT.len()
         );
     }
+    sqlx::query(
+        "INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest)
+         SELECT DISTINCT namespace, 0, ? FROM (
+             SELECT namespace FROM objects
+             UNION SELECT namespace FROM audit
+         )",
+    )
+    .bind(evo_storage::ZERO_WATERMARK_DIGEST)
+    .execute(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     LegacyFixture {
         _dir: dir,

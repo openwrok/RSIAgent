@@ -3747,6 +3747,164 @@ pub(crate) async fn upstream_rows_in_tx(
     Ok(Some(nodes))
 }
 
+/// Digest stored in a level-0 revoke watermark row (`seq = 0`, 64 ASCII `'0'`
+/// characters; plan2:D-119, plan2:A1-21).
+pub const ZERO_WATERMARK_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Insert a level-0 revoke watermark row (`seq = 0`, digest = 64 `'0'`s) if
+/// absent (`plan2:D-119`, `plan2:A1-21`). Returns `true` if a row was inserted.
+/// Shared by write-path initialization and offline pre-upgrade backfill
+/// (`rsia upgrade-snapshot`).
+///
+/// # Caller preconditions
+///
+/// This helper performs only `INSERT OR IGNORE` and does **not** check prior
+/// revocation history. Before backfilling an existing namespace that already
+/// holds persisted state without a `revoke_watermark` row, the caller **must**
+/// verify that all three of the following are absent for that namespace
+/// (failing closed if any exist):
+///
+/// 1. Tombstone objects (`objects` rows with `kind = 'tombstone'`).
+/// 2. Cleanup-table rows (`revoke_cleanup_jobs`, `revoke_cleanup_frontier`,
+///    and `revoke_cleanup_events`).
+/// 3. Management/revocation jobs (`objects` rows with `kind = 'job'`, such as
+///    `source.revoke` or `cleanup.continue` jobs).
+pub async fn insert_level0_revoke_watermark(
+    conn: &mut sqlx::SqliteConnection,
+    namespace: &str,
+) -> Result<bool> {
+    let res =
+        sqlx::query("INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES(?,0,?)")
+            .bind(namespace)
+            .bind(ZERO_WATERMARK_DIGEST)
+            .execute(conn)
+            .await
+            .map_err(internal)?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Ensure `namespace` has a `revoke_watermark` row before a real write in the
+/// same write transaction (`plan2:D-119`, `plan2:A1-21`).
+///
+/// - Refuses immediately (never silently returning `Ok(())` or auto-committing)
+///   if `conn` is not inside an active writable transaction (including outside
+///   any transaction, under `PRAGMA query_only = ON`, or on a read-only
+///   connection).
+/// - If a watermark row already exists: returns `Ok(())`.
+/// - If absent and `namespace` has no state in `objects`, `audit`, or
+///   `root_budget_namespaces`: inserts the level-0 row via
+///   [`insert_level0_revoke_watermark`] and returns `Ok(())`.
+/// - If absent while `namespace` already has state in any of those three
+///   tables: refuses with `Error::Conflict("missing source revoke watermark")`
+///   without inserting a row.
+pub async fn ensure_level0_revoke_watermark_for_write(
+    conn: &mut sqlx::SqliteConnection,
+    namespace: &str,
+) -> Result<()> {
+    // Reject autocommit connections (must already be inside an active
+    // transaction; works for both `sqlx::Transaction` and raw `BEGIN`).
+    match sqlx::query("BEGIN").execute(&mut *conn).await {
+        Ok(_) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(Error::Conflict(
+                "level-0 revoke watermark write requires an active write transaction".into(),
+            ));
+        }
+        Err(error) if error.to_string().contains("within a transaction") => {}
+        Err(error) => return Err(internal(error)),
+    }
+    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(internal)?;
+    if query_only != 0 {
+        return Err(Error::Conflict(
+            "level-0 revoke watermark write requires a writable transaction".into(),
+        ));
+    }
+    // Verify write capability (and upgrade a deferred transaction) before any
+    // early-return `SELECT`, so read-only connections fail instead of silently
+    // succeeding when a watermark row already exists.
+    sqlx::query("UPDATE revoke_watermark SET seq = seq WHERE 0")
+        .execute(&mut *conn)
+        .await
+        .map_err(internal)?;
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM revoke_watermark WHERE namespace=?")
+            .bind(namespace)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    let has_state: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE namespace=?1)
+             OR EXISTS(SELECT 1 FROM audit WHERE namespace=?1)
+             OR EXISTS(SELECT 1 FROM root_budget_namespaces WHERE namespace=?1)",
+    )
+    .bind(namespace)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(internal)?;
+    if has_state != 0 {
+        return Err(Error::Conflict("missing source revoke watermark".into()));
+    }
+    let _ = insert_level0_revoke_watermark(conn, namespace).await?;
+    Ok(())
+}
+
+/// Pre-migration invariant check (`plan2:D-119`, `plan2:A1-21`): every
+/// namespace with state in `objects`, `audit`, or `root_budget_namespaces`
+/// must already have a `revoke_watermark` row before migrations or writes run.
+/// Fresh empty databases and databases whose namespaces have no state pass.
+async fn check_pre_migration_watermarks(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master
+         WHERE type='table'
+           AND name IN ('objects','audit','root_budget_namespaces','revoke_watermark')",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal)?;
+    let mut state_namespaces = std::collections::BTreeSet::<String>::new();
+    for table in ["objects", "audit", "root_budget_namespaces"] {
+        if tables.iter().any(|t| t == table) {
+            // Audited: `table` is from the fixed literal slice above.
+            let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT DISTINCT namespace FROM {table}"
+            )))
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(internal)?;
+            state_namespaces.extend(rows);
+        }
+    }
+    if state_namespaces.is_empty() {
+        return Ok(());
+    }
+    let mut watermarked = std::collections::BTreeSet::<String>::new();
+    if tables.iter().any(|t| t == "revoke_watermark") {
+        let rows: Vec<String> = sqlx::query_scalar("SELECT namespace FROM revoke_watermark")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(internal)?;
+        watermarked.extend(rows);
+    }
+    let missing: Vec<&str> = state_namespaces
+        .difference(&watermarked)
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(Error::Conflict(format!(
+            "missing source revoke watermark before migration for namespace(s): {}; run `rsia upgrade-snapshot` before upgrading",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let clock = Clock::process();
@@ -3789,20 +3947,24 @@ impl Store {
     /// the connect options.
     async fn prepare_open(path: &Path, clock: &Clock) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
-        // V110.d: an existing database is held against the clock before
+        // V110.d & plan2:D-119: an existing database is checked against the
+        // clock floor and the revoke_watermark invariant read-only before
         // mkdir, staging cleanup or migration may write anything.
         if path.try_exists().map_err(internal)? {
             let mut conn = SqliteConnectOptions::new()
                 .filename(path)
                 .read_only(true)
+                .immutable(crate::lifecycle::is_unopened_wal_database(path))
                 .connect()
                 .await
                 .map_err(internal)?;
             let floor = occurrence::occurrence_floor_millis(&mut conn).await;
+            let watermark_check = check_pre_migration_watermarks(&mut conn).await;
             sqlx::Connection::close(conn).await.map_err(internal)?;
             if let Some(floor) = floor? {
                 clock.admit_floor(floor)?;
             }
+            watermark_check?;
         }
         if !root.try_exists().map_err(internal)? {
             let mut directory = std::fs::DirBuilder::new();
@@ -5758,6 +5920,7 @@ impl Session {
                     .await?;
             }
         }
+        ensure_level0_revoke_watermark_for_write(&mut self.tx, ctx.namespace()).await?;
         let changed = sqlx::query(
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,?,?,?)
              ON CONFLICT(namespace,kind,id) DO UPDATE SET owner=excluded.owner,
@@ -5997,6 +6160,7 @@ impl Session {
         let prev = prev.unwrap_or_default();
         let payload=json!({"actor":ctx.actor(),"role":ctx.role(),"operation":operation,"entity":entity,"timestamp":timestamp}).to_string();
         let digest = hash(format!("{prev}\n{payload}").as_bytes());
+        ensure_level0_revoke_watermark_for_write(&mut self.tx, ctx.namespace()).await?;
         let inserted = sqlx::query(
             "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES(?,?,?,?)",
         )

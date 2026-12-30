@@ -6,7 +6,7 @@ use evo_core::{Context, Error, Result, Role, fingerprint, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{ConnectOptions, Connection, Row, sqlite::SqliteConnectOptions};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -5285,6 +5285,9 @@ pub struct WatermarkFact {
 /// One database's recovery-relevant facts, read through a read-only connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlPlaneFacts {
+    /// Every namespace present in `revoke_watermark`, `objects`, or `audit`
+    /// (`restore_backup.py::database_namespaces`; plan2:D-119).
+    pub namespaces: BTreeSet<String>,
     /// `revoke_watermark` rows by namespace.
     pub watermarks: BTreeMap<String, WatermarkFact>,
     /// `kind = 'tombstone'` objects by `(namespace, id)` with the parsed body.
@@ -5292,9 +5295,10 @@ pub struct ControlPlaneFacts {
     /// replays tombstones under `owner = 'restore'`.
     pub tombstones: BTreeMap<(String, String), serde_json::Value>,
     /// Consumed-accounting objects by `(namespace, kind, id)` with the parsed
-    /// body, selected like `restore_backup.py::protected_facts`: only namespaces
-    /// that have a revoke watermark, and only [`PROTECTED_OBJECT_KINDS`] or a
-    /// body whose `schema_version` is in [`PROTECTED_SCHEMA_VERSIONS`] or
+    /// body, selected across all namespaces in the database
+    /// (`restore_backup.py::protected_facts` over the namespace union;
+    /// plan2:D-119): [`PROTECTED_OBJECT_KINDS`] or a body whose
+    /// `schema_version` is in [`PROTECTED_SCHEMA_VERSIONS`] or
     /// [`PROTECTED_ACTION_SCHEMA_VERSIONS`].
     pub protected_objects: BTreeMap<(String, String, String), serde_json::Value>,
     /// Every `root_budget%` table: sorted canonical rows. Each row is the
@@ -5349,7 +5353,7 @@ async fn read_facts_at(path: &Path, role: LedgerRole) -> Result<ControlPlaneFact
 
 /// A database file whose header says WAL mode (file format write/read version
 /// bytes 18 and 19 are both 2) while neither `<path>-wal` nor `<path>-shm` exists.
-fn is_unopened_wal_database(path: &Path) -> bool {
+pub(crate) fn is_unopened_wal_database(path: &Path) -> bool {
     use std::io::Read;
     let mut header = [0u8; 20];
     let header_says_wal = std::fs::File::open(path)
@@ -5430,6 +5434,17 @@ async fn read_facts_from(
         );
     }
 
+    let namespace_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT namespace FROM revoke_watermark
+         UNION SELECT namespace FROM objects
+         UNION SELECT namespace FROM audit
+         ORDER BY namespace",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(unreadable("database namespaces unreadable"))?;
+    let namespaces: BTreeSet<String> = namespace_rows.into_iter().collect();
+
     let mut tombstones = BTreeMap::new();
     let mut protected_objects = BTreeMap::new();
     let rows = sqlx::query(
@@ -5451,10 +5466,6 @@ async fn read_facts_from(
             .map_err(unreadable("object namespace"))?;
         let kind: String = row.try_get("kind").map_err(unreadable("object kind"))?;
         let id: String = row.try_get("id").map_err(unreadable("object id"))?;
-        let in_scope = watermarks.contains_key(&namespace);
-        if !in_scope && kind != "tombstone" {
-            continue;
-        }
         let body: String = row.try_get("body").map_err(unreadable("object body"))?;
         let current_host_surface: i64 = row
             .try_get("current_host_surface")
@@ -5497,10 +5508,9 @@ async fn read_facts_from(
         if kind == "tombstone" {
             tombstones.insert((namespace.clone(), id.clone()), value.clone());
         }
-        if in_scope
-            && (PROTECTED_OBJECT_KINDS.contains(&kind.as_str())
-                || schema.as_deref().is_some_and(is_protected_schema)
-                || (kind == "artifact" && crate::is_trace_export_record(&id, &value)?))
+        if PROTECTED_OBJECT_KINDS.contains(&kind.as_str())
+            || schema.as_deref().is_some_and(is_protected_schema)
+            || (kind == "artifact" && crate::is_trace_export_record(&id, &value)?)
         {
             protected_objects.insert((namespace, kind, id), value);
         }
@@ -5545,6 +5555,7 @@ async fn read_facts_from(
         .await
         .map_err(unreadable("cannot end read transaction"))?;
     Ok(ControlPlaneFacts {
+        namespaces,
         watermarks,
         tombstones,
         protected_objects,
