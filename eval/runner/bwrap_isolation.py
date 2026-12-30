@@ -781,7 +781,7 @@ def build_base_bwrap_args(
 def build_self_check_argv(bwrap_path: Path = DEFAULT_BWRAP_PATH) -> list[str]:
     """Single canonical bwrap namespace self-check command shared by CI and runtime."""
     true_exe = resolve_sandbox_executable("/usr/bin/true")
-    return [*build_base_bwrap_args(bwrap_path), "--", true_exe]
+    return [*build_base_bwrap_args(bwrap_path), "--remount-ro", "/", "--", true_exe]
 
 
 def format_self_check_failure(
@@ -1416,6 +1416,8 @@ def build_bwrap_argv(
             CONTAINER_HOME,
             "--chdir",
             CONTAINER_WORKSPACE,
+            "--remount-ro",
+            "/",
         ]
     )
 

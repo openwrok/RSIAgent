@@ -322,10 +322,17 @@ class BwrapBinaryAndSelfCheckTests(unittest.TestCase):
             python_exe=usr_link,
         )
         sep_idx = b_argv.index("--")
+        self.assertEqual(b_argv[sep_idx - 2 : sep_idx], ["--remount-ro", "/"])
+        self.assertLess(b_argv.index(self.bi.CONTAINER_WORKSPACE), sep_idx - 2)
+        self.assertLess(b_argv.index(self.bi.CONTAINER_HOME), sep_idx - 2)
         self.assertEqual(b_argv[sep_idx + 1], os.path.realpath(real_py))
         self.assertEqual(b_argv[sep_idx + 2 : sep_idx + 5], ["-I", "-B", "-c"])
         bridge_cfg = _json.loads(b_argv[sep_idx + 6])
         self.assertEqual(bridge_cfg["argv"][0], os.path.realpath(real_py))
+
+        sc_argv = self.bi.build_self_check_argv(Path("/usr/bin/bwrap"))
+        sc_sep = sc_argv.index("--")
+        self.assertEqual(sc_argv[sc_sep - 2 : sc_sep], ["--remount-ro", "/"])
 
         # 4) _detect_python_runtime_ro_binds returns () when python_exe resolves under /usr
         #    even when sys.base_prefix is outside /usr.
