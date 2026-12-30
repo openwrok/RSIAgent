@@ -648,6 +648,19 @@ pub(crate) async fn register_config_projection_control_from_management_in_sessio
                 "development control already registered with different content".into(),
             ));
         }
+        if s.active_root_stage_plan(ctx, &c.billing_scope)
+            .await?
+            .is_some()
+        {
+            s.record_root_stage_plan_control(
+                ctx,
+                &c.billing_scope,
+                CONTROL_KIND,
+                &c.id,
+                &old_decoded.digest,
+            )
+            .await?;
+        }
         return Ok((old_decoded.digest, true));
     }
     register_config_projection_control_in_session(s, ctx, &control).await?;
