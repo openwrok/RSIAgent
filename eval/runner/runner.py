@@ -681,6 +681,14 @@ def validate_outcome_row(
                     errors.append(f"subtasks[{idx}].delivered_items must be non-negative integer")
                 if not _is_nonneg_int(st["delivered_bytes"]):
                     errors.append(f"subtasks[{idx}].delivered_bytes must be non-negative integer")
+                if "spawn_errno_name" in st:
+                    sen = st["spawn_errno_name"]
+                    if type(sen) is not str:
+                        errors.append(f"subtasks[{idx}].spawn_errno_name must be string")
+                    elif sen and st["passed"] is not False:
+                        errors.append(
+                            f"subtasks[{idx}] with non-empty spawn_errno_name must have passed=False"
+                        )
 
     # Cross-field schema allOf constraints.
     if trunc in ("truncated_pilot", "truncated_main", "truncated_cost_cap", "truncated_wall_clock"):
@@ -1454,7 +1462,7 @@ class TwoArmRunner:
         *,
         repo_source: Path | str,
         base_commit: str,
-    ) -> bool:
+    ) -> tuple[bool, str]:
         if subtask.test_command is not None:
             try:
                 outcome = grader_mod.grade_worktree_copy(
@@ -1470,37 +1478,39 @@ class TwoArmRunner:
                 raise CleanupHaltError(f"grader cleanup unconfirmed: {exc}") from exc
             except (grader_mod.GraderTimeoutError, grader_mod.GraderError) as exc:
                 raise InfraFailureError(f"grader failed: {exc}") from exc
-            # Non-empty outcome.rejected_reason (oversized/hostile submission) is a task failure, never infra_failure.
-            if outcome.rejected_reason:
-                return False
-            return bool(outcome.passed)
+            # Non-empty rejected_reason or spawn_errno_name is always a task failure, never passed or infra_failure.
+            rejected_reason = str(getattr(outcome, "rejected_reason", "") or "")
+            spawn_errno_name = str(getattr(outcome, "spawn_errno_name", "") or "")
+            if rejected_reason or spawn_errno_name:
+                return False, spawn_errno_name
+            return bool(outcome.passed), ""
         if subtask.answer_file is not None and subtask.expected_answer_path is not None:
             rel_ans = Path(subtask.answer_file)
             if rel_ans.is_absolute() or ".." in rel_ans.parts:
-                return False
+                return False, ""
             actual_path = worktree_dir / rel_ans
             worktree_resolved = worktree_dir.resolve()
             cur = worktree_dir
             for part in rel_ans.parts[:-1]:
                 cur = cur / part
                 if cur.is_symlink():
-                    return False
+                    return False, ""
             if (
                 actual_path.parent.resolve() != worktree_resolved
                 and worktree_resolved not in actual_path.parent.resolve().parents
             ):
-                return False
+                return False, ""
             try:
                 fd = os.open(
                     os.fsencode(str(actual_path)),
                     os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
                 )
             except OSError:
-                return False
+                return False, ""
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    return False
+                    return False, ""
                 with os.fdopen(fd, "rb") as handle:
                     fd = -1
                     actual_bytes = handle.read(1 << 20)
@@ -1508,11 +1518,14 @@ class TwoArmRunner:
                 if fd >= 0:
                     os.close(fd)
             expected_bytes = subtask.expected_answer_path.read_bytes()
-            return bool(
-                grader_mod.compare_final_line_exact(
-                    [actual_bytes.decode("utf-8", errors="replace")],
-                    expected_bytes.decode("utf-8", errors="replace"),
-                )
+            return (
+                bool(
+                    grader_mod.compare_final_line_exact(
+                        [actual_bytes.decode("utf-8", errors="replace")],
+                        expected_bytes.decode("utf-8", errors="replace"),
+                    )
+                ),
+                "",
             )
         raise InfraFailureError(f"subtask {subtask.subtask_id} has no grader configuration")
 
@@ -1822,21 +1835,22 @@ class TwoArmRunner:
                     )
 
                 # Grade isolated copy of worktree; grader time is EXCLUDED from executor wall clock.
-                passed = self._grade_subtask(
+                passed, spawn_errno_name = self._grade_subtask(
                     sb.worktree_dir,
                     subtask,
                     repo_source=spec.repo_source,
                     base_commit=spec.base_commit,
                 )
                 deliv_items, deliv_bytes, _ = count_transcript_deliveries(exec_res.transcript)
-                subtask_results.append(
-                    {
-                        "subtask_id": subtask.subtask_id,
-                        "passed": bool(passed),
-                        "delivered_items": deliv_items,
-                        "delivered_bytes": deliv_bytes,
-                    }
-                )
+                st_entry: dict[str, Any] = {
+                    "subtask_id": subtask.subtask_id,
+                    "passed": bool(passed),
+                    "delivered_items": deliv_items,
+                    "delivered_bytes": deliv_bytes,
+                }
+                if spawn_errno_name:
+                    st_entry["spawn_errno_name"] = spawn_errno_name
+                subtask_results.append(st_entry)
         finally:
             proxy.close()
 
