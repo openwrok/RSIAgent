@@ -1254,6 +1254,24 @@ impl ReadOnlyTx {
         Ok(plans)
     }
 
+    /// Index-only count of rows carrying the `rsia.redacted.v1` marker in the
+    /// run, event, and skill capacity partial indexes (plan2:D-104, plan2:A1-20).
+    ///
+    /// Performs covering index scans only (zero table lookups, zero writes).
+    pub async fn marked_capacity_rows(&mut self) -> Result<crate::capacity::MarkedCapacityRows> {
+        crate::capacity::marked_rows(&mut self.tx).await
+    }
+
+    /// `EXPLAIN QUERY PLAN` lines for the three index-only cleared-row health
+    /// count queries (plan2:D-104, plan2:A1-20).
+    pub async fn explain_marked_capacity_queries(&mut self) -> Result<Vec<(&'static str, String)>> {
+        let mut plans = Vec::with_capacity(3);
+        for (name, sql) in crate::capacity::marked_rows_explain_sqls() {
+            plans.push((name, explain_sql(&mut self.tx, &sql, &[]).await?));
+        }
+        Ok(plans)
+    }
+
     /// Explicitly roll back and close the read-only transaction without ever committing.
     pub async fn close(self) -> Result<()> {
         self.tx.rollback().await.map_err(internal)

@@ -2510,13 +2510,58 @@ pub(crate) async fn run_receipt_candidate_consumption(
     runner_candidate_consumption(&control.runner_digest)
 }
 
+/// What the optimization job reads of its development control, whatever type
+/// of control it is.
+pub(crate) struct ManagementControl {
+    pub id: String,
+    pub namespace: String,
+    pub executor_actor: String,
+    pub grader_actor: String,
+    pub proposer_actor: String,
+    pub billing_scope: String,
+    pub root_budget_id: String,
+    pub environment_digest: String,
+    pub grader_digest: String,
+    pub rules_digest: String,
+    pub tools_digest: String,
+    pub manifest: DevelopmentManifest,
+}
+
+/// Each type is read by its own strict parser.
 pub(crate) async fn management_control_in_session(
     session: &mut Session,
     ctx: &Context,
     id: &str,
-) -> Result<DevelopmentControlV1> {
-    need_control(session, ctx, id).await
+) -> Result<ManagementControl> {
+    if projection::is_config_control(session, ctx, id).await? {
+        return projection::management_control_in_session(session, ctx, id).await;
+    }
+    let control = need_control(session, ctx, id).await?;
+    Ok(ManagementControl {
+        manifest: control.manifest()?,
+        id: control.id,
+        namespace: control.namespace,
+        executor_actor: control.executor_actor,
+        grader_actor: control.grader_actor,
+        proposer_actor: control.proposer_actor,
+        billing_scope: control.billing_scope,
+        root_budget_id: control.root_budget_id,
+        environment_digest: control.environment_digest,
+        grader_digest: control.grader_digest,
+        rules_digest: control.rules_digest,
+        tools_digest: control.tools_digest,
+    })
 }
+
+/// The evaluator of one optimization job.
+pub(crate) struct JobEvaluator {
+    pub control: ManagementControl,
+    pub runner: projection::ConfigProjectionDevelopmentRunner,
+}
+
+/// A step whose control is not the one this runtime can serve.
+pub(crate) const RUNTIME_DIFFERS: &str =
+    "management optimization runtime differs from original control";
 
 const JOB_STOPPED_RELEASE: &str = "management_pre_dispatch_v1.job_stopped";
 
@@ -2657,6 +2702,7 @@ pub struct RegisteredDevelopmentRunner {
     control_id: String,
     lease_seconds: i64,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
+    uid_refused: fn() -> bool,
     management: Option<Arc<crate::dispatch::ManagementOptimizationClaim>>,
 }
 
@@ -2721,10 +2767,18 @@ impl RegisteredDevelopmentRunner {
             control_id,
             lease_seconds,
             clock,
+            uid_refused: crate::development_evaluator::process_uid_is_refused,
             management: None,
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_uid_refusal(mut self, uid_refused: fn() -> bool) -> Self {
+        self.uid_refused = uid_refused;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_management(
         &self,
         claim: Arc<crate::dispatch::ManagementOptimizationClaim>,
@@ -2736,12 +2790,50 @@ impl RegisteredDevelopmentRunner {
             control_id: self.control_id.clone(),
             lease_seconds: self.lease_seconds,
             clock: self.clock.clone(),
+            uid_refused: self.uid_refused,
             management: Some(claim),
         }
     }
 
-    pub(crate) async fn management_control(&self) -> Result<DevelopmentControlV1> {
-        load_development_control(&self.store, &self.executor, &self.control_id).await
+    /// The evaluator of the job whose control is `control_id`, chosen by that
+    /// record's type and run as this runner's actors, clock and lease. `Err`
+    /// holds the code a job ends with when there is none it can use, before it
+    /// reserves anything.
+    pub(crate) async fn job_evaluator(
+        &self,
+        control_id: &str,
+    ) -> Result<std::result::Result<JobEvaluator, &'static str>> {
+        use crate::development_evaluator::select_evaluator;
+        // Only the control record itself is read here, so `NotFound` is its
+        // absence.
+        let selected = match select_evaluator(&self.store, &self.executor, control_id).await {
+            Err(Error::NotFound) => return Err(Error::Conflict(RUNTIME_DIFFERS.into())),
+            selected => selected?,
+        };
+        if let Some(code) = selected.terminal_code() {
+            return Ok(Err(code));
+        }
+        if (self.uid_refused)() {
+            return Ok(Err("optimization_backend_unconfigured"));
+        }
+        let mut session = self.store.session().await?;
+        let control =
+            management_control_in_session(&mut session, &self.executor, control_id).await?;
+        session.commit().await?;
+        if control.executor_actor != self.executor.actor()
+            || control.grader_actor != self.grader.actor()
+        {
+            return Err(Error::Conflict(RUNTIME_DIFFERS.into()));
+        }
+        let runner = projection::ConfigProjectionDevelopmentRunner::with_result_clock(
+            self.store.clone(),
+            self.executor.clone(),
+            self.grader.clone(),
+            control_id,
+            self.lease_seconds,
+            self.clock.clone(),
+        )?;
+        Ok(Ok(JobEvaluator { control, runner }))
     }
 
     fn now(&self) -> Result<i64> {
@@ -4084,5 +4176,123 @@ mod runner_contract_tests {
             Err(Error::Invalid(message))
                 if message == "control does not bind the registered oracle, target, and runner"
         ));
+    }
+
+    #[tokio::test]
+    async fn job_evaluator_enforces_injected_uid_refusal_and_actor_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("job-evaluator.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let executor = Context::new("n", "dev-executor", Role::Worker).unwrap();
+        let grader = Context::new("n", "dev-grader", Role::Evaluator).unwrap();
+        store
+            .authorize_root_budget(
+                &admin,
+                &evo_storage::budget::RootBudgetAuthorization {
+                    root_budget_id: "root".into(),
+                    billing_scope: "scope".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "price".into(),
+                    payment_subject: "fixture".into(),
+                    authorization_receipt_digest: hash(b"auth"),
+                    per_call_cap_micros: 10,
+                    total_limit_micros: 100,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let make_control = |id: &str, exec_actor: &str, grade_actor: &str| {
+            projection::ConfigProjectionControlV1::registered(
+                id,
+                "n",
+                "scope",
+                "root",
+                exec_actor,
+                grade_actor,
+                "optimizer",
+                format!("{id}-manifest"),
+                vec![
+                    projection::ConfigProjectionTaskV1::registered(
+                        "family-a",
+                        serde_json::json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+                    )
+                    .unwrap(),
+                ],
+                hash(b"env"),
+                hash(b"rules"),
+                hash(b"tools"),
+                vec![],
+                1,
+            )
+            .unwrap()
+        };
+        projection::register_config_projection_control(
+            &admin,
+            &store,
+            make_control("matching-control", "dev-executor", "dev-grader"),
+        )
+        .await
+        .unwrap();
+        projection::register_config_projection_control(
+            &admin,
+            &store,
+            make_control("other-exec-control", "other-executor", "dev-grader"),
+        )
+        .await
+        .unwrap();
+        projection::register_config_projection_control(
+            &admin,
+            &store,
+            make_control("other-grader-control", "dev-executor", "other-grader"),
+        )
+        .await
+        .unwrap();
+
+        let refused_uid_runner = RegisteredDevelopmentRunner::new(
+            store.clone(),
+            executor.clone(),
+            grader.clone(),
+            "matching-control",
+            60,
+        )
+        .unwrap()
+        .with_uid_refusal(|| true);
+        let refused = refused_uid_runner
+            .job_evaluator("matching-control")
+            .await
+            .unwrap();
+        assert_eq!(refused.err(), Some("optimization_backend_unconfigured"));
+
+        let allowed_uid_runner = RegisteredDevelopmentRunner::new(
+            store.clone(),
+            executor,
+            grader,
+            "matching-control",
+            60,
+        )
+        .unwrap()
+        .with_uid_refusal(|| false);
+        let selected = allowed_uid_runner
+            .job_evaluator("matching-control")
+            .await
+            .unwrap()
+            .unwrap_or_else(|code| panic!("expected evaluator, got {code}"));
+        assert_eq!(selected.control.id, "matching-control");
+
+        for bad_id in ["other-exec-control", "other-grader-control"] {
+            let err = match allowed_uid_runner.job_evaluator(bad_id).await {
+                Err(err) => err,
+                Ok(_) => panic!("expected runtime-differs conflict for {bad_id}"),
+            };
+            assert!(
+                matches!(err, Error::Conflict(ref message) if message == RUNTIME_DIFFERS),
+                "{bad_id}: {err:?}"
+            );
+        }
+        store.close().await;
     }
 }
