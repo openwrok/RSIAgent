@@ -1078,9 +1078,18 @@ async fn inspect(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let caller = state.auth.authenticate(&headers)?;
+    let caller_identity = state.auth.authenticate_identity(&headers)?;
+    let caller = caller_identity.context()?;
     let request: Inspect = strict_typed(&body, "invalid_inspect_payload")?;
-    Ok(Json(state.service.inspect(&caller, request).await?))
+    let host_class = (caller.role() == Role::Host)
+        .then(|| caller_identity.host_class())
+        .flatten();
+    Ok(Json(
+        state
+            .service
+            .inspect_with_host_class(&caller, request, host_class)
+            .await?,
+    ))
 }
 
 async fn review(
