@@ -423,13 +423,12 @@ fn assert_values_match(
 
 struct RealServe {
     base_url: String,
-    _child: tokio::process::Child,
-    _dir: tempfile::TempDir,
+    child: tokio::process::Child,
+    dir: tempfile::TempDir,
 }
 
 impl RealServe {
     async fn spawn(with_tokens: bool) -> Self {
-        let bin = resolve_rsia_binary();
         let dir = {
             let mut builder = tempfile::Builder::new();
             #[cfg(unix)]
@@ -439,6 +438,11 @@ impl RealServe {
             }
             builder.tempdir().expect("create private temp dir")
         };
+        Self::spawn_in_dir(dir, with_tokens).await
+    }
+
+    async fn spawn_in_dir(dir: tempfile::TempDir, with_tokens: bool) -> Self {
+        let bin = resolve_rsia_binary();
         let db = dir.path().join("rsia.sqlite3");
 
         let mut cmd = Command::new(&bin);
@@ -495,10 +499,56 @@ impl RealServe {
 
         Self {
             base_url: format!("http://{addr}"),
-            _child: child,
-            _dir: dir,
+            child,
+            dir,
         }
     }
+
+    async fn stop_into_dir(mut self) -> tempfile::TempDir {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.dir
+    }
+}
+
+fn seed_real_runs(db_path: &std::path::Path, count: u64) {
+    let script = r#"
+import json, sqlite3, sys
+db_path, namespace, actor, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+con = sqlite3.connect(db_path)
+rows = []
+for i in range(count):
+    run_id = f"seed-cap-run-{i:05d}"
+    body = json.dumps({
+        "id": run_id,
+        "owner": actor,
+        "goal": "seeded capacity run",
+        "snapshot_id": f"run-snapshot-v3-{run_id}",
+        "improver_version": "unavailable",
+        "capabilities": [],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": 1,
+    }, separators=(",", ":"))
+    rows.append((namespace, "artifact", run_id, actor, body, 1))
+with con:
+    con.executemany(
+        "INSERT INTO objects(namespace, kind, id, owner, body, revision) VALUES(?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+con.close()
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-B", "-c", script])
+        .arg(db_path)
+        .args([NAMESPACE, AGENT_ACTOR, &count.to_string()])
+        .output()
+        .expect("seed real rsia sqlite3 runs");
+    assert!(
+        output.status.success(),
+        "seed_real_runs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[derive(Debug)]
@@ -6348,7 +6398,7 @@ async fn feedback_and_prepare_can_share_same_request_key_on_both_servers() {
 #[tokio::test]
 async fn capacity_bounds_runs_and_skills_match_real_serve() {
     assert_eq!(MAX_PREPARE, 5);
-    assert_eq!(MAX_RUNS, 1_000);
+    assert_eq!(MAX_RUNS, 10_000);
     assert_eq!(MAX_SKILLS, 1_000);
     assert_eq!(CapacityItem::InflightPrepare.label(), "inflight_prepare");
     assert_eq!(CapacityItem::Run.label(), "runs");
@@ -6358,7 +6408,10 @@ async fn capacity_bounds_runs_and_skills_match_real_serve() {
     let schemas = SchemaStore::load_default();
     let errors = ErrorCodeRegistry::load_default();
 
-    // 1. Run capacity (MAX_RUNS = 1,000): 1..=1,000 pass, replay at full passes, 1,001 -> 409 runs.
+    // 1. Run capacity (MAX_RUNS = 10,000): pre-seed to MAX_RUNS - 1 (1 live
+    //    prepare + 9,998 seeded runs), verify run 10,000 passes, replays at
+    //    full pass, and run 10,001 -> 409 conflict with exact runs details
+    //    (plan2:AM-50, plan2:A1-13).
     let mock_runs = RunningMock::spawn(MockConfig::single_identity_parity(
         NAMESPACE,
         AGENT_ACTOR,
@@ -6369,80 +6422,111 @@ async fn capacity_bounds_runs_and_skills_match_real_serve() {
         EVALUATOR_TOKEN,
     ))
     .await;
-    let real_runs = RealServe::spawn(true).await;
+    let real_init = RealServe::spawn(true).await;
 
-    for i in 0..MAX_RUNS {
-        let body = json!({
-            "request_key": format!("cap-run-{i}"),
-            "goal": "capacity run fill",
-            "capabilities": []
-        })
-        .to_string();
-        let m = send_raw(
-            &client,
-            &mock_runs.base_url,
-            Method::POST,
-            "/v1/tools/prepare",
-            Some(AGENT_TOKEN),
-            &[],
-            Some(&body),
-        )
-        .await;
-        let r = send_raw(
-            &client,
-            &real_runs.base_url,
-            Method::POST,
-            "/v1/tools/prepare",
-            Some(AGENT_TOKEN),
-            &[],
-            Some(&body),
-        )
-        .await;
-        assert_eq!(
-            m.status,
-            200,
-            "mock run #{i} failed: {}",
-            String::from_utf8_lossy(&m.bytes)
-        );
-        assert_eq!(
-            r.status,
-            200,
-            "real run #{i} failed: {}",
-            String::from_utf8_lossy(&r.bytes)
-        );
-    }
-
-    // Zero-delta replay of an existing key remains 200 at full run capacity on both servers.
-    let replay_run = json!({
+    let first_body = json!({
         "request_key": "cap-run-0",
         "goal": "capacity run fill",
         "capabilities": []
     })
     .to_string();
-    let m_rep = send_raw(
+    let m0 = send_raw(
         &client,
         &mock_runs.base_url,
         Method::POST,
         "/v1/tools/prepare",
         Some(AGENT_TOKEN),
         &[],
-        Some(&replay_run),
+        Some(&first_body),
     )
     .await;
-    let r_rep = send_raw(
+    let r0 = send_raw(
+        &client,
+        &real_init.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&first_body),
+    )
+    .await;
+    assert_eq!(m0.status, 200);
+    assert_eq!(r0.status, 200);
+
+    let seeded_count = MAX_RUNS - 2;
+    let real_dir = real_init.stop_into_dir().await;
+    seed_real_runs(&real_dir.path().join("rsia.sqlite3"), seeded_count);
+    let real_runs = RealServe::spawn_in_dir(real_dir, true).await;
+    mock_runs.seed_runs(AGENT_ACTOR, seeded_count as usize);
+
+    // 10,000th distinct run (one below the bound -> exact bound) succeeds on both servers.
+    let last_body = json!({
+        "request_key": format!("cap-run-{}", MAX_RUNS - 1),
+        "goal": "capacity run last admitted",
+        "capabilities": []
+    })
+    .to_string();
+    let m_last = send_raw(
+        &client,
+        &mock_runs.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&last_body),
+    )
+    .await;
+    let r_last = send_raw(
         &client,
         &real_runs.base_url,
         Method::POST,
         "/v1/tools/prepare",
         Some(AGENT_TOKEN),
         &[],
-        Some(&replay_run),
+        Some(&last_body),
     )
     .await;
-    assert_eq!(m_rep.status, 200);
-    assert_eq!(r_rep.status, 200);
+    assert_eq!(
+        m_last.status,
+        200,
+        "mock final run failed: {}",
+        String::from_utf8_lossy(&m_last.bytes)
+    );
+    assert_eq!(
+        r_last.status,
+        200,
+        "real final run failed: {}",
+        String::from_utf8_lossy(&r_last.bytes)
+    );
 
-    // 1,001st distinct prepare must fail with 409 conflict + exact runs details on both servers.
+    // Zero-delta replay of earlier and final keys remains 200 at full run capacity on both servers.
+    for replay_body in [&first_body, &last_body] {
+        let m_rep = send_raw(
+            &client,
+            &mock_runs.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(replay_body),
+        )
+        .await;
+        let r_rep = send_raw(
+            &client,
+            &real_runs.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(replay_body),
+        )
+        .await;
+        assert_eq!(m_rep.status, 200);
+        assert_eq!(r_rep.status, 200);
+    }
+
+    // 10,001st distinct prepare must fail with 409 conflict + exact runs details on both servers,
+    // and repeating it proves no idempotency record was written.
     let over_run_spec = CaseSpec {
         name: "prepare_reject_runs_capacity",
         method: Method::POST,
@@ -6461,23 +6545,25 @@ async fn capacity_bounds_runs_and_skills_match_real_serve() {
         expected_error_code: Some("conflict"),
         response_schema: None,
     };
-    let m_over = send_case(&client, &mock_runs.base_url, &over_run_spec).await;
-    let r_over = send_case(&client, &real_runs.base_url, &over_run_spec).await;
-    assert_case_matches(&over_run_spec, &m_over, &r_over, &schemas, &errors);
-    assert_eq!(
-        m_over.body,
-        json!({
-            "error": {
-                "code": "conflict",
-                "details": {
-                    "item": "runs",
-                    "used": MAX_RUNS,
-                    "limit": MAX_RUNS,
-                    "delta": 1
+    for _ in 0..2 {
+        let m_over = send_case(&client, &mock_runs.base_url, &over_run_spec).await;
+        let r_over = send_case(&client, &real_runs.base_url, &over_run_spec).await;
+        assert_case_matches(&over_run_spec, &m_over, &r_over, &schemas, &errors);
+        assert_eq!(
+            m_over.body,
+            json!({
+                "error": {
+                    "code": "conflict",
+                    "details": {
+                        "item": "runs",
+                        "used": MAX_RUNS,
+                        "limit": MAX_RUNS,
+                        "delta": 1
+                    }
                 }
-            }
-        })
-    );
+            })
+        );
+    }
     drop(real_runs);
     drop(mock_runs);
 
