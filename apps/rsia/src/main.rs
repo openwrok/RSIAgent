@@ -408,6 +408,7 @@ async fn async_main() -> Result<()> {
                         &delivery_configs,
                     )
                     .await?;
+                management.set_live_delivery_digests(delivery_sync.current_digests.clone());
                 let delivery_mismatches =
                     evo_engine::delivery_surface::compute_delivery_mismatches(
                         &admin,

@@ -1329,7 +1329,7 @@ async fn management(
     if operation == "host_surface.register" {
         if let Some(table) = &app.prepare_configs {
             let pairs = state.auth.agent_host_ingress_pairs();
-            let _ = table
+            if let Ok(sync) = table
                 .refresh_and_sync_delivery_surfaces(
                     &caller,
                     state.service.store(),
@@ -1337,7 +1337,12 @@ async fn management(
                     &pairs,
                     &app.health,
                 )
-                .await;
+                .await
+            {
+                state
+                    .management
+                    .set_live_delivery_digests(sync.current_digests);
+            }
         } else if let Ok(sync) = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
             &caller,
             state.service.store(),
@@ -1352,6 +1357,9 @@ async fn management(
             .await
         {
             app.health.set_delivery_mismatches(mismatches);
+            state
+                .management
+                .set_live_delivery_digests(sync.current_digests);
         }
     }
     Ok(response)
