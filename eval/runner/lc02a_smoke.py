@@ -1845,6 +1845,18 @@ if not is_stub:
             pass
     finally:
         s_direct.close()
+    ppid = os.getppid()
+    try:
+        with open(f"/proc/{ppid}/mem", "rb") as _fh_mem:
+            _fh_mem.read(1)
+        raise AssertionError("agent opened parent /proc/<ppid>/mem")
+    except PermissionError:
+        pass
+    try:
+        os.listdir(f"/proc/{ppid}/fd")
+        raise AssertionError("agent listed parent /proc/<ppid>/fd")
+    except PermissionError:
+        pass
 
 proxy_url = os.environ["HTTP_PROXY"]
 parsed = urllib.parse.urlsplit(proxy_url)
@@ -1917,6 +1929,18 @@ def _hidden_bwrap_grader_test_source(
         "            pass\n"
         "    finally:\n"
         "        sock.close()\n"
+        "    ppid = os.getppid()\n"
+        "    try:\n"
+        "        with open(f'/proc/{ppid}/mem', 'rb') as _fh_mem:\n"
+        "            _fh_mem.read(1)\n"
+        "        raise AssertionError('grader opened parent /proc/<ppid>/mem')\n"
+        "    except PermissionError:\n"
+        "        pass\n"
+        "    try:\n"
+        "        os.listdir(f'/proc/{ppid}/fd')\n"
+        "        raise AssertionError('grader listed parent /proc/<ppid>/fd')\n"
+        "    except PermissionError:\n"
+        "        pass\n"
         "spec = importlib.util.spec_from_file_location('rsia_app', Path('app.py').resolve())\n"
         "assert spec is not None and spec.loader is not None\n"
         "mod = importlib.util.module_from_spec(spec)\n"

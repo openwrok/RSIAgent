@@ -282,6 +282,18 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 for c in grader_calls
             )
         )
+        # Live-kernel probes inside BOTH bridged agent and no-bridge grader sandboxes must
+        # assert parent /proc/<ppid>/mem and /proc/<ppid>/fd refusal (PR_SET_DUMPABLE=0).
+        grader_probe_src = self.smoke._hidden_bwrap_grader_test_source(
+            expected_step=1,
+            upstream_port=18080,
+            host_secret=Path("/tmp/fake.key"),
+            outcomes_path=Path("/tmp/outcomes.jsonl"),
+        )
+        for src in (grader_probe_src, self.smoke._LIVE_BWRAP_AGENT_SCRIPT):
+            self.assertIn("/proc/{ppid}/mem", src)
+            self.assertIn("/proc/{ppid}/fd", src)
+            self.assertIn("except PermissionError:", src)
 
 
 if __name__ == "__main__":

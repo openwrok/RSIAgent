@@ -6,7 +6,8 @@ under a real unprivileged /usr/bin/bwrap sandbox with zero paid calls and zero t
     no direct upstream access; model calls go exclusively over /run/rsia-sock/proxy.sock ->
     MeteringProxyServer -> GuardedDispatchGate -> HardStopDispatchLedger -> loopback fixture).
   - Hidden-test grading executes inside a separate no-bridge bwrap sandbox (zero network,
-    no HTTP_PROXY, no /run/rsia-sock, no host secrets, no outcomes.jsonl).
+    no HTTP_PROXY, no /run/rsia-sock, no host secrets, no outcomes.jsonl, and parent
+    /proc/<ppid>/mem and /proc/<ppid>/fd refused via PR_SET_DUMPABLE=0).
   - Manifest per-attempt spend reconciles 1:1 against dispatches.jsonl.
 """
 from __future__ import annotations
