@@ -180,6 +180,12 @@ WORKFLOW = (
     "            test_unconfirmed_cleanup_raises_bwrap_cleanup_error_and_cleans_bridge_sockets; do\n"
     "            test \"$(grep -c -E \"^${name} \\(eval\\.tests\\.test_bwrap_isolation_linux\\.LiveBwrapIsolationRunnerTests\\.${name}\\) \\.\\.\\. ok$\" \"$RUNNER_TEMP/sandbox-runner.txt\")\" = 1\n"
     "          done\n"
+    "      - name: Grader bwrap isolation verified inside the sandbox\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_grader_bwrap_linux 2>&1 | tee \"$RUNNER_TEMP/sandbox-grader.txt\"\n"
+    "          grep -q '^Ran 1 test in ' \"$RUNNER_TEMP/sandbox-grader.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox-grader.txt\")\" = OK\n"
+    "          test \"$(grep -c -E '^test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans \\(eval\\.tests\\.test_grader_bwrap_linux\\.LiveGraderBwrapIsolationTests\\.test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-grader.txt\")\" = 1\n"
     # Every pull request runs zsh on Linux; the macOS job only runs when started by hand.
     "  zsh-round-trip:\n"
     "    runs-on: ubuntu-24.04\n"
