@@ -106,7 +106,8 @@ test('the nine views render against the stand-in', async (t) => {
     const items = RESPONSES[entry.view].items.length;
     assert.equal(hub.$('items').children.length, items, entry.view);
     assert.equal(hub.$('status').textContent, items ? `${items} shown` : 'Nothing to show', entry.view);
-    assert.equal(hub.$('note').textContent !== '', Boolean(entry.unfixed));
+    assert.equal(entry.unfixed, undefined, entry.view);
+    assert.equal(hub.$('note').textContent, '', entry.view);
   }
 });
 
