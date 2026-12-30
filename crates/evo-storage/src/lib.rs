@@ -3874,6 +3874,13 @@ pub async fn insert_level0_revoke_watermark(
     Ok(res.rows_affected() == 1)
 }
 
+fn autocommit_probe_refusal<T>(rollback: std::result::Result<T, sqlx::Error>) -> Result<()> {
+    rollback.map_err(internal)?;
+    Err(Error::Conflict(
+        "level-0 revoke watermark write requires an active write transaction".into(),
+    ))
+}
+
 /// Ensure `namespace` has a `revoke_watermark` row before a real write in the
 /// same write transaction (`plan2:D-119`, `plan2:A1-21`).
 ///
@@ -3888,13 +3895,6 @@ pub async fn insert_level0_revoke_watermark(
 /// - If absent while `namespace` already has state in any of those three
 ///   tables: refuses with `Error::Conflict("missing source revoke watermark")`
 ///   without inserting a row.
-fn autocommit_probe_refusal<T>(rollback: std::result::Result<T, sqlx::Error>) -> Result<()> {
-    rollback.map_err(internal)?;
-    Err(Error::Conflict(
-        "level-0 revoke watermark write requires an active write transaction".into(),
-    ))
-}
-
 pub async fn ensure_level0_revoke_watermark_for_write(
     conn: &mut sqlx::SqliteConnection,
     namespace: &str,
