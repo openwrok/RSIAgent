@@ -1,7 +1,7 @@
 //! Phase-one forward-compatibility tests for releases, management jobs, v1
 //! service runs, content authority witnesses, and authority-window / activation
 //! / rollback refusals across build upgrades (plan2:MT-22, plan2:D-81,
-//! plan2:D-124, plan2:FC-02).
+//! plan2:D-124).
 //!
 //! Covers the v1 subset of plan2:MT-22 without requiring root:
 //! - (1) Byte-exact re-serialization of phase-1 `PersistentRelease`,
@@ -600,7 +600,7 @@ async fn mt22_v1_wire_reserialization_releases_jobs_and_v1_runs_byte_exact() {
     assert_eq!(
         serde_json::to_vec(&parsed_run).unwrap(),
         raw_run,
-        "v1 Run must re-serialize byte-for-byte identically (plan2:FC-02)"
+        "v1 Run must re-serialize byte-for-byte identically (plan2:MT-22)"
     );
 
     // 2. Every stored release, job, and v1 run in SQLite `objects` re-serializes
@@ -629,7 +629,7 @@ async fn mt22_v1_wire_reserialization_releases_jobs_and_v1_runs_byte_exact() {
 
     // 3. Produce a live single-identity v1 service run via HostService::prepare_complete
     //    and confirm its persisted SQLite body has the exact 9 v1 keys and
-    //    byte-exact re-serialization (plan2:FC-02).
+    //    byte-exact re-serialization (plan2:MT-22).
     let store = Store::open(&fx.db_path).await.unwrap();
     let svc = HostService::new(store.clone(), ctx(Role::Host, HOST)).unwrap();
     let mut baseline_cfg = fx.prepare_config.clone();
@@ -996,6 +996,15 @@ async fn mt22_3b_new_host_registration_refuses_activate_and_rollback_zero_writes
         "authority drain failed: {}",
         String::from_utf8_lossy(&auth_out.stderr)
     );
+    let auth_summary: Value = serde_json::from_slice(&auth_out.stdout).unwrap();
+    assert_eq!(
+        auth_summary["completed"], 0,
+        "new-build authority must complete 0 commands on prior-registration releases"
+    );
+    assert_eq!(
+        auth_summary["refused"], 2,
+        "new-build authority must refuse both Activate and Rollback connections"
+    );
 
     assert_eq!(
         sqlite_persistent_snapshot(&fx.db_path),
@@ -1107,6 +1116,12 @@ async fn mt22_external_v101_fixture_check_or_generator_pin_verified() {
     std::fs::create_dir_all(&work_dir).unwrap();
     let work_db = work_dir.join("rsia.sqlite3");
     std::fs::copy(&src_db, &work_db).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = src_dir.join(format!("rsia.sqlite3{suffix}"));
+        if sidecar.is_file() {
+            std::fs::copy(&sidecar, work_dir.join(format!("rsia.sqlite3{suffix}"))).unwrap();
+        }
+    }
 
     // (1) Every release, job, and v1 run in the real tagged-kernel fixture
     //     re-serializes byte-for-byte identically.
@@ -1133,13 +1148,21 @@ async fn mt22_external_v101_fixture_check_or_generator_pin_verified() {
             "v1.0.1 fixture job {id} drifted on re-serialization"
         );
     }
-    for (id, stored) in sqlite_raw_object_bodies(&work_db, "run") {
-        if let Ok(run) = serde_json::from_slice::<Run>(&stored) {
-            assert_eq!(
-                serde_json::to_vec(&run).unwrap(),
-                stored,
-                "v1.0.1 fixture run {id} drifted on re-serialization"
-            );
+    for kind in ["run", "artifact"] {
+        for (id, stored) in sqlite_raw_object_bodies(&work_db, kind) {
+            let Ok(val) = serde_json::from_slice::<Value>(&stored) else {
+                continue;
+            };
+            if kind == "artifact" && val.get("schema_version").is_some() {
+                continue;
+            }
+            if let Ok(run) = serde_json::from_slice::<Run>(&stored) {
+                assert_eq!(
+                    serde_json::to_vec(&run).unwrap(),
+                    stored,
+                    "v1.0.1 fixture {kind} run {id} drifted on re-serialization"
+                );
+            }
         }
     }
 
