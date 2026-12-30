@@ -62,6 +62,7 @@ PYTHON_PATHS = (
     'scripts/check_record_formats.py',
     'scripts/check_rustsec_gate.py',
     'scripts/check_support_scope.py',
+    'scripts/check_target_decoupling.py',
     'scripts/estimate_sample_size.py',
     'scripts/gen_anchor_index.py',
     'scripts/gen_ledger.py',
@@ -91,6 +92,7 @@ PYTHON_PATHS = (
     'scripts/test_check_record_formats.py',
     'scripts/test_check_rustsec_gate.py',
     'scripts/test_check_support_scope.py',
+    'scripts/test_check_target_decoupling.py',
     'scripts/test_conformance_vectors.py',
     'scripts/test_credential_scan.py',
     'scripts/test_error_codes.py',
@@ -128,7 +130,28 @@ CI_PATHS = (
 NODE_SOURCES = tuple(path for path in FRONTEND_PATHS if path.endswith(".mjs"))
 HUB_TESTS = tuple(path for path in FRONTEND_PATHS if path.startswith("frontend/hub/tests/") and path.endswith(".test.mjs"))
 WORKFLOW = (
-    "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
+    "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
+    # Only bwrap may create user namespaces; the runner's own restriction stays on.
+    "  sandbox-bwrap:\n"
+    "    runs-on: ubuntu-24.04\n"
+    "    timeout-minutes: 10\n"
+    "    steps:\n"
+    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
+    "      - name: bubblewrap from the Ubuntu archive, allowed to create user namespaces\n"
+    "        run: |\n"
+    "          sudo apt-get -o Acquire::Retries=3 update\n"
+    "          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap\n"
+    "          dpkg-query -W bubblewrap\n"
+    "          sha256sum /usr/bin/bwrap\n"
+    "          printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap\n"
+    "          sudo apparmor_parser -r /etc/apparmor.d/bwrap\n"
+    "          test \"$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)\" = 1\n"
+    "          /usr/bin/unshare --user --map-root-user /usr/bin/true 2>&1 | grep -F 'write failed /proc/self/uid_map: Operation not permitted'\n"
+    "      - name: Isolation tried from inside the sandbox\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap 2>&1 | tee \"$RUNNER_TEMP/sandbox.txt\"\n"
+    "          grep -q '^Ran 12 tests in ' \"$RUNNER_TEMP/sandbox.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox.txt\")\" = OK\n"
     # Every pull request runs zsh on Linux; the macOS job only runs when started by hand.
     "  zsh-round-trip:\n"
     "    runs-on: ubuntu-24.04\n"
@@ -284,6 +307,13 @@ def declaration():
         "entrypoint": ["python3", "-B", "scripts/non_rust_delivery.py"],
         "node_version": NODE_VERSION,
         "python_version": "3.12",
+        "sandbox_job": {
+            "job": "sandbox-bwrap",
+            "runs_on": "ubuntu-24.04",
+            "bwrap_source": "Ubuntu archive package bubblewrap, apt-get; an AppArmor profile lets only /usr/bin/bwrap create user namespaces",
+            "command": ["/usr/bin/python3", "-B", "-m", "unittest", "-v", "eval.tests.test_sandbox_bwrap"],
+            "evidence": "that job's own log; not part of the frontend receipt",
+        },
         "zsh_job": {
             "job": "zsh-round-trip",
             "runs_on": "ubuntu-24.04",

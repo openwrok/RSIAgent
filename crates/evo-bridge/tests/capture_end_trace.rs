@@ -1628,3 +1628,574 @@ async fn capture_end_resilience_503_400_413_403_409_no_run_id_and_legacy_sweep()
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn capture_state_malformed_unknown_field_symlink_and_invalid_session_id_handled_safely() {
+    use evo_bridge::scope::{ScopeId, SessionId};
+
+    // 1. `session_id` must pass existing validation before entering `<session_id>.capture.json`.
+    for bad_sid in [
+        "",
+        "../escape",
+        "80e1389982d550e59904e270c13f226",   // 31 chars
+        "80e1389982d550e59904e270c13f226ee", // 33 chars
+        "80E1389982D550E59904E270C13F226E",  // uppercase
+        "80e1389982d550e59904e270c13f226g",  // non-hex
+    ] {
+        assert!(
+            SessionId::parse(bad_sid).is_err(),
+            "invalid session_id {bad_sid:?} must be rejected before filename construction"
+        );
+    }
+
+    let dir = TempDir::new().unwrap();
+    let state_root = dir.path().join("state");
+    fs::create_dir_all(&state_root).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let runtime = CaptureRuntimeConfig::default();
+
+    let base_opts = |phase: CapturePhase, print_request: bool| CaptureCliOptions {
+        tool: Tool::ClaudeCode,
+        phase: Some(phase),
+        endpoint: None,
+        host_token_file: None,
+        state_dir: state_root.clone(),
+        bank_id: Some("bank_cap".into()),
+        scope: Some(ScopeId::parse_user_provided("proj:capture-state-guard").unwrap()),
+        no_diff: true,
+        no_trace: true,
+        print_request,
+    };
+
+    let cases: [(&str, &str); 4] = [
+        ("sess-malformed-json", "{not valid json"),
+        (
+            "sess-unknown-field",
+            r#"{"schema":"rsia.hook_capture_state.v1","next_batch":9,"ended":true,"worktree_root":null,"checkpoint_state_dir":null,"pre_tree_sha":null,"post_tree_sha":null,"post_worktree_state_sha256":null,"post_gap_reasons":[],"scope_id":null,"unexpected_extra":1}"#,
+        ),
+        (
+            "sess-wrong-schema",
+            r#"{"schema":"rsia.wrong_schema.v9","next_batch":7,"ended":true,"worktree_root":null,"checkpoint_state_dir":null,"pre_tree_sha":null,"post_tree_sha":null,"post_worktree_state_sha256":null,"post_gap_reasons":[],"scope_id":null}"#,
+        ),
+        (
+            "sess-zero-batch",
+            r#"{"schema":"rsia.hook_capture_state.v1","next_batch":0,"ended":false,"worktree_root":null,"checkpoint_state_dir":null,"pre_tree_sha":null,"post_tree_sha":null,"post_worktree_state_sha256":null,"post_gap_reasons":[],"scope_id":null}"#,
+        ),
+    ];
+
+    for (host_sid, corrupt_state_json) in cases {
+        let sid = derive_session_id(Tool::ClaudeCode, host_sid).unwrap();
+        let paths = StatePaths::new(&state_root, Tool::ClaudeCode, &sid);
+        fs::create_dir_all(&paths.tool_dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&paths.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        write_recall_state(&paths.recall_all, "run_corrupt_state");
+
+        // Record one event first while state is absent, then corrupt `<sid>.capture.json`.
+        let ev = json!({
+            "session_id": host_sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "call_1",
+            "tool_input": {"command": "echo ok"},
+            "tool_response": {"stdout": "ok", "stderr": "", "exit_code": 0}
+        });
+        let res_ev = run_capture(
+            &base_opts(CapturePhase::Event, false),
+            ev.to_string().as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        assert_eq!(res_ev.exit_code, 0);
+        assert!(
+            res_ev.stderr_lines.is_empty(),
+            "absent capture.json must not emit a diagnostic; got {:?}",
+            res_ev.stderr_lines
+        );
+
+        fs::write(paths.capture_state(), corrupt_state_json).unwrap();
+
+        // `End --print-request` reads `<sid>.capture.json`: must treat corrupt file as fresh
+        // state (`next_batch = 1`), emit `"capture_state_invalid_ignored"`, and exit 0.
+        let end_in = json!({
+            "session_id": host_sid,
+            "hook_event_name": "SessionEnd",
+            "cwd": dir.path().to_str().unwrap()
+        });
+        let res_end = run_capture(
+            &base_opts(CapturePhase::End, true),
+            end_in.to_string().as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        assert_eq!(
+            res_end.exit_code, 0,
+            "corrupt capture state ({host_sid}) must never cause non-zero hook exit"
+        );
+        assert!(
+            res_end
+                .stderr_lines
+                .iter()
+                .any(|l| l == "capture_state_invalid_ignored"),
+            "corrupt capture state ({host_sid}) must emit capture_state_invalid_ignored; got {:?}",
+            res_end.stderr_lines
+        );
+        let printed: Value = serde_json::from_str(&res_end.stdout).unwrap();
+        assert_eq!(
+            printed["ingest_id"],
+            derive_ingest_id(sid.as_str(), 1),
+            "corrupt capture state ({host_sid}) must fall back to next_batch=1"
+        );
+    }
+
+    // 2. Symlink at `<sid>.capture.json` must NOT be followed; treated as no state + diagnostic + exit 0.
+    #[cfg(unix)]
+    {
+        let host_sid = "sess-symlink-state";
+        let sid = derive_session_id(Tool::ClaudeCode, host_sid).unwrap();
+        let paths = StatePaths::new(&state_root, Tool::ClaudeCode, &sid);
+        write_recall_state(&paths.recall_all, "run_symlink_state");
+        let ev = json!({
+            "session_id": host_sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "call_sym",
+            "tool_input": {"command": "echo sym"},
+            "tool_response": {"stdout": "sym", "stderr": "", "exit_code": 0}
+        });
+        let res_ev = run_capture(
+            &base_opts(CapturePhase::Event, false),
+            ev.to_string().as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        assert_eq!(res_ev.exit_code, 0);
+
+        let target = dir.path().join("outside-valid-state.json");
+        fs::write(
+            &target,
+            r#"{"schema":"rsia.hook_capture_state.v1","next_batch":11,"ended":false,"worktree_root":null,"checkpoint_state_dir":null,"pre_tree_sha":null,"post_tree_sha":null,"post_worktree_state_sha256":null,"post_gap_reasons":[],"scope_id":null}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, paths.capture_state()).unwrap();
+
+        let end_in = json!({
+            "session_id": host_sid,
+            "hook_event_name": "SessionEnd",
+            "cwd": dir.path().to_str().unwrap()
+        });
+        let res_end = run_capture(
+            &base_opts(CapturePhase::End, true),
+            end_in.to_string().as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        assert_eq!(res_end.exit_code, 0);
+        assert!(
+            res_end
+                .stderr_lines
+                .iter()
+                .any(|l| l == "capture_state_invalid_ignored"),
+            "symlink capture state must emit capture_state_invalid_ignored; got {:?}",
+            res_end.stderr_lines
+        );
+        let printed: Value = serde_json::from_str(&res_end.stdout).unwrap();
+        assert_eq!(
+            printed["ingest_id"],
+            derive_ingest_id(sid.as_str(), 1),
+            "symlink capture state must NOT load next_batch=11 from target"
+        );
+    }
+
+    // 3. Pending files with invalid session_id (uppercase hex / wrong length) must be ignored
+    //    before constructing `<session_id>.capture.json` (0 network requests on End).
+    {
+        let tool_dir = state_root.join("claude-code");
+        fs::write(
+            tool_dir.join("80E1389982D550E59904E270C13F226E.1.pending.json"),
+            br#"{"run_id":"run_bad_sid"}"#,
+        )
+        .unwrap();
+        let tok_path = dir.path().join("host-invalid-sid.tok");
+        write_mode_0600(&tok_path, b"tok_invalid_sid_test_0123456789abcdef");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().fallback(move || {
+            let hits_c = Arc::clone(&hits_c);
+            async move {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let end_opts = CaptureCliOptions {
+            tool: Tool::ClaudeCode,
+            phase: Some(CapturePhase::End),
+            endpoint: Some(format!("http://{addr}")),
+            host_token_file: Some(tok_path),
+            state_dir: state_root.clone(),
+            bank_id: Some("bank_cap".into()),
+            scope: Some(ScopeId::parse_user_provided("proj:capture-state-guard").unwrap()),
+            no_diff: true,
+            no_trace: true,
+            print_request: false,
+        };
+        let end_in = json!({
+            "session_id": "sess-empty-with-bad-pending",
+            "hook_event_name": "SessionEnd",
+            "cwd": dir.path().to_str().unwrap()
+        });
+        let res = run_capture(
+            &end_opts,
+            end_in.to_string().as_bytes(),
+            &tripwire,
+            &runtime,
+        )
+        .await;
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "invalid session_id pending file must be ignored with 0 network requests"
+        );
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn generic_capture_emits_single_line_json_with_canonical_five_statuses() {
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::StatusCode,
+        routing::{get, post},
+    };
+
+    #[derive(Clone)]
+    struct MockGenState {
+        ingest_status: Arc<Mutex<&'static str>>,
+    }
+
+    async fn health() -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "caller": {
+                    "actor": "host:generic",
+                    "role": "host",
+                    "host_class": "generic",
+                    "ingress": "host_http"
+                },
+                "memory_banks": [{
+                    "bank_id": "bank_gen",
+                    "bank_epoch_id": "epoch_gen",
+                    "state": "active"
+                }]
+            })),
+        )
+    }
+
+    async fn ingest(State(st): State<MockGenState>) -> (StatusCode, Json<Value>) {
+        let s = *st.ingest_status.lock().unwrap();
+        if s == "committed" {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ingest_id": "ing_gen",
+                    "status": "committed",
+                    "records": [{
+                        "record_id": "rec_gen_1",
+                        "state": "active",
+                        "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }]
+                })),
+            )
+        } else {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ingest_id": "ing_gen",
+                    "status": "no_candidates",
+                    "records": []
+                })),
+            )
+        }
+    }
+
+    async fn promote() -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "promotion_id": "prom_gen_1",
+                "status": "promoted",
+                "promoted_count": 1,
+                "skipped": []
+            })),
+        )
+    }
+
+    let ingest_status = Arc::new(Mutex::new("committed"));
+    let app = Router::new()
+        .route("/v2/health", get(health))
+        .route("/v1/host/memory/ingest_trace", post(ingest))
+        .route("/v1/host/memory/promote_scope", post(promote))
+        .with_state(MockGenState {
+            ingest_status: Arc::clone(&ingest_status),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let dir = TempDir::new().unwrap();
+    let state_root = dir.path().join("state");
+    fs::create_dir_all(&state_root).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let tok_path = dir.path().join("host.tok");
+    fs::write(&tok_path, "gen-host-token-secret-1234567890").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let runtime = CaptureRuntimeConfig::default();
+    let cwd = dir.path().to_str().unwrap();
+
+    let make_opts = |ep: String| CaptureCliOptions {
+        tool: Tool::Generic,
+        phase: None,
+        endpoint: Some(ep),
+        host_token_file: Some(tok_path.clone()),
+        state_dir: state_root.clone(),
+        bank_id: Some("bank_gen".into()),
+        scope: Some(
+            evo_bridge::scope::ScopeId::parse_user_provided("proj:generic-five-status").unwrap(),
+        ),
+        no_diff: true,
+        no_trace: true,
+        print_request: false,
+    };
+
+    let parse_single_generic_stderr = |res: &evo_bridge::capture::CaptureRunResult| -> Value {
+        assert_eq!(
+            res.stderr_lines.len(),
+            1,
+            "generic capture must emit exactly one JSON line on stderr; got {:?}",
+            res.stderr_lines
+        );
+        serde_json::from_str(&res.stderr_lines[0]).unwrap_or_else(|e| {
+            panic!(
+                "stderr line must be valid JSON ({:?}): {e}",
+                res.stderr_lines[0]
+            )
+        })
+    };
+
+    let opts = make_opts(format!("http://{addr}"));
+
+    // 1. session_start -> "buffered"
+    let r_start = run_capture(
+        &opts,
+        json!({"schema":"rsia.hook_event.v1","session_id":"gen-s1","event":"session_start","cwd":cwd})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r_start.exit_code, 0);
+    assert_eq!(parse_single_generic_stderr(&r_start)["status"], "buffered");
+
+    // 2. tool_result -> "buffered"
+    let r_ev = run_capture(
+        &opts,
+        json!({
+            "schema":"rsia.hook_event.v1",
+            "session_id":"gen-s1",
+            "event":"tool_result",
+            "cwd":cwd,
+            "payload":{
+                "tool_class":"exec",
+                "call_id":"c1",
+                "command":"cargo test",
+                "path":null,
+                "outcome":"ok",
+                "exit_code":0,
+                "content":"passed"
+            }
+        })
+        .to_string()
+        .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r_ev.exit_code, 0);
+    assert_eq!(parse_single_generic_stderr(&r_ev)["status"], "buffered");
+
+    // 3. assistant_turn below flush threshold -> "skipped"
+    let r_flush = run_capture(
+        &opts,
+        json!({"schema":"rsia.hook_event.v1","session_id":"gen-s1","event":"assistant_turn","cwd":cwd})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r_flush.exit_code, 0);
+    assert_eq!(parse_single_generic_stderr(&r_flush)["status"], "skipped");
+
+    // 4. pre_compact -> "buffered"
+    let r_compact = run_capture(
+        &opts,
+        json!({"schema":"rsia.hook_event.v1","session_id":"gen-s1","event":"pre_compact","cwd":cwd})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r_compact.exit_code, 0);
+    assert_eq!(
+        parse_single_generic_stderr(&r_compact)["status"],
+        "buffered"
+    );
+
+    // 5. session_end with committed ingest -> "committed"
+    let sid1 = derive_session_id(Tool::Generic, "gen-s1").unwrap();
+    write_recall_state(
+        &StatePaths::new(&state_root, Tool::Generic, &sid1).recall_all,
+        "run_gen_1",
+    );
+    let r_end1 = run_capture(
+        &opts,
+        json!({"schema":"rsia.hook_event.v1","session_id":"gen-s1","event":"session_end","cwd":cwd})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r_end1.exit_code, 0);
+    assert_eq!(parse_single_generic_stderr(&r_end1)["status"], "committed");
+
+    // 6. session_end with empty buffer -> "skipped"
+    let r_end_empty = run_capture(
+        &opts,
+        json!({"schema":"rsia.hook_event.v1","session_id":"gen-s1","event":"session_end","cwd":cwd})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r_end_empty.exit_code, 0);
+    assert_eq!(
+        parse_single_generic_stderr(&r_end_empty)["status"],
+        "skipped"
+    );
+
+    // 7. session_end with no_candidates ingest -> "no_candidates"
+    *ingest_status.lock().unwrap() = "no_candidates";
+    let sid2 = derive_session_id(Tool::Generic, "gen-s2").unwrap();
+    write_recall_state(
+        &StatePaths::new(&state_root, Tool::Generic, &sid2).recall_all,
+        "run_gen_2",
+    );
+    let _ = run_capture(
+        &opts,
+        json!({
+            "schema":"rsia.hook_event.v1",
+            "session_id":"gen-s2",
+            "event":"tool_result",
+            "cwd":cwd,
+            "payload":{
+                "tool_class":"exec",
+                "call_id":"c2",
+                "command":"echo hi",
+                "path":null,
+                "outcome":"ok",
+                "exit_code":0,
+                "content":"hi"
+            }
+        })
+        .to_string()
+        .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    let r_end2 = run_capture(
+        &opts,
+        json!({"schema":"rsia.hook_event.v1","session_id":"gen-s2","event":"session_end","cwd":cwd})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r_end2.exit_code, 0);
+    assert_eq!(
+        parse_single_generic_stderr(&r_end2)["status"],
+        "no_candidates"
+    );
+
+    // 8. session_end with missing run_id (plus corrupt capture.json) -> single-line JSON "failed"
+    let sid3 = derive_session_id(Tool::Generic, "gen-s3").unwrap();
+    let paths3 = StatePaths::new(&state_root, Tool::Generic, &sid3);
+    let _ = run_capture(
+        &opts,
+        json!({
+            "schema":"rsia.hook_event.v1",
+            "session_id":"gen-s3",
+            "event":"tool_result",
+            "cwd":cwd,
+            "payload":{
+                "tool_class":"exec",
+                "call_id":"c3",
+                "command":"echo hi",
+                "path":null,
+                "outcome":"ok",
+                "exit_code":0,
+                "content":"hi"
+            }
+        })
+        .to_string()
+        .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    fs::write(paths3.capture_state(), "{corrupt").unwrap();
+    let r_end3 = run_capture(
+        &opts,
+        json!({"schema":"rsia.hook_event.v1","session_id":"gen-s3","event":"session_end","cwd":cwd})
+            .to_string()
+            .as_bytes(),
+        &tripwire,
+        &runtime,
+    )
+    .await;
+    assert_eq!(r_end3.exit_code, 0);
+    let st3 = parse_single_generic_stderr(&r_end3);
+    assert_eq!(st3["status"], "failed");
+    assert_eq!(st3["error_class"], "run_id_unavailable");
+
+    srv.abort();
+}
