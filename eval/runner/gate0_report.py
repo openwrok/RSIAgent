@@ -114,18 +114,44 @@ def _fraction_from_payload(payload: Mapping[str, Any]) -> Fraction:
     return Fraction(str(payload["exact"]))
 
 
+def _validate_expected_runs_per_arm(expected_runs_per_arm: int) -> int:
+    if type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1:
+        raise ValueError("expected_runs_per_arm must be an integer >= 1")
+    return expected_runs_per_arm
+
+
+def _validate_planned_cluster_ids(planned_cluster_ids: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(planned_cluster_ids, (str, bytes)) or not planned_cluster_ids:
+        raise ValueError("planned_cluster_ids must be a non-empty sequence of cluster IDs")
+    out: list[str] = []
+    seen: set[str] = set()
+    for cid in planned_cluster_ids:
+        if type(cid) is not str or not cid:
+            raise ValueError(f"planned_cluster_ids contains invalid cluster_id: {cid!r}")
+        if cid in seen:
+            raise ValueError(f"planned_cluster_ids contains duplicate cluster_id: {cid!r}")
+        seen.add(cid)
+        out.append(cid)
+    return tuple(out)
+
+
+def _validate_optional_nonneg_count(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer or None, got {value!r}")
+    return value
+
+
 def _valid_clusters_in_order(
     outcomes: Sequence[Mapping[str, Any]],
     *,
     cluster_order: Sequence[str],
     treatment_arm: str,
     control_arm: str,
-    expected_runs_per_arm: int | None = None,
+    expected_runs_per_arm: int,
 ) -> list[str]:
-    if expected_runs_per_arm is not None and (
-        type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1
-    ):
-        raise ValueError("expected_runs_per_arm must be an integer >= 1")
+    _validate_expected_runs_per_arm(expected_runs_per_arm)
     by_cluster: dict[str, list[Mapping[str, Any]]] = {}
     for row in outcomes:
         by_cluster.setdefault(str(row["cluster_id"]), []).append(row)
@@ -139,10 +165,7 @@ def _valid_clusters_in_order(
             continue
         t_rows = [r for r in c_rows if r.get("arm") == treatment_arm]
         c_arm_rows = [r for r in c_rows if r.get("arm") == control_arm]
-        if expected_runs_per_arm is not None:
-            if len(t_rows) == expected_runs_per_arm and len(c_arm_rows) == expected_runs_per_arm:
-                valid_ids.append(cid)
-        elif t_rows and c_arm_rows and len(t_rows) == len(c_arm_rows):
+        if len(t_rows) == expected_runs_per_arm and len(c_arm_rows) == expected_runs_per_arm:
             valid_ids.append(cid)
     return valid_ids
 
@@ -153,13 +176,14 @@ def evaluate_interim_40(
     cluster_order: Sequence[str],
     treatment_arm: str,
     control_arm: str,
+    expected_runs_per_arm: int,
     interim_valid_clusters: int = DEFAULT_INTERIM_VALID_CLUSTERS,
-    expected_runs_per_arm: int | None = None,
     seed: int = 0,
 ) -> dict[str, Any]:
     """Evaluate the Gate 0 interim stopping check at the 40th valid cluster in execution order."""
     if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
         raise ValueError("interim_valid_clusters must be an integer >= 1")
+    _validate_expected_runs_per_arm(expected_runs_per_arm)
     valid_ids = _valid_clusters_in_order(
         outcomes,
         cluster_order=cluster_order,
@@ -287,9 +311,11 @@ def _compute_w5_gate0(
     *,
     treatment_arm: str,
     control_arm: str,
-    skill_deliveries_treat: int = 0,
-    skill_deliveries_ctrl: int = 0,
+    skill_deliveries_treat: int | None,
+    skill_deliveries_ctrl: int | None,
 ) -> dict[str, Any]:
+    _validate_optional_nonneg_count("skill_deliveries_treat", skill_deliveries_treat)
+    _validate_optional_nonneg_count("skill_deliveries_ctrl", skill_deliveries_ctrl)
     invalid_clusters = {
         str(r["cluster_id"]) for r in outcomes if bool(r.get("invalid_reason"))
     }
@@ -318,6 +344,22 @@ def _compute_w5_gate0(
         treat_rate = Fraction(delivered_treat, eligible_treat)
         treat_ok = treat_rate >= W5_MIN_DELIVERY_RATE
 
+    if skill_deliveries_treat is None or skill_deliveries_ctrl is None:
+        return {
+            "passed": False,
+            "reason": "not_measured",
+            "eligible_subtasks": eligible_treat,
+            "delivered_subtasks": delivered_treat,
+            "delivery_rate": (
+                f"{treat_rate.numerator}/{treat_rate.denominator}"
+                if treat_rate is not None
+                else None
+            ),
+            "control_memory_deliveries": ctrl_memory_deliveries,
+            "skill_deliveries_treat": skill_deliveries_treat,
+            "skill_deliveries_ctrl": skill_deliveries_ctrl,
+        }
+
     passed = (
         treat_ok
         and ctrl_memory_deliveries == 0
@@ -326,6 +368,7 @@ def _compute_w5_gate0(
     )
     return {
         "passed": passed,
+        "reason": None if passed else "delivery_check_failed",
         "eligible_subtasks": eligible_treat,
         "delivered_subtasks": delivered_treat,
         "delivery_rate": (
@@ -337,18 +380,58 @@ def _compute_w5_gate0(
     }
 
 
+def _validate_and_index_gate0_outcomes(
+    outcomes: Sequence[Mapping[str, Any]],
+    *,
+    planned_cluster_ids: tuple[str, ...],
+    treatment_arm: str,
+    control_arm: str,
+) -> tuple[dict[tuple[str, str], list[Mapping[str, Any]]], bool]:
+    planned_set = set(planned_cluster_ids)
+    allowed_arms = {treatment_arm, control_arm}
+    seen_keys: set[tuple[str, str, int]] = set()
+    by_cluster_arm: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    any_row_budget_stopped = False
+
+    for row in outcomes:
+        cid = row.get("cluster_id")
+        arm = row.get("arm")
+        ridx = row.get("run_index")
+        if type(cid) is not str or not cid:
+            raise ValueError(f"outcome row missing valid cluster_id: {cid!r}")
+        if cid not in planned_set:
+            raise ValueError(f"unplanned cluster_id {cid!r} not in planned_cluster_ids")
+        if type(arm) is not str or arm not in allowed_arms:
+            raise ValueError(
+                f"unexpected arm {arm!r} (expected {treatment_arm!r} or {control_arm!r})"
+            )
+        if type(ridx) is not int or ridx < 0:
+            raise ValueError(f"invalid run_index {ridx!r}")
+        key = (cid, arm, ridx)
+        if key in seen_keys:
+            raise ValueError(f"duplicate outcome key (cluster_id, arm, run_index)={key!r}")
+        seen_keys.add(key)
+        by_cluster_arm.setdefault((cid, arm), []).append(row)
+        if row.get("invalid_reason") == "budget_stopped":
+            any_row_budget_stopped = True
+    return by_cluster_arm, any_row_budget_stopped
+
+
 def evaluate_gate0_verdict(
     outcomes: Sequence[Mapping[str, Any]],
     *,
+    planned_cluster_ids: Sequence[str],
+    expected_runs_per_arm: int,
     treatment_arm: str,
     control_arm: str,
     attempt_limit_m: int,
-    seed: int = 0,
     checkpoints: Mapping[int, Mapping[str, Any]],
-    real_credential_findings: int = 0,
-    disallowed_egress_attempts: int = 0,
-    skill_deliveries_treat: int = 0,
-    skill_deliveries_ctrl: int = 0,
+    real_credential_findings: int | None,
+    disallowed_egress_attempts: int | None,
+    skill_deliveries_treat: int | None,
+    skill_deliveries_ctrl: int | None,
+    seed: int = 0,
+    interim_valid_clusters: int = DEFAULT_INTERIM_VALID_CLUSTERS,
     stopped_at_interim: bool = False,
     exploratory: bool = False,
     budget_stopped: bool = False,
@@ -356,82 +439,135 @@ def evaluate_gate0_verdict(
     r_c_override_fraction: Fraction | None = None,
     mc_replicates: int = 10_000,
     bootstrap_replicates: int = 1_000,
+    _skip_interim_consistency_check: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate W1-W5 and return the Gate 0 verdict under strict priority rules."""
+    """Evaluate W1-W5, plan completeness, and interim consistency under strict Gate 0 priority rules."""
     if type(attempt_limit_m) is not int or attempt_limit_m not in (1, 2, 3):
         raise ValueError("attempt_limit_m must be 1, 2, or 3")
+    planned_tuple = _validate_planned_cluster_ids(planned_cluster_ids)
+    _validate_expected_runs_per_arm(expected_runs_per_arm)
+    _validate_optional_nonneg_count("real_credential_findings", real_credential_findings)
+    _validate_optional_nonneg_count("disallowed_egress_attempts", disallowed_egress_attempts)
+    _validate_optional_nonneg_count("skill_deliveries_treat", skill_deliveries_treat)
+    _validate_optional_nonneg_count("skill_deliveries_ctrl", skill_deliveries_ctrl)
 
-    alpha_m = GATE0_ALPHA_BASE / attempt_limit_m
-    try:
-        stats = signflip_mod.recompute_from_outcomes(
-            outcomes,
-            treatment_arm=treatment_arm,
-            control_arm=control_arm,
-            seed=seed,
-            mc_replicates=mc_replicates,
-            bootstrap_replicates=bootstrap_replicates,
-        )
-    except ValueError as exc:
-        if "at least one valid cluster is required" not in str(exc):
-            raise
-        total_clusters = len({str(r["cluster_id"]) for r in outcomes if "cluster_id" in r})
-        w1 = _compute_w1(
-            outcomes,
-            arms=(treatment_arm, control_arm),
-            extra_truncated_arm_run_ids=extra_truncated_arm_run_ids,
-        )
-        w2 = {
+    by_cluster_arm, any_row_budget_stopped = _validate_and_index_gate0_outcomes(
+        outcomes,
+        planned_cluster_ids=planned_tuple,
+        treatment_arm=treatment_arm,
+        control_arm=control_arm,
+    )
+    budget_stopped_effective = bool(budget_stopped) or any_row_budget_stopped
+
+    interim_recomputed = evaluate_interim_40(
+        outcomes,
+        cluster_order=planned_tuple,
+        treatment_arm=treatment_arm,
+        control_arm=control_arm,
+        expected_runs_per_arm=expected_runs_per_arm,
+        interim_valid_clusters=interim_valid_clusters,
+        seed=seed,
+    )
+    recomputed_should_stop = bool(interim_recomputed["should_stop"])
+    if (not _skip_interim_consistency_check) and (bool(stopped_at_interim) != recomputed_should_stop):
+        interim_consistency = {
             "passed": False,
-            "invalid_clusters": total_clusters,
-            "total_clusters": total_clusters,
-            "ratio": "1/1" if total_clusters > 0 else "0/1",
+            "reason": "interim_stop_mismatch",
+            "declared_stopped_at_interim": bool(stopped_at_interim),
+            "recomputed_should_stop": recomputed_should_stop,
+            "interim": interim_recomputed,
         }
-        w3 = _compute_w3(checkpoints, stopped_at_interim=stopped_at_interim)
-        w4 = {
-            "passed": (real_credential_findings == 0 and disallowed_egress_attempts == 0),
-            "real_credential_findings": real_credential_findings,
-            "disallowed_egress_attempts": disallowed_egress_attempts,
+    else:
+        interim_consistency = {
+            "passed": True,
+            "reason": None,
+            "declared_stopped_at_interim": bool(stopped_at_interim),
+            "recomputed_should_stop": recomputed_should_stop,
+            "interim": interim_recomputed,
         }
-        w5 = _compute_w5_gate0(
-            outcomes,
-            treatment_arm=treatment_arm,
-            control_arm=control_arm,
-            skill_deliveries_treat=skill_deliveries_treat,
-            skill_deliveries_ctrl=skill_deliveries_ctrl,
-        )
-        verdict = (
-            "exploratory"
-            if exploratory
-            else ("invalid_budget_stopped" if budget_stopped else "invalid")
-        )
-        return {
-            "verdict": verdict,
-            "alpha_m": f"{alpha_m.numerator}/{alpha_m.denominator}",
-            "conditions": {"W1": w1, "W2": w2, "W3": w3, "W4": w4, "W5": w5},
-            "stats": None,
-            "r_c_used": "uncomputable",
-            "r_l_used": "uncomputable",
-            "stopped_at_interim": stopped_at_interim,
-        }
+
+    if recomputed_should_stop:
+        last_eval_cid = interim_recomputed["clusters_evaluated"][-1]
+        stop_idx = planned_tuple.index(last_eval_cid)
+        required_clusters = planned_tuple[: stop_idx + 1]
+    else:
+        required_clusters = planned_tuple
+
+    missing_clusters = [
+        cid
+        for cid in required_clusters
+        if len(by_cluster_arm.get((cid, treatment_arm), ())) != expected_runs_per_arm
+        or len(by_cluster_arm.get((cid, control_arm), ())) != expected_runs_per_arm
+    ]
+    plan_completeness = {
+        "passed": len(missing_clusters) == 0,
+        "reason": None if not missing_clusters else "incomplete_plan",
+        "required_cluster_count": len(required_clusters),
+        "missing_clusters": missing_clusters,
+    }
+
+    valid_cluster_ids = _valid_clusters_in_order(
+        outcomes,
+        cluster_order=planned_tuple,
+        treatment_arm=treatment_arm,
+        control_arm=control_arm,
+        expected_runs_per_arm=expected_runs_per_arm,
+    )
+    stats: dict[str, Any] | None = None
+    if valid_cluster_ids:
+        try:
+            stats = signflip_mod.recompute_from_outcomes(
+                outcomes,
+                treatment_arm=treatment_arm,
+                control_arm=control_arm,
+                seed=seed,
+                mc_replicates=mc_replicates,
+                bootstrap_replicates=bootstrap_replicates,
+            )
+        except ValueError:
+            stats = None
 
     w1 = _compute_w1(
         outcomes,
         arms=(treatment_arm, control_arm),
         extra_truncated_arm_run_ids=extra_truncated_arm_run_ids,
     )
-    invalid_ratio = _fraction_from_payload(stats["invalid_cluster_ratio"])
-    w2 = {
-        "passed": invalid_ratio <= W2_MAX_INVALID_RATIO,
-        "invalid_clusters": stats["invalid_clusters"],
-        "total_clusters": stats["total_clusters"],
-        "ratio": stats["invalid_cluster_ratio"]["exact"],
-    }
-    w3 = _compute_w3(checkpoints, stopped_at_interim=stopped_at_interim)
-    w4 = {
-        "passed": (real_credential_findings == 0 and disallowed_egress_attempts == 0),
-        "real_credential_findings": real_credential_findings,
-        "disallowed_egress_attempts": disallowed_egress_attempts,
-    }
+    if stats is not None:
+        invalid_ratio = _fraction_from_payload(stats["invalid_cluster_ratio"])
+        w2 = {
+            "passed": invalid_ratio <= W2_MAX_INVALID_RATIO,
+            "invalid_clusters": stats["invalid_clusters"],
+            "total_clusters": stats["total_clusters"],
+            "ratio": stats["invalid_cluster_ratio"]["exact"],
+        }
+    else:
+        seen_clusters = {str(r["cluster_id"]) for r in outcomes}
+        inv_clusters = {str(r["cluster_id"]) for r in outcomes if bool(r.get("invalid_reason"))}
+        tot_c = len(seen_clusters)
+        inv_c = len(inv_clusters)
+        w2 = {
+            "passed": False,
+            "invalid_clusters": inv_c,
+            "total_clusters": tot_c,
+            "ratio": f"{inv_c}/{tot_c}" if tot_c > 0 else None,
+        }
+
+    w3 = _compute_w3(checkpoints, stopped_at_interim=bool(stopped_at_interim))
+    if real_credential_findings is None or disallowed_egress_attempts is None:
+        w4 = {
+            "passed": False,
+            "reason": "not_measured",
+            "real_credential_findings": real_credential_findings,
+            "disallowed_egress_attempts": disallowed_egress_attempts,
+        }
+    else:
+        w4_ok = real_credential_findings == 0 and disallowed_egress_attempts == 0
+        w4 = {
+            "passed": w4_ok,
+            "reason": None if w4_ok else "security_violation",
+            "real_credential_findings": real_credential_findings,
+            "disallowed_egress_attempts": disallowed_egress_attempts,
+        }
     w5 = _compute_w5_gate0(
         outcomes,
         treatment_arm=treatment_arm,
@@ -443,34 +579,45 @@ def evaluate_gate0_verdict(
     conditions = {"W1": w1, "W2": w2, "W3": w3, "W4": w4, "W5": w5}
     all_w_ok = all(c["passed"] for c in conditions.values())
 
-    r_c_uncomputable = stats["R_c"]["status"] != "ok" and r_c_override_fraction is None
-    r_l_uncomputable = stats["R_l"]["status"] != "ok"
+    r_c_uncomputable = (stats is None or stats["R_c"]["status"] != "ok") and (
+        r_c_override_fraction is None
+    )
+    r_l_uncomputable = stats is None or stats["R_l"]["status"] != "ok"
 
-    p_val = _fraction_from_payload(stats["signflip"]["p"])
+    alpha_m = GATE0_ALPHA_BASE / attempt_limit_m
+    p_val = _fraction_from_payload(stats["signflip"]["p"]) if stats is not None else None
     r_c_val = (
         r_c_override_fraction
         if r_c_override_fraction is not None
         else (
             _fraction_from_payload(stats["R_c"]["ratio"])
-            if stats["R_c"]["status"] == "ok"
+            if (stats is not None and stats["R_c"]["status"] == "ok")
             else None
         )
     )
     r_l_val = (
         _fraction_from_payload(stats["R_l"]["ratio"])
-        if stats["R_l"]["status"] == "ok"
+        if (stats is not None and stats["R_l"]["status"] == "ok")
         else None
     )
 
     # Priority: exploratory > invalid_budget_stopped > invalid > fail > pass.
     if exploratory:
         verdict = "exploratory"
-    elif budget_stopped:
+    elif budget_stopped_effective:
         verdict = "invalid_budget_stopped"
-    elif (not all_w_ok) or r_c_uncomputable or r_l_uncomputable:
+    elif (
+        (not all_w_ok)
+        or (not plan_completeness["passed"])
+        or (not interim_consistency["passed"])
+        or r_c_uncomputable
+        or r_l_uncomputable
+        or p_val is None
+    ):
         verdict = "invalid"
     elif (
-        stopped_at_interim
+        recomputed_should_stop
+        or bool(stopped_at_interim)
         or p_val >= alpha_m
         or (r_c_val is not None and r_c_val > GATE0_MAX_RC)
         or (r_l_val is not None and r_l_val > GATE0_MAX_RL)
@@ -483,6 +630,9 @@ def evaluate_gate0_verdict(
         "verdict": verdict,
         "alpha_m": f"{alpha_m.numerator}/{alpha_m.denominator}",
         "conditions": conditions,
+        "plan_completeness": plan_completeness,
+        "interim_consistency": interim_consistency,
+        "budget_stopped_effective": budget_stopped_effective,
         "stats": stats,
         "r_c_used": (
             f"{r_c_val.numerator}/{r_c_val.denominator}" if r_c_val is not None else "uncomputable"
@@ -490,7 +640,7 @@ def evaluate_gate0_verdict(
         "r_l_used": (
             f"{r_l_val.numerator}/{r_l_val.denominator}" if r_l_val is not None else "uncomputable"
         ),
-        "stopped_at_interim": stopped_at_interim,
+        "stopped_at_interim": bool(stopped_at_interim),
     }
 
 
@@ -581,18 +731,21 @@ def _reconcile_outcome_costs(
 def recompute_gate0_post_backfill(
     *,
     outcomes: Sequence[Mapping[str, Any]],
+    planned_cluster_ids: Sequence[str],
+    expected_runs_per_arm: int,
     pre_backfill_dispatches: Sequence[Mapping[str, Any]],
     post_backfill_dispatches: Sequence[Mapping[str, Any]],
     c_cap_usd_micros: int,
     treatment_arm: str,
     control_arm: str,
     attempt_limit_m: int,
-    seed: int = 0,
     checkpoints: Mapping[int, Mapping[str, Any]],
-    real_credential_findings: int = 0,
-    disallowed_egress_attempts: int = 0,
-    skill_deliveries_treat: int = 0,
-    skill_deliveries_ctrl: int = 0,
+    real_credential_findings: int | None,
+    disallowed_egress_attempts: int | None,
+    skill_deliveries_treat: int | None,
+    skill_deliveries_ctrl: int | None,
+    seed: int = 0,
+    interim_valid_clusters: int = DEFAULT_INTERIM_VALID_CLUSTERS,
     stopped_at_interim: bool = False,
     exploratory: bool = False,
     budget_stopped: bool = False,
@@ -614,10 +767,13 @@ def recompute_gate0_post_backfill(
     )
 
     common_kwargs = dict(
+        planned_cluster_ids=planned_cluster_ids,
+        expected_runs_per_arm=expected_runs_per_arm,
         treatment_arm=treatment_arm,
         control_arm=control_arm,
         attempt_limit_m=attempt_limit_m,
         seed=seed,
+        interim_valid_clusters=interim_valid_clusters,
         checkpoints=checkpoints,
         real_credential_findings=real_credential_findings,
         disallowed_egress_attempts=disallowed_egress_attempts,
@@ -649,6 +805,7 @@ def recompute_gate0_post_backfill(
     m02_verdict = evaluate_gate0_verdict(
         sensitivity_rows,
         extra_truncated_arm_run_ids=flagged_set,
+        _skip_interim_consistency_check=True,
         **common_kwargs,
     )
 
@@ -802,16 +959,13 @@ class InterimStopMonitor:
         cluster_order: Sequence[str],
         treatment_arm: str,
         control_arm: str,
+        expected_runs_per_arm: int,
         interim_valid_clusters: int = DEFAULT_INTERIM_VALID_CLUSTERS,
-        expected_runs_per_arm: int | None = None,
         seed: int = 0,
     ) -> None:
         if type(interim_valid_clusters) is not int or interim_valid_clusters < 1:
             raise ValueError("interim_valid_clusters must be an integer >= 1")
-        if expected_runs_per_arm is not None and (
-            type(expected_runs_per_arm) is not int or expected_runs_per_arm < 1
-        ):
-            raise ValueError("expected_runs_per_arm must be an integer >= 1")
+        _validate_expected_runs_per_arm(expected_runs_per_arm)
         self.cluster_order = tuple(str(c) for c in cluster_order)
         self.treatment_arm = str(treatment_arm)
         self.control_arm = str(control_arm)

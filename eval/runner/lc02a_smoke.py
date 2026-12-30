@@ -856,6 +856,8 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(work_root: Path) -> d
         )
         verdict = gate0_report.evaluate_gate0_verdict(
             rows,
+            planned_cluster_ids=sorted({str(r["cluster_id"]) for r in rows}),
+            expected_runs_per_arm=1,
             treatment_arm=comm["treatment_arm"],
             control_arm=comm["control_arm"],
             attempt_limit_m=2,
@@ -864,6 +866,10 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(work_root: Path) -> d
                 3: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
                 4: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
             },
+            real_credential_findings=0,
+            disallowed_egress_attempts=0,
+            skill_deliveries_treat=0,
+            skill_deliveries_ctrl=0,
             seed=comm["signflip_seed"],
             mc_replicates=100,
             bootstrap_replicates=100,
@@ -1768,6 +1774,8 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
         row_4f = out_4f["outcomes"][0]
         verdict_4f = gate0_report.evaluate_gate0_verdict(
             out_4f["outcomes"],
+            planned_cluster_ids=("c-4f",),
+            expected_runs_per_arm=1,
             treatment_arm="mem_min",
             control_arm="no_mem_matched",
             attempt_limit_m=2,
@@ -1776,6 +1784,10 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
                 3: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
                 4: {"status": "completed", "passed_runs": 60, "model_mismatch_count": 0},
             },
+            real_credential_findings=0,
+            disallowed_egress_attempts=0,
+            skill_deliveries_treat=0,
+            skill_deliveries_ctrl=0,
             budget_stopped=True,
             mc_replicates=100,
             bootstrap_replicates=100,

@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
+from fractions import Fraction
 import hashlib
 import importlib.util
 import json
@@ -2589,12 +2590,20 @@ class TwoArmRunner:
                             cumulative_exec_ms += max(0, elapsed)
                             partial_out = getattr(exec_exc, "stdout", b"")
                             if isinstance(partial_out, (bytes, bytearray)) and partial_out:
+                                partial_bytes = bytes(partial_out)
+                                self._persist_transcript_file(
+                                    sb.run_dir,
+                                    subtask_idx,
+                                    subtask.subtask_id,
+                                    session_id,
+                                    partial_bytes,
+                                )
                                 transcript_hashes.append(
                                     {
                                         "subtask_id": subtask.subtask_id,
                                         "session_id": session_id,
-                                        "sha256": hashlib.sha256(bytes(partial_out)).hexdigest(),
-                                        "bytes": len(partial_out),
+                                        "sha256": hashlib.sha256(partial_bytes).hexdigest(),
+                                        "bytes": len(partial_bytes),
                                     }
                                 )
                             truncation_reason = "truncated_wall_clock"
@@ -2619,6 +2628,13 @@ class TwoArmRunner:
                     cumulative_exec_ms += max(0, elapsed_ms)
 
                     transcript_bytes = exec_res.transcript.encode("utf-8")
+                    self._persist_transcript_file(
+                        sb.run_dir,
+                        subtask_idx,
+                        subtask.subtask_id,
+                        session_id,
+                        transcript_bytes,
+                    )
                     transcript_hashes.append(
                         {
                             "subtask_id": subtask.subtask_id,
@@ -2928,6 +2944,284 @@ class TwoArmRunner:
             "models_seen": [],
         }
 
+    @property
+    def halt_marker_path(self) -> Path:
+        return self.outcomes_path.parent / "halt.json"
+
+    def _write_halt_marker(
+        self,
+        *,
+        reason: str,
+        result: str,
+        arm_run_id: str | None,
+    ) -> dict[str, Any]:
+        """Atomically persist a durable halt marker (halt.json) with fsync."""
+        self.outcomes_path.parent.mkdir(parents=True, exist_ok=True)
+        marker_path = self.halt_marker_path
+        if os.path.islink(marker_path):
+            raise PreDispatchCheckError(f"refusing symlinked halt marker: {marker_path}")
+        payload = {
+            "schema": "rsia.runner_halt.v1",
+            "registration_id": self.registration_id,
+            "reason": str(reason),
+            "result": str(result),
+            "arm_run_id": arm_run_id,
+            "halted_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        tmp_path = marker_path.with_suffix(".json.tmp")
+        if os.path.islink(tmp_path):
+            raise PreDispatchCheckError(f"refusing symlinked halt temp file: {tmp_path}")
+        encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        fd = os.open(
+            os.fsencode(str(tmp_path)),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, marker_path)
+        try:
+            dir_fd = os.open(os.fsencode(str(marker_path.parent)), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+        return payload
+
+    def _load_halt_marker_strict(self) -> dict[str, Any] | None:
+        marker_path = self.halt_marker_path
+        if not os.path.lexists(marker_path):
+            return None
+        if marker_path.is_symlink() or not marker_path.is_file():
+            raise PreDispatchCheckError(f"halt marker is not a regular file: {marker_path}")
+        try:
+            doc = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise PreDispatchCheckError(
+                f"failed to parse halt marker {marker_path}: {exc}"
+            ) from exc
+        if (
+            not isinstance(doc, dict)
+            or doc.get("schema") != "rsia.runner_halt.v1"
+            or doc.get("registration_id") != self.registration_id
+            or type(doc.get("reason")) is not str
+            or not doc["reason"]
+            or doc.get("result") not in ("invalid", "invalid_budget_stopped")
+        ):
+            raise PreDispatchCheckError(f"invalid or mismatched halt marker: {marker_path}")
+        return doc
+
+    @staticmethod
+    def _persist_transcript_file(
+        run_dir: Path,
+        subtask_idx: int,
+        subtask_id: str,
+        session_id: str,
+        transcript_bytes: bytes,
+    ) -> None:
+        """Persist raw transcript outside worktree/home under runs/<arm_run_id>/transcripts/ for recovery."""
+        t_dir = run_dir / "transcripts"
+        if os.path.islink(t_dir):
+            raise InfraFailureError(f"refusing symlinked transcripts directory: {t_dir}")
+        t_dir.mkdir(mode=0o700, parents=False, exist_ok=True)
+        safe_st = re.sub(r"[^A-Za-z0-9._-]+", "_", str(subtask_id)).strip("._") or "subtask"
+        safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(session_id)).strip("._") or "session"
+        t_path = t_dir / f"{subtask_idx:03d}__{safe_st}__{safe_sid}.txt"
+        fd = os.open(
+            os.fsencode(str(t_path)),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, transcript_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _recover_transcript_hashes_from_run_dir(
+        self, final_aid: str, row: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        t_dir = self.eval_root / self.registration_id / "runs" / final_aid / "transcripts"
+        if not os.path.lexists(t_dir) or t_dir.is_symlink() or not t_dir.is_dir():
+            return []
+        row_subtasks = row.get("subtasks") if isinstance(row.get("subtasks"), list) else []
+        recovered: list[dict[str, Any]] = []
+        for idx, path in enumerate(sorted(t_dir.iterdir(), key=lambda p: p.name)):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                fd = os.open(
+                    os.fsencode(str(path)),
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                )
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    raw = handle.read()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            parts = path.stem.split("__", 2)
+            if len(parts) == 3:
+                st_id, sess_id = parts[1], parts[2]
+            else:
+                st_id = (
+                    str(row_subtasks[idx].get("subtask_id"))
+                    if idx < len(row_subtasks) and isinstance(row_subtasks[idx], Mapping)
+                    else path.stem
+                )
+                sess_id = path.stem
+            recovered.append(
+                {
+                    "subtask_id": st_id,
+                    "session_id": sess_id,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+            )
+        return recovered
+
+    def _recover_missing_manifest_entries(
+        self,
+        *,
+        existing_rows: Sequence[Mapping[str, Any]],
+        manifest_entries: list[dict[str, Any]],
+        runs_parent: Path,
+        existing_exposure_ids: frozenset[str],
+        existing_ledger_ids: frozenset[str],
+    ) -> bool:
+        """Recover manifest entries for outcomes persisted before a crash prior to manifest write."""
+        known_aids = {str(e.get("arm_run_id", "")) for e in manifest_entries}
+        sum_fn = getattr(self.proxy_factory, "arm_spend_summary", None)
+        has_ledger_sum = callable(sum_fn)
+        recovered_any = False
+
+        for row in existing_rows:
+            final_aid = str(row.get("arm_run_id", ""))
+            if not final_aid or final_aid in known_aids:
+                continue
+            cid = str(row["cluster_id"])
+            arm = str(row["arm"])
+            ridx = int(row["run_index"])
+            cand_id = row.get("candidate_id") if self.level == "l1" else None
+
+            matched_attempts: list[tuple[int, str]] = []
+            seen_final = False
+            for att in range(self.max_infra_reruns + 1):
+                aid = dispatch_ledger.derive_arm_run_id(
+                    registration_id=self.registration_id,
+                    cluster_id=cid,
+                    arm=arm,
+                    candidate_id=cand_id,
+                    run_index=ridx,
+                    attempt_no=att,
+                )
+                if aid == final_aid:
+                    seen_final = True
+                    matched_attempts.append((att, aid))
+                elif (
+                    os.path.lexists(runs_parent / aid)
+                    or aid in existing_exposure_ids
+                    or aid in existing_ledger_ids
+                ):
+                    matched_attempts.append((att, aid))
+            if not seen_final:
+                matched_attempts.append((self.max_infra_reruns, final_aid))
+
+            rec_attempts: list[dict[str, Any]] = []
+            for att, aid in matched_attempts:
+                if has_ledger_sum:
+                    m = self._ledger_metrics_for_exhausted_attempts([aid])
+                    cost_micros = int(m["cost_usd_micros"])
+                    u_inc = int(m["usage_incomplete_requests"])
+                elif aid == final_aid:
+                    cost_micros = int(row.get("cost_usd_micros") or 0)
+                    u_inc = int(row.get("usage_incomplete_requests") or 0)
+                else:
+                    cost_micros = 0
+                    u_inc = 0
+                if aid == final_aid:
+                    inv = str(row.get("invalid_reason") or "")
+                    trunc = str(row.get("truncation_reason") or "none")
+                    status = inv or (trunc if trunc != "none" else "completed")
+                    in_tok = int(row.get("input_tokens") or 0)
+                    out_tok = int(row.get("output_tokens") or 0)
+                    over_r = int(row.get("over_reserve_requests") or 0)
+                    unclass = int(row.get("unclassified_usage_requests") or 0)
+                    lat_ms = row.get("latency_ms")
+                else:
+                    status = "prior_used_attempt"
+                    in_tok = 0
+                    out_tok = 0
+                    over_r = 0
+                    unclass = 0
+                    lat_ms = None
+                rec_attempts.append(
+                    {
+                        "attempt_no": att,
+                        "arm_run_id": aid,
+                        "status": status,
+                        "cost_usd_micros": cost_micros,
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "usage_incomplete_requests": u_inc,
+                        "over_reserve_requests": over_r,
+                        "unclassified_usage_requests": unclass,
+                        "latency_ms": lat_ms,
+                    }
+                )
+
+            subtask_hashes = self._recover_transcript_hashes_from_run_dir(final_aid, row)
+            manifest_entries.append(
+                {
+                    "arm_run_id": final_aid,
+                    "cluster_id": cid,
+                    "arm": arm,
+                    "run_index": ridx,
+                    "subtasks": subtask_hashes,
+                    "attempts": rec_attempts,
+                    "total_attempts_cost_usd_micros": sum(
+                        int(a["cost_usd_micros"]) for a in rec_attempts
+                    ),
+                    "recovered": True,
+                }
+            )
+            known_aids.add(final_aid)
+            recovered_any = True
+
+        if recovered_any:
+            self._write_transcript_manifest(manifest_entries)
+        return recovered_any
+
+    @staticmethod
+    def _json_safe_value(value: Any) -> Any:
+        if isinstance(value, Fraction):
+            return f"{value.numerator}/{value.denominator}"
+        if isinstance(value, Mapping):
+            return {str(k): TwoArmRunner._json_safe_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [TwoArmRunner._json_safe_value(v) for v in value]
+        return value
+
+    def _snapshot_interim_result(self) -> dict[str, Any] | None:
+        cb = self.on_arm_complete
+        if cb is None or not (hasattr(cb, "evaluated") and hasattr(cb, "result")):
+            return None
+        res = getattr(cb, "result", None)
+        if not isinstance(res, Mapping):
+            return None
+        return self._json_safe_value(res)
+
     def run_all(self, plan: Sequence[ArmRunSpec]) -> dict[str, Any]:
         """Execute scheduled arm runs strictly serially and persist final outcomes."""
         self._verify_hidden_paths_disjoint_from_mounts(plan)
@@ -2944,12 +3238,44 @@ class TwoArmRunner:
 
         lock_fd, lock_key = self._acquire_outcomes_dir_lock()
         try:
+            # FIRST check after lock: durable halt marker or prior budget_stopped outcome blocks ALL work
+            # (zero self_check_bwrap, zero proxy, zero sandbox, zero dispatches).
+            halt_doc = self._load_halt_marker_strict()
+            existing_rows_early, _ = self._load_existing_outcome_rows_strict()
+            has_budget_stopped_row = any(
+                r.get("invalid_reason") == "budget_stopped" for r in existing_rows_early
+            )
+            if halt_doc is not None or has_budget_stopped_row:
+                early_manifest_entries = self._load_existing_transcript_manifest_strict()
+                if halt_doc is not None:
+                    halt_result = str(halt_doc["result"])
+                    halt_reason = str(halt_doc["reason"])
+                    halted_cleanup = halt_reason == "cleanup_unconfirmed"
+                else:
+                    halt_result = "invalid_budget_stopped"
+                    halt_reason = "budget_stopped"
+                    halted_cleanup = False
+                return {
+                    "registration_id": self.registration_id,
+                    "level": self.level,
+                    "outcomes": existing_rows_early,
+                    "stopped_reason": halt_reason,
+                    "result": halt_result,
+                    "halted_unconfirmed_cleanup": halted_cleanup,
+                    "bwrap_env_record": self.bwrap_env_record,
+                    "interim_result": self._snapshot_interim_result(),
+                    "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
+                        early_manifest_entries
+                    ),
+                }
+
             existing_rows: list[dict[str, Any]] = []
             existing_keys: set[tuple[Any, ...]] = set()
             existing_exposure_ids: frozenset[str] = frozenset()
             existing_ledger_ids: frozenset[str] = frozenset()
             manifest_entries: list[dict[str, Any]] = []
             planned_arm_run_ids: frozenset[str] | None = None
+            runs_parent = self.eval_root / self.registration_id / "runs"
 
             if self.allow_resume:
                 plan_keys: set[tuple[Any, ...]] = set()
@@ -2967,6 +3293,13 @@ class TwoArmRunner:
                 rec_fn = getattr(self.proxy_factory, "recorded_arm_run_ids", None)
                 if callable(rec_fn):
                     existing_ledger_ids = frozenset(rec_fn())
+                self._recover_missing_manifest_entries(
+                    existing_rows=existing_rows,
+                    manifest_entries=manifest_entries,
+                    runs_parent=runs_parent,
+                    existing_exposure_ids=existing_exposure_ids,
+                    existing_ledger_ids=existing_ledger_ids,
+                )
             else:
                 planned_arm_run_ids = self._preflight_no_resume_and_outcome_keys(plan)
 
@@ -2986,7 +3319,6 @@ class TwoArmRunner:
             result_label: str | None = None
             halted_unconfirmed_cleanup = False
             first_proxy_ledger_checked = self.allow_resume
-            runs_parent = self.eval_root / self.registration_id / "runs"
 
             if self.allow_resume and self.on_arm_complete is not None:
                 for prev_row in existing_rows:
@@ -3000,6 +3332,7 @@ class TwoArmRunner:
                             "result": result_label,
                             "halted_unconfirmed_cleanup": halted_unconfirmed_cleanup,
                             "bwrap_env_record": self.bwrap_env_record,
+                            "interim_result": self._snapshot_interim_result(),
                             "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
                                 manifest_entries
                             ),
@@ -3084,19 +3417,33 @@ class TwoArmRunner:
                         break
                     continue
 
-                # Re-verify online budget authorization before every arm launch (plan2:D-79, plan2:D-105).
-                auth_fail_reason = self._run_per_arm_auth_check()
-                if auth_fail_reason is not None:
-                    stopped_reason = auth_fail_reason
-                    result_label = "invalid_budget_stopped"
-                    break
-
                 final_row = None
                 final_hashes: list[dict[str, Any]] = []
                 budget_stopped = False
                 cleanup_halted = False
+                auth_halted = False
 
                 for attempt_no in range(start_attempt, self.max_infra_reruns + 1):
+                    # Re-verify online budget authorization before EVERY attempt including reruns (plan2:D-79, plan2:D-105).
+                    auth_fail_reason = self._run_per_arm_auth_check()
+                    if auth_fail_reason is not None:
+                        attempt_aid = dispatch_ledger.derive_arm_run_id(
+                            registration_id=self.registration_id,
+                            cluster_id=spec.cluster_id,
+                            arm=spec.arm,
+                            candidate_id=spec.candidate_id if self.level == "l1" else None,
+                            run_index=spec.run_index,
+                            attempt_no=attempt_no,
+                        )
+                        self._write_halt_marker(
+                            reason=auth_fail_reason,
+                            result="invalid_budget_stopped",
+                            arm_run_id=attempt_aid,
+                        )
+                        stopped_reason = auth_fail_reason
+                        result_label = "invalid_budget_stopped"
+                        auth_halted = True
+                        break
                     try:
                         row, hashes, budget_stopped = self._run_one_attempt(
                             spec,
@@ -3233,7 +3580,23 @@ class TwoArmRunner:
                             final_hashes = []
                             break
 
+                if auth_halted:
+                    break
+
                 assert final_row is not None
+                if cleanup_halted:
+                    self._write_halt_marker(
+                        reason="cleanup_unconfirmed",
+                        result="invalid",
+                        arm_run_id=final_row["arm_run_id"],
+                    )
+                elif budget_stopped:
+                    self._write_halt_marker(
+                        reason="budget_stopped",
+                        result="invalid_budget_stopped",
+                        arm_run_id=final_row["arm_run_id"],
+                    )
+
                 self._append_outcome_row(final_row)
                 outcomes.append(final_row)
                 manifest_entries.append(
@@ -3274,6 +3637,7 @@ class TwoArmRunner:
                 "result": result_label,
                 "halted_unconfirmed_cleanup": halted_unconfirmed_cleanup,
                 "bwrap_env_record": self.bwrap_env_record,
+                "interim_result": self._snapshot_interim_result(),
                 "total_cost_usd_micros_all_attempts": self._manifest_total_cost_all_attempts(
                     manifest_entries
                 ),

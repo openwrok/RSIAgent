@@ -256,19 +256,26 @@ class RunnerResumePerArmAuthAndProdEntryTests(unittest.TestCase):
         cls.sb = cls.runner.sandbox_mod
         cls.run_eval = _load_mod("rsia_run_eval", RUNNER_DIR / "run_eval.py")
 
-    def _make_ledger(self, root: Path, *, reg_id: str = "g0-resume-1") -> Any:
+    def _make_ledger(
+        self,
+        root: Path,
+        *,
+        reg_id: str = "g0-resume-1",
+        limit_total: int = 50_000_000,
+        part_main: int = 40_000_000,
+    ) -> Any:
         ledger_dir = root / "ledger"
         series_dir = ledger_dir / "reports" / "gate0" / reg_id
         cfg = self.dl.HardStopConfig(
             budget_line="B-01",
             registration_id=reg_id,
             authorization_seq=1,
-            limit_total_usd_micros=50_000_000,
+            limit_total_usd_micros=limit_total,
             part_limits_usd_micros={
-                "smoke": 2_000_000,
-                "pilot": 4_000_000,
-                "canary": 4_000_000,
-                "main": 40_000_000,
+                "smoke": min(2_000_000, limit_total),
+                "pilot": min(4_000_000, limit_total),
+                "canary": min(4_000_000, limit_total),
+                "main": part_main,
             },
             dispatches_path=series_dir / "dispatches.jsonl",
             inflight_log_path=series_dir / "inflight.jsonl",
@@ -947,6 +954,8 @@ raise SystemExit(int(st["rc"]))
             "part": "main",
             "c_cap_usd_micros": 10_000_000,
             "plan": plan,
+            "expected_runs_per_arm": 1,
+            "interim_seed": 7,
             "require_bwrap_isolation": True,
             "require_grader_bwrap_isolation": True,
             "bwrap_executor_argv": ("/usr/bin/true",),
@@ -1060,6 +1069,8 @@ raise SystemExit(int(st["rc"]))
             part="main",
             c_cap_usd_micros=10_000_000,
             plan=lp_plan,
+            expected_runs_per_arm=1,
+            interim_seed=7,
             allow_resume=True,
             require_bwrap_isolation=False,
             require_grader_bwrap_isolation=False,
@@ -1067,6 +1078,7 @@ raise SystemExit(int(st["rc"]))
             validator_script=lp_val,
         )
         self.assertIsNone(prod_sum["result"])
+        self.assertIsNone(prod_sum["interim_result"])
         self.assertEqual(prod_sum["verified_main_commit"], main_sha)
         self.assertEqual(prod_sum["outcomes"][0]["y"], 1)
         self.assertEqual(up_lp.call_count, 1)
@@ -1334,6 +1346,979 @@ raise SystemExit(int(st["rc"]))
         self.assertEqual(rec_res["manifest_total_usd_micros"], 105_000)
         self.assertEqual(rec_res["ledger_total_usd_micros"], 105_000)
         self.assertEqual(rec_res["attempts_reconciled"], 3)
+
+    def test_in_loop_pre_first_token_5xx_skips_grading_and_next_subtask_before_rerun(
+        self,
+    ) -> None:
+        """A pre-first-token 503 on subtask 1 aborts grading of s1 and skips s2 before rerunning."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-15c-inloop503-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        auth_repo, main_sha, _ = _make_git_auth_repo(root, registration_id="g0-inloop503-1")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        subtasks = (
+            self.runner.SubtaskSpec(
+                subtask_id="s1",
+                prompt="p1",
+                answer_file=Path("ans_1.txt"),
+                expected_answer_path=exp_ans,
+            ),
+            self.runner.SubtaskSpec(
+                subtask_id="s2",
+                prompt="p2",
+                answer_file=Path("ans_2.txt"),
+                expected_answer_path=exp_ans,
+            ),
+        )
+        up = _ScriptedUpstream(
+            [
+                {"mode": "json", "status": 503, "body": {"error": "overloaded"}},
+                {"mode": "json", "status": 200},
+                {"mode": "json", "status": 200},
+            ]
+        )
+        self.addCleanup(up.close)
+        ledger = self._make_ledger(root / "l", reg_id="g0-inloop503-1")
+        pf = self.runner.make_loopback_test_proxy_factory(
+            model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+            network_allowlist=(f"{up.host}:{up.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            ledger=ledger,
+            repo_root=auth_repo,
+            expected_main_commit=main_sha,
+            expected_model_version=up.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        executed_pairs: list[tuple[int, str]] = []
+
+        def _exec_two(ctx: Any) -> Any:
+            executed_pairs.append((ctx.attempt_no, ctx.subtask.subtask_id))
+            _post_model_call(ctx.proxy_url, f"{up.host}:{up.port}", up.model)
+            (ctx.sandbox.worktree_dir / f"ans_{ctx.subtask.subtask_id[1:]}.txt").write_text(
+                "ANSWER: ok\n", encoding="utf-8"
+            )
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        r = self.runner.TwoArmRunner(
+            registration_id="g0-inloop503-1",
+            level="gate0",
+            eval_root=root / "e",
+            outcomes_path=root / "o" / "outcomes.jsonl",
+            transcript_manifest_path=root / "o" / "manifest.json",
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf,
+            arm_loopback_port=18989,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up.model,
+            executor_fn=_exec_two,
+        )
+        graded_ids: list[str] = []
+        orig_grade = r._grade_subtask
+
+        def _spy_grade(worktree_dir: Path, subtask: Any, **kwargs: Any) -> Any:
+            graded_ids.append(subtask.subtask_id)
+            return orig_grade(worktree_dir, subtask, **kwargs)
+
+        with mock.patch.object(r, "_grade_subtask", side_effect=_spy_grade):
+            summary = r.run_all(
+                [self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, subtasks)]
+            )
+        self.assertEqual(executed_pairs, [(0, "s1"), (1, "s1"), (1, "s2")])
+        self.assertEqual(graded_ids, ["s1", "s2"])
+        self.assertEqual(summary["outcomes"][0]["y"], 1)
+        self.assertEqual(summary["outcomes"][0]["invalid_reason"], "")
+
+    def test_run_eval_auto_wires_interim_monitor_for_gate0_main_only(self) -> None:
+        """run_production_evaluation auto-wires InterimStopMonitor on gate0 main only and refuses external override."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-15c-interim-wire-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(root, registration_id="g0-intwire-1")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        st_file = root / "val_state.json"
+        st_file.write_text(
+            json.dumps(
+                {
+                    "valid": True,
+                    "history": {
+                        "main_ref": "refs/remotes/origin/main",
+                        "main_commit": main_sha,
+                        "commit_is_main_head": True,
+                        "main_is_github_head": True,
+                    },
+                    "files": [
+                        {
+                            "path": auth_rel,
+                            "valid": True,
+                            "effective": True,
+                            "budget_line": "B-01",
+                            "registration_id": "g0-intwire-1",
+                            "authorization_seq": 1,
+                            "limit_usd_micros": 50_000_000,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        val_script = root / "val.py"
+        val_script.write_text(
+            f"import pathlib, sys; sys.stdout.write(pathlib.Path({str(st_file)!r}).read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+        )
+        subtask = self.runner.SubtaskSpec(
+            subtask_id="s1",
+            prompt="p1",
+            answer_file=Path("ans.txt"),
+            expected_answer_path=exp_ans,
+        )
+        plan = []
+        for idx in range(41):
+            cid = f"c-{idx:02d}"
+            plan.append(
+                self.runner.ArmRunSpec("syn/r", cid, "No-Mem-Matched", 0, task_repo, base_commit, (subtask,))
+            )
+            plan.append(
+                self.runner.ArmRunSpec("syn/r", cid, "Mem-Min", 0, task_repo, base_commit, (subtask,))
+            )
+
+        up = _ScriptedUpstream([{"mode": "json", "status": 200}])
+        self.addCleanup(up.close)
+        ledger = self._make_ledger(root / "l-main", reg_id="g0-intwire-1")
+        executed_clusters_main: list[str] = []
+
+        def _exec_tie(ctx: Any) -> Any:
+            executed_clusters_main.append(ctx.cluster_id)
+            _post_model_call(ctx.proxy_url, f"{up.host}:{up.port}", up.model)
+            (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        common_lp = dict(
+            ledger=ledger,
+            repo_root=auth_repo,
+            authorization_file=auth_rel,
+            model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+            network_allowlist=(f"{up.host}:{up.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            expected_model_version=up.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+            registration_id="g0-intwire-1",
+            level="gate0",
+            eval_root=root / "eval-main",
+            outcomes_path=root / "out-main" / "outcomes.jsonl",
+            transcript_manifest_path=root / "out-main" / "manifest.json",
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            arm_loopback_port=18988,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            plan=plan,
+            allow_resume=True,
+            require_bwrap_isolation=False,
+            require_grader_bwrap_isolation=False,
+            executor_fn=_exec_tie,
+            validator_script=val_script,
+        )
+
+        # Refusals on gate0 main: external on_arm_complete, missing/invalid expected_runs_per_arm or interim_seed.
+        for label, extra in (
+            ("external_cb", {"expected_runs_per_arm": 1, "interim_seed": 7, "on_arm_complete": lambda _r: True}),
+            ("missing_k", {"interim_seed": 7}),
+            ("bool_k", {"expected_runs_per_arm": True, "interim_seed": 7}),
+            ("missing_seed", {"expected_runs_per_arm": 1}),
+            ("bool_seed", {"expected_runs_per_arm": 1, "interim_seed": False}),
+        ):
+            with self.subTest(refuse=label):
+                with self.assertRaises(self.runner.PreDispatchCheckError):
+                    self.run_eval.run_production_evaluation(**common_lp, **extra)
+        self.assertEqual(up.call_count, 0)
+
+        # Gate 0 main with T == 0 at default 40 valid clusters stops automatically after c-39;
+        # cluster 41 (c-40) receives 0 upstream calls!
+        summary = self.run_eval.run_production_evaluation(
+            **common_lp,
+            expected_runs_per_arm=1,
+            interim_seed=7,
+        )
+        self.assertEqual(summary["stopped_reason"], "callback_stop")
+        self.assertEqual(len(summary["outcomes"]), 80)
+        self.assertEqual(up.call_count, 80)
+        self.assertNotIn("c-40", executed_clusters_main)
+        self.assertIsNotNone(summary["interim_result"])
+        self.assertTrue(summary["interim_result"]["evaluated"])
+        self.assertTrue(summary["interim_result"]["should_stop"])
+        self.assertEqual(summary["interim_result"]["valid_clusters_seen"], 40)
+        self.assertEqual(summary["interim_result"]["checkpoint_4_status"], "not_evaluated")
+        self.assertEqual(
+            summary["interim_result"]["clusters_evaluated"], [f"c-{i:02d}" for i in range(40)]
+        )
+        # Summary must remain 100% JSON-serializable for CLI output!
+        json.dumps(summary, sort_keys=True)
+
+        # Resuming the exact same command replays existing rows and halts immediately with 0 new calls!
+        summary_res = self.run_eval.run_production_evaluation(
+            **common_lp,
+            expected_runs_per_arm=1,
+            interim_seed=7,
+        )
+        self.assertEqual(summary_res["stopped_reason"], "callback_stop")
+        self.assertEqual(up.call_count, 80)
+        self.assertNotIn("c-40", executed_clusters_main)
+        self.assertTrue(summary_res["interim_result"]["should_stop"])
+
+        # Negative control: part='pilot' MUST NOT attach InterimStopMonitor or require k/seed!
+        pilot_plan = plan[:10]
+        ledger_p = self._make_ledger(root / "l-pilot", reg_id="g0-intwire-1")
+        up_p = _ScriptedUpstream([{"mode": "json", "status": 200}])
+        self.addCleanup(up_p.close)
+        seen_cb: list[str] = []
+
+        def _exec_pilot(ctx: Any) -> Any:
+            _post_model_call(ctx.proxy_url, f"{up_p.host}:{up_p.port}", up_p.model)
+            (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        pilot_sum = self.run_eval.run_production_evaluation(
+            ledger=ledger_p,
+            repo_root=auth_repo,
+            authorization_file=auth_rel,
+            model_endpoint=f"http://{up_p.host}:{up_p.port}/v1/messages",
+            network_allowlist=(f"{up_p.host}:{up_p.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            expected_model_version=up_p.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+            registration_id="g0-intwire-1",
+            level="gate0",
+            eval_root=root / "eval-pilot",
+            outcomes_path=root / "out-pilot" / "outcomes.jsonl",
+            transcript_manifest_path=root / "out-pilot" / "manifest.json",
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            arm_loopback_port=18987,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="pilot",
+            c_cap_usd_micros=None,
+            plan=pilot_plan,
+            on_arm_complete=lambda row: (seen_cb.append(row["cluster_id"]), True)[1],
+            allow_resume=True,
+            require_bwrap_isolation=False,
+            require_grader_bwrap_isolation=False,
+            executor_fn=_exec_pilot,
+            validator_script=val_script,
+        )
+        self.assertIsNone(pilot_sum["stopped_reason"])
+        self.assertIsNone(pilot_sum["interim_result"])
+        self.assertEqual(len(pilot_sum["outcomes"]), 10)
+        self.assertEqual(len(seen_cb), 10)
+
+    def test_durable_halt_marker_blocks_resume_across_cleanup_budget_and_auth_failures(
+        self,
+    ) -> None:
+        """halt.json is written atomically before outcome append and permanently blocks resume with zero dispatches."""
+        import inspect
+
+        init_params = set(inspect.signature(self.runner.TwoArmRunner.__init__).parameters)
+        for forbidden_flag in (
+            "clear_halt",
+            "ignore_halt",
+            "reset_halt",
+            "force_resume",
+            "allow_resume_after_halt",
+        ):
+            self.assertNotIn(forbidden_flag, init_params)
+
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-15c-halt-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(root, registration_id="g0-halt-1")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+        subtask = self.runner.SubtaskSpec(
+            subtask_id="s1",
+            prompt="p1",
+            answer_file=Path("ans.txt"),
+            expected_answer_path=exp_ans,
+        )
+        plan = [
+            self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask,)),
+            self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, task_repo, base_commit, (subtask,)),
+        ]
+
+        # 1) Unconfirmed cleanup -> halt.json written BEFORE _append_outcome_row; resume does 0 bwrap/proxy/sandbox/dispatch!
+        up1 = _ScriptedUpstream([{"mode": "json", "status": 200}])
+        self.addCleanup(up1.close)
+        ld1 = self._make_ledger(root / "l1", reg_id="g0-halt-1")
+        pf1 = self.runner.make_loopback_test_proxy_factory(
+            model_endpoint=f"http://{up1.host}:{up1.port}/v1/messages",
+            network_allowlist=(f"{up1.host}:{up1.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            ledger=ld1,
+            repo_root=auth_repo,
+            expected_main_commit=main_sha,
+            expected_model_version=up1.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        out1 = root / "out1" / "outcomes.jsonl"
+        man1 = root / "out1" / "manifest.json"
+        halt1 = out1.parent / "halt.json"
+
+        def _exec_cleanup_err(_ctx: Any) -> Any:
+            raise self.runner.bwrap_mod.BwrapCleanupError("echild unconfirmed")
+
+        r1 = self.runner.TwoArmRunner(
+            registration_id="g0-halt-1",
+            level="gate0",
+            eval_root=root / "e1",
+            outcomes_path=out1,
+            transcript_manifest_path=man1,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf1,
+            arm_loopback_port=18986,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up1.model,
+            executor_fn=_exec_cleanup_err,
+            allow_resume=True,
+        )
+        halt_present_before_append: list[bool] = []
+        orig_append1 = r1._append_outcome_row
+
+        def _spy_append1(row: Any) -> None:
+            halt_present_before_append.append(halt1.is_file())
+            orig_append1(row)
+
+        with mock.patch.object(r1, "_append_outcome_row", side_effect=_spy_append1):
+            s1 = r1.run_all(plan)
+        self.assertEqual(halt_present_before_append, [True])
+        self.assertTrue(s1["halted_unconfirmed_cleanup"])
+        self.assertEqual(s1["stopped_reason"], "cleanup_unconfirmed")
+        self.assertEqual(s1["result"], "invalid")
+        h1_doc = json.loads(halt1.read_text(encoding="utf-8"))
+        self.assertEqual(h1_doc["reason"], "cleanup_unconfirmed")
+        self.assertEqual(h1_doc["result"], "invalid")
+        self.assertEqual(h1_doc["registration_id"], "g0-halt-1")
+
+        # Attempt to resume with allow_resume=True -> ZERO self_check_bwrap, proxy, sandbox, or upstream calls!
+        proxy_calls_1: list[Any] = []
+        r1_res = self.runner.TwoArmRunner(
+            registration_id="g0-halt-1",
+            level="gate0",
+            eval_root=root / "e1",
+            outcomes_path=out1,
+            transcript_manifest_path=man1,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=lambda ctx: (proxy_calls_1.append(ctx), pf1(ctx))[1],
+            arm_loopback_port=18986,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up1.model,
+            executor_fn=_exec_cleanup_err,
+            allow_resume=True,
+            require_bwrap_isolation=True,
+            bwrap_executor_argv=("/usr/bin/true",),
+        )
+        with (
+            mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap") as spy_bwrap,
+            mock.patch.object(self.runner.sandbox_mod, "prepare_sandbox") as spy_sb,
+        ):
+            s1_res = r1_res.run_all(plan)
+        self.assertEqual(spy_bwrap.call_count, 0)
+        self.assertEqual(spy_sb.call_count, 0)
+        self.assertEqual(proxy_calls_1, [])
+        self.assertEqual(up1.call_count, 0)
+        self.assertTrue(s1_res["halted_unconfirmed_cleanup"])
+        self.assertEqual(s1_res["stopped_reason"], "cleanup_unconfirmed")
+        self.assertEqual(s1_res["result"], "invalid")
+        self.assertEqual(len(s1_res["outcomes"]), 1)
+
+        # Marker-only without outcomes.jsonl (simulates crash right after writing halt.json before row append):
+        out1.unlink()
+        proxy_calls_1b: list[Any] = []
+        r1_marker_only = self.runner.TwoArmRunner(
+            registration_id="g0-halt-1",
+            level="gate0",
+            eval_root=root / "e1",
+            outcomes_path=out1,
+            transcript_manifest_path=man1,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=lambda ctx: (proxy_calls_1b.append(ctx), pf1(ctx))[1],
+            arm_loopback_port=18986,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up1.model,
+            executor_fn=_exec_cleanup_err,
+            allow_resume=True,
+            require_bwrap_isolation=True,
+            bwrap_executor_argv=("/usr/bin/true",),
+        )
+        with (
+            mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap") as spy_bwrap_1b,
+            mock.patch.object(self.runner.sandbox_mod, "prepare_sandbox") as spy_sb_1b,
+        ):
+            s1_marker_only = r1_marker_only.run_all(plan)
+        self.assertEqual(spy_bwrap_1b.call_count, 0)
+        self.assertEqual(spy_sb_1b.call_count, 0)
+        self.assertEqual(proxy_calls_1b, [])
+        self.assertEqual(up1.call_count, 0)
+        self.assertTrue(s1_marker_only["halted_unconfirmed_cleanup"])
+        self.assertEqual(s1_marker_only["stopped_reason"], "cleanup_unconfirmed")
+        self.assertEqual(s1_marker_only["result"], "invalid")
+        self.assertEqual(s1_marker_only["outcomes"], [])
+
+        # 2) Budget stop -> halt.json written BEFORE _append_outcome_row; resume blocked BOTH with halt.json AND via budget_stopped row alone!
+        up2 = _ScriptedUpstream([{"mode": "json", "status": 200}])
+        self.addCleanup(up2.close)
+        ld2 = self._make_ledger(root / "l2", reg_id="g0-halt-1", limit_total=1, part_main=1)
+        pf2 = self.runner.make_loopback_test_proxy_factory(
+            model_endpoint=f"http://{up2.host}:{up2.port}/v1/messages",
+            network_allowlist=(f"{up2.host}:{up2.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            ledger=ld2,
+            repo_root=auth_repo,
+            expected_main_commit=main_sha,
+            expected_model_version=up2.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        out2 = root / "out2" / "outcomes.jsonl"
+        man2 = root / "out2" / "manifest.json"
+        halt2 = out2.parent / "halt.json"
+
+        def _exec_post2(ctx: Any) -> Any:
+            _post_model_call(ctx.proxy_url, f"{up2.host}:{up2.port}", up2.model)
+            return self.runner.ExecutorSessionResult(transcript="ok\n", elapsed_ms=10)
+
+        r2 = self.runner.TwoArmRunner(
+            registration_id="g0-halt-1",
+            level="gate0",
+            eval_root=root / "e2",
+            outcomes_path=out2,
+            transcript_manifest_path=man2,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf2,
+            arm_loopback_port=18985,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up2.model,
+            executor_fn=_exec_post2,
+            allow_resume=True,
+        )
+        halt2_before_append: list[bool] = []
+        orig_append2 = r2._append_outcome_row
+
+        def _spy_append2(row: Any) -> None:
+            halt2_before_append.append(halt2.is_file())
+            orig_append2(row)
+
+        with mock.patch.object(r2, "_append_outcome_row", side_effect=_spy_append2):
+            s2 = r2.run_all(plan)
+        self.assertEqual(halt2_before_append, [True])
+        self.assertEqual(s2["result"], "invalid_budget_stopped")
+        self.assertEqual(s2["stopped_reason"], "budget_stopped")
+        self.assertEqual(json.loads(halt2.read_text(encoding="utf-8"))["reason"], "budget_stopped")
+
+        for mode in ("with_halt_file", "row_only_without_halt_file"):
+            with self.subTest(budget_resume=mode):
+                if mode == "row_only_without_halt_file":
+                    halt2.unlink()
+                proxy_calls_2: list[Any] = []
+                r2_res = self.runner.TwoArmRunner(
+                    registration_id="g0-halt-1",
+                    level="gate0",
+                    eval_root=root / "e2",
+                    outcomes_path=out2,
+                    transcript_manifest_path=man2,
+                    registration_repo_root=auth_repo,
+                    registration_commit=main_sha,
+                    shared_host_config_dir=cfg_dir,
+                    expected_hook_config_sha256=hook_sha,
+                    proxy_factory=lambda ctx: (proxy_calls_2.append(ctx), pf2(ctx))[1],
+                    arm_loopback_port=18985,
+                    agent_token_source=agent_tok,
+                    budget_line="B-01",
+                    part="main",
+                    c_cap_usd_micros=10_000_000,
+                    price_snapshot=_sample_prices(),
+                    expected_model_version=up2.model,
+                    executor_fn=_exec_post2,
+                    allow_resume=True,
+                )
+                with (
+                    mock.patch.object(self.runner.bwrap_mod, "self_check_bwrap") as spy_b2,
+                    mock.patch.object(self.runner.sandbox_mod, "prepare_sandbox") as spy_s2,
+                ):
+                    s2_res = r2_res.run_all(plan)
+                self.assertEqual(spy_b2.call_count, 0)
+                self.assertEqual(spy_s2.call_count, 0)
+                self.assertEqual(proxy_calls_2, [])
+                self.assertEqual(up2.call_count, 0)
+                self.assertEqual(s2_res["result"], "invalid_budget_stopped")
+                self.assertEqual(s2_res["stopped_reason"], "budget_stopped")
+
+        # 3) Per-attempt auth failure writes halt.json and blocks resume even if auth later becomes valid!
+        up3 = _ScriptedUpstream([{"mode": "json", "status": 200}])
+        self.addCleanup(up3.close)
+        ld3 = self._make_ledger(root / "l3", reg_id="g0-halt-1")
+        pf3 = self.runner.make_loopback_test_proxy_factory(
+            model_endpoint=f"http://{up3.host}:{up3.port}/v1/messages",
+            network_allowlist=(f"{up3.host}:{up3.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            ledger=ld3,
+            repo_root=auth_repo,
+            expected_main_commit=main_sha,
+            expected_model_version=up3.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        out3 = root / "out3" / "outcomes.jsonl"
+        man3 = root / "out3" / "manifest.json"
+        halt3 = out3.parent / "halt.json"
+
+        r3 = self.runner.TwoArmRunner(
+            registration_id="g0-halt-1",
+            level="gate0",
+            eval_root=root / "e3",
+            outcomes_path=out3,
+            transcript_manifest_path=man3,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf3,
+            arm_loopback_port=18984,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up3.model,
+            executor_fn=_exec_post2,
+            per_arm_auth_check=lambda: (_ for _ in ()).throw(
+                self.runner.PreDispatchCheckError("revoked")
+            ),
+            allow_resume=True,
+        )
+        s3 = r3.run_all(plan)
+        self.assertEqual(s3["result"], "invalid_budget_stopped")
+        self.assertIn("authorization_reverify_failed", str(s3["stopped_reason"]))
+        self.assertTrue(halt3.is_file())
+        self.assertEqual(up3.call_count, 0)
+
+        # Auth check restored to passing -> resume STILL blocked by halt.json!
+        proxy_calls_3: list[Any] = []
+        r3_res = self.runner.TwoArmRunner(
+            registration_id="g0-halt-1",
+            level="gate0",
+            eval_root=root / "e3",
+            outcomes_path=out3,
+            transcript_manifest_path=man3,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=lambda ctx: (proxy_calls_3.append(ctx), pf3(ctx))[1],
+            arm_loopback_port=18984,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up3.model,
+            executor_fn=_exec_post2,
+            per_arm_auth_check=lambda: None,
+            allow_resume=True,
+        )
+        s3_res = r3_res.run_all(plan)
+        self.assertEqual(proxy_calls_3, [])
+        self.assertEqual(up3.call_count, 0)
+        self.assertEqual(s3_res["result"], "invalid_budget_stopped")
+        self.assertIn("authorization_reverify_failed", str(s3_res["stopped_reason"]))
+
+    def test_per_attempt_auth_reverify_stops_infra_rerun_when_revoked_mid_arm(self) -> None:
+        """Authorization revocation during attempt 0 blocks attempt 1 rerun with zero dispatches."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-15c-auth-rerun-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(root, registration_id="g0-authrerun-1")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        state_file = root / "auth_state.json"
+        call_log = root / "auth_calls.log"
+
+        def _write_state(effective: bool) -> None:
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "valid": True,
+                        "history": {
+                            "main_ref": "refs/remotes/origin/main",
+                            "main_commit": main_sha,
+                            "commit_is_main_head": True,
+                            "main_is_github_head": True,
+                        },
+                        "files": [
+                            {
+                                "path": auth_rel,
+                                "valid": True,
+                                "effective": effective,
+                                "budget_line": "B-01",
+                                "registration_id": "g0-authrerun-1",
+                                "authorization_seq": 1,
+                                "limit_usd_micros": 50_000_000,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        _write_state(True)
+        val_script = root / "val_rerun.py"
+        val_script.write_text(
+            "import pathlib, sys\n"
+            f"with pathlib.Path({str(call_log)!r}).open('a', encoding='utf-8') as f: f.write('call\\n')\n"
+            f"sys.stdout.write(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+        )
+        up = _ScriptedUpstream(
+            [{"mode": "json", "status": 503, "body": {"error": "overloaded"}}, {"mode": "json", "status": 200}]
+        )
+        self.addCleanup(up.close)
+        ledger = self._make_ledger(root / "l", reg_id="g0-authrerun-1")
+        pf, _ = self.runner.make_verified_bound_proxy_factory(
+            ledger=ledger,
+            repo_root=auth_repo,
+            authorization_file=auth_rel,
+            model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+            network_allowlist=(f"{up.host}:{up.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            expected_model_version=up.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+            validator_script=val_script,
+        )
+        subtask = self.runner.SubtaskSpec(
+            subtask_id="s1",
+            prompt="p1",
+            answer_file=Path("ans.txt"),
+            expected_answer_path=exp_ans,
+        )
+        attempts_ran: list[int] = []
+
+        def _exec_revoke_on_att0(ctx: Any) -> Any:
+            attempts_ran.append(ctx.attempt_no)
+            _post_model_call(ctx.proxy_url, f"{up.host}:{up.port}", up.model)
+            _write_state(False)
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        out_p = root / "out" / "outcomes.jsonl"
+        r = self.runner.TwoArmRunner(
+            registration_id="g0-authrerun-1",
+            level="gate0",
+            eval_root=root / "eval",
+            outcomes_path=out_p,
+            transcript_manifest_path=root / "out" / "manifest.json",
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf,
+            arm_loopback_port=18983,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up.model,
+            executor_fn=_exec_revoke_on_att0,
+            allow_resume=True,
+        )
+        summary = r.run_all(
+            [self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask,))]
+        )
+        self.assertEqual(attempts_ran, [0])
+        self.assertEqual(up.call_count, 1)
+        self.assertEqual(summary["result"], "invalid_budget_stopped")
+        self.assertIn("authorization_reverify_failed", str(summary["stopped_reason"]))
+        self.assertEqual(summary["outcomes"], [])
+        self.assertTrue((out_p.parent / "halt.json").is_file())
+        # Validator calls: 1 (startup) + 1 (attempt 0) + 1 (attempt 1 -> revoked!) = 3!
+        self.assertEqual(len(call_log.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_resume_recovers_missing_manifest_entries_from_ledger_and_transcripts(self) -> None:
+        """A crash between outcome append and manifest write is recovered on resume before dispatching new arms."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-15c-manrec-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        auth_repo, main_sha, _ = _make_git_auth_repo(root, registration_id="g0-manrec-1")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+        subtask = self.runner.SubtaskSpec(
+            subtask_id="s1",
+            prompt="p1",
+            answer_file=Path("ans.txt"),
+            expected_answer_path=exp_ans,
+        )
+        plan = [
+            self.runner.ArmRunSpec("syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask,)),
+            self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, task_repo, base_commit, (subtask,)),
+        ]
+        # Attempt 0 of Arm 1 spends 21_000 micros then raises InfraFailureError;
+        # Attempt 1 of Arm 1 spends 10_500 micros and completes, then crashes BEFORE writing manifest!
+        # On resume, Arm 1's manifest entry (both attempts: 21_000 + 10_500, plus transcript hash!)
+        # is recovered BEFORE Arm 2 (10_500 micros) is dispatched!
+        responses = [
+            {
+                "mode": "json",
+                "status": 200,
+                "body": {
+                    "id": "m0",
+                    "model": "syn-model-v1",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 2_000, "output_tokens": 1_000},
+                },
+            },
+            {
+                "mode": "json",
+                "status": 200,
+                "body": {
+                    "id": "m1",
+                    "model": "syn-model-v1",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 1_000, "output_tokens": 500},
+                },
+            },
+        ]
+        up = _ScriptedUpstream(responses)
+        self.addCleanup(up.close)
+        ledger = self._make_ledger(root / "l", reg_id="g0-manrec-1")
+        pf = self.runner.make_loopback_test_proxy_factory(
+            model_endpoint=f"http://{up.host}:{up.port}/v1/messages",
+            network_allowlist=(f"{up.host}:{up.port}",),
+            prices=_sample_prices(),
+            profile_max_output_tokens=2000,
+            ledger=ledger,
+            repo_root=auth_repo,
+            expected_main_commit=main_sha,
+            expected_model_version=up.model,
+            allowed_request_body_keys=("model", "max_tokens"),
+            allowed_request_headers=("content-type",),
+        )
+        out_p = root / "out" / "outcomes.jsonl"
+        man_p = root / "out" / "manifest.json"
+
+        def _exec_first_run(ctx: Any) -> Any:
+            _post_model_call(ctx.proxy_url, f"{up.host}:{up.port}", up.model)
+            if ctx.arm == "No-Mem-Matched" and ctx.attempt_no == 0:
+                raise self.runner.InfraFailureError("crash after billable call")
+            (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        r1 = self.runner.TwoArmRunner(
+            registration_id="g0-manrec-1",
+            level="gate0",
+            eval_root=root / "eval",
+            outcomes_path=out_p,
+            transcript_manifest_path=man_p,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf,
+            arm_loopback_port=18982,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up.model,
+            executor_fn=_exec_first_run,
+            allow_resume=True,
+        )
+        with mock.patch.object(
+            r1, "_write_transcript_manifest", side_effect=RuntimeError("simulated crash before manifest")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash before manifest"):
+                r1.run_all(plan)
+
+        self.assertTrue(out_p.is_file())
+        self.assertFalse(man_p.exists())
+
+        manifest_seen_before_arm2: list[dict[str, Any]] = []
+
+        def _exec_resume(ctx: Any) -> Any:
+            self.assertEqual(ctx.arm, "Mem-Min")
+            # Arm 1 MUST already be recovered in manifest.json before Arm 2 is dispatched!
+            self.assertTrue(man_p.is_file())
+            manifest_seen_before_arm2.append(json.loads(man_p.read_text(encoding="utf-8")))
+            _post_model_call(ctx.proxy_url, f"{up.host}:{up.port}", up.model)
+            (ctx.sandbox.worktree_dir / "ans.txt").write_text("ANSWER: ok\n", encoding="utf-8")
+            return self.runner.ExecutorSessionResult(transcript="ANSWER: ok\n", elapsed_ms=10)
+
+        r2 = self.runner.TwoArmRunner(
+            registration_id="g0-manrec-1",
+            level="gate0",
+            eval_root=root / "eval",
+            outcomes_path=out_p,
+            transcript_manifest_path=man_p,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf,
+            arm_loopback_port=18982,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up.model,
+            executor_fn=_exec_resume,
+            allow_resume=True,
+        )
+        summary = r2.run_all(plan)
+        self.assertEqual(len(manifest_seen_before_arm2), 1)
+        rec_e0 = manifest_seen_before_arm2[0]["entries"][0]
+        self.assertTrue(rec_e0["recovered"])
+        self.assertEqual(rec_e0["total_attempts_cost_usd_micros"], 31_500)
+        self.assertEqual(len(rec_e0["attempts"]), 2)
+        self.assertEqual(len(rec_e0["subtasks"]), 1)
+        import hashlib
+
+        self.assertEqual(
+            rec_e0["subtasks"][0]["sha256"],
+            hashlib.sha256(b"ANSWER: ok\n").hexdigest(),
+        )
+        self.assertEqual(summary["total_cost_usd_micros_all_attempts"], 42_000)
+
+        dispatches_p = (
+            root / "l" / "ledger" / "reports" / "gate0" / "g0-manrec-1" / "dispatches.jsonl"
+        )
+        reconciled = self.runner.reconcile_manifest_spend_with_ledger(man_p, dispatches_p)
+        self.assertEqual(reconciled["manifest_total_usd_micros"], 42_000)
+        self.assertEqual(reconciled["ledger_total_usd_micros"], 42_000)
+        self.assertEqual(reconciled["attempts_reconciled"], 3)
+
+        # Also verify recovery when transcripts/ dir is absent (e.g. legacy/incomplete dir): subtasks=[] and still reconciles!
+        import shutil
+
+        for run_d in (root / "eval" / "g0-manrec-1" / "runs").iterdir():
+            t_dir = run_d / "transcripts"
+            if t_dir.exists():
+                shutil.rmtree(t_dir)
+        man_p.unlink()
+        r3 = self.runner.TwoArmRunner(
+            registration_id="g0-manrec-1",
+            level="gate0",
+            eval_root=root / "eval",
+            outcomes_path=out_p,
+            transcript_manifest_path=man_p,
+            registration_repo_root=auth_repo,
+            registration_commit=main_sha,
+            shared_host_config_dir=cfg_dir,
+            expected_hook_config_sha256=hook_sha,
+            proxy_factory=pf,
+            arm_loopback_port=18982,
+            agent_token_source=agent_tok,
+            budget_line="B-01",
+            part="main",
+            c_cap_usd_micros=10_000_000,
+            price_snapshot=_sample_prices(),
+            expected_model_version=up.model,
+            executor_fn=_exec_resume,
+            allow_resume=True,
+        )
+        summary3 = r3.run_all(plan)
+        self.assertEqual(summary3["total_cost_usd_micros_all_attempts"], 42_000)
+        man3 = json.loads(man_p.read_text(encoding="utf-8"))
+        self.assertEqual(len(man3["entries"]), 2)
+        self.assertTrue(all(e["recovered"] for e in man3["entries"]))
+        self.assertTrue(all(e["subtasks"] == [] for e in man3["entries"]))
+        reconciled3 = self.runner.reconcile_manifest_spend_with_ledger(man_p, dispatches_p)
+        self.assertEqual(reconciled3["manifest_total_usd_micros"], 42_000)
+        self.assertEqual(reconciled3["ledger_total_usd_micros"], 42_000)
 
 
 if __name__ == "__main__":
