@@ -64180,3 +64180,1389 @@ print(f"SERVING_INVENTORY_EXACT_MATCH sites={len(listed)} lines={sum(listed.valu
         println!("{DONE}");
     }
 }
+
+#[cfg(test)]
+mod h2_12_e2e_part3_tests {
+    use super::*;
+    use crate::formal_authority::formal_socket_transport_status_tests::decode_framed_wire;
+    use crate::formal_authority::h2_12_e2e_part1_tests::{
+        H212Fixture, assert_bare_coded, assert_state_conflict_coded,
+        build_h2_12_bootstrapped_fixture, http_post_mock, persistent_db_snapshot, send_owned_cmd,
+        spawn_loopback_mock_model_server, stage_and_issue_ticket,
+    };
+    use crate::streaming_evaluator::{EvaluationTargetKind, ExecutionSide, TicketLifecycle};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    async fn execute_and_grade_ticket_to_ready(
+        fx: &H212Fixture,
+        ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
+        mock_url: &str,
+        answer_cell: &Arc<std::sync::Mutex<String>>,
+        tag: &str,
+    ) {
+        for target in &ticket.targets {
+            let mut receipts = Vec::new();
+            for side in [ExecutionSide::Candidate, ExecutionSide::Baseline] {
+                let (pr, _) = send_owned_cmd(
+                    fx.owner(),
+                    fx.host_peer.clone(),
+                    fx.host_secret,
+                    FormalOperatorCommand::PrepareExecution {
+                        ticket_id: ticket.id.clone(),
+                        target_id: target.target_id.clone(),
+                        side,
+                        mandatory_context: fx.mandatory_context.into(),
+                        task_input_utf8: format!("task-input-{tag}-{}", target.target_id),
+                        max_cost_micros: 50,
+                        lease_seconds: 3_600,
+                        client_code_digest: fx.host.code_digest.clone(),
+                        client_workspace: fx.host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                let prep: PrepareExecutionResponse = serde_json::from_value(pr.unwrap()).unwrap();
+                assert!(prep.new_dispatch);
+
+                let ans = match (&target.kind, side) {
+                    (EvaluationTargetKind::Rotating { .. }, ExecutionSide::Baseline) => {
+                        r#"{"answer":"no"}"#
+                    }
+                    _ => r#"{"answer":"ok"}"#,
+                };
+                *answer_cell.lock().unwrap() = ans.to_owned();
+                let resp_utf8 = http_post_mock(mock_url, r#"{"prompt":"eval"}"#).await;
+
+                let (cr, _) = send_owned_cmd(
+                    fx.owner(),
+                    fx.host_peer.clone(),
+                    fx.host_secret,
+                    FormalOperatorCommand::CommitExecution {
+                        ticket_id: ticket.id.clone(),
+                        target_id: target.target_id.clone(),
+                        side,
+                        dispatch_id: prep.dispatch_id,
+                        latency_micros: 420,
+                        client_code_digest: fx.host.code_digest.clone(),
+                        client_workspace: fx.host.host_workspace.clone(),
+                        outcome: CommitExecutionOutcome::Response {
+                            response_utf8: resp_utf8,
+                        },
+                    },
+                )
+                .await;
+                let com: CommitExecutionResponse = serde_json::from_value(cr.unwrap()).unwrap();
+                assert_eq!(com.response_usable, Some(true));
+                receipts.push(com.receipt_id.unwrap());
+            }
+
+            let (pgr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::PrepareGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target.target_id.clone(),
+                },
+            )
+            .await;
+            let pg: PrepareGradeResponse = serde_json::from_value(pgr.unwrap()).unwrap();
+
+            let (cgr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target.target_id.clone(),
+                    candidate_execution_receipt_id: pg.candidate_execution_receipt_id,
+                    baseline_execution_receipt_id: pg.baseline_execution_receipt_id,
+                    client_code_digest: fx.host.grader_code_digest.clone(),
+                    client_workspace: fx.host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            let cg: CommitGradeResponse = serde_json::from_value(cgr.unwrap()).unwrap();
+            assert!(cg.grade_capture_id.is_some());
+        }
+    }
+
+    fn build_valid_meter_json(
+        cap: &CaptureCostResponse,
+        meter: &RegisteredResourceInstrumentation,
+        id: &str,
+        cpu_nanoseconds: u64,
+    ) -> String {
+        json!({
+            "id": id,
+            "schema_version": "rsia.episode_resource_measurements.v1",
+            "request_digest": cap.request_digest,
+            "episode_id": cap.request.episode_id,
+            "root_budget_id": cap.request.root_budget_id,
+            "root_snapshot_digest": cap.request.root_snapshot_digest,
+            "complete_episode_root": true,
+            "instrumentation_code_digest": meter.instrumentation_code_digest,
+            "cpu_nanoseconds": cpu_nanoseconds,
+            "storage_byte_seconds": 2_000,
+            "retained_history_bytes": 3_000,
+            "human_nanoseconds": 4_000,
+            "gray_release_nanoseconds": 5_000,
+        })
+        .to_string()
+    }
+
+    #[derive(Clone)]
+    enum MockMeterReply {
+        Body(String),
+        Timeout(Duration),
+    }
+
+    async fn spawn_controllable_meter_server(
+        reply_cell: Arc<std::sync::Mutex<MockMeterReply>>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_bg = Arc::clone(&counter);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counter_bg.fetch_add(1, Ordering::SeqCst);
+                let reply = reply_cell.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65_536];
+                    let _ = stream.read(&mut buf).await;
+                    match reply {
+                        MockMeterReply::Timeout(delay) => {
+                            tokio::time::sleep(delay).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        MockMeterReply::Body(body) => {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/v1/measure"), counter, handle)
+    }
+
+    async fn query_ticket_status(fx: &H212Fixture, ticket_id: &str) -> StatusTicketView {
+        let (sr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::Status {
+                ticket_id: Some(ticket_id.into()),
+                pointer_profile_id: None,
+            },
+        )
+        .await;
+        let st: StatusResponse = serde_json::from_value(sr.unwrap()).unwrap();
+        st.ticket.expect("ticket status must be present")
+    }
+
+    /// `plan2:H2-12` (7): pre-seal refusals (`RecordCost`, `Finalize`),
+    /// post-seal `Finalize` without seal invalidation, idempotent duplicate
+    /// `SealBudget` adding zero ledger events, all 6 meter failure classes
+    /// (`plan2:D-121`) with persistent-table snapshot equality and zero
+    /// credential echo, meter recovery with zero additional model requests,
+    /// lost `RecordCost` reply recovery (`Status.cost_recorded`, conflicting
+    /// resend -> `formal_idempotency_conflict`, then `Finalize`), and
+    /// post-seal meter re-registration refusing `CaptureCost`/`RecordCost`/
+    /// `Finalize` with `registration_stale` and zero new ledger events.
+    #[tokio::test]
+    async fn h2_12_part7_seal_cost_six_meter_failures_lost_reply_and_meter_reregistration() {
+        const CHILD: &str = "RSIA_H212_P7_CHILD";
+        const SERVING_KEY: &str = "RSIA_H212_P7_SERVING_KEY";
+        const SERVING_SECRET: &str = "h212-p7-serving-secret-32-bytes01!";
+        const DONE: &str = "H212_PART7_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::h2_12_e2e_part3_tests::h2_12_part7_seal_cost_six_meter_failures_lost_reply_and_meter_reregistration",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let pid = "default:reference-host:http";
+        let fx =
+            build_h2_12_bootstrapped_fixture(&cwd, "p7", pid, SERVING_KEY, SERVING_SECRET, "p7")
+                .await;
+
+        // Meter credential matching fx.meter.credential_principal (= host_principal),
+        // strictly distinct from fx.host_secret (socket credential).
+        let meter_secret = "h212-principal-h212-host-p7";
+        assert_eq!(hash(meter_secret.as_bytes()), fx.meter.credential_principal);
+        assert_ne!(meter_secret, fx.host_secret);
+
+        let answer_cell = Arc::new(std::sync::Mutex::new(r#"{"answer":"ok"}"#.to_owned()));
+        let (mock_url, mock_count, mock_task) =
+            spawn_loopback_mock_model_server(Arc::clone(&answer_cell)).await;
+
+        let (_, _, _, t1) = stage_and_issue_ticket(&fx, "p7-t1", "USD", "pricing-v1").await;
+        execute_and_grade_ticket_to_ready(&fx, &t1, &mock_url, &answer_cell, "p7-t1").await;
+
+        let (_, _, _, t2) = stage_and_issue_ticket(&fx, "p7-t2", "USD", "pricing-v1").await;
+        execute_and_grade_ticket_to_ready(&fx, &t2, &mock_url, &answer_cell, "p7-t2").await;
+
+        let model_calls_before_seal = mock_count.load(Ordering::SeqCst);
+        assert_eq!(
+            model_calls_before_seal,
+            2 * t1.targets.len() + 2 * t2.targets.len()
+        );
+
+        // 1) Before SealBudget: CaptureCost, RecordCost, and Finalize are refused (seal_missing) with 0 writes.
+        {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: t1.id.clone(),
+                    profile_registration_id: fx.prof.id.clone(),
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "seal_missing");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: t1.id.clone(),
+                    profile_registration_id: fx.prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "seal_missing");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::Finalize {
+                    ticket_id: t1.id.clone(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "seal_missing");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // 2) SealBudget succeeds; duplicate SealBudget returns identical evidence with 0 new ledger events.
+        let (sbr1, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::SealBudget {
+                ticket_id: t1.id.clone(),
+                reason: "seal-p7-first".into(),
+            },
+        )
+        .await;
+        let sb1: SealBudgetResponse = serde_json::from_value(sbr1.unwrap()).unwrap();
+        assert!(sb1.monetary_complete);
+        assert_eq!(sb1.call_count as usize, 2 * t1.targets.len());
+
+        let after_seal = persistent_db_snapshot(&fx.db_path);
+        let (sbr2, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::SealBudget {
+                ticket_id: t1.id.clone(),
+                reason: "seal-p7-duplicate".into(),
+            },
+        )
+        .await;
+        let sb2: SealBudgetResponse = serde_json::from_value(sbr2.unwrap()).unwrap();
+        assert_eq!(sb2, sb1);
+        assert_eq!(
+            persistent_db_snapshot(&fx.db_path),
+            after_seal,
+            "duplicate SealBudget must add zero ledger events"
+        );
+
+        let st_sealed = query_ticket_status(&fx, &t1.id).await;
+        assert_eq!(st_sealed.lifecycle, TicketLifecycle::ReadyForFinal);
+        assert!(st_sealed.root_sealed);
+        assert!(!st_sealed.cost_recorded);
+
+        // 3) All 6 meter failure classes (plan2:D-121, plan2:H2-12).
+        let (ccr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: t1.id.clone(),
+                profile_registration_id: fx.prof.id.clone(),
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let cap: CaptureCostResponse = serde_json::from_value(ccr.unwrap()).unwrap();
+        assert_eq!(persistent_db_snapshot(&fx.db_path), after_seal);
+
+        let meter_reply_cell = Arc::new(std::sync::Mutex::new(MockMeterReply::Body(String::new())));
+        let (meter_url, _meter_hits, meter_task) =
+            spawn_controllable_meter_server(Arc::clone(&meter_reply_cell)).await;
+        let forbidden_secrets = [fx.host_secret];
+        let now_s = 1_798_560_000_i64;
+
+        // 3a) Plaintext meter credential inside response body.
+        {
+            let body = build_valid_meter_json(
+                &cap,
+                &fx.meter,
+                &format!("meter-plain-leak-{meter_secret}"),
+                1_000,
+            );
+            assert!(body.contains(meter_secret));
+            *meter_reply_cell.lock().unwrap() = MockMeterReply::Body(body);
+            let err = fetch_host_meter_response_for_test(
+                &t1.id,
+                &cap,
+                &meter_url,
+                Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_secrets,
+                now_s,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::BodyContainsSecret);
+            assert!(!err.stderr_line.contains(meter_secret));
+            assert!(!err.stderr_line.contains(fx.host_secret));
+            assert_eq!(persistent_db_snapshot(&fx.db_path), after_seal);
+            let st = query_ticket_status(&fx, &t1.id).await;
+            assert_eq!(st.lifecycle, TicketLifecycle::ReadyForFinal);
+            assert!(!st.cost_recorded);
+        }
+
+        // 3b) Meter credential written with \uXXXX escape inside JSON `id`.
+        {
+            let first_byte = meter_secret.as_bytes()[0];
+            let escaped_id_raw = format!(r#"\u{:04x}{}"#, first_byte, &meter_secret[1..]);
+            let body = format!(
+                concat!(
+                    r#"{{"id":"meter-esc-{id_raw}","schema_version":"rsia.episode_resource_measurements.v1","#,
+                    r#""request_digest":"{req_dig}","episode_id":"{ep}","root_budget_id":"{root_id}","#,
+                    r#""root_snapshot_digest":"{snap}","complete_episode_root":true,"#,
+                    r#""instrumentation_code_digest":"{code}","cpu_nanoseconds":1000,"#,
+                    r#""storage_byte_seconds":2000,"retained_history_bytes":3000,"#,
+                    r#""human_nanoseconds":4000,"gray_release_nanoseconds":5000}}"#
+                ),
+                id_raw = escaped_id_raw,
+                req_dig = cap.request_digest,
+                ep = cap.request.episode_id,
+                root_id = cap.request.root_budget_id,
+                snap = cap.request.root_snapshot_digest,
+                code = fx.meter.instrumentation_code_digest,
+            );
+            assert!(
+                !body.contains(meter_secret),
+                "escaped body must not contain raw secret substring"
+            );
+            *meter_reply_cell.lock().unwrap() = MockMeterReply::Body(body);
+            let err = fetch_host_meter_response_for_test(
+                &t1.id,
+                &cap,
+                &meter_url,
+                Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_secrets,
+                now_s,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::BodyContainsSecret);
+            assert!(!err.stderr_line.contains(meter_secret));
+            assert!(!err.stderr_line.contains(fx.host_secret));
+            assert_eq!(persistent_db_snapshot(&fx.db_path), after_seal);
+            let st = query_ticket_status(&fx, &t1.id).await;
+            assert_eq!(st.lifecycle, TicketLifecycle::ReadyForFinal);
+            assert!(!st.cost_recorded);
+        }
+
+        // 3c) Meter timeout.
+        {
+            *meter_reply_cell.lock().unwrap() = MockMeterReply::Timeout(Duration::from_millis(600));
+            let err = fetch_host_meter_response_for_test(
+                &t1.id,
+                &cap,
+                &meter_url,
+                Duration::from_millis(120),
+                Some(meter_secret),
+                &forbidden_secrets,
+                now_s,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::Timeout);
+            assert!(!err.stderr_line.contains(meter_secret));
+            assert_eq!(persistent_db_snapshot(&fx.db_path), after_seal);
+            let st = query_ticket_status(&fx, &t1.id).await;
+            assert_eq!(st.lifecycle, TicketLifecycle::ReadyForFinal);
+            assert!(!st.cost_recorded);
+        }
+
+        // 3d) Meter response exceeds 512 KiB.
+        {
+            let oversized = format!(
+                r#"{{"id":"{}","pad":1}}"#,
+                "x".repeat(HOST_METER_MAX_BODY_BYTES + 1)
+            );
+            assert!(oversized.len() > HOST_METER_MAX_BODY_BYTES);
+            *meter_reply_cell.lock().unwrap() = MockMeterReply::Body(oversized);
+            let err = fetch_host_meter_response_for_test(
+                &t1.id,
+                &cap,
+                &meter_url,
+                Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_secrets,
+                now_s,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::BodyOverLimit);
+            assert!(!err.stderr_line.contains(meter_secret));
+            assert_eq!(persistent_db_snapshot(&fx.db_path), after_seal);
+            let st = query_ticket_status(&fx, &t1.id).await;
+            assert_eq!(st.lifecycle, TicketLifecycle::ReadyForFinal);
+            assert!(!st.cost_recorded);
+        }
+
+        // 3e) Meter response is not valid JSON.
+        {
+            *meter_reply_cell.lock().unwrap() = MockMeterReply::Body("{not-valid-json".into());
+            let err = fetch_host_meter_response_for_test(
+                &t1.id,
+                &cap,
+                &meter_url,
+                Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_secrets,
+                now_s,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::BodyNotJson);
+            assert!(!err.stderr_line.contains(meter_secret));
+            assert_eq!(persistent_db_snapshot(&fx.db_path), after_seal);
+            let st = query_ticket_status(&fx, &t1.id).await;
+            assert_eq!(st.lifecycle, TicketLifecycle::ReadyForFinal);
+            assert!(!st.cost_recorded);
+        }
+
+        // 3f) Meter response missing 1 measurement dimension -> RecordCost returns bare refused, 0 writes.
+        {
+            let missing_dim = json!({
+                "id": "meter-missing-dim-p7",
+                "schema_version": "rsia.episode_resource_measurements.v1",
+                "request_digest": cap.request_digest,
+                "episode_id": cap.request.episode_id,
+                "root_budget_id": cap.request.root_budget_id,
+                "root_snapshot_digest": cap.request.root_snapshot_digest,
+                "complete_episode_root": true,
+                "instrumentation_code_digest": fx.meter.instrumentation_code_digest,
+                "cpu_nanoseconds": 1_000,
+                "storage_byte_seconds": 2_000,
+                "retained_history_bytes": 3_000,
+                "human_nanoseconds": 4_000,
+            })
+            .to_string();
+            *meter_reply_cell.lock().unwrap() = MockMeterReply::Body(missing_dim);
+            let fetched = fetch_host_meter_response_for_test(
+                &t1.id,
+                &cap,
+                &meter_url,
+                Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_secrets,
+                now_s,
+            )
+            .await
+            .unwrap();
+            let (rcr, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: t1.id.clone(),
+                    profile_registration_id: fx.prof.id.clone(),
+                    meter_response_utf8: fetched,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(rcr.is_err());
+            let wire = decode_framed_wire(&raw);
+            assert_eq!(wire, json!({"status": "refused"}));
+            assert!(!wire.to_string().contains(meter_secret));
+            assert_eq!(persistent_db_snapshot(&fx.db_path), after_seal);
+            let st = query_ticket_status(&fx, &t1.id).await;
+            assert_eq!(st.lifecycle, TicketLifecycle::ReadyForFinal);
+            assert!(!st.cost_recorded);
+        }
+
+        // 4) Meter recovers -> refetch -> RecordCost succeeds -> simulate lost reply ->
+        //    Status.cost_recorded == true, different response returns formal_idempotency_conflict
+        //    with 0 writes, identical replay succeeds with 0 writes -> Finalize succeeds with 0 extra model requests!
+        let good_body = build_valid_meter_json(&cap, &fx.meter, "meter-resp-p7-recovered", 1_000);
+        *meter_reply_cell.lock().unwrap() = MockMeterReply::Body(good_body.clone());
+        let fetched_good = fetch_host_meter_response_for_test(
+            &t1.id,
+            &cap,
+            &meter_url,
+            Duration::from_secs(2),
+            Some(meter_secret),
+            &forbidden_secrets,
+            now_s,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched_good, good_body);
+
+        let (rcr_ok, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::RecordCost {
+                ticket_id: t1.id.clone(),
+                profile_registration_id: fx.prof.id.clone(),
+                meter_response_utf8: fetched_good.clone(),
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let rc_ok: RecordCostResponse = serde_json::from_value(rcr_ok.unwrap()).unwrap();
+        assert_eq!(rc_ok.episode_cost_id, format!("formal-cost-{}", t1.id));
+        assert_eq!(
+            rc_ok.measurement_source_ids,
+            vec![
+                format!("formal-meter-{}-cpu", t1.id),
+                format!("formal-meter-{}-storage", t1.id),
+                format!("formal-meter-{}-history", t1.id),
+                format!("formal-meter-{}-human", t1.id),
+                format!("formal-meter-{}-gray_release", t1.id),
+            ]
+        );
+        let after_record = persistent_db_snapshot(&fx.db_path);
+
+        // Lost-reply check via Status: cost_recorded is now true.
+        let st_recorded = query_ticket_status(&fx, &t1.id).await;
+        assert_eq!(st_recorded.lifecycle, TicketLifecycle::ReadyForFinal);
+        assert!(st_recorded.root_sealed);
+        assert!(st_recorded.cost_recorded);
+
+        // Resending RecordCost with a different meter response -> formal_idempotency_conflict, 0 writes.
+        let other_body = build_valid_meter_json(&cap, &fx.meter, "meter-resp-p7-different", 9_999);
+        let (rcr_conflict, raw_conflict) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::RecordCost {
+                ticket_id: t1.id.clone(),
+                profile_registration_id: fx.prof.id.clone(),
+                meter_response_utf8: other_body,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        assert!(rcr_conflict.is_err());
+        assert_bare_coded(&raw_conflict, "formal_idempotency_conflict");
+        assert_eq!(persistent_db_snapshot(&fx.db_path), after_record);
+
+        // Resending RecordCost with the exact same response -> idempotent replay, 0 writes.
+        let (rcr_replay, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::RecordCost {
+                ticket_id: t1.id.clone(),
+                profile_registration_id: fx.prof.id.clone(),
+                meter_response_utf8: fetched_good,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let rc_replay: RecordCostResponse = serde_json::from_value(rcr_replay.unwrap()).unwrap();
+        assert_eq!(rc_replay, rc_ok);
+        assert_eq!(persistent_db_snapshot(&fx.db_path), after_record);
+
+        // Finalize succeeds (proving SealBudget was not invalidated by stopping the dispatch group).
+        let (finr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.grader_peer.clone(),
+            fx.grader_secret,
+            FormalOperatorCommand::Finalize {
+                ticket_id: t1.id.clone(),
+            },
+        )
+        .await;
+        let fin: FinalizeResponse = serde_json::from_value(finr.unwrap()).unwrap();
+        fin.validate_shape().unwrap();
+        assert_eq!(
+            query_ticket_status(&fx, &t1.id).await.lifecycle,
+            TicketLifecycle::CompleteBatch
+        );
+        assert_eq!(
+            mock_count.load(Ordering::SeqCst),
+            model_calls_before_seal,
+            "meter failures, recovery, lost reply, and finalize must trigger 0 extra model requests"
+        );
+
+        // 5) Ticket 2: SealBudget succeeds, then meter is replaced via RegisterMeter + FreezeProfile v2.
+        //    CaptureCost, RecordCost, and Finalize ALL return formal_state_conflict(registration_stale)
+        //    with zero writes and zero new ledger events!
+        let (sb_t2, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::SealBudget {
+                ticket_id: t2.id.clone(),
+                reason: "seal-p7-t2".into(),
+            },
+        )
+        .await;
+        let sb_t2_resp: SealBudgetResponse = serde_json::from_value(sb_t2.unwrap()).unwrap();
+        assert!(sb_t2_resp.monetary_complete);
+
+        let meter_v2 = RegisteredResourceInstrumentation {
+            id: "meter-h212-p7-v2".into(),
+            schema_version: METER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: fx.host.id.clone(),
+            endpoint: "https://meter-v2.h212.invalid/v1/measure".into(),
+            instrumentation_code_digest: hash(b"h212-meter-code-v2"),
+            credential_environment_key: "RSIA_H212_UNUSED_METER_V2".into(),
+            credential_principal: fx.host.host_principal.clone(),
+            authorized_by: fx.set.administrator.actor.clone(),
+        };
+        let (rm_r, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::RegisterMeter {
+                meter: Box::new(meter_v2.clone()),
+            },
+        )
+        .await;
+        rm_r.unwrap();
+
+        let mut prof_v2 = fx.prof.clone();
+        prof_v2.version = 2;
+        prof_v2.resource_instrumentation_id = Some(meter_v2.id.clone());
+        prof_v2.id = prof_v2.recompute_id().unwrap();
+        let (fp_r, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof_v2),
+            },
+        )
+        .await;
+        fp_r.unwrap();
+
+        let after_rereg = persistent_db_snapshot(&fx.db_path);
+        for (label, peer, secret, cmd) in [
+            (
+                "capture_cost",
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: t2.id.clone(),
+                    profile_registration_id: fx.prof.id.clone(),
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            ),
+            (
+                "record_cost",
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: t2.id.clone(),
+                    profile_registration_id: fx.prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            ),
+            (
+                "finalize",
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::Finalize {
+                    ticket_id: t2.id.clone(),
+                },
+            ),
+        ] {
+            let (r, raw) = send_owned_cmd(fx.owner(), peer, secret, cmd).await;
+            assert!(r.is_err(), "{label} must fail after meter re-registration");
+            assert_state_conflict_coded(&raw, "registration_stale");
+            assert_eq!(
+                persistent_db_snapshot(&fx.db_path),
+                after_rereg,
+                "{label} registration_stale must write 0 rows and 0 ledger events"
+            );
+        }
+        assert_eq!(mock_count.load(Ordering::SeqCst), model_calls_before_seal);
+
+        meter_task.abort();
+        mock_task.abort();
+        fx.owner().store.close().await;
+        println!("{DONE}");
+    }
+
+    /// `plan2:H2-12` (8): line-by-line structural correspondence audit between
+    /// the frozen formal-socket norms (`docs/phase2/norms/n10c-formal-socket/`),
+    /// conformance vectors (`conformance-vectors/formal-socket/`), error code
+    /// registry (`governance/error-codes.toml`), and the live Rust structs,
+    /// constants, roles, refusal enums, derived IDs, and mapped symbols.
+    #[test]
+    fn h2_12_part8_formal_socket_structural_correspondence_audit() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let read_json = |rel: &str| -> Value {
+            let raw = std::fs::read_to_string(repo_root.join(rel))
+                .unwrap_or_else(|e| panic!("failed reading {rel}: {e}"));
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("failed parsing {rel}: {e}"))
+        };
+
+        let commands_norm = read_json("docs/phase2/norms/n10c-formal-socket/commands.json");
+        let transport_norm = read_json("docs/phase2/norms/n10c-formal-socket/transport.json");
+        let refusal_wire = read_json("conformance-vectors/formal-socket/refusal.wire.json");
+        let refusal_client = read_json("conformance-vectors/formal-socket/refusal.client.json");
+        let record_cost_resp =
+            read_json("conformance-vectors/formal-socket/record-cost.response.json");
+        let derived_ids = read_json("conformance-vectors/formal-socket/derived-ids.json");
+        let fixed_digests = read_json("conformance-vectors/formal-socket/fixed-digests.json");
+
+        // 1) Transport & lease & meter constants correspondence.
+        assert_eq!(
+            MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES as u64,
+            transport_norm["max_request_frame_bytes"]["commit_execution"]
+                .as_u64()
+                .unwrap()
+        );
+        assert_eq!(
+            MAX_RECORD_COST_REQUEST_FRAME_BYTES as u64,
+            transport_norm["max_request_frame_bytes"]["record_cost"]
+                .as_u64()
+                .unwrap()
+        );
+        assert_eq!(
+            MAX_DEFAULT_REQUEST_FRAME_BYTES as u64,
+            transport_norm["max_request_frame_bytes"]["other"]
+                .as_u64()
+                .unwrap()
+        );
+        assert_eq!(
+            MAX_RESPONSE_FRAME_BYTES as u64,
+            transport_norm["max_response_frame_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(
+            FORMAL_LEASE_SECONDS_MIN,
+            transport_norm["lease_seconds"]["minimum"].as_i64().unwrap()
+        );
+        assert_eq!(
+            FORMAL_LEASE_SECONDS_MAX,
+            transport_norm["lease_seconds"]["maximum"].as_i64().unwrap()
+        );
+        assert_eq!(
+            FORMAL_LEASE_EXPIRING_MARGIN_SECONDS,
+            transport_norm["lease_seconds"]["min_remaining_before_dispatch"]
+                .as_i64()
+                .unwrap()
+        );
+        assert_eq!(HOST_METER_MAX_BODY_BYTES, 524_288);
+        assert_eq!(HOST_METER_TIMEOUT_SECS, 120);
+
+        let expected_meter_failures: Vec<String> =
+            commands_norm["meter_failure"]["response_unusable"]["when"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+        let actual_meter_failures: Vec<String> = [
+            HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch,
+            HostMeterFailureKind::ConnectFailed,
+            HostMeterFailureKind::Timeout,
+            HostMeterFailureKind::HttpNon2xx,
+            HostMeterFailureKind::BodyOverLimit,
+            HostMeterFailureKind::BodyNotJson,
+            HostMeterFailureKind::BodyContainsSecret,
+        ]
+        .into_iter()
+        .map(|k| k.as_str().to_owned())
+        .collect();
+        assert_eq!(actual_meter_failures, expected_meter_failures);
+
+        // 2) All 10 commands in commands.json: wire operation name, allowed_roles(), and frame cap.
+        let dummy_digest = "a".repeat(64);
+        let sample_cmds: Vec<(&str, FormalOperatorCommand)> = vec![
+            (
+                "prepare_execution",
+                FormalOperatorCommand::PrepareExecution {
+                    ticket_id: "ticket-1".into(),
+                    target_id: "target-1".into(),
+                    side: ExecutionSide::Candidate,
+                    mandatory_context: "ctx".into(),
+                    task_input_utf8: "task".into(),
+                    max_cost_micros: 10,
+                    lease_seconds: 3_600,
+                    client_code_digest: dummy_digest.clone(),
+                    client_workspace: "/srv/host".into(),
+                },
+            ),
+            (
+                "commit_execution",
+                FormalOperatorCommand::CommitExecution {
+                    ticket_id: "ticket-1".into(),
+                    target_id: "target-1".into(),
+                    side: ExecutionSide::Candidate,
+                    dispatch_id: "dispatch-1".into(),
+                    latency_micros: 1,
+                    client_code_digest: dummy_digest.clone(),
+                    client_workspace: "/srv/host".into(),
+                    outcome: CommitExecutionOutcome::Failed {},
+                },
+            ),
+            (
+                "prepare_grade",
+                FormalOperatorCommand::PrepareGrade {
+                    ticket_id: "ticket-1".into(),
+                    target_id: "target-1".into(),
+                },
+            ),
+            (
+                "commit_grade",
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: "ticket-1".into(),
+                    target_id: "target-1".into(),
+                    candidate_execution_receipt_id: "r1".into(),
+                    baseline_execution_receipt_id: "r2".into(),
+                    client_code_digest: dummy_digest.clone(),
+                    client_workspace: "/srv/grader".into(),
+                },
+            ),
+            (
+                "seal_budget",
+                FormalOperatorCommand::SealBudget {
+                    ticket_id: "ticket-1".into(),
+                    reason: "seal".into(),
+                },
+            ),
+            (
+                "capture_cost",
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: "ticket-1".into(),
+                    profile_registration_id: "prof-1".into(),
+                    client_code_digest: dummy_digest.clone(),
+                    client_workspace: "/srv/host".into(),
+                },
+            ),
+            (
+                "record_cost",
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: "ticket-1".into(),
+                    profile_registration_id: "prof-1".into(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: dummy_digest.clone(),
+                    client_workspace: "/srv/host".into(),
+                },
+            ),
+            (
+                "finalize",
+                FormalOperatorCommand::Finalize {
+                    ticket_id: "ticket-1".into(),
+                },
+            ),
+            (
+                "status",
+                FormalOperatorCommand::Status {
+                    ticket_id: None,
+                    pointer_profile_id: None,
+                },
+            ),
+            (
+                "stage",
+                FormalOperatorCommand::StageByReference {
+                    request: StageByReferenceRequest {
+                        schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                        candidate_id: "cand-1".into(),
+                        bundle_digest: dummy_digest.clone(),
+                    },
+                },
+            ),
+        ];
+        let norm_cmds = commands_norm["commands"].as_array().unwrap();
+        assert_eq!(sample_cmds.len(), norm_cmds.len());
+        for (expected_op, cmd) in &sample_cmds {
+            let entry = norm_cmds
+                .iter()
+                .find(|c| c["operation"].as_str() == Some(*expected_op))
+                .unwrap_or_else(|| panic!("missing operation {expected_op} in commands.json"));
+            let wire_val = serde_json::to_value(cmd).unwrap();
+            assert_eq!(wire_val["operation"].as_str(), Some(*expected_op));
+
+            let norm_roles: Vec<Role> = entry["callers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| match r.as_str().unwrap() {
+                    "host" => Role::Host,
+                    "grader" => Role::Evaluator,
+                    "administrator" => Role::Admin,
+                    "worker" => Role::Worker,
+                    other => panic!("unexpected caller role {other}"),
+                })
+                .collect();
+            let actual_roles = cmd.allowed_roles();
+            assert_eq!(
+                actual_roles.len(),
+                norm_roles.len(),
+                "role count mismatch for {expected_op}"
+            );
+            for r in &norm_roles {
+                assert!(
+                    actual_roles.contains(r),
+                    "missing role {r:?} for {expected_op}"
+                );
+            }
+
+            let expected_cap = match *expected_op {
+                "commit_execution" => MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES,
+                "record_cost" => MAX_RECORD_COST_REQUEST_FRAME_BYTES,
+                _ => MAX_DEFAULT_REQUEST_FRAME_BYTES,
+            };
+            assert_eq!(cmd.max_request_frame_bytes(), expected_cap);
+        }
+
+        // 3) Closed refusal states, bare codes, delivery-surface causes, and error-codes.toml membership.
+        let norm_states: Vec<String> = commands_norm["state_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        let wire_states: Vec<String> =
+            refusal_wire["properties"]["error"]["oneOf"][0]["properties"]["details"]["properties"]
+                ["state"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+        let client_states: Vec<String> =
+            refusal_client["properties"]["details"]["properties"]["state"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+        assert_eq!(norm_states.len(), 29);
+        assert_eq!(norm_states, wire_states);
+        assert_eq!(norm_states, client_states);
+        for s in &norm_states {
+            let parsed: FormalStateConflictState = serde_json::from_value(json!(s)).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), json!(s));
+        }
+
+        let client_error_codes: BTreeSet<String> =
+            refusal_client["properties"]["details"]["properties"]["error_code"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+        assert_eq!(client_error_codes.len(), 22);
+        let client_causes: Vec<String> =
+            refusal_client["properties"]["details"]["properties"]["cause"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+        assert_eq!(client_causes.len(), 8);
+
+        let wire_bare_codes: Vec<String> =
+            refusal_wire["properties"]["error"]["oneOf"][1]["properties"]["code"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+        assert_eq!(wire_bare_codes.len(), 17);
+        for c in &wire_bare_codes {
+            let parsed: FormalRefusalCode = serde_json::from_value(json!(c)).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), json!(c));
+        }
+        assert_eq!(
+            FormalOperatorRefusal::authority_unavailable_client_refusal(),
+            json!({
+                "status": "refused",
+                "reason": "conflict",
+                "details": {"error_code": "formal_authority_unavailable"}
+            })
+        );
+
+        let missing_causes: Vec<String> = commands_norm["cause_values"]["delivery_surface_missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        for c in &missing_causes {
+            let p: DeliverySurfaceMissingCause = serde_json::from_value(json!(c)).unwrap();
+            assert_eq!(serde_json::to_value(p).unwrap(), json!(c));
+        }
+        let not_cur_causes: Vec<String> =
+            commands_norm["cause_values"]["delivery_surface_not_current"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+        for c in &not_cur_causes {
+            let p: DeliverySurfaceNotCurrentCause = serde_json::from_value(json!(c)).unwrap();
+            assert_eq!(serde_json::to_value(p).unwrap(), json!(c));
+        }
+        let incompat_causes: Vec<String> =
+            commands_norm["cause_values"]["delivery_surface_incompatible"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+        for c in &incompat_causes {
+            let p: DeliverySurfaceIncompatibleCause = serde_json::from_value(json!(c)).unwrap();
+            assert_eq!(serde_json::to_value(p).unwrap(), json!(c));
+        }
+
+        // Verify all 25 codes from commands.json exist in governance/error-codes.toml.
+        let err_toml =
+            std::fs::read_to_string(repo_root.join("governance/error-codes.toml")).unwrap();
+        let registered_codes: BTreeSet<String> = err_toml
+            .lines()
+            .filter_map(|line| {
+                let t = line.trim();
+                t.strip_prefix("code = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let mut expected_codes = BTreeSet::new();
+        for c in commands_norm["codes_for_all_commands"].as_array().unwrap() {
+            expected_codes.insert(c.as_str().unwrap().to_owned());
+        }
+        for cmd in norm_cmds {
+            for c in cmd["specific_codes"].as_array().unwrap() {
+                expected_codes.insert(c.as_str().unwrap().to_owned());
+            }
+        }
+        for (_, list) in commands_norm["existing_command_codes"].as_object().unwrap() {
+            for c in list.as_array().unwrap() {
+                expected_codes.insert(c.as_str().unwrap().to_owned());
+            }
+        }
+        for (k, _) in commands_norm["non_socket_codes"].as_object().unwrap() {
+            expected_codes.insert(k.clone());
+        }
+        assert_eq!(expected_codes.len(), 25);
+        for code in &expected_codes {
+            assert!(
+                registered_codes.contains(code),
+                "formal-socket code {code} missing from governance/error-codes.toml"
+            );
+        }
+
+        // 4) Exact RecordCost 5-dimension ordering correspondence.
+        let prefix_items = record_cost_resp["properties"]["measurement_source_ids"]["prefixItems"]
+            .as_array()
+            .unwrap();
+        assert_eq!(prefix_items.len(), EPISODE_COST_DIMENSIONS.len());
+        for (item, dim) in prefix_items.iter().zip(EPISODE_COST_DIMENSIONS.iter()) {
+            let pat = item["pattern"].as_str().unwrap();
+            assert!(
+                pat.contains(&format!("-{dim}")),
+                "dimension {dim} mismatch in record-cost.response.json pattern {pat}"
+            );
+        }
+
+        // 5) Mapped production symbol existence audit across crates.
+        let formal_src =
+            std::fs::read_to_string(repo_root.join("crates/evo-engine/src/formal_authority.rs"))
+                .unwrap();
+        let broker_src =
+            std::fs::read_to_string(repo_root.join("crates/evo-engine/src/broker.rs")).unwrap();
+        let eval_src =
+            std::fs::read_to_string(repo_root.join("crates/evo-engine/src/streaming_evaluator.rs"))
+                .unwrap();
+        let budget_src =
+            std::fs::read_to_string(repo_root.join("crates/evo-storage/src/budget.rs")).unwrap();
+        for (src, sym) in [
+            (&broker_src, "fn dispatch_formal_task("),
+            (&broker_src, "require_new_dispatch_sampling()"),
+            (&formal_src, "fn prepare_formal_task("),
+            (&formal_src, "fn verify_formal_task_in_session("),
+            (&formal_src, "fn validate_in_session("),
+            (&formal_src, "pub fn require_new_dispatch_sampling("),
+            (&formal_src, "struct FormalProviderCaptureRecord"),
+            (&formal_src, "fn validate_provider_response("),
+            (&formal_src, "fn verify_provider_registration("),
+            (&formal_src, "fn persist_formal_capture("),
+            (&formal_src, "struct IndependentGradeCapture"),
+            (&formal_src, "fn capture_episode_cost("),
+            (&formal_src, "fn record_meter_sources_and_cost_in_session("),
+            (&formal_src, "fn allowed_roles(&self)"),
+            (&formal_src, "fn principal_action_id("),
+            (&eval_src, "fn start_execution("),
+            (&eval_src, "struct ExecutionReceiptRequest"),
+            (&eval_src, "fn record_execution_receipt("),
+            (&eval_src, "struct GraderReceiptRequest"),
+            (&eval_src, "fn record_grader_receipt("),
+            (&eval_src, "fn finalize_complete("),
+            (&budget_src, "fn refence_reserved_budget_call("),
+            (&budget_src, "fn mark_budget_call_uncertain("),
+            (&budget_src, "fn stop_dispatch_group("),
+            (&budget_src, "fn seal_root_budget("),
+        ] {
+            assert!(
+                src.contains(sym),
+                "mapped structural symbol {sym} missing from production source"
+            );
+        }
+
+        // Verify all existing_variants in commands.json exist on FormalOperatorCommand.
+        for (_, entry) in commands_norm["existing_variants"]["commands"]
+            .as_object()
+            .unwrap()
+        {
+            for v in entry["variants"].as_array().unwrap() {
+                let name = v["name"].as_str().unwrap();
+                assert!(
+                    formal_src.contains(name),
+                    "existing variant {name} missing from formal_authority.rs"
+                );
+            }
+        }
+
+        // 6) Derived IDs & fixed digests byte-for-byte correspondence.
+        for case in derived_ids["cases"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let input = &case["input"];
+            match id {
+                "call_id" => {
+                    let req = input["request_digest"].as_str().unwrap();
+                    let got = format!("formal-call-{}", &hash(req.as_bytes())[..32]);
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "capture_id" => {
+                    let did = input["dispatch_id"].as_str().unwrap();
+                    let got = format!("formal-capture-{}", &hash(did.as_bytes())[..32]);
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "execution_receipt_id" => {
+                    let did = input["dispatch_id"].as_str().unwrap();
+                    let got = format!("formal-execution-{}", &hash(did.as_bytes())[..32]);
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "output_artifact_id" => {
+                    let did = input["dispatch_id"].as_str().unwrap();
+                    let got = format!("formal-output-{}", &hash(did.as_bytes())[..32]);
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "grader_receipt_id" => {
+                    let got = format!(
+                        "formal-grader-{}",
+                        &fingerprint(&(
+                            input["ticket_id"].as_str().unwrap(),
+                            input["target_id"].as_str().unwrap()
+                        ))
+                        .unwrap()[..32]
+                    );
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "grade_capture_id" => {
+                    let got = format!(
+                        "formal-grade-{}",
+                        &fingerprint(&(
+                            input["ticket_id"].as_str().unwrap(),
+                            input["target_id"].as_str().unwrap()
+                        ))
+                        .unwrap()[..32]
+                    );
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "episode_cost_id" => {
+                    let got = format!("formal-cost-{}", input["ticket_id"].as_str().unwrap());
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "measurement_source_ids" => {
+                    let tid = input["ticket_id"].as_str().unwrap();
+                    let got: Vec<String> = EPISODE_COST_DIMENSIONS
+                        .iter()
+                        .map(|d| format!("formal-meter-{tid}-{d}"))
+                        .collect();
+                    let expected: Vec<String> = case["expected"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect();
+                    assert_eq!(got, expected);
+                }
+                "measurement_request_digest" => {
+                    let req: EpisodeResourceMeasurementRequestV1 =
+                        serde_json::from_value(input.clone()).unwrap();
+                    assert_eq!(
+                        evo_core::canonical_fingerprint(&req).unwrap(),
+                        case["expected"].as_str().unwrap()
+                    );
+                }
+                "environment_signature_id" => {
+                    let got = environment_signature_id(
+                        input["subject_kind"].as_str().unwrap(),
+                        input["subject_id"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "principal_action_id" => {
+                    let role = match input["role"].as_str().unwrap() {
+                        "worker" => Role::Worker,
+                        "host" => Role::Host,
+                        "evaluator" => Role::Evaluator,
+                        "admin" => Role::Admin,
+                        other => panic!("unexpected role {other}"),
+                    };
+                    let got = principal_action_id(
+                        input["kind"].as_str().unwrap(),
+                        input["id"].as_str().unwrap(),
+                        role,
+                    )
+                    .unwrap();
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "registered_formal_host_v3_id" => {
+                    let mut v = input.clone();
+                    v["id"] = json!("");
+                    let host: RegisteredFormalHostV3 = serde_json::from_value(v).unwrap();
+                    assert_eq!(
+                        host.recompute_id().unwrap(),
+                        case["expected"].as_str().unwrap()
+                    );
+                }
+                "formal_registration_version_id" => {
+                    let got = FormalRegistrationVersion::compute_id(
+                        input["namespace"].as_str().unwrap(),
+                        input["profile_id"].as_str().unwrap(),
+                        input["version"].as_u64().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                other => panic!("unhandled derived-ids vector case: {other}"),
+            }
+        }
+
+        for case in fixed_digests["cases"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let input = &case["input"];
+            match id {
+                "serving_witness_operation" => {
+                    let (got, _) = serving_content_witness_coords(
+                        input["namespace"].as_str().unwrap(),
+                        input["kind"].as_str().unwrap(),
+                        input["id"].as_str().unwrap(),
+                        &json!({}),
+                    )
+                    .unwrap();
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                    assert_eq!(got.len() as u64, case["expected_bytes"].as_u64().unwrap());
+                }
+                "serving_witness_entity" => {
+                    let (_, got) = serving_content_witness_coords(
+                        input["namespace"].as_str().unwrap(),
+                        input["kind"].as_str().unwrap(),
+                        input["id"].as_str().unwrap(),
+                        &input["body"],
+                    )
+                    .unwrap();
+                    assert_eq!(got, case["expected"].as_str().unwrap());
+                }
+                "stage_by_reference_command" => {
+                    let cmd: FormalOperatorCommand = serde_json::from_value(input.clone()).unwrap();
+                    assert_eq!(
+                        cmd.authentication_digest().unwrap(),
+                        case["expected"].as_str().unwrap()
+                    );
+                    assert_eq!(
+                        stage_by_reference_command_digest(
+                            input["request"]["candidate_id"].as_str().unwrap(),
+                            input["request"]["bundle_digest"].as_str().unwrap(),
+                        )
+                        .unwrap(),
+                        case["expected"].as_str().unwrap()
+                    );
+                }
+                other => panic!("unhandled fixed-digests vector case: {other}"),
+            }
+        }
+    }
+}
