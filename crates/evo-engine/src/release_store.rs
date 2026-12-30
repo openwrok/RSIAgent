@@ -1013,6 +1013,96 @@ impl ReleaseStore {
         Ok(record)
     }
 
+    /// Loads every chain-validated, `ToolOnly`-admissible `HostSurfaceRecordV2`
+    /// in `ctx.namespace()` whose `manifest.host` is in `host_classes`, paired
+    /// with its first-seen `host_surface.register` audit sequence number
+    /// (plan2:D-59, plan2:MT-20, plan2:MT-21).
+    ///
+    /// Called only at startup or surface registration refresh, never on prepare
+    /// hot paths.
+    pub async fn list_live_host_surfaces_v2_by_class(
+        ctx: &Context,
+        store: &Store,
+        host_classes: &BTreeSet<String>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(HostSurfaceRecordV2, i64)>>> {
+        ctx.require(&[Role::Admin])?;
+        let mut by_class: std::collections::BTreeMap<String, Vec<(HostSurfaceRecordV2, i64)>> =
+            std::collections::BTreeMap::new();
+        if host_classes.is_empty() {
+            return Ok(by_class);
+        }
+        let fs_read_caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".to_string()]),
+            granted: BTreeSet::from(["fs_read".to_string()]),
+        };
+        let mut session = store.session().await?;
+        let first_seqs = session.host_surface_register_first_seqs(ctx).await?;
+        let mut after_rowid = None;
+        let mut candidate_ids = Vec::new();
+        loop {
+            let page = session
+                .object_rows_page(ctx, "artifact", after_rowid)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                after_rowid = Some(row.rowid);
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.body) else {
+                    continue;
+                };
+                if value
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(HOST_SURFACE_RECORD_SCHEMA_V2)
+                {
+                    continue;
+                }
+                let Some(host) = value
+                    .get("manifest")
+                    .and_then(|manifest| manifest.get("host"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                if host_classes.contains(host) {
+                    candidate_ids.push(row.id);
+                }
+            }
+        }
+        for id in candidate_ids {
+            let Some(&first_seq) = first_seqs.get(&id) else {
+                continue;
+            };
+            let record =
+                match validate_host_surface_v2_live_in_session(&mut session, ctx, &id).await {
+                    Ok(record) => record,
+                    Err(err) if is_skippable_surface_refusal(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+            if validate_host_surface_v2_new_use(&record.manifest).is_err() {
+                continue;
+            }
+            if validate_host_capability_level(
+                &record.manifest,
+                &fs_read_caps,
+                CapabilityLevel::ToolOnly,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if host_classes.contains(&record.manifest.host) {
+                by_class
+                    .entry(record.manifest.host.clone())
+                    .or_default()
+                    .push((record, first_seq));
+            }
+        }
+        session.commit().await?;
+        Ok(by_class)
+    }
+
     pub async fn prepare_run(
         ctx: &Context,
         store: &Store,
@@ -2232,6 +2322,19 @@ fn validate_host_surface_v2_predecessor(
         ));
     }
     Ok(())
+}
+
+fn is_skippable_surface_refusal(err: &Error) -> bool {
+    match err {
+        Error::Invalid(_) | Error::Forbidden | Error::NotFound => true,
+        Error::Conflict(msg) => msg != "audit chain or payload mismatch",
+        Error::Capacity(_)
+        | Error::Budget
+        | Error::Cancelled
+        | Error::ClockRegressed
+        | Error::OccurrenceTimeColumnInvalid
+        | Error::Internal => false,
+    }
 }
 
 /// Iterative exact-id chain re-read: no fabricated predecessor or depth quota.

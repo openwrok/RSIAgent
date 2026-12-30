@@ -1847,6 +1847,7 @@ pub struct Store {
     root: PathBuf,
     blob_lock: Arc<RwLock<()>>,
     inflight_prepare: Arc<std::sync::atomic::AtomicU64>,
+    host_surface_audit_scans: Arc<std::sync::atomic::AtomicU64>,
     /// Per-namespace verified audit prefix. A witness read verifies only the
     /// rows appended after this prefix instead of re-hashing the whole chain;
     /// see `verified_audit_selection`.
@@ -1870,6 +1871,7 @@ pub struct Session {
     tx: Transaction<'static, Sqlite>,
     blob_write: Option<(PathBuf, OwnedRwLockWriteGuard<()>)>,
     audit_chain: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<AuditWalkState>>>>,
+    host_surface_audit_scans: Arc<std::sync::atomic::AtomicU64>,
     clock: Clock,
     limits: CapacityLimits,
 }
@@ -4012,10 +4014,17 @@ impl Store {
             root,
             blob_lock: Arc::new(RwLock::new(())),
             inflight_prepare: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            host_surface_audit_scans: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             audit_chain: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             clock,
             limits,
         })
+    }
+    /// Number of `host_surface.register` audit table scans executed on this
+    /// store (plan2:D-59, plan2:MT-21).
+    pub fn host_surface_audit_scan_count(&self) -> u64 {
+        self.host_surface_audit_scans
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
     /// This store's time in Unix seconds.
     pub fn now(&self) -> Result<i64> {
@@ -4032,6 +4041,7 @@ impl Store {
             tx: self.pool.begin().await.map_err(internal)?,
             blob_write: None,
             audit_chain: self.audit_chain.clone(),
+            host_surface_audit_scans: self.host_surface_audit_scans.clone(),
             clock: self.clock.clone(),
             limits: self.limits,
         })
@@ -4050,6 +4060,7 @@ impl Store {
                 .map_err(internal)?,
             blob_write: Some((self.root.clone(), guard)),
             audit_chain: self.audit_chain.clone(),
+            host_surface_audit_scans: self.host_surface_audit_scans.clone(),
             clock: self.clock.clone(),
             limits: self.limits,
         })
@@ -5769,6 +5780,45 @@ impl Session {
                 Err(Error::Conflict("management_job_invalid_shape".into()))
             }
         }
+    }
+
+    /// Returns the earliest persisted `audit.seq` for every
+    /// `host_surface.register` entity in `ctx.namespace()` (plan2:D-59,
+    /// plan2:MT-21). Intended only for startup and registration refresh, never
+    /// for prepare hot paths.
+    pub async fn host_surface_register_first_seqs(
+        &mut self,
+        ctx: &Context,
+    ) -> Result<std::collections::BTreeMap<String, i64>> {
+        ctx.require(&[Role::Admin])?;
+        self.host_surface_audit_scans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tracing::debug!(
+            target: "rsia::audit_query",
+            operation = "host_surface.register",
+            namespace = ctx.namespace(),
+            "scan_host_surface_register_audit"
+        );
+        let rows = sqlx::query(
+            "SELECT json_extract(payload, '$.entity') AS entity, MIN(seq) AS first_seq
+             FROM audit
+             WHERE namespace = ?1
+               AND json_valid(payload)
+               AND json_extract(payload, '$.operation') = 'host_surface.register'
+               AND json_type(payload, '$.entity') = 'text'
+             GROUP BY json_extract(payload, '$.entity')",
+        )
+        .bind(ctx.namespace())
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let mut seqs = std::collections::BTreeMap::new();
+        for row in rows {
+            let entity: String = row.try_get("entity").map_err(internal)?;
+            let first_seq: i64 = row.try_get("first_seq").map_err(internal)?;
+            seqs.insert(entity, first_seq);
+        }
+        Ok(seqs)
     }
 
     /// Read a bounded page without truncating the collection. Keep this Session
