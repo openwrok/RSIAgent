@@ -210,6 +210,17 @@ impl Fixture {
         skill: SkillSnapshot,
         profile_id: &str,
     ) -> ResolvedBundleV3 {
+        Self::skill_bundle_at_watermark(store, executor, environment, skill, profile_id, 1).await
+    }
+
+    async fn skill_bundle_at_watermark(
+        store: &Store,
+        executor: &Context,
+        environment: &str,
+        skill: SkillSnapshot,
+        profile_id: &str,
+        watermark: u64,
+    ) -> ResolvedBundleV3 {
         let profile = Profile {
             id: profile_id.into(),
             evolution_enabled: true,
@@ -237,13 +248,19 @@ impl Fixture {
                 revoked: &Default::default(),
             },
             environment,
-            1,
+            watermark,
         )
         .await
         .unwrap();
-        trusted_compiler_inputs::persist_bundle_current(store, executor, &bundle, environment, 1)
-            .await
-            .unwrap();
+        trusted_compiler_inputs::persist_bundle_current(
+            store,
+            executor,
+            &bundle,
+            environment,
+            watermark,
+        )
+        .await
+        .unwrap();
         bundle
     }
 
@@ -280,10 +297,20 @@ impl Fixture {
     }
 
     async fn journal(&self, fact: StageFact, request: &DevelopmentRunRequest) -> String {
+        self.journal_using(fact, &request.candidate_bundle_digest, request)
+            .await
+    }
+
+    async fn journal_using(
+        &self,
+        fact: StageFact,
+        bundle_digest: &str,
+        request: &DevelopmentRunRequest,
+    ) -> String {
         let inputs = trusted_compiler_inputs::bundle_use_current(
             &self.store,
             &self.executor,
-            &request.candidate_bundle_digest,
+            bundle_digest,
             &request.environment_digest,
             request.revoke_watermark,
         )
@@ -314,7 +341,7 @@ impl Fixture {
             .collect();
         dependencies.push(StageDependency {
             kind: "revoke_watermark".into(),
-            id: "1".into(),
+            id: request.revoke_watermark.to_string(),
         });
         let (kind, payload) = match report {
             None => {
@@ -2308,6 +2335,80 @@ async fn only_the_zero_skill_baseline_may_be_an_empty_parent() {
         projection_refusal(f.runner().run(request.clone()).await);
         assert!(f.calls(&request).await.is_empty());
     }
+}
+
+/// Only the zero-skill baseline of an empty root may be read at its own
+/// watermark after a later revocation. Any non-zero parent bundle and any
+/// candidate bundle from before the revocation must be refused at the current
+/// watermark.
+#[tokio::test]
+async fn revocation_refuses_stale_non_zero_parent_and_stale_candidate_bundles() {
+    let _workspace = CONFIG_WORKSPACE_TEST_GATE.lock().await;
+    let mut f = same_root(LOW, HIGH).await;
+    let environment = f.control.environment_digest.clone();
+    let zero_w1 = Fixture::bundle_in(&f.store, &f.executor, &environment, "", "one-root").await;
+    let non_zero_parent_w1 = f.parent.clone();
+    let stale_candidate_w1 = f.candidate.clone();
+
+    let mut s = f.store.session().await.unwrap();
+    let watermark: u64 = s
+        .bump_watermark(&ctx("admin", Role::Admin), &d("post-parent-revocation"))
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    s.commit().await.unwrap();
+    assert_eq!(watermark, 2);
+
+    let fresh_candidate_w2 = Fixture::skill_bundle_at_watermark(
+        &f.store,
+        &f.executor,
+        &environment,
+        SkillSnapshot {
+            content: HIGH.into(),
+            applicability: "after-revocation".into(),
+            ..SkillSnapshot::empty()
+        },
+        "one-root",
+        watermark,
+    )
+    .await;
+
+    // 1. Stale non-zero parent at watermark 1 with fresh candidate at watermark 2:
+    // must be refused (must NOT fall back to the parent's own watermark).
+    f.parent = non_zero_parent_w1;
+    f.candidate = fresh_candidate_w2.clone();
+    let mut stale_parent_req = f.request("stale-non-zero-parent");
+    stale_parent_req.revoke_watermark = watermark;
+    f.journal(f.facts(&stale_parent_req, None), &stale_parent_req)
+        .await;
+    projection_refusal(f.runner().run(stale_parent_req.clone()).await);
+    assert!(f.calls(&stale_parent_req).await.is_empty());
+
+    // 2. Zero-skill parent at watermark 1 with stale candidate at watermark 1:
+    // candidate side must be refused at watermark 2.
+    f.parent = zero_w1.clone();
+    f.candidate = stale_candidate_w1;
+    let mut stale_candidate_req = f.request("stale-candidate");
+    stale_candidate_req.revoke_watermark = watermark;
+    f.journal_using(
+        f.facts(&stale_candidate_req, None),
+        &fresh_candidate_w2.digest,
+        &stale_candidate_req,
+    )
+    .await;
+    projection_refusal(f.runner().run(stale_candidate_req.clone()).await);
+    assert!(f.calls(&stale_candidate_req).await.is_empty());
+
+    // 3. Contrast: zero-skill parent at watermark 1 with fresh candidate at
+    // watermark 2 succeeds.
+    f.parent = zero_w1;
+    f.candidate = fresh_candidate_w2;
+    let mut valid_req = f.request("zero-parent-fresh-candidate");
+    valid_req.revoke_watermark = watermark;
+    let (report, _, _) = f.execute(&valid_req).await;
+    assert_eq!(report.results[0].parent_score_micros, 0);
+    assert_eq!(report.results[0].candidate_score_micros, 1_000_000);
 }
 
 #[tokio::test]
