@@ -211,7 +211,18 @@ impl BridgeServer {
         let refreshed = match refresh_active_bank_epoch(&self.client, &self.startup, &bank_id).await
         {
             Ok(bank) => bank,
-            Err(err) => return structured_error(err.code(), None),
+            Err(BridgeError::ServeUnreachable) => {
+                return structured_error("serve_unreachable", None);
+            }
+            Err(err) => {
+                let diagnostic = json!({
+                    "event": "epoch_refresh_failed",
+                    "reason": err.code(),
+                })
+                .to_string();
+                (self.stderr_sink)(&diagnostic);
+                return first.into_tool_result();
+            }
         };
 
         self.update_active_bank(refreshed.clone());
