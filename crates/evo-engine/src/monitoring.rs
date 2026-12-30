@@ -2838,6 +2838,70 @@ pub mod findings {
         Skills,
     }
 
+    /// Instance capacity classes whose partial indexes carry marked
+    /// (`rsia.redacted.v1`) rows (plan2:A1-20, plan2:D-104).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MarkedRowClass {
+        Runs,
+        Events,
+        Skills,
+    }
+
+    impl MarkedRowClass {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Runs => "runs",
+                Self::Events => "events",
+                Self::Skills => "skills",
+            }
+        }
+    }
+
+    /// Per-item warning thresholds (`K`) for marked cleared rows inside the
+    /// capacity partial indexes. `None` means `K` has not yet been measured on
+    /// the authoritative environment, so no warning is emitted.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct MarkedRowThresholds {
+        pub runs: Option<u64>,
+        pub events: Option<u64>,
+        pub skills: Option<u64>,
+    }
+
+    impl MarkedRowThresholds {
+        pub const UNMEASURED: Self = Self {
+            runs: None,
+            events: None,
+            skills: None,
+        };
+    }
+
+    /// Build index-only cleared-row health check conditions from
+    /// [`evo_storage::capacity::MarkedCapacityRows`]. Exceeding `K` produces a
+    /// `warn` finding under [`Kind::CapacityNearLimit`] and never refuses
+    /// admission.
+    pub fn marked_capacity_conditions(
+        counts: evo_storage::capacity::MarkedCapacityRows,
+        thresholds: MarkedRowThresholds,
+    ) -> Vec<Condition> {
+        vec![
+            Condition::CapacityClearedRowsOverThreshold {
+                class: MarkedRowClass::Runs,
+                marked_rows: counts.runs,
+                threshold: thresholds.runs,
+            },
+            Condition::CapacityClearedRowsOverThreshold {
+                class: MarkedRowClass::Events,
+                marked_rows: counts.events,
+                threshold: thresholds.events,
+            },
+            Condition::CapacityClearedRowsOverThreshold {
+                class: MarkedRowClass::Skills,
+                marked_rows: counts.skills,
+                threshold: thresholds.skills,
+            },
+        ]
+    }
+
     /// One condition as read. Times ending in `_s` are stored in seconds.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Condition {
@@ -2884,6 +2948,15 @@ pub mod findings {
             limit: Limit,
             used: u64,
             cap: u64,
+        },
+        /// Index-only count of marked (`rsia.redacted.v1`) rows in a capacity
+        /// partial index exceeds threshold `K`: warns without refusing and
+        /// states honestly that no in-place reclaim exists (plan2:A1-20,
+        /// plan2:D-104).
+        CapacityClearedRowsOverThreshold {
+            class: MarkedRowClass,
+            marked_rows: u64,
+            threshold: Option<u64>,
         },
         RevokeCleanupPending {
             source_id: String,
@@ -3007,9 +3080,16 @@ pub mod findings {
     }
 
     fn is_instance_limit(finding: &Finding) -> bool {
-        ["runs:", "events:", "skills:"]
-            .iter()
-            .any(|name| finding.subject_id.starts_with(name))
+        [
+            "runs:",
+            "events:",
+            "skills:",
+            "runs_cleared_rows:",
+            "events_cleared_rows:",
+            "skills_cleared_rows:",
+        ]
+        .iter()
+        .any(|name| finding.subject_id.starts_with(name))
     }
 
     /// The finding a condition gives at `as_of_ms`. `None` only for a count
@@ -3164,6 +3244,30 @@ pub mod findings {
                         "{} of {} is at {percent}% of limit",
                         limit.name(),
                         limit.bank().map_or_else(|| "instance".to_owned(), shown)
+                    ),
+                    None,
+                )
+            }
+            Condition::CapacityClearedRowsOverThreshold {
+                class,
+                marked_rows,
+                threshold,
+            } => {
+                let Some(k) = threshold else {
+                    return Ok(None);
+                };
+                if marked_rows <= k {
+                    return Ok(None);
+                }
+                let subject = format!("{}_cleared_rows:instance", class.name());
+                (
+                    Kind::CapacityNearLimit,
+                    Warn,
+                    subject.clone(),
+                    format!("{subject}:{}", utc_month(as_of_ms)),
+                    format!(
+                        "{} marked cleared rows on instance is {marked_rows} (above threshold {k}; no in-place reclaim exists)",
+                        class.name()
                     ),
                     None,
                 )
@@ -3508,6 +3612,228 @@ pub mod findings {
                 cap: 0,
             };
             assert!(describe(&none, DEC).is_err());
+        }
+
+        #[test]
+        fn cleared_rows_health_warning_warns_above_k_and_states_no_in_place_reclaim() {
+            // Unmeasured K emits no warning.
+            let unmeasured = marked_capacity_conditions(
+                evo_storage::capacity::MarkedCapacityRows {
+                    runs: 10_000,
+                    events: 10_000,
+                    skills: 10_000,
+                },
+                MarkedRowThresholds::UNMEASURED,
+            );
+            for cond in &unmeasured {
+                assert_eq!(describe(cond, DEC).unwrap(), None);
+            }
+
+            // At or below K emits no warning; strictly above K emits Warn (never Critical).
+            let at_k = Condition::CapacityClearedRowsOverThreshold {
+                class: MarkedRowClass::Runs,
+                marked_rows: 100,
+                threshold: Some(100),
+            };
+            assert_eq!(describe(&at_k, DEC).unwrap(), None);
+
+            let over_k = Condition::CapacityClearedRowsOverThreshold {
+                class: MarkedRowClass::Runs,
+                marked_rows: 101,
+                threshold: Some(100),
+            };
+            let finding = found(&over_k, DEC);
+            assert_eq!(finding.kind, Kind::CapacityNearLimit);
+            assert_eq!(finding.severity, Severity::Warn);
+            assert_eq!(finding.subject_id, "runs_cleared_rows:instance");
+            assert_eq!(finding.occurrence, "runs_cleared_rows:instance:2026-12");
+            assert_eq!(finding.since_ms, None);
+            assert!(finding.summary.contains("101"));
+            assert!(finding.summary.contains("100"));
+            assert!(
+                finding.summary.contains("no in-place reclaim exists"),
+                "{}",
+                finding.summary
+            );
+
+            // Skills cleared-row warning also stays Warn (never Critical / `#critical`).
+            let skills_over = found(
+                &Condition::CapacityClearedRowsOverThreshold {
+                    class: MarkedRowClass::Skills,
+                    marked_rows: 500,
+                    threshold: Some(400),
+                },
+                DEC,
+            );
+            assert_eq!(skills_over.severity, Severity::Warn);
+            assert_eq!(skills_over.subject_id, "skills_cleared_rows:instance");
+            assert!(!skills_over.occurrence.contains('#'));
+
+            // Instance cleared-row warnings sort before per-bank capacity findings so
+            // banks cannot crowd them out, and enter notices until acknowledged.
+            let mut all: Vec<Finding> = (0..20)
+                .map(|n| {
+                    found(
+                        &Condition::CapacityNearLimit {
+                            limit: Limit::RecordsTotal(format!("bank-{n}")),
+                            used: 10,
+                            cap: 10,
+                        },
+                        DEC,
+                    )
+                })
+                .collect();
+            all.push(finding.clone());
+            all.push(skills_over.clone());
+            let selection = select(all, |_| false);
+            assert!(
+                selection
+                    .items
+                    .iter()
+                    .any(|item| item.finding.finding_key == finding.finding_key)
+            );
+            assert!(
+                selection
+                    .items
+                    .iter()
+                    .any(|item| item.finding.finding_key == skills_over.finding_key)
+            );
+            let single = select(vec![finding.clone()], |_| false);
+            let emitted = notices(&single.items).unwrap();
+            assert!(
+                emitted
+                    .iter()
+                    .any(|n| n.finding_key == finding.finding_key && n.severity == Severity::Warn)
+            );
+            let acked = select(vec![finding.clone()], |k| k == finding.finding_key);
+            assert!(notices(&acked.items).unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn cleared_rows_warning_reads_index_only_and_never_refuses_admission() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = evo_storage::Store::open(&dir.path().join("rsia.sqlite3"))
+                .await
+                .unwrap();
+            let ctx = evo_core::Context::new("ns", "admin", evo_core::Role::Admin).unwrap();
+            let src_body = json!({
+                "schema_version": "rsia.optimization.source.v1",
+                "record": {
+                    "id": "src-1",
+                    "body": b"src-1",
+                    "parent_family": "fam",
+                    "task_origin": "trusted_run",
+                    "execution_attestation": "trusted_host",
+                    "purpose": "development"
+                },
+                "trace": {
+                    "run_id": "src-1",
+                    "parent_family": "fam",
+                    "source_digest": hash(b"src-1"),
+                    "purpose": "development",
+                    "outcome": "success",
+                    "diagnosis": null,
+                    "excerpt": "src-1",
+                    "seed": 1
+                },
+                "excerpt_start": 0,
+                "excerpt_end": 5
+            });
+            {
+                let mut session = store.session().await.unwrap();
+                session
+                    .put(&ctx, "run", "src-1", ctx.actor(), &src_body)
+                    .await
+                    .unwrap();
+                for idx in 0..3 {
+                    let id = format!("svc-{idx}");
+                    let body = json!({
+                        "id": id,
+                        "owner": "admin",
+                        "goal": "g",
+                        "snapshot_id": "snap",
+                        "improver_version": "i0",
+                        "capabilities": [],
+                        "status": "prepared",
+                        "source": "trusted_host_snapshot",
+                        "created_at": 1
+                    });
+                    session
+                        .put(&ctx, "artifact", &id, ctx.actor(), &body)
+                        .await
+                        .unwrap();
+                    session
+                        .put_edge(&ctx, "artifact", &id, "run", "src-1")
+                        .await
+                        .unwrap();
+                }
+                session.commit().await.unwrap();
+            }
+            let mut status = evo_storage::lifecycle::LifecycleStore::begin_revoke(
+                &ctx,
+                &store,
+                evo_storage::lifecycle::TypedObjectRef {
+                    kind: "run".into(),
+                    id: "src-1".into(),
+                },
+                "health-check-test",
+                10,
+            )
+            .await
+            .unwrap();
+            let mut now = 11;
+            while status.state != evo_storage::lifecycle::CleanupState::Complete {
+                status = evo_storage::lifecycle::LifecycleStore::cleanup_step(
+                    &ctx,
+                    &store,
+                    &status.job_id,
+                    32,
+                    now,
+                )
+                .await
+                .unwrap();
+                now += 1;
+            }
+
+            // Read marked row counts purely through ReadOnlyTx covering indexes
+            // (the three redacted service runs; `src-1` is removed on revoke).
+            let ro = evo_storage::views::ReadOnlyStore::from_store(&store);
+            let mut tx = ro.begin_read("ns").await.unwrap();
+            let counts = tx.marked_capacity_rows().await.unwrap();
+            assert_eq!(counts.runs, 3);
+            let plans = tx.explain_marked_capacity_queries().await.unwrap();
+            for (name, plan) in &plans {
+                assert!(
+                    plan.contains("USING COVERING INDEX objects_capacity_"),
+                    "{name}: {plan}"
+                );
+                assert!(!plan.contains("USE TEMP B-TREE"), "{name}: {plan}");
+            }
+            tx.close().await.unwrap();
+
+            // Threshold K = 2 produces a Warn finding for runs_cleared_rows:instance.
+            let conds = marked_capacity_conditions(
+                counts,
+                MarkedRowThresholds {
+                    runs: Some(2),
+                    events: Some(2),
+                    skills: Some(2),
+                },
+            );
+            let findings: Vec<Finding> = conds
+                .iter()
+                .filter_map(|c| describe(c, DEC).unwrap())
+                .collect();
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].severity, Severity::Warn);
+            assert_eq!(findings[0].subject_id, "runs_cleared_rows:instance");
+
+            // Exceeding K warns only and never refuses run admission.
+            let mut session = store.session().await.unwrap();
+            session
+                .admit_capacity(&[(evo_core::capacity::CapacityItem::Run, 1)])
+                .await
+                .unwrap();
         }
 
         #[test]
