@@ -114,7 +114,13 @@ fn three_suggestions(request: &Value) -> String {
                 "dependencies": [source],
                 "edit": {"field": field,
                          "operation": {"op": "insert", "at": "end",
-                                       "text": format!(" [{index}]")}},
+                                       // A body the config evaluator can run, and that
+                                       // does not score.
+                                       "text": if field == "content" {
+                                           format!("\nconfig_precedence.v1: lowest_layer_first\n[{index}]")
+                                       } else {
+                                           format!(" [{index}]")
+                                       }}},
             })
         })
         .collect();
@@ -167,7 +173,8 @@ async fn routed(cap: i64, reflect: impl Fn(&Value) -> String + Send + 'static) -
     let (ranking, ranked) = serve("ranked-ranking", one_of_each_batch);
     reroute(&mut table, "reflection", &reflection);
     reroute(&mut table, "ranking", &ranking);
-    let world = paid_world(&table.price_version(), cap, &["run-failure", "run-success"]).await;
+    let mut world = paid_world(&table.price_version(), cap, &["run-failure", "run-success"]).await;
+    world._dir.take_turn();
     let mut session = world.store.session().await.unwrap();
     for (id, registration) in &table.registrations {
         session

@@ -410,3 +410,60 @@ fn a_name_is_read_only_where_it_is_written_as_a_string() {
     }
     assert!(!taken(serde_json::json!({"content": null}), "end".into()));
 }
+
+/// A build over `count` successful traces of one family, after `spoil`.
+fn batches_of(
+    count: usize,
+    spoil: impl FnOnce(&mut [OptimizationTrace]),
+) -> evo_core::Result<evo_core::optimization::ReflectionBuild> {
+    let ids: Vec<_> = (0..count).map(|index| format!("run-{index}")).collect();
+    let evidence = EvidenceSet::build(
+        "evidence-set",
+        ids.iter()
+            .map(|id| EvidenceMember {
+                source_id: id.clone(),
+                content_digest: hash(id.as_bytes()),
+                task_origin: TaskOrigin::TrustedRun,
+                execution_attestation: ExecutionAttestation::TrustedHost,
+                purpose: Purpose::Development,
+            })
+            .collect(),
+        SourceCoverage {
+            discovery_exhausted: true,
+            files_known: true,
+            ..SourceCoverage::default()
+        },
+        ["family-a".into()].into_iter().collect(),
+    )
+    .unwrap();
+    let bindings: Vec<_> = ids
+        .iter()
+        .map(|id| TrustedSourceBinding {
+            source_id: id.clone(),
+            source_digest: hash(id.as_bytes()),
+            parent_family: "family-a".into(),
+        })
+        .collect();
+    let mut traces: Vec<_> = ids
+        .iter()
+        .map(|id| trace(id, "family-a", TraceOutcome::Success, None))
+        .collect();
+    spoil(&mut traces);
+    build_reflection_batches(&evidence, &bindings, traces)
+}
+
+#[test]
+fn a_batch_over_eight_traces_is_refused() {
+    assert_eq!(batches_of(8, |_| {}).unwrap().batches[0].traces.len(), 8);
+    assert!(matches!(
+        batches_of(9, |_| {}),
+        Err(evo_core::Error::Invalid(reason)) if reason == "reflection batch exceeds eight traces"
+    ));
+}
+
+/// Every trace is checked before the batches are measured.
+#[test]
+fn a_bad_trace_answers_before_the_batch_limit() {
+    let spoiled = batches_of(9, |traces| traces[8].purpose = Purpose::Inspection);
+    assert!(matches!(spoiled, Err(evo_core::Error::Forbidden)));
+}

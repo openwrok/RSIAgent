@@ -891,6 +891,9 @@ pub struct ModelRequestContext {
     pub step: u32,
     pub attempt: u32,
     pub parent_skill_digest: String,
+    /// The digest of the authorization compiled against, as is the edit context's
+    /// parent bundle digest; never compared with an evaluation request's
+    /// `parent_bundle_digest`.
     pub bundle_digest: String,
     pub source_closure: Vec<EvidenceRef>,
     pub model_digest: String,
