@@ -9,7 +9,7 @@ use crate::development::{
     need_record, registered_runner_digest,
 };
 use evo_core::{Context, Result, identifier};
-use evo_storage::Store;
+use evo_storage::{OwnedConfigWorkspace, Store};
 
 /// One registered evaluation contract.
 #[derive(Debug)]
@@ -74,6 +74,12 @@ impl SelectedEvaluator {
             Self::ConfigProjection(_) => None,
         }
     }
+}
+
+/// Whether the local config target refuses this process: it runs in an
+/// `OwnedConfigWorkspace`, so that type's condition is the answer.
+pub(crate) fn process_uid_is_refused() -> bool {
+    !OwnedConfigWorkspace::process_is_supported()
 }
 
 /// Picks by the record's own `schema_version`; each parser is strict, so a body

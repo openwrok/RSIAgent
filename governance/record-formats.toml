@@ -420,6 +420,11 @@ reason = "content of model_service_registrations table rows and preimage of the 
 anchor = "plan2:AM-38"
 
 [[not_a_format_added]]
+name = "rsia.restore_receipt.v3"
+reason = "restore receipt file in a data directory; not a stored record"
+anchor = "plan2:D-119"
+
+[[not_a_format_added]]
 name = "rsia.routed_model_identity.v1"
 reason = "preimage of the model digest inside a service registration; nothing stores it"
 anchor = "plan2:RV-134"
@@ -631,11 +636,11 @@ occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.finding_ack.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "finding_acks"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.formal_principal_set_observation.v2"
@@ -866,6 +871,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 6
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
+"crates/evo-engine/src/formal_authority.rs::execute_status" = 7
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
 "crates/evo-engine/src/formal_authority.rs::new" = 3
 "crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 3
@@ -924,6 +930,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
 "crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
 "crates/evo-storage/src/revocation.rs::valid_tombstone" = 1
+"crates/evo-storage/src/upgrade_scan.rs::check_run_service_run_collisions" = 1
 "scripts/restore_backup.py::verify_delta" = 1
 "scripts/restore_backup.py::verify_delta_event" = 1
 
@@ -996,6 +1003,8 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-storage/src/projection.rs::const CANDIDATE_V2" = 1
 "crates/evo-storage/src/projection.rs::parts" = 1
 "crates/evo-storage/src/projection.rs::top" = 1
+"crates/evo-storage/src/upgrade_scan.rs::const AUTHENTICATED_BUNDLE_V3_SCHEMA" = 1
+"crates/evo-storage/src/upgrade_scan.rs::const RELEASE_CANDIDATE_V2_SCHEMA" = 1
 
 # Counts of registered names written into the catalog and its tests (plan2:D-90).
 [[inventory]]

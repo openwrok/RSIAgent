@@ -20,6 +20,7 @@ import io
 import json
 import os
 import pwd
+import re
 import shutil
 import signal
 import subprocess
@@ -73,6 +74,9 @@ SNAPSHOT_CHANGES = {
 }
 PINNED = {"pin-target": TARGET, "pin-generator": GENERATOR, "pin-oracle": ORACLE}
 CASES = ["build", "hosts", "storage", "member", *SNAPSHOT_CHANGES, *PINNED]
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+# libtest's closing line: passed, failed, ignored.
+SUMMARY = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;", re.M)
 
 
 class Mismatch(Exception):
@@ -176,9 +180,14 @@ class Check:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
             **self.as_nobody,
         )
-        if "running 1 test\n" not in done.stdout:
-            raise Broken(f"test {name} did not run\n{done.stdout}")
-        return done.returncode == 0, done.stdout
+        # The last one: what a failing test printed comes before libtest's own.
+        summaries = SUMMARY.findall(done.stdout)
+        counts = summaries[-1] if summaries else None
+        passed = counts == ("1", "0", "0") and done.returncode == 0
+        failed = counts == ("0", "1", "0") and done.returncode != 0
+        if not (passed or failed):
+            raise Broken(f"test {name} did not run to one result\n{done.stdout}")
+        return passed, done.stdout
 
     def expect_pass(self, *args, **kwargs):
         passed, output = self.run_test(*args, **kwargs)
@@ -290,8 +299,9 @@ def run_cases(repo, rev, cases, target_dir):
     pending = list(cases)
     check = None
     try:
-        with tempfile.TemporaryDirectory(prefix="target-decoupling-") as temporary:
-            work = Path(temporary)
+        temporary = tempfile.TemporaryDirectory(prefix="target-decoupling-")
+        try:
+            work = Path(temporary.name)
             work.chmod(0o755)
             target = target_dir.resolve() if target_dir else work / "target"
             # Resolved once: the checkout may move on while the cases run.
@@ -308,6 +318,12 @@ def run_cases(repo, rev, cases, target_dir):
                     print(detail, file=sys.stderr)
                     print(f"CHECK FAILED: {case}: at '{check.step}': {reason}", flush=True)
                 pending.pop(0)
+        finally:
+            # No signal from here on may stop the removal.
+            try:
+                ignore_signals()
+            finally:
+                temporary.cleanup()
     except (Exception, Interrupted) as error:
         status = 2
         reason, _, detail = (str(error) or type(error).__name__).partition("\n")
@@ -323,10 +339,14 @@ def run_cases(repo, rev, cases, target_dir):
     return status
 
 
+def ignore_signals():
+    for each in SIGNALS:
+        signal.signal(each, signal.SIG_IGN)
+
+
 def interrupt(number, _frame):
     # A second signal must not cut the cleanup short.
-    for each in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(each, signal.SIG_IGN)
+    ignore_signals()
     raise Interrupted(f"received {signal.Signals(number).name}")
 
 
@@ -343,7 +363,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     cases = list(dict.fromkeys(args.only or CASES))
     umask = os.umask(0o022)
-    handlers = {each: signal.signal(each, interrupt) for each in (signal.SIGINT, signal.SIGTERM)}
+    handlers = {each: signal.getsignal(each) for each in SIGNALS}
+    for each, handler in handlers.items():
+        # Under nohup a hangup stays ignored.
+        if not (each == signal.SIGHUP and handler == signal.SIG_IGN):
+            signal.signal(each, interrupt)
     try:
         return run_cases(args.repo, args.rev, cases, args.target_dir)
     finally:
