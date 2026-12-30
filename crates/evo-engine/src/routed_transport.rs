@@ -207,6 +207,7 @@ impl ModelTransport for RoutedServiceTransport {
             expected_model: &self.provider_model,
             input_micros_per_million_tokens: self.input_micros_per_mtok,
             output_micros_per_million_tokens: self.output_micros_per_mtok,
+            allow_empty_output: false,
         })
         .await?;
         let body: Value = serde_json::from_str(&response.body).map_err(|_| Error::Internal)?;
