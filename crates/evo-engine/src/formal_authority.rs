@@ -973,6 +973,7 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
                 | "rsia.trusted_resource_meter.v1"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
+                | crate::host_certification::HOST_CERTIFICATION_SCHEMA
                 | DELIVERY_SURFACE_SCHEMA
                 | "rsia.run_application.v1"
                 | "rsia.run_application.v2"
@@ -1015,6 +1016,11 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
     let schema = body
         .get("schema_version")
         .and_then(Value::as_str)
+        .or_else(|| {
+            body.get("schema")
+                .and_then(Value::as_str)
+                .filter(|s| *s == crate::host_certification::HOST_CERTIFICATION_SCHEMA)
+        })
         .ok_or_else(|| Error::Conflict("dependency missing typed schema".into()))?;
     let supported = match kind {
         "run" => schema == "rsia.optimization.source.v1",
@@ -1053,6 +1059,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.release_candidate.v2"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
+                | crate::host_certification::HOST_CERTIFICATION_SCHEMA
                 | DELIVERY_SURFACE_SCHEMA
                 | DELIVERY_SURFACE_SELECTION_SCHEMA
                 | "rsia.run_application.v1"
@@ -1223,6 +1230,13 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
         "rsia.host_surface_record.v2" => {
             let record: crate::release_store::HostSurfaceRecordV2 = decode(body.clone())?;
             crate::release_store::validate_host_record_v2_source(&record)?;
+        }
+        crate::host_certification::HOST_CERTIFICATION_SCHEMA => {
+            let cert: crate::host_certification::HostCertificationV1 = decode(body.clone())?;
+            if cert.schema != crate::host_certification::HOST_CERTIFICATION_SCHEMA || cert.id != id
+            {
+                return Err(Error::Conflict("host certification id alias".into()));
+            }
         }
         DELIVERY_SURFACE_SCHEMA => {
             let record: DeliverySurfaceRecordV1 = decode(body.clone())?;
@@ -1414,6 +1428,7 @@ pub async fn read_typed_closure(
             | "rsia.profile_pointer.v1"
             | "rsia.host_surface_record.v1"
             | "rsia.host_surface_record.v2"
+            | crate::host_certification::HOST_CERTIFICATION_SCHEMA
             | DELIVERY_SURFACE_SCHEMA
             | DELIVERY_SURFACE_SELECTION_SCHEMA => Some(Role::Admin),
             FORMAL_SCHEMA | CURRENT_FORMAL_SCHEMA | "rsia.independent_grade_capture.v1" => {
@@ -5240,6 +5255,519 @@ async fn check_release_delivery_surface_current_in_session(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuffixedHostPointer<'a> {
+    Unsuffixed,
+    Valid {
+        host_class: &'a str,
+        ingress: &'a str,
+    },
+    Malformed,
+}
+
+fn parse_host_class_pointer_id(profile_id: &str) -> SuffixedHostPointer<'_> {
+    if !profile_id.contains(':') {
+        return SuffixedHostPointer::Unsuffixed;
+    }
+    let mut parts = profile_id.split(':');
+    let (Some(base), Some(host_class), Some(ingress), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return SuffixedHostPointer::Malformed;
+    };
+    if base.is_empty() || host_class.is_empty() || !matches!(ingress, "http" | "mcp_bridge") {
+        return SuffixedHostPointer::Malformed;
+    }
+    SuffixedHostPointer::Valid {
+        host_class,
+        ingress,
+    }
+}
+
+fn canonical_decimal_u64(value: &str) -> Option<u64> {
+    let ok = !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && (value.len() == 1 || !value.starts_with('0'));
+    ok.then(|| value.parse().ok()).flatten()
+}
+
+fn strict_semver_minor(semver_exact: &str) -> Option<&str> {
+    if semver_exact.starts_with("unverified-") {
+        return None;
+    }
+    let (minor, patch) = semver_exact.rsplit_once('.')?;
+    let (major, middle) = minor.split_once('.')?;
+    [major, middle, patch]
+        .into_iter()
+        .all(|part| canonical_decimal_u64(part).is_some())
+        .then_some(minor)
+}
+
+fn parse_strict_utc_seconds(value: &str) -> Option<i64> {
+    const DAY_SECONDS: i64 = 86_400;
+    let bytes = value.as_bytes();
+    let shaped = bytes.len() == 20
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            10 => *b == b'T',
+            13 | 16 => *b == b':',
+            19 => *b == b'Z',
+            _ => b.is_ascii_digit(),
+        });
+    if !shaped {
+        return None;
+    }
+    let field = |from: usize, to: usize| value[from..to].parse::<i64>().ok();
+    let (year, month, day) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
+    let (hour, minute, second) = (field(11, 13)?, field(14, 16)?, field(17, 19)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * DAY_SECONDS + hour * 3_600 + minute * 60 + second)
+}
+
+fn is_valid_host_cert_id(host_id: &str, minor: &str, id: &str) -> bool {
+    let stem = format!("hostcert-{host_id}-{minor}-");
+    id.strip_prefix(&stem)
+        .and_then(canonical_decimal_u64)
+        .is_some_and(|n| n > 0)
+}
+
+fn host_surface_v2_capability_surface(
+    record: &crate::release_store::HostSurfaceRecordV2,
+) -> Result<crate::host_certification::CapabilitySurface> {
+    Ok(crate::host_certification::CapabilitySurface {
+        protocol: serde_json::json!({
+            "adapter_version": record.manifest.adapter_version,
+            "source_kind": record.manifest.source_kind,
+            "source_schema": record.manifest.source_schema,
+            "extractor_version": record.manifest.extractor_version,
+        }),
+        tools: serde_json::to_value(&record.extracted_typed).map_err(|_| Error::Internal)?,
+        capabilities: serde_json::to_value(&record.manifest.items).map_err(|_| Error::Internal)?,
+        hooks: serde_json::to_value(&record.manifest.retired).map_err(|_| Error::Internal)?,
+    })
+}
+
+/// Validates a witnessed `HostCertificationV1` against its `HostSurfaceRecordV2`.
+/// Returns `None` if the certification does not bind this surface, `Some(true)`
+/// if valid and within `[certified_at_utc, expires_at_utc)`, and `Some(false)`
+/// if valid for the surface but outside its validity window (`plan2:D-57`,
+/// `plan2:AM-41`).
+fn verify_certified_surface_record_and_cert(
+    record: &crate::release_store::HostSurfaceRecordV2,
+    cert: &crate::host_certification::HostCertificationV1,
+    now_unix_seconds: i64,
+) -> Option<bool> {
+    const VALIDITY_SECONDS: i64 = 90 * 86_400;
+    let valid_host_id = (1..=32).contains(&record.manifest.host.len())
+        && record
+            .manifest
+            .host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid_host_id
+        || cert.schema != crate::host_certification::HOST_CERTIFICATION_SCHEMA
+        || cert.host_id != record.manifest.host
+        || cert.host_class != record.manifest.host
+        || cert.semver_exact != record.manifest.host_version
+    {
+        return None;
+    }
+    let minor = strict_semver_minor(&cert.semver_exact)?;
+    if !is_valid_host_cert_id(&cert.host_id, minor, &cert.id) {
+        return None;
+    }
+    if fingerprint(&record.manifest).ok().as_deref() != Some(record.manifest_digest.as_str())
+        || cert.manifest_digest != record.manifest_digest
+    {
+        return None;
+    }
+    let surface = host_surface_v2_capability_surface(record).ok()?;
+    let expected_surface_digest =
+        crate::host_certification::capability_surface_digest(&record.manifest, &surface).ok()?;
+    if cert.capability_surface_digest != expected_surface_digest {
+        return None;
+    }
+    if cert.terms_snapshot.is_empty()
+        || !cert
+            .terms_snapshot
+            .iter()
+            .all(|term| term.source_grade == "first_hand" && digest(&term.sha256).is_ok())
+    {
+        return None;
+    }
+    if digest(&cert.binary_sha256).is_err()
+        || digest(&cert.credential_reachability).is_err()
+        || digest(&cert.smoke_receipts_sha256).is_err()
+    {
+        return None;
+    }
+    let certified_at = parse_strict_utc_seconds(&cert.certified_at_utc)?;
+    let expires_at = parse_strict_utc_seconds(&cert.expires_at_utc)?;
+    if expires_at.checked_sub(certified_at) != Some(VALIDITY_SECONDS) {
+        return None;
+    }
+    let fs_read = BTreeSet::from(["fs_read".to_owned()]);
+    let tool_only_caps = HostCapabilities {
+        available: fs_read.clone(),
+        granted: fs_read,
+    };
+    if evo_core::contract::validate_host_capability_level(
+        &record.manifest,
+        &tool_only_caps,
+        evo_core::contract::CapabilityLevel::ToolOnly,
+    )
+    .is_err()
+    {
+        return None;
+    }
+    Some(certified_at <= now_unix_seconds && now_unix_seconds < expires_at)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostSurfaceChainAdmission {
+    Admitted,
+    CertificationExpired,
+    NotAdmitted,
+}
+
+async fn validate_certified_host_surface_chain_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    surface_id: &str,
+    certs_for_host: &[crate::host_certification::HostCertificationV1],
+    now_unix_seconds: i64,
+) -> HostSurfaceChainAdmission {
+    if identifier(surface_id).is_err() {
+        return HostSurfaceChainAdmission::NotAdmitted;
+    }
+    let mut cursor = surface_id.to_owned();
+    let mut visited = BTreeSet::new();
+    let mut records: Vec<crate::release_store::HostSurfaceRecordV2> = Vec::new();
+    let mut legacy_predecessor: Option<crate::release_store::HostSurfaceRecord> = None;
+    loop {
+        if !visited.insert(cursor.clone()) {
+            return HostSurfaceChainAdmission::NotAdmitted;
+        }
+        let Ok(Some(strict)) = s
+            .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &cursor)
+            .await
+        else {
+            return HostSurfaceChainAdmission::NotAdmitted;
+        };
+        let body = strict.0;
+        match body.get("schema_version").and_then(Value::as_str) {
+            Some(crate::release_store::HOST_SURFACE_RECORD_SCHEMA_V2) => {
+                let Ok(record) = serde_json::from_value::<crate::release_store::HostSurfaceRecordV2>(
+                    body.clone(),
+                ) else {
+                    return HostSurfaceChainAdmission::NotAdmitted;
+                };
+                if record.id != cursor
+                    || crate::release_store::validate_host_record_v2_source(&record).is_err()
+                    || require_content_witness(s, ctx, "artifact", &cursor, &body, Role::Admin)
+                        .await
+                        .is_err()
+                {
+                    return HostSurfaceChainAdmission::NotAdmitted;
+                }
+                let next = record.predecessor_surface_id.clone();
+                records.push(record);
+                match next {
+                    Some(next_id) => cursor = next_id,
+                    None => break,
+                }
+            }
+            Some(crate::release_store::HOST_SURFACE_RECORD_SCHEMA) if !records.is_empty() => {
+                let Ok(record) =
+                    serde_json::from_value::<crate::release_store::HostSurfaceRecord>(body.clone())
+                else {
+                    return HostSurfaceChainAdmission::NotAdmitted;
+                };
+                if record.id != cursor
+                    || fingerprint(&record.manifest).ok().as_deref()
+                        != Some(record.manifest_digest.as_str())
+                    || require_content_witness(s, ctx, "artifact", &cursor, &body, Role::Admin)
+                        .await
+                        .is_err()
+                {
+                    return HostSurfaceChainAdmission::NotAdmitted;
+                }
+                legacy_predecessor = Some(record);
+                break;
+            }
+            _ => return HostSurfaceChainAdmission::NotAdmitted,
+        }
+    }
+    if records.is_empty() {
+        return HostSurfaceChainAdmission::NotAdmitted;
+    }
+    // Verify predecessor host agreement and upgrade_diff along the full chain.
+    for (idx, record) in records.iter().enumerate() {
+        let pred_manifest = if let Some(next_v2) = records.get(idx + 1) {
+            if next_v2.manifest.host != record.manifest.host {
+                return HostSurfaceChainAdmission::NotAdmitted;
+            }
+            Some(evo_core::contract::HostSurfacePredecessorV2::Current(
+                &next_v2.manifest,
+            ))
+        } else if let Some(legacy) = &legacy_predecessor {
+            if legacy.manifest.host != record.manifest.host {
+                return HostSurfaceChainAdmission::NotAdmitted;
+            }
+            Some(evo_core::contract::HostSurfacePredecessorV2::Legacy(
+                &legacy.manifest,
+            ))
+        } else {
+            None
+        };
+        let Ok(expected_diff) =
+            evo_core::contract::host_surface_upgrade_diff_v2(&record.manifest, pred_manifest)
+        else {
+            return HostSurfaceChainAdmission::NotAdmitted;
+        };
+        if record.upgrade_diff != expected_diff {
+            return HostSurfaceChainAdmission::NotAdmitted;
+        }
+        // Every non-head V2 node in the chain must be either uncertified-registerable
+        // or bound by a valid Admin-witnessed HostCertificationV1.
+        if idx > 0
+            && crate::hosts::validate_registerable_host_v2(
+                &record.manifest.host,
+                &record.manifest.host_version,
+            )
+            .is_err()
+            && !certs_for_host.iter().any(|cert| {
+                verify_certified_surface_record_and_cert(record, cert, now_unix_seconds).is_some()
+            })
+        {
+            return HostSurfaceChainAdmission::NotAdmitted;
+        }
+    }
+    let head = &records[0];
+    if crate::hosts::validate_registerable_host_v2(&head.manifest.host, &head.manifest.host_version)
+        .is_ok()
+    {
+        return HostSurfaceChainAdmission::Admitted;
+    }
+    let mut saw_expired = false;
+    for cert in certs_for_host {
+        match verify_certified_surface_record_and_cert(head, cert, now_unix_seconds) {
+            Some(true) => return HostSurfaceChainAdmission::Admitted,
+            Some(false) => saw_expired = true,
+            None => {}
+        }
+    }
+    if saw_expired {
+        HostSurfaceChainAdmission::CertificationExpired
+    } else {
+        HostSurfaceChainAdmission::NotAdmitted
+    }
+}
+
+async fn load_witnessed_host_certifications_for_class_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    expected_host_class: &str,
+) -> Result<Vec<crate::host_certification::HostCertificationV1>> {
+    let prefix = format!("hostcert-{expected_host_class}-");
+    let mut certs = Vec::new();
+    let mut after_rowid = None;
+    loop {
+        let page = s.object_rows_page(ctx, "artifact", after_rowid).await?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after_rowid = Some(last.rowid);
+        for row in page {
+            if !row.id.starts_with(&prefix) {
+                continue;
+            }
+            let Ok(strict) = serde_json::from_str::<evo_core::contract::StrictJsonValue>(&row.body)
+            else {
+                continue;
+            };
+            let body = strict.0;
+            if require_content_witness(s, ctx, "artifact", &row.id, &body, Role::Admin)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(cert) =
+                serde_json::from_value::<crate::host_certification::HostCertificationV1>(body)
+                && cert.id == row.id
+                && cert.schema == crate::host_certification::HOST_CERTIFICATION_SCHEMA
+            {
+                certs.push(cert);
+            }
+        }
+    }
+    Ok(certs)
+}
+
+async fn check_host_class_registered_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    expected_host_class: &str,
+    now_unix_seconds: i64,
+) -> std::result::Result<(), OperatorOutcome> {
+    let surfaces = s
+        .artifacts_by_schema(ctx, crate::release_store::HOST_SURFACE_RECORD_SCHEMA_V2)
+        .await
+        .map_err(OperatorOutcome::Error)?;
+    let mut matching_ids = Vec::new();
+    for (id, body) in surfaces {
+        let Ok(record) = serde_json::from_value::<crate::release_store::HostSurfaceRecordV2>(body)
+        else {
+            continue;
+        };
+        if record.id != id || record.manifest.host != expected_host_class {
+            continue;
+        }
+        if crate::hosts::validate_registerable_host_v2(
+            &record.manifest.host,
+            &record.manifest.host_version,
+        )
+        .is_ok()
+            && crate::release_store::validate_host_surface_v2_live_in_session(s, ctx, &id)
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        matching_ids.push(id);
+    }
+    if matching_ids.is_empty() {
+        return Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+            FormalRefusalCode::HostClassNotRegistered,
+        )));
+    }
+    let certs =
+        load_witnessed_host_certifications_for_class_in_session(s, ctx, expected_host_class)
+            .await
+            .map_err(OperatorOutcome::Error)?;
+    let mut saw_expired = false;
+    for surface_id in matching_ids {
+        match validate_certified_host_surface_chain_in_session(
+            s,
+            ctx,
+            &surface_id,
+            &certs,
+            now_unix_seconds,
+        )
+        .await
+        {
+            HostSurfaceChainAdmission::Admitted => return Ok(()),
+            HostSurfaceChainAdmission::CertificationExpired => saw_expired = true,
+            HostSurfaceChainAdmission::NotAdmitted => {}
+        }
+    }
+    if saw_expired {
+        Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+            FormalRefusalCode::HostCertificationExpired,
+        )))
+    } else {
+        Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+            FormalRefusalCode::HostClassNotRegistered,
+        )))
+    }
+}
+
+/// Checks suffixed `<base>:<host_class>:<ingress>` Canary/Activate gates in
+/// normative order (`plan2:AM-25`, `plan2:D-57`, `plan2:D-87`, `plan2:AM-41`):
+///
+/// 1. `host_class` registered & certification non-expired,
+/// 2. formal report `EnvironmentSignatureV1` exists and is Evaluator-witnessed,
+/// 3. signature matches both target `host_class` and target `ingress`.
+///
+/// Unsuffixed legacy pointers skip all three checks unchanged.
+async fn check_release_host_class_and_env_sig_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    release: &crate::release_store::PersistentRelease,
+    now_unix_seconds: i64,
+) -> std::result::Result<(), OperatorOutcome> {
+    let (expected_host_class, expected_ingress) =
+        match parse_host_class_pointer_id(&release.profile_id) {
+            SuffixedHostPointer::Unsuffixed => return Ok(()),
+            SuffixedHostPointer::Malformed => {
+                return Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+                    FormalRefusalCode::HostClassNotRegistered,
+                )));
+            }
+            SuffixedHostPointer::Valid {
+                host_class,
+                ingress,
+            } => (host_class, ingress),
+        };
+    check_host_class_registered_in_session(s, ctx, expected_host_class, now_unix_seconds).await?;
+
+    let sig_id = environment_signature_id("formal_report", &release.report_id)
+        .map_err(OperatorOutcome::Error)?;
+    let sig_body = match s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &sig_id)
+        .await
+    {
+        Ok(Some(v)) => v.0,
+        _ => {
+            return Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+                FormalRefusalCode::EnvironmentSignatureMissing,
+            )));
+        }
+    };
+    if require_content_witness(s, ctx, "artifact", &sig_id, &sig_body, Role::Evaluator)
+        .await
+        .is_err()
+    {
+        return Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+            FormalRefusalCode::EnvironmentSignatureMissing,
+        )));
+    }
+    let sig = match serde_json::from_value::<EnvironmentSignatureV1>(sig_body) {
+        Ok(sig)
+            if sig.schema_version == ENVIRONMENT_SIGNATURE_SCHEMA
+                && sig.id == sig_id
+                && sig.subject.kind == "formal_report"
+                && sig.subject.id == release.report_id
+                && sig.subject.digest == release.report_digest =>
+        {
+            sig
+        }
+        _ => {
+            return Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+                FormalRefusalCode::EnvironmentSignatureMissing,
+            )));
+        }
+    };
+    if sig.host_class.as_deref() != Some(expected_host_class) {
+        return Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+            FormalRefusalCode::EvidenceHostClassMismatch,
+        )));
+    }
+    if sig.ingress.as_deref() != Some(expected_ingress) {
+        return Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+            FormalRefusalCode::EvidenceIngressMismatch,
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentSignatureSubjectV1 {
@@ -8054,6 +8582,14 @@ impl PrincipalAuthorityService {
             )
             .await?;
             check_release_delivery_surface_current_in_session(&mut s, ctx, &release).await?;
+            let now_unix_seconds = s.now().map_err(OperatorOutcome::Error)?;
+            check_release_host_class_and_env_sig_in_session(
+                &mut s,
+                ctx,
+                &release,
+                now_unix_seconds,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -58551,6 +59087,1779 @@ mod delivery_surface_correspondence_tests {
             let legacy_json = serde_json::to_value(&legacy_resp).unwrap();
             assert!(legacy_json.get("delivery_environment_digest").is_none());
         }
+
+        store.close().await;
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+mod canary_activate_host_class_env_sig_tests {
+    use super::*;
+    use crate::formal_authority::formal_socket_transport_status_tests::{
+        decode_framed_wire, exchange_frame,
+    };
+    use crate::formal_authority::prepare_execution_preflight_tests::{
+        authorize_root_and_plan, make_control, register_holdout_and_issue_ticket, seed_source_run,
+        seed_v3_host_store,
+    };
+    use crate::host_certification::{
+        ApprovalPresence, HOST_CERTIFICATION_SCHEMA, HostCertificationV1, TermsSnapshot,
+        capability_surface_digest,
+    };
+    use crate::release_store::{
+        HOST_SURFACE_RECORD_SCHEMA_V2, HostSurfaceRecordV2, PersistentProfilePointer,
+        PersistentRelease, PersistentReleaseState, ReleaseStore,
+    };
+    use crate::streaming_evaluator::ExecutionSide;
+    use evo_core::contract::{
+        HostSurfaceClassificationV2, HostSurfaceRegistrationV2, PatchOp,
+        ReviewedHostSourceEnvelopeV1, SurfaceCoverage, host_surface_upgrade_diff_v2,
+        host_surface_v2_from_source,
+    };
+    use serde_json::json;
+
+    fn assert_coded_bare_refusal(raw: &[u8], expected_code: &str) {
+        assert_eq!(
+            decode_framed_wire(raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": expected_code
+                }
+            })
+        );
+        let decoded = decode_formal_operator_response_typed(&raw[4..]).unwrap_err();
+        let DecodedOperatorError::Coded(refusal) = decoded else {
+            panic!("expected Coded refusal, got {decoded:?}");
+        };
+        assert_eq!(
+            refusal.to_client_refusal(),
+            json!({
+                "status": "refused",
+                "reason": "conflict",
+                "details": {"error_code": expected_code}
+            })
+        );
+    }
+
+    fn format_utc_seconds(unix_seconds: i64) -> String {
+        const DAY_SECONDS: i64 = 86_400;
+        let days = unix_seconds.div_euclid(DAY_SECONDS);
+        let secs = unix_seconds.rem_euclid(DAY_SECONDS);
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        let hour = secs / 3_600;
+        let minute = (secs % 3_600) / 60;
+        let second = secs % 60;
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+    }
+
+    fn make_surface_v2(
+        id: &str,
+        host_name: &str,
+        host_version: &str,
+        predecessor: Option<&HostSurfaceRecordV2>,
+    ) -> HostSurfaceRecordV2 {
+        let source = ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: format!(
+                "{{\"schema_version\":\"rsia.host_reviewed_declarations.v1\",\"host\":\"{host_name}\",\"host_version\":\"{host_version}\",\"declarations\":[{{\"name\":\"model\",\"value_type\":\"string\",\"enum_values\":[],\"default\":{{\"kind\":\"none\"}}}}]}}"
+            ),
+        };
+        let registration = HostSurfaceRegistrationV2 {
+            adapter_version: "adapter-v1".into(),
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "model".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "runtime owned model".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+            retired: vec![],
+        };
+        let (manifest, extracted_typed) =
+            host_surface_v2_from_source(&source, &registration).unwrap();
+        let upgrade_diff = host_surface_upgrade_diff_v2(
+            &manifest,
+            predecessor.map(|p| evo_core::contract::HostSurfacePredecessorV2::Current(&p.manifest)),
+        )
+        .unwrap();
+        HostSurfaceRecordV2 {
+            id: id.into(),
+            schema_version: HOST_SURFACE_RECORD_SCHEMA_V2.into(),
+            manifest_digest: fingerprint(&manifest).unwrap(),
+            source,
+            extracted: extracted_typed.iter().map(|d| d.name.clone()).collect(),
+            extracted_typed,
+            manifest,
+            predecessor_surface_id: predecessor.map(|p| p.id.clone()),
+            upgrade_diff,
+        }
+    }
+
+    fn make_cert_for_surface(
+        surface: &HostSurfaceRecordV2,
+        n: u64,
+        certified_at_unix: i64,
+        duration_seconds: i64,
+    ) -> HostCertificationV1 {
+        let minor = strict_semver_minor(&surface.manifest.host_version).unwrap();
+        let cap_surface = host_surface_v2_capability_surface(surface).unwrap();
+        let surface_digest = capability_surface_digest(&surface.manifest, &cap_surface).unwrap();
+        HostCertificationV1 {
+            schema: HOST_CERTIFICATION_SCHEMA.into(),
+            id: format!("hostcert-{}-{minor}-{n}", surface.manifest.host),
+            host_id: surface.manifest.host.clone(),
+            host_class: surface.manifest.host.clone(),
+            semver_exact: surface.manifest.host_version.clone(),
+            binary_sha256: hash(b"cert-binary"),
+            mcp_protocol_version: "2025-06-18".into(),
+            capability_surface_digest: surface_digest,
+            terms_snapshot: vec![TermsSnapshot {
+                url: "https://terms.invalid/current".into(),
+                retrieved_at_utc: format_utc_seconds(certified_at_unix),
+                sha256: hash(b"first-hand-terms"),
+                source_grade: "first_hand".into(),
+            }],
+            credential_reachability: hash(b"cred-reach"),
+            certified_at_utc: format_utc_seconds(certified_at_unix),
+            expires_at_utc: format_utc_seconds(certified_at_unix + duration_seconds),
+            manifest_digest: surface.manifest_digest.clone(),
+            smoke_receipts_sha256: hash(b"smoke-receipts"),
+            approval_presence: ApprovalPresence::Enforced,
+            renewal_of: None,
+        }
+    }
+
+    fn make_env_sig(
+        report_id: &str,
+        report_digest: &str,
+        host_class: Option<&str>,
+        ingress: Option<&str>,
+    ) -> EnvironmentSignatureV1 {
+        EnvironmentSignatureV1 {
+            schema_version: ENVIRONMENT_SIGNATURE_SCHEMA.into(),
+            id: environment_signature_id("formal_report", report_id).unwrap(),
+            created_at_ms: 1_700_000_000_000,
+            subject: EnvironmentSignatureSubjectV1 {
+                kind: "formal_report".into(),
+                id: report_id.into(),
+                digest: report_digest.into(),
+            },
+            host_class: host_class.map(str::to_owned),
+            ingress: ingress.map(str::to_owned),
+            host_surface_id: None,
+            host_surface_digest: None,
+            harness: EnvironmentSignatureHarnessV1 {
+                name: "formal-exec-host".into(),
+                version: "3.0.0".into(),
+                launch_args_sha256: "unknown".into(),
+                hook_config_sha256: None,
+            },
+            host_model: "model-v3".into(),
+            effort: "unknown".into(),
+            tool_surface_digest: None,
+            routing_policy_digest: None,
+            routing_component_sha256: None,
+            routing_model_digest: None,
+            memory_policy_sha256: None,
+            delivery: None,
+            execution_profile_sha256: "unknown".into(),
+            grader_isolation: Some("distinct_uid".into()),
+            evaluation_environment_digest: hash(b"eval-env"),
+            delivery_environment_digest: None,
+        }
+    }
+
+    /// Unit & session matrix covering pointer parsing, exact certification
+    /// `[certified_at_utc, expires_at_utc)` boundaries, all 5 refusal codes,
+    /// strict check ordering, renewal, unsuffixed legacy pointers, and
+    /// `read_typed_closure` witness enforcement on `HostCertificationV1`
+    /// (`plan2:AM-25`, `plan2:D-57`, `plan2:D-87`, `plan2:AM-41`).
+    #[tokio::test]
+    async fn host_class_certification_boundary_and_pointer_parsing_unit_matrix() {
+        // 1) Pointer parsing matrix.
+        assert_eq!(
+            parse_host_class_pointer_id("default"),
+            SuffixedHostPointer::Unsuffixed
+        );
+        assert_eq!(
+            parse_host_class_pointer_id("prof-legacy-1"),
+            SuffixedHostPointer::Unsuffixed
+        );
+        assert_eq!(
+            parse_host_class_pointer_id("default:claude-code:http"),
+            SuffixedHostPointer::Valid {
+                host_class: "claude-code",
+                ingress: "http",
+            }
+        );
+        assert_eq!(
+            parse_host_class_pointer_id("default:claude-code:mcp_bridge"),
+            SuffixedHostPointer::Valid {
+                host_class: "claude-code",
+                ingress: "mcp_bridge",
+            }
+        );
+        for bad in [
+            "default:claude-code:grpc",
+            "default:claude-code",
+            "default:claude-code:http:extra",
+            ":claude-code:http",
+            "default::http",
+        ] {
+            assert_eq!(
+                parse_host_class_pointer_id(bad),
+                SuffixedHostPointer::Malformed,
+                "expected Malformed for {bad}"
+            );
+        }
+
+        // 2) Exact [certified_at_utc, expires_at_utc) boundary and invalid-cert rejection.
+        let cc_surface = make_surface_v2("hs-cc-unit-1", "claude-code", "1.2.3", None);
+        let t0: i64 = 1_750_000_000;
+        let ninety_days: i64 = 90 * 86_400;
+        let valid_cert = make_cert_for_surface(&cc_surface, 1, t0, ninety_days);
+        assert_eq!(
+            parse_strict_utc_seconds(&valid_cert.certified_at_utc),
+            Some(t0)
+        );
+        assert_eq!(
+            parse_strict_utc_seconds(&valid_cert.expires_at_utc),
+            Some(t0 + ninety_days)
+        );
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &valid_cert, t0),
+            Some(true)
+        );
+        assert_eq!(
+            verify_certified_surface_record_and_cert(
+                &cc_surface,
+                &valid_cert,
+                t0 + ninety_days - 1
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &valid_cert, t0 + ninety_days),
+            Some(false)
+        );
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &valid_cert, t0 - 1),
+            Some(false)
+        );
+
+        // Invalid certification mutations return None (must NOT be misclassified as expired).
+        let mut wrong_manifest = valid_cert.clone();
+        wrong_manifest.manifest_digest = hash(b"wrong-manifest");
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &wrong_manifest, t0 + 10),
+            None
+        );
+        let mut wrong_cap = valid_cert.clone();
+        wrong_cap.capability_surface_digest = hash(b"wrong-cap-surface");
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &wrong_cap, t0 + 10),
+            None
+        );
+        let mut wrong_hc = valid_cert.clone();
+        wrong_hc.host_class = "other-host".into();
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &wrong_hc, t0 + 10),
+            None
+        );
+        let mut wrong_id = valid_cert.clone();
+        wrong_id.id = "hostcert-claude-code-1.3-1".into();
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &wrong_id, t0 + 10),
+            None
+        );
+        let mut zero_n = valid_cert.clone();
+        zero_n.id = "hostcert-claude-code-1.2-0".into();
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &zero_n, t0 + 10),
+            None
+        );
+        let short_window = make_cert_for_surface(&cc_surface, 1, t0, 89 * 86_400);
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &short_window, t0 + 10),
+            None
+        );
+        let mut second_hand = valid_cert.clone();
+        second_hand.terms_snapshot[0].source_grade = "secondary".into();
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &second_hand, t0 + 10),
+            None
+        );
+        let mut bad_bin = valid_cert.clone();
+        bad_bin.binary_sha256 = "not-a-digest".into();
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&cc_surface, &bad_bin, t0 + 10),
+            None
+        );
+        let bad_host_surface = make_surface_v2("hs-bad-id", "Claude-Code", "1.2.3", None);
+        let bad_host_cert = make_cert_for_surface(&bad_host_surface, 1, t0, ninety_days);
+        assert_eq!(
+            verify_certified_surface_record_and_cert(&bad_host_surface, &bad_host_cert, t0 + 10),
+            None
+        );
+
+        // 3) Session matrix for all 5 refusal codes, ordering, renewal, legacy pointer, and read_typed_closure.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hc-unit.sqlite3"))
+            .await
+            .unwrap();
+        let admin_ctx = Context::new("n", "admin-u", Role::Admin).unwrap();
+        let grader_ctx = Context::new("n", "grader-u", Role::Evaluator).unwrap();
+        let make_rel = |profile_id: &str, report_id: &str, report_digest: &str| PersistentRelease {
+            id: format!("rel-{report_id}"),
+            schema_version: crate::release_store::PERSISTENT_RELEASE_SCHEMA.into(),
+            candidate_id: format!("cand-{report_id}"),
+            bundle_digest: hash(b"b"),
+            environment_digest: hash(b"e"),
+            profile_id: profile_id.into(),
+            parent_digest: hash(b"p"),
+            baseline_bundle_digest: hash(b"base"),
+            report_id: report_id.into(),
+            report_digest: report_digest.into(),
+            proposer_actor: "worker-u".into(),
+            evaluator_actor: "grader-u".into(),
+            approved_by: "admin-u".into(),
+            expected_parent_release_id: None,
+            expected_pointer_epoch: 0,
+            state: PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
+        };
+        let expect_code = |res: std::result::Result<(), OperatorOutcome>,
+                           code: FormalRefusalCode| match res {
+            Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(got))) => {
+                assert_eq!(got, code);
+            }
+            other => panic!("expected {code:?}, got {other:?}"),
+        };
+
+        let rep_d = hash(b"rep-unit-1");
+        let cc_rel = make_rel("default:claude-code:mcp_bridge", "rep-cc-1", &rep_d);
+        let malformed_rel = make_rel("default:claude-code:grpc", "rep-bad-ptr", &rep_d);
+        let legacy_rel = make_rel("legacy-no-suffix", "rep-leg-1", &rep_d);
+
+        let mut s = store.session().await.unwrap();
+        // Legacy unsuffixed pointer passes with no surface and no env-sig!
+        check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &legacy_rel, t0 + 10)
+            .await
+            .unwrap();
+        // Malformed suffixed pointer refused with host_class_not_registered!
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(
+                &mut s,
+                &admin_ctx,
+                &malformed_rel,
+                t0 + 10,
+            )
+            .await,
+            FormalRefusalCode::HostClassNotRegistered,
+        );
+        // No surface AND no env-sig -> host_class_not_registered beats environment_signature_missing!
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+                .await,
+            FormalRefusalCode::HostClassNotRegistered,
+        );
+        // Store witnessed claude-code surface WITHOUT certification -> still host_class_not_registered!
+        s.put(
+            &admin_ctx,
+            "artifact",
+            &cc_surface.id,
+            admin_ctx.actor(),
+            &cc_surface,
+        )
+        .await
+        .unwrap();
+        attest_content(&mut s, &admin_ctx, "artifact", &cc_surface.id, &cc_surface)
+            .await
+            .unwrap();
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+                .await,
+            FormalRefusalCode::HostClassNotRegistered,
+        );
+        // Store UNWITNESSED valid cert -> ignored (still host_class_not_registered) and rejected by read_typed_closure!
+        s.put(
+            &admin_ctx,
+            "artifact",
+            &valid_cert.id,
+            admin_ctx.actor(),
+            &valid_cert,
+        )
+        .await
+        .unwrap();
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+                .await,
+            FormalRefusalCode::HostClassNotRegistered,
+        );
+        assert!(
+            read_typed_closure(
+                &mut s,
+                &admin_ctx,
+                &[("artifact".into(), valid_cert.id.clone())]
+            )
+            .await
+            .is_err()
+        );
+        // Add Admin witness to cert -> read_typed_closure accepts it!
+        attest_content(&mut s, &admin_ctx, "artifact", &valid_cert.id, &valid_cert)
+            .await
+            .unwrap();
+        read_typed_closure(
+            &mut s,
+            &admin_ctx,
+            &[("artifact".into(), valid_cert.id.clone())],
+        )
+        .await
+        .unwrap();
+        // At exact expiry boundary (t0 + 90d), beats missing env-sig -> host_certification_expired!
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(
+                &mut s,
+                &admin_ctx,
+                &cc_rel,
+                t0 + ninety_days,
+            )
+            .await,
+            FormalRefusalCode::HostCertificationExpired,
+        );
+        // Within window (t0 + 10), Check 1 passes -> now hits environment_signature_missing!
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+                .await,
+            FormalRefusalCode::EnvironmentSignatureMissing,
+        );
+        // Unwitnessed env-sig -> still environment_signature_missing!
+        let sig_wrong_both = make_env_sig("rep-cc-1", &rep_d, Some("wrong-host"), Some("http"));
+        s.put(
+            &grader_ctx,
+            "artifact",
+            &sig_wrong_both.id,
+            grader_ctx.actor(),
+            &sig_wrong_both,
+        )
+        .await
+        .unwrap();
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+                .await,
+            FormalRefusalCode::EnvironmentSignatureMissing,
+        );
+        // Evaluator-witnessed env-sig with wrong subject digest -> still environment_signature_missing!
+        let sig_bad_digest = make_env_sig(
+            "rep-cc-1",
+            &hash(b"wrong-rep-digest"),
+            Some("claude-code"),
+            Some("mcp_bridge"),
+        );
+        s.put(
+            &grader_ctx,
+            "artifact",
+            &sig_bad_digest.id,
+            grader_ctx.actor(),
+            &sig_bad_digest,
+        )
+        .await
+        .unwrap();
+        attest_content(
+            &mut s,
+            &grader_ctx,
+            "artifact",
+            &sig_bad_digest.id,
+            &sig_bad_digest,
+        )
+        .await
+        .unwrap();
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+                .await,
+            FormalRefusalCode::EnvironmentSignatureMissing,
+        );
+        // Evaluator-witnessed env-sig with BOTH host_class and ingress wrong -> evidence_host_class_mismatch wins!
+        s.put(
+            &grader_ctx,
+            "artifact",
+            &sig_wrong_both.id,
+            grader_ctx.actor(),
+            &sig_wrong_both,
+        )
+        .await
+        .unwrap();
+        attest_content(
+            &mut s,
+            &grader_ctx,
+            "artifact",
+            &sig_wrong_both.id,
+            &sig_wrong_both,
+        )
+        .await
+        .unwrap();
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+                .await,
+            FormalRefusalCode::EvidenceHostClassMismatch,
+        );
+        // Matching host_class, wrong ingress -> evidence_ingress_mismatch!
+        let sig_wrong_ingress = make_env_sig("rep-cc-1", &rep_d, Some("claude-code"), Some("http"));
+        s.put(
+            &grader_ctx,
+            "artifact",
+            &sig_wrong_ingress.id,
+            grader_ctx.actor(),
+            &sig_wrong_ingress,
+        )
+        .await
+        .unwrap();
+        attest_content(
+            &mut s,
+            &grader_ctx,
+            "artifact",
+            &sig_wrong_ingress.id,
+            &sig_wrong_ingress,
+        )
+        .await
+        .unwrap();
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+                .await,
+            FormalRefusalCode::EvidenceIngressMismatch,
+        );
+        // Matching host_class AND ingress -> ALLOW!
+        let sig_ok = make_env_sig("rep-cc-1", &rep_d, Some("claude-code"), Some("mcp_bridge"));
+        s.put(
+            &grader_ctx,
+            "artifact",
+            &sig_ok.id,
+            grader_ctx.actor(),
+            &sig_ok,
+        )
+        .await
+        .unwrap();
+        attest_content(&mut s, &grader_ctx, "artifact", &sig_ok.id, &sig_ok)
+            .await
+            .unwrap();
+        check_release_host_class_and_env_sig_in_session(&mut s, &admin_ctx, &cc_rel, t0 + 10)
+            .await
+            .unwrap();
+        // Renewal: at t0 + 90d, valid_cert is expired; adding renewed surface+cert (v1.2.4, cert n=2) allows!
+        expect_code(
+            check_release_host_class_and_env_sig_in_session(
+                &mut s,
+                &admin_ctx,
+                &cc_rel,
+                t0 + ninety_days,
+            )
+            .await,
+            FormalRefusalCode::HostCertificationExpired,
+        );
+        let cc_surface_2 =
+            make_surface_v2("hs-cc-unit-2", "claude-code", "1.2.4", Some(&cc_surface));
+        let mut renewed_cert =
+            make_cert_for_surface(&cc_surface_2, 2, t0 + ninety_days, ninety_days);
+        renewed_cert.renewal_of = Some(Some(valid_cert.id.clone()));
+        s.put(
+            &admin_ctx,
+            "artifact",
+            &cc_surface_2.id,
+            admin_ctx.actor(),
+            &cc_surface_2,
+        )
+        .await
+        .unwrap();
+        attest_content(
+            &mut s,
+            &admin_ctx,
+            "artifact",
+            &cc_surface_2.id,
+            &cc_surface_2,
+        )
+        .await
+        .unwrap();
+        s.put(
+            &admin_ctx,
+            "artifact",
+            &renewed_cert.id,
+            admin_ctx.actor(),
+            &renewed_cert,
+        )
+        .await
+        .unwrap();
+        attest_content(
+            &mut s,
+            &admin_ctx,
+            "artifact",
+            &renewed_cert.id,
+            &renewed_cert,
+        )
+        .await
+        .unwrap();
+        check_release_host_class_and_env_sig_in_session(
+            &mut s,
+            &admin_ctx,
+            &cc_rel,
+            t0 + ninety_days,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        store.close().await;
+    }
+
+    /// End-to-end framed Unix-socket test verifying all five refusal codes and
+    /// allow transitions on BOTH `Canary` and `Activate` (zero writes on every
+    /// refusal, exit-code-2 client JSON, certified `claude-code` host,
+    /// uncertified `reference-host` dual-ingress isolation, and unsuffixed
+    /// legacy pointer invariance; `plan2:AM-25`, `plan2:D-57`, `plan2:D-87`,
+    /// `plan2:AM-41`, `plan2:A3-07`).
+    #[tokio::test]
+    async fn canary_and_activate_five_host_class_env_sig_gates_allow_refuse_and_isolation() {
+        const CHILD: &str = "RSIA_HC_E2E_CHILD";
+        const SERVING_KEY: &str = "RSIA_HC_E2E_SERVING_KEY";
+        const SERVING_SECRET: &str = "hc-e2e-serving-secret-32-bytes-01!";
+        const DONE: &str = "HC_ENVSIG_E2E_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::canary_activate_host_class_env_sig_tests::canary_and_activate_five_host_class_env_sig_gates_allow_refuse_and_isolation",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let self_uid = std::fs::metadata(&cwd).unwrap().uid();
+        let self_obs = observe_current_formal_client_self().unwrap();
+        let exe_digest = self_obs.code_digest;
+        let cwd_str = self_obs.workspace;
+        let mut other = (36_001_u32..).filter(|u| *u != self_uid);
+        let (host_uid, grader_uid, admin_uid) = (
+            other.next().unwrap(),
+            other.next().unwrap(),
+            other.next().unwrap(),
+        );
+        let worker_uid = self_uid;
+        let admin_secret = "hc-e2e-admin-secret-32-bytes-0001";
+        let worker_secret = "hc-e2e-worker-secret-32-bytes-001";
+        let grader_secret = "hc-e2e-grader-secret-32-bytes-001";
+        let host_secret = "hc-e2e-host-secret-32-bytes-00001";
+        let mandatory_context = "hc-e2e-mandatory-context";
+        let principal = |uid: u32, actor: &str, secret: &str| RegisteredPrincipal {
+            uid,
+            actor: actor.into(),
+            principal: hash(format!("principal-{actor}").as_bytes()),
+            credential_digest: hash(secret.as_bytes()),
+        };
+        let caps = HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        };
+        let peer_for = |uid: u32, pid: u32| {
+            crate::executor::ObservedPeerIdentity::for_test(uid, 100, Some(pid))
+        };
+        let admin_peer = peer_for(admin_uid, 98001);
+        let worker_peer = peer_for(worker_uid, 98002);
+        let grader_peer = peer_for(grader_uid, 98003);
+        let host_peer = peer_for(host_uid, 98004);
+
+        let store = Store::open(&cwd.join("hc-e2e.sqlite3")).await.unwrap();
+        let admin_ctx = Context::new("n", "hc-e2e-admin", Role::Admin).unwrap();
+        let worker_ctx = Context::new("n", "hc-e2e-worker", Role::Worker).unwrap();
+        let grader_ctx = Context::new("n", "hc-e2e-grader", Role::Evaluator).unwrap();
+        let host_ctx = Context::new("n", "hc-e2e-host", Role::Host).unwrap();
+        let src_1_id = "run-hce2e-src-1";
+        let src_1_digest = seed_source_run(&store, &host_ctx, src_1_id, "trusted hce2e src").await;
+        let watermark_seq = {
+            let mut s = store.session().await.unwrap();
+            let wm = s
+                .bump_watermark(&host_ctx, &hash(b"hce2e-wm"))
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            u64::try_from(wm).unwrap()
+        };
+
+        let send_wire = |svc: std::sync::Arc<PrincipalAuthorityService>,
+                         st: Store,
+                         peer: crate::executor::ObservedPeerIdentity,
+                         cred: &str,
+                         cmd: FormalOperatorCommand| {
+            let cred = cred.to_owned();
+            async move {
+                let bytes = serde_json::to_vec(&json!({
+                    "credential": cred,
+                    "command": cmd,
+                }))
+                .unwrap();
+                exchange_frame(&svc, &st, peer, &bytes).await
+            }
+        };
+
+        // Helper: stand up one V3 host window for `profile_id` and drive one release to Approved.
+        let setup_pointer_to_approved =
+            |tag: &'static str,
+             profile_id: &'static str,
+             delivery_host_id: &'static str,
+             tool_source: evo_core::contract::ToolSourceV1| {
+                let store = store.clone();
+                let admin_ctx = admin_ctx.clone();
+                let worker_ctx = worker_ctx.clone();
+                let grader_ctx = grader_ctx.clone();
+                let admin_peer = admin_peer.clone();
+                let worker_peer = worker_peer.clone();
+                let grader_peer = grader_peer.clone();
+                let host_peer = host_peer.clone();
+                let exe_digest = exe_digest.clone();
+                let cwd_str = cwd_str.clone();
+                let caps = caps.clone();
+                let src_1_digest = src_1_digest.clone();
+                async move {
+                    let mut set = RegisteredPrincipalSet {
+                        id: String::new(),
+                        schema_version: PRINCIPALS_SCHEMA.into(),
+                        namespace: "n".into(),
+                        host_registration_id: String::new(),
+                        version: 1,
+                        host: principal(host_uid, "hc-e2e-host", host_secret),
+                        grader: principal(grader_uid, "hc-e2e-grader", grader_secret),
+                        administrator: principal(admin_uid, "hc-e2e-admin", admin_secret),
+                        worker: principal(worker_uid, "hc-e2e-worker", worker_secret),
+                    };
+                    let snapshot = evo_core::contract::SystemSnapshotV3 {
+                        schema_version: evo_core::contract::SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+                        profile_id: profile_id.into(),
+                        host_id: "formal-exec-host".into(),
+                        host_version: "3.0.0".into(),
+                        model_id: "model-v3".into(),
+                        tools: vec![],
+                        mandatory_context_digest: hash(mandatory_context.as_bytes()),
+                        tool_source: evo_core::model_protocol::registered_chat_wire_v1_tool_source(
+                        ),
+                    };
+                    let mut host = RegisteredFormalHostV3 {
+                        id: String::new(),
+                        schema_version: HOST_SCHEMA_V3.into(),
+                        namespace: "n".into(),
+                        host_id: snapshot.host_id.clone(),
+                        host_version: snapshot.host_version.clone(),
+                        code_digest: hash(b"hc-e2e-host-code"),
+                        grader_code_digest: hash(b"hc-e2e-grader-code"),
+                        host_uid,
+                        grader_uid,
+                        administrator_uid: admin_uid,
+                        host_workspace: "/opt/rsia/hc-e2e-host".into(),
+                        grader_workspace: "/opt/rsia/hc-e2e-grader".into(),
+                        grader_credential_environment_key: "RSIA_HC_E2E_UNUSED_GRADER".into(),
+                        host_principal: set.host.principal.clone(),
+                        grader_principal: set.grader.principal.clone(),
+                        administrator_principal: set.administrator.principal.clone(),
+                        worker_principal: set.worker.principal.clone(),
+                        credential_binding_digest: set.credential_binding_digest_v2().unwrap(),
+                        isolated_workspace_digest: hash(b"hc-e2e-host-ws"),
+                        grader_workspace_digest: hash(b"hc-e2e-grader-ws"),
+                        snapshot: snapshot.clone(),
+                        capabilities: caps.clone(),
+                        host_surface_digest: hash(b"hc-e2e-surface"),
+                        adapter_digest: hash(b"hc-e2e-adapter"),
+                        authorized_by: set.administrator.actor.clone(),
+                        serving_principal: ServingPrincipal {
+                            uid: self_uid,
+                            actor: "hc-e2e-serving".into(),
+                            code_digest: exe_digest.clone(),
+                            workspace: cwd_str.clone(),
+                            principal: hash(SERVING_SECRET.as_bytes()),
+                            credential_environment_key: SERVING_KEY.into(),
+                        },
+                    };
+                    host.id = host.recompute_id().unwrap();
+                    set.host_registration_id = host.id.clone();
+                    set.id = format!("formal-principals-{}", host.id);
+                    let loaded: LoadedRegisteredFormalHost = host.clone().into();
+                    let prov = RegisteredExternalProviderV3::from_configuration(
+                        RegisteredExternalProviderV2 {
+                            id: format!("prov-hce2e-{tag}"),
+                            schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+                            namespace: "n".into(),
+                            host_registration_id: host.id.clone(),
+                            endpoint: "https://provider.hce2e.invalid/v1/chat/completions".into(),
+                            provider_model: "model-v3".into(),
+                            model_digest: hash(b"unused"),
+                            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+                            credential_environment_key: "RSIA_HC_E2E_UNUSED_PROV".into(),
+                            credential_principal: host.host_principal.clone(),
+                            currency: "USD".into(),
+                            pricing_version: "pricing-v1".into(),
+                            input_micros_per_million_tokens: 1_000,
+                            output_micros_per_million_tokens: 2_000,
+                            max_output_tokens: 128,
+                            authorized_by: set.administrator.actor.clone(),
+                            service_category: ExternalServiceCategory::Model,
+                            protocol_id:
+                                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                            sampling_profile:
+                                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+                            sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+                            )
+                            .unwrap(),
+                            request_timeout_seconds: 30,
+                        },
+                    )
+                    .unwrap();
+                    let meter = RegisteredResourceInstrumentation {
+                        id: format!("meter-hce2e-{tag}"),
+                        schema_version: METER_SCHEMA.into(),
+                        namespace: "n".into(),
+                        host_registration_id: host.id.clone(),
+                        endpoint: "https://meter.hce2e.invalid/v1/measure".into(),
+                        instrumentation_code_digest: hash(b"meter-hce2e-code"),
+                        credential_environment_key: "RSIA_HC_E2E_UNUSED_METER".into(),
+                        credential_principal: host.host_principal.clone(),
+                        authorized_by: set.administrator.actor.clone(),
+                    };
+                    crate::boxed(|| {
+                        seed_v3_host_store(
+                            &store,
+                            &admin_ctx,
+                            &host,
+                            &loaded,
+                            &set,
+                            Some(&prov),
+                            Some(&meter),
+                            self_uid,
+                            &exe_digest,
+                            &cwd_str,
+                        )
+                    })
+                    .await;
+                    let (_, _, dep) = seed_test_delivery_surface_with_source(
+                        &store,
+                        &admin_ctx,
+                        profile_id,
+                        delivery_host_id,
+                        &caps,
+                        tool_source,
+                        tag,
+                    )
+                    .await;
+                    let svc = std::sync::Arc::new(
+                        PrincipalAuthorityService::new(loaded, set.clone()).unwrap(),
+                    );
+                    let mut prof = FrozenCompilerProfileV2 {
+                        id: String::new(),
+                        schema_version: PROFILE_SCHEMA_V2.into(),
+                        namespace: "n".into(),
+                        profile_id: profile_id.into(),
+                        version: 1,
+                        host_registration_id: host.id.clone(),
+                        provider_registration_id: prov.id.clone(),
+                        resource_instrumentation_id: Some(meter.id.clone()),
+                        system_snapshot: snapshot.clone(),
+                        capabilities: caps.clone(),
+                        environment_digest: snapshot.environment_digest(&caps).unwrap(),
+                        baseline_skill: SkillSnapshot::empty(),
+                        baseline_strategy: Strategy::default(),
+                        dependencies: vec![dep],
+                        purpose: Purpose::Development,
+                        application_order: vec![
+                            "mandatory_context".into(),
+                            "skill".into(),
+                            "task".into(),
+                        ],
+                        authorized_by: set.administrator.actor.clone(),
+                    };
+                    prof.id = prof.recompute_id().unwrap();
+                    let loaded_p: LoadedFrozenCompilerProfile =
+                        serde_json::from_value(serde_json::to_value(&prof).unwrap()).unwrap();
+                    let root = EmptyRootAuthorization {
+                        id: format!("empty-root-hce2e-{tag}"),
+                        schema_version: ROOT_SCHEMA.into(),
+                        namespace: "n".into(),
+                        profile_registration_id: prof.id.clone(),
+                        profile_digest: fingerprint(&loaded_p).unwrap(),
+                        host_registration_id: prof.host_registration_id.clone(),
+                        skill: SkillSnapshot::empty(),
+                        strategy: empty_root_strategy(),
+                        authorized_by: prof.authorized_by.clone(),
+                    };
+                    for cmd in [
+                        FormalOperatorCommand::FreezeProfileComplete {
+                            profile: Box::new(prof.clone()),
+                        },
+                        FormalOperatorCommand::EmptyRoot {
+                            root: Box::new(root.clone()),
+                        },
+                    ] {
+                        let (r, _) = send_wire(
+                            svc.clone(),
+                            store.clone(),
+                            admin_peer.clone(),
+                            admin_secret,
+                            cmd,
+                        )
+                        .await;
+                        r.unwrap();
+                    }
+                    let bundle = {
+                        let mut s = store.session().await.unwrap();
+                        let req = CompilerInputRequest {
+                            profile: Profile {
+                                id: prof.profile_id.clone(),
+                                evolution_enabled: true,
+                                parent_digest: root.digest().unwrap(),
+                                baseline_digest: loaded_p.baseline_digest().unwrap(),
+                            },
+                            search_parent: SkillSnapshot::empty(),
+                            baseline: prof.baseline_skill.clone(),
+                            search_parent_strategy: empty_root_strategy(),
+                            expected_parent_strategy_digest: None,
+                            baseline_strategy: prof.baseline_strategy.clone(),
+                            capabilities: prof.capabilities.clone(),
+                            environment_digest: prof.environment_digest.clone(),
+                            purpose: Purpose::Development,
+                            revoke_watermark: watermark_seq,
+                        };
+                        let inputs = crate::boxed(|| {
+                            resolve_current_compiler_inputs(&mut s, &worker_ctx, &req)
+                        })
+                        .await
+                        .unwrap();
+                        let b = inputs
+                            .compile(
+                                &SkillPatch {
+                                    content: PatchOp::Set {
+                                        value: format!("hce2e skill {tag}"),
+                                    },
+                                    ..Default::default()
+                                },
+                                &ImproverPatch::default(),
+                            )
+                            .unwrap();
+                        s.commit().await.unwrap();
+                        b
+                    };
+                    let cid = hash(format!("cand-hce2e-{tag}").as_bytes());
+                    let sbr_resp: StageByReferenceResponse = {
+                        let mut s = store.session().await.unwrap();
+                        ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                            &admin_ctx,
+                            &mut s,
+                            crate::release_store::CurrentStageBundleRequest {
+                                candidate_id: cid.clone(),
+                                bundle: bundle.clone(),
+                                environment_digest: prof.environment_digest.clone(),
+                                proposer_actor: set.worker.actor.clone(),
+                                sources: vec![crate::release_store::TypedSourceRef {
+                                    kind: "run".into(),
+                                    id: src_1_id.into(),
+                                    content_digest: src_1_digest.clone(),
+                                }],
+                                revoke_watermark: watermark_seq,
+                            },
+                            &format!("job-hce2e-{tag}"),
+                            1_000,
+                        )
+                        .await
+                        .unwrap();
+                        s.commit().await.unwrap();
+                        let (r, _) = send_wire(
+                            svc.clone(),
+                            store.clone(),
+                            worker_peer.clone(),
+                            worker_secret,
+                            FormalOperatorCommand::StageByReference {
+                                request: StageByReferenceRequest {
+                                    schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                                    candidate_id: cid.clone(),
+                                    bundle_digest: bundle.digest.clone(),
+                                },
+                            },
+                        )
+                        .await;
+                        serde_json::from_value(r.unwrap()).unwrap()
+                    };
+                    let ctrl = make_control(
+                        &set,
+                        &format!("ctrl-hce2e-{tag}"),
+                        &format!("att-hce2e-{tag}"),
+                        &format!("scope-hce2e-{tag}"),
+                        &format!("fam-hce2e-{tag}"),
+                    );
+                    authorize_root_and_plan(&store, &admin_ctx, &ctrl, "USD", "pricing-v1", true)
+                        .await;
+                    let (rc_res, _) = send_wire(
+                        svc.clone(),
+                        store.clone(),
+                        grader_peer.clone(),
+                        grader_secret,
+                        FormalOperatorCommand::RegisterControlCurrent {
+                            control: Box::new(ctrl.clone()),
+                        },
+                    )
+                    .await;
+                    rc_res.unwrap();
+                    let (ticket, _, _) = crate::boxed(|| {
+                        register_holdout_and_issue_ticket(
+                            &store,
+                            &grader_ctx,
+                            &ctrl,
+                            tag,
+                            &cid,
+                            root.digest().unwrap(),
+                            &bundle.digest,
+                            &sbr_resp.baseline_bundle_digest,
+                            &prof.environment_digest,
+                        )
+                    })
+                    .await;
+                    for target in &ticket.targets {
+                        let mut rcpts = Vec::new();
+                        for (side, stag) in [
+                            (ExecutionSide::Candidate, "c"),
+                            (ExecutionSide::Baseline, "b"),
+                        ] {
+                            let (pr, _) = send_wire(
+                                svc.clone(),
+                                store.clone(),
+                                host_peer.clone(),
+                                host_secret,
+                                FormalOperatorCommand::PrepareExecution {
+                                    ticket_id: ticket.id.clone(),
+                                    target_id: target.target_id.clone(),
+                                    side,
+                                    mandatory_context: mandatory_context.into(),
+                                    task_input_utf8: format!(
+                                        "task-input-{tag}-{}",
+                                        target.target_id
+                                    ),
+                                    max_cost_micros: 50,
+                                    lease_seconds: 3_600,
+                                    client_code_digest: host.code_digest.clone(),
+                                    client_workspace: host.host_workspace.clone(),
+                                },
+                            )
+                            .await;
+                            let prep: PrepareExecutionResponse =
+                                serde_json::from_value(pr.unwrap()).unwrap();
+                            let answer = match (&target.kind, side) {
+                                (
+                                    crate::streaming_evaluator::EvaluationTargetKind::Rotating {
+                                        ..
+                                    },
+                                    ExecutionSide::Baseline,
+                                ) => r#"{"answer":"no"}"#,
+                                _ => r#"{"answer":"ok"}"#,
+                            };
+                            let body = json!({
+                                "id": format!("chatcmpl-{tag}-{}-{stag}", target.target_id),
+                                "model": "model-v3",
+                                "choices": [{"message": {"role": "assistant", "content": answer}}],
+                                "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+                            })
+                            .to_string();
+                            let (cr, _) = send_wire(
+                                svc.clone(),
+                                store.clone(),
+                                host_peer.clone(),
+                                host_secret,
+                                FormalOperatorCommand::CommitExecution {
+                                    ticket_id: ticket.id.clone(),
+                                    target_id: target.target_id.clone(),
+                                    side,
+                                    dispatch_id: prep.dispatch_id,
+                                    latency_micros: 500,
+                                    client_code_digest: host.code_digest.clone(),
+                                    client_workspace: host.host_workspace.clone(),
+                                    outcome: CommitExecutionOutcome::Response {
+                                        response_utf8: body,
+                                    },
+                                },
+                            )
+                            .await;
+                            let com: CommitExecutionResponse =
+                                serde_json::from_value(cr.unwrap()).unwrap();
+                            rcpts.push(com.receipt_id.unwrap());
+                        }
+                        let (cg, _) = send_wire(
+                            svc.clone(),
+                            store.clone(),
+                            grader_peer.clone(),
+                            grader_secret,
+                            FormalOperatorCommand::CommitGrade {
+                                ticket_id: ticket.id.clone(),
+                                target_id: target.target_id.clone(),
+                                candidate_execution_receipt_id: rcpts[0].clone(),
+                                baseline_execution_receipt_id: rcpts[1].clone(),
+                                client_code_digest: host.grader_code_digest.clone(),
+                                client_workspace: host.grader_workspace.clone(),
+                            },
+                        )
+                        .await;
+                        cg.unwrap();
+                    }
+                    let (sb, _) = send_wire(
+                        svc.clone(),
+                        store.clone(),
+                        admin_peer.clone(),
+                        admin_secret,
+                        FormalOperatorCommand::SealBudget {
+                            ticket_id: ticket.id.clone(),
+                            reason: format!("seal-{tag}"),
+                        },
+                    )
+                    .await;
+                    sb.unwrap();
+                    let (cc, _) = send_wire(
+                        svc.clone(),
+                        store.clone(),
+                        host_peer.clone(),
+                        host_secret,
+                        FormalOperatorCommand::CaptureCost {
+                            ticket_id: ticket.id.clone(),
+                            profile_registration_id: prof.id.clone(),
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                        },
+                    )
+                    .await;
+                    let cap: CaptureCostResponse = serde_json::from_value(cc.unwrap()).unwrap();
+                    let meter_body = json!({
+                        "id": format!("meter-resp-{tag}"),
+                        "schema_version": "rsia.episode_resource_measurements.v1",
+                        "request_digest": cap.request_digest,
+                        "episode_id": cap.request.episode_id,
+                        "root_budget_id": cap.request.root_budget_id,
+                        "root_snapshot_digest": cap.request.root_snapshot_digest,
+                        "complete_episode_root": true,
+                        "instrumentation_code_digest": meter.instrumentation_code_digest,
+                        "cpu_nanoseconds": 1_000,
+                        "storage_byte_seconds": 2_000,
+                        "retained_history_bytes": 3_000,
+                        "human_nanoseconds": 4_000,
+                        "gray_release_nanoseconds": 5_000,
+                    })
+                    .to_string();
+                    let (rc, _) = send_wire(
+                        svc.clone(),
+                        store.clone(),
+                        host_peer.clone(),
+                        host_secret,
+                        FormalOperatorCommand::RecordCost {
+                            ticket_id: ticket.id.clone(),
+                            profile_registration_id: prof.id.clone(),
+                            meter_response_utf8: meter_body,
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                        },
+                    )
+                    .await;
+                    rc.unwrap();
+                    let (fin_res, _) = send_wire(
+                        svc.clone(),
+                        store.clone(),
+                        grader_peer.clone(),
+                        grader_secret,
+                        FormalOperatorCommand::Finalize {
+                            ticket_id: ticket.id.clone(),
+                        },
+                    )
+                    .await;
+                    let fin: FinalizeResponse = serde_json::from_value(fin_res.unwrap()).unwrap();
+                    let edit_digest = {
+                        let mut s = store.session().await.unwrap();
+                        let cand: crate::release_store::ReadCandidate =
+                            s.need(&admin_ctx, "artifact", &cid).await.unwrap();
+                        crate::release_store::candidate_edit_manifest_digest(&cand).unwrap()
+                    };
+                    let (app_res, _) = send_wire(
+                        svc.clone(),
+                        store.clone(),
+                        admin_peer.clone(),
+                        admin_secret,
+                        FormalOperatorCommand::Approve {
+                            candidate_id: cid,
+                            report_id: fin.report_id.clone(),
+                            expected_bundle_digest: bundle.digest.clone(),
+                            expected_edit_manifest_digest: edit_digest,
+                            expected_report_digest: fin.report_digest.clone(),
+                            expected_active_release_id: None,
+                            expected_pointer_epoch: 0,
+                        },
+                    )
+                    .await;
+                    let app: ApproveResponse = serde_json::from_value(app_res.unwrap()).unwrap();
+                    (svc, fin, app)
+                }
+            };
+
+        // === PART 1: Certified claude-code pointer (default:claude-code:mcp_bridge) ===
+        // Exercises all 5 refusal codes + allow on BOTH Canary and Activate with zero writes on refusals.
+        let cc_pid = "default:claude-code:mcp_bridge";
+        let (cc_svc, cc_fin, cc_app) = setup_pointer_to_approved(
+            "cc1",
+            cc_pid,
+            "claude-code",
+            test_delivery_tool_source_mcp(),
+        )
+        .await;
+        let orig_cc_sig: EnvironmentSignatureV1 = {
+            let mut s = store.session().await.unwrap();
+            attested_read(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &cc_fin.environment_signature_id,
+                Role::Evaluator,
+            )
+            .await
+            .unwrap()
+        };
+        let now_s = {
+            let s = store.session().await.unwrap();
+            s.now().unwrap()
+        };
+        let cc_surface = make_surface_v2("hs-cc-e2e-1", "claude-code", "1.4.0", None);
+        let expired_cert = make_cert_for_surface(&cc_surface, 1, now_s - 100 * 86_400, 90 * 86_400);
+        let live_cert = make_cert_for_surface(&cc_surface, 2, now_s - 86_400, 90 * 86_400);
+
+        let overwrite_sig = |sig: Option<&EnvironmentSignatureV1>| {
+            let store = store.clone();
+            let grader_ctx = grader_ctx.clone();
+            let sig_id = cc_fin.environment_signature_id.clone();
+            let sig = sig.cloned();
+            async move {
+                let mut s = store.session().await.unwrap();
+                match sig {
+                    Some(record) => {
+                        s.put(
+                            &grader_ctx,
+                            "artifact",
+                            &sig_id,
+                            grader_ctx.actor(),
+                            &record,
+                        )
+                        .await
+                        .unwrap();
+                        attest_content(&mut s, &grader_ctx, "artifact", &sig_id, &record)
+                            .await
+                            .unwrap();
+                    }
+                    None => {
+                        s.delete(&grader_ctx, "artifact", &sig_id).await.unwrap();
+                    }
+                }
+                s.commit().await.unwrap();
+            }
+        };
+
+        // (1a) Canary: host_class_not_registered (no surface) -> 0 writes!
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: cc_app.id.clone(),
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "host_class_not_registered");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        // (1b) Register witnessed claude-code surface + expired cert -> Canary host_certification_expired (0 writes)!
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &cc_surface.id,
+                admin_ctx.actor(),
+                &cc_surface,
+            )
+            .await
+            .unwrap();
+            attest_content(&mut s, &admin_ctx, "artifact", &cc_surface.id, &cc_surface)
+                .await
+                .unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &expired_cert.id,
+                admin_ctx.actor(),
+                &expired_cert,
+            )
+            .await
+            .unwrap();
+            attest_content(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &expired_cert.id,
+                &expired_cert,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: cc_app.id.clone(),
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "host_certification_expired");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        // (1c) Install live witnessed cert -> test environment_signature_missing,
+        //      evidence_host_class_mismatch, evidence_ingress_mismatch on Canary (all 0 writes)!
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &live_cert.id,
+                admin_ctx.actor(),
+                &live_cert,
+            )
+            .await
+            .unwrap();
+            attest_content(&mut s, &admin_ctx, "artifact", &live_cert.id, &live_cert)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        overwrite_sig(None).await;
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: cc_app.id.clone(),
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "environment_signature_missing");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        let mut wrong_hc_sig = orig_cc_sig.clone();
+        wrong_hc_sig.host_class = Some("other-host".into());
+        overwrite_sig(Some(&wrong_hc_sig)).await;
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: cc_app.id.clone(),
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "evidence_host_class_mismatch");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        let mut wrong_ing_sig = orig_cc_sig.clone();
+        wrong_ing_sig.ingress = Some("http".into());
+        overwrite_sig(Some(&wrong_ing_sig)).await;
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: cc_app.id.clone(),
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "evidence_ingress_mismatch");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        // (1d) Restore valid sig -> Canary ALLOW!
+        overwrite_sig(Some(&orig_cc_sig)).await;
+        let (r, _) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: cc_app.id.clone(),
+            },
+        )
+        .await;
+        r.unwrap();
+
+        // (1e) Test ALL 5 refusal codes on Activate (zero writes, pointer not created)!
+        overwrite_sig(Some(&wrong_ing_sig)).await;
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: cc_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "evidence_ingress_mismatch");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        overwrite_sig(Some(&wrong_hc_sig)).await;
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: cc_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "evidence_host_class_mismatch");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        overwrite_sig(None).await;
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: cc_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "environment_signature_missing");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        // Remove live_cert (leaving only expired_cert) -> Activate host_certification_expired!
+        {
+            let mut s = store.session().await.unwrap();
+            s.delete(&admin_ctx, "artifact", &live_cert.id)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: cc_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "host_certification_expired");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        // Remove expired_cert -> Activate host_class_not_registered!
+        {
+            let mut s = store.session().await.unwrap();
+            s.delete(&admin_ctx, "artifact", &expired_cert.id)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        let a = store.verify_audit(&admin_ctx).await.unwrap();
+        let (r, raw) = send_wire(
+            cc_svc.clone(),
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: cc_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_coded_bare_refusal(&raw, "host_class_not_registered");
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), a);
+
+        // Restore live_cert + valid sig -> Activate ALLOW (pointer epoch -> 1)!
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &live_cert.id,
+                admin_ctx.actor(),
+                &live_cert,
+            )
+            .await
+            .unwrap();
+            attest_content(&mut s, &admin_ctx, "artifact", &live_cert.id, &live_cert)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        overwrite_sig(Some(&orig_cc_sig)).await;
+        let (r, _) = send_wire(
+            cc_svc,
+            store.clone(),
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: cc_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        r.unwrap();
+        let cc_ptr: PersistentProfilePointer = {
+            let mut s = store.session().await.unwrap();
+            s.need(&admin_ctx, "pointer", &format!("profile-pointer-{cc_pid}"))
+                .await
+                .unwrap()
+        };
+        assert_eq!(cc_ptr.epoch, 1);
+        assert_eq!(
+            cc_ptr.active_release_id.as_deref(),
+            Some(cc_app.id.as_str())
+        );
+
+        // === PART 2: Uncertified non-claude host (reference-host) dual-ingress isolation ===
+        let ref_http_pid = "default:reference-host:http";
+        let ref_mcp_pid = "default:reference-host:mcp_bridge";
+        let _hs_ref = ReleaseStore::register_host_surface_from_source(
+            &admin_ctx,
+            &store,
+            "hs-ref-e2e-1",
+            ReviewedHostSourceEnvelopeV1 {
+                schema_version: "rsia.host_source_envelope.v1".into(),
+                source_kind: "reviewed_fixture".into(),
+                source_schema: "rsia.host_reviewed_declarations.v1".into(),
+                extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+                original_utf8: concat!(
+                    "{\"schema_version\":\"rsia.host_reviewed_declarations.v1\",",
+                    "\"host\":\"reference-host\",\"host_version\":\"1.0.0\",\"declarations\":[",
+                    "{\"name\":\"model\",\"value_type\":\"string\",\"enum_values\":[],",
+                    "\"default\":{\"kind\":\"none\"}}]}"
+                )
+                .into(),
+            },
+            HostSurfaceRegistrationV2 {
+                adapter_version: "adapter-v1".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::RuntimeOwned,
+                    mapped_field: None,
+                    consumer: None,
+                    reason: "runtime owned model".into(),
+                    renamed_from: None,
+                    test_ref: None,
+                    capability: None,
+                }],
+                retired: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (http_svc, _http_fin, http_app) = setup_pointer_to_approved(
+            "refhttp",
+            ref_http_pid,
+            "reference-host",
+            test_delivery_tool_source_http(),
+        )
+        .await;
+        for cmd in [
+            FormalOperatorCommand::Canary {
+                release_id: http_app.id.clone(),
+            },
+            FormalOperatorCommand::Activate {
+                release_id: http_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        ] {
+            let (r, _) = send_wire(
+                http_svc.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                cmd,
+            )
+            .await;
+            r.unwrap();
+        }
+        // mcp_bridge pointer is still absent; activating mcp_bridge does not change http epoch!
+        {
+            let mut s = store.session().await.unwrap();
+            assert!(
+                s.get::<PersistentProfilePointer>(
+                    &admin_ctx,
+                    "pointer",
+                    &format!("profile-pointer-{ref_mcp_pid}")
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+        let (mcp_svc, _mcp_fin, mcp_app) = setup_pointer_to_approved(
+            "refmcp",
+            ref_mcp_pid,
+            "reference-host",
+            test_delivery_tool_source_mcp(),
+        )
+        .await;
+        for cmd in [
+            FormalOperatorCommand::Canary {
+                release_id: mcp_app.id.clone(),
+            },
+            FormalOperatorCommand::Activate {
+                release_id: mcp_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        ] {
+            let (r, _) = send_wire(
+                mcp_svc.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                cmd,
+            )
+            .await;
+            r.unwrap();
+        }
+        {
+            let mut s = store.session().await.unwrap();
+            let http_ptr: PersistentProfilePointer = s
+                .need(
+                    &admin_ctx,
+                    "pointer",
+                    &format!("profile-pointer-{ref_http_pid}"),
+                )
+                .await
+                .unwrap();
+            let mcp_ptr: PersistentProfilePointer = s
+                .need(
+                    &admin_ctx,
+                    "pointer",
+                    &format!("profile-pointer-{ref_mcp_pid}"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(http_ptr.epoch, 1);
+            assert_eq!(mcp_ptr.epoch, 1);
+            assert_eq!(
+                http_ptr.active_release_id.as_deref(),
+                Some(http_app.id.as_str())
+            );
+            assert_eq!(
+                mcp_ptr.active_release_id.as_deref(),
+                Some(mcp_app.id.as_str())
+            );
+        }
+
+        // === PART 3: Unsuffixed legacy pointer skips host-class & env-sig gates unchanged ===
+        let leg_pid = "prof-legacy-nosuffix";
+        let (leg_svc, leg_fin, leg_app) = setup_pointer_to_approved(
+            "legns",
+            leg_pid,
+            "unregistered-legacy-host",
+            test_delivery_tool_source_http(),
+        )
+        .await;
+        // Delete env-sig completely and confirm Canary + Activate STILL succeed on unsuffixed pointer!
+        {
+            let mut s = store.session().await.unwrap();
+            s.delete(&grader_ctx, "artifact", &leg_fin.environment_signature_id)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        for cmd in [
+            FormalOperatorCommand::Canary {
+                release_id: leg_app.id.clone(),
+            },
+            FormalOperatorCommand::Activate {
+                release_id: leg_app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        ] {
+            let (r, _) = send_wire(
+                leg_svc.clone(),
+                store.clone(),
+                admin_peer.clone(),
+                admin_secret,
+                cmd,
+            )
+            .await;
+            r.unwrap();
+        }
+        let leg_ptr: PersistentProfilePointer = {
+            let mut s = store.session().await.unwrap();
+            s.need(&admin_ctx, "pointer", &format!("profile-pointer-{leg_pid}"))
+                .await
+                .unwrap()
+        };
+        assert_eq!(leg_ptr.epoch, 1);
 
         store.close().await;
         println!("{DONE}");
