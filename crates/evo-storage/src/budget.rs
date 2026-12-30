@@ -2425,20 +2425,28 @@ impl Store {
     /// Closes what a crashed process left dispatched; `rsia serve` runs it once at
     /// startup, under the data-directory lock and before anything recovers or serves.
     ///
-    /// Every execution runs inside the process that holds the lock (plan §7.3.1), so
-    /// holding it proves the previous process and its executions have ended. That is
-    /// the exit evidence no other writer records: without it a crashed call stays
-    /// dispatched, or uncertain or reconciled without a response with its execution
-    /// open, and its job drains forever, because reconciliation books the cost but
-    /// never closes the execution. A reconciled call keeps its state and amounts; only
-    /// its execution is closed.
+    /// Every execution but a formal task one runs inside the process that holds the
+    /// lock (plan §7.3.1), so holding it proves the previous process and its
+    /// executions have ended. That is the exit evidence no other writer records:
+    /// without it a crashed call stays dispatched, or uncertain or reconciled without
+    /// a response with its execution open, and its job drains forever, because
+    /// reconciliation books the cost but never closes the execution. A reconciled
+    /// call keeps its state and amounts; only its execution is closed.
+    ///
+    /// A formal task execution runs in the Host process, which the lock says nothing
+    /// about: only the end of its lease shows it has ended. A dispatched one is left
+    /// as it is while its lease ends between `now` and `now + 86400`; a lease beyond
+    /// that is not waited for, so no call is held back for more than a day
+    /// (plan2:H2-12).
     ///
     /// It covers every namespace of the data directory (plan §6.1.1). It must never
     /// run while this process dispatches: it would close live executions.
     pub async fn recover_interrupted_dispatches(&self, now: i64) -> Result<Vec<BudgetCallKey>> {
         const REASON: &str = "process_restarted";
         const PAGE: i64 = 128;
+        const LONGEST_LEASE_AHEAD: i64 = 86_400;
         valid_time(now)?;
+        let last_waited_for = now.saturating_add(LONGEST_LEASE_AHEAD);
         let mut recovered = Vec::new();
         let mut cursor: Option<(String, String)> = None;
         loop {
@@ -2453,13 +2461,18 @@ impl Store {
             let rows = sqlx::query(
                 "SELECT billing_scope,call_id,state,dispatch_id,execution_closed
                  FROM root_budget_calls
-                 WHERE (state='dispatched'
+                 WHERE ((state='dispatched'
+                       AND NOT (stage='task_execution'
+                         AND COALESCE(request_artifact_schema,'')='rsia.formal_task_request.v1'
+                         AND lease_until>=? AND lease_until<=?))
                      OR (state='uncertain' AND dispatch_id IS NOT NULL AND execution_closed=0)
                      OR (state='finalized' AND dispatch_id IS NOT NULL AND execution_closed=0
                        AND response_artifact_body IS NULL))
                    AND (? IS NULL OR billing_scope>? OR (billing_scope=? AND call_id>?))
                  ORDER BY billing_scope,call_id LIMIT ?",
             )
+            .bind(now)
+            .bind(last_waited_for)
             .bind(after_scope)
             .bind(after_scope)
             .bind(after_scope)

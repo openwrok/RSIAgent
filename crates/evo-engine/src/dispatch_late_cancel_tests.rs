@@ -1037,7 +1037,12 @@ async fn execute_claimed(
 }
 
 // Compare every job field, allowing only the documented finish transition.
-fn preserved_job(mut before: ManagementJobV2, outcome: &JobOutcome, late: bool) -> ManagementJobV2 {
+fn preserved_job(
+    mut before: ManagementJobV2,
+    outcome: &JobOutcome,
+    late: bool,
+    finished_at: i64,
+) -> ManagementJobV2 {
     before.state = outcome.state;
     before.step = outcome.step.clone();
     before.cancel_arrival = late.then_some(ManagementCancelArrival::AfterSideEffect);
@@ -1046,7 +1051,17 @@ fn preserved_job(mut before: ManagementJobV2, outcome: &JobOutcome, late: bool) 
     before.error_code = outcome.error_code.clone();
     before.lease_token = None;
     before.lease_until = 0;
+    before.finished_at = Some(finished_at);
     before
+}
+
+fn require_new_finished_at(job: &ManagementJobV2, before_finish: i64) -> i64 {
+    let finished = job
+        .finished_at
+        .expect("newly terminated management job must record finished_at");
+    assert!(finished >= before_finish && finished <= now().unwrap());
+    assert!(finished >= job.created_at);
+    finished
 }
 
 async fn assert_replay_and_cancel(
@@ -1112,14 +1127,20 @@ async fn real_world_completion(late: bool) {
         }
     );
     assert_eq!(before.cancel_requested, late);
-    let expected = preserved_job(before, &outcome, late);
+    let before_finish = now().unwrap();
     let committed = artifacts(&admin, &store).await;
     dispatcher
-        .finish_observed_worker(&ctx, &claimed, &ObservedWorkerExit::Completed(outcome))
+        .finish_observed_worker(
+            &ctx,
+            &claimed,
+            &ObservedWorkerExit::Completed(outcome.clone()),
+        )
         .await
         .unwrap();
     let done = current_job(dispatcher.status(&admin, &queued.id).await.unwrap());
     assert_eq!(done.state, ManagementJobState::Succeeded);
+    let finished = require_new_finished_at(&done, before_finish);
+    let expected = preserved_job(before, &outcome, late, finished);
     assert_job_eq(&done, &expected);
     assert_eq!(exploration_worlds(&admin, &store).await, worlds);
     assert_eq!(artifacts(&admin, &store).await, committed);
@@ -1177,14 +1198,20 @@ async fn zero_budget_probe_commit_survives_late_cancel_without_new_probe_or_rece
     let before = current_job(dispatcher.cancel(&admin, &queued.id).await.unwrap());
     assert_eq!(before.state, ManagementJobState::Draining);
     assert!(before.cancel_requested);
-    let expected = preserved_job(before, &outcome, true);
+    let before_finish = now().unwrap();
     let committed = artifacts(&admin, &store).await;
     dispatcher
-        .finish_observed_worker(&ctx, &claimed, &ObservedWorkerExit::Completed(outcome))
+        .finish_observed_worker(
+            &ctx,
+            &claimed,
+            &ObservedWorkerExit::Completed(outcome.clone()),
+        )
         .await
         .unwrap();
     let done = current_job(dispatcher.status(&admin, &queued.id).await.unwrap());
     assert_eq!(done.state, ManagementJobState::Succeeded);
+    let finished = require_new_finished_at(&done, before_finish);
+    let expected = preserved_job(before, &outcome, true, finished);
     assert_job_eq(&done, &expected);
     assert_eq!(artifacts(&admin, &store).await, committed);
     assert_replay_and_cancel(
@@ -1264,14 +1291,20 @@ async fn committed_blocked_ticket_keeps_result_error_and_exposure_after_late_can
     let ticket = serde_json::to_value(status).unwrap();
     let before = current_job(dispatcher.cancel(&evaluator, &queued.id).await.unwrap());
     assert_eq!(before.state, ManagementJobState::Draining);
-    let expected = preserved_job(before, &outcome, true);
+    let before_finish = now().unwrap();
     let committed = artifacts(&evaluator, &store).await;
     dispatcher
-        .finish_observed_worker(&ctx, &claimed, &ObservedWorkerExit::Completed(outcome))
+        .finish_observed_worker(
+            &ctx,
+            &claimed,
+            &ObservedWorkerExit::Completed(outcome.clone()),
+        )
         .await
         .unwrap();
     let done = current_job(dispatcher.status(&evaluator, &queued.id).await.unwrap());
     assert_eq!(done.state, ManagementJobState::Blocked);
+    let finished = require_new_finished_at(&done, before_finish);
+    let expected = preserved_job(before, &outcome, true, finished);
     assert_job_eq(&done, &expected);
     assert_replay_and_cancel(
         &dispatcher,
@@ -1336,11 +1369,13 @@ async fn readonly_status_some_is_not_a_committed_write() {
     expected.lease_until = 0;
     expected.cancel_arrival = Some(ManagementCancelArrival::BeforeSideEffect);
     expected.pending_terminal_state = None;
+    let before_finish = now().unwrap();
     dispatcher
         .finish_observed_worker(&ctx, &claimed, &ObservedWorkerExit::Completed(outcome))
         .await
         .unwrap();
     let done = current_job(dispatcher.status(&evaluator, &queued.id).await.unwrap());
+    expected.finished_at = Some(require_new_finished_at(&done, before_finish));
     assert_job_eq(&done, &expected);
     assert_replay_and_cancel(
         &dispatcher,
@@ -1379,11 +1414,13 @@ async fn blocked_without_committed_result_keeps_original_cancellation() {
     expected.lease_until = 0;
     expected.cancel_arrival = Some(ManagementCancelArrival::BeforeSideEffect);
     expected.pending_terminal_state = None;
+    let before_finish = now().unwrap();
     dispatcher
         .finish_observed_worker(&ctx, &claimed, &ObservedWorkerExit::Completed(outcome))
         .await
         .unwrap();
     let done = current_job(dispatcher.status(&admin, &queued.id).await.unwrap());
+    expected.finished_at = Some(require_new_finished_at(&done, before_finish));
     assert_job_eq(&done, &expected);
     assert_replay_and_cancel(&dispatcher, &admin, &store, "meta.start", request, &done).await;
 }
@@ -1445,6 +1482,7 @@ fn running_job(id: &str) -> ManagementJobV2 {
             ledger: None,
         }],
         created_at: 1,
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,
@@ -1517,11 +1555,14 @@ async fn all_five_returned_write_results_preserve_every_other_job_field() {
             result: Some(ManagementResultV2::Original(result)),
             error_code: blocked.then(|| "execution_provider_unconfigured".into()),
         };
-        let expected = preserved_job(current.clone(), &outcome, true);
-        finish_claim(&admin, &store, &current, outcome)
+        let before_finish = now().unwrap();
+        finish_claim(&admin, &store, &current, outcome.clone())
             .await
             .unwrap();
-        assert_job_eq(&raw_job(&admin, &store, &current.id).await, &expected);
+        let actual = raw_job(&admin, &store, &current.id).await;
+        let finished = require_new_finished_at(&actual, before_finish);
+        let expected = preserved_job(current.clone(), &outcome, true, finished);
+        assert_job_eq(&actual, &expected);
     }
 }
 

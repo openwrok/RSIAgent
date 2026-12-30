@@ -240,6 +240,9 @@ async fn submit_stays_fail_closed_with_zero_writes_for_registered_but_unimplemen
                 // drift-only range: its Host entry and same-session registered
                 // control source are not implemented here.
                 ("monitoring.environment.record", _) => "management_operation_not_wired",
+                (name, _) if evo_engine::dispatch::is_view_wired(name) => {
+                    "management operation requires dedicated route"
+                }
                 _ if entry.plan2_clause.is_some() => "management_operation_not_wired",
                 (_, ExecutionKind::AsyncJob) => "management_operation_not_wired",
                 _ => "management operation requires dedicated route",
@@ -485,11 +488,33 @@ async fn unwired_views_refuse_agent_and_host_before_not_wired() {
                 .submit(caller, entry.name, json!({}))
                 .await
                 .unwrap_err();
-            assert!(
-                matches!(&error, Error::Invalid(m) if m == "management_operation_not_wired"),
-                "{}: {error:?}",
-                entry.name
-            );
+            if evo_engine::dispatch::is_view_wired(entry.name) {
+                assert!(
+                    matches!(&error, Error::Invalid(m) if m == "management operation requires dedicated route"),
+                    "{}: {error:?}",
+                    entry.name
+                );
+                let view_ctx = evo_engine::dispatch::ViewContext::new(caller.namespace()).unwrap();
+                let payload = match entry.name {
+                    "view.skills.list" => json!({"profile_id": "default"}),
+                    "view.skills.search" => json!({"profile_id": "default", "query": "skill"}),
+                    _ => json!({}),
+                };
+                let raw = serde_json::to_vec(&payload).unwrap();
+                let page = dispatcher
+                    .execute_view(&view_ctx, entry.name, &payload, raw.len())
+                    .await
+                    .unwrap();
+                assert!(page["items"].is_array(), "{}: {page}", entry.name);
+                assert!(page["next_cursor"].is_null(), "{}: {page}", entry.name);
+                assert!(page["as_of_ms"].is_i64(), "{}: {page}", entry.name);
+            } else {
+                assert!(
+                    matches!(&error, Error::Invalid(m) if m == "management_operation_not_wired"),
+                    "{}: {error:?}",
+                    entry.name
+                );
+            }
         }
     }
 }
