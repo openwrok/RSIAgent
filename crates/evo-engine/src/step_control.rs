@@ -317,7 +317,7 @@ pub enum ResolvedBaseControl {
 }
 
 impl ResolvedBaseControl {
-    fn billing_and_actors(&self) -> Option<(&str, &str, &str, &[String])> {
+    pub(crate) fn billing_and_actors(&self) -> Option<(&str, &str, &str, &[String])> {
         match self {
             Self::ConfigProjection(c) => Some((
                 c.executor_actor.as_str(),
@@ -705,14 +705,12 @@ pub async fn register_step_control_in_session(
             "step control base cannot be another step control".into(),
         ));
     }
-    let Some((executor_actor, grader_actor, billing_scope, base_sources)) =
-        base_resolved.base.billing_and_actors()
-    else {
-        return Err(Error::Conflict(
-            "step control base type is unsupported".into(),
-        ));
-    };
-    if ctx.actor() == executor_actor || ctx.actor() == grader_actor {
+    let (executor_actor, grader_actor, billing_scope, base_sources) =
+        match base_resolved.base.billing_and_actors() {
+            Some(tuple) => (Some(tuple.0), Some(tuple.1), Some(tuple.2), tuple.3),
+            None => (None, None, None, &[][..]),
+        };
+    if executor_actor == Some(ctx.actor()) || grader_actor == Some(ctx.actor()) {
         return Err(Error::Forbidden);
     }
     if !base_sources.is_empty() {
@@ -725,23 +723,29 @@ pub async fn register_step_control_in_session(
             "step control base_control_digest mismatch".into(),
         ));
     }
-    let active_plan = session.active_root_stage_plan(ctx, billing_scope).await?;
-    let base_plan_ref = session
-        .root_stage_plan_control_ref(ctx, CONTROL_KIND, &step.base_control_id)
-        .await?;
-    match (&active_plan, &base_plan_ref) {
-        (Some(active), Some(rel))
-            if rel.billing_scope == billing_scope
-                && rel.binding_seq == active.seq
-                && rel.plan_digest == active.plan_digest
-                && rel.control_digest == step.base_control_digest => {}
-        (None, None) => {}
-        _ => {
-            return Err(Error::Conflict(
-                "step_inputs_mismatch:control_stage_plan".into(),
-            ));
+    let active_plan = match billing_scope {
+        Some(scope) => {
+            let active_plan = session.active_root_stage_plan(ctx, scope).await?;
+            let base_plan_ref = session
+                .root_stage_plan_control_ref(ctx, CONTROL_KIND, &step.base_control_id)
+                .await?;
+            match (&active_plan, &base_plan_ref) {
+                (Some(active), Some(rel))
+                    if rel.billing_scope == scope
+                        && rel.binding_seq == active.seq
+                        && rel.plan_digest == active.plan_digest
+                        && rel.control_digest == step.base_control_digest => {}
+                (None, None) => {}
+                _ => {
+                    return Err(Error::Conflict(
+                        "step_inputs_mismatch:control_stage_plan".into(),
+                    ));
+                }
+            }
+            active_plan.map(|_| scope)
         }
-    }
+        None => None,
+    };
     require_step_sources_live_in_session(session, ctx, &step.source_ids).await?;
 
     let step_sid = storage_id(CONTROL_KIND, &step.id)?;
@@ -767,15 +771,9 @@ pub async fn register_step_control_in_session(
         }
         let existing_payload = serde_json::to_string(step).map_err(|_| Error::Internal)?;
         step.require_stored_bytes(&existing_payload)?;
-        if active_plan.is_some() {
+        if let Some(scope) = active_plan {
             session
-                .record_root_stage_plan_control(
-                    ctx,
-                    billing_scope,
-                    CONTROL_KIND,
-                    &step.id,
-                    &step_digest,
-                )
+                .record_root_stage_plan_control(ctx, scope, CONTROL_KIND, &step.id, &step_digest)
                 .await?;
         }
         return Ok(step_digest);
@@ -798,21 +796,84 @@ pub async fn register_step_control_in_session(
             .put_edge(ctx, "artifact", &step_sid, "run", source_id)
             .await?;
     }
-    if active_plan.is_some() {
+    if let Some(scope) = active_plan {
         session
-            .record_root_stage_plan_control(
-                ctx,
-                billing_scope,
-                CONTROL_KIND,
-                &step.id,
-                &step_digest,
-            )
+            .record_root_stage_plan_control(ctx, scope, CONTROL_KIND, &step.id, &step_digest)
             .await?;
     }
     session
         .audit(ctx, "development.step_control.register", &step.id)
         .await?;
     Ok(step_digest)
+}
+
+/// Checks whether the base control behind `control_id` (either a base control
+/// or a persisted `DevelopmentStepControlV1`) matches the current build's
+/// evaluator contracts and catalog. Returns `Error::Conflict("development_control_code_changed")`
+/// when a self-consistent stored control belongs to another build,
+/// `Error::Conflict("source_revoked")` when redacted, `Error::NotFound` when
+/// absent, and `Error::Conflict(...)` when corrupt (plan2:D-97, plan2:D-123).
+pub(crate) async fn check_control_current_build_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    control_id: &str,
+) -> Result<()> {
+    let Some((_, payload)) = read_control_envelope_in_session(session, ctx, control_id).await?
+    else {
+        return Err(Error::NotFound);
+    };
+    let (base_id, base_payload) = if payload
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        == Some(STEP_CONTROL_SCHEMA)
+    {
+        let step: DevelopmentStepControlV1 = serde_json::from_value(payload)
+            .map_err(|_| Error::Conflict("step control record is corrupt".into()))?;
+        step.validate()
+            .map_err(|_| Error::Conflict("step control record is corrupt".into()))?;
+        if step.id != control_id || step.namespace != ctx.namespace() {
+            return Err(Error::Conflict("step control identity mismatch".into()));
+        }
+        let Some((_, base_payload)) =
+            read_control_envelope_in_session(session, ctx, &step.base_control_id).await?
+        else {
+            return Err(Error::Conflict(
+                "step control base record is missing".into(),
+            ));
+        };
+        if base_payload
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            == Some(STEP_CONTROL_SCHEMA)
+        {
+            return Err(Error::Conflict(
+                "step control base cannot be another step control".into(),
+            ));
+        }
+        (step.base_control_id, base_payload)
+    } else {
+        (control_id.to_owned(), payload)
+    };
+    match base_payload
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(CONFIG_PROJECTION_CONTROL_SCHEMA) => {
+            let record: ConfigProjectionControlV1 = serde_json::from_value(base_payload)
+                .map_err(|_| Error::Conflict("config development control is corrupt".into()))?;
+            crate::development::projection::check_config_control_matches_current_build(
+                ctx, &base_id, &record,
+            )
+        }
+        Some(MODEL_PROJECTION_CONTROL_SCHEMA) => {
+            let record: ModelProjectionControlV1 = serde_json::from_value(base_payload)
+                .map_err(|_| Error::Conflict("model development control is corrupt".into()))?;
+            crate::development::model_projection::check_model_control_matches_current_build(
+                ctx, &base_id, &record,
+            )
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Convenience wrapper opening a single transaction to persist a

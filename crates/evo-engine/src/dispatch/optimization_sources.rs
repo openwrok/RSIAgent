@@ -238,10 +238,116 @@ async fn register_edit_template(
             if !raw_bind.is_object() {
                 return Err(invalid_input());
             }
-            Err(Error::Invalid("management_operation_not_wired".into()).into())
+            register_edit_template_bind(ctx, store, raw_bind).await
         }
         _ => Err(invalid_input()),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditTemplateBindRequest {
+    profile_id: String,
+    skill_id: String,
+    skill_version: String,
+    #[serde(default)]
+    parent: Option<crate::compiler_derivation::StepParentRef>,
+}
+
+async fn register_edit_template_bind(
+    ctx: &Context,
+    store: &Store,
+    raw_bind: &Value,
+) -> std::result::Result<Value, CommandError> {
+    let bind_map = raw_bind.as_object().ok_or_else(invalid_input)?;
+    if let Some(parent_val) = bind_map.get("parent") {
+        crate::compiler_derivation::parse_parent_ref_strict(parent_val)
+            .map_err(|_| invalid_input())?;
+    }
+    let bind: EditTemplateBindRequest =
+        serde_json::from_value(raw_bind.clone()).map_err(|_| invalid_input())?;
+    for id in [
+        bind.profile_id.as_str(),
+        bind.skill_id.as_str(),
+        bind.skill_version.as_str(),
+    ] {
+        identifier(id).map_err(|_| invalid_input())?;
+    }
+    if let Some(parent) = &bind.parent {
+        parent.validate().map_err(|_| invalid_input())?;
+    }
+
+    let mut session = store.session().await?;
+    let derived = match crate::boxed(|| {
+        crate::compiler_derivation::derive_compiler_for_step_in_session(
+            &mut session,
+            ctx,
+            &bind.profile_id,
+            bind.parent.as_ref(),
+            crate::compiler_derivation::ParentSelectionMode::EditTemplateBind,
+        )
+    })
+    .await
+    {
+        Ok(derived) => derived,
+        Err(CommandError::Refusal {
+            code: "source_revoked",
+            ..
+        }) => return Err(Error::Conflict("source_revoked".into()).into()),
+        Err(other) => return Err(other),
+    };
+
+    let input_digest =
+        evo_core::skill_edit::skill_snapshot_digest(&derived.compiler.search_parent)?;
+    let approved_parent_digest = derived.compiler.profile.parent_digest.clone();
+    let safe_baseline_digest = derived.compiler.profile.baseline_digest.clone();
+    let template = SkillEditBatch {
+        schema_version: SKILL_EDIT_SCHEMA.into(),
+        compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+        namespace: ctx.namespace().into(),
+        profile_id: bind.profile_id,
+        skill_id: bind.skill_id,
+        skill_version: bind.skill_version,
+        input_digest: input_digest.clone(),
+        approved_parent_digest: approved_parent_digest.clone(),
+        safe_baseline_digest: safe_baseline_digest.clone(),
+        evidence: evo_core::skill_edit::EvidenceClosure {
+            support: Vec::new(),
+            counterexamples: Vec::new(),
+            dependencies: Vec::new(),
+        },
+        edits: Vec::new(),
+    };
+    validate_edit_template(ctx, &template)?;
+    let reserialized = serde_json::to_value(&template).map_err(|_| Error::Internal)?;
+    let ref_id = format!("edtpl-{}", fingerprint(&template)?);
+    let replayed = if let Some(existing) = session.get::<Value>(ctx, "artifact", &ref_id).await? {
+        if existing == reserialized {
+            session.commit().await?;
+            true
+        } else {
+            return Err(CommandError::refusal("already_exists"));
+        }
+    } else {
+        session
+            .put(ctx, "artifact", &ref_id, ctx.actor(), &template)
+            .await?;
+        session
+            .audit(ctx, "development.edit_template.register", &ref_id)
+            .await?;
+        session.commit().await?;
+        false
+    };
+    Ok(serde_json::json!({
+        "edit_template_ref": ref_id,
+        "replayed": replayed,
+        "scope": {
+            "input_digest": input_digest,
+            "approved_parent_digest": approved_parent_digest,
+            "safe_baseline_digest": safe_baseline_digest,
+            "parent": derived.parent,
+        }
+    }))
 }
 
 async fn register_improver_patch(

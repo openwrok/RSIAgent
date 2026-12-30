@@ -285,17 +285,14 @@ async fn setup_model_world(
     }
     session.commit().await.unwrap();
 
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let environment = world.compiler.environment_digest.clone();
     let control = sample_model_control(
         "model-development",
         "n",
         "management-scope",
         "management-root",
         &environment,
-        vec!["run-failure".into(), "run-success".into()],
+        vec![],
         1,
     );
     register_model_projection_control(&world.admin, &world.store, control)

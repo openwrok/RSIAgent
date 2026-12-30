@@ -214,9 +214,6 @@ fn valid_time(value: i64) -> Result<()> {
 }
 
 fn canonical_ids(values: &[String], name: &str) -> Result<()> {
-    if values.is_empty() {
-        return Err(Error::Invalid(format!("{name} must not be empty")));
-    }
     for value in values {
         identifier(value)?;
     }

@@ -396,8 +396,102 @@ struct ConfigControl {
     step_control: Option<crate::step_control::DevelopmentStepControlV1>,
 }
 
+/// Validates a stored `ConfigProjectionControlV1` purely for structural and
+/// embedded-material self-consistency without comparing against the current
+/// build's contract/catalog digests (plan2:D-97, plan2:D-123). Historical
+/// reads, accounting, and settlement use this; new work additionally calls
+/// [`check_config_control_matches_current_build`].
 pub(crate) fn validate_config_control_record(record: &ConfigProjectionControlV1) -> Result<String> {
-    Ok(ConfigControl::decode(record.clone())?.digest)
+    if record.schema_version != CONFIG_PROJECTION_CONTROL_SCHEMA {
+        return Err(Error::Conflict(
+            "config development control schema invalid".into(),
+        ));
+    }
+    for value in [
+        &record.id,
+        &record.namespace,
+        &record.billing_scope,
+        &record.root_budget_id,
+        &record.executor_actor,
+        &record.grader_actor,
+        &record.proposer_actor,
+        &record.manifest_id,
+    ] {
+        identifier(value)?;
+    }
+    if BTreeSet::from([
+        record.executor_actor.as_str(),
+        record.grader_actor.as_str(),
+        record.proposer_actor.as_str(),
+    ])
+    .len()
+        != 3
+    {
+        return Err(Error::Conflict(
+            "config development control actors invalid".into(),
+        ));
+    }
+    for value in [
+        &record.environment_digest,
+        &record.rules_digest,
+        &record.tools_digest,
+        &record.runner_digest,
+        &record.target_digest,
+        &record.oracle_digest,
+        &record.grader_digest,
+        &record.profile_digest,
+        &record.manifest_digest,
+    ] {
+        digest(value, "config development digest")?;
+    }
+    if record.evidence_scope != DevelopmentEvidenceScope::RegisteredPureFunctionExecution {
+        return Err(Error::Conflict(
+            "config development evidence scope invalid".into(),
+        ));
+    }
+    let self_profile_digest = record.profile.digest_against(&record.materials)?;
+    if record.profile_digest != self_profile_digest
+        || record.manifest()?.digest != record.manifest_digest
+    {
+        return Err(Error::Conflict(
+            "config development control materials or manifest corrupt".into(),
+        ));
+    }
+    for source in &record.source_ids {
+        identifier(source)?;
+    }
+    if record.source_ids.windows(2).any(|ids| ids[0] >= ids[1]) {
+        return Err(Error::Conflict(
+            "config development control source_ids invalid".into(),
+        ));
+    }
+    valid_time(record.created_at_unix_seconds)?;
+    fingerprint(record)
+}
+
+/// Distinguishes a self-consistent stored `ConfigProjectionControlV1` whose
+/// contract/catalog differs from the current build (`development_control_code_changed`)
+/// from a corrupted record whose own digests or fields fail self-consistency
+/// (plan2:D-97, plan2:D-123).
+pub(crate) fn check_config_control_matches_current_build(
+    ctx: &Context,
+    id: &str,
+    record: &ConfigProjectionControlV1,
+) -> Result<()> {
+    if record.id != id || record.namespace != ctx.namespace() {
+        return Err(Error::Conflict(
+            "config development control identity invalid".into(),
+        ));
+    }
+    validate_config_control_record(record)?;
+    // Self-consistency passed: any remaining mismatch with `ConfigControl::decode`
+    // is a build/contract version change (`development_control_code_changed`).
+    if ConfigControl::decode(record.clone()).is_err() {
+        return Err(Error::Conflict(
+            crate::compiler_derivation::DEVELOPMENT_CONTROL_CODE_CHANGED_CODE.into(),
+        ));
+    }
+    Ok(())
 }
 
 impl ConfigControl {

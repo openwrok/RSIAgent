@@ -2035,10 +2035,7 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
     }
     seed_run(&world.store, &world.admin, "run-in-use-svc").await;
 
-    let env_digest = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let env_digest = world.compiler.environment_digest.clone();
 
     // Register clean base ConfigProjectionControlV1 with empty source_ids.
     let base_cfg = make_config_control(
@@ -2054,56 +2051,171 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
             .await
             .unwrap();
 
-    // 1. Refuse: step control with empty source_ids -> Failed/conflict, 0 rows, 0 requests.
-    let step_empty = DevelopmentStepControlV1::build(
-        "n",
-        &base_cfg.id,
-        &base_cfg_digest,
-        StepControlOwner {
-            kind: StepOwnerKind::Job,
-            id: "job-empty-src".into(),
-        },
-        &StepSourceParts::default(),
-    )
-    .unwrap();
-    register_step_control(&world.store, &world.admin, &step_empty)
+    // Helper: admit a v2 job without running its worker so tests can mutate the
+    // auto-persisted step control before recovery/execution to exercise every
+    // runtime pre-reservation refusal gate.
+    async fn admit_queued_v2(store: &Store, admin: &Context, req: Value) -> (String, String) {
+        let store_c = store.clone();
+        let admin_c = admin.clone();
+        let accepted = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let job = rt.block_on(async {
+                ManagementDispatcher::new(store_c, vec![admin_c.clone()])
+                    .unwrap()
+                    .submit(&admin_c, "optimization.step", req)
+                    .await
+                    .unwrap()
+            });
+            drop(rt);
+            job
+        })
         .await
         .unwrap();
+        let job_id = accepted.identity().id.to_owned();
+        let mut s = store.session().await.unwrap();
+        let priv_val: Value = s
+            .need(admin, "artifact", accepted.identity().private_input_ref)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        let step_id = priv_val["step_control_id"].as_str().unwrap().to_owned();
+        (job_id, step_id)
+    }
+
+    async fn recover_opt_job(
+        world: &PaidWorld,
+        table: &RoutingTable,
+        job_id: &str,
+    ) -> ManagementJobV2 {
+        let runtime = ManagementOptimizationRuntime::routed(
+            table.router(&world.store),
+            paid_runner(&world.store),
+            world.journal.clone(),
+            RoutedOptimizationSettings {
+                max_suggestions: 8,
+                protected_ranges: vec![],
+                allow_rank_call: true,
+            },
+        )
+        .unwrap();
+        let dispatcher = ManagementDispatcher::with_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            Some(runtime),
+        )
+        .unwrap();
+        dispatcher.recover_pending().await.unwrap();
+        let start = Instant::now();
+        loop {
+            let VersionedManagementJob::V2(job) =
+                dispatcher.status(&world.admin, job_id).await.unwrap()
+            else {
+                panic!("expected V2 job");
+            };
+            if !matches!(
+                job.state,
+                ManagementJobState::Queued
+                    | ManagementJobState::Running
+                    | ManagementJobState::Draining
+            ) {
+                return job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "{job:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // 1. Refuse: step control with empty source_ids -> Failed/conflict, 0 rows, 0 requests.
     let mut req_empty = world.request.clone();
     req_empty["request_key"] = json!("step-e2e-empty");
-    req_empty["development_control_id"] = json!(step_empty.id);
-    let job = run_opt_job(&world, &table, req_empty).await;
+    req_empty["development_control_id"] = json!(base_cfg.id);
+    let (job_empty_id, step_empty_id) =
+        admit_queued_v2(&world.store, &world.admin, req_empty).await;
+    {
+        let step_empty = DevelopmentStepControlV1::build(
+            "n",
+            &base_cfg.id,
+            &base_cfg_digest,
+            StepControlOwner {
+                kind: StepOwnerKind::Job,
+                id: job_empty_id.clone(),
+            },
+            &StepSourceParts::default(),
+        )
+        .unwrap();
+        assert_eq!(step_empty.id, step_empty_id);
+        let sid = storage_id(CONTROL_KIND, &step_empty_id).unwrap();
+        let mut s = world.store.session().await.unwrap();
+        s.put(
+            &world.admin,
+            "artifact",
+            &sid,
+            world.admin.actor(),
+            &json!({
+                "schema_version": "rsia.typed_artifact_envelope.v1",
+                "id": sid,
+                "record_kind": CONTROL_KIND,
+                "payload": step_empty,
+            }),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    let job = recover_opt_job(&world, &table, &job_empty_id).await;
     assert_eq!(job.state, ManagementJobState::Failed);
     assert_eq!(job.error_code.as_deref(), Some("conflict"));
     assert_eq!(count_budget_calls(&world.path).await, 0);
 
     // 2. Refuse: step control with partial source_ids (missing run-success) -> Failed/conflict, 0 rows.
-    let step_partial = DevelopmentStepControlV1::build(
-        "n",
-        &base_cfg.id,
-        &base_cfg_digest,
-        StepControlOwner {
-            kind: StepOwnerKind::Job,
-            id: "job-partial-src".into(),
-        },
-        &StepSourceParts {
-            run_ids: vec!["run-failure".into()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    register_step_control(&world.store, &world.admin, &step_partial)
-        .await
-        .unwrap();
     let mut req_partial = world.request.clone();
     req_partial["request_key"] = json!("step-e2e-partial");
-    req_partial["development_control_id"] = json!(step_partial.id);
-    let job = run_opt_job(&world, &table, req_partial).await;
+    req_partial["development_control_id"] = json!(base_cfg.id);
+    let (job_partial_id, step_partial_id) =
+        admit_queued_v2(&world.store, &world.admin, req_partial).await;
+    {
+        let step_partial = DevelopmentStepControlV1::build(
+            "n",
+            &base_cfg.id,
+            &base_cfg_digest,
+            StepControlOwner {
+                kind: StepOwnerKind::Job,
+                id: job_partial_id.clone(),
+            },
+            &StepSourceParts {
+                run_ids: vec!["run-failure".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(step_partial.id, step_partial_id);
+        let sid = storage_id(CONTROL_KIND, &step_partial_id).unwrap();
+        let mut s = world.store.session().await.unwrap();
+        s.put(
+            &world.admin,
+            "artifact",
+            &sid,
+            world.admin.actor(),
+            &json!({
+                "schema_version": "rsia.typed_artifact_envelope.v1",
+                "id": sid,
+                "record_kind": CONTROL_KIND,
+                "payload": step_partial,
+            }),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    let job = recover_opt_job(&world, &table, &job_partial_id).await;
     assert_eq!(job.state, ManagementJobState::Failed);
     assert_eq!(job.error_code.as_deref(), Some("conflict"));
     assert_eq!(count_budget_calls(&world.path).await, 0);
 
-    // 3. Refuse: legacy base control with partial non-empty source_ids (missing run-success) -> Failed/conflict, 0 rows.
+    // 3. Refuse: base control with non-empty source_ids is rejected at v2 admission with 0 rows.
     let legacy_partial = make_config_control(
         "legacy-partial-cfg",
         "n",
@@ -2118,19 +2230,29 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
     let mut req_leg_partial = world.request.clone();
     req_leg_partial["request_key"] = json!("step-e2e-legacy-partial");
     req_leg_partial["development_control_id"] = json!(legacy_partial.id);
-    let job = run_opt_job(&world, &table, req_leg_partial).await;
-    assert_eq!(job.state, ManagementJobState::Failed);
-    assert_eq!(job.error_code.as_deref(), Some("conflict"));
+    let disp_check =
+        ManagementDispatcher::new(world.store.clone(), vec![world.admin.clone()]).unwrap();
+    assert!(
+        disp_check
+            .execute(&world.admin, "optimization.step", req_leg_partial)
+            .await
+            .is_err()
+    );
     assert_eq!(count_budget_calls(&world.path).await, 0);
 
     // 4. Refuse: corrupt step control (tampered base_control_digest) -> Failed/conflict (NOT source_revoked), 0 rows.
+    let mut req_corrupt = world.request.clone();
+    req_corrupt["request_key"] = json!("step-e2e-corrupt");
+    req_corrupt["development_control_id"] = json!(base_cfg.id);
+    let (job_corrupt_id, step_corrupt_id) =
+        admit_queued_v2(&world.store, &world.admin, req_corrupt).await;
     let step_corrupt = DevelopmentStepControlV1::build(
         "n",
         &base_cfg.id,
         &hash(b"corrupt-base-digest"),
         StepControlOwner {
             kind: StepOwnerKind::Job,
-            id: "job-corrupt-step".into(),
+            id: job_corrupt_id.clone(),
         },
         &StepSourceParts {
             run_ids: vec!["run-failure".into(), "run-success".into()],
@@ -2138,6 +2260,7 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
         },
     )
     .unwrap();
+    assert_eq!(step_corrupt.id, step_corrupt_id);
     let corrupt_sid = storage_id(CONTROL_KIND, &step_corrupt.id).unwrap();
     {
         let mut s = world.store.session().await.unwrap();
@@ -2157,10 +2280,7 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
         .unwrap();
         s.commit().await.unwrap();
     }
-    let mut req_corrupt = world.request.clone();
-    req_corrupt["request_key"] = json!("step-e2e-corrupt");
-    req_corrupt["development_control_id"] = json!(step_corrupt.id);
-    let job = run_opt_job(&world, &table, req_corrupt).await;
+    let job = recover_opt_job(&world, &table, &job_corrupt_id).await;
     assert_eq!(job.state, ManagementJobState::Failed);
     assert_eq!(job.error_code.as_deref(), Some("conflict"));
     assert_eq!(count_budget_calls(&world.path).await, 0);
@@ -2173,15 +2293,19 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
             .is_empty()
     );
 
-    // 5. Allow: valid step control with extra in_use_sources succeeds end-to-end,
+    // 5. Allow: valid v2 step control with extra in_use_sources succeeds end-to-end,
     //    and EVERY paid call (Reflection, Ranking, DevelopmentExecution) registers exact step.source_ids!
+    let mut req_ok = world.request.clone();
+    req_ok["request_key"] = json!("step-e2e-ok");
+    req_ok["development_control_id"] = json!(base_cfg.id);
+    let (job_ok_id, step_ok_id) = admit_queued_v2(&world.store, &world.admin, req_ok).await;
     let step_ok = DevelopmentStepControlV1::build(
         "n",
         &base_cfg.id,
         &base_cfg_digest,
         StepControlOwner {
             kind: StepOwnerKind::Job,
-            id: "job-e2e-ok".into(),
+            id: job_ok_id.clone(),
         },
         &StepSourceParts {
             run_ids: vec!["run-failure".into(), "run-success".into()],
@@ -2190,13 +2314,30 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
         },
     )
     .unwrap();
-    register_step_control(&world.store, &world.admin, &step_ok)
+    assert_eq!(step_ok.id, step_ok_id);
+    {
+        let sid = storage_id(CONTROL_KIND, &step_ok.id).unwrap();
+        let mut s = world.store.session().await.unwrap();
+        s.put(
+            &world.admin,
+            "artifact",
+            &sid,
+            world.admin.actor(),
+            &json!({
+                "schema_version": "rsia.typed_artifact_envelope.v1",
+                "id": sid,
+                "record_kind": CONTROL_KIND,
+                "payload": step_ok,
+            }),
+        )
         .await
         .unwrap();
-    let mut req_ok = world.request.clone();
-    req_ok["request_key"] = json!("step-e2e-ok");
-    req_ok["development_control_id"] = json!(step_ok.id);
-    let job = run_opt_job(&world, &table, req_ok).await;
+        s.put_edge(&world.admin, "artifact", &sid, "run", "run-in-use-svc")
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+    let job = recover_opt_job(&world, &table, &job_ok_id).await;
     assert_eq!(job.state, ManagementJobState::Succeeded, "{job:?}");
     let calls = budget_calls_for_scope(&world.path, "management-scope").await;
     assert!(calls.iter().any(|(_, st)| st == "reflection"));
@@ -2237,10 +2378,7 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
         s.commit().await.unwrap();
     }
     seed_run(&rank_world.store, &rank_world.admin, "run-in-use-rank").await;
-    let rank_env = rank_world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let rank_env = rank_world.compiler.environment_digest.clone();
     let rank_base = make_config_control(
         "base-e2e-rank",
         "n",
@@ -2253,13 +2391,18 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
         register_config_projection_control(&rank_world.admin, &rank_world.store, rank_base.clone())
             .await
             .unwrap();
+    let mut req_rank = rank_world.request.clone();
+    req_rank["request_key"] = json!("step-e2e-ranking");
+    req_rank["development_control_id"] = json!(rank_base.id);
+    let (job_rank_id, step_rank_id) =
+        admit_queued_v2(&rank_world.store, &rank_world.admin, req_rank).await;
     let rank_step = DevelopmentStepControlV1::build(
         "n",
         &rank_base.id,
         &rank_base_digest,
         StepControlOwner {
             kind: StepOwnerKind::Job,
-            id: "job-e2e-rank".into(),
+            id: job_rank_id.clone(),
         },
         &StepSourceParts {
             run_ids: vec!["run-failure".into(), "run-success".into()],
@@ -2268,13 +2411,36 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
         },
     )
     .unwrap();
-    register_step_control(&rank_world.store, &rank_world.admin, &rank_step)
+    assert_eq!(rank_step.id, step_rank_id);
+    {
+        let sid = storage_id(CONTROL_KIND, &rank_step.id).unwrap();
+        let mut s = rank_world.store.session().await.unwrap();
+        s.put(
+            &rank_world.admin,
+            "artifact",
+            &sid,
+            rank_world.admin.actor(),
+            &json!({
+                "schema_version": "rsia.typed_artifact_envelope.v1",
+                "id": sid,
+                "record_kind": CONTROL_KIND,
+                "payload": rank_step,
+            }),
+        )
         .await
         .unwrap();
-    let mut req_rank = rank_world.request.clone();
-    req_rank["request_key"] = json!("step-e2e-ranking");
-    req_rank["development_control_id"] = json!(rank_step.id);
-    let _job_rank = run_opt_job(&rank_world, &rank_table, req_rank).await;
+        s.put_edge(
+            &rank_world.admin,
+            "artifact",
+            &sid,
+            "run",
+            "run-in-use-rank",
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    let _job_rank = recover_opt_job(&rank_world, &rank_table, &job_rank_id).await;
     let calls_after_rank = budget_calls_for_scope(&rank_world.path, "management-scope").await;
     assert!(
         calls_after_rank.iter().any(|(_, st)| st == "ranking"),
@@ -2294,8 +2460,7 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
         );
     }
 
-    // 6a. Refuse at admission: revoking run-in-use-svc blocks submit via the
-    //     step_control -> run dependency edge with 0 new budget rows!
+    // 6a. Refuse: revoking run-in-use-svc fails step-control resolution with source_revoked (0 new budget rows).
     let rows_before_rev = count_budget_calls(&world.path).await;
     LifecycleStore::begin_revoke(
         &world.admin,
@@ -2309,37 +2474,16 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
     )
     .await
     .unwrap();
-    let runtime_rev = ManagementOptimizationRuntime::routed(
-        table.router(&world.store),
-        paid_runner(&world.store),
-        world.journal.clone(),
-        RoutedOptimizationSettings {
-            max_suggestions: 8,
-            protected_ranges: vec![],
-            allow_rank_call: true,
-        },
-    )
-    .unwrap();
-    let dispatcher_rev = ManagementDispatcher::with_optimization_runtime(
-        world.store.clone(),
-        vec![world.admin.clone()],
-        Some(runtime_rev),
-    )
-    .unwrap();
-    let mut req_rev = world.request.clone();
-    req_rev["request_key"] = json!("step-e2e-revoked");
-    req_rev["development_control_id"] = json!(step_ok.id);
-    let submit_err = dispatcher_rev
-        .submit(&world.admin, "optimization.step", req_rev)
+    let rev_eval_err = select_evaluator(&world.store, &world.admin, &step_ok.id)
         .await
         .unwrap_err();
     assert!(
-        matches!(&submit_err, Error::Conflict(msg) if msg.contains("revoked")),
-        "expected admission revocation conflict, got {submit_err:?}"
+        matches!(&rev_eval_err, Error::Conflict(m) if m == SOURCE_REVOKED_CODE),
+        "expected source_revoked, got {rev_eval_err:?}"
     );
     assert_eq!(count_budget_calls(&world.path).await, rows_before_rev);
 
-    // 6b. Refuse at admission & evaluator selection: a redacted step control
+    // 6b. Refuse at admission & evaluator selection: a redacted control
     //     body is rejected at submit with 0 new budget rows, and select_evaluator
     //     reports source_revoked (not generic conflict).
     let redacted_step_id = "devstepctl-000000000000000000000000000000ab";
@@ -2361,17 +2505,19 @@ async fn end_to_end_optimization_step_with_step_control_and_pre_reservation_refu
         .unwrap();
         s.commit().await.unwrap();
     }
+    let dispatcher_rev =
+        ManagementDispatcher::new(world.store.clone(), vec![world.admin.clone()]).unwrap();
     let mut req_redacted = world.request.clone();
     req_redacted["request_key"] = json!("step-e2e-redacted");
     req_redacted["development_control_id"] = json!(redacted_step_id);
     let submit_redacted_err = dispatcher_rev
-        .submit(&world.admin, "optimization.step", req_redacted)
+        .execute(&world.admin, "optimization.step", req_redacted)
         .await
         .unwrap_err();
-    assert!(
-        matches!(&submit_redacted_err, Error::Conflict(msg) if msg.contains("redacted")),
-        "expected admission redaction conflict, got {submit_redacted_err:?}"
-    );
+    let refusal = evo_engine::dispatch::command_refusal("optimization.step", submit_redacted_err)
+        .expect("expected registered source_revoked refusal");
+    assert_eq!(refusal.status, 409);
+    assert_eq!(refusal.code, SOURCE_REVOKED_CODE);
     let eval_err = select_evaluator(&world.store, &world.admin, redacted_step_id)
         .await
         .unwrap_err();
@@ -2452,10 +2598,7 @@ async fn end_to_end_model_projection_step_control_registers_sources_and_scopes_r
     }
     seed_run(&world.store, &world.admin, "run-in-use-mdl").await;
 
-    let env_digest = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let env_digest = world.compiler.environment_digest.clone();
     let base_mdl = make_model_control(
         "base-e2e-mdl",
         "n",
@@ -2464,35 +2607,32 @@ async fn end_to_end_model_projection_step_control_registers_sources_and_scopes_r
         &env_digest,
         vec![],
     );
-    let base_mdl_digest =
+    let _base_mdl_digest =
         register_model_projection_control(&world.admin, &world.store, base_mdl.clone())
             .await
             .unwrap();
-    let step_mdl = DevelopmentStepControlV1::build(
-        "n",
-        &base_mdl.id,
-        &base_mdl_digest,
-        StepControlOwner {
-            kind: StepOwnerKind::Job,
-            id: "job-e2e-mdl".into(),
-        },
-        &StepSourceParts {
-            run_ids: vec!["run-failure".into(), "run-success".into()],
-            in_use_sources: vec!["run-in-use-mdl".into()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    register_step_control(&world.store, &world.admin, &step_mdl)
-        .await
-        .unwrap();
 
     let mut req = world.request.clone();
     req["request_key"] = json!("step-e2e-mdl-ok");
-    req["development_control_id"] = json!(step_mdl.id);
+    req["development_control_id"] = json!(base_mdl.id);
     let job = run_opt_job(&world, &table, req).await;
     assert_eq!(job.state, ManagementJobState::Succeeded, "{job:?}");
+    assert_eq!(
+        job.development_control_id.as_deref(),
+        Some(base_mdl.id.as_str())
+    );
     assert_eq!(dev_server.hits(), 2, "parent + candidate both executed");
+
+    let expected_step_id = evo_engine::step_control::step_control_id(
+        "n",
+        &base_mdl.id,
+        &StepControlOwner {
+            kind: StepOwnerKind::Job,
+            id: job.id.clone(),
+        },
+    )
+    .unwrap();
+    let expected_sources = vec!["run-failure".to_owned(), "run-success".to_owned()];
 
     // Verify all paid calls (including development_execution) register exact step.source_ids.
     let calls = budget_calls_for_scope(&world.path, "management-scope").await;
@@ -2505,12 +2645,13 @@ async fn end_to_end_model_projection_step_control_registers_sources_and_scopes_r
         let budget_ref =
             read_budget_ref(&world.store, &world.admin, "management-scope", call_id).await;
         assert_eq!(
-            budget_ref.source_ids, step_mdl.source_ids,
-            "stage={stage} call_id={call_id} must register exact step_mdl.source_ids"
+            budget_ref.source_ids, expected_sources,
+            "stage={stage} call_id={call_id} must register exact auto-persisted step.source_ids"
         );
     }
 
-    // Verify model execution receipts are keyed by (step_mdl.id, task_id, bundle_digest).
+    // Verify model execution receipts are keyed by (step_id, task_id, bundle_digest),
+    // NOT by the base control id.
     let task_id = &base_mdl.tasks[0].task_id;
     let mut s = world.store.session().await.unwrap();
     let artifacts = s
@@ -2526,9 +2667,11 @@ async fn end_to_end_model_projection_step_control_registers_sources_and_scopes_r
     for receipt in exec_receipts {
         let bundle_digest = receipt["bundle_digest"].as_str().unwrap();
         let expected_id =
-            model_projection_execution_receipt_id(&step_mdl.id, task_id, bundle_digest).unwrap();
+            model_projection_execution_receipt_id(&expected_step_id, task_id, bundle_digest)
+                .unwrap();
         assert_eq!(receipt["receipt_id"].as_str().unwrap(), expected_id);
-        assert_eq!(receipt["control_id"].as_str().unwrap(), step_mdl.id);
+        assert_eq!(receipt["control_id"].as_str().unwrap(), expected_step_id);
+        assert_ne!(receipt["control_id"].as_str().unwrap(), base_mdl.id);
     }
     s.commit().await.unwrap();
 }

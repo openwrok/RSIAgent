@@ -312,8 +312,92 @@ struct ModelControl {
     step_control: Option<crate::step_control::DevelopmentStepControlV1>,
 }
 
+/// Validates a stored `ModelProjectionControlV1` purely for structural and
+/// manifest self-consistency without comparing against the current build's
+/// contract digests (plan2:D-123). Historical reads, accounting, and
+/// settlement use this; new work additionally calls
+/// [`check_model_control_matches_current_build`].
 pub(crate) fn validate_model_control_record(record: &ModelProjectionControlV1) -> Result<String> {
-    Ok(ModelControl::decode(record.clone())?.digest)
+    if record.schema_version != MODEL_PROJECTION_CONTROL_SCHEMA {
+        return Err(Error::Conflict(
+            "model development control schema invalid".into(),
+        ));
+    }
+    for value in [
+        &record.id,
+        &record.namespace,
+        &record.billing_scope,
+        &record.root_budget_id,
+        &record.executor_actor,
+        &record.grader_actor,
+        &record.proposer_actor,
+        &record.manifest_id,
+    ] {
+        identifier(value)?;
+    }
+    if BTreeSet::from([
+        record.executor_actor.as_str(),
+        record.grader_actor.as_str(),
+        record.proposer_actor.as_str(),
+    ])
+    .len()
+        != 3
+    {
+        return Err(Error::Conflict(
+            "model development control actors invalid".into(),
+        ));
+    }
+    for value in [
+        &record.environment_digest,
+        &record.rules_digest,
+        &record.tools_digest,
+        &record.runner_digest,
+        &record.oracle_digest,
+        &record.grader_digest,
+        &record.manifest_digest,
+    ] {
+        digest(value, "model development digest")?;
+    }
+    if record.tasks.is_empty()
+        || record.tasks.len() > MAX_MODEL_PROJECTION_TASKS
+        || record.manifest()?.digest != record.manifest_digest
+    {
+        return Err(Error::Conflict(
+            "model development control tasks or manifest corrupt".into(),
+        ));
+    }
+    for source in &record.source_ids {
+        identifier(source)?;
+    }
+    if record.source_ids.windows(2).any(|ids| ids[0] >= ids[1]) {
+        return Err(Error::Conflict(
+            "model development control source_ids invalid".into(),
+        ));
+    }
+    valid_time(record.created_at_unix_seconds)?;
+    fingerprint(record)
+}
+
+/// Distinguishes a self-consistent stored `ModelProjectionControlV1` whose
+/// runner/oracle/grader contract differs from the current build
+/// (`development_control_code_changed`) from a corrupted record (plan2:D-123).
+pub(crate) fn check_model_control_matches_current_build(
+    ctx: &Context,
+    id: &str,
+    record: &ModelProjectionControlV1,
+) -> Result<()> {
+    if record.id != id || record.namespace != ctx.namespace() {
+        return Err(Error::Conflict(
+            "model development control identity invalid".into(),
+        ));
+    }
+    validate_model_control_record(record)?;
+    if ModelControl::decode(record.clone()).is_err() {
+        return Err(Error::Conflict(
+            crate::compiler_derivation::DEVELOPMENT_CONTROL_CODE_CHANGED_CODE.into(),
+        ));
+    }
+    Ok(())
 }
 
 fn receipt_scope_id<'a>(c: &'a ModelControl, request: &'a DevelopmentRunRequest) -> &'a str {

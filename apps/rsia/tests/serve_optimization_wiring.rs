@@ -25,7 +25,6 @@ use evo_engine::compiler::compile_current_in_session;
 use evo_engine::development::projection::{
     ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
 };
-use evo_engine::dispatch::OptimizationStepManagementRequest;
 use evo_engine::evidence::{
     StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
 };
@@ -728,19 +727,19 @@ async fn seed_formal_step_world(store: &Store, pricing_version: &str) -> (Value,
         },
         edits: vec![],
     };
+    let template_ref = format!("edtpl-{}", fingerprint(&template).unwrap());
+    let patch_ref = format!(
+        "imppatch-{}",
+        fingerprint(&ImproverPatch::default()).unwrap()
+    );
+    let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+    s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
+        .await
+        .unwrap();
     s.put(
         &admin,
         "artifact",
-        "serve-edit-tpl",
-        admin.actor(),
-        &template,
-    )
-    .await
-    .unwrap();
-    s.put(
-        &admin,
-        "artifact",
-        "serve-imp-patch",
+        &patch_ref,
         admin.actor(),
         &ImproverPatch::default(),
     )
@@ -786,7 +785,7 @@ async fn seed_formal_step_world(store: &Store, pricing_version: &str) -> (Value,
         env_digest.clone(),
         hash(b"rules"),
         hash(b"tools"),
-        vec!["run-failure".into(), "run-success".into()],
+        vec![],
         1,
     )
     .unwrap();
@@ -818,16 +817,15 @@ async fn seed_formal_step_world(store: &Store, pricing_version: &str) -> (Value,
     .unwrap();
     s.commit().await.unwrap();
 
-    let request = serde_json::to_value(OptimizationStepManagementRequest {
-        schema_version: "rsia.management.optimization_step.v1".into(),
-        request_key: "serve-step-1".into(),
-        compiler,
-        source_selection_ref: format!("optgrant-{}", fingerprint(&selection).unwrap()),
-        edit_template_ref: "serve-edit-tpl".into(),
-        improver_patch_ref: "serve-imp-patch".into(),
-        development_control_id: "serve-formal-ctl".into(),
-    })
-    .unwrap();
+    let request = json!({
+        "schema_version": evo_engine::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+        "request_key": "serve-step-1",
+        "profile_id": compiler.profile.id,
+        "source_selection_ref": source_selection_ref,
+        "edit_template_ref": template_ref,
+        "improver_patch_ref": patch_ref,
+        "development_control_id": "serve-formal-ctl",
+    });
     (request, env_digest)
 }
 
@@ -843,7 +841,7 @@ async fn rsia_serve_dynamically_uses_routing_binding_without_restart_and_gates_d
         build_policy_and_registration("serve-refl-svc", &server);
 
     let store = Store::open(&db_path).await.unwrap();
-    let (step_req, _env) = seed_formal_step_world(&store, &pricing_version).await;
+    let (step_req, env_digest) = seed_formal_step_world(&store, &pricing_version).await;
     store.close().await;
 
     let stderr_path = scratch.0.join("serve.stderr");
@@ -960,7 +958,7 @@ async fn rsia_serve_dynamically_uses_routing_binding_without_restart_and_gates_d
                     "placement": "E",
                     "seed": 1
                 }],
-                "environment_digest": step_req["compiler"]["environment_digest"],
+                "environment_digest": env_digest,
                 "rules_digest": hash(b"rules"),
                 "tools_digest": hash(b"tools")
             }
@@ -970,16 +968,35 @@ async fn rsia_serve_dynamically_uses_routing_binding_without_restart_and_gates_d
     let ctl_job = poll_job(&client, &dev_url, ctl_accepted["id"].as_str().unwrap()).await;
     assert_eq!(ctl_job["state"], json!("succeeded"), "{ctl_job}");
 
-    // Submit optimization.step -> must block with optimization_backend_unconfigured (0 calls).
+    // Submit v2 optimization.step on a dev instance (0 formal hosts, before dev
+    // profile/root records and dev derivation vectors land): must be refused at
+    // admission with HTTP 409 zero_skill_bundle_missing, zero writes, zero calls.
     let mut dev_step = step_req;
     dev_step["request_key"] = json!("dev-no-eval-step");
     dev_step["development_control_id"] = json!("dev-serve-ctl");
-    let dev_accepted = post_manage(&client, &dev_url, "optimization.step", dev_step).await;
-    let dev_job = poll_job(&client, &dev_url, dev_accepted["id"].as_str().unwrap()).await;
-    assert_eq!(dev_job["state"], json!("blocked"), "{dev_job}");
+    let dev_resp = client
+        .post(format!("{dev_url}/v1/manage/optimization.step"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&dev_step)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dev_resp.status(), reqwest::StatusCode::CONFLICT);
+    let dev_err: Value = dev_resp.json().await.unwrap();
     assert_eq!(
-        dev_job["error_code"],
-        json!("optimization_backend_unconfigured")
+        dev_err["error"]["code"],
+        json!("zero_skill_bundle_missing"),
+        "{dev_err}"
     );
     assert_eq!(dev_refl.count(), 0);
+    let dev_verify_store = Store::open(&dev_db).await.unwrap();
+    let mut s = dev_verify_store.session().await.unwrap();
+    let dev_jobs = s.object_rows_page(&admin, "job", None).await.unwrap();
+    let opt_jobs = dev_jobs
+        .iter()
+        .filter(|row| row.body.contains("\"optimization.step\""))
+        .count();
+    s.commit().await.unwrap();
+    dev_verify_store.close().await;
+    assert_eq!(opt_jobs, 0, "dev instance v2 refusal must write 0 jobs");
 }

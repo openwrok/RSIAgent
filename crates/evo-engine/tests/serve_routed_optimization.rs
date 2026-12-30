@@ -1,6 +1,7 @@
 //! Integration tests for `rsia serve` routed optimization runtime assembly,
-//! dynamic binding without restart, all five `optimization_backend_unconfigured`
-//! cases, and stopped-root refusal (plan2:D-97, plan2:H2-09, plan2:H2-11).
+//! dynamic binding without restart, absent-control v2 admission refusal,
+//! runtime `optimization_backend_unconfigured` cases, and stopped-root refusal
+//! (plan2:D-97, plan2:H2-09, plan2:H2-11).
 //! Loopback fixtures only; zero external network requests or paid calls.
 
 #[path = "support/routed_world.rs"]
@@ -487,6 +488,30 @@ async fn total_budget_rows_at(path: &std::path::Path) -> i64 {
     count
 }
 
+async fn admission_table_counts_at(path: &std::path::Path) -> (i64, i64, i64, i64) {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE kind = 'job'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let idempotency: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM idempotency")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let audit: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let budget_calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    (jobs, idempotency, audit, budget_calls)
+}
+
 async fn formal_world(table: &RoutingTable) -> PaidWorld {
     let mut world = paid_world(
         &table.price_version(),
@@ -507,10 +532,7 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
     {
         let table = RoutingTable::named("n", "svc1", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
         let mut world = formal_world(&table).await;
-        let env = world.request["compiler"]["environment_digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let env = world.compiler.environment_digest.clone();
         register_config_projection_control(
             &world.admin,
             &world.store,
@@ -522,7 +544,7 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
                 FORMAL_WORKER,
                 FORMAL_EXECUTOR,
                 FORMAL_GRADER,
-                vec!["run-failure".into(), "run-success".into()],
+                vec![],
             ),
         )
         .await
@@ -549,10 +571,7 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
         let table = RoutingTable::named("n", "svc2", "scoring", &["merge"], 200, 1_500_000);
         let mut world = formal_world(&table).await;
         install_and_bind(&world.store, &world.admin, &table, None).await;
-        let env = world.request["compiler"]["environment_digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let env = world.compiler.environment_digest.clone();
         register_config_projection_control(
             &world.admin,
             &world.store,
@@ -564,7 +583,7 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
                 FORMAL_WORKER,
                 FORMAL_EXECUTOR,
                 FORMAL_GRADER,
-                vec!["run-failure".into(), "run-success".into()],
+                vec![],
             ),
         )
         .await
@@ -616,10 +635,7 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
         install_and_bind(&store, &admin, &table, None).await;
         // Borrow a structurally valid optimization.step request template from a separate world.
         let template_world = paid_world(&table.price_version(), ROUTED_CAP, &["run-failure"]).await;
-        let env = template_world.request["compiler"]["environment_digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let env = template_world.compiler.environment_digest.clone();
         register_config_projection_control(
             &admin,
             &store,
@@ -652,38 +668,48 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
             false,
         )
         .unwrap();
-        let job = run_job(&dispatcher, &admin, req.clone()).await;
-        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
-        assert_eq!(
-            job.error_code.as_deref(),
-            Some("optimization_backend_unconfigured")
-        );
+        // Before dev-profile/dev-root records and dev derivation vectors land,
+        // every dev-instance v2 optimization.step submission fails closed at
+        // admission with zero writes and zero spend regardless of
+        // dev_bootstrap_enabled.
+        let err = dispatcher
+            .execute(&admin, "optimization.step", req.clone())
+            .await
+            .unwrap_err();
+        let refusal = evo_engine::dispatch::command_refusal("optimization.step", err).unwrap();
+        assert_eq!(refusal.status, 409);
+        assert_eq!(refusal.code, "zero_skill_bundle_missing");
         assert_eq!(total_budget_rows_at(&path).await, 0);
         assert_eq!(table.services["reflection"].count(), 0);
 
-        // Contrast: enabling dev_bootstrap_enabled = true on the same zero-formal-host store
-        // passes built-in dev actor resolution and moves past the actor check (failing on missing
-        // compiler profile in this empty store rather than returning optimization_backend_unconfigured).
         let mut req_enabled = req;
         req_enabled["request_key"] = json!("dev-bootstrap-enabled-check");
         let enabled_dispatcher =
             ManagementDispatcher::with_serve_optimization_runtime(store, vec![admin.clone()], true)
                 .unwrap();
-        let job_enabled = run_job(&enabled_dispatcher, &admin, req_enabled).await;
-        assert_ne!(
-            job_enabled.error_code.as_deref(),
-            Some("optimization_backend_unconfigured"),
-            "dev_bootstrap_enabled=true must provide built-in dev actors: {job_enabled:?}"
-        );
+        let err_enabled = enabled_dispatcher
+            .execute(&admin, "optimization.step", req_enabled)
+            .await
+            .unwrap_err();
+        let refusal_enabled =
+            evo_engine::dispatch::command_refusal("optimization.step", err_enabled).unwrap();
+        assert_eq!(refusal_enabled.status, 409);
+        assert_eq!(refusal_enabled.code, "zero_skill_bundle_missing");
         assert_eq!(total_budget_rows_at(&path).await, 0);
         assert_eq!(table.services["reflection"].count(), 0);
     }
 
-    // Case 4: development_control_id does not exist -> Blocked/optimization_backend_unconfigured.
+    // Case 4: development_control_id does not exist -> refused at v2 admission with
+    // 409 step_inputs_mismatch {"field":"control_sources","reason":"not_found"} and
+    // zero writes (0 jobs, 0 idempotency rows, 0 audit rows, 0 budget calls, 0 fixture calls);
+    // registering the control afterward and resubmitting with the exact same request_key
+    // is accepted as a new request and succeeds.
     {
         let table = RoutingTable::named("n", "svc4", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
         let mut world = formal_world(&table).await;
         install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.compiler.environment_digest.clone();
+        world.request["request_key"] = json!("case-4-absent-ctl-same-key");
         world.request["development_control_id"] = json!("absent-control-id");
         let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
             world.store.clone(),
@@ -691,14 +717,46 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
             false,
         )
         .unwrap();
-        let job = run_job(&dispatcher, &world.admin, world.request.clone()).await;
-        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+
+        let counts_before = admission_table_counts_at(&world.path).await;
+        let err = dispatcher
+            .execute(&world.admin, "optimization.step", world.request.clone())
+            .await
+            .expect_err("absent development_control_id must be refused at v2 admission");
+        let refusal = evo_engine::dispatch::command_refusal("optimization.step", err).unwrap();
+        assert_eq!(refusal.status, 409);
+        assert_eq!(refusal.code, "step_inputs_mismatch");
+        let details = refusal.details.expect("step_inputs_mismatch details");
+        assert_eq!(details.get("field"), Some(&json!("control_sources")));
+        assert_eq!(details.get("reason"), Some(&json!("not_found")));
+        let counts_after = admission_table_counts_at(&world.path).await;
         assert_eq!(
-            job.error_code.as_deref(),
-            Some("optimization_backend_unconfigured")
+            counts_after, counts_before,
+            "absent control refusal must write 0 jobs, 0 idempotency, 0 audit, and 0 budget rows"
         );
-        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(counts_after.3, 0);
         assert_eq!(table.services["reflection"].count(), 0);
+
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "absent-control-id",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, world.request.clone()).await;
+        assert_eq!(job.state, ManagementJobState::Succeeded, "{job:?}");
+        assert_eq!(job.request_key, "case-4-absent-ctl-same-key");
+        assert!(table.services["reflection"].count() >= 1);
     }
 
     // Case 5: model-backed control with development_execution = none ->
@@ -707,10 +765,7 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
         let table = RoutingTable::named("n", "svc5", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
         let mut world = formal_world(&table).await;
         install_and_bind(&world.store, &world.admin, &table, None).await;
-        let env = world.request["compiler"]["environment_digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let env = world.compiler.environment_digest.clone();
         register_model_projection_control(
             &world.admin,
             &world.store,
@@ -722,7 +777,7 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
                 FORMAL_WORKER,
                 FORMAL_EXECUTOR,
                 FORMAL_GRADER,
-                vec!["run-failure".into(), "run-success".into()],
+                vec![],
             ),
         )
         .await
@@ -756,10 +811,7 @@ async fn dynamic_binding_without_restart_and_stopped_root_refuses_zero_dispatch(
         1_500_000,
     );
     let mut world = formal_world(&table_a).await;
-    let env = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let env = world.compiler.environment_digest.clone();
     register_config_projection_control(
         &world.admin,
         &world.store,
@@ -771,7 +823,7 @@ async fn dynamic_binding_without_restart_and_stopped_root_refuses_zero_dispatch(
             FORMAL_WORKER,
             FORMAL_EXECUTOR,
             FORMAL_GRADER,
-            vec!["run-failure".into(), "run-success".into()],
+            vec![],
         ),
     )
     .await
@@ -904,7 +956,7 @@ async fn dynamic_binding_without_restart_and_stopped_root_refuses_zero_dispatch(
             FORMAL_WORKER,
             FORMAL_EXECUTOR,
             FORMAL_GRADER,
-            vec!["run-failure".into(), "run-success".into()],
+            vec![],
         ),
     )
     .await
@@ -927,10 +979,7 @@ async fn formal_instance_preserves_identity_only_actor_mismatch_retired_and_code
     let table = RoutingTable::named("n", "svcf", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
     let world = formal_world(&table).await;
     install_and_bind(&world.store, &world.admin, &table, None).await;
-    let env = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let env = world.compiler.environment_digest.clone();
 
     register_config_projection_control(
         &world.admin,
@@ -943,7 +992,7 @@ async fn formal_instance_preserves_identity_only_actor_mismatch_retired_and_code
             DEV_PROPOSER,
             DEV_EXECUTOR,
             DEV_GRADER,
-            vec!["run-failure".into(), "run-success".into()],
+            vec![],
         ),
     )
     .await
@@ -959,7 +1008,7 @@ async fn formal_instance_preserves_identity_only_actor_mismatch_retired_and_code
             FORMAL_WORKER,
             FORMAL_EXECUTOR,
             FORMAL_GRADER,
-            vec!["run-failure".into(), "run-success".into()],
+            vec![],
         ),
     )
     .await
