@@ -945,6 +945,53 @@ class TaskSandboxTests(unittest.TestCase):
             os.chmod(unreadable_mcp, 0o600)
             unreadable_mcp.unlink()
 
+    def test_deep_codex_cross_filesystem_move_wraps_recursion_error_as_sandbox_setup_error(
+        self,
+    ) -> None:
+        """A deeply nested .codex/ tree hitting RecursionError on cross-filesystem shutil.move raises SandboxSetupError."""
+        import errno as _errno
+
+        grader_path = ROOT / "eval" / "runner" / "grader.py"
+        g_spec = importlib.util.spec_from_file_location("rsia_runner_grader_for_sb_test", grader_path)
+        assert g_spec is not None and g_spec.loader is not None
+        grader_mod = importlib.util.module_from_spec(g_spec)
+        sys.modules[g_spec.name] = grader_mod
+        g_spec.loader.exec_module(grader_mod)
+
+        sb = self.sb.prepare_sandbox(self._spec("f" * 32))
+        deep_codex = sb.worktree_dir / ".codex"
+        deep_codex.mkdir()
+        self.addCleanup(lambda: deep_codex.exists() and grader_mod._rmtree_iterative(deep_codex))
+
+        cur_fd = os.open(os.fsencode(str(deep_codex)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for _ in range(300):
+                os.mkdir("d", 0o755, dir_fd=cur_fd)
+                nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt
+        finally:
+            os.close(cur_fd)
+
+        def _cleanup_rechecks() -> None:
+            for entry in list(sb.moved_out_dir.iterdir()):
+                grader_mod._rmtree_iterative(entry)
+
+        self.addCleanup(_cleanup_rechecks)
+
+        orig_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(200)
+        try:
+            with mock.patch.object(
+                self.sb.shutil.os,
+                "rename",
+                side_effect=OSError(_errno.EXDEV, "Invalid cross-device link"),
+            ):
+                with self.assertRaisesRegex(self.sb.SandboxSetupError, "failed to move host-config path"):
+                    self.sb.remove_reappeared_host_configs(sb)
+        finally:
+            sys.setrecursionlimit(orig_limit)
+
 
 if __name__ == "__main__":
     unittest.main()

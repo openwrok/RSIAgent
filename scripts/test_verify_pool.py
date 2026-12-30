@@ -2293,15 +2293,17 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
                 self.assertNotIsInstance(cm.exception, self.grader.GraderCleanupError)
 
     def test_spawn_errno_allowlist_and_enotdir_vs_infra_errnos(self) -> None:
-        """Only submission-caused spawn errnos return failed GradeOutcome; infra errnos (EAGAIN/ENOMEM/EMFILE/EIO/E2BIG) raise GraderError."""
+        """In-tree spawn failure uses machine-health probe (control python no-op + full command file read) instead of an errno allowlist, while resource errnos and E2BIG always raise GraderError."""
         import errno as _errno
+        import platform
+        import struct
 
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        repo, base_commit = _make_base_repo(root, "repo_spawn_allowlist")
+        repo, base_commit = _make_base_repo(root, "repo_spawn_probe")
 
-        sub = root / "sub_spawn_allowlist"
+        sub = root / "sub_spawn_probe"
         sub.mkdir()
         (sub / "notadir").write_text("file\n", encoding="utf-8")
         (sub / "somedir").mkdir()
@@ -2313,7 +2315,102 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
         ok_run.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(ok_run, 0o755)
 
-        # 1) Real ENOTDIR on ./notadir/run.sh -> GradeOutcome(passed=False, returncode=127).
+        def _build_elf64_with_interp(*, interp_offset: int, interp_bytes: bytes | None) -> bytes:
+            e_machine = 183 if platform.machine().lower() in ("aarch64", "arm64") else 62
+            ehdr_size = 64
+            phdr_size = 56
+            phnum = 2
+            header_total = ehdr_size + phnum * phdr_size
+            interp_filesz = len(interp_bytes) if interp_bytes is not None else 16
+            payload_size = header_total + (len(interp_bytes) if interp_bytes is not None else 0)
+            e_ident = b"\x7fELF\x02\x01\x01" + (b"\x00" * 9)
+            ehdr = struct.pack(
+                "<16sHHIQQQIHHHHHH",
+                e_ident,
+                2,  # ET_EXEC
+                e_machine,
+                1,  # EV_CURRENT
+                0x400000,  # e_entry
+                ehdr_size,  # e_phoff
+                0,  # e_shoff
+                0,  # e_flags
+                ehdr_size,
+                phdr_size,
+                phnum,
+                0,
+                0,
+                0,
+            )
+            ph_interp = struct.pack(
+                "<IIQQQQQQ",
+                3,  # PT_INTERP
+                4,  # PF_R
+                interp_offset,
+                0x400000 + header_total,
+                0x400000 + header_total,
+                interp_filesz,
+                interp_filesz,
+                1,
+            )
+            ph_load = struct.pack(
+                "<IIQQQQQQ",
+                1,  # PT_LOAD
+                5,  # PF_R | PF_X
+                0,
+                0x400000,
+                0x400000,
+                payload_size,
+                payload_size,
+                0x1000,
+            )
+            body = ehdr + ph_interp + ph_load
+            if interp_bytes is not None:
+                body += interp_bytes
+            return body
+
+        # 1) Three real ELF binaries targeting kernel EIO / EIO / ELIBBAD on Linux (ENOEXEC on macOS):
+        #    a) PT_INTERP offset past EOF -> Linux EIO
+        elf_eof = sub / "elf_interp_eof"
+        elf_eof.write_bytes(_build_elf64_with_interp(interp_offset=4096, interp_bytes=None))
+        os.chmod(elf_eof, 0o755)
+        #    b) PT_INTERP points to in-tree 2-byte executable -> Linux EIO
+        interp2 = sub / "interp2"
+        interp2.write_bytes(b"AB")
+        os.chmod(interp2, 0o755)
+        elf_2b = sub / "elf_interp_2byte"
+        elf_2b.write_bytes(_build_elf64_with_interp(interp_offset=176, interp_bytes=b"./interp2\x00"))
+        os.chmod(elf_2b, 0o755)
+        #    c) PT_INTERP points to in-tree 4096-byte executable text -> Linux ELIBBAD
+        interp4096 = sub / "interp4096"
+        interp4096.write_bytes(b"A" * 4096)
+        os.chmod(interp4096, 0o755)
+        elf_4096 = sub / "elf_interp_4096"
+        elf_4096.write_bytes(
+            _build_elf64_with_interp(interp_offset=176, interp_bytes=b"./interp4096\x00")
+        )
+        os.chmod(elf_4096, 0o755)
+
+        for label, cmd, linux_expected_errno in (
+            ("elf_interp_past_eof", ["./elf_interp_eof"], "EIO"),
+            ("elf_interp_2byte", ["./elf_interp_2byte"], "EIO"),
+            ("elf_interp_4096_text", ["./elf_interp_4096"], "ELIBBAD"),
+        ):
+            with self.subTest(real_elf=label):
+                res = self.grader.grade_worktree_copy(
+                    repo_source=repo,
+                    base_commit=base_commit,
+                    worktree_dir=sub,
+                    test_command=cmd,
+                    timeout_secs=10.0,
+                )
+                self.assertFalse(res.passed)
+                self.assertEqual(res.returncode, 126)
+                self.assertEqual(res.rejected_reason, "")
+                self.assertTrue(res.spawn_errno_name)
+                if sys.platform.startswith("linux"):
+                    self.assertEqual(res.spawn_errno_name, linux_expected_errno)
+
+        # 2) Real ENOTDIR -> 127 + spawn_errno_name="ENOTDIR"; real EISDIR/EACCES, ELOOP, ENOEXEC -> 126 + errno name.
         res_enotdir = self.grader.grade_worktree_copy(
             repo_source=repo,
             base_commit=base_commit,
@@ -2323,9 +2420,9 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
         )
         self.assertFalse(res_enotdir.passed)
         self.assertEqual(res_enotdir.returncode, 127)
+        self.assertEqual(res_enotdir.spawn_errno_name, "ENOTDIR")
         self.assertEqual(res_enotdir.rejected_reason, "")
 
-        # 2) Real EISDIR/EACCES (./somedir), ELOOP (./loop.sh), and ENOEXEC (./bad_exec.sh) -> returncode 126.
         for label, cmd in (
             ("dir", ["./somedir"]),
             ("eloop", ["./loop.sh"]),
@@ -2341,6 +2438,7 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
                 )
                 self.assertFalse(res.passed)
                 self.assertEqual(res.returncode, 126)
+                self.assertTrue(res.spawn_errno_name)
 
         # 3) Real E2BIG on in-tree ./run.sh (oversized argument) MUST raise GraderError, not GradeOutcome!
         with self.assertRaises(self.grader.GraderError) as cm_e2big:
@@ -2353,46 +2451,165 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
             )
         self.assertNotIsInstance(cm_e2big.exception, self.grader.GraderCleanupError)
 
-        # 4) Deterministic matrix of all 8 allowed submission errnos via supervisor JSON result.
-        expected_allowed = [
-            (_errno.ENOENT, 127),
-            (_errno.ENOTDIR, 127),
-            (_errno.EACCES, 126),
-            (_errno.ENOEXEC, 126),
-            (_errno.ELOOP, 126),
-            (_errno.EISDIR, 126),
-            (_errno.ETXTBSY, 126),
-            (_errno.ENAMETOOLONG, 126),
-        ]
-        for err_num, expected_rc in expected_allowed:
-            with self.subTest(allowed_errno=err_num):
-                fake_res = {
+        # 4) EIO when BOTH Step 1 (control python no-op) and Step 2 (full read of ./run.sh) pass ->
+        #    task failure (passed=False, returncode=126, spawn_errno_name="EIO").
+        orig_run_sup = self.grader._run_supervisor_process
+        sup_calls: list[dict[str, Any]] = []
+
+        def _fake_eio_then_real_control(**kwargs: Any) -> dict[str, Any]:
+            sup_calls.append(dict(kwargs))
+            if len(sup_calls) == 1:
+                return {
                     "timed_out": False,
                     "returncode": -1,
                     "duration_ms": 1,
                     "cleanup_confirmed": True,
-                    "spawn_errno": err_num,
-                    "spawn_error": os.strerror(err_num),
+                    "spawn_errno": _errno.EIO,
+                    "spawn_error": os.strerror(_errno.EIO),
+                }
+            return orig_run_sup(**kwargs)
+
+        with mock.patch.object(
+            self.grader, "_run_supervisor_process", side_effect=_fake_eio_then_real_control
+        ):
+            out_eio_ok = self.grader.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=sub,
+                test_command=["./run.sh"],
+                timeout_secs=10.0,
+            )
+        self.assertFalse(out_eio_ok.passed)
+        self.assertEqual(out_eio_ok.returncode, 126)
+        self.assertEqual(out_eio_ok.spawn_errno_name, "EIO")
+        self.assertEqual(len(sup_calls), 2)
+        self.assertEqual(sup_calls[1]["argv"][0], sys.executable)
+        self.assertEqual(sup_calls[1]["cwd"], sup_calls[0]["cwd"])
+        self.assertEqual(sup_calls[1]["env"], sup_calls[0]["env"])
+
+        # 5) Control program fails to start OR returns non-zero -> GraderError!
+        for ctrl_label, ctrl_res in (
+            (
+                "control_spawn_error",
+                {
+                    "timed_out": False,
+                    "returncode": -1,
+                    "duration_ms": 1,
+                    "cleanup_confirmed": True,
+                    "spawn_errno": _errno.ENOEXEC,
+                    "spawn_error": "control failed to spawn",
+                },
+            ),
+            (
+                "control_nonzero_exit",
+                {
+                    "timed_out": False,
+                    "returncode": 1,
+                    "duration_ms": 1,
+                    "cleanup_confirmed": True,
+                },
+            ),
+        ):
+            with self.subTest(control_failure=ctrl_label):
+                fail_first = {
+                    "timed_out": False,
+                    "returncode": -1,
+                    "duration_ms": 1,
+                    "cleanup_confirmed": True,
+                    "spawn_errno": _errno.ENOEXEC,
+                    "spawn_error": os.strerror(_errno.ENOEXEC),
                 }
                 with mock.patch.object(
-                    self.grader, "_parse_supervisor_result", return_value=fake_res
+                    self.grader,
+                    "_run_supervisor_process",
+                    side_effect=[fail_first, ctrl_res],
                 ):
-                    out = self.grader.grade_worktree_copy(
-                        repo_source=repo,
-                        base_commit=base_commit,
-                        worktree_dir=sub,
-                        test_command=["./run.sh"],
-                        timeout_secs=10.0,
-                    )
-                self.assertFalse(out.passed)
-                self.assertEqual(out.returncode, expected_rc)
+                    with self.assertRaises(self.grader.GraderError) as cm_ctrl:
+                        self.grader.grade_worktree_copy(
+                            repo_source=repo,
+                            base_commit=base_commit,
+                            worktree_dir=sub,
+                            test_command=["./run.sh"],
+                            timeout_secs=10.0,
+                        )
+                    self.assertNotIsInstance(cm_ctrl.exception, self.grader.GraderCleanupError)
 
-        # 5) Host/infra errnos (EAGAIN, ENOMEM, EMFILE, EIO, E2BIG, and unknown 0) MUST raise GraderError!
+        # 6) Reading the in-tree regular command file raises EIO (even on a later chunk of a >1 MiB file) -> GraderError!
+        big_run = sub / "big_run.sh"
+        big_run.write_bytes(b"#!/bin/sh\n" + (b"#" * (1024 * 1024 + 64)) + b"\nexit 0\n")
+        os.chmod(big_run, 0o755)
+
+        for read_case, target_cmd, fail_on_chunk in (
+            ("eio_first_chunk", ["./run.sh"], 1),
+            ("eio_second_chunk", ["./big_run.sh"], 2),
+        ):
+            with self.subTest(read_eio_case=read_case):
+                eio_sup_calls = 0
+
+                def _eio_sup_only_first(**kwargs: Any) -> dict[str, Any]:
+                    nonlocal eio_sup_calls
+                    eio_sup_calls += 1
+                    if eio_sup_calls == 1:
+                        return {
+                            "timed_out": False,
+                            "returncode": -1,
+                            "duration_ms": 1,
+                            "cleanup_confirmed": True,
+                            "spawn_errno": _errno.EIO,
+                            "spawn_error": os.strerror(_errno.EIO),
+                        }
+                    return orig_run_sup(**kwargs)
+
+                orig_read = os.read
+                target_reads = 0
+                probe_active = False
+
+                def _wrap_verify_cmd(grade_dir_arg: Path, cmd0_arg: str) -> bool:
+                    nonlocal probe_active
+                    probe_active = True
+                    try:
+                        return orig_verify_cmd(grade_dir_arg, cmd0_arg)
+                    finally:
+                        probe_active = False
+
+                def _flaky_read(fd: int, n: int) -> bytes:
+                    nonlocal target_reads
+                    if probe_active:
+                        target_reads += 1
+                        if target_reads == fail_on_chunk:
+                            raise OSError(_errno.EIO, "simulated disk I/O error reading command")
+                    return orig_read(fd, n)
+
+                orig_verify_cmd = self.grader._verify_command_file_readable_no_eio
+                with (
+                    mock.patch.object(
+                        self.grader, "_run_supervisor_process", side_effect=_eio_sup_only_first
+                    ),
+                    mock.patch.object(
+                        self.grader,
+                        "_verify_command_file_readable_no_eio",
+                        side_effect=_wrap_verify_cmd,
+                    ),
+                    mock.patch.object(self.grader.os, "read", side_effect=_flaky_read),
+                ):
+                    with self.assertRaises(self.grader.GraderError) as cm_reio:
+                        self.grader.grade_worktree_copy(
+                            repo_source=repo,
+                            base_commit=base_commit,
+                            worktree_dir=sub,
+                            test_command=target_cmd,
+                            timeout_secs=10.0,
+                        )
+                    self.assertNotIsInstance(cm_reio.exception, self.grader.GraderCleanupError)
+
+        # 7) All 5 host resource errnos + E2BIG + unknown 0 MUST ALWAYS raise GraderError
+        #    (even when control probe and file read would succeed -- control probe must not even run!).
         for infra_err in (
             _errno.EAGAIN,
             _errno.ENOMEM,
             _errno.EMFILE,
-            _errno.EIO,
+            _errno.ENFILE,
+            _errno.ENOSPC,
             _errno.E2BIG,
             0,
         ):
@@ -2405,9 +2622,17 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
                     "spawn_errno": infra_err,
                     "spawn_error": os.strerror(infra_err) if infra_err else "unknown spawn error",
                 }
+                ok_ctrl_res = {
+                    "timed_out": False,
+                    "returncode": 0,
+                    "duration_ms": 1,
+                    "cleanup_confirmed": True,
+                }
                 with mock.patch.object(
-                    self.grader, "_parse_supervisor_result", return_value=fake_res
-                ):
+                    self.grader,
+                    "_run_supervisor_process",
+                    side_effect=[fake_res, ok_ctrl_res],
+                ) as sup_mock:
                     with self.assertRaises(self.grader.GraderError) as cm_infra:
                         self.grader.grade_worktree_copy(
                             repo_source=repo,
@@ -2417,6 +2642,116 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
                             timeout_secs=10.0,
                         )
                     self.assertNotIsInstance(cm_infra.exception, self.grader.GraderCleanupError)
+                    self.assertEqual(sup_mock.call_count, 1)
+
+    def test_rmtree_iterative_40000_sibling_empty_dirs_lists_linear_count(self) -> None:
+        """_rmtree_iterative lists each directory once (O(N), not O(N^2)) across 40,000 sibling empty dirs."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        wide_dir = root / "wide_40k"
+        wide_dir.mkdir()
+        dir_count = 40_000
+        wide_fd = os.open(os.fsencode(str(wide_dir)), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for i in range(dir_count):
+                os.mkdir(f"d{i}", 0o755, dir_fd=wide_fd)
+        finally:
+            os.close(wide_fd)
+
+        orig_listdir = os.listdir
+        listdir_calls = 0
+        total_entries_listed = 0
+
+        def _counting_listdir(path: Any) -> list[Any]:
+            nonlocal listdir_calls, total_entries_listed
+            listdir_calls += 1
+            res = orig_listdir(path)
+            total_entries_listed += len(res)
+            return res
+
+        with mock.patch.object(self.grader.os, "listdir", side_effect=_counting_listdir):
+            self.grader._rmtree_iterative(wide_dir)
+
+        self.assertFalse(wide_dir.exists())
+        # Root + 40,000 empty children = exactly 40,001 listdir calls and 40,000 returned entries (strictly O(N)).
+        self.assertEqual(listdir_calls, dir_count + 1)
+        self.assertEqual(total_entries_listed, dir_count)
+
+    def test_nested_dot_git_copied_and_ancestor_branch_depth_cap_enforced(self) -> None:
+        """Nested .git inside a subdirectory IS copied (only root .git is skipped), and max_copy_depth is enforced on the ancestors_to_p branch."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base_commit = _make_base_repo(root, "repo_nested_git_and_anc_depth")
+
+        # 1) Nested sub/.git/marker.txt MUST be copied while root .git/poison.txt is still ignored.
+        sub_nested = root / "sub_nested_git"
+        (sub_nested / ".git").mkdir(parents=True)
+        (sub_nested / ".git" / "poison.txt").write_text("root-poison\n", encoding="utf-8")
+        (sub_nested / "pkg" / ".git").mkdir(parents=True)
+        (sub_nested / "pkg" / ".git" / "marker.txt").write_text("nested-ok\n", encoding="utf-8")
+
+        hidden_git = root / "test_check_nested_git.py"
+        hidden_git.write_text(
+            "import pathlib, sys\n"
+            "assert not pathlib.Path('.git/poison.txt').exists(), 'root .git leaked'\n"
+            "p = pathlib.Path('pkg/.git/marker.txt')\n"
+            "assert p.is_file() and p.read_text(encoding='utf-8') == 'nested-ok\\n', 'nested .git missing'\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        out_git = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub_nested,
+            hidden_test_file=hidden_git,
+            test_command=[sys.executable, "test_check_nested_git.py"],
+            timeout_secs=10.0,
+        )
+        self.assertTrue(out_git.passed)
+
+        # 2) Depth cap on ancestors_to_p branch:
+        #    hidden_tests_dir has a/b/c/test_anc.py -> protected_dirs={a/b/c}, ancestors_to_p={a, a/b}.
+        #    Submission has ONLY a/b (both in ancestors_to_p, depth 2).
+        #    With max_copy_depth=1 -> MUST reject with submission_too_large (test never runs);
+        #    with max_copy_depth=2 -> MUST pass!
+        hidden_dir = root / "hidden_anc_depth"
+        (hidden_dir / "a" / "b" / "c").mkdir(parents=True)
+        marker = root / "anc_depth_ran.txt"
+        (hidden_dir / "a" / "b" / "c" / "test_anc.py").write_text(
+            f"import pathlib, sys; pathlib.Path({str(marker)!r}).write_text('ran'); sys.exit(0)\n",
+            encoding="utf-8",
+        )
+
+        sub_anc = root / "sub_anc_only"
+        (sub_anc / "a" / "b").mkdir(parents=True)
+
+        out_reject = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub_anc,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "a/b/c/test_anc.py"],
+            timeout_secs=10.0,
+            max_copy_depth=1,
+        )
+        self.assertFalse(out_reject.passed)
+        self.assertEqual(out_reject.returncode, -1)
+        self.assertEqual(out_reject.rejected_reason, "submission_too_large")
+        self.assertFalse(marker.exists())
+
+        out_allow = self.grader.grade_worktree_copy(
+            repo_source=repo,
+            base_commit=base_commit,
+            worktree_dir=sub_anc,
+            hidden_tests_dir=hidden_dir,
+            test_command=[sys.executable, "a/b/c/test_anc.py"],
+            timeout_secs=10.0,
+            max_copy_depth=2,
+        )
+        self.assertTrue(out_allow.passed)
+        self.assertTrue(marker.exists())
 
     def test_temp_dir_root_0400_and_0500_subdir_removed_cleanly(self) -> None:
         """_rmtree_iterative removes a grading temp dir whose root itself is chmod 0400 and contains 0500 subdirs."""

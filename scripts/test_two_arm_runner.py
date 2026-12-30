@@ -248,6 +248,37 @@ def _sample_price_snapshot() -> dict[str, Any]:
     }
 
 
+def _auth_json_rel_and_doc(
+    *,
+    budget_line: str,
+    registration_id: str | None,
+    authorization_seq: int,
+    limit_usd_micros: int,
+    parts: dict[str, int] | None = None,
+    attempt: int | None = None,
+) -> tuple[str, str]:
+    seq_suffix = "" if authorization_seq == 1 else f"-s{authorization_seq}"
+    if budget_line in ("B-01", "B-12"):
+        assert registration_id is not None
+        rel = f"eval/gate0/{registration_id}/budget-auth-gate0-{registration_id}{seq_suffix}.json"
+        attempt_val = (1 if budget_line == "B-01" else 2) if attempt is None else attempt
+    else:
+        rel = f"eval/budget/{budget_line.lower()}-{registration_id or 'line'}{seq_suffix}.json"
+        attempt_val = attempt
+    doc: dict[str, Any] = {
+        "budget_line": budget_line,
+        "attempt": attempt_val,
+        "registration_id": registration_id,
+        "authorization_seq": authorization_seq,
+        "limit_usd_micros": limit_usd_micros,
+        "parts": [
+            {"part": part_name, "limit_usd_micros": part_limit}
+            for part_name, part_limit in sorted((parts or {}).items())
+        ],
+    }
+    return rel, json.dumps(doc, sort_keys=True, indent=2) + "\n"
+
+
 def _make_proxy_factory_and_ledger(
     tmp: Path,
     *,
@@ -258,8 +289,8 @@ def _make_proxy_factory_and_ledger(
     budget_line: str = "B-01",
     registration_id: str | None = "reg-g0-01",
 ) -> tuple[Any, Any, Any, Any, Path]:
-    mp = _load_module("rsia_metering_proxy", RUNNER_DIR / "metering_proxy.py")
-    dl = _load_module("rsia_dispatch_ledger", RUNNER_DIR / "dispatch_ledger.py")
+    mp = runner_mod.metering_proxy
+    dl = runner_mod.dispatch_ledger
     cred_path = tmp / "provider.key"
     _write_0600(cred_path, b"sk-test-fixture-credential-0123456789abcdef")
     ledger_dir = tmp / dl.expected_dispatch_relative_dir(budget_line, registration_id)
@@ -282,12 +313,28 @@ def _make_proxy_factory_and_ledger(
             ledger_root=tmp,
         )
     )
+    auth_rel, auth_text = _auth_json_rel_and_doc(
+        budget_line=budget_line,
+        registration_id=registration_id,
+        authorization_seq=1,
+        limit_usd_micros=total_limit_micros,
+        parts=resolved_parts,
+    )
+    auth_repo = tmp / f"main-auth-repo-{budget_line}-{registration_id or 'none'}"
+    main_sha = _git_init_and_commit(auth_repo, {auth_rel: auth_text})
+    subprocess.run(
+        ["git", "-C", str(auth_repo), "update-ref", "refs/remotes/origin/main", main_sha],
+        check=True,
+        capture_output=True,
+    )
     proxy_factory = runner_mod.make_bound_proxy_factory(
         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
         network_allowlist=(f"{upstream.host}:{upstream.port}",),
         prices=mp.PriceSnapshot.from_dict(_sample_price_snapshot()),
         profile_max_output_tokens=2_000,
-        dispatch_gate=ledger,
+        ledger=ledger,
+        repo_root=auth_repo,
+        expected_main_commit=main_sha,
         expected_model_version=upstream.model,
         allowed_request_body_keys=(
             "model",
@@ -1768,19 +1815,64 @@ class RunnerAuditContractTests(unittest.TestCase):
                     prior_ledger.close()
 
                 clean_prior_bytes = prior_jsonl.read_bytes()
-                repo = tmp / "git-repo"
+                host_cfg_text = (
+                    REPO_ROOT / "governance" / "host-config-paths.txt"
+                ).read_text(encoding="utf-8")
+                prior_auth_rel, prior_auth_text = _auth_json_rel_and_doc(
+                    budget_line="B-01",
+                    registration_id="g0-prior",
+                    authorization_seq=1,
+                    limit_usd_micros=720_000_000,
+                    parts={
+                        "smoke": 15_000_000,
+                        "pilot": 120_000_000,
+                        "canary": 6_720_000,
+                        "main": 578_280_000,
+                    },
+                )
+                curr_bad_auth_rel, curr_bad_auth_text = _auth_json_rel_and_doc(
+                    budget_line="B-01",
+                    registration_id="g0-curr",
+                    authorization_seq=2,
+                    limit_usd_micros=500_000_000,
+                    parts={"main": 500_000_000},
+                )
+                curr_ok_auth_rel, curr_ok_auth_text = _auth_json_rel_and_doc(
+                    budget_line="B-01",
+                    registration_id="g0-curr-ok",
+                    authorization_seq=2,
+                    limit_usd_micros=500_000_000,
+                    parts={"main": 500_000_000},
+                )
+                repo = tmp / "git-repo-bad"
                 repo.mkdir()
                 _git_init_and_commit(
                     repo,
                     {
-                        "governance/host-config-paths.txt": (
-                            REPO_ROOT / "governance" / "host-config-paths.txt"
-                        ).read_text(encoding="utf-8"),
+                        "governance/host-config-paths.txt": host_cfg_text,
                         "reports/gate0/g0-prior/dispatches.jsonl": clean_prior_bytes.decode("utf-8"),
+                        prior_auth_rel: prior_auth_text,
+                        curr_bad_auth_rel: curr_bad_auth_text,
                     },
                 )
                 subprocess.run(
                     ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                )
+                repo_ok = tmp / "git-repo-ok"
+                repo_ok.mkdir()
+                _git_init_and_commit(
+                    repo_ok,
+                    {
+                        "governance/host-config-paths.txt": host_cfg_text,
+                        "reports/gate0/g0-prior/dispatches.jsonl": clean_prior_bytes.decode("utf-8"),
+                        prior_auth_rel: prior_auth_text,
+                        curr_ok_auth_rel: curr_ok_auth_text,
+                    },
+                )
+                subprocess.run(
+                    ["git", "-C", str(repo_ok), "update-ref", "refs/remotes/origin/main", "HEAD"],
                     check=True,
                     capture_output=True,
                 )
@@ -1791,12 +1883,6 @@ class RunnerAuditContractTests(unittest.TestCase):
                 _write_0600(agent_tok, b"agent-tok-guard")
                 cred_file = tmp / "cred.txt"
                 _write_0600(cred_file, b"sk-test-guard")
-
-                # Create empty local dispatch files for the new seq=2 registrations (not yet on main).
-                for new_reg in ("g0-curr", "g0-curr-ok"):
-                    loc_f = repo / "reports" / "gate0" / new_reg / "dispatches.jsonl"
-                    loc_f.parent.mkdir(parents=True, exist_ok=True)
-                    loc_f.write_text("", encoding="utf-8")
 
                 # Tamper settled_usd_micros from 1000 to 999 in the proxy's prior dispatches.jsonl!
                 tampered_row = json.loads(clean_prior_bytes.decode("utf-8").strip())
@@ -1824,17 +1910,14 @@ class RunnerAuditContractTests(unittest.TestCase):
                 )
                 ledger = dl.HardStopDispatchLedger.initialize_new(lcfg)
                 try:
-                    gate = self.runner.make_guarded_dispatch_gate(
-                        ledger,
-                        repo_root=repo,
-                        expected_main_commit=_repo_head_sha(repo),
-                    )
                     proxy_factory = self.runner.make_bound_proxy_factory(
                         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
                         network_allowlist=(f"{upstream.host}:{upstream.port}",),
                         prices=_sample_price_snapshot(),
                         profile_max_output_tokens=2000,
-                        dispatch_gate=gate,
+                        ledger=ledger,
+                        repo_root=repo,
+                        expected_main_commit=_repo_head_sha(repo),
                         expected_model_version=upstream.model,
                         allowed_request_body_keys=("model", "max_tokens"),
                         allowed_request_headers=("content-type", "accept", "user-agent"),
@@ -1931,17 +2014,14 @@ class RunnerAuditContractTests(unittest.TestCase):
                 )
                 ledger2 = dl.HardStopDispatchLedger.initialize_new(lcfg2)
                 try:
-                    gate2 = self.runner.make_guarded_dispatch_gate(
-                        ledger2,
-                        repo_root=repo,
-                        expected_main_commit=_repo_head_sha(repo),
-                    )
                     proxy_factory2 = self.runner.make_bound_proxy_factory(
                         model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
                         network_allowlist=(f"{upstream.host}:{upstream.port}",),
                         prices=_sample_price_snapshot(),
                         profile_max_output_tokens=2000,
-                        dispatch_gate=gate2,
+                        ledger=ledger2,
+                        repo_root=repo_ok,
+                        expected_main_commit=_repo_head_sha(repo_ok),
                         expected_model_version=upstream.model,
                         allowed_request_body_keys=("model", "max_tokens"),
                         allowed_request_headers=("content-type", "accept", "user-agent"),
@@ -1971,8 +2051,8 @@ class RunnerAuditContractTests(unittest.TestCase):
                         eval_root=tmp / "eval-root-ok",
                         outcomes_path=tmp / "outcomes-ok.jsonl",
                         transcript_manifest_path=tmp / "manifest-ok.json",
-                        registration_repo_root=repo,
-                        registration_commit=_repo_head_sha(repo),
+                        registration_repo_root=repo_ok,
+                        registration_commit=_repo_head_sha(repo_ok),
                         shared_host_config_dir=cfg_dir,
                         expected_hook_config_sha256=hook_sha,
                         proxy_factory=proxy_factory2,
@@ -1998,6 +2078,512 @@ class RunnerAuditContractTests(unittest.TestCase):
                     ledger2.close()
         finally:
             upstream.close()
+
+
+class MandatoryDispatchGateEnforcementTests(unittest.TestCase):
+    """Enforces that no paid non-loopback call or runner proxy can bypass GuardedDispatchGate + online validator."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.runner = _load_module("rsia_two_arm_runner", RUNNER_DIR / "runner.py")
+
+    def _make_ledger_and_repo(self, tmp: Path, *, reg_id: str = "g0-enforce-1") -> tuple[Any, Path, str, str]:
+        dl = self.runner.dispatch_ledger
+        ledger_root = (tmp / "ledgers").resolve()
+        ldir = ledger_root / "reports" / "gate0" / reg_id
+        cfg = dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id=reg_id,
+            authorization_seq=1,
+            limit_total_usd_micros=10_000_000,
+            part_limits_usd_micros={"main": 10_000_000},
+            dispatches_path=ldir / "dispatches.jsonl",
+            inflight_log_path=ldir / "inflight.jsonl",
+            ledger_root=ledger_root,
+        )
+        ledger = dl.HardStopDispatchLedger.initialize_new(cfg)
+        auth_rel, auth_text = _auth_json_rel_and_doc(
+            budget_line="B-01",
+            registration_id=reg_id,
+            authorization_seq=1,
+            limit_usd_micros=10_000_000,
+            parts={"main": 10_000_000},
+        )
+        repo = (tmp / "repo").resolve()
+        main_sha = _git_init_and_commit(repo, {auth_rel: auth_text})
+        subprocess.run(
+            ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", main_sha],
+            check=True,
+            capture_output=True,
+        )
+        return ledger, repo, main_sha, auth_rel
+
+    def test_factory_constructs_guarded_gate_internally_and_rejects_raw_or_non_ledger_with_zero_sockets(
+        self,
+    ) -> None:
+        """Gate 1: make_bound_proxy_factory rejects pre-built dispatch_gate / non-ledger / bad commit without opening a port."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ledger, repo, main_sha, _auth_rel = self._make_ledger_and_repo(tmp)
+            self.addCleanup(ledger.close)
+            cred_file = tmp / "cred.key"
+            _write_0600(cred_file, b"sk-test-gate1")
+
+            with mock.patch.object(
+                self.runner.metering_proxy, "MeteringProxyServer", wraps=self.runner.metering_proxy.MeteringProxyServer
+            ) as spy_proxy:
+                # Passing raw ledger via old dispatch_gate= kwarg fails immediately, opening zero ports.
+                with self.assertRaises(TypeError):
+                    self.runner.make_bound_proxy_factory(  # type: ignore[call-arg]
+                        model_endpoint="http://127.0.0.1:18080/v1/messages",
+                        network_allowlist=("127.0.0.1:18080",),
+                        prices=_sample_price_snapshot(),
+                        profile_max_output_tokens=2000,
+                        dispatch_gate=ledger,
+                        expected_model_version="syn-model-20260101",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        credential_file=cred_file,
+                    )
+
+                # Passing a duck-typed fake gate or pre-wrapped GuardedDispatchGate as ledger= raises TypeError.
+                class _StubGate:
+                    budget_line = "B-01"
+
+                    def before_forward(self, _ctx: Any) -> Any:
+                        raise AssertionError("unreachable")
+
+                    def after_settle(self, *_args: Any, **_kwargs: Any) -> None:
+                        raise AssertionError("unreachable")
+
+                pre_wrapped = self.runner.make_guarded_dispatch_gate(
+                    ledger, repo_root=repo, expected_main_commit=main_sha
+                )
+                for bad_ledger in (_StubGate(), pre_wrapped, None, "not-a-ledger"):
+                    with self.subTest(bad_ledger=type(bad_ledger).__name__):
+                        with self.assertRaises(TypeError):
+                            self.runner.make_bound_proxy_factory(
+                                model_endpoint="http://127.0.0.1:18080/v1/messages",
+                                network_allowlist=("127.0.0.1:18080",),
+                                prices=_sample_price_snapshot(),
+                                profile_max_output_tokens=2000,
+                                ledger=bad_ledger,
+                                repo_root=repo,
+                                expected_main_commit=main_sha,
+                                expected_model_version="syn-model-20260101",
+                                allowed_request_body_keys=("model", "max_tokens"),
+                                allowed_request_headers=("content-type",),
+                                credential_file=cred_file,
+                            )
+
+                # Invalid expected_main_commit raises ValueError at factory construction.
+                with self.assertRaises(ValueError):
+                    self.runner.make_bound_proxy_factory(
+                        model_endpoint="http://127.0.0.1:18080/v1/messages",
+                        network_allowlist=("127.0.0.1:18080",),
+                        prices=_sample_price_snapshot(),
+                        profile_max_output_tokens=2000,
+                        ledger=ledger,
+                        repo_root=repo,
+                        expected_main_commit="not-a-40-hex-sha",
+                        expected_model_version="syn-model-20260101",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        credential_file=cred_file,
+                    )
+                self.assertEqual(spy_proxy.call_count, 0)
+
+            # Valid ledger constructs GuardedDispatchGate internally; spawned proxy carries GuardedDispatchGate.
+            factory = self.runner.make_bound_proxy_factory(
+                model_endpoint="http://127.0.0.1:18080/v1/messages",
+                network_allowlist=("127.0.0.1:18080",),
+                prices=_sample_price_snapshot(),
+                profile_max_output_tokens=2000,
+                ledger=ledger,
+                repo_root=repo,
+                expected_main_commit=main_sha,
+                expected_model_version="syn-model-20260101",
+                allowed_request_body_keys=("model", "max_tokens"),
+                allowed_request_headers=("content-type",),
+                credential_file=cred_file,
+            )
+            mp = self.runner.metering_proxy
+            bound = mp.BoundDispatchContext(
+                budget_line="B-01",
+                registration_id="g0-enforce-1",
+                preimage=mp.ArmRunPreimage(
+                    registration_id="g0-enforce-1",
+                    cluster_id="c-1",
+                    arm="Mem-Min",
+                    candidate_id=None,
+                    run_index=0,
+                    attempt_no=0,
+                ),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=1_000_000,
+            )
+            proxy = factory(bound)
+            try:
+                self.assertIsInstance(
+                    proxy.config.dispatch_gate,
+                    self.runner.main_dispatch_verify_mod.GuardedDispatchGate,
+                )
+            finally:
+                proxy.close()
+
+    def test_metering_proxy_refuses_non_loopback_without_guarded_gate_while_allowing_loopback_raw_ledger(
+        self,
+    ) -> None:
+        """Gate 2: non-loopback model_endpoint requires GuardedDispatchGate at construction; loopback + raw ledger unchanged."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ledger, repo, main_sha, _auth_rel = self._make_ledger_and_repo(tmp)
+            self.addCleanup(ledger.close)
+            cred_file = tmp / "cred.key"
+            _write_0600(cred_file, b"sk-test-gate2")
+            mp = self.runner.metering_proxy
+            bound = mp.BoundDispatchContext(
+                budget_line="B-01",
+                registration_id="g0-enforce-1",
+                preimage=mp.ArmRunPreimage(
+                    registration_id="g0-enforce-1",
+                    cluster_id="c-1",
+                    arm="Mem-Min",
+                    candidate_id=None,
+                    run_index=0,
+                    attempt_no=0,
+                ),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=1_000_000,
+            )
+
+            # Non-loopback HTTPS endpoint + raw HardStopDispatchLedger -> ValueError at construction!
+            with self.assertRaisesRegex(ValueError, "GuardedDispatchGate"):
+                mp.MeteringProxyServer(
+                    mp.MeteringProxyConfig(
+                        model_endpoint="https://api.example.invalid/v1/messages",
+                        network_allowlist=("api.example.invalid",),
+                        prices=mp.PriceSnapshot.from_dict(_sample_price_snapshot()),
+                        profile_max_output_tokens=2000,
+                        bound_context=bound,
+                        dispatch_gate=ledger,
+                        expected_model_version="syn-model-20260101",
+                        allowed_request_body_keys=("model", "max_tokens"),
+                        allowed_request_headers=("content-type",),
+                        credential_file=cred_file,
+                    )
+                )
+
+            # Non-loopback HTTPS endpoint + genuine GuardedDispatchGate -> constructs cleanly!
+            guarded = self.runner.make_guarded_dispatch_gate(
+                ledger, repo_root=repo, expected_main_commit=main_sha
+            )
+            p_remote = mp.MeteringProxyServer(
+                mp.MeteringProxyConfig(
+                    model_endpoint="https://api.example.invalid/v1/messages",
+                    network_allowlist=("api.example.invalid",),
+                    prices=mp.PriceSnapshot.from_dict(_sample_price_snapshot()),
+                    profile_max_output_tokens=2000,
+                    bound_context=bound,
+                    dispatch_gate=guarded,
+                    expected_model_version="syn-model-20260101",
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                    credential_file=cred_file,
+                )
+            )
+            self.assertEqual(p_remote.port, 0)
+
+            # Loopback endpoint + raw HardStopDispatchLedger -> still allowed unchanged!
+            p_loop = mp.MeteringProxyServer(
+                mp.MeteringProxyConfig(
+                    model_endpoint="http://127.0.0.1:18080/v1/messages",
+                    network_allowlist=("127.0.0.1:18080",),
+                    prices=mp.PriceSnapshot.from_dict(_sample_price_snapshot()),
+                    profile_max_output_tokens=2000,
+                    bound_context=bound,
+                    dispatch_gate=ledger,
+                    expected_model_version="syn-model-20260101",
+                    allowed_request_body_keys=("model", "max_tokens"),
+                    allowed_request_headers=("content-type",),
+                    credential_file=cred_file,
+                )
+            )
+            self.assertEqual(p_loop.port, 0)
+
+    def test_scan_eval_runner_metering_proxy_server_only_in_runner_factory_and_loopback_smoke(
+        self,
+    ) -> None:
+        """Gate 3: in non-test code under eval/runner/, MeteringProxyServer( appears only in runner.py's factory and lc02a_smoke.py."""
+        import ast
+
+        allowed_files = {"runner.py", "lc02a_smoke.py"}
+        found_call_files: set[str] = set()
+        for py_path in sorted(RUNNER_DIR.rglob("*.py")):
+            if py_path.name.startswith("test_") or py_path.name.endswith("_test.py"):
+                continue
+            rel = py_path.relative_to(RUNNER_DIR).as_posix()
+            text = py_path.read_text(encoding="utf-8")
+            tree = ast.parse(text, filename=str(py_path))
+
+            # Check raw text mentions of "MeteringProxyServer(" outside allowed files.
+            if "MeteringProxyServer(" in text:
+                found_call_files.add(rel)
+                self.assertIn(
+                    rel,
+                    allowed_files,
+                    f"unexpected MeteringProxyServer( call in eval/runner/{rel}",
+                )
+
+            # AST verification: collect every Call to MeteringProxyServer and verify its enclosing function.
+            def _walk(node: ast.AST, fn_stack: tuple[str, ...]) -> None:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    next_stack = (*fn_stack, node.name)
+                else:
+                    next_stack = fn_stack
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    is_mps = (
+                        (isinstance(func, ast.Name) and func.id == "MeteringProxyServer")
+                        or (isinstance(func, ast.Attribute) and func.attr == "MeteringProxyServer")
+                    )
+                    if is_mps:
+                        found_call_files.add(rel)
+                        self.assertIn(
+                            rel,
+                            allowed_files,
+                            f"AST found MeteringProxyServer() call in disallowed file eval/runner/{rel}",
+                        )
+                        if rel == "runner.py":
+                            self.assertIn(
+                                "make_bound_proxy_factory",
+                                next_stack,
+                                f"MeteringProxyServer() in runner.py must be inside make_bound_proxy_factory, got {next_stack}",
+                            )
+                        elif rel == "lc02a_smoke.py":
+                            self.assertIn("127.0.0.1", text)
+                for child in ast.iter_child_nodes(node):
+                    _walk(child, next_stack)
+
+            _walk(tree, ())
+
+        self.assertIn("runner.py", found_call_files)
+
+    def test_make_verified_bound_proxy_factory_requires_effective_true_and_binds_exact_commit(
+        self,
+    ) -> None:
+        """Gate 4: online validator check and gate construction happen in one function; effective=False/None/missing constructs no proxy."""
+        from unittest import mock
+
+        upstream = _FakeModelUpstream()
+        self.addCleanup(upstream.close)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ledger, repo, main_sha, auth_rel = self._make_ledger_and_repo(tmp)
+            self.addCleanup(ledger.close)
+            cred_file = tmp / "cred.key"
+            _write_0600(cred_file, b"sk-test-gate4")
+
+            fake_validator = tmp / "fake_budget_validator.py"
+            state_file = tmp / "validator_response.json"
+            argv_log = tmp / "validator_argv.json"
+            fake_validator.write_text(
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+                f"cfg = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
+                "print(json.dumps(cfg['report']))\n"
+                "raise SystemExit(int(cfg['rc']))\n",
+                encoding="utf-8",
+            )
+
+            def _base_report(
+                *,
+                history_overrides: dict[str, Any] | None = None,
+                **overrides: Any,
+            ) -> dict[str, Any]:
+                entry: dict[str, Any] = {
+                    "path": auth_rel,
+                    "valid": True,
+                    "effective": True,
+                    "budget_line": "B-01",
+                    "registration_id": "g0-enforce-1",
+                    "authorization_seq": 1,
+                    "limit_usd_micros": 10_000_000,
+                }
+                entry.update(overrides)
+                history: dict[str, Any] = {
+                    "main_ref": "refs/remotes/origin/main",
+                    "main_commit": main_sha,
+                    "commit_is_main_head": True,
+                    "main_is_github_head": True,
+                }
+                if history_overrides:
+                    history.update(history_overrides)
+                return {"valid": True, "history": history, "files": [entry]}
+
+            # All failure cases MUST raise PreDispatchCheckError and NEVER construct make_bound_proxy_factory!
+            refuse_cases = [
+                ("effective_false", 0, _base_report(effective=False)),
+                ("effective_none", 0, _base_report(effective=None)),
+                (
+                    "effective_missing",
+                    0,
+                    {
+                        "valid": True,
+                        "history": _base_report()["history"],
+                        "files": [
+                            {k: v for k, v in _base_report()["files"][0].items() if k != "effective"}
+                        ],
+                    },
+                ),
+                ("report_invalid", 0, {**_base_report(), "valid": False}),
+                ("nonzero_exit", 1, _base_report()),
+                ("missing_main_commit", 0, _base_report(history_overrides={"main_commit": None})),
+                ("not_main_head", 0, _base_report(history_overrides={"commit_is_main_head": False})),
+                ("not_github_head", 0, _base_report(history_overrides={"main_is_github_head": False})),
+                ("wrong_budget_line", 0, _base_report(budget_line="B-12")),
+                ("wrong_limit_usd_micros", 0, _base_report(limit_usd_micros=9_999_999)),
+            ]
+            for label, rc, report in refuse_cases:
+                with self.subTest(case=label):
+                    state_file.write_text(json.dumps({"rc": rc, "report": report}), encoding="utf-8")
+                    with mock.patch.object(
+                        self.runner, "make_bound_proxy_factory", wraps=self.runner.make_bound_proxy_factory
+                    ) as spy_factory:
+                        with self.assertRaises(self.runner.PreDispatchCheckError):
+                            self.runner.make_verified_bound_proxy_factory(
+                                ledger=ledger,
+                                repo_root=repo,
+                                authorization_file=auth_rel,
+                                model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
+                                network_allowlist=(f"{upstream.host}:{upstream.port}",),
+                                prices=_sample_price_snapshot(),
+                                profile_max_output_tokens=2000,
+                                expected_model_version=upstream.model,
+                                allowed_request_body_keys=("model", "max_tokens"),
+                                allowed_request_headers=("content-type", "accept", "user-agent"),
+                                credential_file=cred_file,
+                                validator_script=fake_validator,
+                            )
+                        self.assertEqual(spy_factory.call_count, 0)
+
+            # Passing case: effective is True -> invokes validator with --verify-git-commit and binds exact main_sha!
+            state_file.write_text(json.dumps({"rc": 0, "report": _base_report()}), encoding="utf-8")
+            factory, returned_sha = self.runner.make_verified_bound_proxy_factory(
+                ledger=ledger,
+                repo_root=repo,
+                authorization_file=auth_rel,
+                model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
+                network_allowlist=(f"{upstream.host}:{upstream.port}",),
+                prices=_sample_price_snapshot(),
+                profile_max_output_tokens=2000,
+                expected_model_version=upstream.model,
+                allowed_request_body_keys=("model", "max_tokens"),
+                allowed_request_headers=("content-type", "accept", "user-agent"),
+                credential_file=cred_file,
+                validator_script=fake_validator,
+            )
+            self.assertEqual(returned_sha, main_sha)
+            passed_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertIn("--verify-git-commit", passed_argv)
+            self.assertIn("--repo-root", passed_argv)
+            self.assertIn("--main-ref", passed_argv)
+            self.assertIn("--commit", passed_argv)
+
+            # Dispatching one call through the constructed proxy succeeds through the live GuardedDispatchGate!
+            mp = self.runner.metering_proxy
+            bound = mp.BoundDispatchContext(
+                budget_line="B-01",
+                registration_id="g0-enforce-1",
+                preimage=mp.ArmRunPreimage(
+                    registration_id="g0-enforce-1",
+                    cluster_id="c-1",
+                    arm="Mem-Min",
+                    candidate_id=None,
+                    run_index=0,
+                    attempt_no=0,
+                ),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=1_000_000,
+            )
+            proxy = factory(bound)
+            try:
+                self.assertIsInstance(
+                    proxy.config.dispatch_gate,
+                    self.runner.main_dispatch_verify_mod.GuardedDispatchGate,
+                )
+                req = urllib.request.Request(
+                    f"{proxy.base_url}/v1/messages",
+                    data=json.dumps({"model": upstream.model, "max_tokens": 200}).encode("utf-8"),
+                    headers={
+                        "Host": f"{upstream.host}:{upstream.port}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                self.assertEqual(len(upstream.requests), 1)
+            finally:
+                proxy.close()
+
+    def test_guarded_dispatch_gate_constructs_cleanly_via_runner_import_path(self) -> None:
+        """Constructing GuardedDispatchGate via runner with a ledger imported through package path avoids split-module TypeError."""
+        import importlib
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        pkg_dl = importlib.import_module("eval.runner.dispatch_ledger")
+        pkg_runner = importlib.import_module("eval.runner.runner")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ledger_root = (tmp / "ledgers").resolve()
+            ldir = ledger_root / "reports" / "gate0" / "g0-pkg-import"
+            cfg = pkg_dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-pkg-import",
+                authorization_seq=1,
+                limit_total_usd_micros=5_000_000,
+                part_limits_usd_micros={"main": 5_000_000},
+                dispatches_path=ldir / "dispatches.jsonl",
+                inflight_log_path=ldir / "inflight.jsonl",
+                ledger_root=ledger_root,
+            )
+            ledger = pkg_dl.HardStopDispatchLedger.initialize_new(cfg)
+            self.addCleanup(ledger.close)
+            auth_rel, auth_text = _auth_json_rel_and_doc(
+                budget_line="B-01",
+                registration_id="g0-pkg-import",
+                authorization_seq=1,
+                limit_usd_micros=5_000_000,
+                parts={"main": 5_000_000},
+            )
+            repo = (tmp / "repo").resolve()
+            main_sha = _git_init_and_commit(repo, {auth_rel: auth_text})
+            subprocess.run(
+                ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", main_sha],
+                check=True,
+                capture_output=True,
+            )
+            gate = pkg_runner.make_guarded_dispatch_gate(
+                ledger, repo_root=repo, expected_main_commit=main_sha
+            )
+            self.assertIsInstance(gate, pkg_runner.main_dispatch_verify_mod.GuardedDispatchGate)
+
+            # A spoofed class with the same name defined outside dispatch_ledger.py MUST still raise TypeError.
+            class HardStopDispatchLedger:
+                budget_line = "B-01"
+                config = cfg
+
+            with self.assertRaises(TypeError):
+                pkg_runner.make_guarded_dispatch_gate(
+                    HardStopDispatchLedger(), repo_root=repo, expected_main_commit=main_sha
+                )
 
 
 if __name__ == "__main__":

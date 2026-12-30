@@ -73,6 +73,11 @@ SECCOMP_KEY_SYSCALLS: Mapping[str, tuple[int, int, int, int]] = {
     "x86_64": (0xC000003E, 248, 249, 250),
     "aarch64": (0xC00000B7, 217, 218, 219),
 }
+# Unified Linux syscall numbers (identical on x86_64 and aarch64) and Linux ABI errno constants.
+LINUX_SYSCALL_IO_URING_SETUP = 425
+LINUX_SYSCALL_CLONE3 = 435
+LINUX_EPERM = 1
+LINUX_ENOSYS = 38
 
 ALLOWED_SANDBOX_ENV_KEYS = frozenset(
     {
@@ -665,15 +670,32 @@ def key_syscalls(machine: str | None = None) -> tuple[int, int, int, int]:
 
 
 def key_filter(machine: str | None = None) -> bytes:
-    """Build a seccomp BPF program rejecting add_key/request_key/keyctl with EPERM and killing foreign arch."""
+    """Build a seccomp BPF filter: kill foreign arch, EPERM on x32/keyring/io_uring_setup, ENOSYS on clone3."""
     arch, *key_calls = key_syscalls(machine)
     load, equal, at_least, answer = 0x20, 0x15, 0x35, 0x06
-    allow, refuse, kill = 0x7FFF0000, 0x00050001, 0x80000000
+    allow = 0x7FFF0000
+    refuse_eperm = 0x00050000 | LINUX_EPERM
+    refuse_enosys = 0x00050000 | LINUX_ENOSYS
+    kill = 0x80000000
     # x32 ABI syscall numbers on x86_64 start at 0x40000000.
-    tests = [(at_least, 0x40000000), *((equal, number) for number in key_calls)]
+    eperm_tests = [
+        (at_least, 0x40000000),
+        *((equal, number) for number in key_calls),
+        (equal, LINUX_SYSCALL_IO_URING_SETUP),
+    ]
+    # Layout (13 instructions):
+    #   0: LD arch; 1: JEQ arch -> 3; 2: RET KILL; 3: LD nr
+    #   4..8: EPERM checks (jt jumps past clone3 + ALLOW + ENOSYS to instruction 12)
+    #   9: JEQ clone3 -> 11 (RET ENOSYS, so modern glibc pthread_create falls back to clone)
+    #   10: RET ALLOW; 11: RET ENOSYS; 12: RET EPERM
     program = [(load, 0, 0, 4), (equal, 1, 0, arch), (answer, 0, 0, kill), (load, 0, 0, 0)]
-    program += [(kind, len(tests) - n, 0, value) for n, (kind, value) in enumerate(tests)]
-    program += [(answer, 0, 0, allow), (answer, 0, 0, refuse)]
+    program += [(kind, len(eperm_tests) - n + 2, 0, value) for n, (kind, value) in enumerate(eperm_tests)]
+    program += [
+        (equal, 1, 0, LINUX_SYSCALL_CLONE3),
+        (answer, 0, 0, allow),
+        (answer, 0, 0, refuse_enosys),
+        (answer, 0, 0, refuse_eperm),
+    ]
     return b"".join(struct.pack("=HBBI", *line) for line in program)
 
 

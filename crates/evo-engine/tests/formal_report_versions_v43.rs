@@ -2,6 +2,8 @@
 //! Prepared source; compilation and runtime evidence have not been produced.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+#[path = "support/projection_rows.rs"]
+mod projection_rows;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -1918,4 +1920,62 @@ async fn restore_retains_judgment_versions_and_spent_facts_without_reopening_exe
         "restored same-version recompute reopened execution or wrote again"
     );
     store.close().await;
+}
+
+#[tokio::test]
+async fn program_fixture_report_rows_match_the_view() {
+    use evo_engine::streaming_evaluator::VerifiedReportVariant as Variant;
+    async fn compare(store: &Store, path: &Path, reader: &Context, variant: Variant, rows: usize) {
+        let seen = projection_rows::rows_match_views(store, path, reader).await;
+        assert_eq!(seen.len(), rows);
+        assert!(seen.iter().all(|(_, found, scope)| *found == variant
+            && *scope == EvaluationEvidenceScope::ProgramFixture));
+    }
+    // The original and its derived judgment.
+    let complete = History::load(COMPLETE).await;
+    complete.recompute(&complete.ticket_id).await;
+    compare(
+        &complete.store,
+        &complete.path,
+        &complete.evaluator,
+        Variant::CompleteBatch,
+        2,
+    )
+    .await;
+    let early = History::load(EARLY).await;
+    compare(
+        &early.store,
+        &early.path,
+        &early.evaluator,
+        Variant::EarlyStopped,
+        1,
+    )
+    .await;
+    let invalid = History::invalid().await;
+    compare(
+        &invalid.store,
+        &invalid.path,
+        &invalid.evaluator,
+        Variant::Invalid,
+        1,
+    )
+    .await;
+    let current = current_diagnostic_fixture(2, false).await;
+    IndependentEvaluationControl::invalidate(
+        &current.evaluator,
+        &current.store,
+        &current.ticket_id,
+        "missing_execution_rows",
+        20,
+    )
+    .await
+    .unwrap();
+    compare(
+        &current.store,
+        &current.db_path,
+        &current.evaluator,
+        Variant::Invalid,
+        1,
+    )
+    .await;
 }

@@ -620,7 +620,7 @@ def _move_host_configs_out(
             shutil.move(str(src), str(dst))
         except SandboxSetupError:
             raise
-        except OSError as exc:
+        except (OSError, RecursionError) as exc:
             raise SandboxSetupError(
                 f"failed to move host-config path {entry!r} out of worktree: {exc}"
             ) from exc

@@ -53,16 +53,14 @@ MAX_ANSWER_LINE_BYTES = 256
 DEFAULT_MAX_COPY_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_MAX_COPY_ENTRIES = 500_000
 DEFAULT_MAX_COPY_DEPTH = 1_000
-SUBMISSION_SPAWN_ERRNOS = frozenset(
+HOST_RESOURCE_SPAWN_ERRNOS = frozenset(
     {
-        errno.ENOENT,
-        errno.ENOTDIR,
-        errno.EACCES,
-        errno.ENOEXEC,
-        errno.ELOOP,
-        errno.EISDIR,
-        errno.ETXTBSY,
-        errno.ENAMETOOLONG,
+        errno.EAGAIN,
+        errno.ENOMEM,
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.ENOSPC,
+        errno.E2BIG,
     }
 )
 _COPY_CHUNK_BYTES = 1024 * 1024  # 1 MiB
@@ -433,6 +431,7 @@ class GradeOutcome:
     duration_ms: int
     rejected_reason: str = ""
     skipped_entries: int = 0
+    spawn_errno_name: str = ""
 
 
 def _ensure_dir_rwx(fd: int) -> None:
@@ -443,7 +442,7 @@ def _ensure_dir_rwx(fd: int) -> None:
 
 
 def _rmtree_iterative(root: Path) -> None:
-    """Remove any file, symlink, or arbitrarily deep directory tree using O(1) fds and zero recursion."""
+    """Remove any file, symlink, or arbitrarily deep directory tree using O(1) fds, O(N) time, and zero recursion."""
     try:
         st = os.lstat(root)
     except FileNotFoundError:
@@ -462,59 +461,56 @@ def _rmtree_iterative(root: Path) -> None:
             os.fsencode(str(root)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         )
 
-    path_stack: list[str] = []
+    # Each frame is (dir_name_in_parent_or_None_for_root, pending_child_names).
+    # List every directory exactly once on entry so wide trees delete in O(N) time.
     try:
         _ensure_dir_rwx(cur_fd)
-        while True:
-            names = os.listdir(cur_fd)
-
-            descended = False
-            for name in names:
-                est = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
-                if stat.S_ISDIR(est.st_mode):
-                    try:
-                        child_fd = os.open(
-                            name,
-                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                            dir_fd=cur_fd,
-                        )
-                    except PermissionError:
-                        os.chmod(name, 0o700, dir_fd=cur_fd)
-                        child_fd = os.open(
-                            name,
-                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                            dir_fd=cur_fd,
-                        )
+        frames: list[tuple[str | None, list[str]]] = [(None, os.listdir(cur_fd))]
+        while frames:
+            dir_name, pending = frames[-1]
+            if not pending:
+                frames.pop()
+                if dir_name is None:
                     os.close(cur_fd)
-                    cur_fd = child_fd
-                    _ensure_dir_rwx(cur_fd)
-                    path_stack.append(name)
-                    descended = True
-                    break
+                    cur_fd = -1
+                    os.rmdir(root)
+                    return
+                parent_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = parent_fd
+                try:
+                    os.rmdir(dir_name, dir_fd=cur_fd)
+                except PermissionError:
+                    os.fchmod(cur_fd, 0o700)
+                    os.rmdir(dir_name, dir_fd=cur_fd)
+                continue
+
+            name = pending.pop()
+            est = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+            if stat.S_ISDIR(est.st_mode):
+                try:
+                    child_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=cur_fd,
+                    )
+                except PermissionError:
+                    os.chmod(name, 0o700, dir_fd=cur_fd)
+                    child_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=cur_fd,
+                    )
+                os.close(cur_fd)
+                cur_fd = child_fd
+                _ensure_dir_rwx(cur_fd)
+                frames.append((name, os.listdir(cur_fd)))
+            else:
                 try:
                     os.unlink(name, dir_fd=cur_fd)
                 except PermissionError:
                     os.fchmod(cur_fd, 0o700)
                     os.unlink(name, dir_fd=cur_fd)
-
-            if descended:
-                continue
-
-            if not path_stack:
-                os.close(cur_fd)
-                cur_fd = -1
-                os.rmdir(root)
-                return
-
-            child_name = path_stack.pop()
-            parent_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = parent_fd
-            try:
-                os.rmdir(child_name, dir_fd=cur_fd)
-            except PermissionError:
-                os.fchmod(cur_fd, 0o700)
-                os.rmdir(child_name, dir_fd=cur_fd)
     finally:
         if cur_fd >= 0:
             os.close(cur_fd)
@@ -1118,6 +1114,164 @@ def _is_in_tree_relative_command(cmd0: str) -> bool:
     return norm not in (".", "..") and not norm.startswith("../") and not os.path.isabs(norm)
 
 
+def _run_supervisor_process(
+    *,
+    argv: Sequence[str],
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout_secs: float,
+    cleanup_deadline_secs: float,
+) -> dict[str, Any]:
+    """Launch isolated supervisor (python -I -B -c), pass JSON spec via stdin, and parse stdout result."""
+    outer_deadline = float(timeout_secs) + float(cleanup_deadline_secs) + float(_OUTER_GRACE_SECS)
+    spec_bytes = json.dumps(
+        {
+            "argv": list(argv),
+            "cwd": str(cwd),
+            "env": dict(env),
+            "timeout_secs": float(timeout_secs),
+            "cleanup_deadline_secs": float(cleanup_deadline_secs),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    sup_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    with subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", _SUPERVISOR_SCRIPT],
+        env=sup_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    ) as sup_proc:
+        try:
+            sup_stdout, _ = sup_proc.communicate(input=spec_bytes, timeout=outer_deadline)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(sup_proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                sup_proc.kill()
+            except OSError:
+                pass
+            try:
+                sup_proc.wait(timeout=5.0)
+            except Exception:
+                pass
+            raise GraderCleanupError(
+                f"grader supervisor exceeded outer deadline ({outer_deadline:.1f}s); descendants unconfirmed"
+            ) from exc
+        sup_rc = int(sup_proc.returncode)
+    return _parse_supervisor_result(sup_rc, sup_stdout)
+
+
+def _verify_control_spawn_healthy(
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout_secs: float,
+    cleanup_deadline_secs: float,
+) -> bool:
+    """Machine-health check step 1: run a no-op with the same Python interpreter via the same supervisor and launch params."""
+    try:
+        ctrl_res = _run_supervisor_process(
+            argv=[sys.executable, "-I", "-B", "-c", "pass"],
+            cwd=cwd,
+            env=env,
+            timeout_secs=float(timeout_secs),
+            cleanup_deadline_secs=float(cleanup_deadline_secs),
+        )
+    except (OSError, GraderError):
+        return False
+    return (
+        "spawn_error" not in ctrl_res
+        and not ctrl_res["timed_out"]
+        and int(ctrl_res["returncode"]) == 0
+    )
+
+
+def _verify_command_file_readable_no_eio(grade_dir: Path, cmd0: str) -> bool:
+    """Machine-health check step 2: if cmd0 resolves to an in-tree regular file, read it end-to-end without EIO."""
+    try:
+        grade_root_real = Path(os.path.realpath(str(grade_dir), strict=True))
+    except OSError:
+        return False
+    cmd_path = grade_dir / cmd0
+    try:
+        resolved_str = os.path.realpath(str(cmd_path), strict=True)
+    except OSError as exc:
+        if exc.errno == errno.EIO:
+            return False
+        if exc.errno in (
+            errno.ENOENT,
+            errno.ENOTDIR,
+            errno.EACCES,
+            errno.EPERM,
+            errno.ELOOP,
+            errno.ENAMETOOLONG,
+        ):
+            return True
+        return False
+    resolved_path = Path(resolved_str)
+    try:
+        resolved_path.relative_to(grade_root_real)
+    except ValueError:
+        return True
+    try:
+        st = os.lstat(resolved_path)
+    except OSError as exc:
+        if exc.errno == errno.EIO:
+            return False
+        if exc.errno in (
+            errno.ENOENT,
+            errno.ENOTDIR,
+            errno.EACCES,
+            errno.EPERM,
+            errno.ELOOP,
+            errno.ENAMETOOLONG,
+        ):
+            return True
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return True
+    try:
+        fd = os.open(
+            os.fsencode(str(resolved_path)),
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        )
+    except OSError as exc:
+        if exc.errno == errno.EIO:
+            return False
+        if exc.errno in (
+            errno.ENOENT,
+            errno.ENOTDIR,
+            errno.EACCES,
+            errno.EPERM,
+            errno.ELOOP,
+            errno.ENAMETOOLONG,
+        ):
+            return True
+        return False
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return True
+        while True:
+            chunk = os.read(fd, _COPY_CHUNK_BYTES)
+            if not chunk:
+                break
+    except OSError as exc:
+        if exc.errno == errno.EIO:
+            return False
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
 def grade_worktree_copy(
     *,
     repo_source: Path | str,
@@ -1207,56 +1361,28 @@ def grade_worktree_copy(
 
         grader_env = _clean_grader_env(tmp_root, extra_env)
         cleanup_deadline = float(SUPERVISOR_CLEANUP_DEADLINE_SECS)
-        outer_deadline = float(timeout_secs) + cleanup_deadline + float(_OUTER_GRACE_SECS)
-
-        spec_bytes = json.dumps(
-            {
-                "argv": argv,
-                "cwd": str(grade_dir),
-                "env": grader_env,
-                "timeout_secs": float(timeout_secs),
-                "cleanup_deadline_secs": cleanup_deadline,
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-
-        # Launch isolated supervisor (python -I -B -c), spec via stdin, single-line JSON via stdout pipe.
-        sup_env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        with subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", _SUPERVISOR_SCRIPT],
-            env=sup_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        ) as sup_proc:
-            try:
-                sup_stdout, _ = sup_proc.communicate(input=spec_bytes, timeout=outer_deadline)
-            except subprocess.TimeoutExpired as exc:
-                try:
-                    os.killpg(sup_proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    sup_proc.kill()
-                except OSError:
-                    pass
-                try:
-                    sup_proc.wait(timeout=5.0)
-                except Exception:
-                    pass
-                raise GraderCleanupError(
-                    f"grader supervisor exceeded outer deadline ({outer_deadline:.1f}s); descendants unconfirmed"
-                ) from exc
-            sup_rc = int(sup_proc.returncode)
-
-        res = _parse_supervisor_result(sup_rc, sup_stdout)
+        res = _run_supervisor_process(
+            argv=argv,
+            cwd=grade_dir,
+            env=grader_env,
+            timeout_secs=float(timeout_secs),
+            cleanup_deadline_secs=cleanup_deadline,
+        )
         if "spawn_error" in res:
             spawn_errno = int(res["spawn_errno"])
-            if _is_in_tree_relative_command(argv[0]) and spawn_errno in SUBMISSION_SPAWN_ERRNOS:
+            errno_name = errno.errorcode.get(spawn_errno, f"ERRNO_{spawn_errno}")
+            if (
+                _is_in_tree_relative_command(argv[0])
+                and spawn_errno > 0
+                and spawn_errno not in HOST_RESOURCE_SPAWN_ERRNOS
+                and _verify_control_spawn_healthy(
+                    cwd=grade_dir,
+                    env=grader_env,
+                    timeout_secs=float(timeout_secs),
+                    cleanup_deadline_secs=cleanup_deadline,
+                )
+                and _verify_command_file_readable_no_eio(grade_dir, argv[0])
+            ):
                 rc = 127 if spawn_errno in (errno.ENOENT, errno.ENOTDIR) else 126
                 return GradeOutcome(
                     passed=False,
@@ -1264,9 +1390,10 @@ def grade_worktree_copy(
                     duration_ms=int(res["duration_ms"]),
                     rejected_reason="",
                     skipped_entries=skipped_entries,
+                    spawn_errno_name=errno_name,
                 )
             raise GraderError(
-                f"failed to start test command {argv[0]!r}: {res['spawn_error']}"
+                f"failed to start test command {argv[0]!r} ({errno_name}): {res['spawn_error']}"
             )
         if res["timed_out"]:
             raise GraderTimeoutError(f"grader timed out after {timeout_secs}s")

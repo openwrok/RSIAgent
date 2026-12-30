@@ -180,9 +180,39 @@ class BwrapBinaryAndSelfCheckTests(unittest.TestCase):
         self.assertNotIn("/etc/ld.so.cache", base_argv)
         self.assertEqual(sc_argv[: len(base_argv)], base_argv)
 
-        # Seccomp keyring BPF filter builds exact 10-instruction program for x86_64 & aarch64
+        # Seccomp BPF filter builds exact 13-instruction program for x86_64 & aarch64:
+        #   - foreign arch -> SECCOMP_RET_KILL_PROCESS (0x80000000)
+        #   - x32 (>= 0x40000000), add_key, request_key, keyctl, io_uring_setup (425) -> EPERM (0x00050001)
+        #   - clone3 (435) -> ENOSYS (0x00050026) so modern glibc pthread_create falls back to clone
+        #   - normal syscalls (read, write, getpid, clone) -> ALLOW (0x7FFF0000)
         # and refuses unsupported architectures fail-closed.
         import struct as _struct
+
+        def _eval_bpf(program_bytes: bytes, *, arch_val: int, nr_val: int) -> int:
+            insns = [
+                _struct.unpack_from("=HBBI", program_bytes, i * 8)
+                for i in range(len(program_bytes) // 8)
+            ]
+            pc = 0
+            acc = 0
+            while True:
+                code, jt, jf, k = insns[pc]
+                if code == 0x20:  # LD W [k]
+                    if k == 4:
+                        acc = arch_val
+                    elif k == 0:
+                        acc = nr_val
+                    else:
+                        raise AssertionError(f"unexpected seccomp_data offset {k}")
+                    pc += 1
+                elif code == 0x15:  # JEQ
+                    pc += 1 + (jt if acc == k else jf)
+                elif code == 0x35:  # JGE
+                    pc += 1 + (jt if acc >= k else jf)
+                elif code == 0x06:  # RET K
+                    return k
+                else:
+                    raise AssertionError(f"unexpected BPF opcode {code:#x}")
 
         for arch_name, (arch_id, add_nr, req_nr, ctl_nr) in (
             ("x86_64", (0xC000003E, 248, 249, 250)),
@@ -190,14 +220,29 @@ class BwrapBinaryAndSelfCheckTests(unittest.TestCase):
         ):
             self.assertEqual(self.bi.key_syscalls(arch_name), (arch_id, add_nr, req_nr, ctl_nr))
             bpf = self.bi.key_filter(arch_name)
-            self.assertEqual(len(bpf), 10 * _struct.calcsize("=HBBI"))
-            insns = [_struct.unpack_from("=HBBI", bpf, i * 8) for i in range(10)]
-            self.assertEqual(insns[1], (0x15, 1, 0, arch_id))
-            self.assertEqual(insns[2], (0x06, 0, 0, 0x80000000))  # SECCOMP_RET_KILL_THREAD
-            self.assertEqual(insns[4], (0x35, 4, 0, 0x40000000))  # x32 guard -> refuse
-            self.assertEqual([insns[5][3], insns[6][3], insns[7][3]], [add_nr, req_nr, ctl_nr])
-            self.assertEqual(insns[8], (0x06, 0, 0, 0x7FFF0000))  # ALLOW
-            self.assertEqual(insns[9], (0x06, 0, 0, 0x00050001))  # EPERM
+            self.assertEqual(len(bpf), 13 * _struct.calcsize("=HBBI"))
+            # Foreign architecture (e.g., i386 0x40000003) killed.
+            self.assertEqual(_eval_bpf(bpf, arch_val=0x40000003, nr_val=20), 0x80000000)
+            # x32 syscall, keyring syscalls, and io_uring_setup (425) -> EPERM (0x00050001).
+            for blocked_nr in (0x40000000 + 39, add_nr, req_nr, ctl_nr, 425):
+                self.assertEqual(
+                    _eval_bpf(bpf, arch_val=arch_id, nr_val=blocked_nr),
+                    0x00050001,
+                    f"expected EPERM for syscall {blocked_nr} on {arch_name}",
+                )
+            # clone3 (435) -> ENOSYS (0x00050026, Linux ENOSYS=38), NOT EPERM!
+            self.assertEqual(
+                _eval_bpf(bpf, arch_val=arch_id, nr_val=435),
+                0x00050026,
+                f"expected ENOSYS for clone3 (435) on {arch_name}",
+            )
+            # Normal syscalls (read, write, getpid, clone) -> ALLOW (0x7FFF0000).
+            for allowed_nr in (0, 1, 39, 56, 220):
+                self.assertEqual(
+                    _eval_bpf(bpf, arch_val=arch_id, nr_val=allowed_nr),
+                    0x7FFF0000,
+                    f"expected ALLOW for syscall {allowed_nr} on {arch_name}",
+                )
         with self.assertRaises(self.bi.BwrapIsolationError):
             self.bi.key_filter("riscv64")
 
@@ -695,17 +740,20 @@ class BwrapMountEnvAndBridgeTests(unittest.TestCase):
             raw = self.bi.key_filter(machine)
             self.assertEqual(len(raw) % 8, 0)
             insns = [struct.unpack("=HBBI", raw[i : i + 8]) for i in range(0, len(raw), 8)]
-            self.assertEqual(len(insns), 10)
+            self.assertEqual(len(insns), 13)
             # Load arch (offset 4), verify expected_arch else KILL_PROCESS (0x80000000).
             self.assertEqual(insns[0], (0x20, 0, 0, 4))
             self.assertEqual(insns[1], (0x15, 1, 0, expected_arch))
             self.assertEqual(insns[2], (0x06, 0, 0, 0x80000000))
-            # Load syscall nr (offset 0), reject >= 0x40000000 (x32) and add_key/request_key/keyctl.
+            # Load syscall nr (offset 0): EPERM for x32/keyring/io_uring_setup(425); ENOSYS for clone3(435).
             self.assertEqual(insns[3], (0x20, 0, 0, 0))
-            self.assertEqual(insns[4], (0x35, 4, 0, 0x40000000))
+            self.assertEqual(insns[4], (0x35, 7, 0, 0x40000000))
             self.assertEqual([insns[5][3], insns[6][3], insns[7][3]], list(expected_calls))
-            self.assertEqual(insns[8], (0x06, 0, 0, 0x7FFF0000))
-            self.assertEqual(insns[9], (0x06, 0, 0, 0x00050001))
+            self.assertEqual(insns[8], (0x15, 3, 0, 425))
+            self.assertEqual(insns[9], (0x15, 1, 0, 435))
+            self.assertEqual(insns[10], (0x06, 0, 0, 0x7FFF0000))
+            self.assertEqual(insns[11], (0x06, 0, 0, 0x00050026))
+            self.assertEqual(insns[12], (0x06, 0, 0, 0x00050001))
 
         with self.assertRaisesRegex(self.bi.BwrapIsolationError, "unsupported machine"):
             self.bi.key_filter("riscv64")
