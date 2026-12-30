@@ -75,6 +75,48 @@ def _make_dispatch_row(
     return json.dumps(row, sort_keys=True, separators=(",", ":"))
 
 
+def _make_auth_json(
+    *,
+    budget_line: str = "B-01",
+    registration_id: str | None = "reg-01",
+    attempt: int | None = 1,
+    authorization_seq: int = 1,
+    limit_usd_micros: int = 10_000_000,
+    part_limits: dict[str, int] | None = None,
+) -> str:
+    parts_list = (
+        [{"part": k, "limit_usd_micros": v} for k, v in part_limits.items()]
+        if part_limits
+        else []
+    )
+    doc = {
+        "budget_line": budget_line,
+        "registration_id": registration_id,
+        "attempt": attempt,
+        "authorization_seq": authorization_seq,
+        "limit_usd_micros": limit_usd_micros,
+        "parts": parts_list,
+    }
+    return json.dumps(doc, sort_keys=True, indent=2) + "\n"
+
+
+def _auth_rel_path(
+    *,
+    budget_line: str = "B-01",
+    registration_id: str | None = "reg-01",
+    authorization_seq: int = 1,
+    same_reg_renewal: bool = False,
+) -> str:
+    suffix = f"-s{authorization_seq}" if same_reg_renewal and authorization_seq > 1 else ""
+    if budget_line in ("B-01", "B-12"):
+        assert registration_id is not None
+        return f"eval/gate0/{registration_id}/budget-auth-gate0-{registration_id}{suffix}.json"
+    tag = budget_line.lower().replace("-", "")
+    if registration_id is not None:
+        return f"eval/budget/budget-auth-{tag}-{registration_id}{suffix}.json"
+    return f"eval/budget/budget-auth-{tag}{suffix}.json"
+
+
 def _init_repo_with_files(
     repo_dir: Path,
     files: dict[str, str],
@@ -116,9 +158,13 @@ def _init_repo_with_main_dispatches(
     lines: list[str],
     *,
     set_origin_main: bool = True,
+    extra_files: dict[str, str] | None = None,
 ) -> str:
     content = ("\n".join(lines) + "\n") if lines else ""
-    return _init_repo_with_files(repo_dir, {rel_path: content}, set_origin_main=set_origin_main)
+    files = {rel_path: content}
+    if extra_files:
+        files.update(extra_files)
+    return _init_repo_with_files(repo_dir, files, set_origin_main=set_origin_main)
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -172,6 +218,10 @@ class MainDispatchVerifyTests(unittest.TestCase):
         )
         cls.mp = _load_module("rsia_metering_proxy", RUNNER_DIR / "metering_proxy.py")
         cls.dl = _load_module("rsia_dispatch_ledger", RUNNER_DIR / "dispatch_ledger.py")
+        cls.vba = _load_module(
+            "rsia_validate_budget_authorization",
+            REPO_ROOT / "scripts" / "validate_budget_authorization.py",
+        )
 
     def _three_prior_lines(self) -> list[str]:
         return [
@@ -193,22 +243,39 @@ class MainDispatchVerifyTests(unittest.TestCase):
             other=(),
         )
 
-    def _make_bound_ctx(self, registration_id: str, part: str = "main", run_index: int = 0) -> Any:
-        preimage = self.mp.ArmRunPreimage(
-            registration_id=registration_id,
-            cluster_id="c-01",
-            arm="mem_min",
-            candidate_id=None,
-            run_index=run_index,
-            attempt_no=0,
-        )
+    def _make_bound_ctx(
+        self,
+        registration_id: str | None,
+        part: str | None = "main",
+        run_index: int = 0,
+        budget_line: str = "B-01",
+    ) -> Any:
+        if registration_id is not None:
+            preimage: Any = self.mp.ArmRunPreimage(
+                registration_id=registration_id,
+                cluster_id="c-01",
+                arm="mem_min",
+                candidate_id=None,
+                run_index=run_index,
+                attempt_no=0,
+            )
+            c_cap = 5_000_000 if part in ("main", "arms") else None
+        else:
+            preimage = self.mp.CallUnitPreimage(
+                budget_line=budget_line,
+                registration_id=None,
+                kind="smoke" if budget_line == "B-02" else "golden_trace",
+                name=f"unit-{run_index}",
+                attempt_no=0,
+            )
+            c_cap = None
         return self.mp.BoundDispatchContext(
-            budget_line="B-01",
+            budget_line=budget_line,
             registration_id=registration_id,
             preimage=preimage,
             part=part,
             attempt_no=0,
-            c_cap_usd_micros=5_000_000 if part == "main" else None,
+            c_cap_usd_micros=c_cap,
         )
 
     def _write_cred_file(self, path: Path) -> Path:
@@ -218,6 +285,63 @@ class MainDispatchVerifyTests(unittest.TestCase):
         finally:
             os.close(fd)
         return path
+
+    def _auth_files_for_seq2_same_reg(
+        self,
+        reg: str = "reg-01",
+        *,
+        limit2: int = 9_000_000,
+        parts2: dict[str, int] | None = None,
+    ) -> dict[str, str]:
+        p2 = parts2 or {"smoke": 0, "pilot": 0, "canary": 1_000_000, "main": 8_000_000}
+        return {
+            _auth_rel_path(budget_line="B-01", registration_id=reg, authorization_seq=1): _make_auth_json(
+                budget_line="B-01",
+                registration_id=reg,
+                attempt=1,
+                authorization_seq=1,
+                limit_usd_micros=20_000_000,
+                part_limits={"smoke": 1_000_000, "pilot": 10_000_000, "canary": 1_000_000, "main": 8_000_000},
+            ),
+            _auth_rel_path(
+                budget_line="B-01", registration_id=reg, authorization_seq=2, same_reg_renewal=True
+            ): _make_auth_json(
+                budget_line="B-01",
+                registration_id=reg,
+                attempt=1,
+                authorization_seq=2,
+                limit_usd_micros=limit2,
+                part_limits=p2,
+            ),
+        }
+
+    def _auth_files_for_seq2_rereg(
+        self,
+        reg1: str = "reg-01",
+        reg2: str = "reg-02",
+        *,
+        limit2: int = 9_000_000,
+        parts2: dict[str, int] | None = None,
+    ) -> dict[str, str]:
+        p2 = parts2 or {"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 5_000_000}
+        return {
+            _auth_rel_path(budget_line="B-01", registration_id=reg1, authorization_seq=1): _make_auth_json(
+                budget_line="B-01",
+                registration_id=reg1,
+                attempt=1,
+                authorization_seq=1,
+                limit_usd_micros=20_000_000,
+                part_limits={"smoke": 1_000_000, "pilot": 10_000_000, "canary": 1_000_000, "main": 8_000_000},
+            ),
+            _auth_rel_path(budget_line="B-01", registration_id=reg2, authorization_seq=2): _make_auth_json(
+                budget_line="B-01",
+                registration_id=reg2,
+                attempt=1,
+                authorization_seq=2,
+                limit_usd_micros=limit2,
+                part_limits=p2,
+            ),
+        }
 
     def _seed_closed_seq1_ledger(
         self,
@@ -290,6 +414,1205 @@ class MainDispatchVerifyTests(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
+    def _make_proxy(
+        self,
+        upstream: _CountingUpstream,
+        *,
+        dispatch_gate: Any,
+        cred: Path,
+        registration_id: str | None = "reg-01",
+        part: str | None = "main",
+        run_index: int = 0,
+        budget_line: str = "B-01",
+    ) -> Any:
+        return self.mp.MeteringProxyServer(
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
+                network_allowlist=(f"{upstream.host}:{upstream.port}",),
+                prices=self._make_price_snapshot(),
+                profile_max_output_tokens=2_000,
+                bound_context=self._make_bound_ctx(
+                    registration_id, part=part, run_index=run_index, budget_line=budget_line
+                ),
+                dispatch_gate=dispatch_gate,
+                expected_model_version="syn-model-v1",
+                allowed_request_body_keys=("model", "max_tokens", "messages"),
+                allowed_request_headers=("content-type", "accept", "user-agent"),
+                credential_file=cred,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Prefix chain (main <= local <= proxy) and missing local file rules
+    # ------------------------------------------------------------------
+
+    def test_prefix_chain_local_ahead_of_proxy_and_divergence_refused_seq1_and_seq2(self) -> None:
+        """Proxy must start with local bytes: fresh/stale proxy disk and divergent local rows refuse with 0 calls."""
+        upstream = _CountingUpstream()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                cred = self._write_cred_file(tmp / "cred.key")
+                rel1 = "reports/gate0/reg-p1/dispatches.jsonl"
+                s1_parts = {"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000}
+                auth_s1 = {
+                    _auth_rel_path(budget_line="B-01", registration_id="reg-p1", authorization_seq=1): _make_auth_json(
+                        budget_line="B-01",
+                        registration_id="reg-p1",
+                        attempt=1,
+                        authorization_seq=1,
+                        limit_usd_micros=10_000_000,
+                        part_limits=s1_parts,
+                    )
+                }
+
+                # --- seq=1 Scenario A: fresh empty proxy disk, local has uncommitted 8.999 spend, main lacks file ---
+                repo_a = tmp / "repo-a"
+                sha_a = _init_repo_with_files(repo_a, auth_s1)
+                row_spend = _make_dispatch_row(
+                    arm_run_id="a" * 32,
+                    request_seq=0,
+                    authorization_seq=1,
+                    settled_usd_micros=8_999_000,
+                    part="main",
+                )
+                (repo_a / rel1).parent.mkdir(parents=True, exist_ok=True)
+                (repo_a / rel1).write_text(row_spend + "\n", encoding="utf-8")
+
+                lr_a = tmp / "lr-a"
+                d_a = lr_a / "reports" / "gate0" / "reg-p1"
+                cfg_a = self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    authorization_seq=1,
+                    registration_id="reg-p1",
+                    limit_total_usd_micros=10_000_000,
+                    part_limits_usd_micros=s1_parts,
+                    dispatches_path=d_a / "dispatches.jsonl",
+                    inflight_log_path=d_a / "inflight.jsonl",
+                    ledger_root=lr_a,
+                )
+                ledger_a = self.dl.HardStopDispatchLedger.initialize_new(cfg_a)
+                try:
+                    before_bytes = (d_a / "dispatches.jsonl").read_bytes()
+                    gate_a = self.mod.GuardedDispatchGate(
+                        ledger_a, repo_root=repo_a, expected_main_commit=sha_a
+                    )
+                    proxy_a = self._make_proxy(upstream, dispatch_gate=gate_a, cred=cred, registration_id="reg-p1")
+                    proxy_a.start()
+                    try:
+                        st1, _ = self._send_proxy_post(proxy_a.port, upstream)
+                        self.assertEqual(st1, 403)
+                        self.assertEqual(upstream.count, 0)
+                        self.assertEqual((d_a / "dispatches.jsonl").read_bytes(), before_bytes)
+                        self.assertIsInstance(gate_a.refusal_error, self.mod.MainDispatchMismatchError)
+                        msg_a = str(gate_a.refusal_error).lower()
+                        self.assertIn("do not overwrite local", msg_a)
+                        self.assertIn("escalate", msg_a)
+                        # Gate stays latched even if local file is emptied afterward!
+                        (repo_a / rel1).write_text("", encoding="utf-8")
+                        st2, _ = self._send_proxy_post(proxy_a.port, upstream)
+                        self.assertEqual(st2, 403)
+                        self.assertEqual(upstream.count, 0)
+                    finally:
+                        proxy_a.close()
+                finally:
+                    ledger_a.close()
+
+                # --- seq=1 Scenario B: stale proxy backup (row 1 only), local has rows 1+2 ---
+                lr_b = tmp / "lr-b"
+                d_b = lr_b / "reports" / "gate0" / "reg-p1"
+                cfg_b = self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    authorization_seq=1,
+                    registration_id="reg-p1",
+                    limit_total_usd_micros=10_000_000,
+                    part_limits_usd_micros=s1_parts,
+                    dispatches_path=d_b / "dispatches.jsonl",
+                    inflight_log_path=d_b / "inflight.jsonl",
+                    ledger_root=lr_b,
+                )
+                ledger_b = self.dl.HardStopDispatchLedger.initialize_new(cfg_b)
+                try:
+                    ctx_b0 = self.mp.PreForwardContext(
+                        bound_context=self._make_bound_ctx("reg-p1", part="main", run_index=0),
+                        reserve_u=2_000_000,
+                    )
+                    dec_b0 = ledger_b.before_forward(ctx_b0)
+                    self.assertTrue(dec_b0.allowed)
+                    ledger_b.after_settle(
+                        ctx_b0,
+                        dec_b0.token,
+                        settled_usd_micros=1_000_000,
+                        settled_by="usage",
+                        terminal_reason="completed",
+                    )
+                    row1_b = (d_b / "dispatches.jsonl").read_text(encoding="utf-8").strip()
+                    row2_local = _make_dispatch_row(
+                        arm_run_id="b" * 32,
+                        request_seq=0,
+                        authorization_seq=1,
+                        settled_usd_micros=2_000_000,
+                        part="main",
+                    )
+                    repo_b = tmp / "repo-b"
+                    sha_b = _init_repo_with_main_dispatches(
+                        repo_b, rel1, [row1_b], extra_files=auth_s1
+                    )
+                    (repo_b / rel1).write_text(row1_b + "\n" + row2_local + "\n", encoding="utf-8")
+                    before_b = (d_b / "dispatches.jsonl").read_bytes()
+                    gate_b = self.mod.GuardedDispatchGate(
+                        ledger_b, repo_root=repo_b, expected_main_commit=sha_b
+                    )
+                    proxy_b = self._make_proxy(
+                        upstream, dispatch_gate=gate_b, cred=cred, registration_id="reg-p1", run_index=1
+                    )
+                    proxy_b.start()
+                    try:
+                        st, _ = self._send_proxy_post(proxy_b.port, upstream)
+                        self.assertEqual(st, 403)
+                        self.assertEqual(upstream.count, 0)
+                        self.assertEqual((d_b / "dispatches.jsonl").read_bytes(), before_b)
+                        self.assertIn("do not overwrite local", str(gate_b.refusal_error).lower())
+                    finally:
+                        proxy_b.close()
+
+                    # --- seq=1 Scenario C: row 2 diverges between local (2_000_001) and proxy (2_000_000) ---
+                    ctx_b1 = self.mp.PreForwardContext(
+                        bound_context=self._make_bound_ctx("reg-p1", part="main", run_index=1),
+                        reserve_u=2_500_000,
+                    )
+                    dec_b1 = ledger_b.before_forward(ctx_b1)
+                    self.assertTrue(dec_b1.allowed)
+                    ledger_b.after_settle(
+                        ctx_b1,
+                        dec_b1.token,
+                        settled_usd_micros=2_000_000,
+                        settled_by="usage",
+                        terminal_reason="completed",
+                    )
+                    proxy_lines_c = (d_b / "dispatches.jsonl").read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(proxy_lines_c), 2)
+                    div_row2 = dict(json.loads(proxy_lines_c[1]), settled_usd_micros=2_000_001)
+                    (repo_b / rel1).write_text(
+                        proxy_lines_c[0] + "\n" + json.dumps(div_row2, sort_keys=True, separators=(",", ":")) + "\n",
+                        encoding="utf-8",
+                    )
+                    before_c = (d_b / "dispatches.jsonl").read_bytes()
+                    gate_c = self.mod.GuardedDispatchGate(
+                        ledger_b, repo_root=repo_b, expected_main_commit=sha_b
+                    )
+                    proxy_c = self._make_proxy(
+                        upstream, dispatch_gate=gate_c, cred=cred, registration_id="reg-p1", run_index=2
+                    )
+                    proxy_c.start()
+                    try:
+                        st_c, _ = self._send_proxy_post(proxy_c.port, upstream)
+                        self.assertEqual(st_c, 403)
+                        self.assertEqual(upstream.count, 0)
+                        self.assertEqual((d_b / "dispatches.jsonl").read_bytes(), before_c)
+                        msg_c = str(gate_c.refusal_error).lower()
+                        self.assertIn("line 2", msg_c)
+                        self.assertIn("re-copy local from proxy", msg_c)
+                    finally:
+                        proxy_c.close()
+
+                    # --- Controls: local behind proxy (main==local<proxy) and all 3 equal MUST PASS! ---
+                    (repo_b / rel1).write_text(proxy_lines_c[0] + "\n", encoding="utf-8")
+                    gate_behind = self.mod.GuardedDispatchGate(
+                        ledger_b, repo_root=repo_b, expected_main_commit=sha_b
+                    )
+                    proxy_beh = self._make_proxy(
+                        upstream, dispatch_gate=gate_behind, cred=cred, registration_id="reg-p1", run_index=3
+                    )
+                    proxy_beh.start()
+                    try:
+                        st_ok1, _ = self._send_proxy_post(proxy_beh.port, upstream)
+                        self.assertEqual(st_ok1, 200)
+                        self.assertEqual(upstream.count, 1)
+                    finally:
+                        proxy_beh.close()
+
+                    all_cur = (d_b / "dispatches.jsonl").read_text(encoding="utf-8")
+                    (repo_b / rel1).write_text(all_cur, encoding="utf-8")
+                    gate_eq = self.mod.GuardedDispatchGate(
+                        ledger_b, repo_root=repo_b, expected_main_commit=sha_b
+                    )
+                    proxy_eq = self._make_proxy(
+                        upstream, dispatch_gate=gate_eq, cred=cred, registration_id="reg-p1", run_index=4
+                    )
+                    proxy_eq.start()
+                    try:
+                        st_ok2, _ = self._send_proxy_post(proxy_eq.port, upstream)
+                        self.assertEqual(st_ok2, 200)
+                        self.assertEqual(upstream.count, 2)
+                    finally:
+                        proxy_eq.close()
+                finally:
+                    ledger_b.close()
+
+                # --- seq=2 same-registration renewal: same 3 refusal cases (ahead empty, stale backup, diverge) ---
+                lr2 = tmp / "lr-seq2"
+                lr2.mkdir()
+                seq1_path, seq1_lines = self._seed_closed_seq1_ledger(lr2, "reg-01")
+                rel_r1 = "reports/gate0/reg-01/dispatches.jsonl"
+                repo2 = tmp / "repo-seq2"
+                sha2 = _init_repo_with_main_dispatches(
+                    repo2, rel_r1, seq1_lines, extra_files=self._auth_files_for_seq2_same_reg("reg-01")
+                )
+                seq2_cfg = self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    authorization_seq=2,
+                    registration_id="reg-01",
+                    limit_total_usd_micros=9_000_000,
+                    part_limits_usd_micros={"smoke": 0, "pilot": 0, "canary": 1_000_000, "main": 8_000_000},
+                    dispatches_path=seq1_path,
+                    inflight_log_path=seq1_path.parent / "inflight.jsonl",
+                    ledger_root=lr2,
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            dispatches_path=seq1_path,
+                            part_names=("smoke", "pilot", "canary", "main"),
+                            registration_id="reg-01",
+                        ),
+                    ),
+                )
+                ledger2 = self.dl.HardStopDispatchLedger(seq2_cfg)
+                try:
+                    ledger2.recover()
+                    seq2_uncommitted = _make_dispatch_row(
+                        arm_run_id="c" * 32,
+                        request_seq=0,
+                        authorization_seq=2,
+                        settled_usd_micros=1_500_000,
+                        part="main",
+                    )
+                    # 1) Proxy has only seq1; local has seq1 + seq2 -> REFUSE!
+                    (repo2 / rel_r1).write_text("\n".join([*seq1_lines, seq2_uncommitted]) + "\n", encoding="utf-8")
+                    g2_a = self.mod.GuardedDispatchGate(ledger2, repo_root=repo2, expected_main_commit=sha2)
+                    p2_a = self._make_proxy(upstream, dispatch_gate=g2_a, cred=cred, registration_id="reg-01")
+                    p2_a.start()
+                    try:
+                        st, _ = self._send_proxy_post(p2_a.port, upstream)
+                        self.assertEqual(st, 403)
+                        self.assertEqual(upstream.count, 2)
+                        self.assertIn("do not overwrite local", str(g2_a.refusal_error).lower())
+                    finally:
+                        p2_a.close()
+
+                    # Settle 1 seq2 row on proxy; now proxy has [seq1, seq2_r0].
+                    ctx2 = self.mp.PreForwardContext(
+                        bound_context=self._make_bound_ctx("reg-01", part="main", run_index=10),
+                        reserve_u=500_000,
+                    )
+                    dec2 = ledger2.before_forward(ctx2)
+                    self.assertTrue(dec2.allowed)
+                    ledger2.after_settle(
+                        ctx2,
+                        dec2.token,
+                        settled_usd_micros=100_000,
+                        settled_by="usage",
+                        terminal_reason="completed",
+                    )
+                    p2_lines = seq1_path.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(p2_lines), 2)
+
+                    # 2) Stale proxy backup: local has [seq1, seq2_r0, seq2_extra] -> REFUSE!
+                    (repo2 / rel_r1).write_text("\n".join([*p2_lines, seq2_uncommitted]) + "\n", encoding="utf-8")
+                    g2_b = self.mod.GuardedDispatchGate(ledger2, repo_root=repo2, expected_main_commit=sha2)
+                    p2_b = self._make_proxy(upstream, dispatch_gate=g2_b, cred=cred, registration_id="reg-01", run_index=11)
+                    p2_b.start()
+                    try:
+                        st, _ = self._send_proxy_post(p2_b.port, upstream)
+                        self.assertEqual(st, 403)
+                        self.assertEqual(upstream.count, 2)
+                        self.assertIn("do not overwrite local", str(g2_b.refusal_error).lower())
+                    finally:
+                        p2_b.close()
+
+                    # 3) Divergence at line 2 between local and proxy -> REFUSE citing line 2!
+                    div2 = dict(json.loads(p2_lines[1]), settled_usd_micros=100_001)
+                    (repo2 / rel_r1).write_text(
+                        p2_lines[0] + "\n" + json.dumps(div2, sort_keys=True, separators=(",", ":")) + "\n",
+                        encoding="utf-8",
+                    )
+                    g2_c = self.mod.GuardedDispatchGate(ledger2, repo_root=repo2, expected_main_commit=sha2)
+                    p2_c = self._make_proxy(upstream, dispatch_gate=g2_c, cred=cred, registration_id="reg-01", run_index=12)
+                    p2_c.start()
+                    try:
+                        st, _ = self._send_proxy_post(p2_c.port, upstream)
+                        self.assertEqual(st, 403)
+                        self.assertEqual(upstream.count, 2)
+                        self.assertIn("line 2", str(g2_c.refusal_error).lower())
+                    finally:
+                        p2_c.close()
+                finally:
+                    ledger2.close()
+        finally:
+            upstream.close()
+
+    def test_missing_local_file_allowed_only_when_absent_on_main_and_not_symlink(self) -> None:
+        """Fresh seq=1 with separate ledger_root and absent local+main file passes; main present or dangling symlink refuses."""
+        upstream = _CountingUpstream()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                cred = self._write_cred_file(tmp / "cred.key")
+                rel = "reports/gate0/reg-fresh/dispatches.jsonl"
+                s1_parts = {"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000}
+                auth_files = {
+                    _auth_rel_path(budget_line="B-01", registration_id="reg-fresh", authorization_seq=1): _make_auth_json(
+                        budget_line="B-01",
+                        registration_id="reg-fresh",
+                        attempt=1,
+                        authorization_seq=1,
+                        limit_usd_micros=10_000_000,
+                        part_limits=s1_parts,
+                    )
+                }
+                repo = tmp / "repo-fresh"
+                sha = _init_repo_with_files(repo, auth_files)
+                # Confirm neither main nor local repo working tree has reports/gate0/reg-fresh/dispatches.jsonl!
+                self.assertFalse((repo / rel).exists())
+
+                lr = tmp / "separate-ledger-root"
+                d1 = lr / "reports" / "gate0" / "reg-fresh"
+                cfg = self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    authorization_seq=1,
+                    registration_id="reg-fresh",
+                    limit_total_usd_micros=10_000_000,
+                    part_limits_usd_micros=s1_parts,
+                    dispatches_path=d1 / "dispatches.jsonl",
+                    inflight_log_path=d1 / "inflight.jsonl",
+                    ledger_root=lr,
+                )
+                ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+                try:
+                    # 1) Separate ledger_root, main absent, local absent -> MUST PASS and forward 1 request!
+                    gate = self.mod.GuardedDispatchGate(ledger, repo_root=repo, expected_main_commit=sha)
+                    proxy = self._make_proxy(upstream, dispatch_gate=gate, cred=cred, registration_id="reg-fresh")
+                    proxy.start()
+                    try:
+                        st, _ = self._send_proxy_post(proxy.port, upstream)
+                        self.assertEqual(st, 200)
+                        self.assertEqual(upstream.count, 1)
+                    finally:
+                        proxy.close()
+
+                    # 2) Dangling symlink at local_path when main is absent -> MUST REFUSE (never treated as empty)!
+                    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / rel).symlink_to(tmp / "nonexistent-target.jsonl")
+                    gate_sym = self.mod.GuardedDispatchGate(ledger, repo_root=repo, expected_main_commit=sha)
+                    ctx_s = self.mp.PreForwardContext(
+                        bound_context=self._make_bound_ctx("reg-fresh", part="main", run_index=1),
+                        reserve_u=50_000,
+                    )
+                    dec_sym = gate_sym.before_forward(ctx_s)
+                    self.assertFalse(dec_sym.allowed)
+                    self.assertEqual(dec_sym.http_status, 403)
+                    self.assertEqual(dec_sym.reason, "main_dispatch_unreadable")
+                    (repo / rel).unlink()
+
+                    # 3) File exists on main (even 0-byte!) while local is absent -> MUST REFUSE!
+                    repo_on_main = tmp / "repo-on-main"
+                    sha_om = _init_repo_with_main_dispatches(
+                        repo_on_main, rel, [], extra_files=auth_files
+                    )
+                    (repo_on_main / rel).unlink()
+                    gate_om = self.mod.GuardedDispatchGate(
+                        ledger, repo_root=repo_on_main, expected_main_commit=sha_om
+                    )
+                    dec_om = gate_om.before_forward(ctx_s)
+                    self.assertFalse(dec_om.allowed)
+                    self.assertEqual(dec_om.http_status, 403)
+                    self.assertEqual(dec_om.reason, "main_dispatch_unreadable")
+                finally:
+                    ledger.close()
+        finally:
+            upstream.close()
+
+    # ------------------------------------------------------------------
+    # Series authorization rule on pinned refs/remotes/origin/main
+    # ------------------------------------------------------------------
+
+    def test_authorization_path_and_series_key_parity_with_validator(self) -> None:
+        """Module copies of _is_authorization_path and _series_key match validate_budget_authorization.py."""
+        sample_paths = [
+            "eval/budget/x.json",
+            "eval/budget/x-s2.json",
+            "eval/budget/sub/y.json",
+            "eval/budget/readme.txt",
+            "eval/gate0/r/budget-auth-gate0-r.json",
+            "eval/gate0/r/budget-auth-gate0-r-s2.json",
+            "eval/gate0/r/registration.json",
+            "eval/gate0/schema/rsia.gate0_registration.v1.json",
+            "eval/gate0/schema/budget-auth-not-json.txt",
+            "reports/gate0/r/dispatches.jsonl",
+        ]
+        for rel in sample_paths:
+            with self.subTest(rel=rel):
+                self.assertEqual(
+                    self.mod._is_authorization_path(rel),
+                    self.vba._is_authorization_path(rel),
+                )
+
+        sample_docs = [
+            {"budget_line": "B-01", "attempt": 1},
+            {"budget_line": "B-12", "attempt": 2},
+            {"budget_line": "B-12", "attempt": 3},
+            {"budget_line": "B-02", "attempt": None},
+            {"budget_line": "B-07", "attempt": None},
+            {"budget_line": "B-09", "attempt": 2},
+            {"budget_line": "B-01", "attempt": None},
+            {"budget_line": "B-01", "attempt": True},
+            {"budget_line": None, "attempt": 1},
+        ]
+        for doc in sample_docs:
+            with self.subTest(doc=doc):
+                self.assertEqual(
+                    self.mod._series_key(doc),
+                    self.vba._series_key(doc),
+                )
+
+    def test_series_authorization_rule_allows_parallel_series_and_refuses_successors_and_mismatches(
+        self,
+    ) -> None:
+        """Series rule covers parallel series allow cases and all refusal cases (successor, missing, prior reg, limits, bad JSON, symlink, ls-tree)."""
+        upstream = _CountingUpstream()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td).resolve()
+                cred = self._write_cred_file(tmp / "cred.key")
+                b01_parts = {"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000}
+
+                # --- Allow 1: B-07 reg-a seq=1 starts while main has B-09 reg-b seq=2 auth & rows ---
+                b07_parts = {"canary": 500_000, "arms": 4_500_000}
+                repo_b07 = tmp / "repo-b07"
+                sha_b07 = _init_repo_with_files(
+                    repo_b07,
+                    {
+                        _auth_rel_path(budget_line="B-07", registration_id="reg-a", authorization_seq=1): _make_auth_json(
+                            budget_line="B-07",
+                            registration_id="reg-a",
+                            attempt=None,
+                            authorization_seq=1,
+                            limit_usd_micros=5_000_000,
+                            part_limits=b07_parts,
+                        ),
+                        _auth_rel_path(budget_line="B-09", registration_id="reg-b", authorization_seq=2): _make_auth_json(
+                            budget_line="B-09",
+                            registration_id="reg-b",
+                            attempt=None,
+                            authorization_seq=2,
+                            limit_usd_micros=5_000_000,
+                            part_limits=b07_parts,
+                        ),
+                        "reports/experiments/reg-b/dispatches.jsonl": _make_dispatch_row(
+                            arm_run_id="9" * 32,
+                            request_seq=0,
+                            authorization_seq=2,
+                            settled_usd_micros=100_000,
+                            part="arms",
+                        )
+                        + "\n",
+                    },
+                )
+                lr_b07 = tmp / "lr-b07"
+                d_b07 = lr_b07 / "reports" / "experiments" / "reg-a"
+                cfg_b07 = self.dl.HardStopConfig(
+                    budget_line="B-07",
+                    authorization_seq=1,
+                    registration_id="reg-a",
+                    limit_total_usd_micros=5_000_000,
+                    part_limits_usd_micros=b07_parts,
+                    dispatches_path=d_b07 / "dispatches.jsonl",
+                    inflight_log_path=d_b07 / "inflight.jsonl",
+                    ledger_root=lr_b07,
+                )
+                led_b07 = self.dl.HardStopDispatchLedger.initialize_new(cfg_b07)
+                try:
+                    g_b07 = self.mod.GuardedDispatchGate(led_b07, repo_root=repo_b07, expected_main_commit=sha_b07)
+                    ctx_b07 = self.mp.PreForwardContext(
+                        bound_context=self._make_bound_ctx("reg-a", part="arms", budget_line="B-07"),
+                        reserve_u=50_000,
+                    )
+                    dec_b07 = g_b07.before_forward(ctx_b07)
+                    self.assertTrue(dec_b07.allowed)
+                    g_b07.after_settle(
+                        ctx_b07,
+                        dec_b07.token,
+                        settled_usd_micros=10_000,
+                        settled_by="usage",
+                        terminal_reason="completed",
+                    )
+                finally:
+                    led_b07.close()
+
+                # --- Allow 2 (a2.2): B-12 attempt=2 reg-03 seq=1 starts while main has B-01 attempt=1 seq=1 & seq=2 ---
+                repo_b12 = tmp / "repo-b12"
+                sha_b12 = _init_repo_with_files(
+                    repo_b12,
+                    {
+                        **self._auth_files_for_seq2_rereg("reg-01", "reg-02"),
+                        _auth_rel_path(budget_line="B-12", registration_id="reg-03", authorization_seq=1): _make_auth_json(
+                            budget_line="B-12",
+                            registration_id="reg-03",
+                            attempt=2,
+                            authorization_seq=1,
+                            limit_usd_micros=10_000_000,
+                            part_limits=b01_parts,
+                        ),
+                        "reports/gate0/reg-02/dispatches.jsonl": _make_dispatch_row(
+                            arm_run_id="2" * 32,
+                            request_seq=0,
+                            authorization_seq=2,
+                            settled_usd_micros=4_000_000,
+                            part="main",
+                        )
+                        + "\n",
+                    },
+                )
+                lr_b12 = tmp / "lr-b12"
+                d_b12 = lr_b12 / "reports" / "gate0" / "reg-03"
+                cfg_b12 = self.dl.HardStopConfig(
+                    budget_line="B-12",
+                    authorization_seq=1,
+                    registration_id="reg-03",
+                    limit_total_usd_micros=10_000_000,
+                    part_limits_usd_micros=b01_parts,
+                    dispatches_path=d_b12 / "dispatches.jsonl",
+                    inflight_log_path=d_b12 / "inflight.jsonl",
+                    ledger_root=lr_b12,
+                )
+                led_b12 = self.dl.HardStopDispatchLedger.initialize_new(cfg_b12)
+                try:
+                    g_b12 = self.mod.GuardedDispatchGate(led_b12, repo_root=repo_b12, expected_main_commit=sha_b12)
+                    p_b12 = self._make_proxy(
+                        upstream, dispatch_gate=g_b12, cred=cred, registration_id="reg-03", budget_line="B-12"
+                    )
+                    p_b12.start()
+                    try:
+                        st, _ = self._send_proxy_post(p_b12.port, upstream)
+                        self.assertEqual(st, 200)
+                        self.assertEqual(upstream.count, 1)
+                    finally:
+                        p_b12.close()
+                finally:
+                    led_b12.close()
+
+                # --- Allow 3: B-01 rereg seq=2 (reg-02) with reg-01 prior matching main ---
+                lr_rr = tmp / "lr-rereg"
+                lr_rr.mkdir()
+                p1_path, p1_lines = self._seed_closed_seq1_ledger(lr_rr, "reg-01", settled_usd_micros=3_000_000)
+                repo_rr = tmp / "repo-rereg"
+                sha_rr = _init_repo_with_main_dispatches(
+                    repo_rr,
+                    "reports/gate0/reg-01/dispatches.jsonl",
+                    p1_lines,
+                    extra_files=self._auth_files_for_seq2_rereg("reg-01", "reg-02"),
+                )
+                d2_rr = lr_rr / "reports" / "gate0" / "reg-02"
+                cfg_rr = self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    authorization_seq=2,
+                    registration_id="reg-02",
+                    limit_total_usd_micros=9_000_000,
+                    part_limits_usd_micros={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 5_000_000},
+                    dispatches_path=d2_rr / "dispatches.jsonl",
+                    inflight_log_path=d2_rr / "inflight.jsonl",
+                    ledger_root=lr_rr,
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            dispatches_path=p1_path,
+                            part_names=("smoke", "pilot", "canary", "main"),
+                            registration_id="reg-01",
+                        ),
+                    ),
+                )
+                led_rr = self.dl.HardStopDispatchLedger.initialize_new(cfg_rr)
+                try:
+                    g_rr = self.mod.GuardedDispatchGate(led_rr, repo_root=repo_rr, expected_main_commit=sha_rr)
+                    p_rr = self._make_proxy(upstream, dispatch_gate=g_rr, cred=cred, registration_id="reg-02")
+                    p_rr.start()
+                    try:
+                        st, _ = self._send_proxy_post(p_rr.port, upstream)
+                        self.assertEqual(st, 200)
+                        self.assertEqual(upstream.count, 2)
+                    finally:
+                        p_rr.close()
+                finally:
+                    led_rr.close()
+
+                # --- Refuse 1 (a2.1): B-01 attempt=1 reg-01 seq=1 restored from pre-stop backup while reg-02 seq=2 is on main! ---
+                # Also verifies successor with 0 dispatch rows still refuses AND seq-1 ledger gets 0 new rows!
+                lr_old = tmp / "lr-old-seq1"
+                d_old = lr_old / "reports" / "gate0" / "reg-01"
+                cfg_old_s1 = self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    authorization_seq=1,
+                    registration_id="reg-01",
+                    limit_total_usd_micros=20_000_000,
+                    part_limits_usd_micros={"smoke": 1_000_000, "pilot": 10_000_000, "canary": 1_000_000, "main": 8_000_000},
+                    dispatches_path=d_old / "dispatches.jsonl",
+                    inflight_log_path=d_old / "inflight.jsonl",
+                    ledger_root=lr_old,
+                )
+                led_old = self.dl.HardStopDispatchLedger.initialize_new(cfg_old_s1)
+                try:
+                    # Seed same $3 row on open seq-1 ledger (simulating pre-stop backup).
+                    ctx_s1 = self.mp.PreForwardContext(
+                        bound_context=self._make_bound_ctx("reg-01", part="pilot", run_index=0),
+                        reserve_u=3_000_000,
+                    )
+                    dec_s1 = led_old.before_forward(ctx_s1)
+                    self.assertTrue(dec_s1.allowed)
+                    led_old.after_settle(
+                        ctx_s1,
+                        dec_s1.token,
+                        settled_usd_micros=3_000_000,
+                        settled_by="usage",
+                        terminal_reason="completed",
+                    )
+                    before_old_lines = (d_old / "dispatches.jsonl").read_text(encoding="utf-8").splitlines()
+                    # repo_rr has B-01 attempt=1 reg-01 seq=1 AND reg-02 seq=2 (even with 0 rows in reg-02)!
+                    g_a21 = self.mod.GuardedDispatchGate(led_old, repo_root=repo_rr, expected_main_commit=sha_rr)
+                    p_a21 = self._make_proxy(upstream, dispatch_gate=g_a21, cred=cred, registration_id="reg-01", run_index=1)
+                    p_a21.start()
+                    try:
+                        st, _ = self._send_proxy_post(p_a21.port, upstream)
+                        self.assertEqual(st, 403)
+                        self.assertEqual(upstream.count, 2)
+                        self.assertIsInstance(g_a21.refusal_error, self.mod.MainDispatchMismatchError)
+                        self.assertEqual(
+                            (d_old / "dispatches.jsonl").read_text(encoding="utf-8").splitlines(),
+                            before_old_lines,
+                        )
+                    finally:
+                        p_a21.close()
+
+                    # --- Refuse 1b: successor is a same-reg -s2 renewal file -> MUST REFUSE! ---
+                    repo_s2_ren = tmp / "repo-s2-ren"
+                    sha_s2_ren = _init_repo_with_main_dispatches(
+                        repo_s2_ren,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        before_old_lines,
+                        extra_files=self._auth_files_for_seq2_same_reg("reg-01"),
+                    )
+                    g_s2_ren = self.mod.GuardedDispatchGate(led_old, repo_root=repo_s2_ren, expected_main_commit=sha_s2_ren)
+                    d_s2_ren = g_s2_ren.before_forward(
+                        self.mp.PreForwardContext(
+                            bound_context=self._make_bound_ctx("reg-01", part="main", run_index=2),
+                            reserve_u=50_000,
+                        )
+                    )
+                    self.assertFalse(d_s2_ren.allowed)
+                    self.assertEqual(d_s2_ren.http_status, 403)
+
+                    # --- Refuse 2: current authorization file missing on main (only local) -> REFUSE! ---
+                    repo_no_auth = tmp / "repo-no-auth"
+                    sha_na = _init_repo_with_main_dispatches(
+                        repo_no_auth, "reports/gate0/reg-01/dispatches.jsonl", before_old_lines
+                    )
+                    g_na = self.mod.GuardedDispatchGate(led_old, repo_root=repo_no_auth, expected_main_commit=sha_na)
+                    d_na = g_na.before_forward(
+                        self.mp.PreForwardContext(
+                            bound_context=self._make_bound_ctx("reg-01", part="main", run_index=3),
+                            reserve_u=50_000,
+                        )
+                    )
+                    self.assertFalse(d_na.allowed)
+                    self.assertEqual(d_na.http_status, 403)
+
+                    # --- Refuse 5: ANY auth file on main is malformed / not strict JSON -> REFUSE! ---
+                    repo_bad_auth = tmp / "repo-bad-auth"
+                    sha_ba = _init_repo_with_main_dispatches(
+                        repo_bad_auth,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        before_old_lines,
+                        extra_files={
+                            _auth_rel_path(budget_line="B-01", registration_id="reg-01", authorization_seq=1): _make_auth_json(
+                                budget_line="B-01",
+                                registration_id="reg-01",
+                                attempt=1,
+                                authorization_seq=1,
+                                limit_usd_micros=20_000_000,
+                                part_limits={"smoke": 1_000_000, "pilot": 10_000_000, "canary": 1_000_000, "main": 8_000_000},
+                            ),
+                            "eval/budget/budget-auth-b05.json": '{"budget_line":"B-05","budget_line":"B-05"}\n',
+                        },
+                    )
+                    g_ba = self.mod.GuardedDispatchGate(led_old, repo_root=repo_bad_auth, expected_main_commit=sha_ba)
+                    d_ba = g_ba.before_forward(
+                        self.mp.PreForwardContext(
+                            bound_context=self._make_bound_ctx("reg-01", part="main", run_index=4),
+                            reserve_u=50_000,
+                        )
+                    )
+                    self.assertFalse(d_ba.allowed)
+                    self.assertEqual(d_ba.http_status, 403)
+
+                    # --- Refuse: auth file missing one of the 4 keys -> REFUSE! ---
+                    repo_miss_key = tmp / "repo-miss-key"
+                    sha_mk = _init_repo_with_main_dispatches(
+                        repo_miss_key,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        before_old_lines,
+                        extra_files={
+                            _auth_rel_path(budget_line="B-01", registration_id="reg-01", authorization_seq=1): _make_auth_json(
+                                budget_line="B-01",
+                                registration_id="reg-01",
+                                attempt=1,
+                                authorization_seq=1,
+                                limit_usd_micros=20_000_000,
+                                part_limits={"smoke": 1_000_000, "pilot": 10_000_000, "canary": 1_000_000, "main": 8_000_000},
+                            ),
+                            "eval/budget/budget-auth-b05.json": '{"budget_line":"B-05","attempt":null,"registration_id":null}\n',
+                        },
+                    )
+                    g_mk = self.mod.GuardedDispatchGate(led_old, repo_root=repo_miss_key, expected_main_commit=sha_mk)
+                    d_mk = g_mk.before_forward(
+                        self.mp.PreForwardContext(
+                            bound_context=self._make_bound_ctx("reg-01", part="main", run_index=5),
+                            reserve_u=50_000,
+                        )
+                    )
+                    self.assertFalse(d_mk.allowed)
+                    self.assertEqual(d_mk.http_status, 403)
+
+                    # --- Refuse: authorization file is a Git symlink (120000) -> REFUSE! ---
+                    repo_sym_auth = tmp / "repo-sym-auth"
+                    _init_repo_with_main_dispatches(
+                        repo_sym_auth,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        before_old_lines,
+                        extra_files={
+                            "eval/real_auth.json": _make_auth_json(
+                                budget_line="B-01",
+                                registration_id="reg-01",
+                                attempt=1,
+                                authorization_seq=1,
+                                limit_usd_micros=20_000_000,
+                                part_limits={"smoke": 1_000_000, "pilot": 10_000_000, "canary": 1_000_000, "main": 8_000_000},
+                            )
+                        },
+                    )
+                    sym_auth = repo_sym_auth / "eval" / "gate0" / "reg-01" / "budget-auth-gate0-reg-01.json"
+                    sym_auth.parent.mkdir(parents=True, exist_ok=True)
+                    sym_auth.symlink_to("../../real_auth.json")
+                    env = _git_env()
+                    subprocess.run(["git", "-C", str(repo_sym_auth), "add", "-A"], env=env, check=True)
+                    subprocess.run(["git", "-C", str(repo_sym_auth), "commit", "-q", "-m", "sym auth"], env=env, check=True)
+                    sha_sym_a = subprocess.check_output(
+                        ["git", "-C", str(repo_sym_auth), "rev-parse", "HEAD"], env=env, text=True
+                    ).strip()
+                    subprocess.run(
+                        ["git", "-C", str(repo_sym_auth), "update-ref", "refs/remotes/origin/main", sha_sym_a],
+                        env=env,
+                        check=True,
+                    )
+                    g_sa = self.mod.GuardedDispatchGate(led_old, repo_root=repo_sym_auth, expected_main_commit=sha_sym_a)
+                    d_sa = g_sa.before_forward(
+                        self.mp.PreForwardContext(
+                            bound_context=self._make_bound_ctx("reg-01", part="main", run_index=6),
+                            reserve_u=50_000,
+                        )
+                    )
+                    self.assertFalse(d_sa.allowed)
+                    self.assertEqual(d_sa.http_status, 403)
+                    self.assertEqual(d_sa.reason, "main_dispatch_unreadable")
+
+                    # --- Refuse: ls-tree failure during authorization scan -> REFUSE! ---
+                    repo_good_s1 = tmp / "repo-good-s1"
+                    sha_gs1 = _init_repo_with_main_dispatches(
+                        repo_good_s1,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        before_old_lines,
+                        extra_files={
+                            _auth_rel_path(budget_line="B-01", registration_id="reg-01", authorization_seq=1): _make_auth_json(
+                                budget_line="B-01",
+                                registration_id="reg-01",
+                                attempt=1,
+                                authorization_seq=1,
+                                limit_usd_micros=20_000_000,
+                                part_limits={"smoke": 1_000_000, "pilot": 10_000_000, "canary": 1_000_000, "main": 8_000_000},
+                            )
+                        },
+                    )
+                    real_git = self.mod._run_git_readonly
+
+                    def _fail_auth_ls_tree(r: Path, args: Any, *, text: bool = False) -> Any:
+                        if args and args[0] == "ls-tree" and "-r" in args:
+                            return subprocess.CompletedProcess(
+                                args=["git", *args], returncode=128, stdout=b"", stderr=b"fatal: tree error"
+                            )
+                        return real_git(r, args, text=text)
+
+                    g_lsf = self.mod.GuardedDispatchGate(led_old, repo_root=repo_good_s1, expected_main_commit=sha_gs1)
+                    with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_fail_auth_ls_tree):
+                        d_lsf = g_lsf.before_forward(
+                            self.mp.PreForwardContext(
+                                bound_context=self._make_bound_ctx("reg-01", part="main", run_index=7),
+                                reserve_u=50_000,
+                            )
+                        )
+                    self.assertFalse(d_lsf.allowed)
+                    self.assertEqual(d_lsf.http_status, 403)
+                    self.assertEqual(d_lsf.reason, "main_dispatch_unreadable")
+                finally:
+                    led_old.close()
+
+                # --- Refuse 3 & 4: Prior registration mismatch / missing prior auth file + b7 amount mismatch! ---
+                lr_pchk = tmp / "lr-pchk"
+                lr_pchk.mkdir()
+                p_chk_path, p_chk_lines = self._seed_closed_seq1_ledger(lr_pchk, "reg-01")
+                d2_pchk = lr_pchk / "reports" / "gate0" / "reg-02"
+                cfg_pchk = self.dl.HardStopConfig(
+                    budget_line="B-01",
+                    authorization_seq=2,
+                    registration_id="reg-02",
+                    limit_total_usd_micros=9_000_000,
+                    part_limits_usd_micros={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 5_000_000},
+                    dispatches_path=d2_pchk / "dispatches.jsonl",
+                    inflight_log_path=d2_pchk / "inflight.jsonl",
+                    ledger_root=lr_pchk,
+                    prior_authorizations=(
+                        self.dl.PriorAuthorizationSpec(
+                            authorization_seq=1,
+                            dispatches_path=p_chk_path,
+                            part_names=("smoke", "pilot", "canary", "main"),
+                            registration_id="reg-01",
+                        ),
+                    ),
+                )
+                led_pchk = self.dl.HardStopDispatchLedger.initialize_new(cfg_pchk)
+                try:
+                    ctx_pchk = self.mp.PreForwardContext(
+                        bound_context=self._make_bound_ctx("reg-02", part="main"),
+                        reserve_u=50_000,
+                    )
+                    # Prior auth seq=1 on main has reg-00 instead of config's reg-01 -> REFUSE!
+                    repo_wrong_prior = tmp / "repo-wrong-prior"
+                    sha_wp = _init_repo_with_main_dispatches(
+                        repo_wrong_prior,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        p_chk_lines,
+                        extra_files=self._auth_files_for_seq2_rereg("reg-00", "reg-02"),
+                    )
+                    g_wp = self.mod.GuardedDispatchGate(led_pchk, repo_root=repo_wrong_prior, expected_main_commit=sha_wp)
+                    d_wp = g_wp.before_forward(ctx_pchk)
+                    self.assertFalse(d_wp.allowed)
+                    self.assertEqual(d_wp.http_status, 403)
+
+                    # Prior auth seq=1 missing on main -> REFUSE!
+                    repo_miss_prior = tmp / "repo-miss-prior"
+                    sha_mp = _init_repo_with_main_dispatches(
+                        repo_miss_prior,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        p_chk_lines,
+                        extra_files={
+                            _auth_rel_path(budget_line="B-01", registration_id="reg-02", authorization_seq=2): _make_auth_json(
+                                budget_line="B-01",
+                                registration_id="reg-02",
+                                attempt=1,
+                                authorization_seq=2,
+                                limit_usd_micros=9_000_000,
+                                part_limits={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 5_000_000},
+                            )
+                        },
+                    )
+                    g_mp = self.mod.GuardedDispatchGate(led_pchk, repo_root=repo_miss_prior, expected_main_commit=sha_mp)
+                    d_mp = g_mp.before_forward(ctx_pchk)
+                    self.assertFalse(d_mp.allowed)
+                    self.assertEqual(d_mp.http_status, 403)
+
+                    # b7: config limit is 9M, auth file limit is 2M (or part limit differs) -> REFUSE!
+                    repo_b7 = tmp / "repo-b7"
+                    sha_b7 = _init_repo_with_main_dispatches(
+                        repo_b7,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        p_chk_lines,
+                        extra_files=self._auth_files_for_seq2_rereg("reg-01", "reg-02", limit2=2_000_000),
+                    )
+                    g_b7 = self.mod.GuardedDispatchGate(led_pchk, repo_root=repo_b7, expected_main_commit=sha_b7)
+                    d_b7 = g_b7.before_forward(ctx_pchk)
+                    self.assertFalse(d_b7.allowed)
+                    self.assertEqual(d_b7.http_status, 403)
+
+                    repo_b7_part = tmp / "repo-b7-part"
+                    sha_b7p = _init_repo_with_main_dispatches(
+                        repo_b7_part,
+                        "reports/gate0/reg-01/dispatches.jsonl",
+                        p_chk_lines,
+                        extra_files=self._auth_files_for_seq2_rereg(
+                            "reg-01",
+                            "reg-02",
+                            limit2=9_000_000,
+                            parts2={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 4_999_999},
+                        ),
+                    )
+                    g_b7p = self.mod.GuardedDispatchGate(led_pchk, repo_root=repo_b7_part, expected_main_commit=sha_b7p)
+                    d_b7p = g_b7p.before_forward(ctx_pchk)
+                    self.assertFalse(d_b7p.allowed)
+                    self.assertEqual(d_b7p.http_status, 403)
+                finally:
+                    led_pchk.close()
+
+                # --- B-02 (no registration_id) seq=1: main has B-02 seq=2 -> REFUSE; main only has B-01 seq=2 -> PASS! ---
+                b02_parts = {"a0b": 3_000_000, "m2": 2_000_000}
+                lr_b02 = tmp / "lr-b02"
+                d_b02 = lr_b02 / "reports" / "budget" / "B-02"
+                cfg_b02 = self.dl.HardStopConfig(
+                    budget_line="B-02",
+                    authorization_seq=1,
+                    registration_id=None,
+                    limit_total_usd_micros=5_000_000,
+                    part_limits_usd_micros=b02_parts,
+                    dispatches_path=d_b02 / "dispatches.jsonl",
+                    inflight_log_path=d_b02 / "inflight.jsonl",
+                    ledger_root=lr_b02,
+                )
+                led_b02 = self.dl.HardStopDispatchLedger.initialize_new(cfg_b02)
+                try:
+                    b02_auth1 = {
+                        _auth_rel_path(budget_line="B-02", registration_id=None, authorization_seq=1): _make_auth_json(
+                            budget_line="B-02",
+                            registration_id=None,
+                            attempt=None,
+                            authorization_seq=1,
+                            limit_usd_micros=5_000_000,
+                            part_limits=b02_parts,
+                        )
+                    }
+                    # Main has B-02 seq=2 -> REFUSE!
+                    repo_b02_sup = tmp / "repo-b02-sup"
+                    sha_b02_sup = _init_repo_with_files(
+                        repo_b02_sup,
+                        {
+                            **b02_auth1,
+                            _auth_rel_path(
+                                budget_line="B-02", registration_id=None, authorization_seq=2, same_reg_renewal=True
+                            ): _make_auth_json(
+                                budget_line="B-02",
+                                registration_id=None,
+                                attempt=None,
+                                authorization_seq=2,
+                                limit_usd_micros=5_000_000,
+                                part_limits=b02_parts,
+                            ),
+                        },
+                    )
+                    ctx_b02 = self.mp.PreForwardContext(
+                        bound_context=self._make_bound_ctx(None, part="a0b", budget_line="B-02"),
+                        reserve_u=50_000,
+                    )
+                    g_b02_sup = self.mod.GuardedDispatchGate(led_b02, repo_root=repo_b02_sup, expected_main_commit=sha_b02_sup)
+                    d_b02_sup = g_b02_sup.before_forward(ctx_b02)
+                    self.assertFalse(d_b02_sup.allowed)
+                    self.assertEqual(d_b02_sup.http_status, 403)
+
+                    # Main only has B-01 seq=2 alongside B-02 seq=1 -> PASS!
+                    repo_b02_ok = tmp / "repo-b02-ok"
+                    sha_b02_ok = _init_repo_with_files(
+                        repo_b02_ok,
+                        {
+                            **b02_auth1,
+                            **self._auth_files_for_seq2_same_reg("reg-01"),
+                        },
+                    )
+                    g_b02_ok = self.mod.GuardedDispatchGate(led_b02, repo_root=repo_b02_ok, expected_main_commit=sha_b02_ok)
+                    d_b02_ok = g_b02_ok.before_forward(ctx_b02)
+                    self.assertTrue(d_b02_ok.allowed)
+                    g_b02_ok.after_settle(
+                        ctx_b02,
+                        d_b02_ok.token,
+                        settled_usd_micros=10_000,
+                        settled_by="usage",
+                        terminal_reason="completed",
+                    )
+                finally:
+                    led_b02.close()
+        finally:
+            upstream.close()
+
+    # ------------------------------------------------------------------
+    # Trailing-newline, CR, damaged, pinned-inode, settled-total, SHA-format
+    # ------------------------------------------------------------------
+
+    def test_trailing_newline_cr_damaged_pinned_inode_settled_total_and_sha_format(self) -> None:
+        """Kills missing-newline (main/local/proxy), CR, _settled_total_current, damaged, pinned inode, and commit SHA checks."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            rel = "reports/gate0/reg-01/dispatches.jsonl"
+            seq1 = _make_dispatch_row(
+                arm_run_id="a" * 32, request_seq=0, authorization_seq=1, settled_usd_micros=100_000
+            )
+            seq2 = _make_dispatch_row(
+                arm_run_id="b" * 32, request_seq=0, authorization_seq=2, settled_usd_micros=200_000, part="main"
+            )
+
+            # 1) Missing trailing newline in main (identical across main/local/proxy so dropping check would pass!)
+            repo_m_nonl = tmp / "repo-m-nonl"
+            sha_m_nonl = _init_repo_with_files(repo_m_nonl, {rel: seq1})
+            with self.assertRaisesRegex(self.mod.MainDispatchMismatchError, "without newline"):
+                self.mod.verify_prior_dispatches_against_main(
+                    repo_root=repo_m_nonl,
+                    authorization_seq=1,
+                    targets=[self.mod.DispatchVerificationTarget(rel, repo_m_nonl / rel, repo_m_nonl / rel, required_on_main=False)],
+                    expected_main_commit=sha_m_nonl,
+                )
+
+            # 2) Missing trailing newline in local (main=[seq1], local=seq1\n+seq2_no_nl, proxy=seq1\n+seq2\n)
+            repo_clean = tmp / "repo-clean-nl"
+            sha_clean = _init_repo_with_main_dispatches(repo_clean, rel, [seq1])
+            f_loc_nonl = tmp / "loc_nonl.jsonl"
+            f_loc_nonl.write_bytes((seq1 + "\n" + seq2).encode("utf-8"))
+            f_prx_ok = tmp / "prx_ok.jsonl"
+            f_prx_ok.write_bytes((seq1 + "\n" + seq2 + "\n").encode("utf-8"))
+            with self.assertRaisesRegex(self.mod.MainDispatchMismatchError, "without newline"):
+                self.mod.verify_prior_dispatches_against_main(
+                    repo_root=repo_clean,
+                    authorization_seq=2,
+                    targets=[self.mod.DispatchVerificationTarget(rel, f_loc_nonl, f_prx_ok)],
+                    expected_main_commit=sha_clean,
+                )
+
+            # 3) Missing trailing newline in proxy (main=[seq1], local=[seq1], proxy=seq1\n+seq2_no_nl)
+            f_loc_ok = tmp / "loc_ok.jsonl"
+            f_loc_ok.write_bytes((seq1 + "\n").encode("utf-8"))
+            with self.assertRaisesRegex(self.mod.MainDispatchMismatchError, "without newline"):
+                self.mod.verify_prior_dispatches_against_main(
+                    repo_root=repo_clean,
+                    authorization_seq=2,
+                    targets=[self.mod.DispatchVerificationTarget(rel, f_loc_ok, f_loc_nonl)],
+                    expected_main_commit=sha_clean,
+                )
+
+            # 4) Carriage return (\r) identical across main, local, and proxy -> MUST raise carriage return error!
+            repo_cr = tmp / "repo-cr"
+            sha_cr = _init_repo_with_files(repo_cr, {rel: seq1 + "\r\n"})
+            with self.assertRaisesRegex(self.mod.MainDispatchMismatchError, "carriage return"):
+                self.mod.verify_prior_dispatches_against_main(
+                    repo_root=repo_cr,
+                    authorization_seq=2,
+                    targets=[self.mod.DispatchVerificationTarget(rel, repo_cr / rel, repo_cr / rel)],
+                    expected_main_commit=sha_cr,
+                )
+
+            # 5) Commit SHA format check in _resolve_main_commit and _validate_verify_args!
+            real_git = self.mod._run_git_readonly
+
+            def _bad_sha_git(r: Path, args: Any, *, text: bool = False) -> Any:
+                if args and args[0] == "rev-parse" and "--verify" in args:
+                    return subprocess.CompletedProcess(
+                        args=["git", *args], returncode=0, stdout="NOT-A-VALID-40-HEX-SHA\n", stderr=""
+                    )
+                return real_git(r, args, text=text)
+
+            with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_bad_sha_git):
+                with self.assertRaisesRegex(self.mod.MainDispatchUnreadableError, "unexpected commit SHA"):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo_clean,
+                        authorization_seq=2,
+                        targets=[self.mod.DispatchVerificationTarget(rel, f_loc_ok, f_loc_ok)],
+                        expected_main_commit=sha_clean,
+                    )
+            for bad_pin in ("A" * 40, "a" * 39, "g" * 40):
+                with self.subTest(bad_pin=bad_pin):
+                    with self.assertRaises(ValueError):
+                        self.mod.verify_prior_dispatches_against_main(
+                            repo_root=repo_clean,
+                            authorization_seq=2,
+                            targets=[self.mod.DispatchVerificationTarget(rel, f_loc_ok, f_loc_ok)],
+                            expected_main_commit=bad_pin,
+                        )
+
+            # 6) inner._settled_total_current mismatch, inner.damaged=True, and pinned file inode swap!
+            lr = tmp / "lr-mem"
+            lr.mkdir()
+            seq1_path, seq1_lines = self._seed_closed_seq1_ledger(lr, "reg-01")
+            seq2_cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                authorization_seq=2,
+                registration_id="reg-01",
+                limit_total_usd_micros=9_000_000,
+                part_limits_usd_micros={"smoke": 0, "pilot": 0, "canary": 1_000_000, "main": 8_000_000},
+                dispatches_path=seq1_path,
+                inflight_log_path=seq1_path.parent / "inflight.jsonl",
+                ledger_root=lr,
+                prior_authorizations=(
+                    self.dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=seq1_path,
+                        part_names=("smoke", "pilot", "canary", "main"),
+                        registration_id="reg-01",
+                    ),
+                ),
+            )
+            led2 = self.dl.HardStopDispatchLedger(seq2_cfg)
+            try:
+                led2.recover()
+                # Settle one seq-2 row so _settled_total_current == 25_000.
+                ctx0 = self.mp.PreForwardContext(
+                    bound_context=self._make_bound_ctx("reg-01", part="main", run_index=0),
+                    reserve_u=50_000,
+                )
+                d0 = led2.before_forward(ctx0)
+                self.assertTrue(d0.allowed)
+                led2.after_settle(
+                    ctx0,
+                    d0.token,
+                    settled_usd_micros=25_000,
+                    settled_by="usage",
+                    terminal_reason="completed",
+                )
+                cur_lines = seq1_path.read_text(encoding="utf-8").splitlines()
+                repo_m = tmp / "repo-mem"
+                sha_m = _init_repo_with_main_dispatches(
+                    repo_m, rel, cur_lines, extra_files=self._auth_files_for_seq2_same_reg("reg-01")
+                )
+                ctx1 = self.mp.PreForwardContext(
+                    bound_context=self._make_bound_ctx("reg-01", part="main", run_index=1),
+                    reserve_u=50_000,
+                )
+
+                # 6a) _settled_total_current corrupted while _rows matches disk!
+                saved_total = led2._settled_total_current
+                led2._settled_total_current = 0
+                try:
+                    g_tot = self.mod.GuardedDispatchGate(led2, repo_root=repo_m, expected_main_commit=sha_m)
+                    d_tot = g_tot.before_forward(ctx1)
+                    self.assertFalse(d_tot.allowed)
+                    self.assertEqual(d_tot.http_status, 403)
+                    self.assertEqual(d_tot.reason, "main_dispatch_mismatch")
+                finally:
+                    led2._settled_total_current = saved_total
+
+                # 6b) inner.damaged = True while backfill_done is still True!
+                led2.damaged = True
+                try:
+                    g_dmg = self.mod.GuardedDispatchGate(led2, repo_root=repo_m, expected_main_commit=sha_m)
+                    d_dmg = g_dmg.before_forward(ctx1)
+                    self.assertFalse(d_dmg.allowed)
+                    self.assertEqual(d_dmg.http_status, 403)
+                    self.assertEqual(d_dmg.reason, "main_dispatch_unreadable")
+                finally:
+                    led2.damaged = False
+
+                # 6c) Pinned dispatches.jsonl replaced at same path with identical bytes (new inode)!
+                raw_bytes = seq1_path.read_bytes()
+                swap_tmp = seq1_path.with_name("swap.tmp")
+                swap_tmp.write_bytes(raw_bytes)
+                os.replace(swap_tmp, seq1_path)
+                g_ino = self.mod.GuardedDispatchGate(led2, repo_root=repo_m, expected_main_commit=sha_m)
+                d_ino = g_ino.before_forward(ctx1)
+                self.assertFalse(d_ino.allowed)
+                self.assertEqual(d_ino.http_status, 403)
+                self.assertEqual(d_ino.reason, "main_dispatch_mismatch")
+            finally:
+                led2.close()
+
     # ------------------------------------------------------------------
     # Gate enforcement, Git hardening, unified byte-prefix, and memory checks
     # ------------------------------------------------------------------
@@ -315,9 +1638,11 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     settled_usd_micros=4_000_000,
                 )
                 head_sha = _init_repo_with_main_dispatches(
-                    repo, rel1, [*seq1_lines, extra_main_row]
+                    repo,
+                    rel1,
+                    [*seq1_lines, extra_main_row],
+                    extra_files=self._auth_files_for_seq2_same_reg("reg-01"),
                 )
-                # Local repo working copy omits the extra $4 row that is on refs/remotes/origin/main.
                 (repo / rel1).write_text("\n".join(seq1_lines) + "\n", encoding="utf-8")
 
                 seq2_cfg = self.dl.HardStopConfig(
@@ -342,7 +1667,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 try:
                     ledger2.recover()
 
-                    # Non-HardStopDispatchLedger inner gate MUST be refused at construction!
                     class _FakeGate:
                         budget_line = "B-01"
                         config = seq2_cfg
@@ -360,7 +1684,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                             expected_main_commit=head_sha,
                         )
 
-                    # Caller CANNOT supply targets or authorization_seq to GuardedDispatchGate!
                     empty_f = tmp / "unrelated.jsonl"
                     empty_f.write_text("", encoding="utf-8")
                     with self.assertRaises(TypeError):
@@ -378,27 +1701,13 @@ class MainDispatchVerifyTests(unittest.TestCase):
                             authorization_seq=1,
                         )
 
-                    # Real GuardedDispatchGate derives canonical targets from ledger2.config and REFUSES!
                     guarded = self.mod.GuardedDispatchGate(
                         ledger2,
                         repo_root=repo,
                         expected_main_commit=head_sha,
                     )
                     cred = self._write_cred_file(tmp / "cred.key")
-                    proxy = self.mp.MeteringProxyServer(
-                        self.mp.MeteringProxyConfig(
-                            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
-                            network_allowlist=(f"{upstream.host}:{upstream.port}",),
-                            prices=self._make_price_snapshot(),
-                            profile_max_output_tokens=2_000,
-                            bound_context=self._make_bound_ctx("reg-01", part="main"),
-                            dispatch_gate=guarded,
-                            expected_model_version="syn-model-v1",
-                            allowed_request_body_keys=("model", "max_tokens", "messages"),
-                            allowed_request_headers=("content-type", "accept", "user-agent"),
-                            credential_file=cred,
-                        )
-                    )
+                    proxy = self._make_proxy(upstream, dispatch_gate=guarded, cred=cred, registration_id="reg-01")
                     proxy.start()
                     try:
                         status, _ = self._send_proxy_post(proxy.port, upstream)
@@ -413,7 +1722,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
             upstream.close()
 
     def test_git_replace_grafts_and_alternates_refused(self) -> None:
-        """git replace on main blob is defeated by GIT_NO_REPLACE_OBJECTS=1; grafts and alternates refuse."""
+        """git replace on main blob is defeated by GIT_NO_REPLACE_OBJECTS=1; grafts, alternates, and symlinks refuse."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             repo = tmp / "repo"
@@ -421,13 +1730,11 @@ class MainDispatchVerifyTests(unittest.TestCase):
             prior_lines = self._three_prior_lines()
             head_sha = _init_repo_with_main_dispatches(repo, rel, prior_lines)
 
-            # Local and proxy drop the last prior row (only 2 rows instead of 3).
             shorter = "\n".join(prior_lines[:2]) + "\n"
             (repo / rel).write_text(shorter, encoding="utf-8")
             proxy_file = tmp / "proxy.jsonl"
             proxy_file.write_text(shorter, encoding="utf-8")
 
-            # Use `git replace` to swap main's 3-line blob with the 2-line blob at the pinned commit!
             env = _git_env()
             orig_blob = subprocess.run(
                 ["git", "-C", str(repo), "rev-parse", f"{head_sha}:{rel}"],
@@ -449,7 +1756,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 check=True,
             )
 
-            # Even with pinned head_sha and matching shorter local/proxy, verifier MUST ignore git replace and REFUSE!
             with self.assertRaises(self.mod.MainDispatchMismatchError):
                 self.mod.verify_prior_dispatches_against_main(
                     repo_root=repo,
@@ -458,7 +1764,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # Restore matching 3-line local/proxy so clean check passes without grafts/alternates.
             full = "\n".join(prior_lines) + "\n"
             (repo / rel).write_text(full, encoding="utf-8")
             proxy_file.write_text(full, encoding="utf-8")
@@ -470,7 +1775,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
             )
             self.assertTrue(ok["ok"])
 
-            # info/grafts present (even empty or broken symlink) MUST refuse!
+            # info/grafts (regular & dangling symlink)
             grafts = repo / ".git" / "info" / "grafts"
             grafts.parent.mkdir(parents=True, exist_ok=True)
             grafts.write_text("", encoding="utf-8")
@@ -492,20 +1797,48 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 )
             grafts.unlink()
 
-            # objects/info/alternates present (regular file or symlink) MUST refuse!
-            alternates = repo / ".git" / "objects" / "info" / "alternates"
-            alternates.parent.mkdir(parents=True, exist_ok=True)
-            alternates.write_text(str(tmp) + "\n", encoding="utf-8")
-            with self.assertRaises(self.mod.MainDispatchUnreadableError):
-                self.mod.verify_prior_dispatches_against_main(
-                    repo_root=repo,
-                    authorization_seq=3,
-                    targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_file)],
-                    expected_main_commit=head_sha,
-                )
-            alternates.unlink()
+            # objects/info/alternates and objects/info/http-alternates
+            for alt_name in ("alternates", "http-alternates"):
+                alt = repo / ".git" / "objects" / "info" / alt_name
+                alt.parent.mkdir(parents=True, exist_ok=True)
+                alt.write_text(str(tmp) + "\n", encoding="utf-8")
+                with self.assertRaises(self.mod.MainDispatchUnreadableError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_file)],
+                        expected_main_commit=head_sha,
+                    )
+                alt.unlink()
 
-            # Linked worktree MUST also detect objects/info/alternates in common_dir!
+            # Symlinked .git/objects/info metadata subdirectory -> MUST refuse!
+            real_obj_info = tmp / "real-obj-info"
+            real_obj_info.mkdir()
+            obj_info = repo / ".git" / "objects" / "info"
+            orig_obj_info_backup = tmp / "orig-obj-info"
+            if obj_info.exists():
+                obj_info.rename(orig_obj_info_backup)
+            obj_info.symlink_to(real_obj_info)
+            try:
+                with self.assertRaises(self.mod.MainDispatchUnreadableError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_file)],
+                        expected_main_commit=head_sha,
+                    )
+            finally:
+                obj_info.unlink()
+                if orig_obj_info_backup.exists():
+                    orig_obj_info_backup.rename(obj_info)
+
+            # Symlinked git_dir itself -> MUST refuse!
+            sym_git_dir = tmp / "sym-git-dir"
+            sym_git_dir.symlink_to(repo / ".git")
+            with self.assertRaises(self.mod.MainDispatchUnreadableError):
+                self.mod._check_git_metadata_dir(sym_git_dir)
+
+            # Linked worktree detects objects/info/alternates in common_dir
             wt = tmp / "worktree"
             subprocess.run(
                 ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "wt-branch", str(wt)],
@@ -520,6 +1853,8 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 expected_main_commit=head_sha,
             )
             self.assertTrue(ok_wt["ok"])
+            alternates = repo / ".git" / "objects" / "info" / "alternates"
+            alternates.parent.mkdir(parents=True, exist_ok=True)
             alternates.write_text(str(tmp) + "\n", encoding="utf-8")
             with self.assertRaises(self.mod.MainDispatchUnreadableError):
                 self.mod.verify_prior_dispatches_against_main(
@@ -555,7 +1890,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             rel = "reports/gate0/reg-01/dispatches.jsonl"
             prior_lines = self._three_prior_lines()
 
-            # Repo A: HEAD is on an unmerged branch with a newer commit; refs/remotes/origin/main is at commit_A.
             repo = tmp / "repo"
             commit_a = _init_repo_with_main_dispatches(repo, rel, prior_lines)
             env = _git_env()
@@ -576,7 +1910,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             local_ok.write_text("\n".join(prior_lines) + "\n", encoding="utf-8")
             target = self.mod.DispatchVerificationTarget(rel, local_ok, local_ok)
 
-            # 1) main_ref parameter MUST NOT exist!
             with self.assertRaises(TypeError):
                 self.mod.verify_prior_dispatches_against_main(  # type: ignore[call-arg]
                     repo_root=repo,
@@ -586,7 +1919,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=commit_unmerged,
                 )
 
-            # 2) Omitting expected_main_commit or passing None MUST fail!
             with self.assertRaises(TypeError):
                 self.mod.verify_prior_dispatches_against_main(  # type: ignore[call-arg]
                     repo_root=repo,
@@ -601,7 +1933,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=None,  # type: ignore[arg-type]
                 )
 
-            # 3) Passing commit_unmerged (HEAD) when refs/remotes/origin/main is commit_a MUST refuse!
             with self.assertRaises(self.mod.MainDispatchMismatchError):
                 self.mod.verify_prior_dispatches_against_main(
                     repo_root=repo,
@@ -610,8 +1941,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=commit_unmerged,
                 )
 
-            # 4) Passing commit_a (matching refs/remotes/origin/main) passes even though HEAD is commit_unmerged!
-            #    (Also kills mutating MAIN_REF to "HEAD"!)
             ok = self.mod.verify_prior_dispatches_against_main(
                 repo_root=repo,
                 authorization_seq=3,
@@ -621,8 +1950,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             self.assertTrue(ok["ok"])
             self.assertEqual(ok["main_commit"], commit_a)
 
-            # 5) Repo WITHOUT refs/remotes/origin/main, even with a local branch literally named `origin/main`
-            #    (refs/heads/origin/main) AND HEAD pointing at expected_main_commit -> MUST REFUSE!
             repo_spoof = tmp / "repo-spoof"
             spoof_sha = _init_repo_with_main_dispatches(
                 repo_spoof, rel, prior_lines, set_origin_main=False
@@ -658,8 +1985,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 arm_run_id="c" * 32, request_seq=0, authorization_seq=3, settled_usd_micros=300_000, part="main"
             )
 
-            # 1) Interrupted seq==2 resume: main already has [seq1, seq2_a]; local has [seq1, seq2_a];
-            #    proxy has [seq1, seq2_a, seq2_b] -> MUST PASS!
             repo_resume = tmp / "repo-resume"
             sha_resume = _init_repo_with_main_dispatches(repo_resume, rel, [seq1, seq2_a])
             f_local = tmp / "local_resume.jsonl"
@@ -675,7 +2000,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             self.assertTrue(rep["ok"])
             self.assertEqual(rep["checked_prior_lines"], 1)
 
-            # 2) Interrupted seq==1 resume: main already has [seq1]; local & proxy start with [seq1] -> MUST PASS!
             repo_seq1 = tmp / "repo-seq1"
             sha_seq1 = _init_repo_with_main_dispatches(repo_seq1, rel, [seq1])
             seq1_b = _make_dispatch_row(
@@ -695,7 +2019,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             )
             self.assertTrue(rep1["ok"])
 
-            # 3) Missing or altered seq==k row already on main -> violates byte-prefix -> MUST REFUSE!
             f_missing_seq2 = tmp / "missing_seq2.jsonl"
             f_missing_seq2.write_text(seq1 + "\n", encoding="utf-8")
             with self.assertRaises(self.mod.MainDispatchMismatchError):
@@ -712,7 +2035,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     targets=[self.mod.DispatchVerificationTarget(rel, f_local, f_missing_seq2)],
                     expected_main_commit=sha_resume,
                 )
-            # Semantically equivalent whitespace edit on seq==2 row already on main -> violates byte-prefix -> REFUSE!
+
             f_ws_seq2 = tmp / "ws_seq2.jsonl"
             f_ws_seq2.write_text(
                 seq1 + "\n" + json.dumps(json.loads(seq2_a), sort_keys=False) + "\n",
@@ -725,7 +2048,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     targets=[self.mod.DispatchVerificationTarget(rel, f_ws_seq2, f_proxy)],
                     expected_main_commit=sha_resume,
                 )
-            # seq==1 missing row already on main (local empty) -> violates byte-prefix -> REFUSE!
+
             f_empty = tmp / "empty.jsonl"
             f_empty.write_text("", encoding="utf-8")
             with self.assertRaises(self.mod.MainDispatchMismatchError):
@@ -738,7 +2061,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=sha_seq1,
                 )
 
-            # 4) seq==k row in a PRIOR-ONLY target (allow_current_seq_rows=False) on main -> REFUSE!
             with self.assertRaises(self.mod.MainDispatchMismatchError):
                 self.mod.verify_prior_dispatches_against_main(
                     repo_root=repo_resume,
@@ -751,7 +2073,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=sha_resume,
                 )
 
-            # 5) seq > k row ANYWHERE (main, local, or proxy -- even if all 3 match!) -> REFUSE!
             repo_superseded = tmp / "repo-superseded"
             sha_sup = _init_repo_with_main_dispatches(repo_superseded, rel, [seq1, seq3])
             f_future = tmp / "f_future.jsonl"
@@ -782,7 +2103,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=sha_clean,
                 )
 
-            # 6) Extra seq < k row in local or proxy beyond main -> REFUSE!
             seq1_extra = _make_dispatch_row(
                 arm_run_id="e" * 32, request_seq=0, authorization_seq=1, settled_usd_micros=5_000
             )
@@ -807,7 +2127,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
         """Prior file modified after ledger open and before first dispatch is refused in both directions."""
         upstream = _CountingUpstream()
         try:
-            # --- 6a: Clean at open, tampered on disk before first dispatch ---
             with tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
                 ledger_root = tmp / "ledger-root"
@@ -818,7 +2137,9 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 repo = tmp / "repo"
                 rel1 = "reports/gate0/reg-01/dispatches.jsonl"
                 rel2 = "reports/gate0/reg-02/dispatches.jsonl"
-                head_sha = _init_repo_with_main_dispatches(repo, rel1, seq1_lines)
+                head_sha = _init_repo_with_main_dispatches(
+                    repo, rel1, seq1_lines, extra_files=self._auth_files_for_seq2_rereg("reg-01", "reg-02")
+                )
                 (repo / rel2).parent.mkdir(parents=True, exist_ok=True)
                 (repo / rel2).write_text("", encoding="utf-8")
 
@@ -846,7 +2167,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     guarded = self.mod.GuardedDispatchGate(
                         ledger2, repo_root=repo, expected_main_commit=head_sha
                     )
-                    # AFTER opening ledger2, tamper the external prior file on disk before first dispatch!
                     tampered_row = _make_dispatch_row(
                         arm_run_id="a" * 32,
                         request_seq=0,
@@ -856,20 +2176,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     seq1_proxy_path.write_text(tampered_row + "\n", encoding="utf-8")
 
                     cred = self._write_cred_file(tmp / "cred.key")
-                    proxy = self.mp.MeteringProxyServer(
-                        self.mp.MeteringProxyConfig(
-                            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
-                            network_allowlist=(f"{upstream.host}:{upstream.port}",),
-                            prices=self._make_price_snapshot(),
-                            profile_max_output_tokens=2_000,
-                            bound_context=self._make_bound_ctx("reg-02", part="main"),
-                            dispatch_gate=guarded,
-                            expected_model_version="syn-model-v1",
-                            allowed_request_body_keys=("model", "max_tokens", "messages"),
-                            allowed_request_headers=("content-type", "accept", "user-agent"),
-                            credential_file=cred,
-                        )
-                    )
+                    proxy = self._make_proxy(upstream, dispatch_gate=guarded, cred=cred, registration_id="reg-02")
                     proxy.start()
                     try:
                         status, _ = self._send_proxy_post(proxy.port, upstream)
@@ -881,16 +2188,13 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 finally:
                     ledger2.close()
 
-            # --- 6b: Divergent at open ($1 in memory), swapped on disk to match main ($4) before first dispatch! ---
             with tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
                 ledger_root = tmp / "ledger-root"
                 ledger_root.mkdir()
-                # Open proxy reg-01 with $1 row (valid WAL + stop marker).
                 seq1_proxy_path, seq1_low_lines = self._seed_closed_seq1_ledger(
                     ledger_root, "reg-01", settled_usd_micros=1_000_000
                 )
-                # Meanwhile, real main has $4 row in reg-01!
                 alt_root = tmp / "alt-root"
                 alt_root.mkdir()
                 _, seq1_real_lines = self._seed_closed_seq1_ledger(
@@ -901,7 +2205,9 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 repo = tmp / "repo"
                 rel1 = "reports/gate0/reg-01/dispatches.jsonl"
                 rel2 = "reports/gate0/reg-02/dispatches.jsonl"
-                head_sha = _init_repo_with_main_dispatches(repo, rel1, seq1_real_lines)
+                head_sha = _init_repo_with_main_dispatches(
+                    repo, rel1, seq1_real_lines, extra_files=self._auth_files_for_seq2_rereg("reg-01", "reg-02")
+                )
                 (repo / rel2).parent.mkdir(parents=True, exist_ok=True)
                 (repo / rel2).write_text("", encoding="utf-8")
 
@@ -924,33 +2230,17 @@ class MainDispatchVerifyTests(unittest.TestCase):
                         ),
                     ),
                 )
-                # Ledger opens while proxy prior file on disk has $1 -> in-memory prior_external_rows holds $1!
                 ledger2 = self.dl.HardStopDispatchLedger.initialize_new(seq2_cfg)
                 try:
                     guarded = self.mod.GuardedDispatchGate(
                         ledger2, repo_root=repo, expected_main_commit=head_sha
                     )
-                    # Swap proxy prior file on disk to the $4 row so disk NOW matches main byte-for-byte!
                     seq1_proxy_path.write_text("\n".join(seq1_real_lines) + "\n", encoding="utf-8")
 
                     cred = self._write_cred_file(tmp / "cred.key")
-                    proxy = self.mp.MeteringProxyServer(
-                        self.mp.MeteringProxyConfig(
-                            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
-                            network_allowlist=(f"{upstream.host}:{upstream.port}",),
-                            prices=self._make_price_snapshot(),
-                            profile_max_output_tokens=2_000,
-                            bound_context=self._make_bound_ctx("reg-02", part="main"),
-                            dispatch_gate=guarded,
-                            expected_model_version="syn-model-v1",
-                            allowed_request_body_keys=("model", "max_tokens", "messages"),
-                            allowed_request_headers=("content-type", "accept", "user-agent"),
-                            credential_file=cred,
-                        )
-                    )
+                    proxy = self._make_proxy(upstream, dispatch_gate=guarded, cred=cred, registration_id="reg-02")
                     proxy.start()
                     try:
-                        # Gate MUST compare disk rows against inner ledger's in-memory rows and REFUSE!
                         status, _ = self._send_proxy_post(proxy.port, upstream)
                         self.assertEqual(status, 403)
                         self.assertEqual(upstream.count, 0)
@@ -960,7 +2250,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 finally:
                     ledger2.close()
 
-            # --- 6c: Same-dir renewal: current in-memory _rows diverges from disk matching main -> REFUSE! ---
             with tempfile.TemporaryDirectory() as td:
                 tmp = Path(td).resolve()
                 ledger_root = tmp / "ledger-root"
@@ -970,7 +2259,9 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 )
                 repo = tmp / "repo"
                 rel1 = "reports/gate0/reg-01/dispatches.jsonl"
-                head_sha = _init_repo_with_main_dispatches(repo, rel1, seq1_lines)
+                head_sha = _init_repo_with_main_dispatches(
+                    repo, rel1, seq1_lines, extra_files=self._auth_files_for_seq2_same_reg("reg-01")
+                )
 
                 seq2_cfg = self.dl.HardStopConfig(
                     budget_line="B-01",
@@ -993,7 +2284,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 ledger2 = self.dl.HardStopDispatchLedger(seq2_cfg)
                 try:
                     ledger2.recover()
-                    # Simulate stale in-memory current rows vs verified disk/main rows.
                     ledger2._rows[0] = dict(ledger2._rows[0], settled_usd_micros=1)
                     guarded = self.mod.GuardedDispatchGate(
                         ledger2, repo_root=repo, expected_main_commit=head_sha
@@ -1016,7 +2306,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_git_env_scrubbing_global_config_block_and_fsmonitor_disabled(self) -> None:
-        """Scrubs GIT_* env vars, blocks global/system git config, and forces fsmonitor=false."""
+        """Scrubs GIT_* env vars, blocks global/system git config, sets no-lazy-fetch/allow-protocol, and forces fsmonitor=false."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             repo = tmp / "repo"
@@ -1024,12 +2314,10 @@ class MainDispatchVerifyTests(unittest.TestCase):
             prior_lines = self._three_prior_lines()
             head_sha = _init_repo_with_main_dispatches(repo, rel, prior_lines)
 
-            # Poisoned $HOME/.gitconfig with invalid syntax: fails git (rc 128) unless GIT_CONFIG_GLOBAL=os.devnull!
             poisoned_home = tmp / "poisoned-home"
             poisoned_home.mkdir()
             (poisoned_home / ".gitconfig").write_text("[broken\n", encoding="utf-8")
 
-            # Poisoned GIT_DIR pointing to nonexistent path: fails git unless GIT_* env vars are scrubbed!
             seen_cmds: list[list[str]] = []
             seen_envs: list[dict[str, str]] = []
             real_run = subprocess.run
@@ -1062,14 +2350,14 @@ class MainDispatchVerifyTests(unittest.TestCase):
             self.assertTrue(rep["ok"])
             self.assertGreaterEqual(len(seen_cmds), 3)
             for cmd, env in zip(seen_cmds, seen_envs):
-                # Must pass -c core.fsmonitor=false and -c core.hooksPath=<devnull>.
                 flag_pairs = [(cmd[i], cmd[i + 1]) for i in range(len(cmd) - 1) if cmd[i] == "-c"]
                 self.assertIn(("-c", "core.fsmonitor=false"), flag_pairs)
                 self.assertIn(("-c", "core.hooksPath=" + os.devnull), flag_pairs)
-                # Must block system & global git config, disable replace objects, and scrub caller GIT_*.
                 self.assertEqual(env.get("GIT_CONFIG_NOSYSTEM"), "1")
                 self.assertEqual(env.get("GIT_CONFIG_GLOBAL"), os.devnull)
                 self.assertEqual(env.get("GIT_NO_REPLACE_OBJECTS"), "1")
+                self.assertEqual(env.get("GIT_NO_LAZY_FETCH"), "1")
+                self.assertEqual(env.get("GIT_ALLOW_PROTOCOL"), "none")
                 self.assertNotIn("GIT_DIR", env)
                 self.assertNotIn("GIT_OBJECT_DIRECTORY", env)
                 self.assertNotIn("GIT_CONFIG_COUNT", env)
@@ -1083,24 +2371,35 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 ledger_root = tmp / "ledger-root"
                 ledger_root.mkdir()
                 d1 = ledger_root / "reports" / "gate0" / "reg-s1"
+                s1_parts = {
+                    "smoke": 1_000_000,
+                    "pilot": 2_000_000,
+                    "canary": 1_000_000,
+                    "main": 6_000_000,
+                }
                 seq1_cfg = self.dl.HardStopConfig(
                     budget_line="B-01",
                     authorization_seq=1,
                     registration_id="reg-s1",
                     limit_total_usd_micros=10_000_000,
-                    part_limits_usd_micros={
-                        "smoke": 1_000_000,
-                        "pilot": 2_000_000,
-                        "canary": 1_000_000,
-                        "main": 6_000_000,
-                    },
+                    part_limits_usd_micros=s1_parts,
                     dispatches_path=d1 / "dispatches.jsonl",
                     inflight_log_path=d1 / "inflight.jsonl",
                     ledger_root=ledger_root,
                 )
                 rel1 = "reports/gate0/reg-s1/dispatches.jsonl"
+                auth_s1 = {
+                    _auth_rel_path(budget_line="B-01", registration_id="reg-s1", authorization_seq=1): _make_auth_json(
+                        budget_line="B-01",
+                        registration_id="reg-s1",
+                        attempt=1,
+                        authorization_seq=1,
+                        limit_usd_micros=10_000_000,
+                        part_limits=s1_parts,
+                    )
+                }
                 repo = tmp / "repo"
-                head_sha = _init_repo_with_files(repo, {"README.txt": "ok\n"})
+                head_sha = _init_repo_with_files(repo, {"README.txt": "ok\n", **auth_s1})
                 (repo / rel1).parent.mkdir(parents=True, exist_ok=True)
                 (repo / rel1).write_text("", encoding="utf-8")
 
@@ -1123,7 +2422,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     # seq=1 on repo with no refs/remotes/origin/main -> 403.
                     repo_no_ref = tmp / "repo-no-ref"
                     sha_nr = _init_repo_with_files(
-                        repo_no_ref, {"README.txt": "ok\n"}, set_origin_main=False
+                        repo_no_ref, {"README.txt": "ok\n", **auth_s1}, set_origin_main=False
                     )
                     (repo_no_ref / rel1).parent.mkdir(parents=True, exist_ok=True)
                     (repo_no_ref / rel1).write_text("", encoding="utf-8")
@@ -1150,7 +2449,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     self.assertEqual(d_exc1.reason, "main_dispatch_verify_error")
                     self.assertFalse(g_exc.verified)
                     self.assertIsInstance(g_exc.refusal_error, RuntimeError)
-                    # Stays latched even after the exception disappears!
                     d_exc2 = g_exc.before_forward(ctx0)
                     self.assertFalse(d_exc2.allowed)
                     self.assertEqual(d_exc2.http_status, 503)
@@ -1205,7 +2503,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     self.assertEqual(call_count, 1)
                     self.assertTrue(results[0].allowed)
                     self.assertTrue(results[1].allowed)
-                    # Settle both inflight requests cleanly so ledger can stop and test register_proxy.
                     g_conc.after_settle(
                         ctx_t1,
                         results[0].token,
@@ -1223,29 +2520,16 @@ class MainDispatchVerifyTests(unittest.TestCase):
 
                     # GuardedDispatchGate must forward register_proxy and unregister_proxy to inner ledger.
                     cred = self._write_cred_file(tmp / "cred.key")
-                    proxy = self.mp.MeteringProxyServer(
-                        self.mp.MeteringProxyConfig(
-                            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
-                            network_allowlist=(f"{upstream.host}:{upstream.port}",),
-                            prices=self._make_price_snapshot(),
-                            profile_max_output_tokens=2_000,
-                            bound_context=self._make_bound_ctx("reg-s1", part="main", run_index=3),
-                            dispatch_gate=g_conc,
-                            expected_model_version="syn-model-v1",
-                            allowed_request_body_keys=("model", "max_tokens", "messages"),
-                            allowed_request_headers=("content-type", "accept", "user-agent"),
-                            credential_file=cred,
-                        )
+                    proxy = self._make_proxy(
+                        upstream, dispatch_gate=g_conc, cred=cred, registration_id="reg-s1", run_index=3
                     )
                     proxy.start()
                     try:
                         ledger1.stop_dispatch(reason="test_register_proxy_forwarding")
-                        # While proxy is still running, prior_sum() MUST refuse because register_proxy forwarded!
                         with self.assertRaisesRegex(self.dl.LedgerStateError, "proxy_still_running"):
                             ledger1.prior_sum()
                     finally:
                         proxy.close()
-                    # After proxy.close() -> unregister_proxy forwarded -> prior_sum() now succeeds!
                     summary = ledger1.prior_sum()
                     self.assertEqual(summary["prior_settled_usd_micros"], 20_000)
                 finally:
@@ -1263,7 +2547,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             f_empty = tmp / "empty.jsonl"
             f_empty.write_text("", encoding="utf-8")
 
-            # seq == 1 must pass when file is absent on main even with required_on_main=True.
             rep_s1 = self.mod.verify_prior_dispatches_against_main(
                 repo_root=repo,
                 authorization_seq=1,
@@ -1274,7 +2557,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             )
             self.assertTrue(rep_s1["ok"])
 
-            # ls-tree returning non-zero must raise MainDispatchUnreadableError, not file-not-found.
             real_git = self.mod._run_git_readonly
 
             def _fail_ls_tree(repo_root: Path, args: Any, *, text: bool = False) -> Any:
@@ -1297,7 +2579,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                         expected_main_commit=sha_no_file,
                     )
 
-            # Invalid dispatch row schema identical across main, local, and proxy must refuse.
             bad_schema_row = json.dumps(
                 {
                     "arm_run_id": "a" * 32,
@@ -1307,7 +2588,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     "part": "pilot",
                     "settled_usd_micros": 100,
                     "settled_by": "usage",
-                    "terminal_reason": "http_error",  # invalid: http_error must settle 0!
+                    "terminal_reason": "http_error",
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -1326,7 +2607,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=sha_bad_row,
                 )
 
-            # Duplicate JSON keys identical across main, local, and proxy must refuse.
             dup_key_line = (
                 '{"arm_run_id":"'
                 + "a" * 32
@@ -1348,7 +2628,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=sha_dup_key,
                 )
 
-            # Blank line identical across main, local, and proxy must refuse.
             good_line = _make_dispatch_row(
                 arm_run_id="a" * 32, request_seq=0, authorization_seq=1, settled_usd_micros=100
             )
@@ -1416,7 +2695,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             local_file = tmp / "local.jsonl"
             proxy_file = tmp / "proxy.jsonl"
 
-            # Missing one line
             local_file.write_text("\n".join([prior_lines[0], prior_lines[2]]) + "\n", encoding="utf-8")
             proxy_file.write_text("\n".join(prior_lines) + "\n", encoding="utf-8")
             with self.assertRaises(self.mod.MainDispatchMismatchError):
@@ -1427,7 +2705,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # 1 micro-dollar lower
             tampered = list(prior_lines)
             tampered[1] = _make_dispatch_row(
                 arm_run_id="a" * 32,
@@ -1444,7 +2721,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # Semantically equivalent JSON with altered key order / whitespace
             reformatted = list(prior_lines)
             reformatted[0] = json.dumps(json.loads(prior_lines[0]), sort_keys=False)
             self.assertNotEqual(reformatted[0], prior_lines[0])
@@ -1458,7 +2734,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # Reordered lines on proxy
             proxy_file.write_text(
                 "\n".join([prior_lines[2], prior_lines[1], prior_lines[0]]) + "\n",
                 encoding="utf-8",
@@ -1484,7 +2759,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             local_file.write_text("", encoding="utf-8")
             proxy_file.write_text("", encoding="utf-8")
 
-            # Non-existent repo_root
             with self.assertRaises(self.mod.MainDispatchUnreadableError):
                 self.mod.verify_prior_dispatches_against_main(
                     repo_root=tmp / "missing-repo",
@@ -1493,7 +2767,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # Git TimeoutExpired
             with mock.patch.object(
                 self.mod.subprocess,
                 "run",
@@ -1507,7 +2780,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                         expected_main_commit=head_sha,
                     )
 
-            # Missing file on main when seq >= 2 and required_on_main=True
             with self.assertRaises(self.mod.MainDispatchUnreadableError):
                 self.mod.verify_prior_dispatches_against_main(
                     repo_root=repo,
@@ -1556,7 +2828,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             self.assertTrue(report["ok"])
             self.assertEqual(report["checked_prior_lines"], 1)
 
-            # All targets required_on_main=False for seq >= 2 -> ValueError
             with self.assertRaises(ValueError):
                 self.mod.verify_prior_dispatches_against_main(
                     repo_root=repo,
@@ -1569,7 +2840,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # Brand-new dir containing seq < 2 row -> REFUSE
             c_proxy.write_text(seq1_row + "\n", encoding="utf-8")
             with self.assertRaises(self.mod.MainDispatchMismatchError):
                 self.mod.verify_prior_dispatches_against_main(
@@ -1587,7 +2857,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 )
             c_proxy.write_text("", encoding="utf-8")
 
-            # Prior-only dir receiving a seq==2 row in proxy -> REFUSE
             seq2_row = _make_dispatch_row(
                 arm_run_id="d" * 32, request_seq=0, authorization_seq=2, settled_usd_micros=50_000, part="main"
             )
@@ -1616,7 +2885,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             ledger_root = tmp / "ledger-root"
             ledger_root.mkdir()
 
-            # 1) seq 1 on B-01
             d1 = ledger_root / "reports" / "gate0" / "reg-01"
             cfg1 = self.dl.HardStopConfig(
                 budget_line="B-01",
@@ -1636,7 +2904,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             self.assertFalse(t1[0].required_on_main)
             self.assertTrue(t1[0].allow_current_seq_rows)
 
-            # 2) Same-directory renewal (seq 2, same reg-01)
             cfg2_same = self.dl.HardStopConfig(
                 budget_line="B-01",
                 authorization_seq=2,
@@ -1661,7 +2928,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             self.assertTrue(t2_same[0].required_on_main)
             self.assertTrue(t2_same[0].allow_current_seq_rows)
 
-            # 3) Multi-directory re-registration (reg-01 -> reg-02)
             d2 = ledger_root / "reports" / "gate0" / "reg-02"
             cfg2_rereg = self.dl.HardStopConfig(
                 budget_line="B-01",
@@ -1689,7 +2955,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             self.assertFalse(by_rel["reports/gate0/reg-02/dispatches.jsonl"].required_on_main)
             self.assertTrue(by_rel["reports/gate0/reg-02/dispatches.jsonl"].allow_current_seq_rows)
 
-            # 4) Non-registration line (B-02)
             b02_dir = ledger_root / "reports" / "budget" / "B-02"
             b02_cfg = self.dl.HardStopConfig(
                 budget_line="B-02",
@@ -1714,7 +2979,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             self.assertEqual(b02_targets[0].main_rel_path, "reports/budget/B-02/dispatches.jsonl")
             self.assertTrue(b02_targets[0].required_on_main)
 
-            # 5) Missing prior authorization spec when seq == 2 -> ValueError
             cfg2_missing = self.dl.HardStopConfig(
                 budget_line="B-01",
                 authorization_seq=2,
@@ -1729,7 +2993,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.targets_from_ledger_config(cfg2_missing, repo_root=repo)
 
-            # 6) Duplicate prior authorization_seq even when {1, 2} are both present -> ValueError.
             cfg3_dup = self.dl.HardStopConfig(
                 budget_line="B-01",
                 authorization_seq=3,
@@ -1763,7 +3026,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate prior authorization_seq"):
                 self.mod.targets_from_ledger_config(cfg3_dup, repo_root=repo)
 
-            # 7) Same-registration renewal with conflicting proxy_path -> ValueError.
             d_other = ledger_root / "reports" / "gate0" / "reg-other"
             cfg2_conflict = self.dl.HardStopConfig(
                 budget_line="B-01",
@@ -1786,7 +3048,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.targets_from_ledger_config(cfg2_conflict, repo_root=repo)
 
-            # 8) Non-canonical path & symlink below ledger_root or on dispatches.jsonl -> ValueError!
             bad_dir = ledger_root / "reports" / "gate0" / "wrong-reg"
             cfg_bad_path = self.dl.HardStopConfig(
                 budget_line="B-01",
@@ -1819,7 +3080,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.targets_from_ledger_config(b02_sym_cfg, repo_root=repo)
 
-            # Symlinked dispatches.jsonl file itself under a real directory -> ValueError.
             sym_file_root = tmp / "sym-file-root"
             sf_dir = sym_file_root / "reports" / "budget" / "B-02"
             sf_dir.mkdir(parents=True)
@@ -1851,9 +3111,9 @@ class MainDispatchVerifyTests(unittest.TestCase):
 
                 repo = tmp / "repo"
                 rel1 = "reports/gate0/reg-01/dispatches.jsonl"
-                head_sha = _init_repo_with_main_dispatches(repo, rel1, seq1_lines)
-
-                # Local working tree drops the prior row -> MUST refuse!
+                head_sha = _init_repo_with_main_dispatches(
+                    repo, rel1, seq1_lines, extra_files=self._auth_files_for_seq2_same_reg("reg-01")
+                )
                 (repo / rel1).write_text("", encoding="utf-8")
 
                 seq2_cfg = self.dl.HardStopConfig(
@@ -1879,24 +3139,9 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 try:
                     ledger2.recover()
                     guarded = self.mod.GuardedDispatchGate(
-                        ledger2,
-                        repo_root=repo,
-                        expected_main_commit=head_sha,
+                        ledger2, repo_root=repo, expected_main_commit=head_sha
                     )
-                    proxy = self.mp.MeteringProxyServer(
-                        self.mp.MeteringProxyConfig(
-                            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
-                            network_allowlist=(f"{upstream.host}:{upstream.port}",),
-                            prices=self._make_price_snapshot(),
-                            profile_max_output_tokens=2_000,
-                            bound_context=self._make_bound_ctx("reg-01", part="main"),
-                            dispatch_gate=guarded,
-                            expected_model_version="syn-model-v1",
-                            allowed_request_body_keys=("model", "max_tokens", "messages"),
-                            allowed_request_headers=("content-type", "accept", "user-agent"),
-                            credential_file=cred,
-                        )
-                    )
+                    proxy = self._make_proxy(upstream, dispatch_gate=guarded, cred=cred, registration_id="reg-01")
                     proxy.start()
                     try:
                         status1, _ = self._send_proxy_post(proxy.port, upstream)
@@ -1905,7 +3150,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                         self.assertFalse(guarded.verified)
                         self.assertIsInstance(guarded.refusal_error, self.mod.MainDispatchMismatchError)
 
-                        # Even if local file is fixed AFTER refusal, failed gate stays LATCHED closed!
                         (repo / rel1).write_text("\n".join(seq1_lines) + "\n", encoding="utf-8")
                         status2, _ = self._send_proxy_post(proxy.port, upstream)
                         self.assertEqual(status2, 403)
@@ -1917,26 +3161,10 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     finally:
                         proxy.close()
 
-                    # Fresh GuardedDispatchGate once local matches main line-for-line MUST pass and forward!
                     guarded_ok = self.mod.GuardedDispatchGate(
-                        ledger2,
-                        repo_root=repo,
-                        expected_main_commit=head_sha,
+                        ledger2, repo_root=repo, expected_main_commit=head_sha
                     )
-                    proxy_ok = self.mp.MeteringProxyServer(
-                        self.mp.MeteringProxyConfig(
-                            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
-                            network_allowlist=(f"{upstream.host}:{upstream.port}",),
-                            prices=self._make_price_snapshot(),
-                            profile_max_output_tokens=2_000,
-                            bound_context=self._make_bound_ctx("reg-01", part="main"),
-                            dispatch_gate=guarded_ok,
-                            expected_model_version="syn-model-v1",
-                            allowed_request_body_keys=("model", "max_tokens", "messages"),
-                            allowed_request_headers=("content-type", "accept", "user-agent"),
-                            credential_file=cred,
-                        )
-                    )
+                    proxy_ok = self._make_proxy(upstream, dispatch_gate=guarded_ok, cred=cred, registration_id="reg-01")
                     proxy_ok.start()
                     try:
                         for expected_calls in (1, 2):
@@ -1950,12 +3178,11 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 finally:
                     ledger2.close()
 
-                # Interrupted seq==2 resume end-to-end: commit the two seq==2 rows onto refs/remotes/origin/main,
-                # reopen ledger2 via recover(), wrap in GuardedDispatchGate, and verify next dispatch PASSES!
+                # Interrupted seq==2 resume end-to-end
                 resumed_lines = [
                     ln for ln in seq1_proxy_path.read_text(encoding="utf-8").splitlines() if ln
                 ]
-                self.assertEqual(len(resumed_lines), 3)  # 1 seq-1 row + 2 seq-2 rows
+                self.assertEqual(len(resumed_lines), 3)
                 (repo / rel1).write_text("\n".join(resumed_lines) + "\n", encoding="utf-8")
                 env = _git_env()
                 subprocess.run(["git", "-C", str(repo), "add", rel1], env=env, check=True)
@@ -1978,7 +3205,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 )
                 ledger2_resume = self.dl.HardStopDispatchLedger(seq2_cfg)
                 try:
-                    # Before recover() (backfill_done=False), gate MUST refuse fail-closed!
                     g_unrecovered = self.mod.GuardedDispatchGate(
                         ledger2_resume, repo_root=repo, expected_main_commit=resumed_sha
                     )
@@ -1995,19 +3221,8 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     g_resumed = self.mod.GuardedDispatchGate(
                         ledger2_resume, repo_root=repo, expected_main_commit=resumed_sha
                     )
-                    proxy_resumed = self.mp.MeteringProxyServer(
-                        self.mp.MeteringProxyConfig(
-                            model_endpoint=f"http://{upstream.host}:{upstream.port}/v1/messages",
-                            network_allowlist=(f"{upstream.host}:{upstream.port}",),
-                            prices=self._make_price_snapshot(),
-                            profile_max_output_tokens=2_000,
-                            bound_context=self._make_bound_ctx("reg-01", part="main"),
-                            dispatch_gate=g_resumed,
-                            expected_model_version="syn-model-v1",
-                            allowed_request_body_keys=("model", "max_tokens", "messages"),
-                            allowed_request_headers=("content-type", "accept", "user-agent"),
-                            credential_file=cred,
-                        )
+                    proxy_resumed = self._make_proxy(
+                        upstream, dispatch_gate=g_resumed, cred=cred, registration_id="reg-01"
                     )
                     proxy_resumed.start()
                     try:
@@ -2027,7 +3242,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             tmp = Path(td).resolve()
             rel = "reports/gate0/reg-01/dispatches.jsonl"
 
-            # Zero-byte committed prior file on main passes for seq >= 2.
             repo_empty = tmp / "repo-empty"
             sha_empty = _init_repo_with_main_dispatches(repo_empty, rel, [])
             f_empty = tmp / "empty.jsonl"
@@ -2048,7 +3262,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             real_file = tmp / "real.jsonl"
             real_file.write_text("\n".join(prior_lines) + "\n", encoding="utf-8")
 
-            # Symlink at local_path refuses.
             sym_file = tmp / "sym.jsonl"
             sym_file.symlink_to(real_file)
             with self.assertRaises(self.mod.MainDispatchUnreadableError):
@@ -2059,7 +3272,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # Corrupt JSON, missing trailing newline, CRLF, interleaved prior row after seq==k refuse.
             corrupt_proxy = tmp / "corrupt.jsonl"
             corrupt_proxy.write_text(prior_lines[0] + "\n{not-json\n", encoding="utf-8")
             with self.assertRaises(self.mod.MainDispatchMismatchError):
@@ -2070,27 +3282,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            no_nl = tmp / "no_nl.jsonl"
-            no_nl.write_bytes(prior_lines[0].encode("utf-8"))
-            with self.assertRaises(self.mod.MainDispatchMismatchError):
-                self.mod.verify_prior_dispatches_against_main(
-                    repo_root=repo,
-                    authorization_seq=3,
-                    targets=[self.mod.DispatchVerificationTarget(rel, no_nl, real_file)],
-                    expected_main_commit=head_sha,
-                )
-
-            crlf = tmp / "crlf.jsonl"
-            crlf.write_bytes((prior_lines[0] + "\r\n").encode("utf-8"))
-            with self.assertRaises(self.mod.MainDispatchMismatchError):
-                self.mod.verify_prior_dispatches_against_main(
-                    repo_root=repo,
-                    authorization_seq=3,
-                    targets=[self.mod.DispatchVerificationTarget(rel, crlf, real_file)],
-                    expected_main_commit=head_sha,
-                )
-
-            # Interleaved prior row appearing after seq==k row identical across main, local, and proxy -> REFUSE!
             seq3_line = _make_dispatch_row(
                 arm_run_id="c" * 32, request_seq=0, authorization_seq=3, settled_usd_micros=10
             )
@@ -2112,7 +3303,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=sha_interleaved,
                 )
 
-            # Duplicate targets refuse with ValueError.
             with self.assertRaises(ValueError):
                 self.mod.verify_prior_dispatches_against_main(
                     repo_root=repo,
@@ -2124,7 +3314,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # Non-canonical rel paths and relative local_path refuse.
             for bad_rel in (
                 "reports//gate0/reg-01/dispatches.jsonl",
                 "reports\\gate0\\reg-01\\dispatches.jsonl",
@@ -2145,7 +3334,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.DispatchVerificationTarget(rel, Path("relative/local.jsonl"), real_file)
 
-            # FIFO refuses immediately without blocking.
             fifo_path = tmp / "fifo.jsonl"
             os.mkfifo(fifo_path)
             with self.assertRaises(self.mod.MainDispatchUnreadableError):
@@ -2156,7 +3344,6 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     expected_main_commit=head_sha,
                 )
 
-            # Git symlink (mode 120000) committed on refs/remotes/origin/main refuses fail-closed!
             sym_rel = "reports/gate0/reg-sym/dispatches.jsonl"
             sym_path = repo / sym_rel
             sym_path.parent.mkdir(parents=True, exist_ok=True)

@@ -76,3 +76,17 @@ fn descriptor_guard_detects_small_description_drift_and_over_budget_bytes() {
         Err("descriptor exceeds 2000 bytes")
     );
 }
+
+#[test]
+fn evo_mcp_descriptors_match_evo_mcp_schema_single_source_byte_for_byte() {
+    let mcp_descriptors = tool_descriptors().expect("evo_mcp tool descriptors");
+    let schema_descriptors =
+        evo_mcp_schema::v1_tool_descriptors().expect("evo_mcp_schema v1 tool descriptors");
+    assert_eq!(mcp_descriptors.len(), 4);
+    assert_eq!(mcp_descriptors, schema_descriptors);
+    assert_eq!(
+        serde_json::to_vec(&mcp_descriptors).unwrap(),
+        serde_json::to_vec(&schema_descriptors).unwrap(),
+        "evo_mcp and evo_mcp_schema must produce byte-for-byte identical descriptor lists"
+    );
+}
