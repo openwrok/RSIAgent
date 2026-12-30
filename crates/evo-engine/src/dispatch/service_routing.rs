@@ -1,14 +1,22 @@
-//! Model service routing: not wired yet.
+//! Model routing policy binding (plan2:AM-29).
 use super::*;
+use crate::service_registration::transport_code_digest;
+use evo_storage::routing::parse_routing_bind_request;
 
 pub(super) const OPERATIONS: [&str; 1] = ["service.routing.bind"];
 
 pub(super) async fn run(
-    _ctx: &Context,
-    _store: &Store,
+    ctx: &Context,
+    store: &Store,
     _config: &CommandConfig,
     _operation: &str,
-    _payload: Value,
+    payload: Value,
 ) -> std::result::Result<Value, CommandError> {
-    Err(Error::Invalid("management_operation_not_wired".into()).into())
+    let request = parse_routing_bind_request(&payload)?;
+    let mut session = store.session().await?;
+    let response = session
+        .bind_routing_policy(ctx, &request, &transport_code_digest(), store.now_millis()?)
+        .await?;
+    session.commit().await?;
+    Ok(serde_json::to_value(response).map_err(|_| Error::Internal)?)
 }
