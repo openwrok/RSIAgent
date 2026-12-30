@@ -925,6 +925,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
 "crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
 "crates/evo-storage/src/revocation.rs::valid_tombstone" = 1
+"crates/evo-storage/src/upgrade_scan.rs::check_run_service_run_collisions" = 1
 "scripts/restore_backup.py::verify_delta" = 1
 "scripts/restore_backup.py::verify_delta_event" = 1
 
@@ -997,6 +998,8 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-storage/src/projection.rs::const CANDIDATE_V2" = 1
 "crates/evo-storage/src/projection.rs::parts" = 1
 "crates/evo-storage/src/projection.rs::top" = 1
+"crates/evo-storage/src/upgrade_scan.rs::const AUTHENTICATED_BUNDLE_V3_SCHEMA" = 1
+"crates/evo-storage/src/upgrade_scan.rs::const RELEASE_CANDIDATE_V2_SCHEMA" = 1
 
 # Counts of registered names written into the catalog and its tests (plan2:D-90).
 [[inventory]]

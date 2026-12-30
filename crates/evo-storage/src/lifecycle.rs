@@ -5285,7 +5285,7 @@ async fn read_facts_at(path: &Path, role: LedgerRole) -> Result<ControlPlaneFact
 
 /// A database file whose header says WAL mode (file format write/read version
 /// bytes 18 and 19 are both 2) while neither `<path>-wal` nor `<path>-shm` exists.
-fn is_unopened_wal_database(path: &Path) -> bool {
+pub(crate) fn is_unopened_wal_database(path: &Path) -> bool {
     use std::io::Read;
     let mut header = [0u8; 20];
     let header_says_wal = std::fs::File::open(path)
