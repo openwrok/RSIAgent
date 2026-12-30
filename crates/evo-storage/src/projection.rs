@@ -7,10 +7,13 @@
 //! Only formal reports are projected. Whoever later writes a descriptive report
 //! writes its row in the same transaction.
 
-use crate::{REDACTED_SCHEMA, Store, internal, upstream_rows_in_tx};
+use crate::{REDACTED_SCHEMA, Session, Store, internal, upstream_rows_in_tx};
 use evo_core::contract::{ResolvedBundle, ResolvedBundleV3, SkillSnapshot, ValueOrigin};
 use evo_core::evaluation::Verdict;
-use evo_core::{Error, Result, Strategy, canonical_fingerprint, fingerprint, hash, identifier};
+use evo_core::memory_policy::MemoryPolicyV1;
+use evo_core::{
+    Context, Error, Result, Strategy, canonical_fingerprint, fingerprint, hash, identifier,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, Sqlite, Transaction};
@@ -260,6 +263,81 @@ macro_rules! bundle {
 bundle!(ResolvedBundle);
 bundle!(ResolvedBundleV3);
 
+/// Canonical edit-manifest digest stored in `view_candidate_index` and
+/// recomputed from the candidate bundle on approval (plan2:AM-40, plan2:D-74).
+pub fn candidate_edit_manifest_digest(
+    schema_version: &str,
+    parent_digest: &str,
+    origins: &[ValueOrigin],
+    skill: &SkillSnapshot,
+    improver: &Strategy,
+    memory_policy: Option<&MemoryPolicyV1>,
+) -> Result<String> {
+    canonical_fingerprint(&(
+        "rsia.candidate_edit_manifest.v1",
+        schema_version,
+        parent_digest,
+        origins,
+        skill,
+        improver,
+        memory_policy,
+    ))
+}
+
+/// Candidate projection row fields written atomically on candidate staging
+/// (plan2:AM-40, plan2:D-74).
+#[derive(Debug, Clone, Copy)]
+pub struct CandidateProjectionInput<'a> {
+    pub candidate_id: &'a str,
+    pub parent_digest: &'a str,
+    pub bundle_digest: &'a str,
+    pub edit_manifest_digest: &'a str,
+    pub profile_id: &'a str,
+    pub proposer_actor: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportKind {
+    Formal,
+    Descriptive,
+}
+
+impl ReportKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Formal => "formal",
+            Self::Descriptive => "descriptive",
+        }
+    }
+}
+
+/// Report projection row fields written atomically when a formal or
+/// descriptive evaluation report is persisted (plan2:AM-40, plan2:D-74).
+#[derive(Debug, Clone, Copy)]
+pub struct ReportProjectionInput<'a> {
+    pub report_id: &'a str,
+    pub report_digest: &'a str,
+    pub record_kind: &'a str,
+    pub report_kind: ReportKind,
+    pub verdict: &'a str,
+    pub grader_isolation: Option<&'a str>,
+    pub applicable_config_json: &'a str,
+    pub model_unverified: bool,
+}
+
+fn validate_hex64(value: &str, label: &str) -> Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Error::Invalid(format!(
+            "{label}: expected 64 lowercase hex"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_candidate<B>(id: &str, body: &str) -> Option<Candidate>
 where
     B: Bundle + serde::de::DeserializeOwned,
@@ -280,16 +358,14 @@ where
         return None;
     }
     // Neither stored bundle version has a memory policy.
-    let memory_policy: Option<Value> = None;
-    let edit_manifest_digest = canonical_fingerprint(&(
-        "rsia.candidate_edit_manifest.v1",
+    let edit_manifest_digest = candidate_edit_manifest_digest(
         bundle.schema_version,
         bundle.parent_digest,
         bundle.origins,
         bundle.skill,
         bundle.improver,
-        memory_policy,
-    ))
+        None,
+    )
     .ok()?;
     Some(Candidate {
         parent_digest: record.parent_digest,
@@ -996,4 +1072,319 @@ async fn missing_rows(tx: &mut Transaction<'_, Sqlite>, sources: &Sources) -> Re
         missing += u64::from(!has_row(tx, HAS_REPORT, key).await?);
     }
     Ok(missing)
+}
+
+impl Session {
+    /// Atomically projects a newly staged candidate into `view_candidate_index`
+    /// in the caller's write transaction (plan2:AM-40, plan2:D-74).
+    /// Idempotent when a row for `(namespace, candidate_id)` already exists.
+    pub async fn project_candidate_staged(
+        &mut self,
+        ctx: &Context,
+        input: &CandidateProjectionInput<'_>,
+    ) -> Result<()> {
+        identifier(ctx.namespace())?;
+        identifier(input.candidate_id)?;
+        identifier(input.profile_id)?;
+        identifier(input.proposer_actor)?;
+        validate_hex64(input.parent_digest, "parent_digest")?;
+        validate_hex64(input.bundle_digest, "bundle_digest")?;
+        validate_hex64(input.edit_manifest_digest, "edit_manifest_digest")?;
+        let key = (ctx.namespace().to_owned(), input.candidate_id.to_owned());
+        if has_row(&mut self.tx, HAS_CANDIDATE, &key).await? {
+            return Ok(());
+        }
+        let seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM view_candidate_index WHERE namespace=?",
+        )
+        .bind(ctx.namespace())
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let created_at_ms = self.now_millis()?;
+        sqlx::query(
+            "INSERT INTO view_candidate_index(namespace,seq,candidate_id,parent_digest,
+             bundle_digest,edit_manifest_digest,report_id,report_digest,profile_id,
+             proposer_actor,state,created_at_ms) VALUES(?,?,?,?,?,?,NULL,NULL,?,?,'pending',?)",
+        )
+        .bind(ctx.namespace())
+        .bind(seq)
+        .bind(input.candidate_id)
+        .bind(input.parent_digest)
+        .bind(input.bundle_digest)
+        .bind(input.edit_manifest_digest)
+        .bind(input.profile_id)
+        .bind(input.proposer_actor)
+        .bind(created_at_ms)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    /// Verifies that an existing `view_candidate_index` row agrees with the
+    /// candidate bundle's recomputed parent, bundle, and edit-manifest digests
+    /// (plan2:AM-40, plan2:D-74). No-op when the row does not exist yet.
+    pub async fn verify_candidate_projection_manifest(
+        &mut self,
+        ctx: &Context,
+        candidate_id: &str,
+        parent_digest: &str,
+        bundle_digest: &str,
+        edit_manifest_digest: &str,
+    ) -> Result<()> {
+        identifier(ctx.namespace())?;
+        identifier(candidate_id)?;
+        validate_hex64(parent_digest, "parent_digest")?;
+        validate_hex64(bundle_digest, "bundle_digest")?;
+        validate_hex64(edit_manifest_digest, "edit_manifest_digest")?;
+        let row = sqlx::query(
+            "SELECT parent_digest,bundle_digest,edit_manifest_digest
+             FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+        )
+        .bind(ctx.namespace())
+        .bind(candidate_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let stored_parent: String = row.try_get("parent_digest").map_err(internal)?;
+        let stored_bundle: String = row.try_get("bundle_digest").map_err(internal)?;
+        let stored_manifest: String = row.try_get("edit_manifest_digest").map_err(internal)?;
+        if stored_parent != parent_digest
+            || stored_bundle != bundle_digest
+            || stored_manifest != edit_manifest_digest
+        {
+            return Err(Error::Conflict(
+                "candidate projection manifest mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Attaches a completed formal report's id and digest to a candidate's
+    /// projection row in the same write transaction (plan2:AM-40, plan2:D-74).
+    pub async fn project_candidate_report(
+        &mut self,
+        ctx: &Context,
+        candidate_id: &str,
+        report_id: &str,
+        report_digest: &str,
+    ) -> Result<()> {
+        identifier(ctx.namespace())?;
+        identifier(candidate_id)?;
+        identifier(report_id)?;
+        validate_hex64(report_digest, "report_digest")?;
+        sqlx::query(
+            "UPDATE view_candidate_index SET report_id=?,report_digest=?
+             WHERE namespace=? AND candidate_id=?",
+        )
+        .bind(report_id)
+        .bind(report_digest)
+        .bind(ctx.namespace())
+        .bind(candidate_id)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    /// Recomputes a candidate's `view_candidate_index.state` from all stored
+    /// releases for that candidate using the same rule as backfill, never
+    /// un-revoking a `revoked` row (plan2:AM-40, plan2:D-74).
+    pub async fn sync_candidate_projection_state(
+        &mut self,
+        ctx: &Context,
+        candidate_id: &str,
+    ) -> Result<()> {
+        identifier(ctx.namespace())?;
+        identifier(candidate_id)?;
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+        )
+        .bind(ctx.namespace())
+        .bind(candidate_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let Some(current) = current else {
+            return Ok(());
+        };
+        if current == "revoked" {
+            return Ok(());
+        }
+        let release_states: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(body,'$.state') FROM objects
+             WHERE namespace=? AND kind='release'
+               AND json_extract(body,'$.schema_version')=?
+               AND json_extract(body,'$.candidate_id')=?
+               AND json_type(body,'$.state')='text'",
+        )
+        .bind(ctx.namespace())
+        .bind(RELEASE)
+        .bind(candidate_id)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let next = candidate_state(false, &release_states);
+        sqlx::query(
+            "UPDATE view_candidate_index SET state=?
+             WHERE namespace=? AND candidate_id=? AND state <> 'revoked'",
+        )
+        .bind(next)
+        .bind(ctx.namespace())
+        .bind(candidate_id)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    /// Atomically projects an evaluation report into `view_report_index` in
+    /// the caller's write transaction (plan2:AM-40, plan2:D-74). If a row
+    /// already exists (for example on late re-derivation of an early-stopped
+    /// report), updates its digest and verdict while keeping `seq`,
+    /// `created_at_ms`, and any existing `revoked` state intact.
+    pub async fn project_report_recorded(
+        &mut self,
+        ctx: &Context,
+        input: &ReportProjectionInput<'_>,
+    ) -> Result<()> {
+        identifier(ctx.namespace())?;
+        identifier(input.report_id)?;
+        validate_hex64(input.report_digest, "report_digest")?;
+        if input.record_kind.is_empty() || input.record_kind.len() > 64 {
+            return Err(Error::Invalid("record_kind out of bounds".into()));
+        }
+        if input.verdict.is_empty() || input.verdict.len() > 64 {
+            return Err(Error::Invalid("verdict out of bounds".into()));
+        }
+        if let Some(isolation) = input.grader_isolation
+            && isolation != "distinct_uid"
+        {
+            return Err(Error::Invalid("unsupported grader_isolation".into()));
+        }
+        if input.applicable_config_json.len() > 8192
+            || serde_json::from_str::<Value>(input.applicable_config_json).is_err()
+        {
+            return Err(Error::Invalid("invalid applicable_config_json".into()));
+        }
+        let key = (ctx.namespace().to_owned(), input.report_id.to_owned());
+        if has_row(&mut self.tx, HAS_REPORT, &key).await? {
+            sqlx::query(
+                "UPDATE view_report_index
+                 SET report_digest=?,record_kind=?,report_kind=?,verdict=?,
+                     grader_isolation=?,applicable_config_json=?,model_unverified=?
+                 WHERE namespace=? AND report_id=?",
+            )
+            .bind(input.report_digest)
+            .bind(input.record_kind)
+            .bind(input.report_kind.as_str())
+            .bind(input.verdict)
+            .bind(input.grader_isolation)
+            .bind(input.applicable_config_json)
+            .bind(i64::from(input.model_unverified))
+            .bind(ctx.namespace())
+            .bind(input.report_id)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+            return Ok(());
+        }
+        let seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM view_report_index WHERE namespace=?",
+        )
+        .bind(ctx.namespace())
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let created_at_ms = self.now_millis()?;
+        sqlx::query(
+            "INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,
+             report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,
+             state,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,'active',?)",
+        )
+        .bind(ctx.namespace())
+        .bind(seq)
+        .bind(input.report_id)
+        .bind(input.report_digest)
+        .bind(input.record_kind)
+        .bind(input.report_kind.as_str())
+        .bind(input.verdict)
+        .bind(input.grader_isolation)
+        .bind(input.applicable_config_json)
+        .bind(i64::from(input.model_unverified))
+        .bind(created_at_ms)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+}
+
+/// Extracts the logical `report_id` from a `rsia.typed_artifact_envelope.v1`
+/// JSON object representing a formal report or evaluation ticket.
+pub(crate) fn report_id_from_envelope(record_kind: &str, value: &Value) -> Option<String> {
+    let payload = value.get("payload")?;
+    match record_kind {
+        FORMAL_KIND => match payload.get("schema_version").and_then(Value::as_str) {
+            None => payload.get("ticket_id").and_then(Value::as_str),
+            Some(FORMAL_V3) => payload
+                .get("result")
+                .and_then(|r| r.get("ticket_id"))
+                .and_then(Value::as_str),
+            Some(FORMAL_DERIVED) => payload.get("report_id").and_then(Value::as_str),
+            Some(_) => None,
+        }
+        .map(str::to_owned),
+        TICKET_KIND => payload.get("id").and_then(Value::as_str).map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Marks a candidate's projection row (and any report row attached to it) as
+/// `revoked` inside the revocation cleanup transaction (plan2:AM-40, plan2:D-74).
+pub(crate) async fn mark_candidate_projection_revoked(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    candidate_id: &str,
+) -> Result<()> {
+    let attached_report: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT report_id FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+    )
+    .bind(namespace)
+    .bind(candidate_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    sqlx::query(
+        "UPDATE view_candidate_index SET state='revoked' WHERE namespace=? AND candidate_id=?",
+    )
+    .bind(namespace)
+    .bind(candidate_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if let Some(Some(report_id)) = attached_report {
+        mark_report_projection_revoked(tx, namespace, &report_id).await?;
+    }
+    Ok(())
+}
+
+/// Marks a report's projection row as `revoked` inside the revocation cleanup
+/// transaction (plan2:AM-40, plan2:D-74).
+pub(crate) async fn mark_report_projection_revoked(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    report_id: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE view_report_index SET state='revoked' WHERE namespace=? AND report_id=?")
+        .bind(namespace)
+        .bind(report_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+    Ok(())
 }
