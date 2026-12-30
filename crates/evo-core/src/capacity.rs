@@ -298,6 +298,8 @@ pub const MAX_MEMORY_ACCEPTANCES: u64 = 50_000;
 pub const MAX_MEMORY_POLICY_ENABLEMENTS: u64 = 1_000;
 pub const MAX_DEV_CHANNEL_ENABLEMENTS: u64 = 1_000;
 pub const MAX_FINDING_ACKS: u64 = 10_000;
+/// Registered capacity bound name for `rsia.finding_ack.v1` (`plan2:H3-04`, `plan2:D-81`).
+pub const FINDING_ACKS_LIMIT_NAME: &str = "finding_acks";
 /// Each development compiler profile, empty root and profile selection record.
 pub const MAX_DEV_PROFILE_RECORDS_PER_NAMESPACE: u64 = 1;
 pub const MAX_DEV_PARENT_SELECTIONS: u64 = 1_200;
@@ -307,6 +309,7 @@ pub const MAX_DELIVERY_SURFACE_SELECTIONS_PER_POINTER: u64 = 1;
 pub const MAX_FORMAL_REGISTRATION_VERSIONS: u64 = 1_000;
 pub const MAX_META_HOLDOUTS: u64 = 10;
 pub const MAX_HOST_CERTIFICATIONS: u64 = 100;
+pub const HOST_CERTIFICATIONS_CAPACITY_NAME: &str = "host_certifications";
 pub const MAX_ROUTING_POLICIES: u64 = 1_000;
 pub const MAX_ROUTING_BINDINGS: u64 = 10_000;
 pub const MAX_ACTIVE_MODEL_SERVICES: u64 = 1_000;

@@ -16,7 +16,15 @@ class ProductionOpenTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="rsia-writer-inventory-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        for relative in ("apps/rsia/src/main.rs", "crates/evo-engine/src/bin/formal_local_host.rs", "crates/evo-engine/src/formal_authority.rs", "crates/evo-engine/src/data_directory_lock.rs", "crates/evo-storage/src/lib.rs", "apps/rsia-bench/src/capacity.rs"):
+        for relative in (
+            "apps/rsia/src/main.rs",
+            "crates/evo-engine/src/bin/formal_local_host.rs",
+            "crates/evo-engine/src/formal_authority.rs",
+            "crates/evo-engine/src/data_directory_lock.rs",
+            "crates/evo-storage/src/lib.rs",
+            "crates/evo-storage/src/upgrade_snapshot.rs",
+            "apps/rsia-bench/src/capacity.rs",
+        ):
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text((ROOT / relative).read_text())
@@ -210,6 +218,52 @@ const C: char = '{';
         for text in ('"unclosed', 'r##"unclosed'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 lexical_code(text)
+
+    def test_unregistered_open_upgrade_database_caller_and_alias_rejected(self):
+        for source in (
+            "async fn rogue() { evo_storage::upgrade_snapshot::open_upgrade_database(p).await; }",
+            "use evo_storage::upgrade_snapshot::open_upgrade_database as hidden_open;\nasync fn rogue() { hidden_open(p).await; }",
+            "fn rogue() { let f = open_upgrade_database; }",
+        ):
+            with self.subTest(source=source):
+                self.extra(source)
+                self.assertTrue(check_tree(self.root))
+
+    def test_upgrade_snapshot_missing_gate_early_drop_or_missing_close_rejected(self):
+        path = self.root / "apps/rsia/src/main.rs"
+        original = path.read_text()
+        start = original.index("async fn upgrade_snapshot(")
+        for old, new in (
+            ("mount_gate(&db_path, None)", "other_gate(&db_path, None)"),
+            ("let mut handle =", "drop(_data_lock); let mut handle ="),
+            ("handle.close().await", "drop(handle)"),
+        ):
+            with self.subTest(old=old):
+                path.write_text(original)
+                self.assertEqual(check_tree(self.root), [])
+                self.assertIn(old, original[start:])
+                path.write_text(original[:start] + original[start:].replace(old, new, 1))
+                self.assertTrue(check_tree(self.root))
+                path.write_text(original)
+        path.write_text(original)
+
+    def test_open_upgrade_database_cannot_create_or_migrate(self):
+        path = self.root / "crates/evo-storage/src/upgrade_snapshot.rs"
+        original = path.read_text()
+        start = original.index("pub async fn open_upgrade_database(")
+        for old, new in (
+            (".create_if_missing(false)", ".create_if_missing(true)"),
+            (".read_only(true)", ".read_only(false)"),
+            ("let mut conn = opts", "let _ = sqlx::migrate!(); let mut conn = opts"),
+        ):
+            with self.subTest(old=old):
+                path.write_text(original)
+                self.assertEqual(check_tree(self.root), [])
+                self.assertIn(old, original[start:])
+                path.write_text(original[:start] + original[start:].replace(old, new, 1))
+                self.assertTrue(check_tree(self.root))
+                path.write_text(original)
+        path.write_text(original)
 
 
 if __name__ == "__main__": unittest.main()
