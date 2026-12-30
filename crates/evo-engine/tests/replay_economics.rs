@@ -2949,6 +2949,36 @@ async fn derived_economic_audit_propagates_real_formal_source_legacy() {
             && metadata["report"]["experiment_id"] == experiment_id
     );
     let evaluator = Context::new(namespace, actor, Role::Evaluator).unwrap();
+    // plan2:D-119 / plan2:A1-21: opening a captured Phase-1 DB whose namespace
+    // `other` has state without a revoke_watermark row must refuse with zero
+    // writes before migrations, then succeed once pre-upgrade backfill runs.
+    {
+        use evo_storage::sqlx::Connection;
+        let refused = match Store::open(&path).await {
+            Ok(_) => panic!("captured Phase-1 DB missing watermark for `other` must refuse"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(refused, Error::Conflict(ref msg) if msg.contains("missing source revoke watermark") && msg.contains("rsia upgrade-snapshot")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original_database,
+            "pre-migration refusal must leave captured Phase-1 DB byte-identical"
+        );
+        let url = format!("sqlite://{}", path.display());
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect(&url)
+            .await
+            .unwrap();
+        assert!(
+            evo_storage::insert_level0_revoke_watermark(&mut conn, "other")
+                .await
+                .unwrap()
+        );
+        conn.close().await.unwrap();
+    }
+    let before = ag163_image(&path);
     let store = Store::open(&path).await.unwrap();
     assert_eq!(store.integrity().await.unwrap(), "ok");
     let assert_unchanged_except_0008 = |image: &serde_json::Value, action: &str| {

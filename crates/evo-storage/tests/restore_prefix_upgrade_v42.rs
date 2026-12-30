@@ -55,9 +55,10 @@ const NOT_A_PREFIX: &str =
     "unsupported manifest migrations: not a prefix of the current migration set";
 const PREDATES: &str =
     "backup predates the root budget ledger (0005); protected facts cannot be verified";
-const RECEIPT_KEYS: [&str; 6] = [
+const RECEIPT_KEYS: [&str; 7] = [
     "backup_manifest_sha256",
     "isolated",
+    "new_namespaces",
     "receipt_scope",
     "replayed_revoke_events",
     "schema_version",
@@ -647,7 +648,8 @@ async fn assert_gate_facts_admit(restored: &Path, anchor: &Path) -> ControlPlane
         .collect();
     anchor_keys.sort_unstable();
     assert_eq!(anchor_keys, ANCHOR_KEYS);
-    assert_eq!(receipt["schema_version"], "rsia.restore_receipt.v2");
+    assert_eq!(receipt["schema_version"], "rsia.restore_receipt.v3");
+    assert_eq!(receipt["new_namespaces"], json!([]));
     assert_eq!(receipt["isolated"], json!(false));
     assert_eq!(receipt["receipt_scope"], "local_only_not_for_export");
 
