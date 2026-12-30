@@ -1021,3 +1021,8 @@ anchor = "plan2:D-115"
 name = "rsia.session_scope.v1"
 reason = "canonical digest preimage schema string used to derive sess: ScopeId values; never stored as a record"
 anchor = "plan2:D-53"
+
+[[not_a_format_added]]
+name = "rsia.non_goals_check.v1"
+reason = "read-only CLI JSON report emitted to stdout by scripts/check_non_goals.py; never stored as a record"
+anchor = "plan2:D-61"
