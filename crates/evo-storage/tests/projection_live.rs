@@ -705,3 +705,713 @@ async fn revocation_cleanup_marks_candidate_and_report_projections_revoked_atomi
     }
     assert_eq!(candidate_rows(&f2.path).await[0].3, "revoked");
 }
+
+async fn finish_cleanup(store: &Store, admin: &Context, job_id: &str, now: i64) {
+    let mut done = false;
+    for _ in 0..32 {
+        let step = LifecycleStore::cleanup_step(admin, store, job_id, 64, now)
+            .await
+            .unwrap();
+        if step.state == CleanupState::Complete {
+            done = true;
+            break;
+        }
+        assert!(
+            matches!(step.state, CleanupState::Pending | CleanupState::Running),
+            "unexpected cleanup state: {step:?}"
+        );
+    }
+    assert!(done, "revocation cleanup must reach Complete");
+}
+
+fn envelope_storage_id(record_kind: &str, logical_id: &str) -> String {
+    format!(
+        "e05-{}",
+        evo_core::fingerprint(&(record_kind, logical_id)).unwrap()
+    )
+}
+
+#[tokio::test]
+async fn post_revocation_report_projects_revoked_and_never_unrevokes() {
+    let f = fixture().await;
+    let now = evo_core::now().unwrap();
+    let parent_digest = hex("p-post");
+    let bundle_digest = hex("b-post");
+    let manifest_digest = hex("m-post");
+
+    // Case A: tombstone-only (before cleanup runs) -> newly projected report starts `revoked`.
+    let ticket_tomb_id = "ticket-post-tomb";
+    let ticket_tomb_sid = envelope_storage_id("evaluation_ticket_v2", ticket_tomb_id);
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-tomb",
+                f.admin.actor(),
+                &json!({"id": "run-tomb", "goal": "seed"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                "cand-tomb",
+                f.admin.actor(),
+                &json!({
+                    "id": "cand-tomb",
+                    "schema_version": "rsia.release_candidate.v2",
+                    "bundle_digest": bundle_digest,
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&f.admin, "artifact", "cand-tomb", "run", "run-tomb")
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                &ticket_tomb_sid,
+                f.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.typed_artifact_envelope.v1",
+                    "id": ticket_tomb_sid,
+                    "record_kind": "evaluation_ticket_v2",
+                    "payload": {
+                        "id": ticket_tomb_id,
+                        "candidate_digest": "cand-tomb",
+                        "candidate_dependency_binding": { "candidate_id": "cand-tomb" },
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-tomb".into(),
+        },
+        "tombstone_before_report",
+        now,
+    )
+    .await
+    .unwrap();
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: ticket_tomb_id,
+                    report_digest: &hex("rd-tomb"),
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: ReportKind::Formal,
+                    verdict: "invalid",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let rows = report_rows(&f.path).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].2.as_str(), rows[0].6.as_str()),
+        (ticket_tomb_id, "revoked")
+    );
+
+    // Case B: post-redaction (cleanup already completed) -> newly projected report starts `revoked`,
+    // and repeated project_candidate_staged cannot un-revoke the revoked candidate row.
+    let ticket_red_id = "ticket-post-red";
+    let ticket_red_sid = envelope_storage_id("evaluation_ticket_v2", ticket_red_id);
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-red",
+                f.admin.actor(),
+                &json!({"id": "run-red", "goal": "seed"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                "cand-red",
+                f.admin.actor(),
+                &json!({
+                    "id": "cand-red",
+                    "schema_version": "rsia.release_candidate.v2",
+                    "bundle_digest": bundle_digest,
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&f.admin, "artifact", "cand-red", "run", "run-red")
+            .await
+            .unwrap();
+        session
+            .project_candidate_staged(
+                &f.admin,
+                &CandidateProjectionInput {
+                    candidate_id: "cand-red",
+                    parent_digest: &parent_digest,
+                    bundle_digest: &bundle_digest,
+                    edit_manifest_digest: &manifest_digest,
+                    profile_id: "default",
+                    proposer_actor: "worker",
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let started_red = LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-red".into(),
+        },
+        "redact_before_report",
+        now,
+    )
+    .await
+    .unwrap();
+    finish_cleanup(&f.store, &f.admin, &started_red.job_id, now).await;
+    assert_eq!(candidate_rows(&f.path).await[0].3, "revoked");
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                &ticket_red_sid,
+                f.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.typed_artifact_envelope.v1",
+                    "id": ticket_red_sid,
+                    "record_kind": "evaluation_ticket_v2",
+                    "payload": {
+                        "id": ticket_red_id,
+                        "candidate_digest": "cand-red",
+                        "candidate_dependency_binding": { "candidate_id": "cand-red" },
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: ticket_red_id,
+                    report_digest: &hex("rd-red"),
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: ReportKind::Formal,
+                    verdict: "early_stopped",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        // Repeated staging on an already-revoked candidate cannot un-revoke it.
+        session
+            .project_candidate_staged(
+                &f.admin,
+                &CandidateProjectionInput {
+                    candidate_id: "cand-red",
+                    parent_digest: &parent_digest,
+                    bundle_digest: &bundle_digest,
+                    edit_manifest_digest: &manifest_digest,
+                    profile_id: "default",
+                    proposer_actor: "worker",
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    assert_eq!(candidate_rows(&f.path).await[0].3, "revoked");
+    let rows = report_rows(&f.path).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[1].2.as_str(), rows[1].6.as_str()),
+        (ticket_red_id, "revoked")
+    );
+
+    // Case C: existing active report updated after upstream tombstone flips to `revoked`,
+    // preserves `seq`/`created_at_ms`, and subsequent updates never flip `revoked` back to `active`.
+    let ticket_upd_id = "ticket-post-upd";
+    let ticket_upd_sid = envelope_storage_id("evaluation_ticket_v2", ticket_upd_id);
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-upd",
+                f.admin.actor(),
+                &json!({"id": "run-upd", "goal": "seed"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                "cand-upd",
+                f.admin.actor(),
+                &json!({
+                    "id": "cand-upd",
+                    "schema_version": "rsia.release_candidate.v2",
+                    "bundle_digest": bundle_digest,
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&f.admin, "artifact", "cand-upd", "run", "run-upd")
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                &ticket_upd_sid,
+                f.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.typed_artifact_envelope.v1",
+                    "id": ticket_upd_sid,
+                    "record_kind": "evaluation_ticket_v2",
+                    "payload": {
+                        "id": ticket_upd_id,
+                        "candidate_digest": "cand-upd",
+                        "candidate_dependency_binding": { "candidate_id": "cand-upd" },
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: ticket_upd_id,
+                    report_digest: &hex("rd-upd-1"),
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: ReportKind::Formal,
+                    verdict: "early_stopped",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let before_upd = report_rows(&f.path).await;
+    assert_eq!(before_upd[2].6, "active");
+    let orig_seq = before_upd[2].1;
+    let orig_ts = before_upd[2].7;
+
+    LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-upd".into(),
+        },
+        "tombstone_before_update",
+        now,
+    )
+    .await
+    .unwrap();
+    let d_upd_2 = hex("rd-upd-2");
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: ticket_upd_id,
+                    report_digest: &d_upd_2,
+                    record_kind: "formal_evaluation_v2",
+                    report_kind: ReportKind::Formal,
+                    verdict: "invalid",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let after_upd = report_rows(&f.path).await;
+    assert_eq!(
+        (
+            after_upd[2].1,
+            after_upd[2].3.as_str(),
+            after_upd[2].5.as_str(),
+            after_upd[2].6.as_str(),
+            after_upd[2].7
+        ),
+        (orig_seq, d_upd_2.as_str(), "invalid", "revoked", orig_ts)
+    );
+
+    // Even when a revoked report has no upstream tombstone (descriptive record kind),
+    // re-projecting it can never flip `revoked` back to `active`.
+    let d_upd_3 = hex("rd-upd-3");
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .project_report_recorded(
+                &f.admin,
+                &ReportProjectionInput {
+                    report_id: ticket_upd_id,
+                    report_digest: &d_upd_3,
+                    record_kind: "descriptive_report_v1",
+                    report_kind: ReportKind::Descriptive,
+                    verdict: "inconclusive",
+                    grader_isolation: None,
+                    applicable_config_json: "null",
+                    model_unverified: false,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let after_desc = report_rows(&f.path).await;
+    assert_eq!(
+        (after_desc[2].3.as_str(), after_desc[2].6.as_str()),
+        (d_upd_3.as_str(), "revoked")
+    );
+}
+
+#[tokio::test]
+async fn revocation_updates_are_scoped_by_namespace_and_id_and_cover_redacted_revisits() {
+    let f = fixture().await;
+    let admin_b = Context::new("ns-b", "admin", Role::Admin).unwrap();
+    let now = evo_core::now().unwrap();
+    let p = hex("p-scope");
+    let b = hex("b-scope");
+    let m = hex("m-scope");
+    let rd = hex("rd-scope");
+
+    let rep_target_sid = envelope_storage_id("formal_evaluation_v2", "rep-rev-1");
+    let rep_pre_red_sid = envelope_storage_id("formal_evaluation_v2", "rep-pre-red");
+
+    {
+        let mut session = f.store.session().await.unwrap();
+        // Seed target and sibling candidates/reports in ns-a (unattached report so candidate and
+        // report lifecycle branches are exercised independently) plus identical IDs in ns-b.
+        for (ctx, cand_ids, rep_ids) in [
+            (
+                &f.admin,
+                &["cand-rev-1", "cand-other", "cand-pre-red"][..],
+                &["rep-rev-1", "rep-other", "rep-pre-red"][..],
+            ),
+            (
+                &admin_b,
+                &["cand-rev-1", "cand-pre-red"][..],
+                &["rep-rev-1", "rep-pre-red"][..],
+            ),
+        ] {
+            for cand_id in cand_ids {
+                session
+                    .project_candidate_staged(
+                        ctx,
+                        &CandidateProjectionInput {
+                            candidate_id: cand_id,
+                            parent_digest: &p,
+                            bundle_digest: &b,
+                            edit_manifest_digest: &m,
+                            profile_id: "default",
+                            proposer_actor: "worker",
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            for rep_id in rep_ids {
+                session
+                    .project_report_recorded(
+                        ctx,
+                        &ReportProjectionInput {
+                            report_id: rep_id,
+                            report_digest: &rd,
+                            record_kind: "formal_evaluation_v2",
+                            report_kind: ReportKind::Formal,
+                            verdict: "invalid",
+                            grader_isolation: None,
+                            applicable_config_json: "null",
+                            model_unverified: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // Objects in ns-a for live redacted candidate + preserved formal report (unattached).
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-scope-a",
+                f.admin.actor(),
+                &json!({"id": "run-scope-a", "goal": "seed"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                "cand-rev-1",
+                f.admin.actor(),
+                &json!({
+                    "id": "cand-rev-1",
+                    "schema_version": "rsia.release_candidate.v2",
+                    "bundle_digest": b,
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&f.admin, "artifact", "cand-rev-1", "run", "run-scope-a")
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                &rep_target_sid,
+                f.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.typed_artifact_envelope.v1",
+                    "id": rep_target_sid,
+                    "record_kind": "formal_evaluation_v2",
+                    "payload": {
+                        "variant": "invalid",
+                        "evidence_scope": "program_fixture",
+                        "ticket_id": "rep-rev-1",
+                        "ticket_digest": hex("td-scope"),
+                        "reasons": ["scope_test"],
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&f.admin, "artifact", &rep_target_sid, "run", "run-scope-a")
+            .await
+            .unwrap();
+
+        // Already-redacted candidate (`rsia.redacted.v1`, original_schema candidate v2) in ns-a.
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-pre-cand",
+                f.admin.actor(),
+                &json!({"id": "run-pre-cand", "goal": "seed"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                "cand-pre-red",
+                f.admin.actor(),
+                &json!({
+                    "id": "cand-pre-red",
+                    "schema_version": "rsia.redacted.v1",
+                    "state": "source_revoked",
+                    "original_kind": "artifact",
+                    "original_schema": "rsia.release_candidate.v2",
+                    "original_digest": hex("orig-cand-pre"),
+                    "metadata": {},
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&f.admin, "artifact", "cand-pre-red", "run", "run-pre-cand")
+            .await
+            .unwrap();
+
+        // Already-redacted formal report (`rsia.redacted.v1`, original_schema envelope) in ns-a.
+        session
+            .put(
+                &f.admin,
+                "run",
+                "run-pre-rep",
+                f.admin.actor(),
+                &json!({"id": "run-pre-rep", "goal": "seed"}),
+            )
+            .await
+            .unwrap();
+        session
+            .put(
+                &f.admin,
+                "artifact",
+                &rep_pre_red_sid,
+                f.admin.actor(),
+                &json!({
+                    "id": rep_pre_red_sid,
+                    "schema_version": "rsia.redacted.v1",
+                    "state": "source_revoked",
+                    "original_kind": "artifact",
+                    "original_schema": "rsia.typed_artifact_envelope.v1",
+                    "original_digest": hex("orig-rep-pre"),
+                    "metadata": {
+                        "record_kind": "formal_evaluation_v2",
+                        "report_id": "rep-pre-red",
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&f.admin, "artifact", &rep_pre_red_sid, "run", "run-pre-rep")
+            .await
+            .unwrap();
+
+        session.commit().await.unwrap();
+    }
+
+    // 1. Revoke live candidate + unattached preserved report in ns-a only.
+    let job1 = LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-scope-a".into(),
+        },
+        "scope_check",
+        now,
+    )
+    .await
+    .unwrap();
+    finish_cleanup(&f.store, &f.admin, &job1.job_id, now).await;
+
+    let cand_states: std::collections::BTreeMap<(String, String), String> = candidate_rows(&f.path)
+        .await
+        .into_iter()
+        .map(|(ns, _, id, st, _, _)| ((ns, id), st))
+        .collect();
+    assert_eq!(
+        cand_states[&("ns-a".into(), "cand-rev-1".into())],
+        "revoked"
+    );
+    assert_eq!(
+        cand_states[&("ns-a".into(), "cand-other".into())],
+        "pending"
+    );
+    assert_eq!(
+        cand_states[&("ns-a".into(), "cand-pre-red".into())],
+        "pending"
+    );
+    assert_eq!(
+        cand_states[&("ns-b".into(), "cand-rev-1".into())],
+        "pending"
+    );
+    assert_eq!(
+        cand_states[&("ns-b".into(), "cand-pre-red".into())],
+        "pending"
+    );
+
+    let rep_states: std::collections::BTreeMap<(String, String), String> = report_rows(&f.path)
+        .await
+        .into_iter()
+        .map(|(ns, _, id, _, _, _, st, _)| ((ns, id), st))
+        .collect();
+    assert_eq!(rep_states[&("ns-a".into(), "rep-rev-1".into())], "revoked");
+    assert_eq!(rep_states[&("ns-a".into(), "rep-other".into())], "active");
+    assert_eq!(rep_states[&("ns-a".into(), "rep-pre-red".into())], "active");
+    assert_eq!(rep_states[&("ns-b".into(), "rep-rev-1".into())], "active");
+    assert_eq!(rep_states[&("ns-b".into(), "rep-pre-red".into())], "active");
+
+    // 2. Revisit already-redacted candidate in ns-a -> marks only ns-a/cand-pre-red revoked.
+    let job2 = LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-pre-cand".into(),
+        },
+        "pre_redacted_candidate",
+        now,
+    )
+    .await
+    .unwrap();
+    finish_cleanup(&f.store, &f.admin, &job2.job_id, now).await;
+
+    let cand_states: std::collections::BTreeMap<(String, String), String> = candidate_rows(&f.path)
+        .await
+        .into_iter()
+        .map(|(ns, _, id, st, _, _)| ((ns, id), st))
+        .collect();
+    assert_eq!(
+        cand_states[&("ns-a".into(), "cand-pre-red".into())],
+        "revoked"
+    );
+    assert_eq!(
+        cand_states[&("ns-a".into(), "cand-other".into())],
+        "pending"
+    );
+    assert_eq!(
+        cand_states[&("ns-b".into(), "cand-pre-red".into())],
+        "pending"
+    );
+
+    // 3. Revisit already-redacted formal report in ns-a -> marks only ns-a/rep-pre-red revoked.
+    let job3 = LifecycleStore::begin_revoke(
+        &f.admin,
+        &f.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-pre-rep".into(),
+        },
+        "pre_redacted_report",
+        now,
+    )
+    .await
+    .unwrap();
+    finish_cleanup(&f.store, &f.admin, &job3.job_id, now).await;
+
+    let rep_states: std::collections::BTreeMap<(String, String), String> = report_rows(&f.path)
+        .await
+        .into_iter()
+        .map(|(ns, _, id, _, _, _, st, _)| ((ns, id), st))
+        .collect();
+    assert_eq!(
+        rep_states[&("ns-a".into(), "rep-pre-red".into())],
+        "revoked"
+    );
+    assert_eq!(rep_states[&("ns-a".into(), "rep-other".into())], "active");
+    assert_eq!(rep_states[&("ns-b".into(), "rep-pre-red".into())], "active");
+}

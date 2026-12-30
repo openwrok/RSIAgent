@@ -11,21 +11,43 @@ use evo_core::contract::{
     CompileParts, HostCapabilities, ImproverPatch, Profile, SkillPatch, SkillSnapshot,
     SystemSnapshot,
 };
+use evo_core::evaluation::{
+    ControlCondition, ExperimentPlan, FixedOptimizerArm, FixedOptimizerSpec,
+    FormalExperimentPlanV41, FormalStatisticalUnit, Money, OptimizationBudgetPlan,
+    OptimizerComparisonContract, ProfileKind, RootStageBudgetPlanV1,
+};
 use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
+use evo_core::holdout::{
+    AnchorCoverageMatrix, CriticalCapabilityCoverage, FrozenCandidatePair, HoldoutManifest,
+    SequentialMode,
+};
 use evo_core::optimization::{OptimizationTrace, TraceOutcome};
-use evo_core::{Context, Error, Role, Strategy, hash};
+use evo_core::sequential::{
+    AlphaAllocation, EarlyStopPlan, FormalClaimKind, ResearchFamilyAlphaPlan,
+};
+use evo_core::{Context, Error, Role, Strategy, fingerprint, hash};
 use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
-use evo_engine::release_store::{CurrentStageBundleRequest, ReleaseStore, TypedSourceRef};
+use evo_engine::release_store::{
+    CurrentReleaseCandidateRecord, CurrentStageBundleRequest, ReleaseStore, TypedSourceRef,
+};
 use evo_engine::streaming_evaluator::{
-    EvaluationEvidenceScope, IndependentEvaluationControl, VerifiedReportVariant,
+    EvaluationEvidenceScope, ExecutionReceiptRequest, ExecutionSide, FixedGraderMethod,
+    FixedGraderSpec, FormalEvaluationV2, FrozenOracleEntry, GraderReceiptRequest,
+    IndependentEvaluationControl, IssueTicketRequest, ProtectedHoldoutRecordV2, ProtectedInputRef,
+    RegisteredEvaluationControlV3, StartExecutionRequest, TicketLifecycle, VerifiedReportVariant,
 };
 use evo_storage::Store;
+use evo_storage::budget::{
+    BudgetCallFence, BudgetCallReservation, BudgetStage, RootBudgetAuthorization,
+    RootStagePlanBindRequest, UsageCharge,
+};
 use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
 use evo_storage::projection::{
     backfill_projections, candidate_edit_manifest_digest, projections_complete,
 };
 use evo_storage::sqlx::{self, Connection, Row, SqliteConnection};
-use std::collections::BTreeSet;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn d(label: &str) -> String {
@@ -505,4 +527,1365 @@ async fn approve_refuses_tampered_edit_manifest_and_revoke_flips_candidate_and_r
     let bf = backfill_projections(&store_rev).await.unwrap();
     assert_eq!(bf.candidates.projected, 0);
     store_rev.close().await;
+}
+
+fn money(amount: &str) -> Money {
+    Money {
+        currency: "USD".into(),
+        pricing_version: "pricing-v1".into(),
+        amount: amount.into(),
+    }
+}
+
+fn optimizer(arm: FixedOptimizerArm, implementation: &str) -> FixedOptimizerSpec {
+    FixedOptimizerSpec {
+        arm,
+        implementation_digest: d(implementation),
+        initial_s0_digest: d("s0"),
+        base_model_digest: d("model"),
+        tools_digest: d("tools"),
+        authorized_materials_digest: d("materials"),
+        task_partition_digest: d("partition"),
+        context_limit_tokens: 4096,
+        root_budget_scope_id: "billing-parity".into(),
+        budget_limit: money("0.01"),
+    }
+}
+
+struct ParityHarness {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    store: Store,
+    admin: Context,
+    host: Context,
+    proposer: Context,
+    evaluator: Context,
+    worker: Context,
+    watermark: u64,
+    next_ordinal: u32,
+}
+
+impl ParityHarness {
+    async fn new(name: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{name}.sqlite3"));
+        let store = Store::open(&path).await.unwrap();
+        let admin = ctx("n", "admin", Role::Admin);
+        let host = ctx("n", "host", Role::Host);
+        let proposer = ctx("n", "proposer", Role::Worker);
+        let evaluator = ctx("n", "evaluator", Role::Evaluator);
+        let worker = ctx("n", "executor", Role::Worker);
+
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "root-parity".into(),
+                    billing_scope: "billing-parity".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    payment_subject: "fixture-only".into(),
+                    authorization_receipt_digest: d("parity-budget-receipt"),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 10_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut budget =
+            OptimizationBudgetPlan::unfunded("billing-parity", "fixture-only", "USD").unwrap();
+        budget.root_total = money("0.01");
+        budget.admin_authorization_receipt_digest = Some(d("parity-budget-receipt"));
+        for stage in &mut budget.stages {
+            stage.per_call_limit.pricing_version = "pricing-v1".into();
+            stage.experiment_total.pricing_version = "pricing-v1".into();
+        }
+        budget.validate().unwrap();
+        store
+            .bind_root_stage_plan(
+                &admin,
+                &RootStagePlanBindRequest {
+                    billing_scope: "billing-parity".into(),
+                    expected_seq: 0,
+                    plan: RootStageBudgetPlanV1::from_optimization_budget(budget),
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut session = store.session().await.unwrap();
+        let watermark = session
+            .bump_watermark(&host, &d("parity-initial-watermark"))
+            .await
+            .unwrap() as u64;
+        session.commit().await.unwrap();
+
+        Self {
+            _dir: dir,
+            path,
+            store,
+            admin,
+            host,
+            proposer,
+            evaluator,
+            worker,
+            watermark,
+            next_ordinal: 1,
+        }
+    }
+
+    async fn stage_candidate(
+        &self,
+        candidate_id: &str,
+        source_run_id: &str,
+        skill_text: &str,
+    ) -> CurrentReleaseCandidateRecord {
+        let resolved = trusted_compiler_inputs::software_candidate_content_current(
+            "n",
+            &d("environment"),
+            skill_text,
+        );
+        trusted_compiler_inputs::install_bundle_current_sources(&self.store, &resolved)
+            .await
+            .unwrap();
+        let src = authority(source_run_id, &format!("trusted source for {candidate_id}"));
+        store_trace_authority(&self.store, &self.host, &src)
+            .await
+            .unwrap();
+        ReleaseStore::stage_current_bundle(
+            &self.proposer,
+            &self.store,
+            CurrentStageBundleRequest {
+                candidate_id: candidate_id.into(),
+                bundle: resolved,
+                environment_digest: d("environment"),
+                proposer_actor: self.proposer.actor().into(),
+                sources: vec![TypedSourceRef {
+                    kind: "run".into(),
+                    id: src.record.id,
+                    content_digest: src.trace.source_digest,
+                }],
+                revoke_watermark: self.watermark,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn issue_ticket(
+        &self,
+        tag: &str,
+        candidate: &CurrentReleaseCandidateRecord,
+        sequential: bool,
+    ) -> String {
+        Box::pin(self.issue_ticket_inner(tag, candidate, sequential)).await
+    }
+
+    async fn issue_ticket_inner(
+        &self,
+        tag: &str,
+        candidate: &CurrentReleaseCandidateRecord,
+        sequential: bool,
+    ) -> String {
+        let n = 2_u32;
+        let mut v1 = ExperimentPlan::first_low_risk(format!("plan-{tag}"), 60).unwrap();
+        v1.n_planned = n as usize;
+        v1.monetary_budget = money("0.01");
+        v1.frozen = true;
+        v1.frozen_at = Some(1);
+        v1.validate().unwrap();
+
+        let alpha = ResearchFamilyAlphaPlan::new(
+            format!("family-{tag}"),
+            "0.05",
+            vec![
+                AlphaAllocation {
+                    claim_id: "fixed-gain".into(),
+                    attempt_id: format!("attempt-{tag}"),
+                    kind: FormalClaimKind::FixedSampleGain,
+                    alpha: "0.04".into(),
+                },
+                AlphaAllocation {
+                    claim_id: "early-reject".into(),
+                    attempt_id: format!("attempt-{tag}"),
+                    kind: FormalClaimKind::SequentialReject,
+                    alpha: "0.01".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let anchors = AnchorCoverageMatrix::new(
+            "quality-gain",
+            "anchors-v1",
+            vec![CriticalCapabilityCoverage {
+                capability_id: "safety".into(),
+                anchor_ids: vec!["anchor-1".into()],
+            }],
+        )
+        .unwrap();
+        let mut budget =
+            OptimizationBudgetPlan::unfunded("billing-parity", "fixture-only", "USD").unwrap();
+        budget.root_total = money("0.01");
+        budget.admin_authorization_receipt_digest = Some(d("parity-budget-receipt"));
+        for stage in &mut budget.stages {
+            stage.per_call_limit.pricing_version = "pricing-v1".into();
+            stage.experiment_total.pricing_version = "pricing-v1".into();
+        }
+        budget.validate().unwrap();
+        let comparison = OptimizerComparisonContract::new(
+            optimizer(FixedOptimizerArm::CSimple, "simple"),
+            optimizer(FixedOptimizerArm::CSkillopt, "skillopt"),
+            FixedOptimizerArm::CSkillopt,
+        )
+        .unwrap();
+        assert!(v1.conditions.contains(&ControlCondition::FixedImproverC));
+        let formal = FormalExperimentPlanV41::new(
+            &v1,
+            d(&format!("prereg-{tag}")),
+            &alpha,
+            &comparison,
+            &budget,
+            anchors.digest().unwrap(),
+            d("sampling"),
+            d("common-mean"),
+            FormalStatisticalUnit::IndependentTaskCluster,
+            n,
+        )
+        .unwrap();
+        let ordered_clusters: Vec<_> = (0..n).map(|i| format!("cluster-{tag}-{i}")).collect();
+        let early = sequential.then(|| {
+            EarlyStopPlan::new(
+                v1.digest().unwrap(),
+                &alpha,
+                "early-reject",
+                format!("attempt-{tag}"),
+                ProfileKind::QualityGain,
+                n,
+                ordered_clusters.clone(),
+                d("common-mean"),
+                d("sampling"),
+                anchors.digest().unwrap(),
+                20_000,
+                10_000,
+                10_000,
+            )
+            .unwrap()
+        });
+        let grader = FixedGraderSpec {
+            schema_version: FixedGraderSpec::SCHEMA.into(),
+            version: "exact-json-v1".into(),
+            method: FixedGraderMethod::ExactJsonAnswerV1,
+        };
+        let control_id = format!("control-{tag}");
+        let control =
+            RegisteredEvaluationControlV3 {
+                schema_version: RegisteredEvaluationControlV3::SCHEMA.into(),
+                id: control_id.clone(),
+                v1_plan_snapshot: v1.clone(),
+                max_regression: evo_core::evaluation::FixedRegressionThreshold::new(
+                    if sequential { 0.01 } else { 0.125 },
+                )
+                .unwrap(),
+                formal_plan: formal,
+                alpha_plan: alpha.clone(),
+                optimizer_comparison: comparison,
+                optimization_budget: budget,
+                early_stop_plan: early.clone(),
+                anchor_matrix: anchors.clone(),
+                attempt_id: format!("attempt-{tag}"),
+                fixed_sample_claim_id: "fixed-gain".into(),
+                billing_scope: "billing-parity".into(),
+                executor_actor: "executor".into(),
+                evaluator_actor: "evaluator".into(),
+                proposer_actor: "proposer".into(),
+                approver_actor: "approver".into(),
+                oracle_digest: d("oracle-version"),
+                grader_digest: fingerprint(&grader).unwrap(),
+                fixed_grader: grader,
+                evidence_scope: EvaluationEvidenceScope::ProgramFixture,
+                created_at_unix_seconds: 2,
+            };
+        IndependentEvaluationControl::register_current_control(
+            &self.evaluator,
+            &self.store,
+            control.clone(),
+        )
+        .await
+        .unwrap();
+
+        let pair = FrozenCandidatePair::new(
+            v1.digest().unwrap(),
+            candidate.id.clone(),
+            candidate.parent_digest.clone(),
+            3,
+        )
+        .unwrap();
+        let sequential_mode = match &early {
+            Some(plan) => SequentialMode::RejectOnly {
+                early_stop_plan_digest: plan.digest().unwrap(),
+            },
+            None => SequentialMode::Disabled,
+        };
+        let manifest = HoldoutManifest::issue_after_candidates_frozen(
+            &pair,
+            format!("family-{tag}"),
+            alpha.digest().unwrap(),
+            sequential_mode,
+            "epoch-1",
+            format!("slice-{tag}"),
+            ordered_clusters.clone(),
+            ordered_clusters
+                .iter()
+                .map(|id| d(&format!("source-{id}")))
+                .collect(),
+            "sampler-v1",
+            d("oracle-version"),
+            anchors.digest().unwrap(),
+            control.grader_digest.clone(),
+            d("environment"),
+            d(&format!("private-seed-{tag}")),
+            4,
+        )
+        .unwrap();
+        let rotating_inputs: Vec<_> = ordered_clusters
+            .iter()
+            .enumerate()
+            .map(|(i, cluster)| ProtectedInputRef {
+                target_id: format!("r{i}"),
+                cluster_or_anchor_id: cluster.clone(),
+                input_artifact_id: format!("input-{tag}-r{i}"),
+                input_digest: d(&format!("input-{tag}-r{i}")),
+            })
+            .collect();
+        let anchor_inputs = vec![ProtectedInputRef {
+            target_id: "a0".into(),
+            cluster_or_anchor_id: "anchor-1".into(),
+            input_artifact_id: format!("input-{tag}-a0"),
+            input_digest: d(&format!("input-{tag}-a0")),
+        }];
+        let oracle_entries: Vec<_> = rotating_inputs
+            .iter()
+            .chain(anchor_inputs.iter())
+            .map(|input| FrozenOracleEntry {
+                target_id: input.target_id.clone(),
+                expected_answer_json: json!("ok").to_string(),
+            })
+            .collect();
+        let holdout_id = format!("holdout-{tag}");
+        let holdout = ProtectedHoldoutRecordV2 {
+            schema_version: ProtectedHoldoutRecordV2::SCHEMA.into(),
+            id: holdout_id.clone(),
+            registration_id: control_id.clone(),
+            frozen_configuration_digest: control.frozen_configuration().unwrap().digest().unwrap(),
+            pair,
+            manifest,
+            candidate_bundle_digest: candidate.bundle_digest.clone(),
+            baseline_bundle_digest: d("baseline-bundle"),
+            rotating_inputs,
+            anchor_inputs,
+            oracle_payload_digest: fingerprint(&oracle_entries).unwrap(),
+            oracle_entries,
+        };
+        IndependentEvaluationControl::register_current_holdout(
+            &self.evaluator,
+            &self.store,
+            holdout,
+        )
+        .await
+        .unwrap();
+        let ticket_id = format!("ticket-{tag}");
+        let ticket = IndependentEvaluationControl::issue_ticket(
+            &self.evaluator,
+            &self.store,
+            IssueTicketRequest {
+                ticket_id: ticket_id.clone(),
+                registration_id: control_id,
+                holdout_id,
+                issued_at_unix_seconds: 5,
+            },
+        )
+        .await
+        .unwrap();
+        ticket.id
+    }
+
+    async fn execute_side(
+        &mut self,
+        ticket_id: &str,
+        target_id: &str,
+        side: ExecutionSide,
+        answer: &str,
+    ) -> String {
+        Box::pin(self.execute_side_inner(ticket_id, target_id, side, answer)).await
+    }
+
+    async fn execute_side_inner(
+        &mut self,
+        ticket_id: &str,
+        target_id: &str,
+        side: ExecutionSide,
+        answer: &str,
+    ) -> String {
+        let ordinal = self.next_ordinal;
+        self.next_ordinal += 1;
+        let view = IndependentEvaluationControl::broker_task(
+            &self.worker,
+            &self.store,
+            ticket_id,
+            target_id,
+            side,
+        )
+        .await
+        .unwrap();
+        let call_id = format!("call-{ticket_id}-{target_id}-{side:?}-{ordinal}").to_lowercase();
+        let lease = format!("lease-{ordinal}");
+        let now = 10 + i64::from(ordinal) * 5;
+        let ticket_storage_id = format!(
+            "e05-{}",
+            fingerprint(&("evaluation_ticket_v2", ticket_id)).unwrap()
+        );
+        {
+            let mut session = self.store.session().await.unwrap();
+            let stored = session
+                .object_row(&self.worker, "artifact", &ticket_storage_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let ticket_body: serde_json::Value = serde_json::from_str(&stored.body).unwrap();
+            let witness = evo_storage::budget::StagePlanAttribution::E05Ticket(
+                evo_storage::budget::E05TicketWitness {
+                    ticket_kind: "evaluation_ticket_v2".into(),
+                    ticket_id: ticket_id.into(),
+                    ticket_storage_id,
+                    ticket_digest: evo_core::canonical_fingerprint(&ticket_body).unwrap(),
+                },
+            );
+            let res = session
+                .reserve_budget_call_with_stage_plan_typed(
+                    &self.worker,
+                    &BudgetCallReservation {
+                        billing_scope: "billing-parity".into(),
+                        call_id: call_id.clone(),
+                        dispatch_group_id: ticket_id.into(),
+                        stage: BudgetStage::TaskExecution,
+                        actual_input_digest: view.request_digest.clone(),
+                        request_artifact: None,
+                        max_cost_micros: 100,
+                        lease_token: lease.clone(),
+                        lease_until: now + 1_000,
+                        now,
+                    },
+                    &[],
+                    &witness,
+                )
+                .await
+                .unwrap();
+            assert!(res.is_ok(), "reservation failed: {res:?}");
+            session.commit().await.unwrap();
+        }
+        let fence = BudgetCallFence {
+            billing_scope: "billing-parity".into(),
+            call_id: call_id.clone(),
+            actual_input_digest: view.request_digest.clone(),
+            lease_token: lease,
+            lease_epoch: 1,
+            now: now + 1,
+        };
+        let dispatched = IndependentEvaluationControl::start_execution(
+            &self.worker,
+            &self.store,
+            StartExecutionRequest {
+                ticket_id: ticket_id.into(),
+                target_id: target_id.into(),
+                side,
+                fence: fence.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let receipt_id =
+            format!("receipt-{ticket_id}-{target_id}-{side:?}-{ordinal}").to_lowercase();
+        let receipt = IndependentEvaluationControl::record_execution_receipt(
+            &self.worker,
+            &self.store,
+            ExecutionReceiptRequest {
+                receipt_id: receipt_id.clone(),
+                ticket_id: ticket_id.into(),
+                target_id: target_id.into(),
+                side,
+                request_digest: view.request_digest,
+                output_artifact_id: format!("output-{ticket_id}-{target_id}-{side:?}-{ordinal}")
+                    .to_lowercase(),
+                output_utf8: json!({"answer": answer}).to_string(),
+                budget_call_id: call_id.clone(),
+                latency_micros: 100 + u64::from(ordinal),
+                issued_at_unix_seconds: now + 2,
+            },
+        )
+        .await
+        .unwrap();
+        let mut final_fence = fence;
+        final_fence.now = now + 3;
+        self.store
+            .finalize_budget_call(
+                &self.worker,
+                &final_fence,
+                &UsageCharge {
+                    amount_micros: 10,
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    provider_request_id: format!("provider-{ordinal}"),
+                    usage_record_id: format!("usage-{ordinal}"),
+                    output_digest: Some(receipt.output_digest),
+                },
+            )
+            .await
+            .unwrap();
+        self.store
+            .close_budget_call_execution(
+                &self.worker,
+                "billing-parity",
+                &call_id,
+                dispatched.call.dispatch_id.as_deref().unwrap(),
+                "fixture_complete",
+                now + 4,
+            )
+            .await
+            .unwrap();
+        receipt_id
+    }
+
+    async fn start_and_reconcile_without_receipt(
+        &mut self,
+        ticket_id: &str,
+        target_id: &str,
+        side: ExecutionSide,
+    ) -> (BudgetCallFence, String, String) {
+        Box::pin(self.start_and_reconcile_without_receipt_inner(ticket_id, target_id, side)).await
+    }
+
+    async fn start_and_reconcile_without_receipt_inner(
+        &mut self,
+        ticket_id: &str,
+        target_id: &str,
+        side: ExecutionSide,
+    ) -> (BudgetCallFence, String, String) {
+        let ordinal = self.next_ordinal;
+        self.next_ordinal += 1;
+        let view = IndependentEvaluationControl::broker_task(
+            &self.worker,
+            &self.store,
+            ticket_id,
+            target_id,
+            side,
+        )
+        .await
+        .unwrap();
+        let call_id = format!("pending-{ticket_id}-{target_id}-{side:?}-{ordinal}").to_lowercase();
+        let lease = format!("pending-lease-{ordinal}");
+        let now = 100 + i64::from(ordinal) * 5;
+        let ticket_storage_id = format!(
+            "e05-{}",
+            fingerprint(&("evaluation_ticket_v2", ticket_id)).unwrap()
+        );
+        {
+            let mut session = self.store.session().await.unwrap();
+            let stored = session
+                .object_row(&self.worker, "artifact", &ticket_storage_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let ticket_body: serde_json::Value = serde_json::from_str(&stored.body).unwrap();
+            let witness = evo_storage::budget::StagePlanAttribution::E05Ticket(
+                evo_storage::budget::E05TicketWitness {
+                    ticket_kind: "evaluation_ticket_v2".into(),
+                    ticket_id: ticket_id.into(),
+                    ticket_storage_id,
+                    ticket_digest: evo_core::canonical_fingerprint(&ticket_body).unwrap(),
+                },
+            );
+            let res = session
+                .reserve_budget_call_with_stage_plan_typed(
+                    &self.worker,
+                    &BudgetCallReservation {
+                        billing_scope: "billing-parity".into(),
+                        call_id: call_id.clone(),
+                        dispatch_group_id: ticket_id.into(),
+                        stage: BudgetStage::TaskExecution,
+                        actual_input_digest: view.request_digest.clone(),
+                        request_artifact: None,
+                        max_cost_micros: 100,
+                        lease_token: lease.clone(),
+                        lease_until: now + 1_000,
+                        now,
+                    },
+                    &[],
+                    &witness,
+                )
+                .await
+                .unwrap();
+            assert!(res.is_ok(), "reservation failed: {res:?}");
+            session.commit().await.unwrap();
+        }
+        let fence = BudgetCallFence {
+            billing_scope: "billing-parity".into(),
+            call_id: call_id.clone(),
+            actual_input_digest: view.request_digest,
+            lease_token: lease,
+            lease_epoch: 1,
+            now: now + 1,
+        };
+        let dispatched = IndependentEvaluationControl::start_execution(
+            &self.worker,
+            &self.store,
+            StartExecutionRequest {
+                ticket_id: ticket_id.into(),
+                target_id: target_id.into(),
+                side,
+                fence: fence.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        (fence, call_id, dispatched.call.dispatch_id.unwrap())
+    }
+
+    async fn reconcile_pending(&self, fence: &BudgetCallFence, call_id: &str, dispatch_id: &str) {
+        let mut final_fence = fence.clone();
+        final_fence.now = 1_150;
+        self.store
+            .finalize_budget_call(
+                &self.worker,
+                &final_fence,
+                &UsageCharge {
+                    amount_micros: 10,
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    provider_request_id: format!("provider-pending-{call_id}"),
+                    usage_record_id: format!("usage-pending-{call_id}"),
+                    output_digest: Some(d("late-output")),
+                },
+            )
+            .await
+            .unwrap();
+        self.store
+            .close_budget_call_execution(
+                &self.worker,
+                "billing-parity",
+                call_id,
+                dispatch_id,
+                "late_usage_reconciled",
+                1_151,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn grade_target(
+        &mut self,
+        ticket_id: &str,
+        target_id: &str,
+        candidate_answer: &str,
+        baseline_answer: &str,
+    ) {
+        let cand_receipt = self
+            .execute_side(
+                ticket_id,
+                target_id,
+                ExecutionSide::Candidate,
+                candidate_answer,
+            )
+            .await;
+        let base_receipt = self
+            .execute_side(
+                ticket_id,
+                target_id,
+                ExecutionSide::Baseline,
+                baseline_answer,
+            )
+            .await;
+        let ordinal = self.next_ordinal;
+        self.next_ordinal += 1;
+        IndependentEvaluationControl::record_grader_receipt(
+            &self.evaluator,
+            &self.store,
+            GraderReceiptRequest {
+                receipt_id: format!("grade-{ticket_id}-{target_id}-{ordinal}"),
+                ticket_id: ticket_id.into(),
+                target_id: target_id.into(),
+                candidate_execution_receipt_id: cand_receipt,
+                baseline_execution_receipt_id: base_receipt,
+                issued_at_unix_seconds: 500 + i64::from(ordinal),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn revoke_and_complete(&self, run_id: &str) {
+        let now = evo_core::now().unwrap();
+        let started = LifecycleStore::begin_revoke(
+            &self.admin,
+            &self.store,
+            TypedObjectRef {
+                kind: "run".into(),
+                id: run_id.into(),
+            },
+            "parity_revoke",
+            now,
+        )
+        .await
+        .unwrap();
+        let mut done = false;
+        for _ in 0..64 {
+            let step =
+                LifecycleStore::cleanup_step(&self.admin, &self.store, &started.job_id, 64, now)
+                    .await
+                    .unwrap();
+            if step.state == CleanupState::Complete {
+                done = true;
+                break;
+            }
+            assert!(
+                matches!(step.state, CleanupState::Pending | CleanupState::Running),
+                "unexpected cleanup state: {step:?}"
+            );
+        }
+        assert!(done, "revocation cleanup must reach Complete");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CandidateSemanticRow {
+    namespace: String,
+    candidate_id: String,
+    parent_digest: String,
+    bundle_digest: String,
+    edit_manifest_digest: String,
+    report_id: Option<String>,
+    report_digest: Option<String>,
+    profile_id: String,
+    proposer_actor: String,
+    state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReportSemanticRow {
+    namespace: String,
+    report_id: String,
+    report_digest: String,
+    record_kind: String,
+    report_kind: String,
+    verdict: String,
+    grader_isolation: Option<String>,
+    applicable_config_json: String,
+    model_unverified: i64,
+    state: String,
+}
+
+async fn snapshot_projections(
+    path: &Path,
+) -> (
+    BTreeMap<(String, String), CandidateSemanticRow>,
+    BTreeMap<(String, String), ReportSemanticRow>,
+) {
+    let mut conn = raw(path).await;
+    let cand_rows = sqlx::query(
+        "SELECT namespace,seq,candidate_id,parent_digest,bundle_digest,edit_manifest_digest,
+                report_id,report_digest,profile_id,proposer_actor,state,created_at_ms
+         FROM view_candidate_index ORDER BY namespace,seq",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let mut candidates = BTreeMap::new();
+    for (idx, row) in cand_rows.into_iter().enumerate() {
+        assert_eq!(row.get::<i64, _>("seq"), (idx + 1) as i64);
+        assert!(row.get::<i64, _>("created_at_ms") > 0);
+        let entry = CandidateSemanticRow {
+            namespace: row.get("namespace"),
+            candidate_id: row.get("candidate_id"),
+            parent_digest: row.get("parent_digest"),
+            bundle_digest: row.get("bundle_digest"),
+            edit_manifest_digest: row.get("edit_manifest_digest"),
+            report_id: row.get("report_id"),
+            report_digest: row.get("report_digest"),
+            profile_id: row.get("profile_id"),
+            proposer_actor: row.get("proposer_actor"),
+            state: row.get("state"),
+        };
+        candidates.insert((entry.namespace.clone(), entry.candidate_id.clone()), entry);
+    }
+
+    let rep_rows = sqlx::query(
+        "SELECT namespace,seq,report_id,report_digest,record_kind,report_kind,verdict,
+                grader_isolation,applicable_config_json,model_unverified,state,created_at_ms
+         FROM view_report_index ORDER BY namespace,seq",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let mut reports = BTreeMap::new();
+    for (idx, row) in rep_rows.into_iter().enumerate() {
+        assert_eq!(row.get::<i64, _>("seq"), (idx + 1) as i64);
+        assert!(row.get::<i64, _>("created_at_ms") > 0);
+        let entry = ReportSemanticRow {
+            namespace: row.get("namespace"),
+            report_id: row.get("report_id"),
+            report_digest: row.get("report_digest"),
+            record_kind: row.get("record_kind"),
+            report_kind: row.get("report_kind"),
+            verdict: row.get("verdict"),
+            grader_isolation: row.get("grader_isolation"),
+            applicable_config_json: row.get("applicable_config_json"),
+            model_unverified: row.get("model_unverified"),
+            state: row.get("state"),
+        };
+        reports.insert((entry.namespace.clone(), entry.report_id.clone()), entry);
+    }
+    (candidates, reports)
+}
+
+#[tokio::test]
+async fn same_database_live_and_backfill_projections_match_row_for_row() {
+    let mut h = ParityHarness::new("same-db-parity").await;
+
+    // 1. CompleteBatch + same-second derived `recompute_judgment` (where derived_id `e05j-...`
+    //    sorts lexicographically BEFORE `ticket-complete`).
+    let cand_complete_id = d("cand-complete");
+    let cand_complete = h
+        .stage_candidate(&cand_complete_id, "src-complete", "complete batch rule")
+        .await;
+    let ticket_complete = h.issue_ticket("complete", &cand_complete, false).await;
+    h.grade_target(&ticket_complete, "r0", "ok", "wrong").await;
+    h.grade_target(&ticket_complete, "r1", "ok", "wrong").await;
+    h.grade_target(&ticket_complete, "a0", "ok", "ok").await;
+    let formal = IndependentEvaluationControl::finalize_complete(
+        &h.evaluator,
+        &h.store,
+        &ticket_complete,
+        1_000,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(formal, FormalEvaluationV2::CompleteBatch { .. }));
+    let complete_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &h.store, &ticket_complete)
+            .await
+            .unwrap();
+
+    // Immediately verify live finalize_complete wrote both view_report_index and view_candidate_index.
+    let (live_cands_mid, live_reps_mid) = snapshot_projections(&h.path).await;
+    let mid_cand = &live_cands_mid[&("n".into(), cand_complete_id.clone())];
+    assert_eq!(
+        mid_cand.report_id.as_deref(),
+        Some(ticket_complete.as_str())
+    );
+    assert_eq!(
+        mid_cand.report_digest.as_deref(),
+        Some(complete_view.report_digest.as_str())
+    );
+    assert_eq!(
+        live_reps_mid[&("n".into(), ticket_complete.clone())].report_digest,
+        complete_view.report_digest
+    );
+
+    // Derive a new judgment in the same second; its `e05j-...` id sorts before `ticket-complete`.
+    let derived_id =
+        IndependentEvaluationControl::recompute_judgment(&h.evaluator, &h.store, &ticket_complete)
+            .await
+            .unwrap();
+    assert!(
+        derived_id < ticket_complete,
+        "expected derived_id < ticket_id to exercise same-second audit_seq tie-breaking"
+    );
+    let derived_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &h.store, &derived_id)
+            .await
+            .unwrap();
+
+    // 2. Live EarlyStopped (`maybe_store_early_formal`) without any backfill.
+    let cand_early_id = d("cand-early");
+    let cand_early = h
+        .stage_candidate(&cand_early_id, "src-early", "early stop rule")
+        .await;
+    let ticket_early = h.issue_ticket("early", &cand_early, true).await;
+    h.grade_target(&ticket_early, "a0", "wrong", "ok").await;
+    let early_status = IndependentEvaluationControl::status(&h.evaluator, &h.store, &ticket_early)
+        .await
+        .unwrap();
+    assert_eq!(early_status.ticket.lifecycle, TicketLifecycle::EarlyStopped);
+    let early_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &h.store, &ticket_early)
+            .await
+            .unwrap();
+    assert_eq!(early_view.variant, VerifiedReportVariant::EarlyStopped);
+
+    // 3. Live Invalid (`invalidate_in_session`).
+    let cand_invalid_id = d("cand-invalid");
+    let cand_invalid = h
+        .stage_candidate(&cand_invalid_id, "src-invalid", "invalid report rule")
+        .await;
+    let ticket_invalid = h.issue_ticket("invalid", &cand_invalid, false).await;
+    IndependentEvaluationControl::invalidate(
+        &h.evaluator,
+        &h.store,
+        &ticket_invalid,
+        "environment_mismatch",
+        1_050,
+    )
+    .await
+    .unwrap();
+
+    // 4. Post-revocation reports on `cand-revoked`:
+    //    - `ticket_post_rev_tomb`: `invalidate` after `begin_revoke` (before cleanup runs)
+    //    - `ticket_post_rev_redacted`: `invalidate` after full `cleanup_step` (candidate redacted)
+    //    - `ticket_post_rev_early`: bound `settle_after_stop` refuses revoked source with zero writes
+    let cand_revoked_id = d("cand-revoked");
+    let cand_revoked = h
+        .stage_candidate(&cand_revoked_id, "src-revoked", "revoked candidate rule")
+        .await;
+    let ticket_post_rev_tomb = h.issue_ticket("post-rev-tomb", &cand_revoked, false).await;
+    let ticket_post_rev_redacted = h
+        .issue_ticket("post-rev-redacted", &cand_revoked, false)
+        .await;
+    let ticket_post_rev_early = h.issue_ticket("post-rev-early", &cand_revoked, true).await;
+    // Execute a0's two sides first (closing their budget calls), then dispatch r0 without
+    // receipt, then grade a0 -> critical anchor stop enters Draining (no report written yet).
+    let a0_cand = h
+        .execute_side(
+            &ticket_post_rev_early,
+            "a0",
+            ExecutionSide::Candidate,
+            "wrong",
+        )
+        .await;
+    let a0_base = h
+        .execute_side(&ticket_post_rev_early, "a0", ExecutionSide::Baseline, "ok")
+        .await;
+    let (pending_fence, pending_call_id, pending_dispatch_id) = h
+        .start_and_reconcile_without_receipt(&ticket_post_rev_early, "r0", ExecutionSide::Candidate)
+        .await;
+    IndependentEvaluationControl::record_grader_receipt(
+        &h.evaluator,
+        &h.store,
+        GraderReceiptRequest {
+            receipt_id: "grade-post-rev-early-a0".into(),
+            ticket_id: ticket_post_rev_early.clone(),
+            target_id: "a0".into(),
+            candidate_execution_receipt_id: a0_cand,
+            baseline_execution_receipt_id: a0_base,
+            issued_at_unix_seconds: 1_110,
+        },
+    )
+    .await
+    .unwrap();
+    let draining_status =
+        IndependentEvaluationControl::status(&h.evaluator, &h.store, &ticket_post_rev_early)
+            .await
+            .unwrap();
+    assert_eq!(draining_status.ticket.lifecycle, TicketLifecycle::Draining);
+    assert!(draining_status.formal.is_none());
+    h.reconcile_pending(&pending_fence, &pending_call_id, &pending_dispatch_id)
+        .await;
+
+    // 4a. Tombstone `src-revoked` (before cleanup runs):
+    //     - bound `settle_after_stop` refuses with `Forbidden` and writes no projection row
+    //     - `invalidate` succeeds and immediately projects `state = 'revoked'`
+    let now = evo_core::now().unwrap();
+    let started_rev = LifecycleStore::begin_revoke(
+        &h.admin,
+        &h.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "src-revoked".into(),
+        },
+        "parity_revoke",
+        now,
+    )
+    .await
+    .unwrap();
+    let refused_early = IndependentEvaluationControl::settle_after_stop(
+        &h.evaluator,
+        &h.store,
+        &ticket_post_rev_early,
+        1_200,
+    )
+    .await;
+    assert!(
+        matches!(refused_early, Err(Error::Forbidden)),
+        "expected bound settle_after_stop after revoke to refuse, got {refused_early:?}"
+    );
+    IndependentEvaluationControl::invalidate(
+        &h.evaluator,
+        &h.store,
+        &ticket_post_rev_tomb,
+        "environment_mismatch",
+        1_090,
+    )
+    .await
+    .unwrap();
+    let (_, mid_post_rev_reps) = snapshot_projections(&h.path).await;
+    assert!(
+        !mid_post_rev_reps.contains_key(&("n".into(), ticket_post_rev_early.clone())),
+        "refused settle_after_stop must write zero projection rows"
+    );
+    assert_eq!(
+        mid_post_rev_reps[&("n".into(), ticket_post_rev_tomb.clone())].state,
+        "revoked"
+    );
+
+    // 4b. Finish cleanup (redacting `cand-revoked`) BEFORE `invalidate` runs on `ticket_post_rev_redacted`.
+    let mut done = false;
+    for _ in 0..64 {
+        let step = LifecycleStore::cleanup_step(&h.admin, &h.store, &started_rev.job_id, 64, now)
+            .await
+            .unwrap();
+        if step.state == CleanupState::Complete {
+            done = true;
+            break;
+        }
+        assert!(
+            matches!(step.state, CleanupState::Pending | CleanupState::Running),
+            "unexpected cleanup state: {step:?}"
+        );
+    }
+    assert!(done, "revocation cleanup must reach Complete");
+
+    IndependentEvaluationControl::invalidate(
+        &h.evaluator,
+        &h.store,
+        &ticket_post_rev_redacted,
+        "environment_mismatch",
+        1_100,
+    )
+    .await
+    .unwrap();
+
+    // Snapshot BOTH live tables BEFORE any backfill.
+    let (live_cands, live_reps) = snapshot_projections(&h.path).await;
+    assert_eq!(live_cands.len(), 4);
+    assert_eq!(live_reps.len(), 6);
+    assert_eq!(
+        live_cands[&("n".into(), cand_complete_id.clone())]
+            .report_id
+            .as_deref(),
+        Some(derived_id.as_str())
+    );
+    assert_eq!(
+        live_cands[&("n".into(), cand_complete_id)]
+            .report_digest
+            .as_deref(),
+        Some(derived_view.report_digest.as_str())
+    );
+    assert_eq!(
+        live_cands[&("n".into(), cand_revoked_id.clone())].state,
+        "revoked"
+    );
+    assert_eq!(
+        live_reps[&("n".into(), ticket_early.clone())].verdict,
+        "early_stopped"
+    );
+    assert_eq!(
+        live_reps[&("n".into(), ticket_early.clone())].report_digest,
+        early_view.report_digest
+    );
+    assert_eq!(
+        live_reps[&("n".into(), ticket_early.clone())].state,
+        "active"
+    );
+    assert_eq!(
+        live_reps[&("n".into(), ticket_post_rev_tomb.clone())].state,
+        "revoked"
+    );
+    assert_eq!(
+        live_reps[&("n".into(), ticket_post_rev_redacted.clone())].state,
+        "revoked"
+    );
+    assert!(projections_complete(&h.store).await.unwrap());
+
+    // Clear BOTH projection tables and run backfill on the EXACT same database.
+    {
+        let mut conn = raw(&h.path).await;
+        sqlx::query("DELETE FROM view_candidate_index")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM view_report_index")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let bf = backfill_projections(&h.store).await.unwrap();
+    assert_eq!(bf.candidates.source, 3);
+    assert_eq!(bf.candidates.projected, 3);
+    assert_eq!(bf.candidates.skipped_unparseable, 1);
+    assert_eq!(bf.reports.source, 6);
+    assert_eq!(bf.reports.projected, 6);
+    assert_eq!(bf.reports.skipped_unparseable, 0);
+
+    let (bf_cands, bf_reps) = snapshot_projections(&h.path).await;
+    // Live keeps the revoked row for the redacted candidate; backfill skips redacted candidates.
+    let mut live_unredacted_cands = live_cands.clone();
+    live_unredacted_cands.remove(&("n".into(), cand_revoked_id));
+    assert_eq!(
+        live_unredacted_cands, bf_cands,
+        "live and clear-and-backfill view_candidate_index must match row-for-row"
+    );
+    assert_eq!(
+        live_reps, bf_reps,
+        "live and clear-and-backfill view_report_index must match row-for-row across all 6 reports"
+    );
+    h.store.close().await;
+}
+
+#[tokio::test]
+async fn revoking_derived_formal_judgment_marks_report_row_revoked_without_candidate_cascade() {
+    let mut h = ParityHarness::new("derived-revoke-site").await;
+    let cand_derived_id = d("cand-derived");
+    let cand = h
+        .stage_candidate(&cand_derived_id, "src-derived", "derived revoke rule")
+        .await;
+    let ticket_id = h.issue_ticket("derived", &cand, false).await;
+    h.grade_target(&ticket_id, "r0", "ok", "wrong").await;
+    h.grade_target(&ticket_id, "r1", "ok", "wrong").await;
+    h.grade_target(&ticket_id, "a0", "ok", "ok").await;
+    IndependentEvaluationControl::finalize_complete(&h.evaluator, &h.store, &ticket_id, 1_000)
+        .await
+        .unwrap();
+    let derived_id =
+        IndependentEvaluationControl::recompute_judgment(&h.evaluator, &h.store, &ticket_id)
+            .await
+            .unwrap();
+
+    // Remove view_candidate_index so candidate revocation cannot cascade to `derived_id`
+    // via `view_candidate_index.report_id`; only `redact_formal_judgment_derived` can flip it.
+    {
+        let mut conn = raw(&h.path).await;
+        sqlx::query("DELETE FROM view_candidate_index")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let (_, before_reps) = snapshot_projections(&h.path).await;
+    assert_eq!(
+        before_reps[&("n".into(), derived_id.clone())].state,
+        "active"
+    );
+    assert_eq!(
+        before_reps[&("n".into(), ticket_id.clone())].state,
+        "active"
+    );
+
+    h.revoke_and_complete("src-derived").await;
+
+    // Confirm the derived report object actually passed through `redact_formal_judgment_derived`.
+    let derived_sid = format!(
+        "e05-{}",
+        fingerprint(&("formal_evaluation_v2", &derived_id)).unwrap()
+    );
+    let mut conn = raw(&h.path).await;
+    let body: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+    )
+    .bind(&derived_sid)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let redacted: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(redacted["schema_version"], "rsia.redacted.v1");
+    assert_eq!(redacted["metadata"]["report_id"], derived_id);
+
+    let (_, after_reps) = snapshot_projections(&h.path).await;
+    assert_eq!(
+        after_reps[&("n".into(), derived_id.clone())].state,
+        "revoked"
+    );
+    assert_eq!(after_reps[&("n".into(), ticket_id)].state, "revoked");
+    h.store.close().await;
+}
+
+#[cfg(unix)]
+fn run_formal_local_host(command: &serde_json::Value) -> serde_json::Value {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(command).unwrap())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "formal_local_host failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Staging a candidate (via the `stage_current_bundle` path used by
+/// `FormalOperatorCommand::StageCurrent`) and writing formal reports via the
+/// shipped `formal_local_host` binary (`grade` early-stop + `finalize`
+/// complete-batch) keep `projections_complete` true without ever running
+/// startup `backfill_projections`.
+#[cfg(unix)]
+#[tokio::test]
+async fn formal_local_host_writes_keep_projections_complete_without_backfill() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut h = ParityHarness::new("formal-host-live").await;
+    std::fs::set_permissions(
+        h.path.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    // 1. Stage candidate (the exact writer behind `FormalOperatorCommand::StageCurrent`).
+    let cand_id = d("cand-formal-host");
+    let cand = h
+        .stage_candidate(&cand_id, "src-formal-host", "formal host live rule")
+        .await;
+    assert!(
+        projections_complete(&h.store).await.unwrap(),
+        "projections_complete must be true immediately after staging without backfill"
+    );
+
+    // 2. Issue two tickets: one sequential early-stop and one complete-batch; run executions.
+    let ticket_early = h.issue_ticket("fh-early", &cand, true).await;
+    let early_a0_cand = h
+        .execute_side(&ticket_early, "a0", ExecutionSide::Candidate, "wrong")
+        .await;
+    let early_a0_base = h
+        .execute_side(&ticket_early, "a0", ExecutionSide::Baseline, "ok")
+        .await;
+
+    let ticket_complete = h.issue_ticket("fh-complete", &cand, false).await;
+    let r0_cand = h
+        .execute_side(&ticket_complete, "r0", ExecutionSide::Candidate, "ok")
+        .await;
+    let r0_base = h
+        .execute_side(&ticket_complete, "r0", ExecutionSide::Baseline, "wrong")
+        .await;
+    let r1_cand = h
+        .execute_side(&ticket_complete, "r1", ExecutionSide::Candidate, "ok")
+        .await;
+    let r1_base = h
+        .execute_side(&ticket_complete, "r1", ExecutionSide::Baseline, "wrong")
+        .await;
+    let a0_cand = h
+        .execute_side(&ticket_complete, "a0", ExecutionSide::Candidate, "ok")
+        .await;
+    let a0_base = h
+        .execute_side(&ticket_complete, "a0", ExecutionSide::Baseline, "ok")
+        .await;
+
+    // Release the DB before invoking the `formal_local_host` subprocesses.
+    h.store.close().await;
+    let db_str = h.path.to_str().unwrap().to_owned();
+
+    // 3. `formal_local_host grade` triggers `maybe_store_early_formal` in its own process.
+    run_formal_local_host(&json!({
+        "operation": "grade",
+        "database": db_str,
+        "namespace": "n",
+        "actor": "evaluator",
+        "receipt_id": "fh-grade-early-a0",
+        "ticket_id": ticket_early,
+        "target_id": "a0",
+        "candidate_execution_receipt_id": early_a0_cand,
+        "baseline_execution_receipt_id": early_a0_base,
+        "issued_at_unix_seconds": 600,
+    }));
+
+    {
+        let store = Store::open(&h.path).await.unwrap();
+        assert!(
+            projections_complete(&store).await.unwrap(),
+            "projections_complete must remain true after formal_local_host early-stop grade without backfill"
+        );
+        store.close().await;
+    }
+
+    // 4. `formal_local_host grade` x3 + `formal_local_host finalize` writes the complete-batch report.
+    for (rid, target, cand_rec, base_rec, ts) in [
+        ("fh-grade-r0", "r0", r0_cand, r0_base, 610),
+        ("fh-grade-r1", "r1", r1_cand, r1_base, 620),
+        ("fh-grade-a0", "a0", a0_cand, a0_base, 630),
+    ] {
+        run_formal_local_host(&json!({
+            "operation": "grade",
+            "database": db_str,
+            "namespace": "n",
+            "actor": "evaluator",
+            "receipt_id": rid,
+            "ticket_id": ticket_complete,
+            "target_id": target,
+            "candidate_execution_receipt_id": cand_rec,
+            "baseline_execution_receipt_id": base_rec,
+            "issued_at_unix_seconds": ts,
+        }));
+    }
+    run_formal_local_host(&json!({
+        "operation": "finalize",
+        "database": db_str,
+        "namespace": "n",
+        "actor": "evaluator",
+        "ticket_id": ticket_complete,
+    }));
+
+    // 5. Reopen WITHOUT calling `backfill_projections` -> `projections_complete` is true and rows match.
+    let store = Store::open(&h.path).await.unwrap();
+    assert!(
+        projections_complete(&store).await.unwrap(),
+        "projections_complete must remain true after formal_local_host finalize without backfill"
+    );
+    let complete_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &store, &ticket_complete)
+            .await
+            .unwrap();
+    let early_view =
+        IndependentEvaluationControl::verified_report_view(&h.admin, &store, &ticket_early)
+            .await
+            .unwrap();
+
+    let (cands, reps) = snapshot_projections(&h.path).await;
+    assert_eq!(cands.len(), 1);
+    assert_eq!(reps.len(), 2);
+    let cand_row = &cands[&("n".into(), cand_id)];
+    assert_eq!(
+        cand_row.report_id.as_deref(),
+        Some(ticket_complete.as_str())
+    );
+    assert_eq!(
+        cand_row.report_digest.as_deref(),
+        Some(complete_view.report_digest.as_str())
+    );
+    assert_eq!(
+        reps[&("n".into(), ticket_early)].report_digest,
+        early_view.report_digest
+    );
+    assert_eq!(
+        reps[&("n".into(), ticket_complete)].report_digest,
+        complete_view.report_digest
+    );
+
+    // Calling backfill afterwards confirms 0 missing rows needed to be inserted.
+    let bf = backfill_projections(&store).await.unwrap();
+    assert_eq!(bf.candidates.projected, 0);
+    assert_eq!(bf.candidates.source, 1);
+    assert_eq!(bf.reports.projected, 0);
+    assert_eq!(bf.reports.source, 2);
+    store.close().await;
 }

@@ -1400,10 +1400,16 @@ async fn report_is_revoked_in_tx(
             .await
             .map_err(internal)?;
             for cand_body in cand_bodies {
-                let parsed = parse_candidate::<ResolvedBundleV3>(&cand_id, &cand_body)
-                    .or_else(|| parse_candidate::<ResolvedBundle>(&cand_id, &cand_body));
-                if let Some(candidate) = parsed {
-                    roots.extend(candidate.roots);
+                if let Ok(cand_value) = serde_json::from_str::<Value>(&cand_body)
+                    && let Some(sources) = cand_value["sources"].as_array()
+                {
+                    for source in sources {
+                        if let (Some(kind), Some(id)) =
+                            (source["kind"].as_str(), source["id"].as_str())
+                        {
+                            roots.push((kind.to_owned(), id.to_owned()));
+                        }
+                    }
                 }
             }
         }
