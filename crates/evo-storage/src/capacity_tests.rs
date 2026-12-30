@@ -151,7 +151,13 @@ enum Written {
     Release,
     Staged(Option<String>),
     Import(u64),
-    Candidate { skill: bool },
+    Candidate {
+        skill: bool,
+    },
+    /// A proposal in the stored form that a cleanup clears.
+    Proposal {
+        skill: bool,
+    },
     Event,
 }
 
@@ -175,6 +181,8 @@ struct Model {
     rows: BTreeMap<Key, (Written, State)>,
     /// (row, what it depends on).
     edges: Vec<(Key, Key)>,
+    /// Rows a completed cleanup replaced at least once: its record stays.
+    cleared: BTreeSet<Key>,
 }
 
 impl Model {
@@ -197,6 +205,7 @@ impl Model {
         for key in reached {
             if let Some((_, state @ State::Genuine)) = self.rows.get_mut(&key) {
                 *state = State::Cleaned;
+                self.cleared.insert(key);
             }
         }
     }
@@ -208,6 +217,7 @@ impl Model {
         let mut proven = Vec::new();
         for ((n, kind, id), (written, state)) in &self.rows {
             let (run, declared, skill) = match (*state, written) {
+                (State::Cleaned, Written::Proposal { skill }) => (false, 0, *skill),
                 (State::Cleaned, _) => (false, 0, false),
                 (State::Genuine, written) => match written {
                     Written::Source | Written::PlainRun | Written::Service => (true, 0, false),
@@ -220,7 +230,9 @@ impl Model {
                         (false, 0, true)
                     }
                     Written::Import(total) => (false, *total, false),
-                    Written::Candidate { skill } => (false, 0, *skill),
+                    Written::Candidate { skill } | Written::Proposal { skill } => {
+                        (false, 0, *skill)
+                    }
                     Written::Event => (false, 1, false),
                 },
                 (State::Forged(complete, schema), _) => {
@@ -288,6 +300,32 @@ async fn judged_alike(tx: &mut Transaction<'_, Sqlite>) -> Vec<(String, String, 
     marked
 }
 
+/// Whether a completed cleanup recorded that it replaced this proposal. The
+/// tombstones of these histories are all well formed.
+async fn cleanup_on_record(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    id: &str,
+    digest: &Value,
+) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM revoke_cleanup_events e
+         JOIN revoke_cleanup_jobs j ON j.namespace=e.namespace AND j.job_id=e.job_id
+         JOIN revoke_cleanup_frontier f ON f.namespace=e.namespace AND f.job_id=e.job_id
+              AND f.node_kind=e.node_kind AND f.node_id=e.node_id
+         JOIN objects t ON t.namespace=j.namespace AND t.kind='tombstone' AND t.id=j.source_id
+         WHERE e.namespace=? AND e.node_kind='candidate' AND e.node_id=?
+           AND e.event_kind='content_redacted' AND j.state='complete' AND f.expanded=1
+           AND json_extract(e.details,'$.original_digest')=?)",
+    )
+    .bind(namespace)
+    .bind(id)
+    .bind(digest.as_str())
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap()
+}
+
 /// The count of `Run` or `Skill` with every row judged alone by
 /// `lawfully_redacted`, nothing read set-wise or from an index expression.
 async fn row_by_row(tx: &mut Transaction<'_, Sqlite>, item: I) -> u64 {
@@ -315,6 +353,13 @@ async fn row_by_row(tx: &mut Transaction<'_, Sqlite>, item: I) -> u64 {
             && lawfully_redacted(tx, &namespace, &kind, &id, row.get("owner"), &value)
                 .await
                 .unwrap()
+        {
+            continue;
+        }
+        if marked
+            && kind == "candidate"
+            && value["metadata"]["kind"] == "improver"
+            && cleanup_on_record(tx, &namespace, &id, &value["original_digest"]).await
         {
             continue;
         }
@@ -405,6 +450,10 @@ fn service_body(id: &str) -> Value {
         "source":"trusted_host_snapshot","created_at":1})
 }
 
+fn improver(object: &(Key, Written, Value)) -> bool {
+    object.1 == Written::Proposal { skill: false }
+}
+
 #[tokio::test]
 async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
     let (_dir, store) = database().await;
@@ -418,6 +467,7 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
     let mut sources: Vec<Key> = Vec::new();
     let mut releases: Vec<Key> = Vec::new();
     let (mut revocations, mut freed_something) = (0, 0);
+    let mut forged_proposals = 0;
     let mut previous = (0, 0, 0);
     let mut seen = BTreeSet::new();
     // Limits are drawn apart, so they do not steer the history.
@@ -445,7 +495,7 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                         "created_at":1,"updated_at":1,"source_refs":[],"revoke_watermark":0,
                         "payload":payload})
                 };
-                let (kind, written, body) = match random.below(6) {
+                let (kind, written, body) = match random.below(7) {
                     0 => ("artifact", Written::Service, service_body(&id)),
                     1 => (
                         "artifact",
@@ -470,6 +520,12 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                         Written::Selection,
                         json!({"roots":[],"run_ids":[name],"purpose":"development","allow_model_excerpts":true}),
                     ),
+                    5 => {
+                        let skill = random.below(2) == 0;
+                        let body =
+                            proposal_body(&id, &name, if skill { "skill" } else { "improver" });
+                        ("candidate", Written::Proposal { skill }, body)
+                    }
                     _ => (
                         "candidate",
                         Written::Candidate { skill: true },
@@ -531,6 +587,21 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                 let what = (Written::Archive, &body);
                 write(&store, &namespaces[key.0], &mut model, &key, what).await;
             }
+            // Write over an improver proposal what a cleanup would leave of it.
+            11 if objects.iter().any(improver) => {
+                let proposals: Vec<_> = objects.iter().filter(|o| improver(o)).collect();
+                let (key, _, genuine) = proposals[random.below(proposals.len())];
+                let body = improver_placeholder(&key.2, genuine);
+                put(&store, &namespaces[key.0], key.1, &key.2, &body).await;
+                // With a cleanup on record it is what that cleanup left.
+                let proven = model.cleared.contains(key);
+                forged_proposals += u32::from(!proven);
+                model.rows.get_mut(key).unwrap().1 = if proven {
+                    State::Cleaned
+                } else {
+                    State::Forged(true, None)
+                };
+            }
             // Forge a marker: a bare tag, or the whole redaction shape.
             11..=13 if !objects.is_empty() => {
                 let (n, kind, id) = objects[random.below(objects.len())].0.clone();
@@ -591,6 +662,9 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
                 (Written::Import(_), State::Cleaned) => seen.insert("cleaned events"),
                 (Written::Candidate { .. }, State::Cleaned) => seen.insert("cleaned candidate"),
                 (Written::Selection, State::Cleaned) => seen.insert("cleaned selection"),
+                (Written::Proposal { skill: false }, State::Cleaned) => {
+                    seen.insert("cleaned improver proposal")
+                }
                 _ => false,
             };
             if *kind != "run" && model.rows.contains_key(&(*n, "run", id.clone())) {
@@ -647,7 +721,8 @@ async fn indexed_counts_follow_the_history_of_writes_cleanups_and_forgeries() {
         revocations > 50 && freed_something > 50,
         "{revocations} {freed_something}"
     );
-    assert_eq!(seen.len(), 6, "{seen:?}");
+    assert_eq!(seen.len(), 7, "{seen:?}");
+    assert!(forged_proposals > 0);
     assert!(
         answered.iter().flatten().all(|&times| times > 0),
         "{answered:?}"
@@ -690,6 +765,223 @@ async fn admission_takes_the_bound_only_when_it_fits_and_refuses_only_on_the_cou
             assert_eq!(got, expected, "{item} limit {limit}");
         }
     }
+}
+
+/// A proposal of a service run, as `propose` stores it.
+fn proposal_body(id: &str, run: &str, kind: &str) -> Value {
+    json!({"id":id,"owner":"admin","digest":hash(b"content-marker"),"state":"proposed",
+        "improver_version":"unavailable","evaluation_id":null,"approved_by":null,"created_at":1,
+        "proposal":{"request_key":id,"run_id":run,"kind":kind,"parent_snapshot":"snapshot",
+            "hypothesis":"h","applicability":"a","counterexample":"c","content":"content-marker",
+            "evidence_refs":[],"required_capabilities":[],"dependencies":[]}})
+}
+
+#[tokio::test]
+async fn cleaning_leaves_the_skill_places_of_proposals_as_they_were() {
+    use Answer::*;
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    let rows = [
+        ("skill-1", "skill"),
+        ("improver-1", "improver"),
+        ("improver-2", "improver"),
+        ("improver-3", "improver"),
+    ];
+    for (id, kind) in rows {
+        let run = format!("source-of-{id}");
+        put(&store, &ctx, "run", &run, &source_body(&run)).await;
+        put(
+            &store,
+            &ctx,
+            "candidate",
+            id,
+            &proposal_body(id, &run, kind),
+        )
+        .await;
+        let mut session = store.session().await.unwrap();
+        session
+            .put_edge(&ctx, "candidate", id, "run", &run)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let used = async || {
+        let mut session = store.session().await.unwrap();
+        session.capacity_used(I::Skill).await.unwrap()
+    };
+    assert_eq!(used().await, 1);
+    for (id, kind) in rows {
+        revoke(&store, &ctx, &format!("source-of-{id}")).await;
+        assert_eq!(used().await, 1, "{id}");
+        let mut session = store.session().await.unwrap();
+        let body: String = sqlx::query_scalar("SELECT body FROM objects WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *session.tx)
+            .await
+            .unwrap();
+        assert!(!body.contains("content-marker"), "{body}");
+        assert!(!body.contains(&hash(b"content-marker")), "{body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["schema_version"], "rsia.redacted.v1");
+        assert_eq!(value["metadata"], json!({"state":"proposed","kind":kind}));
+    }
+    // The index still holds all four, so a full bound is decided on the count.
+    let mut session = store.session().await.unwrap();
+    assert_eq!(bound_of(&mut session.tx, I::Skill).await, 4);
+    let changes = async |session: &mut Session| -> i64 {
+        sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&mut *session.tx)
+            .await
+            .unwrap()
+    };
+    let before = changes(&mut session).await;
+    for (limit, expected) in [(5, ByBound), (4, ByCount), (2, ByCount), (1, Refused(1))] {
+        let got = answer(&mut session, I::Skill, limit, 1).await;
+        assert_eq!(got, expected, "limit {limit}");
+    }
+    assert_eq!(changes(&mut session).await, before);
+}
+
+/// What the cleanup leaves of the improver proposal stored as `genuine`.
+fn improver_placeholder(id: &str, genuine: &Value) -> Value {
+    json!({"id":id,"schema_version":"rsia.redacted.v1","state":"source_revoked",
+        "original_kind":"candidate","original_schema":null,
+        "original_digest":hash(genuine.to_string().as_bytes()),
+        "metadata":{"state":"proposed","kind":"improver"}})
+}
+
+/// Every way `exact` can fall short of the placeholder of a non-skill proposal.
+fn near_misses(exact: &Value) -> Vec<Value> {
+    let mut misses = Vec::new();
+    // As an earlier build wrote it.
+    let mut older = exact.clone();
+    older["metadata"] = json!({"state":"proposed"});
+    misses.push(older);
+    for kind in [
+        json!("skill"),
+        json!("other"),
+        json!({"improver":null}),
+        Value::Null,
+    ] {
+        let mut body = exact.clone();
+        body["metadata"]["kind"] = kind;
+        misses.push(body);
+    }
+    for (key, value) in [
+        ("state", json!("revoked")),
+        ("original_kind", json!("artifact")),
+        ("original_schema", json!("rsia.other.v1")),
+        ("original_digest", json!("x")),
+        ("extra", json!(1)),
+    ] {
+        let mut body = exact.clone();
+        body[key] = value;
+        misses.push(body);
+    }
+    for (key, value) in [("state", json!("other")), ("extra", json!(1))] {
+        let mut body = exact.clone();
+        body["metadata"][key] = value;
+        misses.push(body);
+    }
+    let mut short = exact.clone();
+    short.as_object_mut().unwrap().remove("original_schema");
+    misses.push(short);
+    misses
+}
+
+async fn skills_used(store: &Store) -> u64 {
+    let mut session = store.session().await.unwrap();
+    session.capacity_used(I::Skill).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_placeholder_that_no_cleanup_wrote_takes_a_skill_place() {
+    let (_dir, store) = database().await;
+    let ctx = admin("a");
+    let genuine = proposal_body("proposal", "source", "skill");
+    put(&store, &ctx, "candidate", "proposal", &genuine).await;
+    assert_eq!(skills_used(&store).await, 1);
+    let exact = improver_placeholder("proposal", &genuine);
+    for body in std::iter::once(exact.clone()).chain(near_misses(&exact)) {
+        put(&store, &ctx, "candidate", "proposal", &body).await;
+        assert_eq!(skills_used(&store).await, 1, "{body}");
+    }
+}
+
+/// An improver proposal that a revocation cleared, with its placeholder.
+async fn cleared_improver() -> (tempfile::TempDir, Store, Value) {
+    let (dir, store) = database().await;
+    let ctx = admin("a");
+    put(&store, &ctx, "run", "source", &source_body("source")).await;
+    let genuine = proposal_body("proposal", "source", "improver");
+    put(&store, &ctx, "candidate", "proposal", &genuine).await;
+    let mut session = store.session().await.unwrap();
+    session
+        .put_edge(&ctx, "candidate", "proposal", "run", "source")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    revoke(&store, &ctx, "source").await;
+    assert_eq!(skills_used(&store).await, 0);
+    let exact = improver_placeholder("proposal", &genuine);
+    (dir, store, exact)
+}
+
+#[tokio::test]
+async fn only_the_full_placeholder_of_another_kind_takes_no_skill_place() {
+    let (_dir, store, exact) = cleared_improver().await;
+    let ctx = admin("a");
+    for body in near_misses(&exact) {
+        // With a schema and its cleanup on record it is a lawful redaction of
+        // another shape, which frees its place as any other does.
+        if body["original_schema"].is_string() {
+            continue;
+        }
+        put(&store, &ctx, "candidate", "proposal", &body).await;
+        assert_eq!(skills_used(&store).await, 1, "{body}");
+    }
+    put(&store, &ctx, "candidate", "proposal", &exact).await;
+    assert_eq!(skills_used(&store).await, 0);
+}
+
+#[tokio::test]
+async fn a_cleanup_record_that_does_not_hold_keeps_the_skill_place() {
+    let (_dir, store, exact) = cleared_improver().await;
+    let digest = exact["original_digest"].as_str().unwrap();
+    let event = "UPDATE revoke_cleanup_events SET";
+    let redacted = "WHERE node_id='proposal' AND event_kind='content_redacted'";
+    let twice = format!(r#"{{"original_digest":"{digest}","original_digest":"{digest}"}}"#);
+    for change in [
+        format!(
+            "{event} details=json_set(details,'$.original_digest','{}') {redacted}",
+            hash(b"other")
+        ),
+        "UPDATE revoke_cleanup_jobs SET state='failed'".into(),
+        "DELETE FROM objects WHERE kind='tombstone'".into(),
+        "UPDATE objects SET body=json_set(body,'$.reason','') WHERE kind='tombstone'".into(),
+        "UPDATE objects SET body=json_set(body,'$.watermark_seq',json_extract(body,'$.watermark_seq')+1) \
+         WHERE kind='tombstone'"
+            .into(),
+        format!("{event} event_kind='e16_content_redacted' {redacted}"),
+        format!("{event} event_kind='world_content_redacted' {redacted}"),
+        "UPDATE revoke_cleanup_frontier SET expanded=0 WHERE node_id='proposal'".into(),
+        format!("{event} details='{twice}' {redacted}"),
+    ] {
+        let mut session = store.session().await.unwrap();
+        let changed = sqlx::query(sqlx::AssertSqlSafe(change.clone()))
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1, "{change}");
+        let used = session.capacity_used(I::Skill).await.unwrap();
+        assert_eq!(used, 1, "{change}");
+    }
+    assert_eq!(skills_used(&store).await, 0);
+    // The record of one node proves nothing about another with the same digest.
+    let mut other = exact.clone();
+    other["id"] = json!("other");
+    put(&store, &admin("a"), "candidate", "other", &other).await;
+    assert_eq!(skills_used(&store).await, 1);
 }
 
 /// An archived service run is not a run, so it never pushes the bound up.
