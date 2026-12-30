@@ -652,7 +652,7 @@ while time.monotonic() < deadline:
     time.sleep(0.005)
 print(json.dumps(alive), flush=True)
 if len(sys.argv) > 2 and sys.argv[2] == "sleep":
-    sys.stderr.write("timeout-stderr-mark\n")
+    sys.stderr.write("timeout-stderr-mark\\n")
     sys.stderr.flush()
     time.sleep(30)
 """
