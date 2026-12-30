@@ -1,4 +1,5 @@
 //! Preparation of ingested events before memory is extracted from them.
+pub mod admit;
 pub mod candidates;
 pub mod echo;
 pub mod gate;

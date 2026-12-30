@@ -23,6 +23,11 @@ pub struct Rule {
     pub rule_id: String,
     pub class: Class,
     pub min_entropy: Option<f64>,
+    pub strong_value_gate: bool,
+    /// When true, this rubric marker is contextual and does not redact or void
+    /// an execution alone; it requires another distinct grader marker in the
+    /// same execution.
+    pub corroborated: bool,
     regex: meta::Regex,
     /// What these rules cannot say in one pattern without look-around.
     value_needs: Option<meta::Regex>,
@@ -53,6 +58,8 @@ struct Draft<'a> {
     min_entropy: Option<f64>,
     value_needs: Option<&'a str>,
     unless: Option<&'a str>,
+    value_gate: Option<&'a str>,
+    corroboration: Option<&'a str>,
 }
 
 /// The `key = value` lines of one table, each with its line number.
@@ -114,6 +121,8 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
                 "pattern" => draft.pattern.replace(string()?).is_some(),
                 "value_needs" => draft.value_needs.replace(string()?).is_some(),
                 "unless" => draft.unless.replace(string()?).is_some(),
+                "value_gate" => draft.value_gate.replace(string()?).is_some(),
+                "corroboration" => draft.corroboration.replace(string()?).is_some(),
                 "min_entropy" => {
                     let bits: f64 = value.parse().map_err(|_| bad(number))?;
                     if !(0.0..=8.0).contains(&bits) {
@@ -146,11 +155,23 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
             "rubric" => Class::Rubric,
             _ => return Err(invalid()),
         };
+        let strong_value_gate = match draft.value_gate {
+            None => false,
+            Some("strong") => true,
+            Some(_) => return Err(invalid()),
+        };
+        let corroborated = match (class, draft.corroboration) {
+            (_, None) => false,
+            (Class::Rubric, Some("pair")) => true,
+            _ => return Err(invalid()),
+        };
         let build = |p| regex_builder().build(p).map_err(|_| invalid());
         rules.push(Rule {
             rule_id: id.to_owned(),
             class,
             min_entropy: draft.min_entropy,
+            strong_value_gate,
+            corroborated,
             regex: build(pattern)?,
             value_needs: draft.value_needs.map(build).transpose()?,
             unless: draft.unless.map(build).transpose()?,
@@ -179,10 +200,234 @@ fn entropy(value: &[u8]) -> f64 {
         .sum()
 }
 
-/// Every hit, ordered and with overlaps merged.
+/// Input-side value-strength gate for assignment, CLI option, and URL password
+/// rules (plan2:AM-11, plan2:D-64). Rejects template/placeholder syntax, short
+/// pure-digit values (<= 8 digits), and values made solely of plain-case
+/// alphabetical words.
+pub(super) fn value_passes_strength_gate(raw: &str) -> bool {
+    let v = raw.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if is_placeholder_value(v) {
+        return false;
+    }
+    if v.len() <= 8 && v.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if is_plain_alpha_words(v) {
+        return false;
+    }
+    true
+}
+
+pub(super) fn is_placeholder_value(v: &str) -> bool {
+    if v.starts_with('$')
+        || v.contains("${")
+        || v.contains("$(")
+        || (v.contains("{{") && v.contains("}}"))
+    {
+        return true;
+    }
+    if let Some(inner) = v.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+        && (inner.is_empty()
+            || inner.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b' ' | b':')
+            }))
+    {
+        return true;
+    }
+    if let Some(inner) = v.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+        && (inner.is_empty()
+            || inner.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b' ' | b':')
+            }))
+    {
+        return true;
+    }
+    if has_printf_placeholder(v) {
+        return true;
+    }
+    false
+}
+
+fn has_printf_placeholder(v: &str) -> bool {
+    let bytes = v.as_bytes();
+    if bytes.len() == 2
+        && bytes[0] == b'%'
+        && matches!(
+            bytes[1],
+            b's' | b'd' | b'v' | b'q' | b'r' | b'x' | b'u' | b'f'
+        )
+    {
+        return true;
+    }
+    if v.starts_with("%(") && v.contains(')') {
+        return true;
+    }
+    let mut i = 0;
+    let mut found = false;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'%'
+            && matches!(
+                bytes[i + 1],
+                b's' | b'd' | b'v' | b'q' | b'r' | b'x' | b'u' | b'f'
+            )
+        {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + 2 == bytes.len() || !bytes[i + 2].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                found = true;
+                break;
+            }
+        }
+        i += 1;
+    }
+    found
+        && v.bytes().all(|b| {
+            b.is_ascii_alphabetic()
+                || matches!(
+                    b,
+                    b'%' | b' ' | b'-' | b'_' | b'.' | b':' | b'/' | b'(' | b')'
+                )
+        })
+}
+
+/// Whether `v` is made solely of plain-case alphabetical words (all lower, all
+/// upper, Title Case, or clean camelCase/PascalCase) separated by benign word
+/// delimiters, with no digits and no secret-like random symbols.
+pub(super) fn is_plain_alpha_words(v: &str) -> bool {
+    let v = v.trim();
+    if v.is_empty() {
+        return false;
+    }
+    let trimmed = if v.contains(' ') {
+        v.trim_end_matches(['.', ':', '!', '?'])
+    } else {
+        v
+    };
+    if trimmed.is_empty() {
+        return false;
+    }
+    let has_space = trimmed.contains(' ');
+    if !trimmed.bytes().all(|b| {
+        b.is_ascii_alphabetic()
+            || matches!(
+                b,
+                b' ' | b'\t' | b'-' | b'_' | b'.' | b'+' | b':' | b'/' | b',' | b'\''
+            )
+            || (has_space && matches!(b, b';' | b'(' | b')'))
+    }) {
+        return false;
+    }
+    let mut words = Vec::new();
+    for piece in trimmed.split(|c: char| !c.is_ascii_alphabetic()) {
+        if !piece.is_empty() {
+            words.push(piece);
+        }
+    }
+    if words.is_empty() {
+        return false;
+    }
+    for word in &words {
+        if !is_plain_case_word(word) {
+            return false;
+        }
+    }
+    // Any long word (>= 8 letters) must look pronounceable, not random letters.
+    if words
+        .iter()
+        .any(|w| w.len() >= 8 && is_unpronounceable_alpha(w))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_plain_case_word(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if bytes.iter().all(u8::is_ascii_lowercase) || bytes.iter().all(u8::is_ascii_uppercase) {
+        return true;
+    }
+    if bytes[0].is_ascii_uppercase() && bytes[1..].iter().all(u8::is_ascii_lowercase) {
+        return true;
+    }
+    // Clean camelCase / PascalCase: split on case boundaries and verify pieces
+    // look like ordinary words rather than random mixed-case tokens.
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+        if (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase() && curr.is_ascii_uppercase() && next_lower)
+        {
+            pieces.push(&word[start..i]);
+            start = i;
+        }
+    }
+    pieces.push(&word[start..]);
+    if pieces.len() < 2 {
+        return false;
+    }
+    let total: usize = pieces.iter().map(|p| p.len()).sum();
+    let short_count = pieces.iter().filter(|p| p.len() <= 2).count();
+    let single_count = pieces.iter().filter(|p| p.len() == 1).count();
+    if single_count > 0 || short_count > 1 || (total as f64 / pieces.len() as f64) < 3.0 {
+        return false;
+    }
+    pieces
+        .iter()
+        .all(|p| p.len() < 4 || !is_unpronounceable_alpha(p))
+}
+
+pub(super) fn is_unpronounceable_alpha(word: &str) -> bool {
+    let mut vowels = 0usize;
+    let mut total = 0usize;
+    let mut max_consonants = 0usize;
+    let mut cur_consonants = 0usize;
+    for b in word.bytes() {
+        if !b.is_ascii_alphabetic() {
+            cur_consonants = 0;
+            continue;
+        }
+        total += 1;
+        let lower = b.to_ascii_lowercase();
+        if matches!(lower, b'a' | b'e' | b'i' | b'o' | b'u' | b'y') {
+            vowels += 1;
+            cur_consonants = 0;
+        } else {
+            cur_consonants += 1;
+            max_consonants = max_consonants.max(cur_consonants);
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    max_consonants >= 6 || (total >= 8 && (vowels as f64 / total as f64) < 0.12)
+}
+
+/// Every standalone hit, ordered and with overlaps merged. Contextual
+/// corroborated rubric rules are evaluated separately per execution via
+/// `detect_corroborated_rubric`.
 pub fn detect(text: &str) -> Result<Vec<Hit>> {
+    detect_filtered(text, |rule| !rule.corroborated)
+}
+
+/// Every corroborated rubric marker hit, ordered and with overlaps merged.
+pub fn detect_corroborated_rubric(text: &str) -> Result<Vec<Hit>> {
+    detect_filtered(text, |rule| {
+        rule.corroborated && rule.class == Class::Rubric
+    })
+}
+
+fn detect_filtered(text: &str, include: impl Fn(&Rule) -> bool) -> Result<Vec<Hit>> {
     let mut found = Vec::new();
     for rule in rules()? {
+        if !include(rule) {
+            continue;
+        }
         let mut captures = rule.regex.create_captures();
         let mut at = 0;
         while at <= text.len() {
@@ -200,6 +445,7 @@ pub fn detect(text: &str) -> Result<Vec<Hit>> {
             let found_in =
                 |r: &meta::Regex, range: Range<usize>| r.is_match(&text.as_bytes()[range]);
             if rule.min_entropy.is_some_and(low)
+                || (rule.strong_value_gate && !value_passes_strength_gate(&text[start..end]))
                 || (rule.value_needs.as_ref()).is_some_and(|r| !found_in(r, start..end))
                 || (rule.unless.as_ref()).is_some_and(|r| found_in(r, whole.range()))
             {
