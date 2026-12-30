@@ -38,7 +38,8 @@ const VIEW_INDEXES: [&str; 8] = [
     "view_report_index_kind",
 ];
 
-const CAPACITY_INDEXES: [&str; 3] = [
+const CAPACITY_INDEXES: [&str; 4] = [
+    "objects_capacity_archive",
     "objects_capacity_event",
     "objects_capacity_run",
     "objects_capacity_skill",
@@ -270,7 +271,7 @@ async fn migration_0009_adds_the_listed_tables_and_indexes() {
         !all.keys().any(|n| n.starts_with("objects_view_artifact")),
         "{all:?}"
     );
-    // Nothing else lands on an earlier table besides the open cleanup job index.
+    // Nothing else lands on an earlier table besides the two cleanup indexes.
     let added: BTreeSet<&str> = found["indexes_on_existing_tables"]
         .as_object()
         .unwrap()
@@ -281,7 +282,7 @@ async fn migration_0009_adds_the_listed_tables_and_indexes() {
         .into_iter()
         .filter(|name| !name.starts_with("view_"))
         .chain(CAPACITY_INDEXES)
-        .chain(["revoke_cleanup_jobs_open"])
+        .chain(["revoke_cleanup_events_proof", "revoke_cleanup_jobs_open"])
         .collect();
     assert_eq!(added, listed);
 }
