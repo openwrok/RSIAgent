@@ -462,6 +462,11 @@ async fn async_main(command: Command) -> Result<()> {
                     .with_context(|| format!("failed to bind {bind}"))?;
                 eprintln!("rsia http listening on {}", listener.local_addr()?);
                 let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let approval_reachability = reachability.clone();
+                let approval_host_classes = auth.identity_host_classes();
+                let management = management.with_approval_presence_provider(move || {
+                    approval_reachability.evaluate_approval_presence(&approval_host_classes)
+                });
                 let health = evo_http::HealthControl::with_reachability(reachability);
                 axum::serve(
                     listener,

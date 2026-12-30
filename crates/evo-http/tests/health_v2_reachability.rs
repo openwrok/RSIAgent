@@ -12,10 +12,14 @@ use axum::{
 };
 use evo_core::contract::{
     CapabilityLevel, HostCapabilities, HostSurfaceClassificationV2, HostSurfaceRegistrationV2,
-    ReviewedHostSourceEnvelopeV1, SurfaceCoverage, SystemSnapshot,
+    ReviewedHostSourceEnvelopeV1, SurfaceCoverage, SystemSnapshot, host_surface_v2_from_source,
 };
-use evo_core::{Context, Role, hash};
+use evo_core::{Context, Role, fingerprint, hash};
 use evo_engine::dispatch::ManagementDispatcher;
+use evo_engine::host_certification::{
+    ApprovalPresence, HOST_CERTIFICATION_SCHEMA, HostCertificationV1, TermsSnapshot,
+    capability_surface_digest, capability_surface_from_manifest,
+};
 use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
 use evo_http::{
     AuthRegistry, CREDENTIAL_REACHABILITY_SCHEMA_V1, CredentialReachability, GATEWAY_HOST_ACTOR,
@@ -956,4 +960,353 @@ async fn real_probe_script_merges_two_host_classes_drops_sentinel_and_feeds_real
         1,
         "stderr must contain reachability_file_missing exactly once; got: {stderr_content}"
     );
+}
+
+fn format_utc_seconds(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs_of_day = unix.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Same-process reachability expiry flips both `GET /v2/health`
+/// (`self_approval_prevented`) and `POST /v1/manage/host_surface.register`
+/// (`approval_presence`) off simultaneously through the single shared
+/// `ReachabilityState` -> `ManagementDispatcher::current_approval_presence()`
+/// source without restarting or re-reading disk (plan2:AM-34, plan2:D-49,
+/// plan2:H2-10, plan2:MT-11).
+#[tokio::test]
+async fn same_process_reachability_expiry_flips_v2_health_and_certification_registration_off_together()
+ {
+    let dir = private_tempdir();
+    let euid = current_effective_uid().unwrap();
+    let store = Store::open(&dir.path().join("expiry-sync.sqlite3"))
+        .await
+        .unwrap();
+
+    // Multi-identity registry with one host_class ("claude-code") + Admin.
+    let tok_agent = dir.path().join("agent.secret");
+    write_mode(&tok_agent, AGENT_TOKEN.as_bytes(), 0o600);
+    let ids_path = dir.path().join("identities.json");
+    write_mode(
+        &ids_path,
+        serde_json::to_string_pretty(&json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": NS,
+            "identities": [{
+                "actor": "agent-1",
+                "role": "agent",
+                "token_file": tok_agent.to_string_lossy(),
+                "host_class": "claude-code",
+                "ingress": "http"
+            }]
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o600,
+    );
+    let env = ServeAuthEnv {
+        identities_file: Some(ids_path.as_os_str().to_os_string()),
+        http_token: None,
+        host_token: None,
+        admin_token: Some(ADMIN_TOKEN.into()),
+        admin_token_sha256: None,
+        evaluator_token: None,
+    };
+    let auth = load_serve_auth_registry_with_euid(&env, NS, "agent-1", "evaluator", euid).unwrap();
+    let identity_host_classes = auth.identity_host_classes();
+    assert!(identity_host_classes.contains("claude-code"));
+
+    // Write a valid 0600 reachability file where all 6 channels for "claude-code" are unreachable.
+    let measured_at: i64 = 1_767_000_000;
+    let measured_utc = format_utc_seconds(measured_at);
+    let reach_path = dir.path().join("reach.json");
+    let mut results = Vec::new();
+    for cred in ["admin", "formal"] {
+        for chan in ["env", "file", "os_entry"] {
+            results.push(json!({
+                "host_class": "claude-code",
+                "credential": cred,
+                "channel": chan,
+                "reachable": false
+            }));
+        }
+    }
+    write_mode(
+        &reach_path,
+        serde_json::to_string(&json!({
+            "schema": CREDENTIAL_REACHABILITY_SCHEMA_V1,
+            "namespace": NS,
+            "platform": "macos-aarch64",
+            "measured_at_utc": measured_utc,
+            "results": results
+        }))
+        .unwrap()
+        .as_bytes(),
+        0o600,
+    );
+
+    let clock_val = Arc::new(AtomicI64::new(measured_at + 60));
+    let clock_fn = {
+        let c = Arc::clone(&clock_val);
+        Arc::new(move || c.load(Ordering::SeqCst))
+    };
+    let emitted = Arc::new(Mutex::new(Vec::<ReachabilityReasonClass>::new()));
+    let sink_fn = {
+        let e = Arc::clone(&emitted);
+        Arc::new(move |class| e.lock().unwrap().push(class))
+    };
+    let reachability = ReachabilityState::load_from_path_with_clock_and_sink(
+        Some(reach_path.as_os_str()),
+        Some(NS),
+        euid,
+        clock_fn,
+        sink_fn,
+    );
+
+    // Production policy with empty PRESENCE_VERIFIED_PLATFORMS still evaluates Unenforced.
+    assert_eq!(
+        reachability.evaluate_approval_presence(&identity_host_classes),
+        ApprovalPresence::Unenforced
+    );
+
+    // Wire the live ReachabilityState evaluator as the single provider shared by
+    // both GET /v2/health and POST /v1/manage/host_surface.register.
+    let provider_reach = reachability.clone();
+    let provider_classes = identity_host_classes.clone();
+    let management = ManagementDispatcher::new(store.clone(), auth.management_contexts().unwrap())
+        .unwrap()
+        .with_approval_presence_provider(move || {
+            provider_reach.evaluate_approval_presence_with_controls(
+                &provider_classes,
+                true,
+                true,
+                true,
+            )
+        });
+    let host = Context::new(NS, GATEWAY_HOST_ACTOR, Role::Host).unwrap();
+    let legacy = HostPrepareConfig {
+        profile_id: "default".into(),
+        system_snapshot: SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v2".into(),
+            profile_id: "default".into(),
+            host_id: "reference-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "disabled".into(),
+            mandatory_context_digest: hash(b"mandatory"),
+            tools: vec![],
+        },
+        host_surface_id: "reference-surface".into(),
+        host_capabilities: HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        },
+        evolution_enabled: false,
+        capability_level: CapabilityLevel::ToolOnly,
+    };
+    let state = HttpState {
+        service: HostService::new(store.clone(), host).unwrap(),
+        prepare_config: CompleteHostPrepareConfig::from_producer(
+            &legacy,
+            typed_route_tool_source().unwrap(),
+        )
+        .unwrap(),
+        auth,
+        management,
+    };
+    let app = router_with_health(state, HealthControl::with_reachability(reachability));
+
+    let build_source = |version: &str| ReviewedHostSourceEnvelopeV1 {
+        schema_version: "rsia.host_source_envelope.v1".into(),
+        source_kind: "reviewed_fixture".into(),
+        source_schema: "rsia.host_reviewed_declarations.v1".into(),
+        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+        original_utf8: json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "claude-code",
+            "host_version": version,
+            "declarations": [{
+                "name": "model_selection",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "none"}
+            }]
+        })
+        .to_string(),
+    };
+    let reg = HostSurfaceRegistrationV2 {
+        adapter_version: "0.2.0".into(),
+        classifications: vec![HostSurfaceClassificationV2 {
+            name: "model_selection".into(),
+            coverage: SurfaceCoverage::RuntimeOwned,
+            mapped_field: None,
+            consumer: None,
+            reason: "host controlled".into(),
+            renamed_from: None,
+            test_ref: None,
+            capability: None,
+        }],
+        retired: vec![],
+    };
+    let now_store = store.now().unwrap();
+    let build_cert = |src: &ReviewedHostSourceEnvelopeV1,
+                      version: &str,
+                      minor: &str,
+                      presence: ApprovalPresence| {
+        let (manifest, extracted_typed) = host_surface_v2_from_source(src, &reg).unwrap();
+        let cap_surface = capability_surface_from_manifest(&manifest, &extracted_typed).unwrap();
+        HostCertificationV1 {
+            schema: HOST_CERTIFICATION_SCHEMA.into(),
+            id: format!("hostcert-claude-code-{minor}-1"),
+            host_id: "claude-code".into(),
+            host_class: "claude-code".into(),
+            semver_exact: version.into(),
+            binary_sha256: "a".repeat(64),
+            mcp_protocol_version: "2025-06-18".into(),
+            capability_surface_digest: capability_surface_digest(&manifest, &cap_surface).unwrap(),
+            terms_snapshot: vec![TermsSnapshot {
+                url: "https://example.test/terms".into(),
+                retrieved_at_utc: format_utc_seconds(now_store - 60),
+                sha256: "b".repeat(64),
+                source_grade: "first_hand".into(),
+            }],
+            credential_reachability: "d".repeat(64),
+            certified_at_utc: format_utc_seconds(now_store - 60),
+            expires_at_utc: format_utc_seconds(now_store - 60 + 90 * 86_400),
+            manifest_digest: fingerprint(&manifest).unwrap(),
+            smoke_receipts_sha256: "e".repeat(64),
+            approval_presence: presence,
+            renewal_of: None,
+        }
+    };
+    let source_v1 = build_source("2.1.3");
+    let source_v2 = build_source("2.2.0");
+
+    let get_health = || {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri("/v2/health")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        }
+    };
+
+    // Phase 1 (fresh): /v2/health is measured + self_approval_prevented=true;
+    // registration rejects Unenforced (409) and accepts Enforced (200).
+    let (st, health_fresh) = get_health().await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health_fresh["self_approval_prevented"], json!(true));
+    assert_eq!(
+        health_fresh["credential_reachability"]["status"],
+        json!("measured")
+    );
+
+    let post_register = |req_key: &str,
+                         surface_id: &str,
+                         src: &ReviewedHostSourceEnvelopeV1,
+                         cert: HostCertificationV1| {
+        let app = app.clone();
+        let body = serde_json::to_string(&json!({
+            "schema": "rsia.host_surface_register.v1",
+            "request_key": req_key,
+            "surface_id": surface_id,
+            "source": src,
+            "registration": reg,
+            "certification": cert,
+        }))
+        .unwrap();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/manage/host_surface.register")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        }
+    };
+
+    let (st, body) = post_register(
+        "exp-fresh-unenforced",
+        "claude-exp-1",
+        &source_v1,
+        build_cert(&source_v1, "2.1.3", "2.1", ApprovalPresence::Unenforced),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], json!("host_certification_invalid"));
+
+    let (st, body) = post_register(
+        "exp-fresh-enforced",
+        "claude-exp-1",
+        &source_v1,
+        build_cert(&source_v1, "2.1.3", "2.1", ApprovalPresence::Enforced),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // Phase 2 (advance same-process clock past 30 days): BOTH /v2/health and
+    // host_surface.register immediately flip off together without restart.
+    clock_val.store(measured_at + 30 * 86_400 + 1, Ordering::SeqCst);
+
+    let (st, health_expired) = get_health().await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health_expired["self_approval_prevented"], json!(false));
+    assert_eq!(
+        health_expired["credential_reachability"],
+        json!({"status": "unmeasured"})
+    );
+    assert_eq!(
+        *emitted.lock().unwrap(),
+        vec![ReachabilityReasonClass::ReachabilityFileStale]
+    );
+
+    let (st, body) = post_register(
+        "exp-stale-enforced",
+        "claude-exp-2",
+        &source_v2,
+        build_cert(&source_v2, "2.2.0", "2.2", ApprovalPresence::Enforced),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], json!("host_certification_invalid"));
+
+    let (st, body) = post_register(
+        "exp-stale-unenforced",
+        "claude-exp-2",
+        &source_v2,
+        build_cert(&source_v2, "2.2.0", "2.2", ApprovalPresence::Unenforced),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    store.close().await;
 }
