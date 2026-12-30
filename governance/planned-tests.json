@@ -897,7 +897,7 @@
       "asserts": [
         "with the count one below 100, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -908,7 +908,7 @@
         "at 100, one more write answers 409 conflict (capacity)",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",

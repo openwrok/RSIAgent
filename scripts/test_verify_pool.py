@@ -2482,47 +2482,116 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
         self.assertFalse(out_eio_ok.passed)
         self.assertEqual(out_eio_ok.returncode, 126)
         self.assertEqual(out_eio_ok.spawn_errno_name, "EIO")
-        self.assertEqual(len(sup_calls), 2)
+        self.assertEqual(len(sup_calls), 3)
         self.assertEqual(sup_calls[1]["argv"][0], sys.executable)
         self.assertEqual(sup_calls[1]["cwd"], sup_calls[0]["cwd"])
         self.assertEqual(sup_calls[1]["env"], sup_calls[0]["env"])
+        # Step 1b: executable #!/bin/sh probe ran from tmp_root (same filesystem, strictly outside work/).
+        probe_argv = sup_calls[2]["argv"]
+        self.assertEqual(len(probe_argv), 1)
+        probe_p = Path(probe_argv[0])
+        self.assertEqual(probe_p.parent, sup_calls[0]["cwd"].parent)
+        self.assertNotIn(sup_calls[0]["cwd"], probe_p.parents)
+        self.assertEqual(sup_calls[2]["cwd"], sup_calls[0]["cwd"])
+        self.assertEqual(sup_calls[2]["env"], sup_calls[0]["env"])
 
-        # 5) Control program fails to start OR returns non-zero -> GraderError!
-        for ctrl_label, ctrl_res in (
+        # 5) Control program (Python no-op OR tmp_root #!/bin/sh exec probe on noexec mount)
+        #    fails to start OR returns non-zero -> GraderError!
+        ok_python_ctrl = {
+            "timed_out": False,
+            "returncode": 0,
+            "duration_ms": 1,
+            "cleanup_confirmed": True,
+        }
+        for ctrl_label, side_effects in (
             (
                 "control_spawn_error",
-                {
-                    "timed_out": False,
-                    "returncode": -1,
-                    "duration_ms": 1,
-                    "cleanup_confirmed": True,
-                    "spawn_errno": _errno.ENOEXEC,
-                    "spawn_error": "control failed to spawn",
-                },
+                [
+                    {
+                        "timed_out": False,
+                        "returncode": -1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                        "spawn_errno": _errno.ENOEXEC,
+                        "spawn_error": os.strerror(_errno.ENOEXEC),
+                    },
+                    {
+                        "timed_out": False,
+                        "returncode": -1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                        "spawn_errno": _errno.ENOEXEC,
+                        "spawn_error": "control failed to spawn",
+                    },
+                ],
             ),
             (
                 "control_nonzero_exit",
-                {
-                    "timed_out": False,
-                    "returncode": 1,
-                    "duration_ms": 1,
-                    "cleanup_confirmed": True,
-                },
+                [
+                    {
+                        "timed_out": False,
+                        "returncode": -1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                        "spawn_errno": _errno.ENOEXEC,
+                        "spawn_error": os.strerror(_errno.ENOEXEC),
+                    },
+                    {
+                        "timed_out": False,
+                        "returncode": 1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                    },
+                ],
+            ),
+            (
+                "noexec_temp_dir_probe_eacces",
+                [
+                    {
+                        "timed_out": False,
+                        "returncode": -1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                        "spawn_errno": _errno.EACCES,
+                        "spawn_error": os.strerror(_errno.EACCES),
+                    },
+                    ok_python_ctrl,
+                    {
+                        "timed_out": False,
+                        "returncode": -1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                        "spawn_errno": _errno.EACCES,
+                        "spawn_error": os.strerror(_errno.EACCES),
+                    },
+                ],
+            ),
+            (
+                "temp_dir_probe_nonzero_exit",
+                [
+                    {
+                        "timed_out": False,
+                        "returncode": -1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                        "spawn_errno": _errno.EACCES,
+                        "spawn_error": os.strerror(_errno.EACCES),
+                    },
+                    ok_python_ctrl,
+                    {
+                        "timed_out": False,
+                        "returncode": 1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                    },
+                ],
             ),
         ):
             with self.subTest(control_failure=ctrl_label):
-                fail_first = {
-                    "timed_out": False,
-                    "returncode": -1,
-                    "duration_ms": 1,
-                    "cleanup_confirmed": True,
-                    "spawn_errno": _errno.ENOEXEC,
-                    "spawn_error": os.strerror(_errno.ENOEXEC),
-                }
                 with mock.patch.object(
                     self.grader,
                     "_run_supervisor_process",
-                    side_effect=[fail_first, ctrl_res],
+                    side_effect=side_effects,
                 ):
                     with self.assertRaises(self.grader.GraderError) as cm_ctrl:
                         self.grader.grade_worktree_copy(
@@ -2533,6 +2602,54 @@ class PoolVerifyVectorAndFixtureTests(unittest.TestCase):
                             timeout_secs=10.0,
                         )
                     self.assertNotIsInstance(cm_ctrl.exception, self.grader.GraderCleanupError)
+
+        # 5b) GraderCleanupError raised during EITHER control step MUST propagate unchanged
+        #     (never swallowed into plain GraderError) so runners halt subsequent arms!
+        for cleanup_stage, side_effects in (
+            (
+                "python_control_cleanup_error",
+                [
+                    {
+                        "timed_out": False,
+                        "returncode": -1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                        "spawn_errno": _errno.ENOEXEC,
+                        "spawn_error": os.strerror(_errno.ENOEXEC),
+                    },
+                    self.grader.GraderCleanupError("python control ECHILD unconfirmed"),
+                ],
+            ),
+            (
+                "temp_probe_cleanup_error",
+                [
+                    {
+                        "timed_out": False,
+                        "returncode": -1,
+                        "duration_ms": 1,
+                        "cleanup_confirmed": True,
+                        "spawn_errno": _errno.ENOEXEC,
+                        "spawn_error": os.strerror(_errno.ENOEXEC),
+                    },
+                    ok_python_ctrl,
+                    self.grader.GraderCleanupError("temp exec probe ECHILD unconfirmed"),
+                ],
+            ),
+        ):
+            with self.subTest(control_cleanup_error=cleanup_stage):
+                with mock.patch.object(
+                    self.grader,
+                    "_run_supervisor_process",
+                    side_effect=side_effects,
+                ):
+                    with self.assertRaises(self.grader.GraderCleanupError):
+                        self.grader.grade_worktree_copy(
+                            repo_source=repo,
+                            base_commit=base_commit,
+                            worktree_dir=sub,
+                            test_command=["./run.sh"],
+                            timeout_secs=10.0,
+                        )
 
         # 6) Reading the in-tree regular command file raises EIO (even on a later chunk of a >1 MiB file) -> GraderError!
         big_run = sub / "big_run.sh"

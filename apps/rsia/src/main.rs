@@ -210,6 +210,22 @@ enum Command {
     Findings(findings_cli::FindingsArgs),
     /// Render host MCP or hook configuration snippets to stdout without opening a data directory.
     McpConfig(mcp_config_cli::McpConfigArgs),
+    /// Offline pre-upgrade scanner, level-0 watermark backfill, and non-WAL snapshot creator.
+    ///
+    /// With `--check`, opens the database strictly read-only: when an uncheckpointed `-wal` is
+    /// present, the main database file and `-wal` remain unchanged, while SQLite may create or
+    /// update `-shm`.
+    #[command(name = "upgrade-snapshot")]
+    UpgradeSnapshot {
+        #[arg(long = "data-dir")]
+        data_dir: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        check: bool,
+        #[arg(long = "accept-listed")]
+        accept_listed: Option<String>,
+    },
 }
 
 // These names are fixed by the trusted entry point, never selected by argv.
@@ -445,7 +461,13 @@ async fn async_main(command: Command) -> Result<()> {
                     .await
                     .with_context(|| format!("failed to bind {bind}"))?;
                 eprintln!("rsia http listening on {}", listener.local_addr()?);
-                let health = evo_http::HealthControl::new();
+                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let approval_reachability = reachability.clone();
+                let approval_host_classes = auth.identity_host_classes();
+                let management = management.with_approval_presence_provider(move || {
+                    approval_reachability.evaluate_approval_presence(&approval_host_classes)
+                });
+                let health = evo_http::HealthControl::with_reachability(reachability);
                 axum::serve(
                     listener,
                     evo_http::router_with_health_and_prepare_configs(
@@ -581,8 +603,160 @@ async fn async_main(command: Command) -> Result<()> {
                 bail!("management request failed with HTTP {status}");
             }
         }
+        Command::UpgradeSnapshot {
+            data_dir,
+            name,
+            check,
+            accept_listed,
+        } => {
+            let code = upgrade_snapshot(data_dir, name, check, accept_listed).await;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
     }
     Ok(())
+}
+
+fn collect_upgrade_tool_sources_with<FHttp, FMcp>(
+    load_http: FHttp,
+    load_mcp: FMcp,
+) -> evo_core::Result<Vec<evo_core::contract::ToolSourceV1>>
+where
+    FHttp: FnOnce() -> evo_core::Result<evo_core::contract::ToolSourceV1>,
+    FMcp: FnOnce() -> evo_core::Result<evo_core::contract::ToolSourceV1>,
+{
+    let http_source = load_http().map_err(|error| {
+        evo_core::Error::Conflict(format!(
+            "cannot load current HTTP route tool definitions: {error}"
+        ))
+    })?;
+    let mcp_source = load_mcp().map_err(|error| {
+        evo_core::Error::Conflict(format!("cannot load current MCP tool definitions: {error}"))
+    })?;
+    Ok(vec![
+        http_source,
+        mcp_source,
+        evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+    ])
+}
+
+async fn upgrade_snapshot(
+    data_dir: PathBuf,
+    name: String,
+    check: bool,
+    accept_listed: Option<String>,
+) -> i32 {
+    if let Err(error) = evo_storage::upgrade_snapshot::validate_snapshot_name(&name) {
+        eprintln!("error: {error}");
+        return 2;
+    }
+    if let Some(accepted) = accept_listed.as_deref()
+        && let Err(error) = evo_storage::upgrade_snapshot::validate_accept_listed(accepted)
+    {
+        eprintln!("error: {error}");
+        return 2;
+    }
+
+    let emit_refusal = |detail: &str| {
+        eprintln!("error: {detail}");
+        if let Ok(line) = serde_json::to_string(&serde_json::json!({
+            "status": "refused",
+            "exit_code": 1,
+            "check_only": check,
+            "error": detail,
+        })) {
+            println!("{line}");
+        }
+    };
+
+    let db_path = data_dir.join("rsia.sqlite3");
+    match std::fs::symlink_metadata(&data_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        _ => {
+            emit_refusal("data directory does not exist or is not a regular directory");
+            return 1;
+        }
+    }
+    match std::fs::symlink_metadata(&db_path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        _ => {
+            emit_refusal("database file does not exist or is not a regular file");
+            return 1;
+        }
+    }
+
+    let (_data_lock, _gate) =
+        match evo_engine::data_directory_lock::mount_gate(&db_path, None).await {
+            Ok(mounted) => mounted,
+            Err(error) => {
+                let detail = evo_storage::upgrade_snapshot::enrich_mount_gate_error(
+                    &data_dir,
+                    &error.to_string(),
+                );
+                emit_refusal(&detail);
+                return 1;
+            }
+        };
+
+    let current_tool_sources = match collect_upgrade_tool_sources_with(
+        evo_http::typed_route_tool_source,
+        evo_mcp::current_tool_source,
+    ) {
+        Ok(sources) => sources,
+        Err(error) => {
+            emit_refusal(&error.to_string());
+            return 1;
+        }
+    };
+
+    let mut handle = match evo_storage::upgrade_snapshot::open_upgrade_database(&db_path).await {
+        Ok(handle) => handle,
+        Err(error) => {
+            emit_refusal(&error.to_string());
+            return 1;
+        }
+    };
+    let request = evo_storage::upgrade_snapshot::UpgradeSnapshotRequest {
+        name,
+        check_only: check,
+        accept_listed,
+        scan_options: evo_storage::upgrade_scan::UpgradeScanOptions {
+            now_ms: None,
+            current_tool_sources,
+        },
+    };
+    let result = evo_storage::upgrade_snapshot::run_upgrade_snapshot(&mut handle, &request).await;
+    let close_result = handle.close().await;
+    match (result, close_result) {
+        (Ok(outcome), Ok(())) => {
+            if outcome.exit_code == 1
+                && let Some(msg) = outcome.error.as_deref()
+            {
+                eprintln!("error: {msg}");
+            }
+            match serde_json::to_string(&outcome) {
+                Ok(line) => println!("{line}"),
+                Err(error) => {
+                    emit_refusal(&format!(
+                        "cannot serialize upgrade-snapshot output: {error}"
+                    ));
+                    return 1;
+                }
+            }
+            outcome.exit_code
+        }
+        (Err(error), _) => {
+            emit_refusal(&error.to_string());
+            1
+        }
+        (Ok(_), Err(error)) => {
+            emit_refusal(&format!(
+                "failed to close upgrade database cleanly: {error}"
+            ));
+            1
+        }
+    }
 }
 
 async fn shutdown_signal(health: evo_http::HealthControl) {
@@ -876,7 +1050,8 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
-                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
+                | Command::McpBridge { .. }
+                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(anchor, Some(PathBuf::from("/anchor/rsia.sqlite3")));
             // absent by default
@@ -893,7 +1068,8 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
-                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
+                | Command::McpBridge { .. }
+                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
             }
         }
         let manage = ["rsia", "manage", "job.status"];
@@ -957,7 +1133,8 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
-                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
+                | Command::McpBridge { .. }
+                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(data, Path::new("rsia.sqlite3"), "{command}");
             assert_eq!(lock_directory(&data), Path::new("."), "{command}");
@@ -1245,5 +1422,35 @@ mod ag168_complete_binding_tests {
                 stack.push(sub.clone());
             }
         }
+    }
+
+    #[test]
+    fn upgrade_snapshot_tool_source_loader_refuses_missing_http_or_mcp_definitions() {
+        let ok = collect_upgrade_tool_sources_with(
+            evo_http::typed_route_tool_source,
+            evo_mcp::current_tool_source,
+        )
+        .expect("all current tool sources");
+        let domains: std::collections::BTreeSet<&str> =
+            ok.iter().map(|s| s.domain.as_str()).collect();
+        assert_eq!(
+            domains,
+            std::collections::BTreeSet::from([
+                "http_protocol",
+                "mcp_protocol",
+                "registered_chat_wire_v1_adapter",
+            ])
+        );
+
+        let err_http = collect_upgrade_tool_sources_with(
+            || Err(evo_core::Error::Conflict("http source broken".into())),
+            evo_mcp::current_tool_source,
+        );
+        assert!(err_http.is_err(), "HTTP tool source failure must refuse");
+
+        let err_mcp = collect_upgrade_tool_sources_with(evo_http::typed_route_tool_source, || {
+            Err(evo_core::Error::Conflict("mcp source broken".into()))
+        });
+        assert!(err_mcp.is_err(), "MCP tool source failure must refuse");
     }
 }
