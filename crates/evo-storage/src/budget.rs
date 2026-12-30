@@ -429,6 +429,14 @@ pub enum RootStagePlanEnforcement {
     NoBinding,
 }
 
+/// What the active stage plan of a root says about one call of a stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagePerCallLimit {
+    NoPlan,
+    Unallocated,
+    Allocated(i64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootStagePlanStageAllocation {
@@ -2787,6 +2795,23 @@ impl Session {
         identifier(billing_scope)?;
         require_namespace(&mut self.tx, billing_scope, ctx.namespace()).await?;
         active_root_stage_plan_in_tx(&mut self.tx, billing_scope).await
+    }
+
+    /// The per-call limit the active plan gives `stage`, read in this Session.
+    /// Admission stays with the reservation.
+    pub async fn root_stage_per_call_limit(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        stage: BudgetStage,
+    ) -> Result<StagePerCallLimit> {
+        let Some(active) = self.active_root_stage_plan(ctx, billing_scope).await? else {
+            return Ok(StagePerCallLimit::NoPlan);
+        };
+        Ok(match plan_stage_limits_micros(&active.plan, stage)? {
+            Some((per_call, _)) => StagePerCallLimit::Allocated(per_call),
+            None => StagePerCallLimit::Unallocated,
+        })
     }
 
     /// Writes the immutable control-to-active-plan relation in the control's

@@ -8,7 +8,7 @@ mod routed_world;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
-use evo_core::hash;
+use evo_core::{Context, Role, hash};
 use evo_engine::dispatch::{ManagementDispatcher, ManagementJobState, VersionedManagementJob};
 use evo_engine::optimization::{
     ManagementOptimizationRuntime, RANKING_CONTRACT_V1, RoutedOptimizationSettings,
@@ -17,18 +17,24 @@ use evo_engine::service_registration::{
     ServiceRegisterRequest, parse_service_register_request, registration_record,
     transport_code_digest,
 };
-use routed_world::{ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runner, paid_world};
+use evo_storage::Store;
+use evo_storage::budget::parse_root_budget_amend;
+use evo_storage::sqlx::{self, Connection};
+use routed_world::{PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runner, paid_world};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-type Answer = fn(&Value) -> String;
-
 /// A loopback endpoint that answers as `model` with what `answer` says and
 /// records every request body.
-fn serve(model: &'static str, answer: Answer) -> (String, Arc<Mutex<Vec<Value>>>) {
+fn serve(
+    model: &'static str,
+    answer: impl Fn(&Value) -> String + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
@@ -102,7 +108,13 @@ fn three_suggestions(request: &Value) -> String {
                 "dependencies": [source],
                 "edit": {"field": field,
                          "operation": {"op": "insert", "at": "end",
-                                       "text": format!(" [{index}]")}},
+                                       // A body the config evaluator can run, and that
+                                       // does not score.
+                                       "text": if field == "content" {
+                                           format!("\nconfig_precedence.v1: lowest_layer_first\n[{index}]")
+                                       } else {
+                                           format!(" [{index}]")
+                                       }}},
             })
         })
         .collect();
@@ -140,19 +152,23 @@ fn reroute(table: &mut RoutingTable, slot: &str, endpoint: &str) {
     registration.model_digest = record.model_digest;
 }
 
-#[tokio::test]
-async fn a_routed_step_ranks_a_pool_over_four_once_and_runs_to_its_end() {
+/// A step ready to be submitted to routed services, and what its reflection and
+/// ranking fixtures have received.
+struct Routed {
+    world: PaidWorld,
+    dispatcher: ManagementDispatcher,
+    reflected: Arc<Mutex<Vec<Value>>>,
+    ranked: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn routed(cap: i64, reflect: impl Fn(&Value) -> String + Send + 'static) -> Routed {
     let mut table = RoutingTable::named("n", "ranked", "ranked", &ROUTED_SLOTS, 200, 1_500_000);
-    let (reflection, reflected) = serve("ranked-reflection", three_suggestions);
+    let (reflection, reflected) = serve("ranked-reflection", reflect);
     let (ranking, ranked) = serve("ranked-ranking", one_of_each_batch);
     reroute(&mut table, "reflection", &reflection);
     reroute(&mut table, "ranking", &ranking);
-    let world = paid_world(
-        &table.price_version(),
-        ROUTED_CAP,
-        &["run-failure", "run-success"],
-    )
-    .await;
+    let mut world = paid_world(&table.price_version(), cap, &["run-failure", "run-success"]).await;
+    world._dir.take_turn();
     let mut session = world.store.session().await.unwrap();
     for (id, registration) in &table.registrations {
         session
@@ -186,15 +202,22 @@ async fn a_routed_step_ranks_a_pool_over_four_once_and_runs_to_its_end() {
         Some(runtime),
     )
     .unwrap();
-    let submitted = dispatcher
-        .submit(&world.admin, "optimization.step", world.request.clone())
-        .await
-        .unwrap();
-    let id = submitted.identity().id.to_owned();
+    Routed {
+        world,
+        dispatcher,
+        reflected,
+        ranked,
+    }
+}
+
+async fn ended(
+    dispatcher: &ManagementDispatcher,
+    admin: &Context,
+    id: &str,
+) -> evo_storage::ManagementJobV2 {
     let start = Instant::now();
-    let job = loop {
-        let VersionedManagementJob::V2(job) = dispatcher.status(&world.admin, &id).await.unwrap()
-        else {
+    loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(admin, id).await.unwrap() else {
             panic!("expected a current job")
         };
         if !matches!(
@@ -205,7 +228,28 @@ async fn a_routed_step_ranks_a_pool_over_four_once_and_runs_to_its_end() {
         }
         assert!(start.elapsed() < Duration::from_secs(60), "{job:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    }
+}
+
+/// Runs one step with `reflect` behind the reflection service, lets `during`
+/// act while it runs, and checks that it ran to its end with one ranking call.
+async fn ranked_step<F: std::future::Future<Output = ()>>(
+    reflect: impl Fn(&Value) -> String + Send + 'static,
+    during: impl FnOnce(Store) -> F,
+) -> PaidWorld {
+    let Routed {
+        world,
+        dispatcher,
+        reflected,
+        ranked,
+    } = routed(ROUTED_CAP, reflect).await;
+    let submitted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    let id = submitted.identity().id.to_owned();
+    during(world.store.clone()).await;
+    let job = ended(&dispatcher, &world.admin, &id).await;
     // The step ran to its end: the fixture's candidate does not beat the incumbent.
     assert_eq!(
         (job.state, job.step.as_str(), job.error_code.as_deref()),
@@ -216,11 +260,114 @@ async fn a_routed_step_ranks_a_pool_over_four_once_and_runs_to_its_end() {
         )
     );
     assert_eq!(reflected.lock().unwrap().len(), 2);
-    let ranked = ranked.lock().unwrap();
+    let ranked = ranked.lock().unwrap().clone();
     assert_eq!(ranked.len(), 1);
     let last = ranked[0]["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(
         (last["role"].as_str(), last["content"].as_str()),
         (Some("system"), Some(RANKING_CONTRACT_V1))
     );
+    world
+}
+
+#[tokio::test]
+async fn a_routed_step_ranks_a_pool_over_four_once_and_runs_to_its_end() {
+    ranked_step(three_suggestions, |_| async {}).await;
+}
+
+/// The cap shrinks while a reflection is in flight: what is already held stays,
+/// and the ranking call reserves at the new cap.
+#[tokio::test]
+async fn a_cap_tightened_during_reflection_bounds_the_ranking_reservation() {
+    let tightened = ROUTED_CAP / 2;
+    let (arrived, in_flight) = channel::<()>();
+    let (release, released) = channel::<()>();
+    let count = AtomicUsize::new(0);
+    let reflect = move |request: &Value| {
+        if count.fetch_add(1, Ordering::SeqCst) == 1 {
+            arrived.send(()).unwrap();
+            released.recv().unwrap();
+        }
+        three_suggestions(request)
+    };
+    let world = ranked_step(reflect, |store| async move {
+        tokio::task::spawn_blocking(move || in_flight.recv().unwrap())
+            .await
+            .unwrap();
+        let request = parse_root_budget_amend(&json!({
+            "request_key": "tighten",
+            "billing_scope": "management-scope",
+            "reason": "shrink",
+            "new_per_call_cap_micros": tightened,
+        }))
+        .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        session
+            .amend_root_budget(&admin, &request, 10)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        release.send(()).unwrap();
+    })
+    .await;
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&world.path),
+    )
+    .await
+    .unwrap();
+    let held: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT stage, reserved_micros FROM root_budget_calls
+         WHERE stage IN ('reflection','ranking') ORDER BY stage, reserved_micros",
+    )
+    .fetch_all(&mut sql)
+    .await
+    .unwrap();
+    assert_eq!(
+        held,
+        [
+            ("ranking".to_string(), tightened),
+            ("reflection".to_string(), ROUTED_CAP),
+            ("reflection".to_string(), ROUTED_CAP),
+        ]
+    );
+}
+
+/// A cap that does not cover the worst case of the first reflection ends the job
+/// there, with nothing reserved or sent.
+#[tokio::test]
+async fn a_cap_under_the_worst_case_blocks_the_job_before_any_request() {
+    let Routed {
+        world,
+        dispatcher,
+        reflected,
+        ranked,
+    } = routed(1, three_suggestions).await;
+    let submitted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    let job = ended(&dispatcher, &world.admin, submitted.identity().id).await;
+    assert_eq!(
+        (job.state, job.step.as_str(), job.error_code.as_deref()),
+        (
+            ManagementJobState::Blocked,
+            "optimization_completed",
+            Some("model_rejected_unauthorized")
+        )
+    );
+    assert!(reflected.lock().unwrap().is_empty());
+    assert!(ranked.lock().unwrap().is_empty());
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&world.path),
+    )
+    .await
+    .unwrap();
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM root_budget_calls WHERE stage IN ('reflection','ranking')",
+    )
+    .fetch_one(&mut sql)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
 }

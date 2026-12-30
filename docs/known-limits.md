@@ -48,6 +48,26 @@ This has been tested for `backup.create` and restore only; that it also unblocks
 - **Nothing expires.** Each `evo_prepare` stores one run and each skill proposal one skill. A skill cannot be revoked or deleted by itself. Runs stored by `evo_prepare`, runs recorded by the host (`/v1/host/trace`) and imported sources can be revoked; they, and records derived from them, give up their places once cleanup is `complete`. A skill proposal is the exception: cleanup clears its text, but it keeps its skill place. Only a skill proposal does: a proposal of another kind takes no skill place, neither before cleanup nor once it is `complete`. An instance that holds 1,000 runs refuses new ones until a cleanup frees a place; otherwise the only way on is a new instance with a new data directory. Plan for this.
 - **Management jobs run out too.** Every management operation accepted with a new `request_key` stores one job record, including each `cleanup.continue` call, and the record is never released. After 10,000 of them the instance refuses every new management job (`item`: `management_job_records`). Sending an earlier `request_key` again, reading a job and cancelling a job still work. The shipped programs can then no longer revoke a source on this instance: stop the service if the source must not be used, and continue on a new instance. A custom host can still revoke through the library function `LifecycleStore::begin_revoke` and clear the text with `LifecycleStore::cleanup_step`, which store no job record. Do not call `cleanup.continue` or `backup.create` in an unbounded loop.
 - **No automatic retirement of skills.** The runtime computes no usefulness score and does not retire or prune skills.
+- **Admission write-lock latency when cleared rows accumulate.** Cleanup replaces revoked rows in place with `rsia.redacted.v1` markers; those marked rows remain in the capacity partial indexes. As long as occupied rows plus marked rows stay below an item's limit, admission is answered by an index bound in under 1 ms. Once occupied plus marked rows reach the limit **and** marked cleared rows exceed the per-item threshold `K`, every subsequent admission must verify cleanup proofs inside the write lock, which increases write-lock hold time and reduces write throughput. Capacity counts remain exact, and exceeding `K` emits a health warning only (it never refuses admission). **There is no in-place command or cleanup path to remove or shrink marked cleared rows**; starting with zero cleared rows requires a new instance with a new data directory.
+  - **Authoritative threshold `K`:** **TBD** (must be measured on the authoritative reference environment with `rsia-bench capacity` before a threshold value is pinned; do not treat the development-machine measurements below as the authoritative `K`).
+  - **Measured admission latency inside the write lock** (`rsia-bench capacity`, release build, 500 admissions per row, two runs on a shared non-reference machine):
+
+  | Item | Occupied | Cleared | P50 (ms) | P99 (ms) |
+  |---|---:|---:|---:|---:|
+  | runs | 10,000 | 0 | 4.0 / 4.6 | 5.7 / 7.5 |
+  | runs | 10,000 | 1 | 4.2 / 4.7 | 8.1 / 7.2 |
+  | runs | 10,000 | 100 | 6.3 / 7.4 | 10.0 / 11.0 |
+  | runs | 10,000 | 200 | 7.4 / 8.5 | 14.2 / 11.7 |
+  | runs | 10,000 | 500 | 10.6 / 12.0 | 13.9 / 16.2 |
+  | runs | 10,000 | 1,000 | 15.8 / 17.7 | 20.6 / 22.3 |
+  | runs | 10,000 | 2,000 | 27.1 / 28.2 | 35.4 / 36.0 |
+  | runs (bound fits) | 500 | 499 | 0.1 / 0.1 | 0.3 / 0.2 |
+  | skills (bound fits) | 900 | 0 | 0.0 / 0.0 | 0.1 / 0.1 |
+  | skills | 900 | 101 | 2.5 / 2.7 | 3.2 / 3.3 |
+  | skills | 900 | 400 | 6.4 / 6.5 | 7.9 / 8.5 |
+  | skills | 900 | 1,000 | 14.9 / 13.5 | 18.6 / 22.2 |
+  | skills (bound fits) | 500 | 499 | 0.1 / 0.0 | 0.1 / 0.1 |
+
 - **No verified benefit from application records.** The runtime stores which skills the host reports as offered, attached and used. It does not record a verified benefit for them.
 
 ## Revocation cleanup
