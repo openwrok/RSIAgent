@@ -1436,6 +1436,16 @@
           "default_features": true,
           "features": [],
           "kind": "regular",
+          "manifest": "crates/evo-bridge/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
+        {
+          "alias": "unicode-normalization",
+          "declaration": "=0.1.25",
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
           "manifest": "crates/evo-storage/Cargo.toml",
           "target": null,
           "workspace_declaration": null
@@ -1498,12 +1508,12 @@
     }
   ],
   "inputs": {
-    "cargo_lock_sha256": "c15960f01c16abd96a211f08d7c7eb16af62699281a79ec5322ad708a89dda21",
+    "cargo_lock_sha256": "293496500abd018f9cb4c24c90dc3b14eda2086713b87415853a785f427064d6",
     "manifests": {
       "Cargo.toml": "2694682937a02cc7b0a76b7ced7a72bf5dcb1a2a61068e9d12b2dd3b8ec97c70",
       "apps/rsia-bench/Cargo.toml": "cdbe6d5a83c9db70671cf446f65779cb400792900aeb9a04415e3bdafe8c4196",
       "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
-      "crates/evo-bridge/Cargo.toml": "86fa8a96f293d7f5a265a6567e600fff8db87203b0150915f3267b2ba4fad775",
+      "crates/evo-bridge/Cargo.toml": "feb75b357bc0142ee65a982b9e42b47257eebadc4c35a68cd7971fcc0fe6105a",
       "crates/evo-core/Cargo.toml": "8590eff19bfdfb84533c5ba625f6878cbea53658ebcac06f78a6370ca6890dbd",
       "crates/evo-engine/Cargo.toml": "0206c8395e946bc70bc79962215546ebeca058433ef536de55e90f171524a55e",
       "crates/evo-http/Cargo.toml": "d75104c7dc6eb959f820df2c40e5d470166fe003fc2d4cdd3086bf90f463dc68",
@@ -1862,7 +1872,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "c94f5960a33ef03036201f13d30b0dba030b7abd455fa566300d5d251edc2adb",
+  "inventory_sha256": "3e2cde507594d58b3fdcee5c16d2f9dfb459c47cb0d5566ff021e20ca5313771",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {

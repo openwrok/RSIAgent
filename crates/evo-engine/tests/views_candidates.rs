@@ -1017,11 +1017,32 @@ async fn candidate_views_zero_leak_on_revocation_and_conflict_on_tamper_or_missi
         .unwrap();
     }
 
-    // stage_current_bundle live-projects all four staged candidates into view_candidate_index
-    // as pending (`plan2:A1-16`, `plan2:D-82`). Open a read-write pool for tamper checks below.
+    // Live projection writes during stage_current_bundle produce exactly one
+    // view_candidate_index row for each of the four staged candidates.
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
+    let total_indexed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM view_candidate_index WHERE namespace = ?1")
+            .bind(NS)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(total_indexed, 4);
+    for cid in [&rev_cid, &live_cid, &tamper_cid, &orphan_cid] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM view_candidate_index WHERE namespace = ?1 AND candidate_id = ?2",
+        )
+        .bind(NS)
+        .bind(cid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 1,
+            "expected exactly one live-projected view_candidate_index row for {cid}"
+        );
+    }
 
     // Revoke rev_src AND unrelated_src (before cleanup runs).
     let rev_job = LifecycleStore::begin_revoke(

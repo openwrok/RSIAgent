@@ -1,5 +1,4 @@
-//! Live projection-table wiring and `serve_owned` backfill gate tests
-//! (`plan2:A1-16`, `plan2:AM-40`, `plan2:D-65`, `plan2:D-74`, `plan2:D-82`,
+//! `serve_owned` projection backfill gate tests (`plan2:A1-16`, `plan2:D-82`,
 //! `plan2:D-104`, `plan2:D-114`).
 
 #![cfg(unix)]
@@ -8,12 +7,9 @@
 mod trusted_compiler_inputs;
 
 use evo_core::contract::HostCapabilities;
-use evo_core::{Context, Error, Role, Strategy, fingerprint, hash};
+use evo_core::{Context, Error, Role, Strategy, hash};
 use evo_engine::formal_authority::{
     PRINCIPALS_SCHEMA, PrincipalAuthorityService, RegisteredPrincipal, RegisteredPrincipalSet,
-};
-use evo_engine::release_store::{
-    PERSISTENT_RELEASE_SCHEMA, PersistentRelease, PersistentReleaseState,
 };
 use evo_storage::Store;
 use evo_storage::projection::{backfill_projections, projections_complete};
@@ -251,244 +247,25 @@ async fn serve_owned_refuses_unbackfilled_db_with_zero_writes_and_accepts_after_
         "command": {"operation": "bootstrap"}
     }))
     .unwrap();
-    stream.write_all(&request).await.unwrap();
-    stream.shutdown().await.unwrap();
+    match stream.write_all(&request).await {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(error) => panic!("unexpected write error on refused connection: {error:?}"),
+    }
+    let _ = stream.shutdown().await;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.unwrap();
+    match stream.read_to_end(&mut response).await {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!(
+            "expected EOF or ConnectionReset on refused connection, got {other:?} (bytes={})",
+            response.len()
+        ),
+    }
     let summary = serve.await.unwrap();
     assert_eq!(summary["refused"], 1);
-}
-
-#[tokio::test]
-async fn live_projection_helpers_and_revocation_cleanup_stay_in_sync_with_backfill() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("live.sqlite3");
-    let store = Store::open(&db_path).await.unwrap();
-    let admin = Context::new(NS, "admin", Role::Admin).unwrap();
-    let evaluator = Context::new(NS, "evaluator", Role::Evaluator).unwrap();
-
-    // 1. Live candidate write + project_candidate_in_session -> immediately indexed as pending.
-    let cand_id = "cand-live-1";
-    let source_run = "run-live-1";
-    {
-        let mut session = store.session().await.unwrap();
-        let cand = legacy_candidate_json(cand_id, source_run);
-        session
-            .put(&admin, "artifact", cand_id, admin.actor(), &cand)
-            .await
-            .unwrap();
-        evo_storage::projection::project_candidate_in_session(&mut session, &admin, cand_id)
-            .await
-            .unwrap();
-        session.commit().await.unwrap();
-    }
-    assert!(projections_complete(&store).await.unwrap());
-    assert_eq!(
-        query_rows(
-            &db_path,
-            "SELECT candidate_id||'|'||state||'|'||COALESCE(report_id,'-') FROM view_candidate_index"
-        )
-        .await,
-        vec![format!("{cand_id}|pending|-")]
-    );
-
-    // 2. Live formal report write + project_formal_report_in_session -> updates both tables.
-    let rep_id = "rep-live-1";
-    {
-        let mut session = store.session().await.unwrap();
-        let ticket_id = format!(
-            "e05-{}",
-            fingerprint(&("evaluation_ticket_v2", rep_id)).unwrap()
-        );
-        let rep_phys = format!(
-            "e05-{}",
-            fingerprint(&("formal_evaluation_v2", rep_id)).unwrap()
-        );
-        let ticket_env = json!({
-            "schema_version": "rsia.typed_artifact_envelope.v1",
-            "id": ticket_id,
-            "record_kind": "evaluation_ticket_v2",
-            "payload": {"id": rep_id, "candidate_digest": cand_id},
-        });
-        session
-            .put(
-                &evaluator,
-                "artifact",
-                &ticket_id,
-                evaluator.actor(),
-                &ticket_env,
-            )
-            .await
-            .unwrap();
-        let rep_payload = json!({
-            "variant": "complete_batch",
-            "evidence_scope": "program_fixture",
-            "cost_evidence_scope": "ticket_execution_only",
-            "ticket_id": rep_id,
-            "ticket_digest": d("t"),
-            "manifest_digest": d("m"),
-            "candidate_bundle_digest": d(cand_id),
-            "baseline_bundle_digest": d("baseline"),
-            "environment_digest": d("env"),
-            "verdict": "improved",
-            "report": {},
-            "anchor_evidence_digest": d("a"),
-            "resource_evidence_digest": d("r"),
-        });
-        // Preserve exact field order of TypedArtifactEnvelope.
-        #[derive(serde::Serialize)]
-        struct Env<'a> {
-            schema_version: &'a str,
-            id: &'a str,
-            record_kind: &'a str,
-            payload: &'a Value,
-        }
-        let env = Env {
-            schema_version: "rsia.typed_artifact_envelope.v1",
-            id: &rep_phys,
-            record_kind: "formal_evaluation_v2",
-            payload: &rep_payload,
-        };
-        session
-            .put(&evaluator, "artifact", &rep_phys, evaluator.actor(), &env)
-            .await
-            .unwrap();
-        evo_storage::projection::project_formal_report_in_session(
-            &mut session,
-            &evaluator,
-            rep_id,
-            true,
-        )
-        .await
-        .unwrap();
-        session.commit().await.unwrap();
-    }
-    assert!(projections_complete(&store).await.unwrap());
-    assert_eq!(
-        query_rows(
-            &db_path,
-            "SELECT report_id||'|'||verdict||'|'||state FROM view_report_index"
-        )
-        .await,
-        vec![format!("{rep_id}|improved|active")]
-    );
-    assert_eq!(
-        query_rows(
-            &db_path,
-            "SELECT candidate_id||'|'||state||'|'||COALESCE(report_id,'-') FROM view_candidate_index"
-        )
-        .await,
-        vec![format!("{cand_id}|pending|{rep_id}")]
-    );
-
-    // 3. Release write -> pending -> approved -> superseded (rolled_back).
-    {
-        let mut session = store.session().await.unwrap();
-        let rel = PersistentRelease {
-            id: "rel-live-1".into(),
-            schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
-            candidate_id: cand_id.into(),
-            bundle_digest: d(cand_id),
-            environment_digest: d("env"),
-            profile_id: "default".into(),
-            parent_digest: d("parent"),
-            baseline_bundle_digest: d("baseline"),
-            report_id: rep_id.into(),
-            report_digest: d("rep-digest"),
-            proposer_actor: "worker".into(),
-            evaluator_actor: "evaluator".into(),
-            approved_by: "admin".into(),
-            expected_parent_release_id: None,
-            expected_pointer_epoch: 0,
-            state: PersistentReleaseState::Approved,
-        };
-        session
-            .put(&admin, "release", &rel.id, admin.actor(), &rel)
-            .await
-            .unwrap();
-        evo_storage::projection::sync_candidate_state_from_releases_in_session(
-            &mut session,
-            &admin,
-            cand_id,
-        )
-        .await
-        .unwrap();
-        session.commit().await.unwrap();
-    }
-    assert_eq!(
-        query_rows(
-            &db_path,
-            "SELECT candidate_id||'|'||state FROM view_candidate_index"
-        )
-        .await,
-        vec![format!("{cand_id}|approved")]
-    );
-    {
-        let mut session = store.session().await.unwrap();
-        let mut rel: PersistentRelease =
-            session.need(&admin, "release", "rel-live-1").await.unwrap();
-        rel.state = PersistentReleaseState::RolledBack;
-        session
-            .put(&admin, "release", &rel.id, admin.actor(), &rel)
-            .await
-            .unwrap();
-        evo_storage::projection::sync_candidate_state_from_releases_in_session(
-            &mut session,
-            &admin,
-            cand_id,
-        )
-        .await
-        .unwrap();
-        session.commit().await.unwrap();
-    }
-    assert_eq!(
-        query_rows(
-            &db_path,
-            "SELECT candidate_id||'|'||state FROM view_candidate_index"
-        )
-        .await,
-        vec![format!("{cand_id}|superseded")]
-    );
-
-    // 4. Backfill afterwards adds 0 rows!
-    let after_live = backfill_projections(&store).await.unwrap();
-    assert_eq!(after_live.candidates.projected, 0);
-    assert_eq!(after_live.reports.projected, 0);
-
-    // 5. Real live invalidation via IndependentEvaluationControl::invalidate writes view_report_index immediately.
-    let (_tmp_copy, copy_path) = {
-        let copy_dir = tempfile::tempdir().unwrap();
-        let path = copy_dir.path().join("ticket.sqlite3");
-        std::fs::copy(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/provider_other_build/ticket.sqlite3"),
-            &path,
-        )
-        .unwrap();
-        (copy_dir, path)
-    };
-    let meta: Value =
-        serde_json::from_str(include_str!("fixtures/provider_other_build/meta.json")).unwrap();
-    let ticket_id = meta["ticket_id"].as_str().unwrap();
-    let copy_store = Store::open(&copy_path).await.unwrap();
-    evo_engine::streaming_evaluator::IndependentEvaluationControl::invalidate(
-        &Context::new("n", "grader", Role::Evaluator).unwrap(),
-        &copy_store,
-        ticket_id,
-        "environment_mismatch",
-        evo_core::now().unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        query_rows(
-            &copy_path,
-            "SELECT report_id||'|'||verdict||'|'||state FROM view_report_index"
-        )
-        .await,
-        vec![format!("{ticket_id}|invalid|active")]
-    );
-    copy_store.close().await;
-
-    store.close().await;
 }

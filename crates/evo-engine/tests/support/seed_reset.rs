@@ -189,9 +189,19 @@ impl Fixture {
         Self::installed(None).await
     }
 
+    /// The install is recorded against a real level-0 revoke watermark row
+    /// (no prior revocations in the namespace; plan2:D-119).
+    pub async fn new_level_zero() -> Self {
+        Self::installed_with_watermark(None, false).await
+    }
+
     /// `label` replaces the live run's digest as the install's environment
     /// label: an install that can never match the environment it is reset in.
     pub async fn installed(label: Option<&str>) -> Self {
+        Self::installed_with_watermark(label, true).await
+    }
+
+    async fn installed_with_watermark(label: Option<&str>, bump_watermark: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("seed-reset.sqlite3");
         let store = Store::open(&database).await.unwrap();
@@ -205,10 +215,12 @@ impl Fixture {
             .put(&admin, "run", "seed-source", admin.actor(), &source)
             .await
             .unwrap();
-        session
-            .bump_watermark(&admin, "seed-reset-watermark")
-            .await
-            .unwrap();
+        if bump_watermark {
+            session
+                .bump_watermark(&admin, "seed-reset-watermark")
+                .await
+                .unwrap();
+        }
         session.commit().await.unwrap();
         trusted_compiler_inputs::register_fixture_host_surface(
             &admin,
