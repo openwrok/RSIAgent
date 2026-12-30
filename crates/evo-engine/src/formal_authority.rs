@@ -20357,6 +20357,19 @@ mod peer_identity_serving_uid_tests {
             strategy: empty_root_strategy(),
             authorized_by: admin.actor().into(),
         };
+        let reg_ver = FormalRegistrationVersion {
+            id: FormalRegistrationVersion::compute_id(&ns, &profile.profile_id, profile.version)
+                .unwrap(),
+            schema_version: REGISTRATION_VERSION_SCHEMA.into(),
+            namespace: ns.clone(),
+            profile_id: profile.profile_id.clone(),
+            version: profile.version,
+            profile_registration_id: profile.id.clone(),
+            profile_registration_digest: fingerprint(&loaded_profile).unwrap(),
+            host_registration_id: v3_host.id.clone(),
+            host_registration_digest: fingerprint(&loaded_v3).unwrap(),
+            previous_version_digest: None,
+        };
         let parent_digest = empty_root.digest().unwrap();
         let parent_sel = ParentSelection {
             id: parent_digest.clone(),
@@ -20390,6 +20403,13 @@ mod peer_identity_serving_uid_tests {
                     serde_json::to_value(&profile).unwrap(),
                     "freeze_profile",
                     hash(b"req-freeze_profile"),
+                ),
+                (
+                    "artifact",
+                    reg_ver.id.as_str(),
+                    serde_json::to_value(&reg_ver).unwrap(),
+                    "freeze_profile",
+                    hash(b"req-freeze_reg_ver"),
                 ),
                 (
                     "artifact",
