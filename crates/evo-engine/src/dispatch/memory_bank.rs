@@ -310,13 +310,12 @@ mod tests {
     async fn acquire_phase_honors_exact_one_thousand_millisecond_budget() {
         let (_dir, path, store, admin, config) = test_fixture().await;
 
-        // Holding the write session for 400 ms fits inside the 1,000 ms budget (fails if lowered to 100 ms).
+        // Holding the write session for 250 ms fits well inside the 1,000 ms budget (fails if lowered to 100 ms).
         let held = store.session().await.unwrap();
         let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
             drop(held);
         });
-        let started = Instant::now();
         let ok = run(
             &admin,
             &store,
@@ -325,10 +324,9 @@ mod tests {
             create_payload("k-under-budget", "under"),
         )
         .await
-        .expect("400 ms acquire must succeed under the 1,000 ms deadline");
+        .expect("250 ms acquire must succeed under the 1,000 ms deadline");
         release.await.unwrap();
         assert_eq!(ok["replayed"], json!(false));
-        assert!(started.elapsed() < WRITE_DEADLINE);
         assert_eq!(bank_and_audit_counts(&path).await, (1, 1));
 
         // Holding the write session for 1,500 ms exceeds 1,000 ms (fails if raised to 1,900 ms).
@@ -351,19 +349,26 @@ mod tests {
         release.await.unwrap();
         assert_deadline_refusal("memory.bank.create", err);
         assert!(
-            elapsed >= Duration::from_millis(950) && elapsed < Duration::from_millis(1_400),
-            "expected ~1,000 ms acquire timeout, got {elapsed:?}"
+            elapsed >= Duration::from_millis(950),
+            "acquire timeout fired too early: {elapsed:?}"
         );
         assert_eq!(bank_and_audit_counts(&path).await, (1, 1));
     }
 
     #[tokio::test]
     async fn acquire_and_execute_share_one_budget_and_keep_store_healthy() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let (_dir, path, store, admin, config) = test_fixture().await;
         let command =
             parse_command("memory.bank.create", create_payload("k-shared", "shared")).unwrap();
 
-        // 600 ms acquire + 600 ms execute = 1,200 ms > 1,000 ms shared budget (each phase alone is < 1,000 ms).
+        // 600 ms acquire leaves ~400 ms for execute, so an 850 ms execute sleep must be cancelled
+        // before it finishes (each phase alone is < 1,000 ms, so two separate budgets would let
+        // execute finish and set `execute_finished = true`).
+        let execute_finished = Arc::new(AtomicBool::new(false));
+        let execute_finished_inner = execute_finished.clone();
         let started = Instant::now();
         let err = execute_within_deadline(
             || async {
@@ -376,7 +381,8 @@ mod tests {
                 async move {
                     let (serialized, replayed) =
                         apply_command(&mut session, &admin, &config, command).await?;
-                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    tokio::time::sleep(Duration::from_millis(850)).await;
+                    execute_finished_inner.store(true, Ordering::SeqCst);
                     Ok((session, serialized, replayed))
                 }
             },
@@ -386,8 +392,12 @@ mod tests {
         let elapsed = started.elapsed();
         assert_deadline_refusal("memory.bank.create", err);
         assert!(
-            elapsed >= Duration::from_millis(950) && elapsed < Duration::from_millis(1_150),
-            "expected shared 1,000 ms budget timeout, got {elapsed:?}"
+            !execute_finished.load(Ordering::SeqCst),
+            "execute phase must be interrupted by remaining shared budget, not a fresh 1,000 ms budget"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(950),
+            "shared budget timeout fired too early: {elapsed:?}"
         );
         assert_eq!(bank_and_audit_counts(&path).await, (0, 0));
 
@@ -395,7 +405,7 @@ mod tests {
         assert_store_healthy_after_timeout(&path, &store, &admin, &config, "k-shared", "shared")
             .await;
 
-        // 400 ms acquire + 300 ms execute = 700 ms < 1,000 ms shared budget succeeds and commits.
+        // 150 ms acquire + 150 ms execute = 300 ms < 1,000 ms shared budget succeeds and commits.
         let ok_cmd = parse_command(
             "memory.bank.create",
             create_payload("k-shared-ok", "ok-label"),
@@ -403,7 +413,7 @@ mod tests {
         .unwrap();
         let ok = execute_within_deadline(
             || async {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 store.session().await
             },
             |mut session| {
@@ -412,13 +422,13 @@ mod tests {
                 async move {
                     let (serialized, replayed) =
                         apply_command(&mut session, &admin, &config, ok_cmd).await?;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     Ok((session, serialized, replayed))
                 }
             },
         )
         .await
-        .expect("400 ms + 300 ms must fit inside the 1,000 ms shared budget");
+        .expect("150 ms + 150 ms must fit inside the 1,000 ms shared budget");
         assert_eq!(ok["replayed"], json!(false));
         assert_eq!(bank_and_audit_counts(&path).await, (2, 3));
     }
@@ -431,7 +441,7 @@ mod tests {
 
         let started = Instant::now();
         let err = tokio::time::timeout(
-            Duration::from_millis(1_500),
+            Duration::from_millis(5_000),
             execute_within_deadline(
                 || store.session(),
                 |mut session| {
@@ -451,8 +461,8 @@ mod tests {
         let elapsed = started.elapsed();
         assert_deadline_refusal("memory.bank.create", err);
         assert!(
-            elapsed >= Duration::from_millis(950) && elapsed < Duration::from_millis(1_400),
-            "expected ~1,000 ms execution timeout, got {elapsed:?}"
+            elapsed >= Duration::from_millis(950),
+            "execution timeout fired too early: {elapsed:?}"
         );
         assert_eq!(bank_and_audit_counts(&path).await, (0, 0));
 

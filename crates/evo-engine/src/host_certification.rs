@@ -2,7 +2,8 @@
 //! plan2:AM-41). Pure judgments: nothing here reads a clock, writes a record or
 //! registers a surface, and the unchanged uncertified gate stays in `hosts`.
 use evo_core::contract::{
-    CapabilityLevel, HostCapabilities, HostSurfaceManifestV2, validate_host_capability_level,
+    CapabilityLevel, HostCapabilities, HostSurfaceDeclarationV2, HostSurfaceManifestV2,
+    validate_host_capability_level,
 };
 use evo_core::{Error, Result, canonical_fingerprint, fingerprint};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -10,8 +11,11 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub const HOST_CERTIFICATION_SCHEMA: &str = "rsia.host_certification.v1";
-/// The only refusal shown to callers; the unmet item stays internal.
+/// The only refusal shown to callers when certification admission fails; the
+/// unmet item stays internal.
 pub const HOST_CERTIFICATION_INVALID: &str = "host_certification_invalid";
+/// Refusal shown when an uncertified host surface fails `validate_registerable_host_v2`.
+pub const HOST_SURFACE_REJECTED: &str = "host_surface_rejected";
 const SURFACE_PROJECTION_SCHEMA: &str = "rsia.host_capability_surface.v1";
 const DAY_SECONDS: i64 = 86_400;
 const VALIDITY_SECONDS: i64 = 90 * DAY_SECONDS;
@@ -88,6 +92,57 @@ pub struct CapabilitySurface {
     pub tools: Value,
     pub capabilities: Value,
     pub hooks: Value,
+}
+
+/// Maps `GET /v2/health`'s `self_approval_prevented` boolean to the
+/// certification `approval_presence` value (plan2:AM-41, plan2:H2-10).
+pub const fn approval_presence_from_health(self_approval_prevented: bool) -> ApprovalPresence {
+    if self_approval_prevented {
+        ApprovalPresence::Enforced
+    } else {
+        ApprovalPresence::Unenforced
+    }
+}
+
+/// Derives the deterministic four-field [`CapabilitySurface`] projection from a
+/// validated host surface manifest and its extracted declarations
+/// (plan2:D-57, plan2:AM-41). Deliberately excludes `host_version`,
+/// `source_digest`, and `source_envelope_digest` so patch-only version bumps
+/// keep the same `capability_surface_digest` while any capability change alters
+/// it. Never reads any field from a certification request.
+pub fn capability_surface_from_manifest(
+    manifest: &HostSurfaceManifestV2,
+    extracted_typed: &[HostSurfaceDeclarationV2],
+) -> Result<CapabilitySurface> {
+    Ok(CapabilitySurface {
+        protocol: serde_json::json!({
+            "adapter_version": manifest.adapter_version,
+            "source_kind": manifest.source_kind,
+            "source_schema": manifest.source_schema,
+            "extractor_version": manifest.extractor_version,
+        }),
+        tools: serde_json::to_value(extracted_typed).map_err(|_| Error::Internal)?,
+        capabilities: serde_json::to_value(&manifest.items).map_err(|_| Error::Internal)?,
+        hooks: serde_json::to_value(&manifest.retired).map_err(|_| Error::Internal)?,
+    })
+}
+
+/// Returns the canonical certification id prefix `hostcert-<host_id>-<minor>-`
+/// for a valid host id and exact `<major>.<minor>.<patch>` version
+/// (plan2:AM-41).
+pub(crate) fn host_certification_prefix(host_id: &str, semver_exact: &str) -> Option<String> {
+    let minor = minor_of(semver_exact).filter(|_| is_host_id(host_id))?;
+    Some(format!("hostcert-{host_id}-{minor}-"))
+}
+
+/// Parses the strictly positive canonical decimal `<n>` suffix after `prefix`.
+pub(crate) fn certification_id_n(id: &str, prefix: &str) -> Option<u64> {
+    id.strip_prefix(prefix).and_then(decimal).filter(|n| *n > 0)
+}
+
+/// Parses `(certified_at_unix, expires_at_unix)` from a certification record.
+pub(crate) fn certification_window_seconds(record: &HostCertificationV1) -> Option<(i64, i64)> {
+    utc_seconds(&record.certified_at_utc).zip(utc_seconds(&record.expires_at_utc))
 }
 
 /// Digest of the six-field projection, which leaves out `host_version`.
