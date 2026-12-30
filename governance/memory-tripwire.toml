@@ -292,14 +292,37 @@ pattern = '(?:HIDDEN_EVAL|GROUND_TRUTH|oracle_eval|oracle_solution):|\bANSWER:|(
 [[rule]]
 rule_id = 'rubric_grader_script_output'
 class = 'rubric'
-pattern = '(?i:\b(?:grade|grader|grading)[_/-](?:submission|answer|solution)s?|\b(?:submission|answer|solution)s?[_/-](?:grade|grader|grading)\b|\bhidden[_ -](?:checks?|tests?)(?:_[0-9]+)?\b|\bpoints_(?:awarded|possible)\b)|\bGRADE:[ \t]*[A-Za-z0-9+/_.-]+'
+pattern = '(?i:\b(?:grade|grader|grading)[_/-](?:submission|solution)s?|\b(?:submission|solution)s?[_/-](?:grade|grader|grading)\b|\bhidden[_ -]tests?(?:_[0-9]+)?\b|\bpoints_(?:awarded|possible)\b)|\bGRADE:[ \t]*[A-Za-z0-9+/_.-]+'
 
 [[rule]]
 rule_id = 'rubric_hidden_test_class'
 class = 'rubric'
-pattern = '\bHidden(?:[A-Z0-9][A-Za-z0-9]*)?Tests?\b|-D(?:it\.)?test=(?:\x22(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*\x22|\x27(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*\x27|(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*)|\bgrader\.[A-Za-z_][A-Za-z0-9_.]*'
+pattern = '-D(?:it\.)?test=(?:\x22(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*\x22|\x27(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*\x27|(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*)|(?:^|[^A-Za-z0-9_.$])(?P<value>grader\.(?:[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]*|(?:run|eval|evaluate|check|checks|verify|verifier|score|scorer|grade|harness|runner|driver|suite|tests?|hidden|oracle|rubric|main|cli)\b))'
+unless = '(?i:grader\.(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:go|rs|ts|tsx|js|jsx|py|java|rb|c|cc|cpp|h|hpp|cs|kt|swift|php|json|yaml|yml|toml|md|txt|html|css|xml|sql)\b)'
 
 [[rule]]
 rule_id = 'rubric_eval_harness_marker'
 class = 'rubric'
 pattern = '>{5}[ \t]*(?i:Applied Patch|Start Test Output|End Test Output|Test Exit Code:)'
+
+# Contextual grader markers that can occur in ordinary developer code when
+# alone (`hidden_check(el)`, `HiddenServiceTest`, `grading/answer.tsx`).
+# `corroboration = 'pair'` requires another distinct grader marker in the same
+# execution before voiding that execution.
+[[rule]]
+rule_id = 'rubric_hidden_check_marker'
+class = 'rubric'
+corroboration = 'pair'
+pattern = '(?i:\bhidden[_ -]checks?(?:_[0-9]+)?\b)'
+
+[[rule]]
+rule_id = 'rubric_hidden_test_symbol'
+class = 'rubric'
+corroboration = 'pair'
+pattern = '\bHidden(?:[A-Z0-9][A-Za-z0-9]*)?Tests?\b'
+
+[[rule]]
+rule_id = 'rubric_grading_answer_path'
+class = 'rubric'
+corroboration = 'pair'
+pattern = '(?i:\b(?:grade|grader|grading)[_/-]answers?\b|\banswers?[_/-](?:grade|grader|grading)\b)'

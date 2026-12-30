@@ -32,8 +32,13 @@ FORBIDDEN_PROD_SYMBOLS = re.compile(
     r"admit_patch_section_with_policy"
     r")\b"
 )
-RELAXED_POLICY_LITERAL = re.compile(
-    r"\b(?:reject_locators|reject_instructions)\s*:\s*false\b"
+POLICY_FIELD_INIT = re.compile(
+    r"\b(?P<field>reject_locators|reject_instructions)\s*:\s*(?P<rhs>[^,}\n;]+)"
+)
+POLICY_FIELD_MUTATION = re.compile(
+    r"(?:\.(?:reject_locators|reject_instructions)\s*(?:[&|^]=|=(?!=))"
+    r"|&\s*mut\s+[^;,\n]*\.(?:reject_locators|reject_instructions)\b"
+    r"|\blet\s+mut\s+[A-Za-z_][A-Za-z0-9_]*\s*(?::\s*AdmitPolicy\s*)?=\s*AdmitPolicy::STRICT\b)"
 )
 PUB_POLICY_DECL = re.compile(
     r"\bpub\s+(?:struct\s+AdmitPolicy\b|fn\s+(?:extract|admit_[a-z_]+)_with_policy\b)"
@@ -323,40 +328,60 @@ def check_admit_policy_scope(root: Path) -> list[str]:
                     )
 
     internal_dir = (root / "crates/evo-engine/src/memory_extract").resolve()
-    for parent in ("crates", "apps"):
-        base = root / parent
-        if not base.is_dir():
+    root_resolved = root.resolve()
+    rs_files: list[Path] = []
+    for rs_file in sorted(root_resolved.rglob("*.rs")):
+        rel_parts = rs_file.relative_to(root_resolved).parts
+        if any(p in ("target", ".git") for p in rel_parts):
             continue
-        for rs_file in sorted(base.glob("*/src/**/*.rs")):
-            rel = rs_file.relative_to(root).as_posix()
-            code = _strip_rust_comments(rs_file.read_text(encoding="utf-8"))
-            prod_code = _strip_cfg_test_items(code)
-            in_internal = rs_file.resolve().is_relative_to(internal_dir)
-            if not in_internal:
-                if match := FORBIDDEN_PROD_SYMBOLS.search(prod_code):
+        # External integration tests (`crates/<crate>/tests/...`,
+        # `apps/<app>/tests/...`) are test-only targets; every other `.rs` file
+        # in the repository (including `build.rs`, `examples/`, `benches/`,
+        # `bin/`, and all `src/`) is scanned.
+        if (
+            len(rel_parts) >= 3
+            and rel_parts[0] in ("crates", "apps")
+            and rel_parts[2] == "tests"
+        ):
+            continue
+        rs_files.append(rs_file)
+
+    for rs_file in rs_files:
+        rel = rs_file.relative_to(root_resolved).as_posix()
+        code = _strip_rust_comments(rs_file.read_text(encoding="utf-8"))
+        prod_code = _strip_cfg_test_items(code)
+        in_internal = rs_file.resolve().is_relative_to(internal_dir)
+        if not in_internal:
+            if match := FORBIDDEN_PROD_SYMBOLS.search(prod_code):
+                failures.append(
+                    f"{rel}: production code references test-only symbol {match.group(0)!r}"
+                )
+            if TEST_ADMIT_POLICY_FEATURE in prod_code:
+                failures.append(
+                    f"{rel}: production code references feature {TEST_ADMIT_POLICY_FEATURE!r}"
+                )
+        else:
+            for match in POLICY_FIELD_INIT.finditer(prod_code):
+                rhs = match.group("rhs").strip()
+                if rhs not in ("bool", "true"):
                     failures.append(
-                        f"{rel}: production code references test-only symbol {match.group(0)!r}"
+                        f"{rel}: non-test code sets {match.group('field')} to non-true value ({rhs!r})"
                     )
-                if TEST_ADMIT_POLICY_FEATURE in prod_code:
-                    failures.append(
-                        f"{rel}: production code references feature {TEST_ADMIT_POLICY_FEATURE!r}"
-                    )
-            else:
-                if match := RELAXED_POLICY_LITERAL.search(prod_code):
-                    failures.append(
-                        f"{rel}: non-test code disables admission check ({match.group(0)!r})"
-                    )
-                # Every public AdmitPolicy / *_with_policy item must be gated directly by
-                # `#[cfg(feature = "test-admit-policy")]`.
-                lines = prod_code.splitlines()
-                for idx, line in enumerate(lines):
-                    if PUB_POLICY_DECL.search(line):
-                        window = "\n".join(lines[max(0, idx - 4) : idx])
-                        if f'cfg(feature = "{TEST_ADMIT_POLICY_FEATURE}")' not in window:
-                            failures.append(
-                                f"{rel}:{idx + 1}: public policy item is not gated by "
-                                f"#[cfg(feature = {TEST_ADMIT_POLICY_FEATURE!r})]"
-                            )
+            if match := POLICY_FIELD_MUTATION.search(prod_code):
+                failures.append(
+                    f"{rel}: non-test code mutates AdmitPolicy ({match.group(0)!r})"
+                )
+            # Every public AdmitPolicy / *_with_policy item must be gated directly by
+            # `#[cfg(feature = "test-admit-policy")]`.
+            lines = prod_code.splitlines()
+            for idx, line in enumerate(lines):
+                if PUB_POLICY_DECL.search(line):
+                    window = "\n".join(lines[max(0, idx - 4) : idx])
+                    if f'cfg(feature = "{TEST_ADMIT_POLICY_FEATURE}")' not in window:
+                        failures.append(
+                            f"{rel}:{idx + 1}: public policy item is not gated by "
+                            f"#[cfg(feature = {TEST_ADMIT_POLICY_FEATURE!r})]"
+                        )
     return failures
 
 

@@ -102,6 +102,53 @@ class MemoryExtractorTests(unittest.TestCase):
             )
             self.assertTrue(extractor.check_admit_policy_scope(tmp))
 
+            # `!true` or arbitrary non-`true` field initializer fails.
+            admit_rs.write_text(
+                '#[cfg(feature = "test-admit-policy")]\npub struct AdmitPolicy { pub reject_locators: bool }\n'
+                "fn bad() -> AdmitPolicy { AdmitPolicy { reject_locators: !true } }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_admit_policy_scope(tmp))
+
+            # Mutating fields after starting from `AdmitPolicy::STRICT` fails.
+            for mutated in (
+                "fn bad() -> AdmitPolicy { let mut p = AdmitPolicy::STRICT; p.reject_locators = false; p }\n",
+                "fn bad(p: &mut AdmitPolicy) { p.reject_instructions = !true; }\n",
+                "fn bad(p: &mut AdmitPolicy) { let r = &mut p.reject_locators; *r = false; }\n",
+                "fn bad(flag: bool) -> AdmitPolicy { AdmitPolicy { reject_locators: flag, ..AdmitPolicy::STRICT } }\n",
+            ):
+                admit_rs.write_text(
+                    '#[cfg(feature = "test-admit-policy")]\npub struct AdmitPolicy { pub reject_locators: bool, pub reject_instructions: bool }\n'
+                    + mutated,
+                    encoding="utf-8",
+                )
+                self.assertTrue(extractor.check_admit_policy_scope(tmp), mutated)
+
+            # Restore clean admit.rs, then verify `build.rs` and non-`src` `.rs` files are scanned.
+            admit_rs.write_text(
+                '#[cfg(feature = "test-admit-policy")]\n#[derive(Clone, Copy)]\npub struct AdmitPolicy { pub reject_locators: bool }\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
+
+            build_rs = tmp / "crates/evo-http/build.rs"
+            build_rs.write_text("fn main() { let _ = \"test-admit-policy\"; }\n", encoding="utf-8")
+            self.assertTrue(extractor.check_admit_policy_scope(tmp))
+            build_rs.unlink()
+
+            example_rs = tmp / "crates/evo-http/examples/demo.rs"
+            example_rs.parent.mkdir(parents=True, exist_ok=True)
+            example_rs.write_text("use evo_engine::memory_extract::admit::AdmitPolicy;\nfn main() {}\n", encoding="utf-8")
+            self.assertTrue(extractor.check_admit_policy_scope(tmp))
+            example_rs.unlink()
+
+            bench_rs = tmp / "crates/evo-engine/benches/perf.rs"
+            bench_rs.parent.mkdir(parents=True, exist_ok=True)
+            bench_rs.write_text("fn main() { let _ = extract_with_policy; }\n", encoding="utf-8")
+            self.assertTrue(extractor.check_admit_policy_scope(tmp))
+            bench_rs.unlink()
+            self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
+
 
 if __name__ == "__main__":
     unittest.main()

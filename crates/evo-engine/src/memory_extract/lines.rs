@@ -5,7 +5,9 @@ use super::admit::{
     AdmitPolicy, AdmittedLine, AdmittedQualifier, admit_line_with_policy,
     admit_qualifier_with_policy,
 };
-use super::tripwire::{Class, detect, quoted, read_tables, regex_builder, rules};
+use super::tripwire::{
+    Class, detect, detect_corroborated_rubric, quoted, read_tables, regex_builder, rules,
+};
 use evo_core::{Error, Result};
 use evo_storage::memory::signal::{clean, normalize_error_line};
 use regex_automata::{Anchored, Input, meta};
@@ -141,9 +143,12 @@ pub(super) struct AdmittedStructured {
     /// First `Class::Secret` tripwire rule that matched any structured line
     /// after cleaning (even if admission masked or dropped that line).
     pub secret_hit: Option<&'static str>,
-    /// Indexes in `tripwire::rules()` of any rubric rule that hit any line of
-    /// the output after cleaning.
+    /// Indexes in `tripwire::rules()` of any standalone rubric rule that hit
+    /// any line of the output after cleaning.
     pub rubric_hits: BTreeSet<usize>,
+    /// Indexes in `tripwire::rules()` of any contextual corroborated rubric
+    /// marker that hit any line of the output after cleaning.
+    pub corroborated_rubric_hits: BTreeSet<usize>,
 }
 
 fn error_word_regex() -> &'static meta::Regex {
@@ -188,6 +193,11 @@ pub(super) fn structured_admitted(
                 }
             } else if secret_hit.is_none() {
                 secret_hit = Some(hit.rule_id);
+            }
+        }
+        for hit in detect_corroborated_rubric(&full)? {
+            if let Some(pos) = all_rules.iter().position(|r| r.rule_id == hit.rule_id) {
+                out.corroborated_rubric_hits.insert(pos);
             }
         }
         let input = Input::new(&full).anchored(Anchored::Yes);

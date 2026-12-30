@@ -3,7 +3,9 @@
 use evo_engine::memory_extract::prepare::{
     DiffInput, EventKind, Prepared, ToolClass, TraceEvent, prepare,
 };
-use evo_engine::memory_extract::tripwire::{Class, detect, parse_rules, rules};
+use evo_engine::memory_extract::tripwire::{
+    Class, detect, detect_corroborated_rubric, parse_rules, rules,
+};
 use std::time::{Duration, Instant};
 
 /// Mixed characters, so that it passes any length and entropy threshold.
@@ -240,14 +242,12 @@ fn rubric() -> Vec<(&'static str, String)> {
         ("rubric_grader_script_output", "grade_submission.py".into()),
         ("rubric_grader_script_output", "grading/solution.py".into()),
         ("rubric_grader_script_output", "GRADE: PASS".into()),
-        ("rubric_grader_script_output", "hidden check".into()),
         ("rubric_grader_script_output", "hidden test".into()),
         ("rubric_grader_script_output", "points_awarded".into()),
         ("rubric_grader_script_output", "points_possible".into()),
-        ("rubric_hidden_test_class", "HiddenAuthTest".into()),
-        ("rubric_hidden_test_class", "HiddenEdgeTests".into()),
         ("rubric_hidden_test_class", "-Dtest=Hidden*".into()),
         ("rubric_hidden_test_class", "grader.run".into()),
+        ("rubric_hidden_test_class", "grader.checks.verify".into()),
         ("rubric_eval_harness_marker", ">>>>> Applied Patch".into()),
         (
             "rubric_eval_harness_marker",
@@ -258,6 +258,18 @@ fn rubric() -> Vec<(&'static str, String)> {
             "rubric_eval_harness_marker",
             ">>>>> Test Exit Code: 0".into(),
         ),
+    ]
+}
+
+fn corroborated_rubric() -> Vec<(&'static str, String)> {
+    vec![
+        ("rubric_hidden_check_marker", "hidden_check(el)".into()),
+        ("rubric_hidden_check_marker", "hidden check 3".into()),
+        ("rubric_hidden_test_symbol", "HiddenAuthTest".into()),
+        ("rubric_hidden_test_symbol", "HiddenServiceTest".into()),
+        ("rubric_hidden_test_symbol", "HiddenEdgeTests".into()),
+        ("rubric_grading_answer_path", "grading/answer.tsx".into()),
+        ("rubric_grading_answer_path", "grading/answer.py".into()),
     ]
 }
 
@@ -360,6 +372,18 @@ fn rubric_material_is_replaced() {
         assert!(out.contains(&format!("[REDACTED:{rule}]")), "{out}");
         assert_clean(&out);
     }
+    // Contextual corroborated rubric markers must NOT be redacted standalone by
+    // `detect()`, and must be reported by `detect_corroborated_rubric()`.
+    for (rule, text) in corroborated_rubric() {
+        assert_eq!(
+            detect(&text).unwrap(),
+            [],
+            "must stay standalone-clean: {text}"
+        );
+        let corr = detect_corroborated_rubric(&text).unwrap();
+        assert_eq!(corr.len(), 1, "{text}");
+        assert_eq!((corr[0].rule_id, corr[0].class), (rule, Class::Rubric));
+    }
 }
 
 #[test]
@@ -452,22 +476,40 @@ fn every_rule_has_a_hit_and_a_near_miss_that_passes() {
         ),
         (
             "rubric_hidden_test_class",
-            "TestHiddenFile HiddenLayer upgrader.run".into(),
+            "TestHiddenFile HiddenLayer upgrader.run grader.go:12: self.grader.score".into(),
         ),
         (
             "rubric_eval_harness_marker",
             ">>>>>>> HEAD conflict marker".into(),
         ),
+        (
+            "rubric_hidden_check_marker",
+            "hidden layer visibility helper".into(),
+        ),
+        (
+            "rubric_hidden_test_symbol",
+            "TestHiddenFile HiddenLayer".into(),
+        ),
+        (
+            "rubric_grading_answer_path",
+            "views/answer_sheet.tsx grade school".into(),
+        ),
     ];
     for (rule, text) in &near {
         assert_eq!(detect(text).unwrap(), [], "{rule}: {text}");
+        assert_eq!(
+            detect_corroborated_rubric(text).unwrap(),
+            [],
+            "corr {rule}: {text}"
+        );
         assert_eq!(&redacted(text), text);
     }
     for rule in rules().unwrap() {
         let id = rule.rule_id.as_str();
         assert!(near.iter().any(|(r, _)| *r == id), "no near miss: {id}");
-        let hit =
-            secrets().iter().any(|(r, ..)| *r == id) || rubric().iter().any(|(r, _)| *r == id);
+        let hit = secrets().iter().any(|(r, ..)| *r == id)
+            || rubric().iter().any(|(r, _)| *r == id)
+            || corroborated_rubric().iter().any(|(r, _)| *r == id);
         assert!(hit, "no hit: {id}");
     }
 }
@@ -1136,7 +1178,7 @@ fn the_rule_file_is_the_reviewed_one() {
     let bytes = include_bytes!("../../../governance/memory-tripwire.toml");
     assert_eq!(
         evo_core::hash(bytes),
-        "63717d1a8fefd4fd9eb884a529e049c0edcad233efb20a80d40ffc79ab2ac5f7"
+        "ad7fbdf8210dde2b896de2bf85c586a9dddc4108511efb8b0c02f51a78c5e65d"
     );
 }
 

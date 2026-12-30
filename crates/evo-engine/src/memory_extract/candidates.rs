@@ -13,7 +13,7 @@ use super::admit::{
 use super::gate::gate;
 use super::lines::{AdmittedStructured, AdmittedStructuredLine, structured_admitted};
 use super::prepare::{DiffInput, EventKind, Outcome, Prepared, ToolClass, TraceEvent, prepare};
-use super::tripwire::{Class, Rule, detect, rules};
+use super::tripwire::{Class, Rule, detect, detect_corroborated_rubric, rules};
 use evo_core::{Error, Result};
 use evo_storage::memory::signal::{MemorySignal, SignalFamily, clean, normalize_path};
 use std::cell::{Cell, OnceCell};
@@ -91,7 +91,7 @@ pub fn extract_with_policy(
 }
 
 #[cfg(not(feature = "test-admit-policy"))]
-fn extract_with_policy(
+pub(super) fn extract_with_policy(
     events: &[TraceEvent],
     diff: Option<DiffInput<'_>>,
     policy: AdmitPolicy,
@@ -193,6 +193,7 @@ struct Call<'a> {
     command: OnceCell<Option<Rc<Command>>>,
     path: OnceCell<Option<Changed>>,
     rubric_hits: OnceCell<Vec<usize>>,
+    corroborated_rubric_hits: OnceCell<Vec<usize>>,
 }
 
 /// A command result that passed the gate.
@@ -282,6 +283,22 @@ impl Hidden {
         Ok(())
     }
 
+    /// Collect the indexes of every contextual corroborated rubric marker in `text`.
+    fn collect_corroborated_rubric_rules(
+        &self,
+        text: &str,
+        out: &mut BTreeSet<usize>,
+    ) -> Result<()> {
+        let cleaned = clean(text);
+        let all_rules = rules()?;
+        for hit in detect_corroborated_rubric(&cleaned)? {
+            if let Some(idx) = all_rules.iter().position(|r| r.rule_id == hit.rule_id) {
+                out.insert(idx);
+            }
+        }
+        Ok(())
+    }
+
     /// What a change event of `path` changed; `None` when it names no file.
     fn change(&self, path: &str, policy: AdmitPolicy) -> Result<Option<Changed>> {
         let taken = self.replaced(path);
@@ -337,6 +354,7 @@ fn observed(
                     command: OnceCell::new(),
                     path: OnceCell::new(),
                     rubric_hits: OnceCell::new(),
+                    corroborated_rubric_hits: OnceCell::new(),
                 };
                 calls.insert(id, call);
             }
@@ -376,9 +394,13 @@ fn observed(
             let failed = outcome == Outcome::Error;
 
             // Point 10: Check every field of the call (cached once per call) and
-            // result for `rubric_*` hits; if any match, taint the whole execution
-            // and emit one `output_tripwire:<rule_id>` per matching rubric rule.
+            // result for standalone `rubric_*` hits and contextual corroborated
+            // rubric markers. Standalone hits always taint the execution;
+            // contextual markers (`hidden_check`, `Hidden*Test*`,
+            // `grading/answer*`) require at least one other distinct grader
+            // marker in the same execution before voiding it.
             let mut rubric_hits = BTreeSet::new();
+            let mut corroborated_hits = BTreeSet::new();
             if let Some(call) = call {
                 let call_hits = if let Some(cached) = call.rubric_hits.get() {
                     cached.as_slice()
@@ -399,6 +421,28 @@ fn observed(
                     call.rubric_hits.get().map(Vec::as_slice).unwrap_or(&[])
                 };
                 rubric_hits.extend(call_hits.iter().copied());
+                let call_corr = if let Some(cached) = call.corroborated_rubric_hits.get() {
+                    cached.as_slice()
+                } else {
+                    let mut found = BTreeSet::new();
+                    for field in [
+                        call.event.command.as_deref(),
+                        call.event.path.as_deref(),
+                        call.event.content.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        hidden.collect_corroborated_rubric_rules(field, &mut found)?;
+                    }
+                    let vec: Vec<usize> = found.into_iter().collect();
+                    let _ = call.corroborated_rubric_hits.set(vec);
+                    call.corroborated_rubric_hits
+                        .get()
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                };
+                corroborated_hits.extend(call_corr.iter().copied());
             }
             for field in [
                 event.command.as_deref(),
@@ -409,19 +453,27 @@ fn observed(
             .flatten()
             {
                 hidden.collect_rubric_rules(field, &mut rubric_hits)?;
+                hidden.collect_corroborated_rubric_rules(field, &mut corroborated_hits)?;
             }
             let content = event.content.as_deref().unwrap_or("");
             work(content.len());
-            let output = if rubric_hits.is_empty() {
+            let already_tainted = !rubric_hits.is_empty() || corroborated_hits.len() >= 2;
+            let output = if !already_tainted {
                 let parsed = structured_admitted(content, failed, policy)?;
                 rubric_hits.extend(&parsed.rubric_hits);
+                corroborated_hits.extend(&parsed.corroborated_rubric_hits);
                 parsed
             } else {
                 AdmittedStructured::default()
             };
-            let tainted = !rubric_hits.is_empty();
+            let tainted = !rubric_hits.is_empty() || corroborated_hits.len() >= 2;
             if tainted {
-                for rule_idx in rubric_hits {
+                let emitted = if !rubric_hits.is_empty() {
+                    rubric_hits
+                } else {
+                    corroborated_hits
+                };
+                for rule_idx in emitted {
                     if let Some(rule) = all_rules.get(rule_idx) {
                         gap_reasons.push(format!("output_tripwire:{}", rule.rule_id));
                     }

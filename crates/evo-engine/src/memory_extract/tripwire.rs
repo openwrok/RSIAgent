@@ -24,6 +24,10 @@ pub struct Rule {
     pub class: Class,
     pub min_entropy: Option<f64>,
     pub strong_value_gate: bool,
+    /// When true, this rubric marker is contextual and does not redact or void
+    /// an execution alone; it requires another distinct grader marker in the
+    /// same execution.
+    pub corroborated: bool,
     regex: meta::Regex,
     /// What these rules cannot say in one pattern without look-around.
     value_needs: Option<meta::Regex>,
@@ -55,6 +59,7 @@ struct Draft<'a> {
     value_needs: Option<&'a str>,
     unless: Option<&'a str>,
     value_gate: Option<&'a str>,
+    corroboration: Option<&'a str>,
 }
 
 /// The `key = value` lines of one table, each with its line number.
@@ -117,6 +122,7 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
                 "value_needs" => draft.value_needs.replace(string()?).is_some(),
                 "unless" => draft.unless.replace(string()?).is_some(),
                 "value_gate" => draft.value_gate.replace(string()?).is_some(),
+                "corroboration" => draft.corroboration.replace(string()?).is_some(),
                 "min_entropy" => {
                     let bits: f64 = value.parse().map_err(|_| bad(number))?;
                     if !(0.0..=8.0).contains(&bits) {
@@ -154,12 +160,18 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
             Some("strong") => true,
             Some(_) => return Err(invalid()),
         };
+        let corroborated = match (class, draft.corroboration) {
+            (_, None) => false,
+            (Class::Rubric, Some("pair")) => true,
+            _ => return Err(invalid()),
+        };
         let build = |p| regex_builder().build(p).map_err(|_| invalid());
         rules.push(Rule {
             rule_id: id.to_owned(),
             class,
             min_entropy: draft.min_entropy,
             strong_value_gate,
+            corroborated,
             regex: build(pattern)?,
             value_needs: draft.value_needs.map(build).transpose()?,
             unless: draft.unless.map(build).transpose()?,
@@ -396,10 +408,26 @@ pub(super) fn is_unpronounceable_alpha(word: &str) -> bool {
     max_consonants >= 6 || (total >= 8 && (vowels as f64 / total as f64) < 0.12)
 }
 
-/// Every hit, ordered and with overlaps merged.
+/// Every standalone hit, ordered and with overlaps merged. Contextual
+/// corroborated rubric rules are evaluated separately per execution via
+/// `detect_corroborated_rubric`.
 pub fn detect(text: &str) -> Result<Vec<Hit>> {
+    detect_filtered(text, |rule| !rule.corroborated)
+}
+
+/// Every corroborated rubric marker hit, ordered and with overlaps merged.
+pub fn detect_corroborated_rubric(text: &str) -> Result<Vec<Hit>> {
+    detect_filtered(text, |rule| {
+        rule.corroborated && rule.class == Class::Rubric
+    })
+}
+
+fn detect_filtered(text: &str, include: impl Fn(&Rule) -> bool) -> Result<Vec<Hit>> {
     let mut found = Vec::new();
     for rule in rules()? {
+        if !include(rule) {
+            continue;
+        }
         let mut captures = rule.regex.create_captures();
         let mut at = 0;
         while at <= text.len() {
