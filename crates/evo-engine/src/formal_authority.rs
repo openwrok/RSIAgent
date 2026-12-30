@@ -60865,3 +60865,2243 @@ mod canary_activate_host_class_env_sig_tests {
         println!("{DONE}");
     }
 }
+
+#[cfg(test)]
+mod h2_12_e2e_part1_tests {
+    use super::*;
+    use crate::formal_authority::formal_socket_transport_status_tests::decode_framed_wire;
+    use crate::formal_authority::prepare_execution_preflight_tests::{
+        authorize_root_and_plan, make_control, register_holdout_and_issue_ticket, seed_source_run,
+    };
+    use crate::release_store::{PersistentProfilePointer, ReleaseStore};
+    use crate::streaming_evaluator::{
+        EvaluationTargetKind, ExecutionSide, ReadRegisteredEvaluationControl,
+        RegisteredEvaluationControlV3, TicketLifecycle, read_verified_formal_report_in_session,
+    };
+    use evo_core::contract::{
+        HostSurfaceClassificationV2, HostSurfaceRegistrationV2, PatchOp,
+        ReviewedHostSourceEnvelopeV1, SurfaceCoverage,
+    };
+    use evo_storage::budget::{
+        BudgetCallFence, BudgetCallReservation, BudgetCallState, BudgetStage, E05TicketWitness,
+        RootBudgetAuthorization, StagePlanAttribution, UsageCharge,
+    };
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Full persistent-table state snapshot across every non-internal SQLite
+    /// table, opened read-only via URI so WAL state is observed with zero writes
+    /// (`plan2:H2-12`).
+    pub(super) fn persistent_db_snapshot(db_path: &std::path::Path) -> String {
+        let script = r#"
+import json, sqlite3, sys
+con = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
+result = []
+for (table,) in con.execute(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+).fetchall():
+    quoted = '"' + table.replace('"', '""') + '"'
+    columns = [row[1] for row in con.execute('PRAGMA table_info(' + quoted + ')')]
+    rows = []
+    for row in con.execute('SELECT * FROM ' + quoted):
+        rows.append(json.dumps(
+            [[type(v).__name__, v.hex() if isinstance(v, bytes) else v] for v in row],
+            sort_keys=True,
+        ))
+    result.append([table, columns, sorted(rows)])
+print(json.dumps(result, sort_keys=True))
+"#;
+        let out = std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(db_path)
+            .output()
+            .expect("python3 must run sqlite3 persistent snapshot");
+        assert!(
+            out.status.success(),
+            "persistent_db_snapshot failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("snapshot json must be utf-8")
+    }
+
+    /// Sends one length-prefixed wire envelope over a real Unix socket pair
+    /// into `OwnedPrincipalAuthority::serve_connection_with_peer`.
+    pub(super) async fn exchange_owned_frame(
+        owner: &OwnedPrincipalAuthority,
+        peer: crate::executor::ObservedPeerIdentity,
+        payload: &[u8],
+    ) -> (Result<Value>, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let bytes = payload.to_vec();
+        let client_task = tokio::spawn(async move {
+            client
+                .write_u32(u32::try_from(bytes.len()).unwrap())
+                .await
+                .unwrap();
+            client.write_all(&bytes).await.unwrap();
+            client.flush().await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            resp
+        });
+        let server_res = owner.serve_connection_with_peer(&mut server, peer).await;
+        drop(server);
+        let raw = client_task.await.unwrap();
+        (server_res, raw)
+    }
+
+    pub(super) async fn send_owned_cmd(
+        owner: &OwnedPrincipalAuthority,
+        peer: crate::executor::ObservedPeerIdentity,
+        credential: &str,
+        command: FormalOperatorCommand,
+    ) -> (Result<Value>, Vec<u8>) {
+        let payload = serde_json::to_vec(&json!({
+            "credential": credential,
+            "command": command,
+        }))
+        .unwrap();
+        exchange_owned_frame(owner, peer, &payload).await
+    }
+
+    pub(super) async fn open_owned_authority(
+        db_path: &std::path::Path,
+        loaded: LoadedRegisteredFormalHost,
+        set: RegisteredPrincipalSet,
+    ) -> OwnedPrincipalAuthority {
+        let service = PrincipalAuthorityService::new(loaded, set).unwrap();
+        let (data_lock, gate) = crate::data_directory_lock::mount_gate(db_path, None)
+            .await
+            .unwrap();
+        let store = Store::open(db_path).await.unwrap();
+        gate.admit().unwrap();
+        OwnedPrincipalAuthority {
+            service,
+            store,
+            _data_lock: data_lock,
+        }
+    }
+
+    /// Loopback HTTP/1.1 mock model server counting every incoming request and
+    /// returning a valid chat-completions JSON body.
+    pub(super) async fn spawn_loopback_mock_model_server(
+        answer_cell: Arc<std::sync::Mutex<String>>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_bg = Arc::clone(&counter);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seq = counter_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let answer = answer_cell.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65_536];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({
+                        "id": format!("chatcmpl-h212-mock-{seq}"),
+                        "model": "model-v3",
+                        "choices": [{"message": {"role": "assistant", "content": answer}}],
+                        "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (
+            format!("http://{addr}/v1/chat/completions"),
+            counter,
+            handle,
+        )
+    }
+
+    pub(super) async fn http_post_mock(url: &str, body: &str) -> String {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let resp = client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        resp.text().await.unwrap()
+    }
+
+    pub(super) fn assert_bare_coded(raw: &[u8], expected_code: &str) {
+        assert_eq!(
+            decode_framed_wire(raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": expected_code
+                }
+            })
+        );
+        let err = decode_formal_operator_response_typed(&raw[4..]).unwrap_err();
+        let DecodedOperatorError::Coded(refusal) = err else {
+            panic!("expected Coded refusal, got {err:?}");
+        };
+        assert_eq!(
+            refusal.to_client_refusal(),
+            json!({
+                "status": "refused",
+                "reason": "conflict",
+                "details": {"error_code": expected_code}
+            })
+        );
+    }
+
+    pub(super) fn assert_state_conflict_coded(raw: &[u8], expected_state: &str) {
+        assert_eq!(
+            decode_framed_wire(raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": expected_state}
+                }
+            })
+        );
+        let err = decode_formal_operator_response_typed(&raw[4..]).unwrap_err();
+        let DecodedOperatorError::Coded(refusal) = err else {
+            panic!("expected Coded refusal, got {err:?}");
+        };
+        assert_eq!(
+            refusal.to_client_refusal(),
+            json!({
+                "status": "refused",
+                "reason": "conflict",
+                "details": {
+                    "error_code": "formal_state_conflict",
+                    "state": expected_state
+                }
+            })
+        );
+    }
+
+    pub(super) async fn seed_h2_12_delivery_surface(
+        store: &Store,
+        admin_ctx: &Context,
+        profile_id: &str,
+        delivery_host_id: &str,
+        caps: &HostCapabilities,
+        tag: &str,
+    ) -> (DeliverySurfaceRecordV1, TypedContentRef) {
+        let hs_id = format!("hs-h212-{tag}");
+        let surface_json = format!(
+            "{{\"schema_version\":\"rsia.host_reviewed_declarations.v1\",\"host\":\"{delivery_host_id}\",\"host_version\":\"1.0.0\",\"declarations\":[{{\"name\":\"model\",\"value_type\":\"string\",\"enum_values\":[],\"default\":{{\"kind\":\"none\"}}}}]}}"
+        );
+        let _ = ReleaseStore::register_host_surface_from_source(
+            admin_ctx,
+            store,
+            &hs_id,
+            ReviewedHostSourceEnvelopeV1 {
+                schema_version: "rsia.host_source_envelope.v1".into(),
+                source_kind: "reviewed_fixture".into(),
+                source_schema: "rsia.host_reviewed_declarations.v1".into(),
+                extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+                original_utf8: surface_json,
+            },
+            HostSurfaceRegistrationV2 {
+                adapter_version: "adapter-v1".into(),
+                classifications: vec![HostSurfaceClassificationV2 {
+                    name: "model".into(),
+                    coverage: SurfaceCoverage::RuntimeOwned,
+                    mapped_field: None,
+                    consumer: None,
+                    reason: "runtime owned model".into(),
+                    renamed_from: None,
+                    test_ref: None,
+                    capability: None,
+                }],
+                retired: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (rec, _digest, dep) = seed_test_delivery_surface_with_source(
+            store,
+            admin_ctx,
+            profile_id,
+            delivery_host_id,
+            caps,
+            test_delivery_tool_source_http(),
+            tag,
+        )
+        .await;
+        let mut s = store.session().await.unwrap();
+        s.put_edge(admin_ctx, "artifact", &rec.id, "artifact", &hs_id)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        (rec, dep)
+    }
+
+    struct H212Fixture {
+        db_path: std::path::PathBuf,
+        owner: Option<OwnedPrincipalAuthority>,
+        host: RegisteredFormalHostV3,
+        loaded: LoadedRegisteredFormalHost,
+        set: RegisteredPrincipalSet,
+        meter: RegisteredResourceInstrumentation,
+        prof: FrozenCompilerProfileV2,
+        root: EmptyRootAuthorization,
+        admin_ctx: Context,
+        worker_ctx: Context,
+        grader_ctx: Context,
+        host_ctx: Context,
+        admin_peer: crate::executor::ObservedPeerIdentity,
+        worker_peer: crate::executor::ObservedPeerIdentity,
+        grader_peer: crate::executor::ObservedPeerIdentity,
+        host_peer: crate::executor::ObservedPeerIdentity,
+        admin_secret: &'static str,
+        worker_secret: &'static str,
+        grader_secret: &'static str,
+        host_secret: &'static str,
+        mandatory_context: &'static str,
+        src_1_id: String,
+        src_1_digest: String,
+        watermark_seq: u64,
+    }
+
+    async fn build_h2_12_bootstrapped_fixture(
+        cwd: &std::path::Path,
+        db_name: &str,
+        profile_id: &str,
+        serving_key: &str,
+        serving_secret: &str,
+        tag: &str,
+    ) -> H212Fixture {
+        use std::os::unix::fs::MetadataExt;
+        let self_uid = std::fs::metadata(cwd).unwrap().uid();
+        let self_obs = observe_current_formal_client_self().unwrap();
+        let mut other = (41_001_u32..).filter(|u| *u != self_uid);
+        let (host_uid, grader_uid, admin_uid) = (
+            other.next().unwrap(),
+            other.next().unwrap(),
+            other.next().unwrap(),
+        );
+        let worker_uid = self_uid;
+        let admin_secret = "h212-admin-secret-32-bytes-00001!";
+        let worker_secret = "h212-worker-secret-32-bytes-0001!";
+        let grader_secret = "h212-grader-secret-32-bytes-0001!";
+        let host_secret = "h212-host-secret-32-bytes-000001!";
+        let mandatory_context = "h212-mandatory-context";
+        let principal = |uid: u32, actor: &str, secret: &str| RegisteredPrincipal {
+            uid,
+            actor: actor.into(),
+            principal: hash(format!("h212-principal-{actor}-{tag}").as_bytes()),
+            credential_digest: hash(secret.as_bytes()),
+        };
+        let caps = HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        };
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: principal(host_uid, "h212-host", host_secret),
+            grader: principal(grader_uid, "h212-grader", grader_secret),
+            administrator: principal(admin_uid, "h212-admin", admin_secret),
+            worker: principal(worker_uid, "h212-worker", worker_secret),
+        };
+        let snapshot = evo_core::contract::SystemSnapshotV3 {
+            schema_version: evo_core::contract::SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+            profile_id: profile_id.into(),
+            host_id: "formal-exec-host".into(),
+            host_version: "3.0.0".into(),
+            model_id: "model-v3".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(mandatory_context.as_bytes()),
+            tool_source: evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+        };
+        let mut host = RegisteredFormalHostV3 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V3.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"h212-host-code"),
+            grader_code_digest: hash(b"h212-grader-code"),
+            host_uid,
+            grader_uid,
+            administrator_uid: admin_uid,
+            host_workspace: "/opt/rsia/h212-host".into(),
+            grader_workspace: "/opt/rsia/h212-grader".into(),
+            grader_credential_environment_key: "RSIA_H212_UNUSED_GRADER".into(),
+            host_principal: set.host.principal.clone(),
+            grader_principal: set.grader.principal.clone(),
+            administrator_principal: set.administrator.principal.clone(),
+            worker_principal: set.worker.principal.clone(),
+            credential_binding_digest: set.credential_binding_digest_v2().unwrap(),
+            isolated_workspace_digest: hash(b"h212-host-ws"),
+            grader_workspace_digest: hash(b"h212-grader-ws"),
+            snapshot: snapshot.clone(),
+            capabilities: caps.clone(),
+            host_surface_digest: hash(b"h212-surface"),
+            adapter_digest: hash(b"h212-adapter"),
+            authorized_by: set.administrator.actor.clone(),
+            serving_principal: ServingPrincipal {
+                uid: self_uid,
+                actor: "h212-serving".into(),
+                code_digest: self_obs.code_digest.clone(),
+                workspace: self_obs.workspace.clone(),
+                principal: hash(serving_secret.as_bytes()),
+                credential_environment_key: serving_key.into(),
+            },
+        };
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+        let loaded: LoadedRegisteredFormalHost = host.clone().into();
+        let prov = RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+            id: format!("prov-h212-{tag}"),
+            schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://provider.h212.invalid/v1/chat/completions".into(),
+            provider_model: "model-v3".into(),
+            model_digest: hash(b"unused"),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+            credential_environment_key: "RSIA_H212_UNUSED_PROV".into(),
+            credential_principal: host.host_principal.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1_000,
+            output_micros_per_million_tokens: 2_000,
+            max_output_tokens: 128,
+            authorized_by: set.administrator.actor.clone(),
+            service_category: ExternalServiceCategory::Model,
+            protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+            sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            )
+            .unwrap(),
+            request_timeout_seconds: 30,
+        })
+        .unwrap();
+        let meter = RegisteredResourceInstrumentation {
+            id: format!("meter-h212-{tag}"),
+            schema_version: METER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://meter.h212.invalid/v1/measure".into(),
+            instrumentation_code_digest: hash(b"h212-meter-code"),
+            credential_environment_key: "RSIA_H212_UNUSED_METER".into(),
+            credential_principal: host.host_principal.clone(),
+            authorized_by: set.administrator.actor.clone(),
+        };
+
+        let db_dir = cwd.join(format!("data-{db_name}"));
+        std::fs::create_dir(&db_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let db_path = db_dir.join("rsia.sqlite3");
+        let owner = open_owned_authority(&db_path, loaded.clone(), set.clone()).await;
+
+        let peer_for = |uid: u32, pid: u32| {
+            crate::executor::ObservedPeerIdentity::for_test(uid, 100, Some(pid))
+        };
+        let admin_peer = peer_for(admin_uid, 91_001);
+        let worker_peer = peer_for(worker_uid, 91_002);
+        let grader_peer = peer_for(grader_uid, 91_003);
+        let host_peer = peer_for(host_uid, 91_004);
+        let admin_ctx = Context::new("n", &set.administrator.actor, Role::Admin).unwrap();
+        let worker_ctx = Context::new("n", &set.worker.actor, Role::Worker).unwrap();
+        let grader_ctx = Context::new("n", &set.grader.actor, Role::Evaluator).unwrap();
+        let host_ctx = Context::new("n", &set.host.actor, Role::Host).unwrap();
+
+        // Execute Bootstrap -> RegisterProviderSource -> RegisterMeter through real framed Unix sockets!
+        let (r, _) = send_owned_cmd(
+            &owner,
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::Bootstrap,
+        )
+        .await;
+        r.unwrap();
+        let (r, _) = send_owned_cmd(
+            &owner,
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::RegisterProviderSource {
+                provider: Box::new(prov.clone()),
+            },
+        )
+        .await;
+        r.unwrap();
+        let (r, _) = send_owned_cmd(
+            &owner,
+            admin_peer.clone(),
+            admin_secret,
+            FormalOperatorCommand::RegisterMeter {
+                meter: Box::new(meter.clone()),
+            },
+        )
+        .await;
+        r.unwrap();
+
+        let src_1_id = format!("run-h212-src-{tag}");
+        let src_1_digest =
+            seed_source_run(&owner.store, &host_ctx, &src_1_id, "trusted h212 src").await;
+        let watermark_seq = {
+            let mut s = owner.store.session().await.unwrap();
+            let wm = s
+                .bump_watermark(&host_ctx, &hash(format!("h212-wm-{tag}").as_bytes()))
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            u64::try_from(wm).unwrap()
+        };
+        let (_, dep) = seed_h2_12_delivery_surface(
+            &owner.store,
+            &admin_ctx,
+            profile_id,
+            "reference-host",
+            &caps,
+            tag,
+        )
+        .await;
+
+        let mut prof = FrozenCompilerProfileV2 {
+            id: String::new(),
+            schema_version: PROFILE_SCHEMA_V2.into(),
+            namespace: "n".into(),
+            profile_id: profile_id.into(),
+            version: 1,
+            host_registration_id: host.id.clone(),
+            provider_registration_id: prov.id.clone(),
+            resource_instrumentation_id: Some(meter.id.clone()),
+            system_snapshot: snapshot.clone(),
+            capabilities: caps.clone(),
+            environment_digest: snapshot.environment_digest(&caps).unwrap(),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![dep],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: set.administrator.actor.clone(),
+        };
+        prof.id = prof.recompute_id().unwrap();
+        let loaded_p: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&prof).unwrap()).unwrap();
+        let root = EmptyRootAuthorization {
+            id: format!("empty-root-h212-{tag}"),
+            schema_version: ROOT_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_registration_id: prof.id.clone(),
+            profile_digest: fingerprint(&loaded_p).unwrap(),
+            host_registration_id: prof.host_registration_id.clone(),
+            skill: SkillSnapshot::empty(),
+            strategy: empty_root_strategy(),
+            authorized_by: prof.authorized_by.clone(),
+        };
+        for cmd in [
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof.clone()),
+            },
+            FormalOperatorCommand::EmptyRoot {
+                root: Box::new(root.clone()),
+            },
+        ] {
+            let (r, _) = send_owned_cmd(&owner, admin_peer.clone(), admin_secret, cmd).await;
+            r.unwrap();
+        }
+
+        H212Fixture {
+            db_path,
+            owner: Some(owner),
+            host,
+            loaded,
+            set,
+            meter,
+            prof,
+            root,
+            admin_ctx,
+            worker_ctx,
+            grader_ctx,
+            host_ctx,
+            admin_peer,
+            worker_peer,
+            grader_peer,
+            host_peer,
+            admin_secret,
+            worker_secret,
+            grader_secret,
+            host_secret,
+            mandatory_context,
+            src_1_id,
+            src_1_digest,
+            watermark_seq,
+        }
+    }
+
+    impl H212Fixture {
+        fn owner(&self) -> &OwnedPrincipalAuthority {
+            self.owner.as_ref().expect("authority must be open")
+        }
+
+        async fn stop_authority(&mut self) {
+            if let Some(owner) = self.owner.take() {
+                owner.store.close().await;
+                drop(owner);
+            }
+        }
+
+        async fn start_authority(&mut self) {
+            assert!(self.owner.is_none());
+            self.owner = Some(
+                open_owned_authority(&self.db_path, self.loaded.clone(), self.set.clone()).await,
+            );
+        }
+    }
+
+    async fn stage_and_issue_ticket(
+        fx: &H212Fixture,
+        tag: &str,
+        currency: &str,
+        pricing_version: &str,
+    ) -> (
+        String,
+        evo_core::contract::ResolvedBundleV3,
+        RegisteredEvaluationControlV3,
+        crate::streaming_evaluator::ReadEvaluationTicket,
+    ) {
+        let loaded_p: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&fx.prof).unwrap()).unwrap();
+        let bundle = {
+            let mut s = fx.owner().store.session().await.unwrap();
+            let req = CompilerInputRequest {
+                profile: Profile {
+                    id: fx.prof.profile_id.clone(),
+                    evolution_enabled: true,
+                    parent_digest: fx.root.digest().unwrap(),
+                    baseline_digest: loaded_p.baseline_digest().unwrap(),
+                },
+                search_parent: SkillSnapshot::empty(),
+                baseline: fx.prof.baseline_skill.clone(),
+                search_parent_strategy: empty_root_strategy(),
+                expected_parent_strategy_digest: None,
+                baseline_strategy: fx.prof.baseline_strategy.clone(),
+                capabilities: fx.prof.capabilities.clone(),
+                environment_digest: fx.prof.environment_digest.clone(),
+                purpose: Purpose::Development,
+                revoke_watermark: fx.watermark_seq,
+            };
+            let inputs =
+                crate::boxed(|| resolve_current_compiler_inputs(&mut s, &fx.worker_ctx, &req))
+                    .await
+                    .unwrap();
+            let b = inputs
+                .compile(
+                    &SkillPatch {
+                        content: PatchOp::Set {
+                            value: format!("h212 skill {tag}"),
+                        },
+                        ..Default::default()
+                    },
+                    &ImproverPatch::default(),
+                )
+                .unwrap();
+            s.commit().await.unwrap();
+            b
+        };
+        let cid = hash(format!("cand-h212-{tag}").as_bytes());
+        let mut s = fx.owner().store.session().await.unwrap();
+        ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+            &fx.admin_ctx,
+            &mut s,
+            crate::release_store::CurrentStageBundleRequest {
+                candidate_id: cid.clone(),
+                bundle: bundle.clone(),
+                environment_digest: fx.prof.environment_digest.clone(),
+                proposer_actor: fx.set.worker.actor.clone(),
+                sources: vec![crate::release_store::TypedSourceRef {
+                    kind: "run".into(),
+                    id: fx.src_1_id.clone(),
+                    content_digest: fx.src_1_digest.clone(),
+                }],
+                revoke_watermark: fx.watermark_seq,
+            },
+            &format!("job-h212-{tag}"),
+            1_000,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        let (sbr_res, _) = send_owned_cmd(
+            fx.owner(),
+            fx.worker_peer.clone(),
+            fx.worker_secret,
+            FormalOperatorCommand::StageByReference {
+                request: StageByReferenceRequest {
+                    schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                    candidate_id: cid.clone(),
+                    bundle_digest: bundle.digest.clone(),
+                },
+            },
+        )
+        .await;
+        let sbr: StageByReferenceResponse = serde_json::from_value(sbr_res.unwrap()).unwrap();
+        let ctrl = make_control(
+            &fx.set,
+            &format!("ctrl-h212-{tag}"),
+            &format!("att-h212-{tag}"),
+            &format!("scope-h212-{tag}"),
+            &format!("fam-h212-{tag}"),
+        );
+        authorize_root_and_plan(
+            &fx.owner().store,
+            &fx.admin_ctx,
+            &ctrl,
+            currency,
+            pricing_version,
+            true,
+        )
+        .await;
+        let (rc_res, _) = send_owned_cmd(
+            fx.owner(),
+            fx.grader_peer.clone(),
+            fx.grader_secret,
+            FormalOperatorCommand::RegisterControlCurrent {
+                control: Box::new(ctrl.clone()),
+            },
+        )
+        .await;
+        rc_res.unwrap();
+        let (ticket, _, _) = crate::boxed(|| {
+            register_holdout_and_issue_ticket(
+                &fx.owner().store,
+                &fx.grader_ctx,
+                &ctrl,
+                tag,
+                &cid,
+                fx.root.digest().unwrap(),
+                &bundle.digest,
+                &sbr.baseline_bundle_digest,
+                &fx.prof.environment_digest,
+            )
+        })
+        .await;
+        (cid, bundle, ctrl, ticket)
+    }
+
+    /// `plan2:H2-12` (1): four distinct principals (`UID_ENGINE`, `UID_HOST`,
+    /// `UID_GRADER`, `UID_ADMIN`) walk the complete formal-socket command order;
+    /// all 9 new commands succeed at least once, reaching `complete_batch` with
+    /// a verified formal report, issued authority record, Evaluator-witnessed
+    /// environment signature, and live pointer activation.
+    #[tokio::test]
+    async fn h2_12_part1_full_four_uid_order_all_nine_new_commands_and_complete_batch() {
+        const CHILD: &str = "RSIA_H212_P1_CHILD";
+        const SERVING_KEY: &str = "RSIA_H212_P1_SERVING_KEY";
+        const SERVING_SECRET: &str = "h212-p1-serving-secret-32-bytes01!";
+        const DONE: &str = "H212_PART1_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::h2_12_e2e_part1_tests::h2_12_part1_full_four_uid_order_all_nine_new_commands_and_complete_batch",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let pid = "default:reference-host:http";
+        let fx =
+            build_h2_12_bootstrapped_fixture(&cwd, "p1", pid, SERVING_KEY, SERVING_SECRET, "p1")
+                .await;
+        let (cid, bundle, _ctrl, ticket) =
+            stage_and_issue_ticket(&fx, "p1", "USD", "pricing-v1").await;
+
+        let answer_cell = Arc::new(std::sync::Mutex::new(r#"{"answer":"ok"}"#.to_owned()));
+        let (mock_url, mock_count, mock_task) =
+            spawn_loopback_mock_model_server(Arc::clone(&answer_cell)).await;
+
+        let mut new_commands_ok: BTreeSet<&'static str> = BTreeSet::new();
+
+        // 1) Status: all 3 allowed principals (Host, Grader, Admin) succeed on Reserved ticket.
+        for (peer, secret) in [
+            (&fx.host_peer, fx.host_secret),
+            (&fx.grader_peer, fx.grader_secret),
+            (&fx.admin_peer, fx.admin_secret),
+        ] {
+            let (sr, _) = send_owned_cmd(
+                fx.owner(),
+                peer.clone(),
+                secret,
+                FormalOperatorCommand::Status {
+                    ticket_id: Some(ticket.id.clone()),
+                    pointer_profile_id: Some(pid.into()),
+                },
+            )
+            .await;
+            let st: StatusResponse = serde_json::from_value(sr.unwrap()).unwrap();
+            assert_eq!(st.serving_principal_uid, fx.host.serving_principal.uid);
+            assert_eq!(st.uid_bindings.engine, fx.set.worker.uid);
+            assert_eq!(st.uid_bindings.host, fx.set.host.uid);
+            assert_eq!(st.uid_bindings.grader, fx.set.grader.uid);
+            assert_eq!(st.uid_bindings.administrator, fx.set.administrator.uid);
+            let tview = st.ticket.unwrap();
+            assert_eq!(tview.lifecycle, TicketLifecycle::Reserved);
+            assert!(!tview.root_sealed);
+            assert!(!tview.cost_recorded);
+            assert!(st.pointer.is_none());
+            new_commands_ok.insert("status");
+        }
+
+        // 2-5) PrepareExecution, CommitExecution, PrepareGrade, CommitGrade for every target.
+        for target in &ticket.targets {
+            let mut receipts = Vec::new();
+            for side in [ExecutionSide::Candidate, ExecutionSide::Baseline] {
+                let (pr, _) = send_owned_cmd(
+                    fx.owner(),
+                    fx.host_peer.clone(),
+                    fx.host_secret,
+                    FormalOperatorCommand::PrepareExecution {
+                        ticket_id: ticket.id.clone(),
+                        target_id: target.target_id.clone(),
+                        side,
+                        mandatory_context: fx.mandatory_context.into(),
+                        task_input_utf8: format!("task-input-p1-{}", target.target_id),
+                        max_cost_micros: 50,
+                        lease_seconds: 3_600,
+                        client_code_digest: fx.host.code_digest.clone(),
+                        client_workspace: fx.host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                let prep: PrepareExecutionResponse = serde_json::from_value(pr.unwrap()).unwrap();
+                assert!(prep.new_dispatch);
+                new_commands_ok.insert("prepare_execution");
+
+                let ans = match (&target.kind, side) {
+                    (EvaluationTargetKind::Rotating { .. }, ExecutionSide::Baseline) => {
+                        r#"{"answer":"no"}"#
+                    }
+                    _ => r#"{"answer":"ok"}"#,
+                };
+                *answer_cell.lock().unwrap() = ans.to_owned();
+                let resp_utf8 = http_post_mock(&mock_url, r#"{"prompt":"eval"}"#).await;
+
+                let (cr, _) = send_owned_cmd(
+                    fx.owner(),
+                    fx.host_peer.clone(),
+                    fx.host_secret,
+                    FormalOperatorCommand::CommitExecution {
+                        ticket_id: ticket.id.clone(),
+                        target_id: target.target_id.clone(),
+                        side,
+                        dispatch_id: prep.dispatch_id,
+                        latency_micros: 420,
+                        client_code_digest: fx.host.code_digest.clone(),
+                        client_workspace: fx.host.host_workspace.clone(),
+                        outcome: CommitExecutionOutcome::Response {
+                            response_utf8: resp_utf8,
+                        },
+                    },
+                )
+                .await;
+                let com: CommitExecutionResponse = serde_json::from_value(cr.unwrap()).unwrap();
+                assert_eq!(com.response_usable, Some(true));
+                assert!(com.capture_id.is_some());
+                receipts.push(com.receipt_id.unwrap());
+                new_commands_ok.insert("commit_execution");
+            }
+
+            let (pgr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::PrepareGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target.target_id.clone(),
+                },
+            )
+            .await;
+            let pg: PrepareGradeResponse = serde_json::from_value(pgr.unwrap()).unwrap();
+            assert_eq!(pg.candidate_execution_receipt_id, receipts[0]);
+            assert_eq!(pg.baseline_execution_receipt_id, receipts[1]);
+            new_commands_ok.insert("prepare_grade");
+
+            let (cgr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target.target_id.clone(),
+                    candidate_execution_receipt_id: pg.candidate_execution_receipt_id,
+                    baseline_execution_receipt_id: pg.baseline_execution_receipt_id,
+                    client_code_digest: fx.host.grader_code_digest.clone(),
+                    client_workspace: fx.host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            let cg: CommitGradeResponse = serde_json::from_value(cgr.unwrap()).unwrap();
+            assert!(cg.grade_capture_id.is_some());
+            new_commands_ok.insert("commit_grade");
+        }
+        assert_eq!(mock_count.load(Ordering::SeqCst), 2 * ticket.targets.len());
+
+        // 6) SealBudget (UID_ADMIN).
+        let (sbr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::SealBudget {
+                ticket_id: ticket.id.clone(),
+                reason: "seal-h212-p1".into(),
+            },
+        )
+        .await;
+        let sb: SealBudgetResponse = serde_json::from_value(sbr.unwrap()).unwrap();
+        assert!(sb.monetary_complete);
+        assert_eq!(sb.call_count as usize, 2 * ticket.targets.len());
+        new_commands_ok.insert("seal_budget");
+
+        // 7) CaptureCost (UID_HOST).
+        let (ccr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: ticket.id.clone(),
+                profile_registration_id: fx.prof.id.clone(),
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let cap: CaptureCostResponse = serde_json::from_value(ccr.unwrap()).unwrap();
+        new_commands_ok.insert("capture_cost");
+
+        // 8) RecordCost (UID_HOST).
+        let meter_body = json!({
+            "id": "meter-resp-h212-p1",
+            "schema_version": "rsia.episode_resource_measurements.v1",
+            "request_digest": cap.request_digest,
+            "episode_id": cap.request.episode_id,
+            "root_budget_id": cap.request.root_budget_id,
+            "root_snapshot_digest": cap.request.root_snapshot_digest,
+            "complete_episode_root": true,
+            "instrumentation_code_digest": fx.meter.instrumentation_code_digest,
+            "cpu_nanoseconds": 1_000,
+            "storage_byte_seconds": 2_000,
+            "retained_history_bytes": 3_000,
+            "human_nanoseconds": 4_000,
+            "gray_release_nanoseconds": 5_000,
+        })
+        .to_string();
+        let (rcr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::RecordCost {
+                ticket_id: ticket.id.clone(),
+                profile_registration_id: fx.prof.id.clone(),
+                meter_response_utf8: meter_body,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let rc: RecordCostResponse = serde_json::from_value(rcr.unwrap()).unwrap();
+        assert_eq!(rc.measurement_source_ids.len(), 5);
+        new_commands_ok.insert("record_cost");
+
+        // 9) Finalize (UID_GRADER).
+        let (finr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.grader_peer.clone(),
+            fx.grader_secret,
+            FormalOperatorCommand::Finalize {
+                ticket_id: ticket.id.clone(),
+            },
+        )
+        .await;
+        let fin: FinalizeResponse = serde_json::from_value(finr.unwrap()).unwrap();
+        new_commands_ok.insert("finalize");
+        assert_eq!(new_commands_ok.len(), 9);
+
+        // Verify CompleteBatch, formal report, issued authority record, and Evaluator-witnessed env-sig.
+        let (sr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::Status {
+                ticket_id: Some(ticket.id.clone()),
+                pointer_profile_id: Some(pid.into()),
+            },
+        )
+        .await;
+        let st_done: StatusResponse = serde_json::from_value(sr.unwrap()).unwrap();
+        let tv_done = st_done.ticket.unwrap();
+        assert_eq!(tv_done.lifecycle, TicketLifecycle::CompleteBatch);
+        assert!(tv_done.root_sealed);
+        assert!(tv_done.cost_recorded);
+        assert_eq!(tv_done.report_id.as_deref(), Some(fin.report_id.as_str()));
+
+        {
+            let mut s = fx.owner().store.session().await.unwrap();
+            let verified = crate::boxed(|| {
+                read_verified_formal_report_in_session(&fx.admin_ctx, &mut s, &fin.report_id)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                verified.current_view().unwrap().report_digest,
+                fin.report_digest
+            );
+            let auth_id = format!("formal-authority-{}", fin.report_id);
+            let auth: crate::formal_authority::IssuedFormalAuthority =
+                attested_read(&mut s, &fx.admin_ctx, "artifact", &auth_id, Role::Evaluator)
+                    .await
+                    .unwrap();
+            assert_eq!(auth.report_id, fin.report_id);
+            let env_sig: EnvironmentSignatureV1 = attested_read(
+                &mut s,
+                &fx.admin_ctx,
+                "artifact",
+                &fin.environment_signature_id,
+                Role::Evaluator,
+            )
+            .await
+            .unwrap();
+            assert_eq!(env_sig.subject.id, fin.report_id);
+            assert_eq!(env_sig.subject.digest, fin.report_digest);
+            assert_eq!(env_sig.host_class.as_deref(), Some("reference-host"));
+            assert_eq!(env_sig.ingress.as_deref(), Some("http"));
+        }
+
+        // Complete Approve -> Canary -> Activate on suffixed pointer!
+        let edit_digest = {
+            let mut s = fx.owner().store.session().await.unwrap();
+            let cand: crate::release_store::ReadCandidate =
+                s.need(&fx.admin_ctx, "artifact", &cid).await.unwrap();
+            crate::release_store::candidate_edit_manifest_digest(&cand).unwrap()
+        };
+        let (appr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::Approve {
+                candidate_id: cid,
+                report_id: fin.report_id.clone(),
+                expected_bundle_digest: bundle.digest.clone(),
+                expected_edit_manifest_digest: edit_digest,
+                expected_report_digest: fin.report_digest.clone(),
+                expected_active_release_id: None,
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        let app: ApproveResponse = serde_json::from_value(appr.unwrap()).unwrap();
+        let (canr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::Canary {
+                release_id: app.id.clone(),
+            },
+        )
+        .await;
+        canr.unwrap();
+        let (actr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::Activate {
+                release_id: app.id.clone(),
+                expected_pointer_epoch: 0,
+            },
+        )
+        .await;
+        actr.unwrap();
+        let ptr: PersistentProfilePointer = {
+            let mut s = fx.owner().store.session().await.unwrap();
+            s.need(&fx.admin_ctx, "pointer", &format!("profile-pointer-{pid}"))
+                .await
+                .unwrap()
+        };
+        assert_eq!(ptr.epoch, 1);
+        assert_eq!(ptr.active_release_id.as_deref(), Some(app.id.as_str()));
+
+        mock_task.abort();
+        fx.owner().store.close().await;
+        println!("{DONE}");
+    }
+
+    /// `plan2:H2-12` (2): triggers the first 8 formal-socket refusal codes
+    /// (with per-principal `formal_peer_role_mismatch` across all 4 principals
+    /// and full persistent-table snapshot equality proving zero writes),
+    /// `root_has_formal_control`, `root_unresolved`, `root_pricing_mismatch`
+    /// (0 loopback mock requests), `formal_episode_root_mismatch`, and grading
+    /// invalidation persisting both the `Invalid` report and its environment
+    /// signature.
+    #[tokio::test]
+    async fn h2_12_part2_refusal_matrix_zero_writes_mock_server_and_invalid_grade() {
+        const CHILD: &str = "RSIA_H212_P2_CHILD";
+        const SERVING_KEY: &str = "RSIA_H212_P2_SERVING_KEY";
+        const SERVING_SECRET: &str = "h212-p2-serving-secret-32-bytes01!";
+        const DONE: &str = "H212_PART2_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::h2_12_e2e_part1_tests::h2_12_part2_refusal_matrix_zero_writes_mock_server_and_invalid_grade",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let pid = "default:reference-host:http";
+        let fx =
+            build_h2_12_bootstrapped_fixture(&cwd, "p2", pid, SERVING_KEY, SERVING_SECRET, "p2")
+                .await;
+        let (cid, _bundle, ctrl, ticket) =
+            stage_and_issue_ticket(&fx, "p2", "USD", "pricing-v1").await;
+        let target_0 = &ticket.targets[0];
+
+        let answer_cell = Arc::new(std::sync::Mutex::new(r#"{"answer":"ok"}"#.to_owned()));
+        let (mock_url, mock_count, mock_task) =
+            spawn_loopback_mock_model_server(Arc::clone(&answer_cell)).await;
+
+        // 1) formal_peer_role_mismatch: 1 mismatch for EACH of the 4 calling principals + Status!
+        let role_mismatch_cases: Vec<(
+            &str,
+            crate::executor::ObservedPeerIdentity,
+            &str,
+            FormalOperatorCommand,
+        )> = vec![
+            (
+                "worker_cmd_by_host",
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::StageByReference {
+                    request: StageByReferenceRequest {
+                        schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                        candidate_id: cid.clone(),
+                        bundle_digest: hash(b"any-bundle"),
+                    },
+                },
+            ),
+            (
+                "host_cmd_by_grader",
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::PrepareExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target_0.target_id.clone(),
+                    side: ExecutionSide::Candidate,
+                    mandatory_context: fx.mandatory_context.into(),
+                    task_input_utf8: format!("task-input-p2-{}", target_0.target_id),
+                    max_cost_micros: 50,
+                    lease_seconds: 3_600,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            ),
+            (
+                "grader_cmd_by_admin",
+                fx.admin_peer.clone(),
+                fx.admin_secret,
+                FormalOperatorCommand::PrepareGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target_0.target_id.clone(),
+                },
+            ),
+            (
+                "admin_cmd_by_worker",
+                fx.worker_peer.clone(),
+                fx.worker_secret,
+                FormalOperatorCommand::SealBudget {
+                    ticket_id: ticket.id.clone(),
+                    reason: "wrong-role".into(),
+                },
+            ),
+            (
+                "status_cmd_by_worker",
+                fx.worker_peer.clone(),
+                fx.worker_secret,
+                FormalOperatorCommand::Status {
+                    ticket_id: Some(ticket.id.clone()),
+                    pointer_profile_id: None,
+                },
+            ),
+        ];
+        for (label, peer, secret, cmd) in role_mismatch_cases {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(fx.owner(), peer, secret, cmd).await;
+            assert!(r.is_err(), "{label} must fail");
+            assert_bare_coded(&raw, "formal_peer_role_mismatch");
+            assert_eq!(
+                persistent_db_snapshot(&fx.db_path),
+                before,
+                "{label} must write 0 rows"
+            );
+        }
+
+        // 2) formal_state_conflict (reserved ticket on Finalize) -> zero writes.
+        {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::Finalize {
+                    ticket_id: ticket.id.clone(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "reserved");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // 3) formal_client_mismatch (wrong code_digest AND wrong workspace) -> zero writes.
+        for (bad_digest, bad_ws) in [
+            (hash(b"wrong-host-code"), fx.host.host_workspace.clone()),
+            (
+                fx.host.code_digest.clone(),
+                "/opt/rsia/wrong-workspace".into(),
+            ),
+        ] {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::PrepareExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target_0.target_id.clone(),
+                    side: ExecutionSide::Candidate,
+                    mandatory_context: fx.mandatory_context.into(),
+                    task_input_utf8: format!("task-input-p2-{}", target_0.target_id),
+                    max_cost_micros: 50,
+                    lease_seconds: 3_600,
+                    client_code_digest: bad_digest,
+                    client_workspace: bad_ws,
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_bare_coded(&raw, "formal_client_mismatch");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // 4) root_has_formal_control (second control on same billing_scope) -> zero writes.
+        {
+            let dup_ctrl = make_control(
+                &fx.set,
+                "ctrl-h212-p2-dup",
+                "att-h212-p2-dup",
+                &ctrl.billing_scope,
+                "fam-h212-p2-dup",
+            );
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::RegisterControlCurrent {
+                    control: Box::new(dup_ctrl),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "root_has_formal_control");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // 5) root_pricing_mismatch -> zero writes & 0 requests to loopback mock server!
+        {
+            let bad_price_ctrl = make_control(
+                &fx.set,
+                "ctrl-h212-p2-badprice",
+                "att-h212-p2-badprice",
+                "scope-h212-p2-badprice",
+                "fam-h212-p2-badprice",
+            );
+            authorize_root_and_plan(
+                &fx.owner().store,
+                &fx.admin_ctx,
+                &bad_price_ctrl,
+                "USD",
+                "pricing-v99-mismatch",
+                false,
+            )
+            .await;
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::RegisterControlCurrent {
+                    control: Box::new(bad_price_ctrl),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "root_pricing_mismatch");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+            assert_eq!(mock_count.load(Ordering::SeqCst), 0);
+        }
+
+        // 6) formal_episode_root_mismatch -> zero writes.
+        {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let read_ctrl: ReadRegisteredEvaluationControl =
+                serde_json::from_value(serde_json::to_value(&ctrl).unwrap()).unwrap();
+            let mut s = fx.owner().store.session().await.unwrap();
+            let err =
+                verify_formal_episode_root_in_session(&mut s, &fx.admin_ctx, &read_ctrl, &cid)
+                    .await
+                    .unwrap_err();
+            drop(s);
+            assert!(
+                matches!(err, Error::Conflict(ref msg) if msg == "formal_episode_root_mismatch"),
+                "expected formal_episode_root_mismatch, got {err:?}"
+            );
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // 7) Closed refusal packets for dev_channel_active, eval_arm_mode_forbids_formal,
+        //    and client-side formal_authority_unavailable (absent Unix socket -> 0 writes).
+        for (variant, code_str) in [
+            (FormalRefusalCode::DevChannelActive, "dev_channel_active"),
+            (
+                FormalRefusalCode::EvalArmModeForbidsFormal,
+                "eval_arm_mode_forbids_formal",
+            ),
+        ] {
+            let refusal = FormalOperatorRefusal::Code(variant);
+            let wire = serde_json::to_vec(&refusal.into_wire_packet()).unwrap();
+            let decoded = decode_formal_operator_response_typed(&wire).unwrap_err();
+            assert_eq!(decoded, DecodedOperatorError::Coded(refusal));
+            assert_eq!(
+                refusal.to_client_refusal(),
+                json!({
+                    "status": "refused",
+                    "reason": "conflict",
+                    "details": {"error_code": code_str}
+                })
+            );
+        }
+        {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let missing_sock = cwd.join("absent-authority.sock");
+            for _ in 0..2 {
+                assert!(
+                    tokio::net::UnixStream::connect(&missing_sock)
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(
+                FormalOperatorRefusal::authority_unavailable_client_refusal(),
+                json!({
+                    "status": "refused",
+                    "reason": "conflict",
+                    "details": {"error_code": "formal_authority_unavailable"}
+                })
+            );
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // 8) Prepare target 0 Candidate to test formal_idempotency_conflict and root_unresolved.
+        let (pr_c, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::PrepareExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: target_0.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                mandatory_context: fx.mandatory_context.into(),
+                task_input_utf8: format!("task-input-p2-{}", target_0.target_id),
+                max_cost_micros: 50,
+                lease_seconds: 3_600,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let prep_c: PrepareExecutionResponse = serde_json::from_value(pr_c.unwrap()).unwrap();
+        {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::PrepareExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target_0.target_id.clone(),
+                    side: ExecutionSide::Candidate,
+                    mandatory_context: fx.mandatory_context.into(),
+                    task_input_utf8: format!("task-input-p2-{}", target_0.target_id),
+                    max_cost_micros: 99,
+                    lease_seconds: 3_600,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_bare_coded(&raw, "formal_idempotency_conflict");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // Complete target 0 Candidate (with malformed JSON answer so grading will invalidate!)
+        // and Baseline (valid JSON) so we can test formal_grader_not_independent AND invalidation.
+        *answer_cell.lock().unwrap() = "not-valid-grader-json".to_owned();
+        let bad_resp_utf8 = http_post_mock(&mock_url, r#"{"prompt":"cand"}"#).await;
+        let (cr_c, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::CommitExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: target_0.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                dispatch_id: prep_c.dispatch_id,
+                latency_micros: 300,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+                outcome: CommitExecutionOutcome::Response {
+                    response_utf8: bad_resp_utf8,
+                },
+            },
+        )
+        .await;
+        let com_c: CommitExecutionResponse = serde_json::from_value(cr_c.unwrap()).unwrap();
+        let cand_rcpt = com_c.receipt_id.unwrap();
+
+        let (pr_b, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::PrepareExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: target_0.target_id.clone(),
+                side: ExecutionSide::Baseline,
+                mandatory_context: fx.mandatory_context.into(),
+                task_input_utf8: format!("task-input-p2-{}", target_0.target_id),
+                max_cost_micros: 50,
+                lease_seconds: 3_600,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let prep_b: PrepareExecutionResponse = serde_json::from_value(pr_b.unwrap()).unwrap();
+        *answer_cell.lock().unwrap() = r#"{"answer":"ok"}"#.to_owned();
+        let ok_resp_utf8 = http_post_mock(&mock_url, r#"{"prompt":"base"}"#).await;
+        let (cr_b, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::CommitExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: target_0.target_id.clone(),
+                side: ExecutionSide::Baseline,
+                dispatch_id: prep_b.dispatch_id,
+                latency_micros: 300,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+                outcome: CommitExecutionOutcome::Response {
+                    response_utf8: ok_resp_utf8,
+                },
+            },
+        )
+        .await;
+        let com_b: CommitExecutionResponse = serde_json::from_value(cr_b.unwrap()).unwrap();
+        let base_rcpt = com_b.receipt_id.unwrap();
+
+        // 9) formal_grader_not_independent (grader PID == host PID) -> zero writes.
+        {
+            let same_pid_grader = crate::executor::ObservedPeerIdentity::for_test(
+                fx.set.grader.uid,
+                100,
+                fx.host_peer.pid(),
+            );
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                same_pid_grader,
+                fx.grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target_0.target_id.clone(),
+                    candidate_execution_receipt_id: cand_rcpt.clone(),
+                    baseline_execution_receipt_id: base_rcpt.clone(),
+                    client_code_digest: fx.host.grader_code_digest.clone(),
+                    client_workspace: fx.host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_bare_coded(&raw, "formal_grader_not_independent");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // 10) CommitGrade invalidates ticket -> formal_state_conflict(state="invalid"),
+        //     AND both Invalid report and Evaluator-witnessed environment signature exist!
+        {
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target_0.target_id.clone(),
+                    candidate_execution_receipt_id: cand_rcpt,
+                    baseline_execution_receipt_id: base_rcpt,
+                    client_code_digest: fx.host.grader_code_digest.clone(),
+                    client_workspace: fx.host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "invalid");
+
+            let (sr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.admin_peer.clone(),
+                fx.admin_secret,
+                FormalOperatorCommand::Status {
+                    ticket_id: Some(ticket.id.clone()),
+                    pointer_profile_id: None,
+                },
+            )
+            .await;
+            let st: StatusResponse = serde_json::from_value(sr.unwrap()).unwrap();
+            let tv = st.ticket.unwrap();
+            assert_eq!(tv.lifecycle, TicketLifecycle::Invalid);
+            let inv_report_id = tv.report_id.expect("Invalid report must be persisted");
+            let sig_id = environment_signature_id("formal_report", &inv_report_id).unwrap();
+            let mut s = fx.owner().store.session().await.unwrap();
+            let verified = crate::boxed(|| {
+                read_verified_formal_report_in_session(&fx.admin_ctx, &mut s, &inv_report_id)
+            })
+            .await
+            .unwrap();
+            let sig: EnvironmentSignatureV1 =
+                attested_read(&mut s, &fx.admin_ctx, "artifact", &sig_id, Role::Evaluator)
+                    .await
+                    .unwrap();
+            assert_eq!(sig.subject.kind, "formal_report");
+            assert_eq!(sig.subject.id, inv_report_id);
+            assert_eq!(
+                sig.subject.digest,
+                verified.current_view().unwrap().report_digest
+            );
+        }
+
+        // 11) root_unresolved on SealBudget (ticket ready_for_final with an open extra call on its billing_scope) -> zero writes!
+        {
+            let (_cid2, _b2, ctrl2, ticket2) =
+                stage_and_issue_ticket(&fx, "p2unres", "USD", "pricing-v1").await;
+            *answer_cell.lock().unwrap() = r#"{"answer":"ok"}"#.to_owned();
+            for target in &ticket2.targets {
+                let mut rcpts = Vec::new();
+                for side in [ExecutionSide::Candidate, ExecutionSide::Baseline] {
+                    let (pr, _) = send_owned_cmd(
+                        fx.owner(),
+                        fx.host_peer.clone(),
+                        fx.host_secret,
+                        FormalOperatorCommand::PrepareExecution {
+                            ticket_id: ticket2.id.clone(),
+                            target_id: target.target_id.clone(),
+                            side,
+                            mandatory_context: fx.mandatory_context.into(),
+                            task_input_utf8: format!("task-input-p2unres-{}", target.target_id),
+                            max_cost_micros: 50,
+                            lease_seconds: 3_600,
+                            client_code_digest: fx.host.code_digest.clone(),
+                            client_workspace: fx.host.host_workspace.clone(),
+                        },
+                    )
+                    .await;
+                    let prep: PrepareExecutionResponse =
+                        serde_json::from_value(pr.unwrap()).unwrap();
+                    let body = http_post_mock(&mock_url, r#"{"prompt":"ok"}"#).await;
+                    let (cr, _) = send_owned_cmd(
+                        fx.owner(),
+                        fx.host_peer.clone(),
+                        fx.host_secret,
+                        FormalOperatorCommand::CommitExecution {
+                            ticket_id: ticket2.id.clone(),
+                            target_id: target.target_id.clone(),
+                            side,
+                            dispatch_id: prep.dispatch_id,
+                            latency_micros: 200,
+                            client_code_digest: fx.host.code_digest.clone(),
+                            client_workspace: fx.host.host_workspace.clone(),
+                            outcome: CommitExecutionOutcome::Response {
+                                response_utf8: body,
+                            },
+                        },
+                    )
+                    .await;
+                    let com: CommitExecutionResponse = serde_json::from_value(cr.unwrap()).unwrap();
+                    rcpts.push(com.receipt_id.unwrap());
+                }
+                let (cg, _) = send_owned_cmd(
+                    fx.owner(),
+                    fx.grader_peer.clone(),
+                    fx.grader_secret,
+                    FormalOperatorCommand::CommitGrade {
+                        ticket_id: ticket2.id.clone(),
+                        target_id: target.target_id.clone(),
+                        candidate_execution_receipt_id: rcpts[0].clone(),
+                        baseline_execution_receipt_id: rcpts[1].clone(),
+                        client_code_digest: fx.host.grader_code_digest.clone(),
+                        client_workspace: fx.host.grader_workspace.clone(),
+                    },
+                )
+                .await;
+                cg.unwrap();
+            }
+            // Add one open reserved call on ctrl2.billing_scope so SealBudget hits root_unresolved.
+            {
+                let mut s = fx.owner().store.session().await.unwrap();
+                let now_s = s.now().unwrap();
+                let witness = StagePlanAttribution::E05Ticket(E05TicketWitness {
+                    ticket_kind: crate::streaming_evaluator::TICKET_KIND.into(),
+                    ticket_id: ticket2.id.clone(),
+                    ticket_storage_id: crate::streaming_evaluator::storage_id(
+                        crate::streaming_evaluator::TICKET_KIND,
+                        &ticket2.id,
+                    )
+                    .unwrap(),
+                    ticket_digest: stored_formal_ticket_digest(&mut s, &fx.host_ctx, &ticket2.id)
+                        .await
+                        .unwrap(),
+                });
+                let resv = BudgetCallReservation {
+                    billing_scope: ctrl2.billing_scope.clone(),
+                    call_id: "open-unresolved-call-p2".into(),
+                    dispatch_group_id: "other-group-p2".into(),
+                    stage: BudgetStage::TaskExecution,
+                    actual_input_digest: hash(b"open-call-input"),
+                    request_artifact: None,
+                    max_cost_micros: 10,
+                    lease_token: hash(b"open-call-lease"),
+                    lease_until: now_s + 3_600,
+                    now: now_s,
+                };
+                s.reserve_budget_call_with_stage_plan_typed(
+                    &fx.host_ctx,
+                    &resv,
+                    std::slice::from_ref(&fx.src_1_id),
+                    &witness,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.admin_peer.clone(),
+                fx.admin_secret,
+                FormalOperatorCommand::SealBudget {
+                    ticket_id: ticket2.id.clone(),
+                    reason: "must-refuse-unresolved".into(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "root_unresolved");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        mock_task.abort();
+        fx.owner().store.close().await;
+        println!("{DONE}");
+    }
+
+    /// `plan2:H2-12` (3): authority restart between `PrepareExecution` and
+    /// `CommitExecution`, idempotent `PrepareExecution` replay with zero extra
+    /// loopback HTTP calls, same-key different-payload conflict, `rsia serve`
+    /// restart scan preserving live-lease formal calls, lease-expired commit
+    /// settling without receipt or retry, scanned expired call returning
+    /// `call_uncertain` and reconciling to zero open calls, and NULL-format
+    /// `task_execution` call still scanned and marked `uncertain`.
+    #[tokio::test]
+    async fn h2_12_part3_restart_replay_idempotency_lease_scan_and_null_format() {
+        const CHILD: &str = "RSIA_H212_P3_CHILD";
+        const SERVING_KEY: &str = "RSIA_H212_P3_SERVING_KEY";
+        const SERVING_SECRET: &str = "h212-p3-serving-secret-32-bytes01!";
+        const DONE: &str = "H212_PART3_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::h2_12_e2e_part1_tests::h2_12_part3_restart_replay_idempotency_lease_scan_and_null_format",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let pid = "default:reference-host:http";
+        let mut fx =
+            build_h2_12_bootstrapped_fixture(&cwd, "p3", pid, SERVING_KEY, SERVING_SECRET, "p3")
+                .await;
+        let (_cid, _bundle, _ctrl, ticket) =
+            stage_and_issue_ticket(&fx, "p3", "USD", "pricing-v1").await;
+        let t0 = &ticket.targets[0];
+        let t1 = &ticket.targets[1];
+
+        let answer_cell = Arc::new(std::sync::Mutex::new(r#"{"answer":"ok"}"#.to_owned()));
+        let (mock_url, mock_count, mock_task) =
+            spawn_loopback_mock_model_server(Arc::clone(&answer_cell)).await;
+
+        // (3a) PrepareExecution -> drop/restart OwnedPrincipalAuthority -> CommitExecution with same dispatch_id gets receipt!
+        let (pr0, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::PrepareExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: t0.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                mandatory_context: fx.mandatory_context.into(),
+                task_input_utf8: format!("task-input-p3-{}", t0.target_id),
+                max_cost_micros: 50,
+                lease_seconds: 3_600,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let prep0: PrepareExecutionResponse = serde_json::from_value(pr0.unwrap()).unwrap();
+        assert!(prep0.new_dispatch);
+        let resp0 = http_post_mock(&mock_url, r#"{"prompt":"t0c"}"#).await;
+        assert_eq!(mock_count.load(Ordering::SeqCst), 1);
+
+        // Simulate killing and restarting the serving authority process (close store, release lock, reopen).
+        fx.stop_authority().await;
+        fx.start_authority().await;
+        let (cr0, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::CommitExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: t0.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                dispatch_id: prep0.dispatch_id.clone(),
+                latency_micros: 350,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+                outcome: CommitExecutionOutcome::Response {
+                    response_utf8: resp0.clone(),
+                },
+            },
+        )
+        .await;
+        let com0: CommitExecutionResponse = serde_json::from_value(cr0.unwrap()).unwrap();
+        assert!(com0.receipt_id.is_some());
+        assert_eq!(com0.response_usable, Some(true));
+
+        // (3b) Replay identical PrepareExecution -> new_dispatch=false, 0 extra HTTP requests, 0 DB writes!
+        {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (pr_rep, _) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::PrepareExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: t0.target_id.clone(),
+                    side: ExecutionSide::Candidate,
+                    mandatory_context: fx.mandatory_context.into(),
+                    task_input_utf8: format!("task-input-p3-{}", t0.target_id),
+                    max_cost_micros: 50,
+                    lease_seconds: 3_600,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            )
+            .await;
+            let rep: PrepareExecutionResponse = serde_json::from_value(pr_rep.unwrap()).unwrap();
+            assert!(!rep.new_dispatch);
+            assert_eq!(rep.dispatch_id, prep0.dispatch_id);
+            assert_eq!(mock_count.load(Ordering::SeqCst), 1);
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // (3c) Same idempotency key with different payload -> formal_idempotency_conflict (0 writes) on BOTH PrepareExecution & CommitExecution!
+        {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::PrepareExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: t0.target_id.clone(),
+                    side: ExecutionSide::Candidate,
+                    mandatory_context: fx.mandatory_context.into(),
+                    task_input_utf8: format!("task-input-p3-{}", t0.target_id),
+                    max_cost_micros: 77,
+                    lease_seconds: 3_600,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_bare_coded(&raw, "formal_idempotency_conflict");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+
+            let (r2, raw2) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::CommitExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: t0.target_id.clone(),
+                    side: ExecutionSide::Candidate,
+                    dispatch_id: prep0.dispatch_id.clone(),
+                    latency_micros: 350,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                    outcome: CommitExecutionOutcome::Response {
+                        response_utf8: json!({
+                            "id": "chatcmpl-different",
+                            "model": "model-v3",
+                            "choices": [{"message": {"role": "assistant", "content": r#"{"answer":"other"}"#}}],
+                            "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+                        })
+                        .to_string(),
+                    },
+                },
+            )
+            .await;
+            assert!(r2.is_err());
+            assert_bare_coded(&raw2, "formal_idempotency_conflict");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // (3d) Start/stop `rsia serve` startup recovery scan between PrepareExecution and CommitExecution within lease -> receipt succeeds!
+        let (pr1, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::PrepareExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: t0.target_id.clone(),
+                side: ExecutionSide::Baseline,
+                mandatory_context: fx.mandatory_context.into(),
+                task_input_utf8: format!("task-input-p3-{}", t0.target_id),
+                max_cost_micros: 50,
+                lease_seconds: 3_600,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let prep1: PrepareExecutionResponse = serde_json::from_value(pr1.unwrap()).unwrap();
+        let resp1 = http_post_mock(&mock_url, r#"{"prompt":"t0b"}"#).await;
+        assert_eq!(mock_count.load(Ordering::SeqCst), 2);
+        {
+            let now_live = {
+                let s = fx.owner().store.session().await.unwrap();
+                s.now().unwrap()
+            };
+            fx.stop_authority().await;
+            // Simulated `rsia serve` startup opens DB, runs recover_interrupted_dispatches(now_live), closes.
+            let serve_store = Store::open(&fx.db_path).await.unwrap();
+            let recovered = serve_store
+                .recover_interrupted_dispatches(now_live)
+                .await
+                .unwrap();
+            assert!(
+                recovered.is_empty(),
+                "live-lease formal task_execution must NOT be marked uncertain by serve restart: {recovered:?}"
+            );
+            serve_store.close().await;
+            fx.start_authority().await;
+        }
+        let (cr1, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::CommitExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: t0.target_id.clone(),
+                side: ExecutionSide::Baseline,
+                dispatch_id: prep1.dispatch_id.clone(),
+                latency_micros: 360,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+                outcome: CommitExecutionOutcome::Response {
+                    response_utf8: resp1,
+                },
+            },
+        )
+        .await;
+        let com1: CommitExecutionResponse = serde_json::from_value(cr1.unwrap()).unwrap();
+        assert!(com1.receipt_id.is_some());
+        assert_eq!(com1.response_usable, Some(true));
+
+        // (3e) CommitExecution after lease expiry (before scan) -> fee settled, no receipt, 0 extra model requests!
+        let (pr2, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::PrepareExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: t1.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                mandatory_context: fx.mandatory_context.into(),
+                task_input_utf8: format!("task-input-p3-{}", t1.target_id),
+                max_cost_micros: 50,
+                lease_seconds: 3_600,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let prep2: PrepareExecutionResponse = serde_json::from_value(pr2.unwrap()).unwrap();
+        let resp2 = http_post_mock(&mock_url, r#"{"prompt":"t1c"}"#).await;
+        assert_eq!(mock_count.load(Ordering::SeqCst), 3);
+        let expired_now = {
+            let s = fx.owner().store.session().await.unwrap();
+            s.now().unwrap() + 7_200
+        };
+        let expired_outcome = {
+            let cmd = FormalOperatorCommand::CommitExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: t1.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                dispatch_id: prep2.dispatch_id.clone(),
+                latency_micros: 370,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+                outcome: CommitExecutionOutcome::Response {
+                    response_utf8: resp2,
+                },
+            };
+            let cap = OperatorCredential {
+                role: Role::Host,
+                namespace: "n".into(),
+                actor: fx.set.host.actor.clone(),
+                operation: "commit_execution".into(),
+                request_digest: cmd.authentication_digest().unwrap(),
+                host_digest: fingerprint(&fx.loaded).unwrap(),
+                principals: fx.set.clone(),
+                peer: fx.host_peer.clone(),
+                authority: fx.owner().service.observed.clone(),
+                client_self_report: cmd.client_self_report(),
+            };
+            OPERATOR_CREDENTIAL
+                .scope(
+                    cap,
+                    fx.owner().service.execute_commit_execution_at(
+                        &fx.owner().store,
+                        &fx.host_ctx,
+                        CommitExecutionInput {
+                            ticket_id: ticket.id.clone(),
+                            target_id: t1.target_id.clone(),
+                            side: ExecutionSide::Candidate,
+                            dispatch_id: prep2.dispatch_id.clone(),
+                            latency_micros: 370,
+                            client_code_digest: fx.host.code_digest.clone(),
+                            client_workspace: fx.host.host_workspace.clone(),
+                            outcome: CommitExecutionOutcome::Response {
+                                response_utf8: json!({
+                                    "id": "chatcmpl-expired-p3",
+                                    "model": "model-v3",
+                                    "choices": [{"message": {"role": "assistant", "content": r#"{"answer":"ok"}"#}}],
+                                    "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+                                })
+                                .to_string(),
+                            },
+                        },
+                        expired_now,
+                    ),
+                )
+                .await
+        };
+        let OperatorOutcome::Complete(val2) = expired_outcome else {
+            panic!("expected Complete settled-unusable response, got {expired_outcome:?}");
+        };
+        let com2: CommitExecutionResponse = serde_json::from_value(val2).unwrap();
+        assert_eq!(com2.call_state, CommitExecutionCallState::Finalized);
+        assert_eq!(com2.response_usable, Some(false));
+        assert_eq!(
+            com2.block_reason,
+            Some(CommitExecutionBlockReason::LeaseExpired)
+        );
+        assert!(com2.receipt_id.is_none());
+        assert!(com2.capture_id.is_none());
+        assert_eq!(mock_count.load(Ordering::SeqCst), 3);
+
+        // (3f) Lease expired + serve startup scan -> CommitExecution returns call_uncertain;
+        //      after Admin reconciles, that root has 0 unresolved calls!
+        let (_cid2, _b2, ctrl2, ticket2) =
+            stage_and_issue_ticket(&fx, "p3scan", "USD", "pricing-v1").await;
+        let scan_t = &ticket2.targets[0];
+        let (pr3, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::PrepareExecution {
+                ticket_id: ticket2.id.clone(),
+                target_id: scan_t.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                mandatory_context: fx.mandatory_context.into(),
+                task_input_utf8: format!("task-input-p3scan-{}", scan_t.target_id),
+                max_cost_micros: 50,
+                lease_seconds: 3_600,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let prep3: PrepareExecutionResponse = serde_json::from_value(pr3.unwrap()).unwrap();
+        let resp3 = http_post_mock(&mock_url, r#"{"prompt":"scan"}"#).await;
+        let scan_now = {
+            let s = fx.owner().store.session().await.unwrap();
+            s.now().unwrap() + 7_200
+        };
+        let recovered = fx
+            .owner()
+            .store
+            .recover_interrupted_dispatches(scan_now)
+            .await
+            .unwrap();
+        assert!(
+            recovered
+                .iter()
+                .any(|k| k.billing_scope == ctrl2.billing_scope && k.call_id == prep3.call_id),
+            "expired formal call must be scanned to uncertain: {recovered:?}"
+        );
+        {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (r, raw) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::CommitExecution {
+                    ticket_id: ticket2.id.clone(),
+                    target_id: scan_t.target_id.clone(),
+                    side: ExecutionSide::Candidate,
+                    dispatch_id: prep3.dispatch_id.clone(),
+                    latency_micros: 380,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                    outcome: CommitExecutionOutcome::Response {
+                        response_utf8: resp3,
+                    },
+                },
+            )
+            .await;
+            assert!(r.is_err());
+            assert_state_conflict_coded(&raw, "call_uncertain");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+        {
+            let mut s = fx.owner().store.session().await.unwrap();
+            s.reconcile_budget_call_cost(
+                &fx.admin_ctx,
+                &ctrl2.billing_scope,
+                &prep3.call_id,
+                &UsageCharge {
+                    amount_micros: 12,
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    provider_request_id: "bill-req-p3-scan".into(),
+                    usage_record_id: "bill-usage-p3-scan".into(),
+                    output_digest: None,
+                },
+                scan_now,
+            )
+            .await
+            .unwrap();
+            let open_page = s
+                .list_open_budget_calls(&fx.admin_ctx, &ctrl2.billing_scope, 50, None)
+                .await
+                .unwrap();
+            assert!(
+                open_page.entries.is_empty(),
+                "reconciled root must have zero unresolved calls: {open_page:?}"
+            );
+            s.commit().await.unwrap();
+        }
+
+        // (3g) task_execution call with NULL request_artifact_schema within live lease -> STILL scanned to Uncertain!
+        {
+            let null_scope = "scope-h212-p3-nullfmt";
+            let now_s = {
+                let s = fx.owner().store.session().await.unwrap();
+                s.now().unwrap()
+            };
+            fx.owner()
+                .store
+                .authorize_root_budget(
+                    &fx.admin_ctx,
+                    &RootBudgetAuthorization {
+                        root_budget_id: "root-budget-h212-nullfmt".into(),
+                        billing_scope: null_scope.into(),
+                        allowed_namespaces: vec!["n".into()],
+                        currency: "USD".into(),
+                        pricing_version: "pricing-v1".into(),
+                        payment_subject: "payer".into(),
+                        authorization_receipt_digest: hash(b"auth-nullfmt"),
+                        per_call_cap_micros: 100,
+                        total_limit_micros: 1_000,
+                        created_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            let null_call_id = "null-fmt-task-exec-call";
+            let lease_tok = hash(b"null-fmt-lease");
+            let input_d = hash(b"null-fmt-input");
+            fx.owner()
+                .store
+                .reserve_budget_call(
+                    &fx.host_ctx,
+                    &BudgetCallReservation {
+                        billing_scope: null_scope.into(),
+                        call_id: null_call_id.into(),
+                        dispatch_group_id: "group-nullfmt".into(),
+                        stage: BudgetStage::TaskExecution,
+                        actual_input_digest: input_d.clone(),
+                        request_artifact: None,
+                        max_cost_micros: 20,
+                        lease_token: lease_tok.clone(),
+                        lease_until: now_s + 3_600,
+                        now: now_s,
+                    },
+                )
+                .await
+                .unwrap();
+            fx.owner()
+                .store
+                .begin_budget_dispatch(
+                    &fx.host_ctx,
+                    &BudgetCallFence {
+                        billing_scope: null_scope.into(),
+                        call_id: null_call_id.into(),
+                        actual_input_digest: input_d,
+                        lease_token: lease_tok,
+                        lease_epoch: 1,
+                        now: now_s,
+                    },
+                )
+                .await
+                .unwrap();
+            let recovered_null = fx
+                .owner()
+                .store
+                .recover_interrupted_dispatches(now_s)
+                .await
+                .unwrap();
+            assert!(
+                recovered_null
+                    .iter()
+                    .any(|k| k.billing_scope == null_scope && k.call_id == null_call_id),
+                "task_execution call with NULL request_artifact_schema must be scanned even within live lease: {recovered_null:?}"
+            );
+            let call = fx
+                .owner()
+                .store
+                .budget_call(&fx.admin_ctx, null_scope, null_call_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(call.state, BudgetCallState::Uncertain);
+            assert!(call.execution_closed);
+        }
+
+        mock_task.abort();
+        fx.owner().store.close().await;
+        println!("{DONE}");
+    }
+}
