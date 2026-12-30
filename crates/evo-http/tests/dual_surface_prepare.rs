@@ -621,3 +621,215 @@ async fn mt20_refuses_bad_capability_level_caps_uncertified_prefix_missing_entry
 
     store.close().await;
 }
+
+#[tokio::test]
+async fn startup_prepare_config_build_fails_on_storage_error_without_gateway_fallback() {
+    let ns = "dual-surf-storage-err-ns";
+    let dir = private_tempdir();
+    let db_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("storage-err.sqlite3");
+    write_0600(&db_path, b"");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = Context::new(ns, "service-admin", Role::Admin).unwrap();
+    register_surface(
+        &admin,
+        &store,
+        HTTP_GATEWAY_SURFACE_ID,
+        HTTP_GATEWAY_HOST_ID,
+        "1.0.0",
+    )
+    .await;
+    register_surface(
+        &admin,
+        &store,
+        MCP_GATEWAY_SURFACE_ID,
+        MCP_GATEWAY_HOST_ID,
+        "1.0.0",
+    )
+    .await;
+    register_surface(&admin, &store, "hc-a-base", "hc-a", "1.0.0").await;
+    let child_original = json!({
+        "schema_version": "rsia.host_reviewed_declarations.v1",
+        "host": "hc-a",
+        "host_version": "2.0.0",
+        "declarations": [{
+            "name": "model",
+            "value_type": "string",
+            "enum_values": [],
+            "default": {"kind": "value", "value": "disabled"}
+        }]
+    });
+    let child_source = ReviewedHostSourceEnvelopeV1 {
+        schema_version: "rsia.host_source_envelope.v1".into(),
+        source_kind: "reviewed_fixture".into(),
+        source_schema: "rsia.host_reviewed_declarations.v1".into(),
+        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+        original_utf8: serde_json::to_string(&child_original).unwrap(),
+    };
+    evo_engine::hosts::register_reviewed_host_surface_json(
+        &admin,
+        &store,
+        "hc-a-child",
+        &serde_json::to_string(&child_source).unwrap(),
+        HostSurfaceRegistrationV2 {
+            adapter_version: "1.0.0".into(),
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "model".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "ToolOnly chained startup fixture".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+            retired: vec![],
+        },
+        Some("hc-a-base".to_string()),
+    )
+    .await
+    .unwrap();
+    store.close().await;
+
+    // Inject a storage decode error (non-UTF-8 BLOB in audit.previous_hash) so
+    // host_surface_register_first_seqs and object_rows_page succeed, then
+    // validate_host_surface_v2_live_in_session hits Error::Internal inside walk_audit_in_tx.
+    let status = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE audit SET previous_hash = X'ff' WHERE namespace = ?\", (sys.argv[2],)); c.commit(); c.close()",
+        ])
+        .arg(&db_path)
+        .arg(ns)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let reopened = Store::open(&db_path).await.unwrap();
+    let auth = build_four_agent_auth(dir.path(), ns);
+    let pairs = auth.agent_host_ingress_pairs();
+    let err = match PrepareConfigTable::build_from_store(&admin, &reopened, "default", &pairs).await
+    {
+        Ok(_) => panic!("startup build must fail on storage error instead of falling back"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, evo_core::Error::Internal),
+        "startup build must propagate storage Error::Internal instead of falling back to gateway, got: {err:?}"
+    );
+    reopened.close().await;
+}
+
+#[tokio::test]
+async fn cached_replay_rechecks_run_ownership_on_prepare_and_propose() {
+    let ns = "dual-surf-replay-owner-ns";
+    let dir = private_tempdir();
+    let db_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("replay-owner.sqlite3");
+    write_0600(&db_path, b"");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = Context::new(ns, "service-admin", Role::Admin).unwrap();
+    let host = Context::new(ns, GATEWAY_HOST_ACTOR, Role::Host).unwrap();
+    register_surface(
+        &admin,
+        &store,
+        HTTP_GATEWAY_SURFACE_ID,
+        HTTP_GATEWAY_HOST_ID,
+        "1.0.0",
+    )
+    .await;
+    let config = build_host_prepare_config_for_ingress(
+        "default",
+        "hc-a",
+        "http",
+        &SelectedHostSurface::UnregisteredGateway,
+        typed_route_tool_source().unwrap(),
+    )
+    .unwrap();
+    let service = HostService::new(store.clone(), host.clone()).unwrap();
+    let agent_a = Context::new(ns, "agent-a", Role::Agent).unwrap();
+
+    // 1. Seed a prepare + propose cached replay for agent-a.
+    let prep_req = evo_core::Prepare {
+        request_key: "replay-owner-prep-1".into(),
+        goal: "verify cached replay ownership check".into(),
+        capabilities: vec!["fs_read".to_string()],
+    };
+    let prepared = service
+        .prepare_complete(&agent_a, prep_req.clone(), &config)
+        .await
+        .unwrap();
+    let prop_req = evo_core::Proposal {
+        request_key: "replay-owner-prop-1".into(),
+        run_id: prepared.run.id.clone(),
+        kind: evo_core::ArtifactKind::Skill,
+        parent_snapshot: prepared.run.snapshot_id.clone(),
+        hypothesis: "recheck cached run owner".into(),
+        applicability: "replay defense in depth".into(),
+        counterexample: "cross-actor run mismatch".into(),
+        content: "cached replay ownership check content".into(),
+        required_capabilities: vec!["fs_read".to_string()],
+        dependencies: vec![],
+        evidence_refs: vec![],
+    };
+    let _candidate = service.propose(&agent_a, prop_req.clone()).await.unwrap();
+    store.close().await;
+
+    // 2. Reassign the persisted Run owner (and cached Prepared response's run.owner so
+    // fingerprint(&run) == fingerprint(&existing.run) still holds) to "agent-b".
+    // Only the defense-in-depth caller.owns(&run.owner)? checks on the cached prepare
+    // and cached propose paths can reject these replays with Error::NotFound.
+    let status = std::process::Command::new("python3")
+        .args([
+            "-c",
+            r#"import json, sqlite3, sys
+db, run_id = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(db)
+(body,) = c.execute("SELECT body FROM objects WHERE id = ?", (run_id,)).fetchone()
+obj = json.loads(body)
+obj["owner"] = "agent-b"
+c.execute("UPDATE objects SET body = ?, owner = 'agent-b' WHERE id = ?", (json.dumps(obj), run_id))
+for rowid, resp in c.execute("SELECT rowid, response FROM idempotency WHERE operation = 'service.prepare'").fetchall():
+    val = json.loads(resp)
+    if val.get("run", {}).get("id") == run_id:
+        val["run"]["owner"] = "agent-b"
+        c.execute("UPDATE idempotency SET response = ? WHERE rowid = ?", (json.dumps(val), rowid))
+c.commit()
+c.close()
+"#,
+        ])
+        .arg(&db_path)
+        .arg(&prepared.run.id)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let reopened = Store::open(&db_path).await.unwrap();
+    let reopened_service = HostService::new(reopened.clone(), host).unwrap();
+
+    let prep_err = reopened_service
+        .prepare_complete(&agent_a, prep_req, &config)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(prep_err, evo_core::Error::NotFound),
+        "cached prepare replay must reject foreign run owner with NotFound, got: {prep_err:?}"
+    );
+
+    let prop_err = reopened_service
+        .propose(&agent_a, prop_req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(prop_err, evo_core::Error::NotFound),
+        "cached propose replay must reject foreign run owner with NotFound, got: {prop_err:?}"
+    );
+
+    reopened.close().await;
+}
