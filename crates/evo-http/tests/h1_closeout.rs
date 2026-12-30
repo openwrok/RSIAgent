@@ -1001,14 +1001,13 @@ async fn h1_05_revocation_sentinel_zero_leak_across_all_ten_wired_views() {
                             "{phase} {op}: {resp}"
                         );
                     } else {
-                        // Post-cleanup live projection sync moves `view_candidate_index.state`
-                        // to `'revoked'`, so `view.candidates.pending` excludes it cleanly.
                         assert!(
-                            !items.iter().any(|item| {
-                                item.get("candidate_id") == Some(&json!("cand-h1-rev"))
-                                    || item.get("id") == Some(&json!("cand-h1-rev"))
+                            !items.iter().any(|it| {
+                                it.get("id").and_then(Value::as_str) == Some("cand-h1-rev")
+                                    || it.get("candidate_id").and_then(Value::as_str)
+                                        == Some("cand-h1-rev")
                             }),
-                            "{phase} {op}: {resp}"
+                            "{phase} {op} must omit revoked candidate once cleanup updates projection: {resp}"
                         );
                     }
                 }

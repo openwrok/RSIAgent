@@ -1333,3 +1333,435 @@ async fn revoked_run_zero_leak_and_summary_injection_guard() {
 
     store.close().await;
 }
+
+#[tokio::test]
+async fn cross_namespace_isolation_for_shared_billing_scope_and_all_findings_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("findings-cross-ns.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin_a = admin_ctx();
+    let other_ns = "findings-other-ns";
+    let admin_b = Context::new(other_ns, "admin-b", Role::Admin).unwrap();
+    let dispatcher =
+        ManagementDispatcher::new(store.clone(), vec![admin_a.clone(), admin_b.clone()]).unwrap();
+    let now_s = store.now().unwrap();
+    let now_ms = now_s * 1000;
+
+    // Authorize ONE billing_scope shared by both NS and other_ns (`plan2:H3-03`).
+    store
+        .authorize_root_budget(
+            &admin_a,
+            &RootBudgetAuthorization {
+                billing_scope: "scope-shared".into(),
+                root_budget_id: "rb-shared".into(),
+                currency: "USD".into(),
+                pricing_version: "p-v1".into(),
+                payment_subject: "payer".into(),
+                authorization_receipt_digest: d("scope-shared"),
+                per_call_cap_micros: 100_000,
+                total_limit_micros: 1_000_000,
+                allowed_namespaces: vec![NS.into(), other_ns.into()],
+                created_at: now_s - 500,
+            },
+        )
+        .await
+        .unwrap();
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path))
+        .await
+        .unwrap();
+
+    // Seed dispatch groups and uncertain calls >= 24h in BOTH namespaces under scope-shared.
+    // Insert 65 old uncertain calls in other_ns BEFORE NS's single call so that filtering
+    // namespace AFTER LIMIT 64 would crowd out NS's call as well as leak other_ns's calls.
+    sqlx::query(
+        "INSERT INTO root_budget_dispatch_groups (billing_scope, dispatch_group_id, owner_namespace, created_at)
+         VALUES ('scope-shared', 'grp-other', ?1, ?2), ('scope-shared', 'grp-ns', ?3, ?2)",
+    )
+    .bind(other_ns)
+    .bind(now_s - 2 * DAY_S)
+    .bind(NS)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for i in 0..65i64 {
+        let cid = format!("call-other-{i:02}");
+        sqlx::query(
+            "INSERT INTO root_budget_calls
+             (billing_scope, call_id, dispatch_group_id, namespace, stage, actual_input_digest,
+              reserved_micros, state, lease_token, lease_epoch, lease_until,
+              dispatch_id, execution_closed, execution_closed_at, execution_close_reason,
+              created_at, dispatched_at)
+             VALUES ('scope-shared', ?1, 'grp-other', ?2, 'reflection', ?3,
+                     1000, 'uncertain', 'tok', 1, 0, ?4, 1, ?5, 'done', ?5, ?5)",
+        )
+        .bind(&cid)
+        .bind(other_ns)
+        .bind(d(&cid))
+        .bind(format!("disp-{cid}"))
+        .bind(now_s - DAY_S - 120 - i)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO root_budget_calls
+         (billing_scope, call_id, dispatch_group_id, namespace, stage, actual_input_digest,
+          reserved_micros, state, lease_token, lease_epoch, lease_until,
+          dispatch_id, execution_closed, execution_closed_at, execution_close_reason,
+          created_at, dispatched_at)
+         VALUES ('scope-shared', 'call-ns-only', 'grp-ns', ?1, 'reflection', ?2,
+                 1000, 'uncertain', 'tok', 1, 0, 'disp-ns-only', 1, ?3, 'done', ?3, ?3)",
+    )
+    .bind(NS)
+    .bind(d("call-ns-only"))
+    .bind(now_s - DAY_S - 60)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed stale pending candidate, open revoke_cleanup_job ONLY in other_ns.
+    sqlx::query(
+        "INSERT INTO view_candidate_index
+         (namespace, seq, candidate_id, parent_digest, bundle_digest, edit_manifest_digest,
+          report_id, report_digest, profile_id, proposer_actor, state, created_at_ms)
+         VALUES (?1, 1, 'cand-other-stale', ?2, ?3, ?4, NULL, NULL, 'prof-o', 'w-o', 'pending', ?5)",
+    )
+    .bind(other_ns)
+    .bind(d("p-o"))
+    .bind(d("b-o"))
+    .bind(d("e-o"))
+    .bind(now_ms - WEEK_MS - 60_000)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO revoke_cleanup_jobs
+         (namespace, job_id, source_kind, source_id, watermark_seq, watermark_digest,
+          state, processed_nodes, created_at, updated_at)
+         VALUES (?1, 'rcj-other-open', 'run', 'run-other-1', 1, ?2, 'pending', 0, ?3, ?3)",
+    )
+    .bind(other_ns)
+    .bind(d("rcj-other-open"))
+    .bind(now_s - DAY_S - 600)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Seed blocked management job and rolled_back release ONLY in other_ns; seed fresh backup in both.
+    let mut session = store.session().await.unwrap();
+    let other_blocked = make_job(
+        "job-other-blocked",
+        "seed.install",
+        ManagementJobState::Blocked,
+        now_s - 60,
+        Some(now_s - 50),
+    );
+    session
+        .put(
+            &admin_b,
+            "job",
+            &other_blocked.id,
+            "admin-b",
+            &other_blocked,
+        )
+        .await
+        .unwrap();
+    let other_rb = make_release(
+        "rel-other-rb",
+        "prof-other",
+        9,
+        PersistentReleaseState::RolledBack,
+    );
+    session
+        .put(&admin_b, "release", &other_rb.id, "admin-b", &other_rb)
+        .await
+        .unwrap();
+    for (ctx_ref, jid) in [(&admin_a, "bkp-fresh-a"), (&admin_b, "bkp-fresh-b")] {
+        let bkp = make_job(
+            jid,
+            "backup.create",
+            ManagementJobState::Succeeded,
+            now_s - 30,
+            Some(now_s - 20),
+        );
+        session
+            .put(ctx_ref, "job", &bkp.id, ctx_ref.actor(), &bkp)
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+
+    // NS must ONLY see its own call-ns-only, and ZERO findings from other_ns.
+    let resp_a = run_findings(&dispatcher, json!({"page_size": 50}))
+        .await
+        .unwrap();
+    assert_response_schema(&resp_a);
+    let items_a = resp_a["items"].as_array().unwrap();
+    assert_eq!(items_a.len(), 1, "NS must only see its own call: {resp_a}");
+    assert_eq!(items_a[0]["kind"], "budget_unreconciled");
+    assert_eq!(items_a[0]["subject_id"], "scope-shared");
+    assert_eq!(items_a[0]["occurrence"], "call-ns-only");
+
+    // other_ns must see its own findings across all 5 queries, and NEVER call-ns-only.
+    let vctx_b = ViewContext::new(other_ns).unwrap();
+    let req_b = json!({"page_size": 50});
+    let raw_b = serde_json::to_vec(&req_b).unwrap();
+    let resp_b = dispatcher
+        .execute_view(&vctx_b, "view.findings.list", &req_b, raw_b.len())
+        .await
+        .unwrap();
+    assert_response_schema(&resp_b);
+    let items_b = resp_b["items"].as_array().unwrap();
+    assert!(
+        items_b.iter().all(|it| it["occurrence"] != "call-ns-only"),
+        "other_ns must never see NS call: {resp_b}"
+    );
+    assert!(items_b.iter().any(|it| {
+        it["kind"] == "budget_unreconciled"
+            && it["occurrence"]
+                .as_str()
+                .unwrap()
+                .starts_with("call-other-")
+    }));
+    assert!(items_b.iter().any(
+        |it| it["kind"] == "candidate_pending_stale" && it["occurrence"] == "cand-other-stale"
+    ));
+    assert!(
+        items_b.iter().any(
+            |it| it["kind"] == "revoke_cleanup_pending" && it["occurrence"] == "rcj-other-open"
+        )
+    );
+    assert!(
+        items_b
+            .iter()
+            .any(|it| it["kind"] == "job_blocked" && it["occurrence"] == "job-other-blocked")
+    );
+    assert!(
+        items_b
+            .iter()
+            .any(|it| it["kind"] == "rollback_recorded" && it["occurrence"] == "rel-other-rb")
+    );
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn findings_mutation_guards_rollback_64_backup_20_failed_job_bank_shared_and_ack_validation()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("findings-mutation-guards.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = admin_ctx();
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    let now_s = store.now().unwrap();
+    let now_ms = now_s * 1000;
+
+    // 1. Rollback cap 64 vs 63: insert 64 rolled_back releases (epochs 1..=64) and ack
+    // the top 63 (epochs 2..=64). Epoch 1 (64th item) is the sole unacked item and MUST
+    // survive rollback_recorded.truncate(64) to be returned by include_acked=false.
+    let mut session = store.session().await.unwrap();
+    for ep in 1..=64u64 {
+        let rid = format!("rel-cap-{ep:02}");
+        let rel = make_release(&rid, "prof-cap", ep, PersistentReleaseState::RolledBack);
+        session
+            .put(&admin, "release", &rel.id, "admin-1", &rel)
+            .await
+            .unwrap();
+    }
+    // 2. Backup recent limit 20 vs 1: insert 1 fresh Succeeded backup followed by 19 newer
+    // Failed backups so the fresh Succeeded backup sits at rank #20 (boundary).
+    let bkp_fresh = make_job(
+        "j-bkp-fresh-at-20",
+        "backup.create",
+        ManagementJobState::Succeeded,
+        now_s - 600,
+        Some(now_s - 590),
+    );
+    session
+        .put(&admin, "job", &bkp_fresh.id, "admin-1", &bkp_fresh)
+        .await
+        .unwrap();
+    for i in 0..19i64 {
+        let jf = make_job(
+            &format!("j-bkp-fail19-{i:02}"),
+            "backup.create",
+            ManagementJobState::Failed,
+            now_s - 500 + i,
+            Some(now_s - 499 + i),
+        );
+        session
+            .put(&admin, "job", &jf.id, "admin-1", &jf)
+            .await
+            .unwrap();
+    }
+    // 3. Failed job must NOT be treated as job_blocked (only Blocked qualifies).
+    let failed_op = make_job(
+        "j-import-failed",
+        "import.register",
+        ManagementJobState::Failed,
+        now_s - 100,
+        Some(now_s - 90),
+    );
+    let blocked_op = make_job(
+        "j-seed-blocked-guard",
+        "seed.install",
+        ManagementJobState::Blocked,
+        now_s - 80,
+        Some(now_s - 70),
+    );
+    session
+        .put(&admin, "job", &failed_op.id, "admin-1", &failed_op)
+        .await
+        .unwrap();
+    session
+        .put(&admin, "job", &blocked_op.id, "admin-1", &blocked_op)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    for ep in 2..=64u64 {
+        let rid = format!("rel-cap-{ep:02}");
+        let k = finding_key(Kind::RollbackRecorded, "prof-cap", &rid).unwrap();
+        write_ack(&store, &k, "rollback_recorded", "admin-1", now_ms - 1_000).await;
+    }
+
+    // 4. Memory bank active_shared = active_count - session_active_count:
+    // bank-sub-below has active_count=2599, session=800 -> shared=1799 (< 1800 = 90% of 2000),
+    // whereas failing to subtract session would yield 2599 >= 1800 and falsely fire.
+    // bank-sub-at-90 has active_count=2600, session=800 -> shared=1800 (exact 90% -> fires).
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path))
+        .await
+        .unwrap();
+    for (bank_id, active_count) in [("bank-sub-below", 2_599i64), ("bank-sub-at-90", 2_600i64)] {
+        sqlx::query(
+            "INSERT INTO memory_banks
+             (bank_id, namespace, repo_id, bank_label, data_use, bank_epoch_id,
+              current_seq, record_count, active_count, session_active_count,
+              state, allow_host_scope_promotion, extraction_enabled, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'development', 'ep-1', 10, 2600, ?5, 800, 'active', 0, 0, 1000, 1000)",
+        )
+        .bind(bank_id)
+        .bind(NS)
+        .bind(format!("repo-{bank_id}"))
+        .bind(format!("lbl-{bank_id}"))
+        .bind(active_count)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+
+    // Verify rollback 64th item survived truncation.
+    let rb_unacked = run_findings(
+        &dispatcher,
+        json!({"kind": "rollback_recorded", "include_acked": false}),
+    )
+    .await
+    .unwrap();
+    assert_response_schema(&rb_unacked);
+    let rb_items = rb_unacked["items"].as_array().unwrap();
+    assert_eq!(
+        rb_items.len(),
+        1,
+        "64th rolled_back release must not be truncated before selection: {rb_unacked}"
+    );
+    assert_eq!(rb_items[0]["occurrence"], "rel-cap-01");
+
+    // Verify 19 newer failed backups still see fresh backup at rank #20 -> backup_stale is empty.
+    let bkp_at_19 = run_findings(&dispatcher, json!({"kind": "backup_stale"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        bkp_at_19["items"],
+        json!([]),
+        "fresh backup at rank #20 must keep backup_stale clear: {bkp_at_19}"
+    );
+
+    // Push a 20th newer failed backup -> rank #21 falls outside the 20-job window -> backup_stale fires.
+    let mut session = store.session().await.unwrap();
+    let jf20 = make_job(
+        "j-bkp-fail19-19",
+        "backup.create",
+        ManagementJobState::Failed,
+        now_s - 480,
+        Some(now_s - 479),
+    );
+    session
+        .put(&admin, "job", &jf20.id, "admin-1", &jf20)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let bkp_at_20 = run_findings(&dispatcher, json!({"kind": "backup_stale"}))
+        .await
+        .unwrap();
+    assert_eq!(bkp_at_20["items"].as_array().unwrap().len(), 1);
+
+    // Verify job_blocked lists ONLY Blocked (never Failed import.register or backup.create).
+    let jb = run_findings(&dispatcher, json!({"kind": "job_blocked"}))
+        .await
+        .unwrap();
+    let jb_items = jb["items"].as_array().unwrap();
+    assert_eq!(
+        jb_items.len(),
+        1,
+        "Failed jobs must not appear as job_blocked: {jb}"
+    );
+    assert_eq!(jb_items[0]["subject_id"], "seed.install");
+    assert_eq!(jb_items[0]["occurrence"], "j-seed-blocked-guard");
+
+    // Verify bank active_shared subtraction: bank-sub-at-90 fires, bank-sub-below does NOT.
+    let cap = run_findings(&dispatcher, json!({"kind": "capacity_near_limit"}))
+        .await
+        .unwrap();
+    let cap_subjects: BTreeSet<&str> = cap["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["subject_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cap_subjects,
+        BTreeSet::from(["active_records_shared:bank-sub-at-90"]),
+        "bank-sub-below (2599 - 800 = 1799 < 1800) must NOT fire: {cap}"
+    );
+
+    // 5. Ack validation: BOTH `record.kind != expected_kind` AND `!is_ackable_finding_kind`.
+    // 5a. Stored ack has a different (valid, ackable) kind -> must fail with finding_ack_invalid_shape.
+    let jb_key = finding_key(Kind::JobBlocked, "seed.install", "j-seed-blocked-guard").unwrap();
+    write_ack(&store, &jb_key, "backup_stale", "admin-1", now_ms - 500).await;
+    let err_wrong_kind = run_findings(&dispatcher, json!({"kind": "job_blocked"}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err_wrong_kind, Error::Conflict(code) if code == "finding_ack_invalid_shape"),
+        "ack with mismatched ackable kind must be rejected: {err_wrong_kind:?}"
+    );
+
+    // 5b. Stored ack has a non-ackable kind matching expected_kind -> must STILL fail with
+    // finding_ack_invalid_shape (proves is_ackable_finding_kind is independently enforced).
+    let ro = evo_storage::views::ReadOnlyStore::from_store(&store);
+    for non_ackable in ["dev_channel_active", "policy_unverified_benefit"] {
+        let non_ack_key = &d(non_ackable)[..32];
+        write_ack(&store, non_ack_key, non_ackable, "admin-1", now_ms - 500).await;
+        let mut rtx = ro.begin_read(NS).await.unwrap();
+        let err = rtx
+            .read_finding_ack(non_ack_key, non_ackable)
+            .await
+            .unwrap_err();
+        rtx.close().await.unwrap();
+        assert!(
+            matches!(&err, Error::Conflict(code) if code == "finding_ack_invalid_shape"),
+            "non-ackable kind {non_ackable} must fail even when kind == expected_kind: {err:?}"
+        );
+    }
+
+    store.close().await;
+}
