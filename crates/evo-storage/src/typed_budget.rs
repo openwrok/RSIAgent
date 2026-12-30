@@ -579,6 +579,7 @@ async fn insert_ref_in_tx(
     ctx: &Context,
     reference: &E16BudgetCallRef,
 ) -> Result<u64> {
+    crate::ensure_level0_revoke_watermark_for_write(&mut **tx, &reference.namespace).await?;
     let result =
         sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,'artifact',?,?,?)")
             .bind(&reference.namespace)

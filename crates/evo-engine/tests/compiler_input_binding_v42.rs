@@ -333,3 +333,88 @@ async fn typed_envelopes_refuse_positional_payloads_and_unknown_nested_versions(
     drop(session);
     store.close().await;
 }
+
+/// plan2:D-119: a fresh instance with no prior revocations compiles cleanly at
+/// revocation watermark 0 (backed by the automatic level-0 watermark row),
+/// whereas deleting that watermark row makes compiler input resolution fail
+/// even when `revoke_watermark == 0`.
+#[tokio::test]
+async fn fresh_instance_first_compile_succeeds_at_level_zero_and_missing_watermark_is_refused() {
+    use evo_storage::sqlx::Connection;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fresh-compile.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let worker = Context::new("n", "worker", Role::Worker).unwrap();
+
+    // Brand-new store has no watermark before the first write.
+    {
+        let mut session = store.session().await.unwrap();
+        assert_eq!(session.watermark(&worker).await.unwrap(), None);
+        session.commit().await.unwrap();
+    }
+
+    let f = fixture();
+    trusted_compiler_inputs::install(&store, &f).await.unwrap();
+
+    // First writes automatically established the level-0 watermark row.
+    {
+        let mut session = store.session().await.unwrap();
+        assert_eq!(
+            session.watermark(&worker).await.unwrap(),
+            Some((0, evo_storage::ZERO_WATERMARK_DIGEST.to_owned()))
+        );
+        let req = request(&f);
+        assert_eq!(req.revoke_watermark, 0);
+        let skill = SkillPatch {
+            content: PatchOp::Set {
+                value: "first compile on fresh instance".into(),
+            },
+            ..SkillPatch::default()
+        };
+        let compiled = evo_engine::compiler::compile_in_session(
+            &mut session,
+            &worker,
+            &req,
+            &skill,
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        let record_id = format!("formal-bundle-{}", compiled.digest);
+        let stored: evo_engine::compiler::AuthenticatedBundleRecord =
+            session.need(&worker, "artifact", &record_id).await.unwrap();
+        assert_eq!(stored.input.revoke_watermark, 0);
+        assert_eq!(
+            stored.binding.watermark,
+            Some((0, evo_storage::ZERO_WATERMARK_DIGEST.to_owned()))
+        );
+        session.commit().await.unwrap();
+    }
+
+    // Deleting the watermark row causes `resolve_compiler_inputs` to refuse
+    // even when `request.revoke_watermark == 0`.
+    let url = format!("sqlite://{}", db_path.display());
+    let mut raw = evo_storage::sqlx::SqliteConnection::connect(&url)
+        .await
+        .unwrap();
+    evo_storage::sqlx::query("DELETE FROM revoke_watermark WHERE namespace = 'n'")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+
+    {
+        let mut session = store.session().await.unwrap();
+        let req = request(&f);
+        let err = resolve_compiler_inputs(&mut session, &worker, &req)
+            .await
+            .err()
+            .expect("missing watermark must fail even at revoke_watermark == 0");
+        assert!(
+            matches!(err, evo_core::Error::Conflict(ref msg) if msg.contains("missing source revoke watermark")),
+            "{err:?}"
+        );
+    }
+    store.close().await;
+}

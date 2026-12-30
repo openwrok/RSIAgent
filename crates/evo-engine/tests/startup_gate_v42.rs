@@ -12,7 +12,8 @@
 use evo_core::{Context, Role, hash};
 use evo_engine::startup_gate::{
     RECEIPT_SCOPE, RESTORE_ADMISSION_FILE, RESTORE_ADMISSION_SCHEMA, RESTORE_RECEIPT_FILE,
-    RESTORE_RECEIPT_SCHEMA, RecoveryPosture, StartupGate, StartupGateError, deployment_config,
+    RESTORE_RECEIPT_SCHEMA, RESTORE_RECEIPT_V2_SCHEMA, RecoveryPosture, StartupGate,
+    StartupGateError, deployment_config,
 };
 use evo_storage::Store;
 use evo_storage::lifecycle::{
@@ -34,7 +35,8 @@ const RESTORE_SCRIPT: &str = concat!(
 );
 const ANCHOR_WITHOUT_RESTORE: &str = "startup_rejected: --trusted-revocations-db is only accepted for a restored data directory that has not been admitted";
 
-const ROOT_BUDGET_FACTS: &str = "INSERT INTO root_budgets(billing_scope,root_budget_id,authorizing_namespace,currency,pricing_version,payment_subject,authorization_receipt_digest,per_call_cap_micros,total_limit_micros,spent_micros,reserved_micros,created_at) VALUES('scope-a','root-a','n','USD','pv1','subject','0000000000000000000000000000000000000000000000000000000000000000',100,1000,10,0,1);
+const ROOT_BUDGET_FACTS: &str = "INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES('n',0,'0000000000000000000000000000000000000000000000000000000000000000');
+INSERT INTO root_budgets(billing_scope,root_budget_id,authorizing_namespace,currency,pricing_version,payment_subject,authorization_receipt_digest,per_call_cap_micros,total_limit_micros,spent_micros,reserved_micros,created_at) VALUES('scope-a','root-a','n','USD','pv1','subject','0000000000000000000000000000000000000000000000000000000000000000',100,1000,10,0,1);
 INSERT INTO root_budget_namespaces(billing_scope,namespace) VALUES('scope-a','n');
 INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','reservation','res-1','admin','{\"id\":\"res-1\",\"state\":\"reserved\"}');
 INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact','ledger-1','admin','{\"schema_version\":\"rsia.typed_artifact_envelope.v1\",\"id\":\"ledger-1\",\"record_kind\":\"exposure_ledger_v1\",\"payload\":{\"spent\":1}}')";
@@ -993,14 +995,14 @@ async fn malformed_restore_receipts_are_quarantined() {
             with(&|v| {
                 v["extra"] = json!(1);
             }),
-            "does not match the v2 schema",
+            "does not match the v3 schema",
         ),
         (
             "unknown anchor key",
             with(&|v| {
                 v["trusted_anchor"]["extra"] = json!(1);
             }),
-            "does not match the v2 schema",
+            "does not match the v3 schema",
         ),
         (
             "duplicate top-level key",
@@ -1034,7 +1036,7 @@ async fn malformed_restore_receipts_are_quarantined() {
         (
             "other schema version",
             original
-                .replace("rsia.restore_receipt.v2", "rsia.restore_receipt.v1")
+                .replace("rsia.restore_receipt.v3", "rsia.restore_receipt.v1")
                 .into_bytes(),
             "unsupported restore receipt schema_version",
         ),
@@ -2194,9 +2196,15 @@ async fn a_direct_backup_with_level_zero_watermark_restores_against_a_newer_anch
             )
             .await
             .unwrap();
+        assert_eq!(
+            session.watermark(&admin).await.unwrap(),
+            Some((0, LEVEL_ZERO.to_owned()))
+        );
         session.commit().await.unwrap();
         let blob = store.put_blob(&host, b"direct backup blob").await.unwrap();
         let name = || BackupName::parse("backup").unwrap();
+        // Removing the level-0 row still causes Store::backup to refuse.
+        sql(&live, "DELETE FROM revoke_watermark WHERE namespace='n'");
         let refused = store.backup(&admin, name()).unwrap().complete().await;
         let refused = refused.unwrap_err().to_string();
         assert!(
@@ -2289,12 +2297,11 @@ async fn a_direct_backup_with_level_zero_watermark_restores_against_a_newer_anch
     }
 }
 
-/// CURRENT LIMITATION, registered and not desired behaviour: a namespace with no
-/// watermark row on either side has its protected objects left out of the
-/// comparison, so a management job that only the anchor holds goes unnoticed.
-/// A change that closes this gap must invert this test.
+/// Closed by plan2:D-119: namespaces are compared over the union of both
+/// databases, so a management job in a namespace without any watermark row in
+/// the anchor is quarantined.
 #[tokio::test]
-async fn current_limitation_a_job_in_a_namespace_without_any_watermark_row_is_admitted() {
+async fn a_job_in_a_namespace_without_any_watermark_row_is_quarantined() {
     let fixture = Fixture::new().await;
     let anchor = fixture.independent_anchor("rowless");
     sql(
@@ -2302,8 +2309,12 @@ async fn current_limitation_a_job_in_a_namespace_without_any_watermark_row_is_ad
         "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ghost','job','later','admin',\
          '{\"id\":\"later\",\"schema_version\":\"rsia.management_job.v2\"}')",
     );
-    let decision = fixture.with_anchor(&anchor).evaluate().await.unwrap();
-    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+    expect_quarantine(
+        &fixture.with_anchor(&anchor),
+        &fixture.restored,
+        "trusted anchor advanced since restore (new namespace(s): ghost)",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2387,4 +2398,217 @@ async fn a_level_zero_row_only_in_the_backup_copy_is_refused_by_script_and_gate(
         "data directory has namespace(s) the trusted anchor does not know: ghost",
     )
     .await;
+}
+
+/// plan2:D-119 / plan2:LC-07: namespaces added on the anchor after the backup
+/// that remain at revocation level 0 with no tombstone and no protected objects
+/// are admitted by both `restore_backup.py` (v3 receipt + `NEW_NAMESPACE` lines)
+/// and `StartupGate`.
+#[tokio::test]
+async fn a_new_level_zero_namespace_recorded_in_v3_receipt_is_admitted() {
+    let fixture = Fixture::new().await;
+    let anchor = fixture.independent_anchor("new-level-zero");
+    // Insert two namespaces out of order and add an unprotected run to one of them.
+    add_level_zero_row(&anchor, "zeta");
+    add_level_zero_row(&anchor, "alpha");
+    sql(
+        &anchor,
+        "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('alpha','run','unprotected','host','{\"id\":\"unprotected\"}')",
+    );
+    let restored = fixture.root.join("restored-v3-new-ns");
+    let (ok, output) = run_restore(
+        &fixture.root.join("backups/backup"),
+        &restored,
+        &fixture.root.join("delta.json"),
+        &anchor,
+    );
+    assert!(ok && output.contains("RESTORE_OK events=1"), "{output}");
+    let alpha_pos = output.find("NEW_NAMESPACE \"alpha\"").expect(&output);
+    let zeta_pos = output.find("NEW_NAMESPACE \"zeta\"").expect(&output);
+    assert!(alpha_pos < zeta_pos, "byte-order NEW_NAMESPACE: {output}");
+
+    let receipt: Value =
+        serde_json::from_slice(&std::fs::read(restored.join(RESTORE_RECEIPT_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(receipt["schema_version"], RESTORE_RECEIPT_SCHEMA);
+    assert_eq!(receipt["new_namespaces"], json!(["alpha", "zeta"]));
+    assert!(receipt["trusted_anchor"]["watermarks"].get("alpha").is_none());
+    assert!(receipt["trusted_anchor"]["watermarks"].get("zeta").is_none());
+
+    let data = restored.join("rsia.sqlite3");
+    let decision = StartupGate::new(&data, Some(&anchor))
+        .evaluate()
+        .await
+        .unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+    decision.admit().unwrap();
+    assert_eq!(
+        StartupGate::new(&data, None)
+            .evaluate()
+            .await
+            .unwrap()
+            .posture(),
+        RecoveryPosture::AdmittedPreviously
+    );
+}
+
+/// plan2:D-119 / plan2:LC-07: `StartupGate` independently verifies new
+/// namespaces against the anchor database rather than trusting the receipt's
+/// `new_namespaces` field, and strictly validates the v3 receipt shape.
+#[tokio::test]
+async fn v3_new_namespaces_are_independently_verified_and_strictly_parsed() {
+    let fixture = Fixture::new().await;
+    let base_anchor = fixture.independent_anchor("v3-base-anchor");
+    add_level_zero_row(&base_anchor, "ghost");
+    let restored = fixture.root.join("restored-v3-check");
+    let (ok, output) = run_restore(
+        &fixture.root.join("backups/backup"),
+        &restored,
+        &fixture.root.join("delta.json"),
+        &base_anchor,
+    );
+    assert!(ok && output.contains("RESTORE_OK events=1"), "{output}");
+    let data = restored.join("rsia.sqlite3");
+    let receipt_path = restored.join(RESTORE_RECEIPT_FILE);
+    let original_receipt = std::fs::read(&receipt_path).unwrap();
+    let original_value: Value = serde_json::from_slice(&original_receipt).unwrap();
+
+    // 1. Anchor mutations after restore: even though the receipt lists "ghost",
+    //    StartupGate re-verifies "ghost" independently from the anchor.
+    let anchor_cases: [(&str, &str, &str); 5] = [
+        (
+            "ghost-seq-1",
+            "UPDATE revoke_watermark SET seq=1, digest='1111111111111111111111111111111111111111111111111111111111111111' WHERE namespace='ghost'",
+            "not at revocation level 0",
+        ),
+        (
+            "ghost-tombstone",
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ghost','tombstone','r1','admin','{\"id\":\"r1\"}')",
+            "tombstone at revocation level 0",
+        ),
+        (
+            "ghost-protected-job",
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ghost','job','j1','admin','{\"id\":\"j1\",\"schema_version\":\"rsia.management_job.v2\"}')",
+            "consumed accounting facts differ",
+        ),
+        (
+            "ghost-missing-watermark",
+            "DELETE FROM revoke_watermark WHERE namespace='ghost';\
+             INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ghost','run','r1','host','{\"id\":\"r1\"}')",
+            "has no revoke watermark",
+        ),
+        (
+            "unlisted-ghost2",
+            "INSERT INTO revoke_watermark(namespace,seq,digest) VALUES('ghost2',0,\
+             '0000000000000000000000000000000000000000000000000000000000000000')",
+            "trusted anchor advanced since restore (new namespace(s): ghost2)",
+        ),
+    ];
+    for (name, mutation, needle) in anchor_cases {
+        let anchor = fixture.independent_anchor(name);
+        add_level_zero_row(&anchor, "ghost");
+        sql(&anchor, mutation);
+        expect_quarantine(&StartupGate::new(&data, Some(&anchor)), &restored, needle).await;
+    }
+
+    // 2. Anchor missing the namespace claimed in `receipt.new_namespaces`.
+    expect_quarantine(
+        &StartupGate::new(&data, Some(&fixture.live)),
+        &restored,
+        "restore receipt new_namespaces does not match the trusted anchor (extra: ghost)",
+    )
+    .await;
+
+    // 3. Malformed `new_namespaces` shapes in v3 receipt.
+    let with_receipt = |edit: &dyn Fn(&mut Value)| {
+        let mut changed = original_value.clone();
+        edit(&mut changed);
+        serde_json::to_vec(&changed).unwrap()
+    };
+    let receipt_cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        (
+            "missing new_namespaces key",
+            with_receipt(&|v| {
+                v.as_object_mut().unwrap().remove("new_namespaces");
+            }),
+            "does not match the v3 schema",
+        ),
+        (
+            "unsorted new_namespaces",
+            with_receipt(&|v| {
+                v["new_namespaces"] = json!(["zeta", "alpha"]);
+            }),
+            "unique and sorted in byte order",
+        ),
+        (
+            "duplicate new_namespaces",
+            with_receipt(&|v| {
+                v["new_namespaces"] = json!(["ghost", "ghost"]);
+            }),
+            "unique and sorted in byte order",
+        ),
+        (
+            "empty namespace in new_namespaces",
+            with_receipt(&|v| {
+                v["new_namespaces"] = json!([""]);
+            }),
+            "empty namespace",
+        ),
+        (
+            "overlap with watermarks",
+            with_receipt(&|v| {
+                v["new_namespaces"] = json!(["n"]);
+            }),
+            "both watermarks and new_namespaces",
+        ),
+    ];
+    for (label, bytes, needle) in receipt_cases {
+        std::fs::write(&receipt_path, &bytes).unwrap();
+        let reason = expect_quarantine(
+            &StartupGate::new(&data, Some(&base_anchor)),
+            &restored,
+            needle,
+        )
+        .await;
+        assert!(reason.contains(needle), "{label}: {reason}");
+    }
+    std::fs::write(&receipt_path, &original_receipt).unwrap();
+}
+
+/// plan2:LC-07: v2 restore receipts remain strictly parsed (rejecting
+/// `new_namespaces`) and enforce the v2 rule (rejecting any new namespace on
+/// the anchor, even at level 0).
+#[tokio::test]
+async fn v2_restore_receipt_remains_strictly_parsed_and_enforces_v2_rules() {
+    let fixture = Fixture::new().await;
+    let receipt_path = fixture.restored.join(RESTORE_RECEIPT_FILE);
+    let original_bytes = std::fs::read(&receipt_path).unwrap();
+    let mut v2_value: Value = serde_json::from_slice(&original_bytes).unwrap();
+    v2_value["schema_version"] = json!(RESTORE_RECEIPT_V2_SCHEMA);
+
+    // 1. v2 receipt with `new_namespaces` field still present is rejected.
+    std::fs::write(&receipt_path, serde_json::to_vec(&v2_value).unwrap()).unwrap();
+    expect_quarantine(
+        &fixture.with_anchor(&fixture.live),
+        &fixture.restored,
+        "does not match the v2 schema",
+    )
+    .await;
+
+    // 2. Valid v2 receipt (without `new_namespaces`) rejects a new level-0 anchor namespace.
+    v2_value.as_object_mut().unwrap().remove("new_namespaces");
+    std::fs::write(&receipt_path, serde_json::to_vec(&v2_value).unwrap()).unwrap();
+    let anchor_with_ghost = fixture.independent_anchor("v2-ghost");
+    add_level_zero_row(&anchor_with_ghost, "ghost");
+    expect_quarantine(
+        &fixture.with_anchor(&anchor_with_ghost),
+        &fixture.restored,
+        "trusted anchor advanced since restore (new namespace(s): ghost)",
+    )
+    .await;
+
+    // 3. Valid v2 receipt with matching anchor is admitted cleanly.
+    let decision = fixture.with_anchor(&fixture.live).evaluate().await.unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+    decision.admit().unwrap();
 }

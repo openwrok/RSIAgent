@@ -123,9 +123,10 @@ async fn facts_cover_watermarks_tombstones_protected_objects_and_root_budget_row
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','reservation','res-1','admin','{\"id\":\"res-1\",\"state\":\"reserved\"}')",
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact','ledger-1','admin','{\"schema_version\":\"rsia.typed_artifact_envelope.v1\",\"id\":\"ledger-1\",\"payload\":{\"spent\":1}}')",
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact','plain-1','admin','{\"schema_version\":\"some.other.v1\",\"id\":\"plain-1\"}')",
-            // a namespace without a revoke watermark is out of scope for accounting facts ...
+            // a namespace without a revoke watermark is also in scope under
+            // the union-of-namespaces rule (plan2:D-119) ...
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('unmarked','reservation','res-x','admin','{\"id\":\"res-x\"}')",
-            // ... but a tombstone is always a fact
+            // ... as is a tombstone
             "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('unmarked','tombstone','t-x','admin','{\"id\":\"t-x\"}')",
             ROOT_BUDGET_ROW,
             "INSERT INTO root_budget_namespaces(billing_scope,namespace) VALUES('scope-a','n')",
@@ -135,6 +136,10 @@ async fn facts_cover_watermarks_tombstones_protected_objects_and_root_budget_row
     .await;
 
     let facts = read_control_plane_facts(&path).await.unwrap();
+    assert_eq!(
+        facts.namespaces.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["n", "unmarked"]
+    );
     assert_eq!(facts.watermarks.len(), 1);
     let mark = &facts.watermarks["n"];
     assert_eq!(mark.seq, 2);
@@ -159,8 +164,13 @@ async fn facts_cover_watermarks_tombstones_protected_objects_and_root_budget_row
         vec![
             ("n".to_owned(), "artifact".to_owned(), "ledger-1".to_owned()),
             ("n".to_owned(), "reservation".to_owned(), "res-1".to_owned()),
+            (
+                "unmarked".to_owned(),
+                "reservation".to_owned(),
+                "res-x".to_owned()
+            ),
         ],
-        "only protected kinds/schemas inside watermarked namespaces are facts"
+        "protected kinds/schemas across all namespaces in the database are facts (plan2:D-119)"
     );
     assert_eq!(
         facts.protected_objects[&("n".to_owned(), "reservation".to_owned(), "res-1".to_owned())]["state"],

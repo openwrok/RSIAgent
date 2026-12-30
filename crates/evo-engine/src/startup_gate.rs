@@ -42,7 +42,7 @@ use evo_storage::lifecycle::{
     ControlPlaneFacts, WatermarkFact, parse_strict_json, read_anchor_control_plane_facts,
     read_control_plane_facts,
 };
-use evo_storage::{LocalPermissionTarget, check_local_permissions};
+use evo_storage::{LocalPermissionTarget, ZERO_WATERMARK_DIGEST, check_local_permissions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,7 +54,8 @@ use std::path::{Path, PathBuf};
 
 pub const RESTORE_RECEIPT_FILE: &str = "restore.json";
 pub const RESTORE_ADMISSION_FILE: &str = "restore.admission.json";
-pub const RESTORE_RECEIPT_SCHEMA: &str = "rsia.restore_receipt.v2";
+pub const RESTORE_RECEIPT_V2_SCHEMA: &str = "rsia.restore_receipt.v2";
+pub const RESTORE_RECEIPT_SCHEMA: &str = "rsia.restore_receipt.v3";
 pub const RESTORE_ADMISSION_SCHEMA: &str = "rsia.restore_admission.v1";
 pub const RECEIPT_SCOPE: &str = "local_only_not_for_export";
 /// A receipt or admission record is a few hundred bytes; anything larger is refused unread.
@@ -421,10 +422,10 @@ fn is_lower_hex64(value: &str) -> bool {
 // (a) restore.json
 // ---------------------------------------------------------------------------
 
-/// `restore_backup.py` writes exactly these keys (`rsia.restore_receipt.v2`).
+/// `restore_backup.py` v2 receipt (`rsia.restore_receipt.v2`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RestoreReceipt {
+struct RestoreReceiptV2 {
     schema_version: String,
     backup_manifest_sha256: String,
     #[allow(dead_code)]
@@ -432,6 +433,32 @@ struct RestoreReceipt {
     isolated: bool,
     trusted_anchor: ReceiptAnchor,
     receipt_scope: String,
+}
+
+/// `restore_backup.py` v3 receipt (`rsia.restore_receipt.v3`; plan2:D-119).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreReceiptV3 {
+    schema_version: String,
+    backup_manifest_sha256: String,
+    #[allow(dead_code)]
+    replayed_revoke_events: u64,
+    isolated: bool,
+    trusted_anchor: ReceiptAnchor,
+    receipt_scope: String,
+    new_namespaces: Vec<String>,
+}
+
+/// Parsed restore receipt normalized across v2 and v3 while retaining which
+/// schema version was presented.
+#[derive(Debug)]
+struct RestoreReceipt {
+    is_v3: bool,
+    backup_manifest_sha256: String,
+    isolated: bool,
+    trusted_anchor: ReceiptAnchor,
+    receipt_scope: String,
+    new_namespaces: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,8 +494,58 @@ fn parse_receipt(bytes: &[u8]) -> Result<RestoreReceipt, String> {
     let Value::Object(object) = &value else {
         return Err("restore receipt is not a JSON object".into());
     };
-    match object.get("schema_version").and_then(Value::as_str) {
-        Some(RESTORE_RECEIPT_SCHEMA) => {}
+    let receipt = match object.get("schema_version").and_then(Value::as_str) {
+        Some(RESTORE_RECEIPT_V2_SCHEMA) => {
+            let v2: RestoreReceiptV2 = serde_json::from_value(value).map_err(|error| {
+                format!("restore receipt does not match the v2 schema: {error}")
+            })?;
+            if v2.schema_version != RESTORE_RECEIPT_V2_SCHEMA {
+                return Err("restore receipt schema_version changed during parsing".into());
+            }
+            RestoreReceipt {
+                is_v3: false,
+                backup_manifest_sha256: v2.backup_manifest_sha256,
+                isolated: v2.isolated,
+                trusted_anchor: v2.trusted_anchor,
+                receipt_scope: v2.receipt_scope,
+                new_namespaces: Vec::new(),
+            }
+        }
+        Some(RESTORE_RECEIPT_SCHEMA) => {
+            let v3: RestoreReceiptV3 = serde_json::from_value(value).map_err(|error| {
+                format!("restore receipt does not match the v3 schema: {error}")
+            })?;
+            if v3.schema_version != RESTORE_RECEIPT_SCHEMA {
+                return Err("restore receipt schema_version changed during parsing".into());
+            }
+            if v3.new_namespaces.iter().any(String::is_empty) {
+                return Err("restore receipt new_namespaces contains an empty namespace".into());
+            }
+            if !v3
+                .new_namespaces
+                .windows(2)
+                .all(|pair| pair[0].as_bytes() < pair[1].as_bytes())
+            {
+                return Err(
+                    "restore receipt new_namespaces must be unique and sorted in byte order".into(),
+                );
+            }
+            for ns in &v3.new_namespaces {
+                if v3.trusted_anchor.watermarks.contains_key(ns) {
+                    return Err(format!(
+                        "restore receipt lists namespace {ns:?} in both watermarks and new_namespaces"
+                    ));
+                }
+            }
+            RestoreReceipt {
+                is_v3: true,
+                backup_manifest_sha256: v3.backup_manifest_sha256,
+                isolated: v3.isolated,
+                trusted_anchor: v3.trusted_anchor,
+                receipt_scope: v3.receipt_scope,
+                new_namespaces: v3.new_namespaces,
+            }
+        }
         Some(other) => {
             return Err(format!(
                 "unsupported restore receipt schema_version {other:?}; re-run restore_backup.py"
@@ -480,12 +557,7 @@ fn parse_receipt(bytes: &[u8]) -> Result<RestoreReceipt, String> {
                     .into(),
             );
         }
-    }
-    let receipt: RestoreReceipt = serde_json::from_value(value)
-        .map_err(|error| format!("restore receipt does not match the v2 schema: {error}"))?;
-    if receipt.schema_version != RESTORE_RECEIPT_SCHEMA {
-        return Err("restore receipt schema_version changed during parsing".into());
-    }
+    };
     if receipt.isolated {
         return Err("restore receipt says the restored directory is isolated".into());
     }
@@ -754,6 +826,10 @@ fn describe_diff<V: PartialEq>(
     Some(parts.join("; "))
 }
 
+fn is_level_zero(mark: &WatermarkFact) -> bool {
+    mark.seq == 0 && mark.digest == ZERO_WATERMARK_DIGEST
+}
+
 fn compare_facts(
     data: &ControlPlaneFacts,
     anchor: &ControlPlaneFacts,
@@ -766,17 +842,97 @@ fn compare_facts(
     if data.watermarks.is_empty() {
         return Err("data directory database has no revoke watermark".into());
     }
-    let new_namespaces: Vec<&str> = anchor
-        .watermarks
-        .keys()
-        .filter(|namespace| !data.watermarks.contains_key(*namespace))
+    let actual_new: Vec<&str> = anchor
+        .namespaces
+        .iter()
+        .filter(|namespace| !data.namespaces.contains(*namespace))
         .map(String::as_str)
         .collect();
-    if !new_namespaces.is_empty() {
-        return Err(format!(
-            "trusted anchor advanced since restore (new namespace(s): {}); {RERUN}",
-            new_namespaces.join(", ")
-        ));
+    if !receipt.is_v3 {
+        // v2 receipts follow the v2 rule: any namespace in the anchor that is
+        // not watermarked in the data directory is rejected.
+        let new_namespaces: Vec<&str> = anchor
+            .watermarks
+            .keys()
+            .filter(|namespace| !data.watermarks.contains_key(*namespace))
+            .map(String::as_str)
+            .collect();
+        if !new_namespaces.is_empty() {
+            return Err(format!(
+                "trusted anchor advanced since restore (new namespace(s): {}); {RERUN}",
+                new_namespaces.join(", ")
+            ));
+        }
+        if !actual_new.is_empty() {
+            return Err(format!(
+                "trusted anchor advanced since restore (new namespace(s): {}); {RERUN}",
+                actual_new.join(", ")
+            ));
+        }
+    } else {
+        // v3 receipts (plan2:D-119): independently verify every namespace added
+        // after the backup against the level-0 + no-tombstone + no-protected-fact
+        // rule rather than trusting `receipt.new_namespaces` as authorization,
+        // and also require `receipt.new_namespaces` to match the observed set.
+        let listed: BTreeSet<&str> = receipt.new_namespaces.iter().map(String::as_str).collect();
+        let unlisted: Vec<&str> = actual_new
+            .iter()
+            .copied()
+            .filter(|ns| !listed.contains(ns))
+            .collect();
+        if !unlisted.is_empty() {
+            return Err(format!(
+                "trusted anchor advanced since restore (new namespace(s): {}); {RERUN}",
+                unlisted.join(", ")
+            ));
+        }
+        for &ns in &actual_new {
+            let Some(mark) = anchor.watermarks.get(ns) else {
+                return Err(format!(
+                    "namespace added after the backup has no revoke watermark (namespace {ns}); {RERUN}"
+                ));
+            };
+            if !is_level_zero(mark) {
+                return Err(format!(
+                    "trusted anchor advanced since restore (new namespace {ns}: seq {} is not at revocation level 0); {RERUN}",
+                    mark.seq
+                ));
+            }
+            if anchor
+                .tombstones
+                .keys()
+                .any(|(tomb_ns, _)| tomb_ns == ns)
+            {
+                return Err(format!(
+                    "namespace added after the backup has a tombstone at revocation level 0 (namespace {ns}); {RERUN}"
+                ));
+            }
+        }
+        let actual_set: BTreeSet<&str> = actual_new.iter().copied().collect();
+        let extra_listed: Vec<&str> = receipt
+            .new_namespaces
+            .iter()
+            .map(String::as_str)
+            .filter(|ns| !actual_set.contains(ns))
+            .collect();
+        if !extra_listed.is_empty() {
+            return Err(format!(
+                "restore receipt new_namespaces does not match the trusted anchor (extra: {}); {RERUN}",
+                extra_listed.join(", ")
+            ));
+        }
+        // A namespace present in the backup without a watermark may not be
+        // revoked later: the revoke delta only covers manifest namespaces.
+        for ns in &data.namespaces {
+            if !data.watermarks.contains_key(ns)
+                && let Some(mark) = anchor.watermarks.get(ns)
+                && !is_level_zero(mark)
+            {
+                return Err(format!(
+                    "namespace without a watermark in the backup was revoked later (namespace {ns}); {RERUN}"
+                ));
+            }
+        }
     }
     let unknown_namespaces: Vec<&str> = data
         .watermarks
@@ -986,6 +1142,7 @@ mod tests {
     #[test]
     fn facts_digest_changes_with_every_compared_fact() {
         let base = ControlPlaneFacts {
+            namespaces: BTreeSet::from(["n".to_owned()]),
             watermarks: BTreeMap::from([(
                 "n".to_owned(),
                 WatermarkFact {
