@@ -193,9 +193,16 @@ impl ServerHandler for McpHost {
 fn router_tool_source(router: &ToolRouter<McpHost>) -> CoreResult<ToolSourceV1> {
     evo_mcp_schema::tool_source_from_tools(router.list_all())
 }
+
+/// Returns the canonical v1 MCP [`ToolSourceV1`] produced by [`McpHost`]'s
+/// actual tool router (plan2:D-59, plan2:MT-07).
+pub fn mcp_tool_source() -> CoreResult<ToolSourceV1> {
+    router_tool_source(&McpHost::tool_router())
+}
+
 /// Descriptor utility only. Actual advertisement/prepare use the instance router.
 pub fn tool_descriptors() -> CoreResult<Vec<Value>> {
-    Ok(router_tool_source(&McpHost::tool_router())?.definitions)
+    Ok(mcp_tool_source()?.definitions)
 }
 
 pub async fn serve_stdio(
