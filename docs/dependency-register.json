@@ -1467,7 +1467,7 @@
   "inputs": {
     "cargo_lock_sha256": "535ba78515c932f0d02e1b2be1e8615830a3115513224f708e273d23213f0e47",
     "manifests": {
-      "Cargo.toml": "8f8ad1fafb93be0a211f1ee74a2e2fbec674dbbf4f1de3b89d3432dfcc4fd063",
+      "Cargo.toml": "2694682937a02cc7b0a76b7ced7a72bf5dcb1a2a61068e9d12b2dd3b8ec97c70",
       "apps/rsia-bench/Cargo.toml": "0f0ff9fc6c7f04520412f21621f518e9fe1a2826c076c91a04800e1d35a8124d",
       "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
       "crates/evo-bridge/Cargo.toml": "feb75b357bc0142ee65a982b9e42b47257eebadc4c35a68cd7971fcc0fe6105a",
@@ -1788,7 +1788,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "84b9421970b91edb7e1891bee9cff4525b6983368ae9389221d92a4f5325fa84",
+  "inventory_sha256": "e2e4dd99aee8757fdac2261eb31a9ed55572db97fe4f88c2ce4e718307478553",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {
