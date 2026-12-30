@@ -1067,9 +1067,18 @@ async fn check_phase1_migrations(
         .filter(|v| !expected_versions.contains(v))
         .collect();
     if !extra.is_empty() {
-        problems.push(format!(
-            "unexpected migrations beyond Phase-1 set: {extra:?}"
-        ));
+        let phase2_extra: Vec<i64> = extra.iter().copied().filter(|&v| v >= 9).collect();
+        let other_extra: Vec<i64> = extra.iter().copied().filter(|&v| v < 9).collect();
+        if !phase2_extra.is_empty() {
+            problems.push(format!(
+                "this database is already Phase 2 (installed migrations {phase2_extra:?} >= 9); upgrade-snapshot is only for Phase-1 databases; use backup.create for backups"
+            ));
+        }
+        if !other_extra.is_empty() {
+            problems.push(format!(
+                "unexpected migrations beyond Phase-1 set: {other_extra:?}"
+            ));
+        }
     }
 
     let mut bad_checksums = Vec::new();

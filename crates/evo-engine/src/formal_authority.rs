@@ -1,10 +1,9 @@
 //! Versioned formal authority. Wire values never mint the opaque execution or
 //! compiler capabilities in this module. Store reads and fences share the
 //! caller's Session; external transport runs after that transaction is closed.
-#[cfg(test)]
-use crate::bounded_chat::bounded_chat_request;
 use crate::bounded_chat::{
-    BoundedChatCall, BoundedChatResponse, append_bounded_body, send_bounded_chat,
+    BoundedChatCall, BoundedChatResponse, append_bounded_body, bounded_chat_request,
+    send_bounded_chat,
 };
 use evo_core::contract::{
     CompileParts, HostCapabilities, ImproverPatch, Profile, ResolvedBundle, SkillPatch,
@@ -995,6 +994,19 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
         }
         return Ok("rsia.legacy_source_selection.v1".into());
     }
+    if kind == "artifact"
+        && body.get("schema_version").is_none()
+        && body.get("schema").and_then(Value::as_str)
+            == Some(crate::host_certification::HOST_CERTIFICATION_SCHEMA)
+    {
+        let raw = serde_json::to_string(body).map_err(|_| Error::Internal)?;
+        let cert = crate::host_certification::HostCertificationV1::parse(&raw)
+            .map_err(|_| Error::Conflict("invalid host certification dependency".into()))?;
+        if cert.id != id {
+            return Err(Error::Conflict("host certification identity alias".into()));
+        }
+        return Ok(crate::host_certification::HOST_CERTIFICATION_SCHEMA.into());
+    }
     let schema = body
         .get("schema_version")
         .and_then(Value::as_str)
@@ -1372,7 +1384,8 @@ pub async fn read_typed_closure(
             | "rsia.persistent_release.v1"
             | "rsia.profile_pointer.v1"
             | "rsia.host_surface_record.v1"
-            | "rsia.host_surface_record.v2" => Some(Role::Admin),
+            | "rsia.host_surface_record.v2"
+            | crate::host_certification::HOST_CERTIFICATION_SCHEMA => Some(Role::Admin),
             FORMAL_SCHEMA | CURRENT_FORMAL_SCHEMA | "rsia.independent_grade_capture.v1" => {
                 Some(Role::Evaluator)
             }
@@ -2236,7 +2249,7 @@ impl RegisteredPrincipalSet {
         // The credential binding covers the four principals only, as for V2.
         self.validate_pairing(&shared, self.credential_binding_digest_v2()?)?;
         let serving = &host.serving_principal;
-        if serving.uid != self.worker.uid {
+        if serving.uid != self.worker.uid || self.host.credential_digest == host.host_principal {
             return Err(Error::Forbidden);
         }
         for principal in [&self.host, &self.grader, &self.administrator, &self.worker] {
@@ -2458,10 +2471,10 @@ struct PrincipalAction {
 /// Self-reported client process identity supplied on V3 socket commands that
 /// persist client executable/workspace fields. Never trusted as identity
 /// evidence and never filled from registered host records by the server.
-#[derive(Debug, Clone)]
-struct ClientSelfReport {
-    code_digest: String,
-    workspace: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientSelfReport {
+    pub code_digest: String,
+    pub workspace: String,
 }
 /// Private fields and no Deserialize/Clone. Only kernel peer authentication
 /// plus the independently observed authority process can enter this scope.
@@ -2708,6 +2721,51 @@ async fn observe_host_principal(
         Role::Admin,
     )
     .await?;
+    if let Some(serving_host) = host.serving() {
+        set.validate_serving_host(serving_host)?;
+        if ctx.role() != Role::Host
+            || ctx.actor() != set.host.actor
+            || provider.host_registration_id != host.id
+            || set.host.credential_digest == host.host_principal
+            || set.host.credential_digest == provider.credential_principal
+        {
+            return Err(Error::Forbidden);
+        }
+        let host_digest = fingerprint(host)?;
+        let set_digest = set.binding_digest()?;
+        let serving = &serving_host.serving_principal;
+        return OPERATOR_CREDENTIAL
+            .try_with(|cap| -> Result<crate::executor::ObservedProcessIdentity> {
+                if cap.role != Role::Host
+                    || cap.namespace != ctx.namespace()
+                    || cap.actor != set.host.actor
+                    || cap.host_digest != host_digest
+                    || cap.principals.binding_digest()? != set_digest
+                    || cap.peer.uid() != set.host.uid
+                    || cap.authority.uid != serving.uid
+                    || cap.authority.executable_digest != serving.code_digest
+                {
+                    return Err(Error::Forbidden);
+                }
+                let peer_pid = cap.peer.pid().ok_or(Error::Forbidden)?;
+                if peer_pid == 0 || peer_pid == cap.authority.pid {
+                    return Err(Error::Forbidden);
+                }
+                let Some(report) = &cap.client_self_report else {
+                    return Err(Error::Forbidden);
+                };
+                if check_client_self_report_for_host(host, Role::Host, report).is_err() {
+                    return Err(Error::Forbidden);
+                }
+                Ok(crate::executor::ObservedProcessIdentity {
+                    pid: peer_pid,
+                    uid: cap.peer.uid(),
+                    executable_digest: report.code_digest.clone(),
+                    workspace: report.workspace.clone(),
+                })
+            })
+            .map_err(|_| Error::Forbidden)?;
+    }
     let bearer =
         std::env::var(&provider.credential_environment_key).map_err(|_| Error::Forbidden)?;
     if ctx.role() != Role::Host
@@ -4423,6 +4481,12 @@ impl PrincipalAuthorityService {
         ctx: &Context,
         command: FormalOperatorCommand,
     ) -> OperatorOutcome {
+        if self.host.serving().is_some()
+            && let Some(report) = command.client_self_report()
+            && let Err(refusal) = check_client_self_report_for_host(&self.host, ctx.role(), &report)
+        {
+            return OperatorOutcome::Coded(refusal);
+        }
         OperatorOutcome::from(self.execute(store, ctx, command).await)
     }
     async fn execute_status(
@@ -5213,6 +5277,394 @@ fn build_registered_chat_http_request(
     )
 }
 
+/// Exact message ordering shared by `RegisteredExternalTransport::execute_formal`
+/// and standalone formal client request construction (plan2:D-113, plan2:UV-33).
+pub fn formal_application_messages(
+    mandatory_context: &str,
+    projection: &evo_core::contract::RunProjection,
+    task_input_utf8: &str,
+) -> Vec<Value> {
+    let mut messages = vec![serde_json::json!({"role":"system","content":mandatory_context})];
+    for instruction in &projection.instructions {
+        messages.push(serde_json::json!({"role":"system","content":instruction}));
+    }
+    messages.push(serde_json::json!({"role":"user","content":task_input_utf8}));
+    messages
+}
+
+fn registered_v3_timeout_ms(provider: &RegisteredExternalProviderV3) -> Result<u64> {
+    if !(1..=120).contains(&provider.request_timeout_seconds) {
+        return Err(Error::Forbidden);
+    }
+    Ok(u64::from(provider.request_timeout_seconds) * 1_000)
+}
+
+/// Projects a formal chat request using only the registered V3 provider record
+/// and client-held text, without opening a `Store` (plan2:D-113, plan2:UV-33).
+pub fn project_formal_chat_v1(
+    mandatory_context: &str,
+    projection: &evo_core::contract::RunProjection,
+    task_input_utf8: &str,
+    provider: &RegisteredExternalProviderV3,
+) -> Result<evo_core::model_protocol::ProjectedChatRequest> {
+    let _ = registered_v3_timeout_ms(provider)?;
+    evo_core::model_protocol::project_formal_chat_v1(
+        mandatory_context,
+        projection,
+        task_input_utf8,
+        &provider.parameters_v2().projection_input(),
+    )
+}
+
+/// Builds the exact bounded HTTP request for a registered V3 provider without
+/// opening a `Store`, verifying the provider credential matches `credential_principal`
+/// (plan2:D-113, plan2:D-124).
+pub fn build_registered_chat_http_request_v3(
+    provider: &RegisteredExternalProviderV3,
+    credential: &str,
+    projection: &evo_core::model_protocol::ProjectedChatRequest,
+) -> Result<reqwest::Request> {
+    if credential.is_empty() || hash(credential.as_bytes()) != provider.credential_principal {
+        return Err(Error::Forbidden);
+    }
+    bounded_chat_request(
+        &provider.endpoint,
+        credential,
+        projection.wire_utf8(),
+        registered_v3_timeout_ms(provider)?,
+    )
+}
+
+/// Reads and verifies the provider bearer secret from the Host process
+/// environment without opening a `Store` (plan2:D-72, plan2:D-113).
+pub fn read_registered_provider_credential_v3(
+    provider: &RegisteredExternalProviderV3,
+) -> Result<String> {
+    identifier(&provider.credential_environment_key)?;
+    let credential =
+        std::env::var(&provider.credential_environment_key).map_err(|_| Error::Forbidden)?;
+    if credential.is_empty() || hash(credential.as_bytes()) != provider.credential_principal {
+        return Err(Error::Forbidden);
+    }
+    Ok(credential)
+}
+
+/// Self-observes the running formal client process executable digest and
+/// workspace rather than copying values from configuration (plan2:D-113).
+pub fn observe_formal_client_self(
+    uid: u32,
+    code_digest: &str,
+    workspace: &str,
+) -> Result<ClientSelfReport> {
+    let observed = crate::executor::observe_registered_process(uid, code_digest, workspace)?;
+    Ok(ClientSelfReport {
+        code_digest: observed.executable_digest,
+        workspace: observed.workspace,
+    })
+}
+
+const MAX_SECRET_SCAN_JSON_DEPTH: usize = 4;
+
+fn validate_forbidden_secrets_list(forbidden_secrets: &[&str]) -> Result<()> {
+    if forbidden_secrets.is_empty() || forbidden_secrets.iter().any(|s| s.is_empty()) {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+fn text_contains_any_secret(text: &str, forbidden_secrets: &[&str]) -> bool {
+    forbidden_secrets
+        .iter()
+        .any(|secret| text.contains(*secret))
+}
+
+struct JsonSyntaxOnlySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonSyntaxOnlySeed {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonSyntaxOnlyVisitor)
+    }
+}
+
+struct JsonSyntaxOnlyVisitor;
+
+impl<'de> serde::de::Visitor<'de> for JsonSyntaxOnlyVisitor {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _v: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _v: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _v: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _v: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element_seed(JsonSyntaxOnlySeed)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map.next_key_seed(JsonSyntaxOnlySeed)?.is_some() {
+            map.next_value_seed(JsonSyntaxOnlySeed)?;
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_json_container_or_string(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if !matches!(trimmed.as_bytes().first(), Some(b'{' | b'[' | b'"')) {
+        return false;
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    serde::de::DeserializeSeed::deserialize(JsonSyntaxOnlySeed, &mut de)
+        .and_then(|()| de.end())
+        .is_ok()
+}
+
+struct JsonSecretScanSeed<'a> {
+    forbidden_secrets: &'a [&'a str],
+    depth: usize,
+    forbidden: &'a mut bool,
+}
+
+impl<'de, 'a> serde::de::DeserializeSeed<'de> for JsonSecretScanSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonSecretScanVisitor {
+            forbidden_secrets: self.forbidden_secrets,
+            depth: self.depth,
+            forbidden: self.forbidden,
+        })
+    }
+}
+
+struct JsonSecretScanVisitor<'a> {
+    forbidden_secrets: &'a [&'a str],
+    depth: usize,
+    forbidden: &'a mut bool,
+}
+
+impl<'a> JsonSecretScanVisitor<'a> {
+    fn inspect_string<E: serde::de::Error>(&mut self, s: &str) -> std::result::Result<(), E> {
+        if scan_json_text_for_secrets(s, self.depth + 1, self.forbidden_secrets).is_err() {
+            *self.forbidden = true;
+            return Err(E::custom("forbidden"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de, 'a> serde::de::Visitor<'de> for JsonSecretScanVisitor<'a> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _v: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _v: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _v: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(mut self, v: &str) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.inspect_string(v)
+    }
+    fn visit_string<E>(mut self, v: String) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.inspect_string(&v)
+    }
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(JsonSecretScanSeed {
+                forbidden_secrets: self.forbidden_secrets,
+                depth: self.depth,
+                forbidden: self.forbidden,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        // Streaming MapAccess inspects every key and value token in order,
+        // including shadowed duplicate keys that a Map/Value would discard.
+        while map
+            .next_key_seed(JsonSecretScanSeed {
+                forbidden_secrets: self.forbidden_secrets,
+                depth: self.depth,
+                forbidden: self.forbidden,
+            })?
+            .is_some()
+        {
+            map.next_value_seed(JsonSecretScanSeed {
+                forbidden_secrets: self.forbidden_secrets,
+                depth: self.depth,
+                forbidden: self.forbidden,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Recursively scans JSON text token-by-token (keys and values, including every
+/// occurrence of duplicate keys) for plaintext secret echoes up to depth 4.
+/// Numbers, booleans, and null are skipped.
+fn scan_json_text_for_secrets(text: &str, depth: usize, forbidden_secrets: &[&str]) -> Result<()> {
+    if text_contains_any_secret(text, forbidden_secrets) {
+        return Err(Error::Forbidden);
+    }
+    if depth == 0 {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let mut forbidden = false;
+        let parsed = serde::de::DeserializeSeed::deserialize(
+            JsonSecretScanSeed {
+                forbidden_secrets,
+                depth: 0,
+                forbidden: &mut forbidden,
+            },
+            &mut de,
+        )
+        .and_then(|()| de.end());
+        if forbidden {
+            return Err(Error::Forbidden);
+        }
+        if parsed.is_err() {
+            return Err(Error::Conflict(
+                "provider response is not valid JSON".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let trimmed = text.trim_start();
+    if !matches!(trimmed.as_bytes().first(), Some(b'{' | b'[' | b'"')) {
+        return Ok(());
+    }
+    if depth >= MAX_SECRET_SCAN_JSON_DEPTH {
+        if is_valid_json_container_or_string(text) {
+            return Err(Error::Forbidden);
+        }
+        return Ok(());
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    let mut forbidden = false;
+    let _ = serde::de::DeserializeSeed::deserialize(
+        JsonSecretScanSeed {
+            forbidden_secrets,
+            depth,
+            forbidden: &mut forbidden,
+        },
+        &mut de,
+    )
+    .and_then(|()| de.end());
+    if forbidden {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+/// Verifies raw provider response bytes stay within the 2 MiB JSON bound and
+/// never echo plaintext provider or meter secrets (including JSON-escaped keys,
+/// shadowed duplicate keys, and nested JSON strings up to depth 4)
+/// (plan2:D-113, plan2:D-121).
+pub fn validate_submitted_provider_response_bytes(
+    bytes: &[u8],
+    forbidden_secrets: &[&str],
+) -> Result<String> {
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err(Error::Conflict(
+            "provider response exceeds 2 MiB submission bound".into(),
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::Conflict("provider response is not valid UTF-8".into()))?;
+    validate_forbidden_secrets_list(forbidden_secrets)?;
+    scan_json_text_for_secrets(text, 0, forbidden_secrets)?;
+    Ok(text.to_owned())
+}
+
+/// Compares a client's self-reported executable digest and workspace against the
+/// registered host record for the given role (plan2:D-113).
+pub fn check_client_self_report_for_host(
+    host: &LoadedRegisteredFormalHost,
+    role: Role,
+    report: &ClientSelfReport,
+) -> std::result::Result<(), FormalOperatorRefusal> {
+    let (expected_code, expected_workspace) = match role {
+        Role::Host => (host.code_digest.as_str(), host.host_workspace.as_str()),
+        Role::Evaluator => (
+            host.grader_code_digest.as_str(),
+            host.grader_workspace.as_str(),
+        ),
+        _ => {
+            return Err(FormalOperatorRefusal::Code(
+                FormalRefusalCode::FormalClientMismatch,
+            ));
+        }
+    };
+    if report.code_digest != expected_code || report.workspace != expected_workspace {
+        return Err(FormalOperatorRefusal::Code(
+            FormalRefusalCode::FormalClientMismatch,
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenCompilerProfile {
@@ -5586,6 +6038,15 @@ impl FormalRegistry {
         .await?;
         host.validate(ctx)?;
         require_registered_admin(&mut s, ctx, &host).await?;
+        if let Some(serving_host) = host.serving() {
+            let set = principal_set(&mut s, ctx, &host).await?;
+            set.validate_serving_host(serving_host)?;
+            if set.host.credential_digest == meter.credential_principal
+                || set.host.credential_digest == host.host_principal
+            {
+                return Err(Error::Forbidden);
+            }
+        }
         admit_external_registration(&mut s, ctx, &meter.id).await?;
         immutable(&mut s, ctx, "artifact", &meter.id, &meter).await?;
         attest_content(&mut s, ctx, "artifact", &meter.id, &meter).await?;
@@ -5630,6 +6091,15 @@ impl FormalRegistry {
         .await?;
         host.validate(ctx)?;
         require_registered_admin(&mut s, ctx, &host).await?;
+        if let Some(serving_host) = host.serving() {
+            let set = principal_set(&mut s, ctx, &host).await?;
+            set.validate_serving_host(serving_host)?;
+            if set.host.credential_digest == provider.credential_principal
+                || set.host.credential_digest == host.host_principal
+            {
+                return Err(Error::Forbidden);
+            }
+        }
         if provider.credential_principal != host.host_principal {
             return Err(Error::Forbidden);
         }
@@ -6406,19 +6876,56 @@ impl FormalTransportCapability {
             ));
         }
         let set = principal_set(s, ctx, &host).await?;
-        let observed = crate::executor::observe_registered_process(
-            host.host_uid,
-            &host.code_digest,
-            &host.host_workspace,
-        )?;
+        let (observed_uid, observed_pid) = match host.serving() {
+            Some(serving_host) => {
+                set.validate_serving_host(serving_host)?;
+                let host_digest = fingerprint(&host)?;
+                let set_digest = set.binding_digest()?;
+                let serving = &serving_host.serving_principal;
+                OPERATOR_CREDENTIAL
+                    .try_with(|cap| -> Result<(u32, u32)> {
+                        if cap.role != Role::Host
+                            || cap.namespace != ctx.namespace()
+                            || cap.actor != set.host.actor
+                            || cap.host_digest != host_digest
+                            || cap.principals.binding_digest()? != set_digest
+                            || cap.peer.uid() != set.host.uid
+                            || cap.authority.uid != serving.uid
+                            || cap.authority.executable_digest != serving.code_digest
+                        {
+                            return Err(Error::Forbidden);
+                        }
+                        let peer_pid = cap.peer.pid().ok_or(Error::Forbidden)?;
+                        if peer_pid == 0 || peer_pid == cap.authority.pid {
+                            return Err(Error::Forbidden);
+                        }
+                        let Some(report) = &cap.client_self_report else {
+                            return Err(Error::Forbidden);
+                        };
+                        if check_client_self_report_for_host(&host, Role::Host, report).is_err() {
+                            return Err(Error::Forbidden);
+                        }
+                        Ok((cap.peer.uid(), peer_pid))
+                    })
+                    .map_err(|_| Error::Forbidden)??
+            }
+            None => {
+                let observed = crate::executor::observe_registered_process(
+                    host.host_uid,
+                    &host.code_digest,
+                    &host.host_workspace,
+                )?;
+                (observed.uid, observed.pid)
+            }
+        };
         if fingerprint(&provider)? != self.provider_digest
             || fingerprint(&host)? != self.host_digest
             || profile.provider_registration_id != provider.id
             || profile.host_registration_id != host.id
             || provider.model_digest != bound.request.model_digest
             || ctx.actor() != set.host.actor
-            || observed.uid != self.uid
-            || observed.pid != self.pid
+            || observed_uid != self.uid
+            || observed_pid != self.pid
         {
             return Err(Error::Forbidden);
         }
@@ -6449,17 +6956,54 @@ impl FormalTransportCapability {
         if ctx.actor() != set.host.actor || ctx.role() != Role::Host {
             return Err(Error::Forbidden);
         }
-        let observed = crate::executor::observe_registered_process(
-            host.host_uid,
-            &host.code_digest,
-            &host.host_workspace,
-        )?;
+        let (observed_uid, observed_pid) = match host.serving() {
+            Some(serving_host) => {
+                set.validate_serving_host(serving_host)?;
+                let host_digest = fingerprint(&host)?;
+                let set_digest = set.binding_digest()?;
+                let serving = &serving_host.serving_principal;
+                OPERATOR_CREDENTIAL
+                    .try_with(|cap| -> Result<(u32, u32)> {
+                        if cap.role != Role::Host
+                            || cap.namespace != ctx.namespace()
+                            || cap.actor != set.host.actor
+                            || cap.host_digest != host_digest
+                            || cap.principals.binding_digest()? != set_digest
+                            || cap.peer.uid() != set.host.uid
+                            || cap.authority.uid != serving.uid
+                            || cap.authority.executable_digest != serving.code_digest
+                        {
+                            return Err(Error::Forbidden);
+                        }
+                        let peer_pid = cap.peer.pid().ok_or(Error::Forbidden)?;
+                        if peer_pid == 0 || peer_pid == cap.authority.pid {
+                            return Err(Error::Forbidden);
+                        }
+                        let Some(report) = &cap.client_self_report else {
+                            return Err(Error::Forbidden);
+                        };
+                        if check_client_self_report_for_host(&host, Role::Host, report).is_err() {
+                            return Err(Error::Forbidden);
+                        }
+                        Ok((cap.peer.uid(), peer_pid))
+                    })
+                    .map_err(|_| Error::Forbidden)??
+            }
+            None => {
+                let observed = crate::executor::observe_registered_process(
+                    host.host_uid,
+                    &host.code_digest,
+                    &host.host_workspace,
+                )?;
+                (observed.uid, observed.pid)
+            }
+        };
         if fingerprint(&provider)? != self.provider_digest
             || fingerprint(&host)? != self.host_digest
             || profile.provider_registration_id != provider.id
             || profile.host_registration_id != host.id
-            || observed.pid != self.pid
-            || observed.uid != self.uid
+            || observed_pid != self.pid
+            || observed_uid != self.uid
             || provider.model_digest != request.model_digest
         {
             return Err(Error::Forbidden);
@@ -6507,14 +7051,23 @@ impl RegisteredExternalTransport {
         if ctx.actor() != set.host.actor || ctx.role() != Role::Host {
             return Err(Error::Forbidden);
         }
+        if let Some(serving_host) = host.serving() {
+            set.validate_serving_host(serving_host)?;
+        }
         read_typed_closure(&mut s, ctx, &[("artifact".into(), provider.id.clone())]).await?;
         s.commit().await?;
         let credential =
             std::env::var(&provider.credential_environment_key).map_err(|_| Error::Forbidden)?;
+        let cred_digest = hash(credential.as_bytes());
+        let socket_cred_invalid = if host.serving().is_some() {
+            cred_digest == set.host.credential_digest
+        } else {
+            cred_digest != set.host.credential_digest
+        };
         if credential.is_empty()
-            || hash(credential.as_bytes()) != provider.credential_principal
+            || cred_digest != provider.credential_principal
             || provider.credential_principal != host.host_principal
-            || hash(credential.as_bytes()) != set.host.credential_digest
+            || socket_cred_invalid
         {
             return Err(Error::Forbidden);
         }
@@ -6624,12 +7177,11 @@ impl crate::broker::ModelTransport for RegisteredExternalTransport {
                 "actual host application/mandatory context differs".into(),
             ));
         }
-        let mut messages =
-            vec![serde_json::json!({"role":"system","content":request.mandatory_context})];
-        for instruction in &request.projection.instructions {
-            messages.push(serde_json::json!({"role":"system","content":instruction}));
-        }
-        messages.push(serde_json::json!({"role":"user","content":request.task_input_utf8}));
+        let messages = formal_application_messages(
+            &request.mandatory_context,
+            &request.projection,
+            &request.task_input_utf8,
+        );
         let application_digest = fingerprint(&messages)?;
         let projection = evo_core::model_protocol::project_formal_chat_v1(
             &request.mandatory_context,
@@ -12864,6 +13416,11 @@ impl OwnedPrincipalAuthority {
             match host.serving() {
                 Some(serving_host) => {
                     set.validate_serving_host(serving_host)?;
+                    if set.host.credential_digest == p.credential_principal
+                        || set.host.credential_digest == host.host_principal
+                    {
+                        return Err(Error::Forbidden);
+                    }
                     (
                         serving_host.serving_principal.uid,
                         serving_host.serving_principal.code_digest.as_str(),
@@ -13149,7 +13706,22 @@ impl OwnedPrincipalAuthority {
         ctx: &Context,
         command: FormalOperatorCommand,
     ) -> OperatorOutcome {
-        OperatorOutcome::from(self.execute(ctx, command).await)
+        match command {
+            FormalOperatorCommand::Bootstrap
+                if self.service.host.complete().is_some()
+                    || self.service.host.serving().is_some() =>
+            {
+                OperatorOutcome::from(self.bootstrap_complete(ctx).await)
+            }
+            FormalOperatorCommand::RegisterProviderSource { provider } => OperatorOutcome::from(
+                self.execute(
+                    ctx,
+                    FormalOperatorCommand::RegisterProviderSource { provider },
+                )
+                .await,
+            ),
+            other => self.service.execute_outcome(&self.store, ctx, other).await,
+        }
     }
     async fn execute(&self, ctx: &Context, command: FormalOperatorCommand) -> Result<Value> {
         match command {
@@ -22835,7 +23407,7 @@ mod formal_socket_transport_status_tests {
         );
     }
 
-    async fn exchange_frame(
+    pub(super) async fn exchange_frame(
         service: &PrincipalAuthorityService,
         store: &Store,
         peer: crate::executor::ObservedPeerIdentity,
@@ -22863,7 +23435,7 @@ mod formal_socket_transport_status_tests {
         tokio::join!(serve, send)
     }
 
-    fn decode_framed_wire(raw: &[u8]) -> Value {
+    pub(super) fn decode_framed_wire(raw: &[u8]) -> Value {
         assert!(
             raw.len() >= 4,
             "expected framed response, got {} bytes",
@@ -24793,5 +25365,1715 @@ mod formal_bounded_chat_call_tests {
             );
             assert_eq!(wire_body.as_bytes(), expected_wire, "{tag}");
         }
+    }
+}
+
+#[cfg(test)]
+mod extract_request_and_host_self_observe_tests {
+    use super::formal_socket_transport_status_tests::{decode_framed_wire, exchange_frame};
+    use super::serving_witness_observation_tests::{
+        put_serving_audit, valid_v2_host_and_set, valid_v3_host_and_set,
+    };
+    use super::*;
+    use serde_json::json;
+
+    fn sample_v3_provider(
+        host: &LoadedRegisteredFormalHost,
+        provider_secret: &str,
+    ) -> RegisteredExternalProviderV3 {
+        let params = RegisteredExternalProviderV2 {
+            id: "provider-v3-split-1".into(),
+            schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+            namespace: host.namespace.clone(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://provider.invalid/v1/chat/completions".into(),
+            provider_model: "registered-model-v3".into(),
+            model_digest: hash(b"unused-rederived"),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+            credential_environment_key: "RSIA_TEST_V3_PROVIDER_SECRET".into(),
+            credential_principal: hash(provider_secret.as_bytes()),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1_000,
+            output_micros_per_million_tokens: 2_000,
+            max_output_tokens: 256,
+            authorized_by: host.authorized_by.clone(),
+            service_category: ExternalServiceCategory::Model,
+            protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+            sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            )
+            .unwrap(),
+            request_timeout_seconds: 45,
+        };
+        RegisteredExternalProviderV3::from_configuration(params).unwrap()
+    }
+
+    #[test]
+    fn extracted_request_bytes_match_registered_transport_byte_for_byte() {
+        let provider_secret = "provider-only-secret-distinct-32-bytes!";
+        let meter_secret = "meter-only-secret-distinct-32-bytes!!!!";
+        let (mut v3_host, _) = valid_v3_host_and_set(
+            2000,
+            hash(b"serving-bin"),
+            "/srv/serving".into(),
+            "SERVING_KEY",
+            "serving-secret-32-bytes-minimum-len!!",
+        );
+        v3_host.host_principal = hash(provider_secret.as_bytes());
+        v3_host.id = v3_host.recompute_id().unwrap();
+        let loaded: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+        let provider_v3 = sample_v3_provider(&loaded, provider_secret);
+        let frozen: FrozenProviderRegistration =
+            serde_json::from_value(serde_json::to_value(&provider_v3).unwrap()).unwrap();
+
+        let projection_input = evo_core::contract::RunProjection {
+            bundle_digest: hash(b"bundle-1"),
+            instructions: vec![
+                "First skill instruction.".into(),
+                "Second skill instruction.".into(),
+            ],
+            tools: vec![],
+        };
+        let mandatory_context = "Mandatory host context.";
+        let task_input_utf8 = "Evaluate this exact prompt.";
+
+        // Application messages match execute_formal's exact ordering.
+        let extracted_msgs =
+            formal_application_messages(mandatory_context, &projection_input, task_input_utf8);
+        let expected_msgs = vec![
+            json!({"role":"system","content":mandatory_context}),
+            json!({"role":"system","content":"First skill instruction."}),
+            json!({"role":"system","content":"Second skill instruction."}),
+            json!({"role":"user","content":task_input_utf8}),
+        ];
+        assert_eq!(extracted_msgs, expected_msgs);
+
+        // Projection and HTTP request built standalone from RegisteredExternalProviderV3
+        // match FrozenProviderRegistration + build_registered_chat_http_request byte-for-byte.
+        let extracted_proj = project_formal_chat_v1(
+            mandatory_context,
+            &projection_input,
+            task_input_utf8,
+            &provider_v3,
+        )
+        .unwrap();
+        let legacy_proj = evo_core::model_protocol::project_formal_chat_v1(
+            mandatory_context,
+            &projection_input,
+            task_input_utf8,
+            &frozen.projection_input(),
+        )
+        .unwrap();
+        assert_eq!(extracted_proj.wire_utf8(), legacy_proj.wire_utf8());
+
+        let extracted_req =
+            build_registered_chat_http_request_v3(&provider_v3, provider_secret, &extracted_proj)
+                .unwrap();
+        let legacy_req =
+            build_registered_chat_http_request(&frozen, provider_secret, &legacy_proj).unwrap();
+
+        assert_eq!(extracted_req.method(), legacy_req.method());
+        assert_eq!(extracted_req.url().as_str(), legacy_req.url().as_str());
+        assert_eq!(extracted_req.timeout(), legacy_req.timeout());
+        assert_eq!(
+            extracted_req.headers().get(reqwest::header::CONTENT_TYPE),
+            legacy_req.headers().get(reqwest::header::CONTENT_TYPE)
+        );
+        assert_eq!(
+            extracted_req
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .unwrap()
+                .as_bytes(),
+            legacy_req
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .unwrap()
+                .as_bytes()
+        );
+        assert_eq!(
+            extracted_req.body().unwrap().as_bytes().unwrap(),
+            legacy_req.body().unwrap().as_bytes().unwrap(),
+            "extracted HTTP body bytes must be byte-for-byte identical"
+        );
+
+        // Wrong or empty provider credential must be refused.
+        assert!(matches!(
+            build_registered_chat_http_request_v3(&provider_v3, "wrong-secret", &extracted_proj),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            build_registered_chat_http_request_v3(&provider_v3, "", &extracted_proj),
+            Err(Error::Forbidden)
+        ));
+
+        // Out-of-range timeout must be refused.
+        let mut bad_timeout = provider_v3.clone();
+        bad_timeout.request_timeout_seconds = 0;
+        assert!(
+            project_formal_chat_v1(
+                mandatory_context,
+                &projection_input,
+                task_input_utf8,
+                &bad_timeout,
+            )
+            .is_err()
+        );
+        assert!(
+            build_registered_chat_http_request_v3(&bad_timeout, provider_secret, &extracted_proj)
+                .is_err()
+        );
+        bad_timeout.request_timeout_seconds = 121;
+        assert!(
+            build_registered_chat_http_request_v3(&bad_timeout, provider_secret, &extracted_proj)
+                .is_err()
+        );
+
+        // Response body submission guard: allows clean JSON <= 2 MiB, rejects > 2 MiB,
+        // non-JSON, raw secret leakage, and JSON \uXXXX escaped secret leakage.
+        let ok_body = br#"{"id":"resp-1","model":"registered-model-v3","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+        assert_eq!(
+            validate_submitted_provider_response_bytes(ok_body, &[provider_secret, meter_secret])
+                .unwrap(),
+            std::str::from_utf8(ok_body).unwrap()
+        );
+        assert!(
+            validate_submitted_provider_response_bytes(b"not-json", &[provider_secret]).is_err()
+        );
+        let oversize = vec![b' '; 2 * 1024 * 1024 + 1];
+        assert!(validate_submitted_provider_response_bytes(&oversize, &[provider_secret]).is_err());
+        let raw_leak = format!(r#"{{"id":"{provider_secret}"}}"#);
+        assert!(
+            validate_submitted_provider_response_bytes(
+                raw_leak.as_bytes(),
+                &[provider_secret, meter_secret]
+            )
+            .is_err()
+        );
+        // Escape the first letter 'm' of meter_secret as \u006d to defeat naive substring scans.
+        let escaped_meter = format!("\\u006d{}", &meter_secret[1..]);
+        let escaped_leak = format!(r#"{{"id":"{escaped_meter}"}}"#);
+        assert!(
+            validate_submitted_provider_response_bytes(
+                escaped_leak.as_bytes(),
+                &[provider_secret, meter_secret]
+            )
+            .is_err()
+        );
+
+        // Streaming token scanner checks (plan2:D-113, plan2:D-121): duplicate keys,
+        // key names, JSON escapes, nested JSON depth limit 4, empty secrets list/entry.
+        let slash_secret = "slash-secret/part-a/part-b-32-bytes!";
+        let secrets = [provider_secret, meter_secret, slash_secret];
+        let esc_first = |s: &str| {
+            let b = s.as_bytes()[0];
+            format!("\\u{:04x}{}", b, &s[1..])
+        };
+        let esc_all = |s: &str| {
+            s.bytes()
+                .map(|b| format!("\\u{:04x}", b))
+                .collect::<String>()
+        };
+
+        // Duplicate keys: shadowed first value, reversed order, and first key name.
+        let dup_first_val = format!(r#"{{"id":"{}","id":"x"}}"#, esc_first(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(dup_first_val.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let dup_second_val = format!(r#"{{"id":"x","id":"{}"}}"#, esc_first(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(dup_second_val.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let dup_first_key = format!(r#"{{"{}":"1","id":"2","id":"3"}}"#, esc_first(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(dup_first_key.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+
+        // T2: key name containing raw secret and \uXXXX-escaped secret.
+        let raw_key = format!(r#"{{"{provider_secret}":"v"}}"#);
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(raw_key.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let esc_key = format!(r#"{{"{}":"v"}}"#, esc_first(provider_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(esc_key.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+
+        // T3: value with all-\uXXXX escape, single-char \uXXXX escape, and \/ escape.
+        let val_all_esc = format!(r#"{{"v":"{}"}}"#, esc_all(provider_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(val_all_esc.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let val_one_esc = format!(r#"{{"v":"{}"}}"#, esc_first(provider_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(val_one_esc.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let slash_escaped = slash_secret.replace('/', r"\/");
+        let val_slash_esc = format!(r#"{{"v":"{slash_escaped}"}}"#);
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(val_slash_esc.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+
+        // T4: nested JSON-in-string (1 layer with re-escaped secret -> Forbidden;
+        //     5 layers -> Forbidden; 3 layers clean -> Ok).
+        let inner_escaped_json = format!(r#"{{"msg":"{}"}}"#, esc_first(meter_secret));
+        let nested_1_leak = serde_json::json!({ "error": inner_escaped_json }).to_string();
+        assert!(!nested_1_leak.contains(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(nested_1_leak.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let wrap_layers = |layers: usize, leaf: &str| -> String {
+            let mut cur = serde_json::json!({ "msg": leaf }).to_string();
+            for i in 0..layers {
+                cur = serde_json::json!({ format!("l{i}"): cur }).to_string();
+            }
+            cur
+        };
+        let nested_3_clean = wrap_layers(3, "clean-leaf");
+        assert_eq!(
+            validate_submitted_provider_response_bytes(nested_3_clean.as_bytes(), &secrets)
+                .unwrap(),
+            nested_3_clean
+        );
+        let nested_4_over_depth = wrap_layers(4, "clean-leaf");
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(nested_4_over_depth.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let nested_5_over_depth = wrap_layers(5, "clean-leaf");
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(nested_5_over_depth.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+
+        // T5: array, deep object, and clean payload with duplicate keys (allowed).
+        let in_array = format!(r#"{{"arr":[1,true,null,["{}"]]}}"#, esc_first(meter_secret));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(in_array.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let in_deep_obj = format!(
+            r#"{{"a":{{"b":{{"c":{{"d":"{}"}}}}}}}}"#,
+            esc_first(provider_secret)
+        );
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(in_deep_obj.as_bytes(), &secrets),
+            Err(Error::Forbidden)
+        ));
+        let clean_dup_keys =
+            br#"{"id":"first","id":"second","choices":[{"message":{"content":"ok"}}]}"#;
+        assert_eq!(
+            validate_submitted_provider_response_bytes(clean_dup_keys, &secrets).unwrap(),
+            std::str::from_utf8(clean_dup_keys).unwrap()
+        );
+
+        // T6: empty forbidden_secrets list or list containing an empty string -> Forbidden.
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(ok_body, &[]),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            validate_submitted_provider_response_bytes(ok_body, &[provider_secret, ""]),
+            Err(Error::Forbidden)
+        ));
+        // Order preserved: >2 MiB and invalid UTF-8 still return Conflict with fixed message.
+        let oversize_err =
+            validate_submitted_provider_response_bytes(&oversize, &secrets).unwrap_err();
+        assert!(matches!(oversize_err, Error::Conflict(_)));
+        let bad_utf8_err =
+            validate_submitted_provider_response_bytes(&[0xff, 0xfe], &secrets).unwrap_err();
+        assert!(matches!(bad_utf8_err, Error::Conflict(_)));
+        let bad_json_err =
+            validate_submitted_provider_response_bytes(b"{not-json", &secrets).unwrap_err();
+        assert!(matches!(bad_json_err, Error::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn host_socket_credential_distinct_from_provider_and_meter_secrets_v3_vs_v2() {
+        const CHILD: &str = "RSIA_HOST_CRED_SPLIT_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_CRED_SPLIT_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-split-fixture-secret-32-byte!";
+        const PROVIDER_KEY: &str = "RSIA_TEST_CRED_SPLIT_PROVIDER_KEY";
+        const PROVIDER_SECRET: &str = "provider-split-fixture-secret-32-byt!";
+        const HOST_SOCKET_SECRET: &str = "host-fixture-secret-32-bytes-minimum!";
+        const GRADER_KEY: &str = "RSIA_TEST_CRED_SPLIT_GRADER_KEY";
+        const GRADER_SECRET: &str = "grader-split-fixture-secret-32-bytes!";
+        const DONE: &str = "HOST-CRED-SPLIT-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::extract_request_and_host_self_observe_tests::host_socket_credential_distinct_from_provider_and_meter_secrets_v3_vs_v2",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .env(PROVIDER_KEY, PROVIDER_SECRET)
+                .env(GRADER_KEY, GRADER_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        // 1) V3 validate_serving_host refuses host.credential_digest == host.host_principal.
+        let (mut bad_v3_host, mut bad_v3_set) = valid_v3_host_and_set(
+            self_peer.uid(),
+            exe_digest.clone(),
+            cwd.to_string_lossy().into_owned(),
+            SERVING_KEY,
+            SERVING_SECRET,
+        );
+        bad_v3_host.host_principal = hash(HOST_SOCKET_SECRET.as_bytes());
+        bad_v3_host.id = bad_v3_host.recompute_id().unwrap();
+        bad_v3_set.host_registration_id = bad_v3_host.id.clone();
+        bad_v3_set.id = format!("formal-principals-{}", bad_v3_host.id);
+        bad_v3_set.host.principal = bad_v3_host.host_principal.clone();
+        bad_v3_set.host.credential_digest = bad_v3_host.host_principal.clone();
+        bad_v3_host.credential_binding_digest = bad_v3_set.credential_binding_digest_v2().unwrap();
+        bad_v3_host.id = bad_v3_host.recompute_id().unwrap();
+        bad_v3_set.host_registration_id = bad_v3_host.id.clone();
+        bad_v3_set.id = format!("formal-principals-{}", bad_v3_host.id);
+        assert!(
+            matches!(
+                bad_v3_set.validate_serving_host(&bad_v3_host),
+                Err(Error::Forbidden)
+            ),
+            "V3 host validation must reject host socket credential == host_principal"
+        );
+
+        // 2) Valid V3 host where host_principal == hash(PROVIDER_SECRET) != hash(HOST_SOCKET_SECRET).
+        let (mut v3_host, mut v3_set) = valid_v3_host_and_set(
+            self_peer.uid(),
+            exe_digest.clone(),
+            cwd.to_string_lossy().into_owned(),
+            SERVING_KEY,
+            SERVING_SECRET,
+        );
+        v3_host.host_principal = hash(PROVIDER_SECRET.as_bytes());
+        v3_set.host.principal = v3_host.host_principal.clone();
+        v3_set.host.credential_digest = hash(HOST_SOCKET_SECRET.as_bytes());
+        v3_host.credential_binding_digest = v3_set.credential_binding_digest_v2().unwrap();
+        v3_host.id = v3_host.recompute_id().unwrap();
+        v3_set.host_registration_id = v3_host.id.clone();
+        v3_set.id = format!("formal-principals-{}", v3_host.id);
+        v3_set.validate_serving_host(&v3_host).unwrap();
+        let loaded_v3: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+
+        let store = Store::open(&cwd.join("v3_cred_split.sqlite3"))
+            .await
+            .unwrap();
+        let admin_ctx =
+            Context::new(&v3_host.namespace, &v3_set.administrator.actor, Role::Admin).unwrap();
+        let serving_ctx = Context::new(
+            &v3_host.namespace,
+            &v3_host.serving_principal.actor,
+            Role::Worker,
+        )
+        .unwrap();
+
+        // Persist bootstrapped V3 host + PrincipalSetObservationV2.
+        let obs_v2 = PrincipalSetObservationV2 {
+            id: v3_set.id.clone(),
+            schema_version: PRINCIPAL_SET_OBSERVATION_SCHEMA_V2.into(),
+            namespace: v3_host.namespace.clone(),
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: v3_set.clone(),
+            serving_pid: std::process::id(),
+            serving_uid: self_peer.uid(),
+            serving_executable_digest: exe_digest.clone(),
+            serving_workspace: cwd.to_string_lossy().into_owned(),
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            immutable(&mut s, &admin_ctx, "artifact", &loaded_v3.id, &loaded_v3)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &loaded_v3.id, &loaded_v3)
+                .await
+                .unwrap();
+            immutable(&mut s, &serving_ctx, "artifact", &obs_v2.id, &obs_v2)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &obs_v2.id, &obs_v2)
+                .await
+                .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx.namespace(),
+                serving_ctx.actor(),
+                "artifact",
+                &obs_v2.id,
+                &serde_json::to_value(&obs_v2).unwrap(),
+            )
+            .await;
+            let action = PrincipalAction {
+                id: principal_action_id("artifact", &loaded_v3.id, Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v3_host.namespace.clone(),
+                host_registration_id: loaded_v3.id.clone(),
+                host_digest: fingerprint(&loaded_v3).unwrap(),
+                principal_set_digest: v3_set.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v3_set.administrator.actor.clone(),
+                uid: v3_set.administrator.uid,
+                principal: v3_set.administrator.principal.clone(),
+                credential_digest: v3_set.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: loaded_v3.id.clone(),
+                subject_content_digest: content_digest(&loaded_v3).unwrap(),
+                operation: "bootstrap".into(),
+                authenticated_request_digest: FormalOperatorCommand::Bootstrap
+                    .authentication_digest()
+                    .unwrap(),
+                peer_uid: v3_set.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(9001),
+                authority_pid: std::process::id(),
+                authority_uid: self_peer.uid(),
+                authority_executable_digest: exe_digest.clone(),
+            };
+            immutable(&mut s, &serving_ctx, "artifact", &action.id, &action)
+                .await
+                .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx.namespace(),
+                serving_ctx.actor(),
+                "artifact",
+                &action.id,
+                &serde_json::to_value(&action).unwrap(),
+            )
+            .await;
+            s.commit().await.unwrap();
+        }
+
+        // 3) RegisterMeter refuses meter.credential_principal == set.host.credential_digest (zero writes),
+        //    and accepts a distinct meter.credential_principal.
+        let audit_before_meter = store.verify_audit(&admin_ctx).await.unwrap();
+        let bad_meter = RegisteredResourceInstrumentation {
+            id: "meter-bad-cred-1".into(),
+            schema_version: METER_SCHEMA.into(),
+            namespace: v3_host.namespace.clone(),
+            host_registration_id: loaded_v3.id.clone(),
+            endpoint: "https://meter.invalid/v1/measure".into(),
+            instrumentation_code_digest: hash(b"meter-code"),
+            credential_environment_key: "RSIA_TEST_METER_KEY".into(),
+            credential_principal: v3_set.host.credential_digest.clone(),
+            authorized_by: admin_ctx.actor().into(),
+        };
+        let service = PrincipalAuthorityService::new(loaded_v3.clone(), v3_set.clone()).unwrap();
+        let admin_peer = crate::executor::ObservedPeerIdentity::for_test(
+            v3_set.administrator.uid,
+            100,
+            Some(9002),
+        );
+        let bad_meter_cap = OperatorCredential {
+            namespace: admin_ctx.namespace().into(),
+            actor: admin_ctx.actor().into(),
+            role: Role::Admin,
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: v3_set.clone(),
+            peer: admin_peer.clone(),
+            authority: service.observed.clone(),
+            operation: "register_meter".into(),
+            request_digest: FormalOperatorCommand::RegisterMeter {
+                meter: Box::new(bad_meter.clone()),
+            }
+            .authentication_digest()
+            .unwrap(),
+            client_self_report: None,
+        };
+        let bad_meter_res = OPERATOR_CREDENTIAL
+            .scope(
+                bad_meter_cap,
+                FormalRegistry::register_resource_instrumentation(&admin_ctx, &store, bad_meter),
+            )
+            .await;
+        assert!(
+            matches!(bad_meter_res, Err(Error::Forbidden)),
+            "RegisterMeter on V3 must refuse meter credential == host socket credential"
+        );
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_meter
+        );
+
+        let good_meter = RegisteredResourceInstrumentation {
+            id: "meter-good-cred-1".into(),
+            schema_version: METER_SCHEMA.into(),
+            namespace: v3_host.namespace.clone(),
+            host_registration_id: loaded_v3.id.clone(),
+            endpoint: "https://meter.invalid/v1/measure".into(),
+            instrumentation_code_digest: hash(b"meter-code"),
+            credential_environment_key: "RSIA_TEST_METER_KEY".into(),
+            credential_principal: hash(b"distinct-meter-secret-32-bytes-long!"),
+            authorized_by: admin_ctx.actor().into(),
+        };
+        let good_meter_cap = OperatorCredential {
+            namespace: admin_ctx.namespace().into(),
+            actor: admin_ctx.actor().into(),
+            role: Role::Admin,
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: v3_set.clone(),
+            peer: admin_peer.clone(),
+            authority: service.observed.clone(),
+            operation: "register_meter".into(),
+            request_digest: FormalOperatorCommand::RegisterMeter {
+                meter: Box::new(good_meter.clone()),
+            }
+            .authentication_digest()
+            .unwrap(),
+            client_self_report: None,
+        };
+        OPERATOR_CREDENTIAL
+            .scope(
+                good_meter_cap,
+                FormalRegistry::register_resource_instrumentation(&admin_ctx, &store, good_meter),
+            )
+            .await
+            .unwrap();
+
+        // 4) RegisterProvider (V1) on V3 host refuses credential_principal == set.host.credential_digest
+        //    (and distinct credential_principal == host.host_principal succeeds).
+        let audit_before_prov = store.verify_audit(&admin_ctx).await.unwrap();
+        let bad_prov = RegisteredExternalProvider {
+            id: "prov-bad-cred-1".into(),
+            schema_version: PROVIDER_SCHEMA.into(),
+            namespace: v3_host.namespace.clone(),
+            host_registration_id: loaded_v3.id.clone(),
+            endpoint: "https://provider.invalid/v1/chat/completions".into(),
+            provider_model: "model-1".into(),
+            model_digest: hash(b"m1"),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+            credential_environment_key: PROVIDER_KEY.into(),
+            credential_principal: v3_set.host.credential_digest.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1,
+            output_micros_per_million_tokens: 2,
+            max_output_tokens: 128,
+            authorized_by: admin_ctx.actor().into(),
+        };
+        let bad_prov_cap = OperatorCredential {
+            namespace: admin_ctx.namespace().into(),
+            actor: admin_ctx.actor().into(),
+            role: Role::Admin,
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: v3_set.clone(),
+            peer: admin_peer.clone(),
+            authority: service.observed.clone(),
+            operation: "register_provider".into(),
+            request_digest: FormalOperatorCommand::RegisterProvider {
+                provider: Box::new(bad_prov.clone()),
+            }
+            .authentication_digest()
+            .unwrap(),
+            client_self_report: None,
+        };
+        assert!(matches!(
+            OPERATOR_CREDENTIAL
+                .scope(
+                    bad_prov_cap,
+                    FormalRegistry::register_provider(&admin_ctx, &store, bad_prov),
+                )
+                .await,
+            Err(Error::Forbidden)
+        ));
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_before_prov
+        );
+
+        // 5) RegisteredExternalTransport::connect on V3 succeeds with distinct PROVIDER_SECRET
+        //    (whose digest != set.host.credential_digest) when host process matches!
+        let mut v3_host_as_host = v3_host.clone();
+        v3_host_as_host.host_uid = self_peer.uid();
+        v3_host_as_host.code_digest = exe_digest.clone();
+        v3_host_as_host.host_workspace = cwd.to_string_lossy().into_owned();
+        v3_host_as_host.serving_principal.uid = self_peer.uid().wrapping_add(50);
+        v3_host_as_host.serving_principal.workspace = "/srv/serving-distinct".into();
+        let mut v3_set_as_host = v3_set.clone();
+        v3_set_as_host.host.uid = v3_host_as_host.host_uid;
+        v3_set_as_host.worker.uid = v3_host_as_host.serving_principal.uid;
+        v3_host_as_host.credential_binding_digest =
+            v3_set_as_host.credential_binding_digest_v2().unwrap();
+        v3_host_as_host.id = v3_host_as_host.recompute_id().unwrap();
+        v3_set_as_host.host_registration_id = v3_host_as_host.id.clone();
+        v3_set_as_host.id = format!("formal-principals-{}", v3_host_as_host.id);
+        let loaded_v3_host: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host_as_host).unwrap()).unwrap();
+        let prov_v3_connect = {
+            let mut p = sample_v3_provider(&loaded_v3_host, PROVIDER_SECRET);
+            p.credential_environment_key = PROVIDER_KEY.into();
+            RegisteredExternalProviderV3::from_configuration(p.parameters_v2()).unwrap()
+        };
+        assert_eq!(
+            read_registered_provider_credential_v3(&prov_v3_connect).unwrap(),
+            PROVIDER_SECRET
+        );
+        let obs_host_v2 = PrincipalSetObservationV2 {
+            id: v3_set_as_host.id.clone(),
+            schema_version: PRINCIPAL_SET_OBSERVATION_SCHEMA_V2.into(),
+            namespace: v3_host_as_host.namespace.clone(),
+            host_digest: fingerprint(&loaded_v3_host).unwrap(),
+            principals: v3_set_as_host.clone(),
+            serving_pid: 4444,
+            serving_uid: v3_host_as_host.serving_principal.uid,
+            serving_executable_digest: v3_host_as_host.serving_principal.code_digest.clone(),
+            serving_workspace: v3_host_as_host.serving_principal.workspace.clone(),
+        };
+        let serving_ctx_2 = Context::new(
+            &v3_host_as_host.namespace,
+            &v3_host_as_host.serving_principal.actor,
+            Role::Worker,
+        )
+        .unwrap();
+        {
+            let mut s = store.session().await.unwrap();
+            immutable(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &loaded_v3_host.id,
+                &loaded_v3_host,
+            )
+            .await
+            .unwrap();
+            write_content_witness(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &loaded_v3_host.id,
+                &loaded_v3_host,
+            )
+            .await
+            .unwrap();
+            immutable(
+                &mut s,
+                &serving_ctx_2,
+                "artifact",
+                &obs_host_v2.id,
+                &obs_host_v2,
+            )
+            .await
+            .unwrap();
+            write_content_witness(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &obs_host_v2.id,
+                &obs_host_v2,
+            )
+            .await
+            .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx_2.namespace(),
+                serving_ctx_2.actor(),
+                "artifact",
+                &obs_host_v2.id,
+                &serde_json::to_value(&obs_host_v2).unwrap(),
+            )
+            .await;
+            let host_action = PrincipalAction {
+                id: principal_action_id("artifact", &loaded_v3_host.id, Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v3_host_as_host.namespace.clone(),
+                host_registration_id: loaded_v3_host.id.clone(),
+                host_digest: fingerprint(&loaded_v3_host).unwrap(),
+                principal_set_digest: v3_set_as_host.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v3_set_as_host.administrator.actor.clone(),
+                uid: v3_set_as_host.administrator.uid,
+                principal: v3_set_as_host.administrator.principal.clone(),
+                credential_digest: v3_set_as_host.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: loaded_v3_host.id.clone(),
+                subject_content_digest: content_digest(&loaded_v3_host).unwrap(),
+                operation: "bootstrap".into(),
+                authenticated_request_digest: FormalOperatorCommand::Bootstrap
+                    .authentication_digest()
+                    .unwrap(),
+                peer_uid: v3_set_as_host.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(9010),
+                authority_pid: 4444,
+                authority_uid: v3_host_as_host.serving_principal.uid,
+                authority_executable_digest: v3_host_as_host.serving_principal.code_digest.clone(),
+            };
+            immutable(
+                &mut s,
+                &serving_ctx_2,
+                "artifact",
+                &host_action.id,
+                &host_action,
+            )
+            .await
+            .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx_2.namespace(),
+                serving_ctx_2.actor(),
+                "artifact",
+                &host_action.id,
+                &serde_json::to_value(&host_action).unwrap(),
+            )
+            .await;
+            immutable(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &prov_v3_connect.id,
+                &prov_v3_connect,
+            )
+            .await
+            .unwrap();
+            write_content_witness(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &prov_v3_connect.id,
+                &prov_v3_connect,
+            )
+            .await
+            .unwrap();
+            let prov_action = PrincipalAction {
+                id: principal_action_id("artifact", &prov_v3_connect.id, Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v3_host_as_host.namespace.clone(),
+                host_registration_id: loaded_v3_host.id.clone(),
+                host_digest: fingerprint(&loaded_v3_host).unwrap(),
+                principal_set_digest: v3_set_as_host.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v3_set_as_host.administrator.actor.clone(),
+                uid: v3_set_as_host.administrator.uid,
+                principal: v3_set_as_host.administrator.principal.clone(),
+                credential_digest: v3_set_as_host.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: prov_v3_connect.id.clone(),
+                subject_content_digest: content_digest(&prov_v3_connect).unwrap(),
+                operation: "register_provider".into(),
+                authenticated_request_digest: provider_v3_command_digest(&prov_v3_connect).unwrap(),
+                peer_uid: v3_set_as_host.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(9011),
+                authority_pid: 4444,
+                authority_uid: v3_host_as_host.serving_principal.uid,
+                authority_executable_digest: v3_host_as_host.serving_principal.code_digest.clone(),
+            };
+            immutable(
+                &mut s,
+                &serving_ctx_2,
+                "artifact",
+                &prov_action.id,
+                &prov_action,
+            )
+            .await
+            .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx_2.namespace(),
+                serving_ctx_2.actor(),
+                "artifact",
+                &prov_action.id,
+                &serde_json::to_value(&prov_action).unwrap(),
+            )
+            .await;
+            s.put_edge(
+                &admin_ctx,
+                "artifact",
+                &prov_v3_connect.id,
+                "artifact",
+                &loaded_v3_host.id,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        let host_ctx = Context::new(
+            &v3_host_as_host.namespace,
+            &v3_set_as_host.host.actor,
+            Role::Host,
+        )
+        .unwrap();
+        let connected = RegisteredExternalTransport::connect(
+            &host_ctx,
+            &store,
+            &prov_v3_connect.id,
+        )
+        .await
+        .expect(
+            "V3 connect must succeed with provider secret distinct from host socket credential",
+        );
+        assert_eq!(connected.provider.id, prov_v3_connect.id);
+        store.close().await;
+
+        // 6) V2 invariance control: RegisteredExternalTransport::connect STILL requires
+        //    hash(provider_secret) == set.host.credential_digest (succeeds when equal,
+        //    fails when unequal).
+        let self_uid = self_peer.uid();
+        let run_v2_connect = |socket_secret: &str, db_name: &str| {
+            let cwd = cwd.clone();
+            let exe_digest = exe_digest.clone();
+            let socket_secret = socket_secret.to_owned();
+            let db_name = db_name.to_owned();
+            async move {
+                let (mut v2_host, mut v2_set) = valid_v2_host_and_set(
+                    self_uid.wrapping_add(60),
+                    hash(b"v2-grader-distinct-bin"),
+                    "/srv/v2-grader-distinct".into(),
+                    GRADER_KEY,
+                    GRADER_SECRET,
+                );
+                v2_host.host_uid = self_uid;
+                v2_host.code_digest = exe_digest.clone();
+                v2_host.host_workspace = cwd.to_string_lossy().into_owned();
+                v2_host.isolated_workspace_digest = hash(v2_host.host_workspace.as_bytes());
+                v2_host.host_principal = hash(PROVIDER_SECRET.as_bytes());
+                v2_set.host.uid = v2_host.host_uid;
+                v2_set.host.principal = v2_host.host_principal.clone();
+                v2_set.host.credential_digest = hash(socket_secret.as_bytes());
+                v2_host.credential_binding_digest = v2_set.credential_binding_digest_v2().unwrap();
+                v2_host.id = v2_host.recompute_id().unwrap();
+                v2_set.host_registration_id = v2_host.id.clone();
+                v2_set.id = format!("formal-principals-{}", v2_host.id);
+                let loaded_v2: LoadedRegisteredFormalHost = v2_host.clone().into();
+                let v2_store = Store::open(&cwd.join(db_name)).await.unwrap();
+                let v2_admin =
+                    Context::new(&v2_host.namespace, &v2_set.administrator.actor, Role::Admin)
+                        .unwrap();
+                let v2_grader =
+                    Context::new(&v2_host.namespace, &v2_set.grader.actor, Role::Evaluator)
+                        .unwrap();
+                let v2_prov = {
+                    let mut p = sample_v3_provider(&loaded_v2, PROVIDER_SECRET);
+                    p.credential_environment_key = PROVIDER_KEY.into();
+                    RegisteredExternalProviderV3::from_configuration(p.parameters_v2()).unwrap()
+                };
+                let v2_obs = PrincipalSetObservation {
+                    id: v2_set.id.clone(),
+                    schema_version: "rsia.formal_principal_set_observation.v1".into(),
+                    namespace: v2_host.namespace.clone(),
+                    host_digest: fingerprint(&loaded_v2).unwrap(),
+                    principals: v2_set.clone(),
+                    grader_pid: 5555,
+                    grader_uid: v2_host.grader_uid,
+                    grader_executable_digest: v2_host.grader_code_digest.clone(),
+                    grader_workspace: v2_host.grader_workspace.clone(),
+                };
+                {
+                    let mut s = v2_store.session().await.unwrap();
+                    immutable(&mut s, &v2_admin, "artifact", &loaded_v2.id, &loaded_v2)
+                        .await
+                        .unwrap();
+                    write_content_witness(&mut s, &v2_admin, "artifact", &loaded_v2.id, &loaded_v2)
+                        .await
+                        .unwrap();
+                    immutable(&mut s, &v2_admin, "artifact", &v2_obs.id, &v2_obs)
+                        .await
+                        .unwrap();
+                    write_content_witness(&mut s, &v2_admin, "artifact", &v2_obs.id, &v2_obs)
+                        .await
+                        .unwrap();
+                    write_content_witness(&mut s, &v2_grader, "artifact", &v2_obs.id, &v2_obs)
+                        .await
+                        .unwrap();
+                    let v2_host_action = PrincipalAction {
+                        id: principal_action_id("artifact", &loaded_v2.id, Role::Admin).unwrap(),
+                        schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                        namespace: v2_host.namespace.clone(),
+                        host_registration_id: loaded_v2.id.clone(),
+                        host_digest: fingerprint(&loaded_v2).unwrap(),
+                        principal_set_digest: v2_set.binding_digest().unwrap(),
+                        role: Role::Admin,
+                        actor: v2_set.administrator.actor.clone(),
+                        uid: v2_set.administrator.uid,
+                        principal: v2_set.administrator.principal.clone(),
+                        credential_digest: v2_set.administrator.credential_digest.clone(),
+                        subject_kind: "artifact".into(),
+                        subject_id: loaded_v2.id.clone(),
+                        subject_content_digest: content_digest(&loaded_v2).unwrap(),
+                        operation: "bootstrap".into(),
+                        authenticated_request_digest: FormalOperatorCommand::Bootstrap
+                            .authentication_digest()
+                            .unwrap(),
+                        peer_uid: v2_set.administrator.uid,
+                        peer_gid: Some(100),
+                        peer_pid: Some(9020),
+                        authority_pid: 5555,
+                        authority_uid: v2_host.grader_uid,
+                        authority_executable_digest: v2_host.grader_code_digest.clone(),
+                    };
+                    immutable(
+                        &mut s,
+                        &v2_grader,
+                        "artifact",
+                        &v2_host_action.id,
+                        &v2_host_action,
+                    )
+                    .await
+                    .unwrap();
+                    write_content_witness(
+                        &mut s,
+                        &v2_grader,
+                        "artifact",
+                        &v2_host_action.id,
+                        &v2_host_action,
+                    )
+                    .await
+                    .unwrap();
+                    immutable(&mut s, &v2_admin, "artifact", &v2_prov.id, &v2_prov)
+                        .await
+                        .unwrap();
+                    write_content_witness(&mut s, &v2_admin, "artifact", &v2_prov.id, &v2_prov)
+                        .await
+                        .unwrap();
+                    let v2_prov_action = PrincipalAction {
+                        id: principal_action_id("artifact", &v2_prov.id, Role::Admin).unwrap(),
+                        schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                        namespace: v2_host.namespace.clone(),
+                        host_registration_id: loaded_v2.id.clone(),
+                        host_digest: fingerprint(&loaded_v2).unwrap(),
+                        principal_set_digest: v2_set.binding_digest().unwrap(),
+                        role: Role::Admin,
+                        actor: v2_set.administrator.actor.clone(),
+                        uid: v2_set.administrator.uid,
+                        principal: v2_set.administrator.principal.clone(),
+                        credential_digest: v2_set.administrator.credential_digest.clone(),
+                        subject_kind: "artifact".into(),
+                        subject_id: v2_prov.id.clone(),
+                        subject_content_digest: content_digest(&v2_prov).unwrap(),
+                        operation: "register_provider".into(),
+                        authenticated_request_digest: provider_v3_command_digest(&v2_prov).unwrap(),
+                        peer_uid: v2_set.administrator.uid,
+                        peer_gid: Some(100),
+                        peer_pid: Some(9021),
+                        authority_pid: 5555,
+                        authority_uid: v2_host.grader_uid,
+                        authority_executable_digest: v2_host.grader_code_digest.clone(),
+                    };
+                    immutable(
+                        &mut s,
+                        &v2_grader,
+                        "artifact",
+                        &v2_prov_action.id,
+                        &v2_prov_action,
+                    )
+                    .await
+                    .unwrap();
+                    write_content_witness(
+                        &mut s,
+                        &v2_grader,
+                        "artifact",
+                        &v2_prov_action.id,
+                        &v2_prov_action,
+                    )
+                    .await
+                    .unwrap();
+                    s.put_edge(
+                        &v2_admin,
+                        "artifact",
+                        &v2_prov.id,
+                        "artifact",
+                        &loaded_v2.id,
+                    )
+                    .await
+                    .unwrap();
+                    s.commit().await.unwrap();
+                }
+                let v2_host_ctx =
+                    Context::new(&v2_host.namespace, &v2_set.host.actor, Role::Host).unwrap();
+                let res =
+                    RegisteredExternalTransport::connect(&v2_host_ctx, &v2_store, &v2_prov.id)
+                        .await;
+                v2_store.close().await;
+                res.map(|t| t.provider.id.clone())
+            }
+        };
+        assert!(
+            run_v2_connect(PROVIDER_SECRET, "v2_cred_ok.sqlite3")
+                .await
+                .is_ok(),
+            "V2 connect must succeed when provider secret matches set.host.credential_digest"
+        );
+        assert!(
+            matches!(
+                run_v2_connect(HOST_SOCKET_SECRET, "v2_cred_mismatch.sqlite3").await,
+                Err(Error::Forbidden)
+            ),
+            "V2 connect must remain unchanged and reject provider secret != set.host.credential_digest"
+        );
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn v3_formal_client_mismatch_observe_host_principal_and_transport_capability_end_to_end()
+    {
+        const CHILD: &str = "RSIA_HOST_SELF_OBS_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_SELF_OBS_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-self-obs-fixture-secret-32b!!";
+        const UNSET_PROVIDER_KEY: &str = "RSIA_TEST_SELF_OBS_UNSET_PROVIDER_KEY";
+        const DONE: &str = "HOST-SELF-OBS-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::extract_request_and_host_self_observe_tests::v3_formal_client_mismatch_observe_host_principal_and_transport_capability_end_to_end",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .env_remove(UNSET_PROVIDER_KEY)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        // 1) Client self-observation helper observes real process & refuses wrong inputs.
+        let self_report =
+            observe_formal_client_self(self_peer.uid(), &exe_digest, &cwd_str).unwrap();
+        assert_eq!(self_report.code_digest, exe_digest);
+        assert_eq!(self_report.workspace, cwd_str);
+        assert!(
+            observe_formal_client_self(self_peer.uid(), &hash(b"wrong-exe"), &cwd_str).is_err()
+        );
+        assert!(
+            observe_formal_client_self(self_peer.uid(), &exe_digest, "/wrong/workspace").is_err()
+        );
+
+        // 2) Wire formal_client_mismatch across all 5 commands carrying self-report (zero writes).
+        let (v3_host, v3_set) = valid_v3_host_and_set(
+            self_peer.uid(),
+            exe_digest.clone(),
+            cwd_str.clone(),
+            SERVING_KEY,
+            SERVING_SECRET,
+        );
+        let loaded_v3: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+        let service = PrincipalAuthorityService::new(loaded_v3.clone(), v3_set.clone()).unwrap();
+        let store = Store::open(&cwd.join("v3_self_obs.sqlite3")).await.unwrap();
+        let admin_ctx =
+            Context::new(&v3_host.namespace, &v3_set.administrator.actor, Role::Admin).unwrap();
+        let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+
+        let host_secret = "host-fixture-secret-32-bytes-minimum!";
+        let grader_secret = "grader-fixture-secret-32-bytes-min!";
+        let host_peer =
+            crate::executor::ObservedPeerIdentity::for_test(v3_set.host.uid, 100, Some(7101));
+        let grader_peer =
+            crate::executor::ObservedPeerIdentity::for_test(v3_set.grader.uid, 100, Some(7102));
+        let wrong_digest = hash(b"wrong-client-binary");
+        let expected_wire = json!({
+            "status": "refused",
+            "error": {
+                "schema_version": "rsia.formal_operator_refusal.v1",
+                "code": "formal_client_mismatch"
+            }
+        });
+
+        let mismatch_cases: Vec<(crate::executor::ObservedPeerIdentity, &str, Value)> = vec![
+            (
+                host_peer.clone(),
+                host_secret,
+                json!({
+                    "operation": "prepare_execution",
+                    "ticket_id": "t1",
+                    "target_id": "g1",
+                    "side": "candidate",
+                    "mandatory_context": "ctx",
+                    "task_input_utf8": "hi",
+                    "max_cost_micros": 10,
+                    "lease_seconds": 3600,
+                    "client_code_digest": wrong_digest,
+                    "client_workspace": v3_host.host_workspace,
+                }),
+            ),
+            (
+                host_peer.clone(),
+                host_secret,
+                json!({
+                    "operation": "commit_execution",
+                    "ticket_id": "t1",
+                    "target_id": "g1",
+                    "side": "candidate",
+                    "dispatch_id": "d1",
+                    "latency_micros": 10,
+                    "client_code_digest": v3_host.code_digest,
+                    "client_workspace": "/wrong/host/workspace",
+                    "outcome": {"kind": "failed"},
+                }),
+            ),
+            (
+                grader_peer.clone(),
+                grader_secret,
+                json!({
+                    "operation": "commit_grade",
+                    "ticket_id": "t1",
+                    "target_id": "g1",
+                    "candidate_execution_receipt_id": "rc1",
+                    "baseline_execution_receipt_id": "rb1",
+                    "client_code_digest": wrong_digest,
+                    "client_workspace": v3_host.grader_workspace,
+                }),
+            ),
+            (
+                grader_peer.clone(),
+                grader_secret,
+                json!({
+                    "operation": "commit_grade",
+                    "ticket_id": "t1",
+                    "target_id": "g1",
+                    "candidate_execution_receipt_id": "rc1",
+                    "baseline_execution_receipt_id": "rb1",
+                    "client_code_digest": v3_host.grader_code_digest,
+                    "client_workspace": "/wrong/grader/workspace",
+                }),
+            ),
+            (
+                host_peer.clone(),
+                host_secret,
+                json!({
+                    "operation": "capture_cost",
+                    "ticket_id": "t1",
+                    "profile_registration_id": "p1",
+                    "client_code_digest": wrong_digest,
+                    "client_workspace": v3_host.host_workspace,
+                }),
+            ),
+            (
+                host_peer.clone(),
+                host_secret,
+                json!({
+                    "operation": "record_cost",
+                    "ticket_id": "t1",
+                    "profile_registration_id": "p1",
+                    "meter_response_utf8": "{}",
+                    "client_code_digest": v3_host.code_digest,
+                    "client_workspace": "/wrong/host/workspace",
+                }),
+            ),
+        ];
+
+        for (peer, secret, cmd) in mismatch_cases {
+            let op = cmd["operation"].as_str().unwrap().to_string();
+            let env_bytes =
+                serde_json::to_vec(&json!({"credential": secret, "command": cmd})).unwrap();
+            let (res, raw) = exchange_frame(&service, &store, peer, &env_bytes).await;
+            assert!(res.is_err(), "{op} mismatch must fail");
+            assert_eq!(
+                decode_framed_wire(&raw),
+                expected_wire,
+                "{op} mismatch must emit formal_client_mismatch"
+            );
+        }
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+
+        // Matching self-report does NOT emit formal_client_mismatch.
+        {
+            let env_bytes = serde_json::to_vec(&json!({
+                "credential": host_secret,
+                "command": {
+                    "operation": "capture_cost",
+                    "ticket_id": "t1",
+                    "profile_registration_id": "p1",
+                    "client_code_digest": v3_host.code_digest,
+                    "client_workspace": v3_host.host_workspace,
+                }
+            }))
+            .unwrap();
+            let (_, raw) = exchange_frame(&service, &store, host_peer.clone(), &env_bytes).await;
+            assert_eq!(decode_framed_wire(&raw), json!({"status":"refused"}));
+        }
+
+        // 3) V3 observe_host_principal authenticates via OPERATOR_CREDENTIAL + SO_PEERCRED +
+        //    self-report without ever reading UNSET_PROVIDER_KEY from the serving process env.
+        let serving_ctx = Context::new(
+            &v3_host.namespace,
+            &v3_host.serving_principal.actor,
+            Role::Worker,
+        )
+        .unwrap();
+        let host_ctx = Context::new(&v3_host.namespace, &v3_set.host.actor, Role::Host).unwrap();
+        let provider_secret = "never-in-serving-process-env-32-bytes!";
+        let mut prov_v3 = sample_v3_provider(&loaded_v3, provider_secret);
+        prov_v3.credential_environment_key = UNSET_PROVIDER_KEY.into();
+        prov_v3.credential_principal = loaded_v3.host_principal.clone();
+        let prov_v3 =
+            RegisteredExternalProviderV3::from_configuration(prov_v3.parameters_v2()).unwrap();
+        let profile = FrozenCompilerProfileV2 {
+            id: "prof-host-split-1".into(),
+            schema_version: PROFILE_SCHEMA_V2.into(),
+            namespace: v3_host.namespace.clone(),
+            profile_id: "p-host-split".into(),
+            version: 1,
+            host_registration_id: loaded_v3.id.clone(),
+            provider_registration_id: prov_v3.id.clone(),
+            resource_instrumentation_id: None,
+            system_snapshot: v3_host.snapshot.clone(),
+            capabilities: loaded_v3.capabilities.clone(),
+            environment_digest: hash(b"env-host-split"),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: admin_ctx.actor().into(),
+        };
+        let loaded_profile: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&profile).unwrap()).unwrap();
+        let obs_v2 = PrincipalSetObservationV2 {
+            id: v3_set.id.clone(),
+            schema_version: PRINCIPAL_SET_OBSERVATION_SCHEMA_V2.into(),
+            namespace: v3_host.namespace.clone(),
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: v3_set.clone(),
+            serving_pid: std::process::id(),
+            serving_uid: self_peer.uid(),
+            serving_executable_digest: exe_digest.clone(),
+            serving_workspace: cwd_str.clone(),
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            immutable(&mut s, &admin_ctx, "artifact", &loaded_v3.id, &loaded_v3)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &loaded_v3.id, &loaded_v3)
+                .await
+                .unwrap();
+            immutable(&mut s, &serving_ctx, "artifact", &obs_v2.id, &obs_v2)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &obs_v2.id, &obs_v2)
+                .await
+                .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx.namespace(),
+                serving_ctx.actor(),
+                "artifact",
+                &obs_v2.id,
+                &serde_json::to_value(&obs_v2).unwrap(),
+            )
+            .await;
+            let host_action = PrincipalAction {
+                id: principal_action_id("artifact", &loaded_v3.id, Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v3_host.namespace.clone(),
+                host_registration_id: loaded_v3.id.clone(),
+                host_digest: fingerprint(&loaded_v3).unwrap(),
+                principal_set_digest: v3_set.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v3_set.administrator.actor.clone(),
+                uid: v3_set.administrator.uid,
+                principal: v3_set.administrator.principal.clone(),
+                credential_digest: v3_set.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: loaded_v3.id.clone(),
+                subject_content_digest: content_digest(&loaded_v3).unwrap(),
+                operation: "bootstrap".into(),
+                authenticated_request_digest: FormalOperatorCommand::Bootstrap
+                    .authentication_digest()
+                    .unwrap(),
+                peer_uid: v3_set.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(9030),
+                authority_pid: std::process::id(),
+                authority_uid: self_peer.uid(),
+                authority_executable_digest: exe_digest.clone(),
+            };
+            immutable(
+                &mut s,
+                &serving_ctx,
+                "artifact",
+                &host_action.id,
+                &host_action,
+            )
+            .await
+            .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx.namespace(),
+                serving_ctx.actor(),
+                "artifact",
+                &host_action.id,
+                &serde_json::to_value(&host_action).unwrap(),
+            )
+            .await;
+            immutable(&mut s, &admin_ctx, "artifact", &prov_v3.id, &prov_v3)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &prov_v3.id, &prov_v3)
+                .await
+                .unwrap();
+            let prov_action = PrincipalAction {
+                id: principal_action_id("artifact", &prov_v3.id, Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v3_host.namespace.clone(),
+                host_registration_id: loaded_v3.id.clone(),
+                host_digest: fingerprint(&loaded_v3).unwrap(),
+                principal_set_digest: v3_set.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v3_set.administrator.actor.clone(),
+                uid: v3_set.administrator.uid,
+                principal: v3_set.administrator.principal.clone(),
+                credential_digest: v3_set.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: prov_v3.id.clone(),
+                subject_content_digest: content_digest(&prov_v3).unwrap(),
+                operation: "register_provider".into(),
+                authenticated_request_digest: provider_v3_command_digest(&prov_v3).unwrap(),
+                peer_uid: v3_set.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(9031),
+                authority_pid: std::process::id(),
+                authority_uid: self_peer.uid(),
+                authority_executable_digest: exe_digest.clone(),
+            };
+            immutable(
+                &mut s,
+                &serving_ctx,
+                "artifact",
+                &prov_action.id,
+                &prov_action,
+            )
+            .await
+            .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx.namespace(),
+                serving_ctx.actor(),
+                "artifact",
+                &prov_action.id,
+                &serde_json::to_value(&prov_action).unwrap(),
+            )
+            .await;
+            immutable(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &loaded_profile.id,
+                &loaded_profile,
+            )
+            .await
+            .unwrap();
+            write_content_witness(
+                &mut s,
+                &admin_ctx,
+                "artifact",
+                &loaded_profile.id,
+                &loaded_profile,
+            )
+            .await
+            .unwrap();
+            let prof_action = PrincipalAction {
+                id: principal_action_id("artifact", &loaded_profile.id, Role::Admin).unwrap(),
+                schema_version: PRINCIPAL_ACTION_SCHEMA.into(),
+                namespace: v3_host.namespace.clone(),
+                host_registration_id: loaded_v3.id.clone(),
+                host_digest: fingerprint(&loaded_v3).unwrap(),
+                principal_set_digest: v3_set.binding_digest().unwrap(),
+                role: Role::Admin,
+                actor: v3_set.administrator.actor.clone(),
+                uid: v3_set.administrator.uid,
+                principal: v3_set.administrator.principal.clone(),
+                credential_digest: v3_set.administrator.credential_digest.clone(),
+                subject_kind: "artifact".into(),
+                subject_id: loaded_profile.id.clone(),
+                subject_content_digest: content_digest(&loaded_profile).unwrap(),
+                operation: "freeze_profile".into(),
+                authenticated_request_digest: content_digest(&loaded_profile).unwrap(),
+                peer_uid: v3_set.administrator.uid,
+                peer_gid: Some(100),
+                peer_pid: Some(9032),
+                authority_pid: std::process::id(),
+                authority_uid: self_peer.uid(),
+                authority_executable_digest: exe_digest.clone(),
+            };
+            immutable(
+                &mut s,
+                &serving_ctx,
+                "artifact",
+                &prof_action.id,
+                &prof_action,
+            )
+            .await
+            .unwrap();
+            put_serving_audit(
+                &mut s,
+                serving_ctx.namespace(),
+                serving_ctx.actor(),
+                "artifact",
+                &prof_action.id,
+                &serde_json::to_value(&prof_action).unwrap(),
+            )
+            .await;
+            s.commit().await.unwrap();
+        }
+
+        let make_host_cap = |peer: crate::executor::ObservedPeerIdentity,
+                             report: Option<ClientSelfReport>| {
+            OperatorCredential {
+                namespace: host_ctx.namespace().into(),
+                actor: host_ctx.actor().into(),
+                role: Role::Host,
+                host_digest: fingerprint(&loaded_v3).unwrap(),
+                principals: v3_set.clone(),
+                peer,
+                authority: service.observed.clone(),
+                operation: "prepare_execution".into(),
+                request_digest: hash(b"req"),
+                client_self_report: report,
+            }
+        };
+        let valid_report = ClientSelfReport {
+            code_digest: v3_host.code_digest.clone(),
+            workspace: v3_host.host_workspace.clone(),
+        };
+
+        // observe_host_principal succeeds without UNSET_PROVIDER_KEY in env!
+        {
+            let mut s = store.session().await.unwrap();
+            let observed = OPERATOR_CREDENTIAL
+                .scope(
+                    make_host_cap(host_peer.clone(), Some(valid_report.clone())),
+                    observe_host_principal(&mut s, &host_ctx, &loaded_v3, &loaded_profile),
+                )
+                .await
+                .expect("V3 observe_host_principal must use peer identity + self-report without provider secret");
+            assert_eq!(observed.uid, v3_set.host.uid);
+            assert_eq!(observed.pid, 7101);
+            assert_eq!(observed.executable_digest, v3_host.code_digest);
+            assert_eq!(observed.workspace, v3_host.host_workspace);
+
+            // Missing self-report, wrong code digest, wrong workspace, or self-PID are all refused!
+            assert!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(host_peer.clone(), None),
+                        observe_host_principal(&mut s, &host_ctx, &loaded_v3, &loaded_profile),
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(
+                            host_peer.clone(),
+                            Some(ClientSelfReport {
+                                code_digest: wrong_digest.clone(),
+                                workspace: v3_host.host_workspace.clone(),
+                            }),
+                        ),
+                        observe_host_principal(&mut s, &host_ctx, &loaded_v3, &loaded_profile),
+                    )
+                    .await
+                    .is_err()
+            );
+            let same_pid_peer = crate::executor::ObservedPeerIdentity::for_test(
+                v3_set.host.uid,
+                100,
+                Some(std::process::id()),
+            );
+            assert!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(same_pid_peer, Some(valid_report.clone())),
+                        observe_host_principal(&mut s, &host_ctx, &loaded_v3, &loaded_profile),
+                    )
+                    .await
+                    .is_err()
+            );
+            // Without OPERATOR_CREDENTIAL scope -> refused!
+            assert!(
+                observe_host_principal(&mut s, &host_ctx, &loaded_v3, &loaded_profile)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // 4) V3 FormalTransportCapability::validate_in_session uses SO_PEERCRED + self-report!
+        let frozen_prov: FrozenProviderRegistration =
+            serde_json::from_value(serde_json::to_value(&prov_v3).unwrap()).unwrap();
+        let cap_obj = FormalTransportCapability {
+            sampling_authority: ProviderSamplingAuthority::LegacyUnboundSampling,
+            provider_id: prov_v3.id.clone(),
+            provider_digest: fingerprint(&frozen_prov).unwrap(),
+            host_id: loaded_v3.id.clone(),
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            pid: 7101,
+            uid: v3_set.host.uid,
+        };
+        let formal_req = crate::model::FormalTaskRequest {
+            candidate_id: "cand-host-split-1".into(),
+            profile_registration_id: loaded_profile.id.clone(),
+            compiler_binding_digest: hash(b"binding-host-split"),
+            model_digest: prov_v3.model_digest.clone(),
+            mandatory_context: "ctx".into(),
+            task_input_utf8: "hi".into(),
+            projection: evo_core::contract::RunProjection {
+                bundle_digest: hash(b"b"),
+                instructions: vec![],
+                tools: vec![],
+            },
+            task: crate::streaming_evaluator::BrokerTaskView {
+                ticket_id: "t1".into(),
+                target_id: "g1".into(),
+                side: crate::streaming_evaluator::ExecutionSide::Candidate,
+                bundle_digest: hash(b"b"),
+                environment_digest: hash(b"env-host-split"),
+                input_digest: hash(b"hi"),
+                request_digest: hash(b"r"),
+                input_artifact_id: "in-1".into(),
+            },
+        };
+        // T7: Host peer UID != set.host.uid must be refused with zero writes
+        // (cap_obj_wrong_uid carries matching uid so only cap.peer.uid() != set.host.uid guards it).
+        {
+            let wrong_host_uid = v3_set.host.uid.wrapping_add(77);
+            let wrong_uid_peer =
+                crate::executor::ObservedPeerIdentity::for_test(wrong_host_uid, 100, Some(7101));
+            let cap_obj_wrong_uid = FormalTransportCapability {
+                sampling_authority: ProviderSamplingAuthority::LegacyUnboundSampling,
+                provider_id: prov_v3.id.clone(),
+                provider_digest: fingerprint(&frozen_prov).unwrap(),
+                host_id: loaded_v3.id.clone(),
+                host_digest: fingerprint(&loaded_v3).unwrap(),
+                pid: 7101,
+                uid: wrong_host_uid,
+            };
+            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let objects_before = {
+                let mut s = store.session().await.unwrap();
+                let count = s
+                    .object_rows_page(&admin_ctx, "artifact", None)
+                    .await
+                    .unwrap()
+                    .len();
+                let wrong_uid_res = OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(wrong_uid_peer, Some(valid_report.clone())),
+                        cap_obj_wrong_uid.validate_in_session(&mut s, &host_ctx, &formal_req),
+                    )
+                    .await;
+                assert!(
+                    matches!(wrong_uid_res, Err(Error::Forbidden)),
+                    "validate_in_session must refuse peer uid != set.host.uid, got {wrong_uid_res:?}"
+                );
+                assert_eq!(
+                    s.object_rows_page(&admin_ctx, "artifact", None)
+                        .await
+                        .unwrap()
+                        .len(),
+                    count,
+                    "validate_in_session peer uid refusal must write zero objects"
+                );
+                count
+            };
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before,
+                "validate_in_session peer uid refusal must write zero audit rows"
+            );
+            let mut s = store.session().await.unwrap();
+            assert_eq!(
+                s.object_rows_page(&admin_ctx, "artifact", None)
+                    .await
+                    .unwrap()
+                    .len(),
+                objects_before
+            );
+        }
+        {
+            let mut s = store.session().await.unwrap();
+            OPERATOR_CREDENTIAL
+                .scope(
+                    make_host_cap(host_peer.clone(), Some(valid_report.clone())),
+                    cap_obj.validate_in_session(&mut s, &host_ctx, &formal_req),
+                )
+                .await
+                .expect("V3 FormalTransportCapability::validate_in_session must accept valid peer + self-report");
+
+            // Mismatched peer pid or wrong self-report must be refused.
+            let wrong_pid_peer =
+                crate::executor::ObservedPeerIdentity::for_test(v3_set.host.uid, 100, Some(7999));
+            assert!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(wrong_pid_peer, Some(valid_report.clone())),
+                        cap_obj.validate_in_session(&mut s, &host_ctx, &formal_req),
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(
+                            host_peer.clone(),
+                            Some(ClientSelfReport {
+                                code_digest: wrong_digest,
+                                workspace: v3_host.host_workspace.clone(),
+                            }),
+                        ),
+                        cap_obj.validate_in_session(&mut s, &host_ctx, &formal_req),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        store.close().await;
+        println!("{DONE}");
     }
 }
