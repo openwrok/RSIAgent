@@ -39,6 +39,10 @@ import json
 import math
 import os
 from pathlib import Path
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    pwd = None  # type: ignore[assignment]
 import selectors
 import signal
 import socket
@@ -65,6 +69,7 @@ DEFAULT_TMPFS_TMP_SIZE_BYTES = 512 * 1024 * 1024
 DEFAULT_TMPFS_DEV_SHM_SIZE_BYTES = 64 * 1024 * 1024
 DEFAULT_BRIDGE_MAX_CONNS = 64
 MAX_BRIDGE_MAX_CONNS = 256
+_SECRET_PATH_PREFIXES = ("sk-", "ghp_", "gho_", "github_pat_", "AIza", "xoxb-", "AKIA")
 DEFAULT_PATH_ENV = "/usr/bin:/bin"
 DEFAULT_SANDBOX_TIMEOUT_SECS = 600.0
 MAX_SANDBOX_TIMEOUT_SECS = 3600.0
@@ -249,6 +254,8 @@ if sys.platform.startswith("linux"):
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER = 36
         sys.exit(2)
     if libc.prctl(1, int(signal.SIGTERM), 0, 0, 0) != 0:  # PR_SET_PDEATHSIG = 1
+        sys.exit(2)
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE = 4
         sys.exit(2)
 
 expected_ppid = spec.get("parent_pid")
@@ -685,6 +692,20 @@ def _start_listener(port, unix_path):
 rc = 1
 try:
     try:
+        if sys.platform.startswith("linux"):
+            import ctypes as _ctypes
+
+            _libc = _ctypes.CDLL(None)
+            _libc.prctl.argtypes = [
+                _ctypes.c_int,
+                _ctypes.c_ulong,
+                _ctypes.c_ulong,
+                _ctypes.c_ulong,
+                _ctypes.c_ulong,
+            ]
+            _libc.prctl.restype = _ctypes.c_int
+            if _libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE = 4
+                raise OSError("prctl(PR_SET_DUMPABLE, 0) failed")
         _start_listener(proxy_port, proxy_sock_path)
         _start_listener(arm_port, arm_sock_path)
         proc = subprocess.Popen(cmd_argv, cwd=cwd, stdin=subprocess.DEVNULL, close_fds=True)
@@ -735,8 +756,22 @@ class BwrapTimeoutError(Exception):
 
     Wall-clock truncation (truncated_wall_clock, y = 0 per plan2:D-116 and
     plan2:RV-104), NOT an infrastructure failure; intentionally does not
-    inherit from BwrapIsolationError.
+    inherit from BwrapIsolationError. Carries captured stdout, stderr, and
+    duration_ms from the truncated execution.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        duration_ms: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.stdout: bytes = bytes(stdout)
+        self.stderr: bytes = bytes(stderr)
+        self.duration_ms: int = int(duration_ms)
 
 
 class BwrapCleanupError(BwrapIsolationError):
@@ -791,6 +826,7 @@ class BwrapSandboxConfig:
     ro_bind_paths: tuple[Path, ...] = ()
     forbidden_paths: tuple[Path, ...] = ()
     forbidden_ancestors: tuple[Path, ...] = ()
+    forbidden_path_tokens: tuple[str, ...] = ()
     env: Mapping[str, str] | None = None
     python_executable: Path | None = None
     timeout_secs: float = DEFAULT_SANDBOX_TIMEOUT_SECS
@@ -1385,9 +1421,16 @@ def run_raw_bwrap_supervised(
             detail = f"{bridge_msg}; stderr={stderr_snippet}" if stderr_snippet else bridge_msg
             raise BwrapIsolationError(f"sandbox startup failed: {detail}")
         if res["timed_out"]:
-            raise BwrapTimeoutError(f"sandboxed command timed out after {timeout_val}s")
+            raise BwrapTimeoutError(
+                f"sandboxed command timed out after {timeout_val}s",
+                stdout=stdout_b,
+                stderr=stderr_b,
+                duration_ms=int(res["duration_ms"]),
+            )
+        raw_rc = int(res["returncode"])
+        norm_rc = (128 + (-raw_rc)) if raw_rc < 0 else raw_rc
         return BwrapRawResult(
-            returncode=int(res["returncode"]),
+            returncode=norm_rc,
             stdout=stdout_b,
             stderr=stderr_b,
             duration_ms=int(res["duration_ms"]),
@@ -1450,6 +1493,31 @@ def _resolve_existing_path(raw: Path, label: str) -> Path:
     return resolved
 
 
+def _collect_host_usernames(resolved_host_home: Path | None) -> tuple[str, ...]:
+    names: list[str] = []
+    for candidate in (
+        os.environ.get("USER"),
+        os.environ.get("LOGNAME"),
+    ):
+        if candidate and candidate not in names:
+            names.append(candidate)
+    if pwd is not None:
+        try:
+            pw_name = pwd.getpwuid(os.getuid()).pw_name
+            if pw_name and pw_name not in names:
+                names.append(pw_name)
+        except KeyError:
+            pass
+    if resolved_host_home is not None and resolved_host_home.parent.name in (
+        "home",
+        "Users",
+        "home_root",
+    ):
+        if resolved_host_home.name and resolved_host_home.name not in names:
+            names.append(resolved_host_home.name)
+    return tuple(names)
+
+
 def validate_mount_sources(
     *,
     worktree_dir: Path,
@@ -1458,8 +1526,9 @@ def validate_mount_sources(
     ro_bind_paths: Sequence[Path],
     forbidden_paths: Sequence[Path],
     forbidden_ancestors: Sequence[Path] = (),
+    forbidden_path_tokens: Sequence[str] = (),
 ) -> tuple[Path, Path, Path, tuple[Path, ...]]:
-    """Resolve symlinks on every mount source and reject any overlap with forbidden paths."""
+    """Resolve symlinks on every mount source and reject forbidden overlaps or sensitive path segments."""
     res_worktree = _resolve_existing_path(worktree_dir, "worktree_dir")
     res_home = _resolve_existing_path(home_dir, "home_dir")
     res_sock = _resolve_existing_path(sock_dir, "sock_dir")
@@ -1485,25 +1554,48 @@ def validate_mount_sources(
         for sensitive in (".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".config"):
             resolved_forbidden.append(Path(os.path.realpath(resolved_host_home / sensitive)))
 
-    def _check_against_strict_forbidden(src: Path, label: str) -> None:
+    host_usernames = _collect_host_usernames(resolved_host_home)
+    clean_tokens = tuple(t for t in forbidden_path_tokens if isinstance(t, str) and t)
+
+    def _check_against_strict_forbidden(src: Path, label: str, *, check_home_descendant: bool) -> None:
         for forb in resolved_forbidden:
             if _paths_overlap(src, forb):
                 raise BwrapIsolationError(
                     f"mount source {label} ({src}) overlaps forbidden path ({forb})"
                 )
-        if resolved_host_home is not None and (
-            src == resolved_host_home or src in resolved_host_home.parents
-        ):
-            raise BwrapIsolationError(
-                f"mount source {label} ({src}) cannot expose host HOME ({resolved_host_home})"
+        if resolved_host_home is not None:
+            overlaps_home = (
+                _paths_overlap(src, resolved_host_home)
+                if check_home_descendant
+                else (src == resolved_host_home or src in resolved_host_home.parents)
             )
+            if overlaps_home:
+                raise BwrapIsolationError(
+                    f"mount source {label} ({src}) cannot overlap host HOME ({resolved_host_home})"
+                )
 
     for leaf, label in (
         (res_worktree, "worktree_dir"),
         (res_home, "home_dir"),
         (res_sock, "sock_dir"),
     ):
-        _check_against_strict_forbidden(leaf, label)
+        _check_against_strict_forbidden(leaf, label, check_home_descendant=True)
+        for seg in leaf.parts:
+            if seg in host_usernames:
+                raise BwrapIsolationError(
+                    f"mount source {label} ({leaf}) path segment exposes host username"
+                )
+            for prefix in _SECRET_PATH_PREFIXES:
+                if seg.startswith(prefix):
+                    raise BwrapIsolationError(
+                        f"mount source {label} ({leaf}) path segment exposes token material"
+                    )
+        leaf_str = str(leaf)
+        for tok in clean_tokens:
+            if tok in leaf_str:
+                raise BwrapIsolationError(
+                    f"mount source {label} ({leaf}) path exposes forbidden token material"
+                )
         for anc in resolved_ancestors:
             if leaf == anc or leaf in anc.parents:
                 raise BwrapIsolationError(
@@ -1514,7 +1606,7 @@ def validate_mount_sources(
     seen_ro: set[Path] = set()
     for idx, raw_ro in enumerate(ro_bind_paths):
         r_path = _resolve_existing_path(raw_ro, f"ro_bind_paths[{idx}]")
-        _check_against_strict_forbidden(r_path, f"ro_bind_paths[{idx}]")
+        _check_against_strict_forbidden(r_path, f"ro_bind_paths[{idx}]", check_home_descendant=False)
         for anc in resolved_ancestors:
             if _paths_overlap(r_path, anc):
                 raise BwrapIsolationError(
@@ -1855,10 +1947,46 @@ def build_bwrap_argv(
     root_prefix: Path = Path("/"),
 ) -> list[str]:
     """Build complete empty-root bwrap argv from the single shared base command builder."""
-    if not command_argv or not all(type(x) is str and bool(x) for x in command_argv):
+    if not command_argv or not all(type(x) is str and bool(x) and "\x00" not in x for x in command_argv):
         raise BwrapIsolationError("command_argv must be a non-empty sequence of non-empty strings")
 
-    resolved_cmd = [resolve_sandbox_executable(command_argv[0]), *command_argv[1:]]
+    raw_exe = command_argv[0]
+    if not os.path.isabs(raw_exe):
+        raise BwrapIsolationError(
+            f"command_argv[0] must be an absolute runner-fixed executable path, got {raw_exe!r}"
+        )
+    resolved_exe = resolve_sandbox_executable(raw_exe)
+    for forbidden_prefix in (
+        CONTAINER_WORKSPACE,
+        CONTAINER_HOME,
+        CONTAINER_SOCK_DIR,
+        "/dev/shm",
+    ):
+        if (
+            raw_exe == forbidden_prefix
+            or raw_exe.startswith(forbidden_prefix + "/")
+            or resolved_exe == forbidden_prefix
+            or resolved_exe.startswith(forbidden_prefix + "/")
+        ):
+            raise BwrapIsolationError(
+                f"command_argv[0] must not execute from sandbox-writable path {forbidden_prefix!r}: {raw_exe!r}"
+            )
+    if resolved_exe == "/tmp" or (resolved_exe.startswith("/tmp/") and not os.path.exists(resolved_exe)):
+        raise BwrapIsolationError(
+            f"command_argv[0] must not execute from container /tmp: {raw_exe!r}"
+        )
+    resolved_exe_path = Path(resolved_exe)
+    for leaf_label, leaf_dir in (
+        ("worktree_dir", resolved_worktree),
+        ("home_dir", resolved_home),
+        ("sock_dir", resolved_sock_dir),
+    ):
+        if _paths_overlap(resolved_exe_path, leaf_dir):
+            raise BwrapIsolationError(
+                f"command_argv[0] ({resolved_exe}) must not reside inside {leaf_label} ({leaf_dir})"
+            )
+
+    resolved_cmd = [resolved_exe, *command_argv[1:]]
     resolved_python = resolve_sandbox_executable(python_exe)
 
     argv: list[str] = build_base_bwrap_args(config.bwrap_path, root_prefix=root_prefix)
@@ -1932,6 +2060,7 @@ def run_in_bwrap_sandbox(
             ro_bind_paths=all_ro_binds,
             forbidden_paths=config.forbidden_paths,
             forbidden_ancestors=config.forbidden_ancestors,
+            forbidden_path_tokens=config.forbidden_path_tokens,
         )
         sandbox_env = validate_sandbox_env(
             proxy_port=config.proxy_port,

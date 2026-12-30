@@ -1554,10 +1554,16 @@ time.sleep(60)
             c2.connect(str(bridge.proxy_sock_path))
             self.assertTrue(accepted_ready.wait(timeout=3.0), "2 live connections did not reach upstream")
 
-            # 3rd concurrent connection MUST be rejected/closed immediately without spawning extra worker.
-            c3.settimeout(2.0)
-            c3.connect(str(bridge.proxy_sock_path))
-            self.assertEqual(c3.recv(16), b"")
+            # 3rd..8th concurrent connections MUST be rejected/closed immediately without spawning extra workers.
+            for _ in range(6):
+                extra = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    extra.settimeout(2.0)
+                    extra.connect(str(bridge.proxy_sock_path))
+                    self.assertEqual(extra.recv(16), b"")
+                finally:
+                    extra.close()
+            self.assertLessEqual(len(bridge._threads), bridge.max_conns)
 
             # Closing the bridge while c1 and c2 are active MUST disconnect both immediately!
             t_close0 = _time.monotonic()
@@ -1596,6 +1602,9 @@ time.sleep(60)
                 return None
 
             def communicate(self, input: bytes, timeout: float | None = None) -> tuple[bytes, None]:
+                spec = _json.loads(input.decode("utf-8"))
+                Path(spec["stdout_path"]).write_bytes(b"partial-stdout-bytes\n")
+                Path(spec["stderr_path"]).write_bytes(b"partial-stderr-bytes\n")
                 return (
                     _json.dumps(
                         {
@@ -1630,6 +1639,9 @@ time.sleep(60)
             except self.bi.BwrapTimeoutError as exc:
                 caught_timeout = True
                 self.assertNotIsInstance(exc, self.bi.BwrapIsolationError)
+                self.assertEqual(exc.stdout, b"partial-stdout-bytes\n")
+                self.assertEqual(exc.stderr, b"partial-stderr-bytes\n")
+                self.assertEqual(exc.duration_ms, 1200)
             self.assertFalse(caught_isolation, "timeout must not be caught by BwrapIsolationError")
             self.assertTrue(caught_timeout, "timeout must raise BwrapTimeoutError")
 
@@ -1651,6 +1663,175 @@ time.sleep(60)
         ):
             with self.assertRaisesRegex(self.bi.BwrapIsolationError, "timed out"):
                 self.bi.self_check_bwrap(Path("/usr/bin/bwrap"))
+
+    def test_ruling15_dumpable_fixed_command_post_launch_and_mount_segment_hygiene(self) -> None:
+        import json as _json
+
+        # 1) PR_SET_DUMPABLE=0 is enforced on both the in-sandbox bridge and host supervisor.
+        self.assertIn("PR_SET_DUMPABLE", self.bi._SANDBOX_PID1_BRIDGE_SCRIPT)
+        self.assertIn("prctl(4, 0, 0, 0, 0)", self.bi._SANDBOX_PID1_BRIDGE_SCRIPT)
+        self.assertIn("PR_SET_DUMPABLE", self.bi._HOST_BWRAP_SUPERVISOR_SCRIPT)
+        self.assertIn("prctl(4, 0, 0, 0, 0)", self.bi._HOST_BWRAP_SUPERVISOR_SCRIPT)
+
+        # 2) build_bwrap_argv refuses relative or candidate-writable command_argv[0].
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-r15-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        wt = root / "eval-root" / "reg-1" / "runs" / ("a" * 32) / "worktree"
+        hm = root / "eval-root" / "reg-1" / "runs" / ("a" * 32) / "home"
+        sk = root / "sock-dir"
+        for d in (wt, hm, sk):
+            d.mkdir(parents=True)
+        cand_bin = wt / "cand_exec.sh"
+        cand_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sym_to_cand = root / "fake_bin" / "sneaky"
+        sym_to_cand.parent.mkdir(parents=True)
+        sym_to_cand.symlink_to(cand_bin)
+
+        cfg = self.bi.BwrapSandboxConfig(
+            worktree_dir=wt,
+            home_dir=hm,
+            proxy_port=18080,
+            arm_port=19090,
+            bwrap_path=Path("/usr/bin/bwrap"),
+        )
+        env = self.bi.validate_sandbox_env(proxy_port=18080, arm_port=19090)
+        for bad_cmd in (
+            ["./cand_exec.sh"],
+            ["python3", "-c", "pass"],
+            ["/workspace/cand_exec.sh"],
+            ["/home/sandbox/evil"],
+            ["/dev/shm/evil"],
+            ["/run/rsia-sock/evil"],
+            ["/tmp/rsia-nonexistent-cand-bin"],
+            [str(cand_bin)],
+            [str(sym_to_cand)],
+        ):
+            with self.subTest(bad_cmd=bad_cmd[0]):
+                with self.assertRaises(self.bi.BwrapIsolationError):
+                    self.bi.build_bwrap_argv(
+                        config=cfg,
+                        command_argv=bad_cmd,
+                        resolved_worktree=Path(os.path.realpath(wt)),
+                        resolved_home=Path(os.path.realpath(hm)),
+                        resolved_sock_dir=Path(os.path.realpath(sk)),
+                        resolved_ro_binds=(),
+                        sandbox_env=env,
+                        python_exe=Path("/usr/bin/python3"),
+                    )
+
+        # 3) Post-launch signal kill / bridge kill (bridge_started=True, returncode=-9)
+        #    returns BwrapRawResult(returncode=137) and NEVER raises BwrapIsolationError.
+        class _KilledSup:
+            pid = 99997
+            returncode = 0
+
+            def __enter__(self) -> _KilledSup:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+            def communicate(self, input: bytes, timeout: float | None = None) -> tuple[bytes, None]:
+                return (
+                    _json.dumps(
+                        {
+                            "timed_out": False,
+                            "returncode": -9,
+                            "duration_ms": 55,
+                            "cleanup_confirmed": True,
+                            "bridge_started": True,
+                        }
+                    ).encode("utf-8")
+                    + b"\n",
+                    None,
+                )
+
+        with (
+            mock.patch.object(self.bi.sys, "platform", "linux"),
+            mock.patch.object(self.bi.os, "getuid", return_value=1000),
+            mock.patch.object(self.bi.os, "geteuid", return_value=1000),
+            mock.patch.object(self.bi, "key_filter", return_value=self.bi.key_filter("x86_64")),
+            mock.patch.object(self.bi.subprocess, "Popen", return_value=_KilledSup()),
+        ):
+            raw_killed = self.bi.run_raw_bwrap_supervised(
+                ["/usr/bin/bwrap", "--", "/usr/bin/python3", "-c", "pass"],
+                timeout_secs=10.0,
+                require_bridge_status=True,
+            )
+            self.assertEqual(raw_killed.returncode, 137)
+            self.assertEqual(raw_killed.duration_ms, 55)
+
+        # 4) Mount path segments MUST NOT contain host HOME, host username, or tokens.
+        fake_home = root / "home_root" / "alice_operator"
+        under_home_wt = fake_home / "eval" / "wt"
+        uname_wt = root / "staging" / "alice_operator" / "wt"
+        tok_wt = root / "staging" / "tok-secret-999" / "wt"
+        prefix_tok_wt = root / "staging" / "sk-live123456789" / "wt"
+        for d in (under_home_wt, uname_wt, tok_wt, prefix_tok_wt):
+            d.mkdir(parents=True)
+
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": str(fake_home), "USER": "alice_operator", "LOGNAME": "alice_operator"},
+        ):
+            # Clean neutral paths succeed.
+            r_wt, r_hm, r_sk, _ = self.bi.validate_mount_sources(
+                worktree_dir=wt,
+                home_dir=hm,
+                sock_dir=sk,
+                ro_bind_paths=(),
+                forbidden_paths=(),
+                forbidden_ancestors=(),
+                forbidden_path_tokens=("tok-secret-999",),
+            )
+            for p in (r_wt, r_hm, r_sk):
+                self.assertNotIn("alice_operator", p.parts)
+                self.assertNotIn("tok-secret-999", str(p))
+                self.assertNotIn(str(Path(os.path.realpath(fake_home))), str(p))
+
+            # Child under host HOME refused.
+            with self.assertRaisesRegex(self.bi.BwrapIsolationError, "host HOME"):
+                self.bi.validate_mount_sources(
+                    worktree_dir=under_home_wt,
+                    home_dir=hm,
+                    sock_dir=sk,
+                    ro_bind_paths=(),
+                    forbidden_paths=(),
+                    forbidden_ancestors=(),
+                )
+
+            # Path segment matching host username refused.
+            with self.assertRaisesRegex(self.bi.BwrapIsolationError, "username"):
+                self.bi.validate_mount_sources(
+                    worktree_dir=uname_wt,
+                    home_dir=hm,
+                    sock_dir=sk,
+                    ro_bind_paths=(),
+                    forbidden_paths=(),
+                    forbidden_ancestors=(),
+                )
+
+            # Path segment containing forbidden token or secret prefix refused.
+            with self.assertRaisesRegex(self.bi.BwrapIsolationError, "token"):
+                self.bi.validate_mount_sources(
+                    worktree_dir=tok_wt,
+                    home_dir=hm,
+                    sock_dir=sk,
+                    ro_bind_paths=(),
+                    forbidden_paths=(),
+                    forbidden_ancestors=(),
+                    forbidden_path_tokens=("tok-secret-999",),
+                )
+            with self.assertRaisesRegex(self.bi.BwrapIsolationError, "token"):
+                self.bi.validate_mount_sources(
+                    worktree_dir=prefix_tok_wt,
+                    home_dir=hm,
+                    sock_dir=sk,
+                    ro_bind_paths=(),
+                    forbidden_paths=(),
+                    forbidden_ancestors=(),
+                )
 
 
 if __name__ == "__main__":
