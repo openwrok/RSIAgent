@@ -348,22 +348,69 @@ def verify_signflip_golden_and_skewed_counterexample() -> dict[str, Any]:
     }
 
 
+def _resolve_l2_stage_arms(
+    stage: str,
+    outcomes: Sequence[Mapping[str, Any]],
+    *,
+    treatment_arm: str | None = None,
+    control_arm: str | None = None,
+) -> tuple[tuple[str, ...], bool]:
+    """Validate explicit L2 stage ('a2'/'a3') and outcome arm membership (plan2:A2-06, plan2:A3-06, plan2:D-83)."""
+    if type(stage) is not str or stage not in ("a2", "a3"):
+        raise SyntheticStatisticsError(
+            f"unsupported L2 stage: {stage!r}; expected 'a2' or 'a3'"
+        )
+    if stage == "a2":
+        expected_arms = A2_L2_ARMS
+        require_b0x = True
+    else:
+        expected_arms = A3_L2_ARMS
+        require_b0x = False
+
+    expected_set = frozenset(expected_arms)
+    if treatment_arm is not None or control_arm is not None:
+        if treatment_arm not in expected_set or control_arm not in expected_set:
+            raise SyntheticStatisticsError(
+                f"stage={stage!r} arms must be in {expected_arms!r}; "
+                f"got treatment_arm={treatment_arm!r}, control_arm={control_arm!r}"
+            )
+        if treatment_arm == control_arm:
+            raise SyntheticStatisticsError(
+                f"treatment_arm and control_arm must differ; got {treatment_arm!r}"
+            )
+
+    observed_arms: set[str] = set()
+    for row in outcomes:
+        arm = row.get("arm")
+        if type(arm) is not str or not arm.strip():
+            raise SyntheticStatisticsError("outcome row missing non-empty string arm")
+        observed_arms.add(arm)
+
+    unexpected_arms = sorted(observed_arms - expected_set)
+    if unexpected_arms:
+        raise SyntheticStatisticsError(
+            f"stage={stage!r} received unexpected arm(s) {unexpected_arms!r}; "
+            f"expected subset of {expected_arms!r}"
+        )
+    return expected_arms, require_b0x
+
+
 def evaluate_validity_conditions(
     outcomes: Sequence[Mapping[str, Any]],
     *,
     arms: Sequence[str],
+    require_b0x_donor_map: bool,
     w3_ok: bool | None = None,
     w4_ok: bool | None = None,
     w5_ok: bool | None = None,
     cal2_ok: bool | None = None,
     require_cal2: bool = False,
     b0x_donor_map_ok: bool | None = None,
-    require_b0x_donor_map: bool | None = None,
     extra_truncated_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Evaluate W1..W5, CAL-2, B0x donor map, and budget_stopped fail-closed.
 
-    Rules (plan2:D-44, plan2:D-55, plan2:G0-13, plan2:D-105, plan2:D-116):
+    Rules (plan2:D-44, plan2:D-55, plan2:D-83, plan2:G0-13, plan2:D-105, plan2:D-116):
       - Any row on any arm with non-empty invalid_reason or y is None invalidates
         the entire cluster across ALL arms simultaneously.
       - Any row with invalid_reason == 'budget_stopped' fails validity immediately.
@@ -371,26 +418,39 @@ def evaluate_validity_conditions(
       - W1: for every arm in arms, among valid-cluster runs only,
         (truncated_cost_cap + truncated_wall_clock + extra_truncated_ids) / valid_runs <= 10%
         (token_cap_exceeded is NOT truncation and is excluded).
+      - Missing any required arm in arms fails validity immediately.
       - Caller-supplied W3, W4, W5, (when require_cal2=True) CAL-2, and
-        (when B0x donor map applies) b0x_donor_map_ok fail closed unless
-        explicitly passed as literal True; when B0x donor map does not apply
-        (e.g. A-3 or Gate 0), b0x_donor_map_status is explicitly 'not_applicable'
-        and b0x_donor_map_ok is None.
+        (when require_b0x_donor_map=True) b0x_donor_map_ok fail closed unless
+        explicitly passed as literal True; require_b0x_donor_map is an explicit
+        required bool and is never inferred from outcome rows. When
+        require_b0x_donor_map=False (e.g. A-3 or Gate 0), b0x_donor_map_status
+        is explicitly 'not_applicable' and b0x_donor_map_ok is None.
     """
+    if type(require_b0x_donor_map) is not bool:
+        raise SyntheticStatisticsError(
+            f"require_b0x_donor_map must be an explicit bool, got {require_b0x_donor_map!r}"
+        )
+
     all_cluster_ids: set[str] = set()
     invalid_cluster_ids: set[str] = set()
+    observed_arms: set[str] = set()
     budget_stopped = False
 
     for row in outcomes:
         cid = row.get("cluster_id")
         if type(cid) is not str or not cid.strip():
             raise SyntheticStatisticsError("outcome row missing non-empty string cluster_id")
+        arm = row.get("arm")
+        if type(arm) is str and arm.strip():
+            observed_arms.add(arm)
         all_cluster_ids.add(cid)
         inv_reason = (row.get("invalid_reason") or "").strip()
         if inv_reason == "budget_stopped":
             budget_stopped = True
         if inv_reason != "" or row.get("y") is None:
             invalid_cluster_ids.add(cid)
+
+    missing_arms = [arm for arm in arms if arm not in observed_arms]
 
     total_clusters = len(all_cluster_ids)
     valid_cluster_ids = all_cluster_ids - invalid_cluster_ids
@@ -443,11 +503,7 @@ def evaluate_validity_conditions(
     w4_passed = w4_ok is True
     w5_passed = w5_ok is True
     cal2_passed: bool | None = (cal2_ok is True) if require_cal2 else None
-    b0x_required = (
-        ("B0x" in arms)
-        if require_b0x_donor_map is None
-        else (require_b0x_donor_map is True)
-    )
+    b0x_required = require_b0x_donor_map
     b0x_passed: bool | None = (b0x_donor_map_ok is True) if b0x_required else None
     b0x_status = (
         ("pass" if b0x_passed else "fail")
@@ -458,6 +514,8 @@ def evaluate_validity_conditions(
     failed_conditions: list[str] = []
     if budget_stopped:
         failed_conditions.append("budget_stopped")
+    if missing_arms:
+        failed_conditions.append("missing_arms")
     if not w1_ok:
         failed_conditions.append("W1")
     if not w2_ok:
@@ -484,6 +542,7 @@ def evaluate_validity_conditions(
         "b0x_donor_map_ok": b0x_passed,
         "b0x_donor_map_status": b0x_status,
         "budget_stopped": budget_stopped,
+        "missing_arms": missing_arms,
         "total_clusters": total_clusters,
         "valid_clusters": valid_clusters,
         "invalid_clusters": invalid_clusters,
@@ -524,7 +583,11 @@ def evaluate_gate0_outcomes(
         extra_truncated_ids=extra_truncated_ids,
     )
     recomp: dict[str, Any] | None = None
-    if validity["valid_clusters"] > 0:
+    if (
+        validity["valid_clusters"] > 0
+        and validity["per_arm_w1"][treatment_arm]["valid_runs"] > 0
+        and validity["per_arm_w1"][control_arm]["valid_runs"] > 0
+    ):
         recomp = sf.recompute_from_outcomes(
             outcomes,
             treatment_arm=treatment_arm,
@@ -581,20 +644,25 @@ def evaluate_a2_l2_outcomes(
     b0x_donor_map_ok fails closed unless explicitly passed as literal True.
     B0 vs Mem-Min is strictly descriptive (NO p-value, NO non-inferiority gate).
     """
+    expected_arms, require_b0x = _resolve_l2_stage_arms("a2", outcomes)
     validity = evaluate_validity_conditions(
         outcomes,
-        arms=A2_L2_ARMS,
+        arms=expected_arms,
         w3_ok=w3_ok,
         w4_ok=w4_ok,
         w5_ok=w5_ok,
         cal2_ok=cal2_ok,
         require_cal2=True,
         b0x_donor_map_ok=b0x_donor_map_ok,
-        require_b0x_donor_map=True,
+        require_b0x_donor_map=require_b0x,
     )
 
     descriptive_only: dict[str, Any] | None = None
-    if validity["valid_clusters"] > 0:
+    if (
+        validity["valid_clusters"] > 0
+        and validity["per_arm_w1"]["B0"]["valid_runs"] > 0
+        and validity["per_arm_w1"]["Mem-Min"]["valid_runs"] > 0
+    ):
         raw_desc = sf.recompute_from_outcomes(
             outcomes,
             treatment_arm="B0",
@@ -698,16 +766,17 @@ def evaluate_a3_six_step_sequence(
     carries status='static_scaffold_below_baseline' with STATIC_SCAFFOLD_BELOW_BASELINE_STATEMENT,
     stops steps 5 and 6, and leaves steps 1..3 effect_eligible unaffected.
     """
+    expected_arms, require_b0x = _resolve_l2_stage_arms("a3", outcomes)
     validity = evaluate_validity_conditions(
         outcomes,
-        arms=A3_L2_ARMS,
+        arms=expected_arms,
         w3_ok=w3_ok,
         w4_ok=w4_ok,
         w5_ok=w5_ok,
         cal2_ok=cal2_ok,
         require_cal2=True,
         b0x_donor_map_ok=None,
-        require_b0x_donor_map=False,
+        require_b0x_donor_map=require_b0x,
     )
 
     if not validity["valid"]:
@@ -947,6 +1016,7 @@ def evaluate_gate0_backfill_worst_case(
 def evaluate_l2_hypothesis_backfill_worst_case(
     outcomes: Sequence[Mapping[str, Any]],
     *,
+    stage: str,
     treatment_arm: str,
     control_arm: str,
     backfill_cap_hit_arm_run_ids: Sequence[str],
@@ -962,20 +1032,27 @@ def evaluate_l2_hypothesis_backfill_worst_case(
 ) -> dict[str, Any]:
     """L2 per-hypothesis X > Y post-backfill dual evaluation (invalid > not_rejected > rejected).
 
+    Stage is an explicit required parameter ('a2' or 'a3') and is never inferred from outcome rows
+    (plan2:A2-06, plan2:A3-06, plan2:D-55, plan2:D-83, plan2:D-105, plan2:D-116):
+      - stage='a2': arm set must be A2_L2_ARMS (A, B0, B0x, Mem-Min); missing any arm or
+        b0x_donor_map_ok is not True renders the result invalid; unexpected arms raise.
+      - stage='a3': arm set must be A3_L2_ARMS (A, B0, B1, C, B0+C); any B0x or other
+        unexpected arm raises SyntheticStatisticsError; missing any arm renders invalid;
+        b0x_donor_map_status is explicitly 'not_applicable'.
     Only runs belonging to treatment_arm (X) in backfill_cap_hit_arm_run_ids have y set to 0;
-    control_arm (Y) outcomes remain unchanged. Validity (W1..W5 + CAL-2, plus fail-closed
-    B0x donor map whenever B0x is present, or explicitly 'not_applicable' otherwise) checks
-    all arms in the table with hit_set counted in counterfactual W1 over valid-cluster runs.
+    control_arm (Y) outcomes remain unchanged.
     """
-    hit_set = frozenset(backfill_cap_hit_arm_run_ids)
-    all_arms = tuple(
-        sorted({str(r["arm"]) for r in outcomes if r.get("arm")} | {treatment_arm, control_arm})
+    expected_arms, require_b0x = _resolve_l2_stage_arms(
+        stage,
+        outcomes,
+        treatment_arm=treatment_arm,
+        control_arm=control_arm,
     )
-    require_b0x = "B0x" in all_arms
+    hit_set = frozenset(backfill_cap_hit_arm_run_ids)
 
     orig_validity = evaluate_validity_conditions(
         outcomes,
-        arms=all_arms,
+        arms=expected_arms,
         w3_ok=w3_ok,
         w4_ok=w4_ok,
         w5_ok=w5_ok,
@@ -986,7 +1063,11 @@ def evaluate_l2_hypothesis_backfill_worst_case(
         extra_truncated_ids=frozenset(),
     )
     orig_recomp: dict[str, Any] | None = None
-    if orig_validity["valid_clusters"] > 0:
+    if (
+        orig_validity["valid_clusters"] > 0
+        and orig_validity["per_arm_w1"][treatment_arm]["valid_runs"] > 0
+        and orig_validity["per_arm_w1"][control_arm]["valid_runs"] > 0
+    ):
         orig_recomp = sf.recompute_from_outcomes(
             outcomes,
             treatment_arm=treatment_arm,
@@ -1015,7 +1096,7 @@ def evaluate_l2_hypothesis_backfill_worst_case(
 
     cf_validity = evaluate_validity_conditions(
         cf_rows,
-        arms=all_arms,
+        arms=expected_arms,
         w3_ok=w3_ok,
         w4_ok=w4_ok,
         w5_ok=w5_ok,
@@ -1026,7 +1107,11 @@ def evaluate_l2_hypothesis_backfill_worst_case(
         extra_truncated_ids=hit_set,
     )
     cf_recomp: dict[str, Any] | None = None
-    if cf_validity["valid_clusters"] > 0:
+    if (
+        cf_validity["valid_clusters"] > 0
+        and cf_validity["per_arm_w1"][treatment_arm]["valid_runs"] > 0
+        and cf_validity["per_arm_w1"][control_arm]["valid_runs"] > 0
+    ):
         cf_recomp = sf.recompute_from_outcomes(
             cf_rows,
             treatment_arm=treatment_arm,
@@ -1043,6 +1128,7 @@ def evaluate_l2_hypothesis_backfill_worst_case(
 
     return {
         "ok": True,
+        "stage": stage,
         "treatment_arm": treatment_arm,
         "control_arm": control_arm,
         "original_t": _exact_fraction(orig_recomp["signflip"]["T"]) if orig_recomp is not None else None,

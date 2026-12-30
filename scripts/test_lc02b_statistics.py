@@ -313,10 +313,15 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
             self.assertIs(r_b0x_bad["validity"]["b0x_donor_map_ok"], False)
             self.assertEqual(r_b0x_bad["validity"]["b0x_donor_map_status"], "fail")
 
-        # Direct evaluate_validity_conditions on A-2 arms also fails closed when b0x_donor_map_ok omitted,
-        # while A-3 arms explicitly report b0x_donor_map_status == "not_applicable".
+        # Direct evaluate_validity_conditions requires explicit require_b0x_donor_map bool:
+        # A-2 (require_b0x_donor_map=True) fails closed when b0x_donor_map_ok is omitted,
+        # while A-3 (require_b0x_donor_map=False) explicitly reports "not_applicable".
         v_a2_omit = self.mod.evaluate_validity_conditions(
-            a2_base, arms=self.mod.A2_L2_ARMS, require_cal2=True, **ALL_L2_VALID
+            a2_base,
+            arms=self.mod.A2_L2_ARMS,
+            require_cal2=True,
+            require_b0x_donor_map=True,
+            **ALL_L2_VALID,
         )
         self.assertFalse(v_a2_omit["valid"])
         self.assertIs(v_a2_omit["b0x_donor_map_ok"], False)
@@ -324,12 +329,30 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         self.assertIn("B0x_donor_map", v_a2_omit["failed_conditions"])
 
         v_a3_na = self.mod.evaluate_validity_conditions(
-            a3_base, arms=self.mod.A3_L2_ARMS, require_cal2=True, **ALL_L2_VALID
+            a3_base,
+            arms=self.mod.A3_L2_ARMS,
+            require_cal2=True,
+            require_b0x_donor_map=False,
+            **ALL_L2_VALID,
         )
         self.assertTrue(v_a3_na["valid"])
         self.assertIsNone(v_a3_na["b0x_donor_map_ok"])
         self.assertEqual(v_a3_na["b0x_donor_map_status"], "not_applicable")
         self.assertNotIn("B0x_donor_map", v_a3_na["failed_conditions"])
+
+        with self.assertRaises(TypeError):
+            self.mod.evaluate_validity_conditions(
+                a2_base, arms=self.mod.A2_L2_ARMS, require_cal2=True, **ALL_L2_VALID
+            )
+        for bad_req in (None, 1, 0, "true"):
+            with self.assertRaises(self.mod.SyntheticStatisticsError):
+                self.mod.evaluate_validity_conditions(
+                    a2_base,
+                    arms=self.mod.A2_L2_ARMS,
+                    require_cal2=True,
+                    require_b0x_donor_map=bad_req,  # type: ignore[arg-type]
+                    **ALL_L2_VALID,
+                )
 
         g0_bs = _mark_clusters_invalid(g0_base, {"syn-g0-c001"}, only_arm="mem_min", reason="budget_stopped")
         r_g0_bs = self.mod.evaluate_gate0_outcomes(
@@ -463,6 +486,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
             _mark_runs_truncated(a2_5inv, arm="A", count=21, reason="truncated_cost_cap", valid_only=True),
             arms=("A", "B0", "B0x", "Mem-Min"),
             require_cal2=True,
+            require_b0x_donor_map=True,
             **ALL_A2_VALID,
         )
         self.assertTrue(val_21["w1_ok"])
@@ -472,10 +496,56 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
             _mark_runs_truncated(a2_5inv, arm="A", count=22, reason="truncated_cost_cap", valid_only=True),
             arms=("A", "B0", "B0x", "Mem-Min"),
             require_cal2=True,
+            require_b0x_donor_map=True,
             **ALL_A2_VALID,
         )
         self.assertFalse(val_22["w1_ok"])
         self.assertFalse(val_22["valid"])
+
+        # Exact W1 denominator +1 off-by-one boundary:
+        # 75 clusters with 2 invalid clusters -> 73 valid clusters (219 valid runs/arm; 2/75 <= 10% so W2 passes).
+        # 21/219 <= 1/10 passes; 22/219 > 1/10 fails, whereas denominator +1 (22/220 == 1/10) would wrongly pass.
+        inv2_a2 = {"syn-a2-l2-c001", "syn-a2-l2-c002"}
+        a2_2inv = _mark_clusters_invalid(a2_base, inv2_a2, only_arm="B0x")
+        a2_219_ok_rows = _mark_runs_truncated(
+            a2_2inv, arm="A", count=21, reason="truncated_cost_cap", valid_only=True
+        )
+        a2_219_gt_rows = _mark_runs_truncated(
+            a2_2inv, arm="A", count=22, reason="truncated_cost_cap", valid_only=True
+        )
+        val_219_ok = self.mod.evaluate_validity_conditions(
+            a2_219_ok_rows,
+            arms=self.mod.A2_L2_ARMS,
+            require_cal2=True,
+            require_b0x_donor_map=True,
+            **ALL_A2_VALID,
+        )
+        self.assertTrue(val_219_ok["w2_ok"])
+        self.assertTrue(val_219_ok["w1_ok"])
+        self.assertTrue(val_219_ok["valid"])
+        self.assertEqual(val_219_ok["per_arm_w1"]["A"]["valid_runs"], 219)
+        self.assertEqual(val_219_ok["per_arm_w1"]["A"]["ratio"]["exact"], "7/73")
+
+        val_219_gt = self.mod.evaluate_validity_conditions(
+            a2_219_gt_rows,
+            arms=self.mod.A2_L2_ARMS,
+            require_cal2=True,
+            require_b0x_donor_map=True,
+            **ALL_A2_VALID,
+        )
+        self.assertTrue(val_219_gt["w2_ok"])
+        self.assertFalse(val_219_gt["w1_ok"])
+        self.assertFalse(val_219_gt["valid"])
+        self.assertEqual(val_219_gt["per_arm_w1"]["A"]["valid_runs"], 219)
+        self.assertEqual(val_219_gt["per_arm_w1"]["A"]["ratio"]["exact"], "22/219")
+        self.assertIn("W1", val_219_gt["failed_conditions"])
+
+        eval_219_gt = self.mod.evaluate_a2_l2_outcomes(
+            a2_219_gt_rows, seed=101, mc_replicates=100, bootstrap_replicates=100, **ALL_A2_VALID
+        )
+        self.assertEqual(eval_219_gt["status"], "invalid")
+        self.assertFalse(eval_219_gt["effect_eligible"])
+        self.assertIn("W1", eval_219_gt["validity"]["failed_conditions"])
 
     def test_exact_decision_boundaries_p_alpha_rc_rl_a2_a3_and_b1_premise(self) -> None:
         # 1) Exact p < alpha vs p == alpha across Gate 0, A-2, and A-3:
@@ -826,6 +896,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         b0_hits_18 = [r["arm_run_id"] for r in a3_rows if r["arm"] == "B0" and r["y"] == 1][:18]
         l2_h1 = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a3_rows,
+            stage="a3",
             treatment_arm="B0",
             control_arm="A",
             backfill_cap_hit_arm_run_ids=b0_hits_18,
@@ -841,6 +912,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         )
         l2_omit = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a3_rows,
+            stage="a3",
             treatment_arm="B0+C",
             control_arm="B0",
             backfill_cap_hit_arm_run_ids=(),
@@ -852,6 +924,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         self.assertEqual(l2_omit["final_status"], "invalid")
         l2_h2 = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a3_rows,
+            stage="a3",
             treatment_arm="B0+C",
             control_arm="B0",
             backfill_cap_hit_arm_run_ids=b0_hits_18,
@@ -872,6 +945,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         b0_hits_24 = [r["arm_run_id"] for r in a3_rows if r["arm"] == "B0" and r["y"] == 1][:24]
         l2_inv = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a3_rows,
+            stage="a3",
             treatment_arm="B0+C",
             control_arm="B0",
             backfill_cap_hit_arm_run_ids=b0_hits_24,
@@ -977,6 +1051,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         # 2a) Original p == alpha (empty hits -> both orig and cf equal p_orig, MUST NOT reject):
         orig_eq = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a3_rows,
+            stage="a3",
             treatment_arm="B0",
             control_arm="A",
             backfill_cap_hit_arm_run_ids=(),
@@ -992,6 +1067,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
 
         orig_lt = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a3_rows,
+            stage="a3",
             treatment_arm="B0",
             control_arm="A",
             backfill_cap_hit_arm_run_ids=(),
@@ -1008,6 +1084,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         # 2b) Counterfactual p == alpha while original p < alpha -> orig rejected, cf NOT rejected!
         cf_eq = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a3_rows,
+            stage="a3",
             treatment_arm="B0",
             control_arm="A",
             backfill_cap_hit_arm_run_ids=hits_10,
@@ -1023,6 +1100,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
 
         cf_lt = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a3_rows,
+            stage="a3",
             treatment_arm="B0",
             control_arm="A",
             backfill_cap_hit_arm_run_ids=hits_10,
@@ -1040,6 +1118,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         #    and succeeds when b0x_donor_map_ok=True.
         a2_bf_omit = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a2_sec_boundary,
+            stage="a2",
             treatment_arm="B0",
             control_arm="A",
             backfill_cap_hit_arm_run_ids=(),
@@ -1057,6 +1136,7 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
 
         a2_bf_ok = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
             a2_sec_boundary,
+            stage="a2",
             treatment_arm="B0",
             control_arm="A",
             backfill_cap_hit_arm_run_ids=(),
@@ -1068,6 +1148,204 @@ class Lc02bSyntheticStatisticsTests(unittest.TestCase):
         )
         self.assertEqual(a2_bf_ok["final_status"], "rejected")
         self.assertEqual(a2_bf_ok["original_validity"]["b0x_donor_map_status"], "pass")
+
+    def test_l2_backfill_and_evaluators_explicit_stage_and_arm_set_enforcement(self) -> None:
+        a2_rows = self.mod.build_synthetic_l2_outcomes(
+            stage="a2",
+            arm_pass_rates={"A": 0.25, "B0": 0.75, "B0x": 0.30, "Mem-Min": 0.65},
+        )
+        a3_rows = self.mod.build_synthetic_l2_outcomes(
+            stage="a3",
+            arm_pass_rates={"A": 0.25, "B0": 0.50, "B1": 0.35, "C": 0.55, "B0+C": 0.85},
+        )
+
+        # 1) stage="a2" with B0x rows filtered out x b0x_donor_map_ok in (None, False, True):
+        #    ALL THREE must be invalid; None and False must also explicitly fail B0x_donor_map
+        #    (never silently downgrade to "not_applicable" when B0x rows are absent).
+        a2_no_b0x = [r for r in a2_rows if r["arm"] != "B0x"]
+        for donor_val in (None, False, True):
+            with self.subTest(case="a2_missing_b0x", b0x_donor_map_ok=donor_val):
+                res = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+                    a2_no_b0x,
+                    stage="a2",
+                    treatment_arm="B0",
+                    control_arm="A",
+                    backfill_cap_hit_arm_run_ids=(),
+                    alpha=Fraction(1, 20),
+                    seed=406,
+                    mc_replicates=200,
+                    bootstrap_replicates=200,
+                    b0x_donor_map_ok=donor_val,
+                    **ALL_L2_VALID,
+                )
+                self.assertEqual(res["stage"], "a2")
+                self.assertEqual(res["original_status"], "invalid")
+                self.assertEqual(res["counterfactual_status"], "invalid")
+                self.assertEqual(res["final_status"], "invalid")
+                for v_key in ("original_validity", "counterfactual_validity"):
+                    val = res[v_key]
+                    self.assertFalse(val["valid"])
+                    self.assertFalse(val["w1_ok"])
+                    self.assertIn("B0x", val["missing_arms"])
+                    self.assertIn("missing_arms", val["failed_conditions"])
+                    if donor_val is True:
+                        self.assertIs(val["b0x_donor_map_ok"], True)
+                        self.assertEqual(val["b0x_donor_map_status"], "pass")
+                        self.assertNotIn("B0x_donor_map", val["failed_conditions"])
+                    else:
+                        self.assertIs(val["b0x_donor_map_ok"], False)
+                        self.assertEqual(val["b0x_donor_map_status"], "fail")
+                        self.assertIn("B0x_donor_map", val["failed_conditions"])
+
+        # Comparing directly against the missing arm (B0 vs B0x) also returns invalid without crashing.
+        res_vs_missing = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+            a2_no_b0x,
+            stage="a2",
+            treatment_arm="B0",
+            control_arm="B0x",
+            backfill_cap_hit_arm_run_ids=(),
+            alpha=Fraction(1, 20),
+            seed=406,
+            mc_replicates=100,
+            bootstrap_replicates=100,
+            **ALL_A2_VALID,
+        )
+        self.assertEqual(res_vs_missing["final_status"], "invalid")
+        self.assertIsNone(res_vs_missing["original_t"])
+        self.assertIsNone(res_vs_missing["counterfactual_t"])
+
+        # 2) stage="a2" missing another required arm (Mem-Min filtered out) -> invalid even with B0x ok.
+        a2_no_mem_min = [r for r in a2_rows if r["arm"] != "Mem-Min"]
+        res_no_mem = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+            a2_no_mem_min,
+            stage="a2",
+            treatment_arm="B0",
+            control_arm="A",
+            backfill_cap_hit_arm_run_ids=(),
+            alpha=Fraction(1, 20),
+            seed=406,
+            mc_replicates=200,
+            bootstrap_replicates=200,
+            **ALL_A2_VALID,
+        )
+        self.assertEqual(res_no_mem["original_status"], "invalid")
+        self.assertEqual(res_no_mem["counterfactual_status"], "invalid")
+        self.assertEqual(res_no_mem["final_status"], "invalid")
+        self.assertIn("Mem-Min", res_no_mem["original_validity"]["missing_arms"])
+        self.assertIn("missing_arms", res_no_mem["original_validity"]["failed_conditions"])
+
+        # evaluate_a2_l2_outcomes also returns invalid cleanly when Mem-Min or B0x is missing.
+        eval_a2_no_mem = self.mod.evaluate_a2_l2_outcomes(
+            a2_no_mem_min, seed=101, mc_replicates=100, bootstrap_replicates=100, **ALL_A2_VALID
+        )
+        self.assertEqual(eval_a2_no_mem["status"], "invalid")
+        self.assertFalse(eval_a2_no_mem["effect_eligible"])
+        self.assertIsNone(eval_a2_no_mem["descriptive_b0_vs_mem_min"])
+
+        # 3) stage="a3" containing any B0x row MUST raise SyntheticStatisticsError (both backfill and 6-step).
+        b0x_row = dict(next(r for r in a2_rows if r["arm"] == "B0x"))
+        b0x_row["cluster_id"] = "syn-a3-l2-c001"
+        a3_with_b0x = list(a3_rows) + [b0x_row]
+        with self.assertRaises(self.mod.SyntheticStatisticsError):
+            self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+                a3_with_b0x,
+                stage="a3",
+                treatment_arm="B0+C",
+                control_arm="A",
+                backfill_cap_hit_arm_run_ids=(),
+                alpha=Fraction(1, 20),
+                seed=406,
+                mc_replicates=100,
+                bootstrap_replicates=100,
+                **ALL_L2_VALID,
+            )
+        with self.assertRaises(self.mod.SyntheticStatisticsError):
+            self.mod.evaluate_a3_six_step_sequence(
+                a3_with_b0x, seed=202, mc_replicates=100, bootstrap_replicates=100, **ALL_L2_VALID
+            )
+
+        # stage="a2" containing an A-3 arm (B1) also raises SyntheticStatisticsError.
+        b1_row = dict(next(r for r in a3_rows if r["arm"] == "B1"))
+        b1_row["cluster_id"] = "syn-a2-l2-c001"
+        with self.assertRaises(self.mod.SyntheticStatisticsError):
+            self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+                list(a2_rows) + [b1_row],
+                stage="a2",
+                treatment_arm="B0",
+                control_arm="A",
+                backfill_cap_hit_arm_run_ids=(),
+                alpha=Fraction(1, 20),
+                seed=406,
+                mc_replicates=100,
+                bootstrap_replicates=100,
+                **ALL_A2_VALID,
+            )
+        with self.assertRaises(self.mod.SyntheticStatisticsError):
+            self.mod.evaluate_a2_l2_outcomes(
+                list(a2_rows) + [b1_row], seed=101, mc_replicates=100, bootstrap_replicates=100, **ALL_A2_VALID
+            )
+
+        # stage="a3" missing a required arm (B1 filtered out) -> invalid with not_applicable B0x status.
+        a3_no_b1 = [r for r in a3_rows if r["arm"] != "B1"]
+        res_a3_no_b1 = self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+            a3_no_b1,
+            stage="a3",
+            treatment_arm="B0+C",
+            control_arm="A",
+            backfill_cap_hit_arm_run_ids=(),
+            alpha=Fraction(1, 20),
+            seed=406,
+            mc_replicates=100,
+            bootstrap_replicates=100,
+            **ALL_L2_VALID,
+        )
+        self.assertEqual(res_a3_no_b1["final_status"], "invalid")
+        self.assertIn("B1", res_a3_no_b1["original_validity"]["missing_arms"])
+        self.assertEqual(res_a3_no_b1["original_validity"]["b0x_donor_map_status"], "not_applicable")
+
+        # 4) Missing stage parameter -> TypeError; invalid stage -> SyntheticStatisticsError;
+        #    cross-stage treatment/control arm -> SyntheticStatisticsError.
+        with self.assertRaises(TypeError):
+            self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+                a2_rows,
+                treatment_arm="B0",
+                control_arm="A",
+                backfill_cap_hit_arm_run_ids=(),
+                **ALL_A2_VALID,
+            )
+        for bad_stage in ("a1", "", "A2", "gate0", None, 2):
+            for tag, rows_for_bad in (("a2_rows", a2_rows), ("a3_rows", a3_rows)):
+                with self.subTest(bad_stage=bad_stage, rows=tag):
+                    with self.assertRaisesRegex(
+                        self.mod.SyntheticStatisticsError,
+                        "unsupported L2 stage",
+                    ):
+                        self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+                            rows_for_bad,
+                            stage=bad_stage,  # type: ignore[arg-type]
+                            treatment_arm="B0",
+                            control_arm="A",
+                            backfill_cap_hit_arm_run_ids=(),
+                            **ALL_A2_VALID,
+                        )
+        with self.assertRaises(self.mod.SyntheticStatisticsError):
+            self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+                a3_rows,
+                stage="a3",
+                treatment_arm="B0",
+                control_arm="B0x",
+                backfill_cap_hit_arm_run_ids=(),
+                **ALL_L2_VALID,
+            )
+        with self.assertRaises(self.mod.SyntheticStatisticsError):
+            self.mod.evaluate_l2_hypothesis_backfill_worst_case(
+                a2_rows,
+                stage="a2",
+                treatment_arm="B0+C",
+                control_arm="A",
+                backfill_cap_hit_arm_run_ids=(),
+                **ALL_A2_VALID,
+            )
 
     def test_run_lc02b_statistics_suite_end_to_end(self) -> None:
         report = self.mod.run_lc02b_statistics_suite()

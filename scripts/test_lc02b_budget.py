@@ -248,8 +248,12 @@ class SyntheticBudgetVerificationTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         lc02b_budget.verify_d79_item6_seven_counterexamples()
 
-        # Group 3: verify_f2b_g007_assertions - wrongly accepting flagship $724 without manifest
-        # AND wrongly marking subsequent B-07/B-09 $1,080 feasible both raise!
+        # Group 3: verify_f2b_g007_assertions - flagship $720 failing to intercept F2(b)(ii),
+        # wrongly accepting flagship $724 without manifest, AND wrongly marking subsequent
+        # B-07/B-09 $1,080 feasible all raise individually!
+        with mock.patch.object(lc02b_budget.vba, "C_CAP_ARM_RUNS", 400):
+            with self.assertRaisesRegex(AssertionError, r"flagship \$720 failed to intercept F2\(b\)\(ii\)"):
+                lc02b_budget.verify_f2b_g007_assertions()
         with mock.patch.object(
             lc02b_budget.vba,
             "validate_repo",
@@ -265,24 +269,33 @@ class SyntheticBudgetVerificationTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 lc02b_budget.verify_f2b_g007_assertions()
 
-        # Group 4: verify_reauthorization_and_remaining_values - wrongly accepting fails closed,
-        # including selectively on renewal_remainder_negative and first-auth zero-part!
-        with mock.patch.object(
-            lc02b_budget.vba,
-            "validate_repo",
-            return_value={"valid": True, "files": [], "collection_errors": []},
-        ):
-            with self.assertRaises(AssertionError):
-                lc02b_budget.verify_reauthorization_and_remaining_values()
-        # Selective check on negative-remainder call (#11) and first-auth zero-part call (#13):
-        for neg_call_idx in (11, 13):
+        # Group 4: verify_reauthorization_and_remaining_values - EVERY negative validate_repo
+        # call is selectively forced valid one at a time so each guard raises independently!
+        reauth_negative_calls = (
+            (1, "remaining values on new registration were not refused"),
+            (2, "flagship post-pilot re-registration was not intercepted"),
+            (4, "remaining values on new registration were not refused"),
+            (5, "flagship post-pilot re-registration was not intercepted"),
+            (7, r"B-01 renewal fixed-part delta=1 not refused"),
+            (8, r"B-01 renewal fixed-part delta=-1 not refused"),
+            (9, "omitted reserve row was not refused"),
+            (10, "missing dispatch records were not refused"),
+            (11, "negative renewal remainder was not refused"),
+            (13, "first authorization with zero part not refused"),
+            (15, r"B-02 stale \$100/\$50 not refused"),
+            (16, r"B-02 \+1 micro not refused"),
+            (18, r"B-02 ignoring R=\$30 not refused"),
+            (19, r"B-02 R<=0 not refused"),
+            (22, r"B-07 renewal \$39\.999999 not refused"),
+        )
+        for neg_call_idx, expected_pattern in reauth_negative_calls:
             with self.subTest(group="reauth_renewal", neg_call_idx=neg_call_idx):
                 with mock.patch.object(
                     lc02b_budget.vba,
                     "validate_repo",
                     side_effect=_accept_repo_at_call(real_validate_repo, neg_call_idx),
                 ):
-                    with self.assertRaises(AssertionError):
+                    with self.assertRaisesRegex(AssertionError, expected_pattern):
                         lc02b_budget.verify_reauthorization_and_remaining_values()
 
         # Group 5: verify_bc4_series_scoped_cumulative_cap - wrongly accepting over-cap series raises!
@@ -304,6 +317,21 @@ class SyntheticBudgetVerificationTests(unittest.TestCase):
                 ):
                     with self.assertRaises(AssertionError):
                         lc02b_budget.verify_exact_budget_boundaries()
+
+        real_compute_canary = lc02b_budget.vba.compute_canary_limit_usd_micros
+
+        def _floor_canary_for_1_1(p_in: int, p_out: int) -> int:
+            if (p_in, p_out) == (1, 1):
+                return 1
+            return real_compute_canary(p_in, p_out)
+
+        with mock.patch.object(
+            lc02b_budget.vba,
+            "compute_canary_limit_usd_micros",
+            side_effect=_floor_canary_for_1_1,
+        ):
+            with self.assertRaisesRegex(AssertionError, "unexpected canary ceiling outputs"):
+                lc02b_budget.verify_exact_budget_boundaries()
 
         def _accept_canary_floor_doc_only(doc: Any, *args: Any, **kwargs: Any) -> Any:
             snaps = kwargs.get("price_snapshots") or {}
