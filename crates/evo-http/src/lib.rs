@@ -39,6 +39,7 @@ use std::{
 use tower_http::limit::RequestBodyLimitLayer;
 
 mod identities;
+mod reachability;
 pub use identities::{
     AuthCredential, AuthRole, GATEWAY_HOST_ACTOR, IDENTITIES_SCHEMA_V1, IdentitiesDocument,
     IdentityEntryRole, IdentityEntrySpec, IdentityError, IdentityErrorClass, IdentityIngress,
@@ -47,6 +48,16 @@ pub use identities::{
     current_effective_uid, is_valid_host_class, load_serve_auth_registry,
     load_serve_auth_registry_with_euid, parse_identities_document, parse_token_file_bytes,
     validate_admin_token_sha256, validate_token_str,
+};
+pub use reachability::{
+    CREDENTIAL_REACHABILITY_ENV, CREDENTIAL_REACHABILITY_SCHEMA_V1, CredentialReachability,
+    CredentialReachabilityDocument, LoadedReachability, MAX_REACHABILITY_FILE_BYTES,
+    MAX_REACHABILITY_RESULTS, PRESENCE_VERIFIED_PLATFORMS, REACHABILITY_MAX_AGE_SECONDS,
+    REACHABILITY_MAX_FUTURE_SECONDS, ReachabilityChannel, ReachabilityCredential,
+    ReachabilityPlatform, ReachabilityReasonClass, ReachabilityResultItem, ReachabilityState,
+    current_supported_platform, evaluate_freshness, evaluate_self_approval_prevented,
+    load_reachability_file_with_hooks, parse_reachability_bytes, parse_rfc3339_utc_seconds,
+    presence_item2_satisfied,
 };
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7788";
@@ -463,11 +474,23 @@ impl PrepareConfigTable {
 #[derive(Debug, Clone, Default)]
 pub struct HealthControl {
     shutting_down: Arc<AtomicBool>,
+    reachability: Option<ReachabilityState>,
 }
 
 impl HealthControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`HealthControl`] carrying startup-loaded credential
+    /// reachability state evaluated live on each `/v2/health` request
+    /// (plan2:AM-34, plan2:MT-11, plan2:RV-118).
+    #[must_use]
+    pub fn with_reachability(reachability: ReachabilityState) -> Self {
+        Self {
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            reachability: Some(reachability),
+        }
     }
 
     pub fn start_shutdown(&self) {
@@ -476,6 +499,16 @@ impl HealthControl {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn evaluate_reachability(
+        &self,
+        identity_host_classes: &BTreeSet<String>,
+    ) -> (CredentialReachability, bool) {
+        match &self.reachability {
+            Some(state) => state.evaluate(identity_host_classes),
+            None => (CredentialReachability::Unmeasured, false),
+        }
     }
 }
 
@@ -514,11 +547,11 @@ pub struct HealthResponseV1 {
     pub enabled_capabilities: Vec<String>,
 }
 
-/// `GET /v2/health` response payload (plan2:A0A-08): the eight keys of
-/// [`HealthResponseV1`] and seven more, every one serialized, `null` when there
-/// is no value. The measurements behind the seven are later work; until then
-/// each reports the value that claims nothing.
-#[derive(Debug, Clone, Serialize)]
+/// `GET /v2/health` response payload (plan2:A0A-08, plan2:AM-34, plan2:MT-11):
+/// the eight keys of [`HealthResponseV1`] and seven more, every one explicitly
+/// serialized (never using `skip_serializing_if`) and strictly deserialized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HealthResponseV2 {
     pub version: String,
     pub git_sha: String,
@@ -538,18 +571,13 @@ pub struct HealthResponseV2 {
 }
 
 /// The authenticated caller as `GET /v2/health` reports it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HealthCaller {
     pub actor: String,
     pub role: AuthRole,
     pub host_class: Option<String>,
     pub ingress: Option<String>,
-}
-
-/// Whether a credential reachability measurement is loaded.
-#[derive(Debug, Clone, Serialize)]
-pub struct CredentialReachability {
-    pub status: String,
 }
 
 #[derive(Clone)]
@@ -764,11 +792,16 @@ async fn v1_health(
 
 async fn v2_health(
     State(state): State<HttpState>,
+    State(health): State<HealthControl>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<HealthResponseV2>, HttpError> {
     let caller = health_caller(&state, &headers, &body)?;
     let v1 = health_v1(&state, caller.namespace()).await?;
+    let identity_host_classes = state.auth.identity_host_classes();
+    let (credential_reachability, _item2_ok) = health.evaluate_reachability(&identity_host_classes);
+    let self_approval_prevented = state.management.current_approval_presence()
+        == evo_engine::host_certification::ApprovalPresence::Enforced;
     Ok(Json(HealthResponseV2 {
         version: v1.version,
         git_sha: v1.git_sha,
@@ -785,11 +818,8 @@ async fn v2_health(
             ingress: caller.ingress().map(str::to_owned),
         }),
         credential_isolation: "attribution_only".to_string(),
-        self_approval_prevented: state.management.current_approval_presence()
-            == evo_engine::host_certification::ApprovalPresence::Enforced,
-        credential_reachability: CredentialReachability {
-            status: "unmeasured".to_string(),
-        },
+        self_approval_prevented,
+        credential_reachability,
         eval_arm_sha256: None,
         memory_banks: None,
         delivery_mismatch: None,
@@ -1223,7 +1253,10 @@ where
     serde_json::from_slice(body).map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, code))
 }
 
-fn parse_unique_value(body: &[u8], code: &'static str) -> std::result::Result<Value, HttpError> {
+pub(crate) fn parse_unique_value(
+    body: &[u8],
+    code: &'static str,
+) -> std::result::Result<Value, HttpError> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let value = UniqueValue::deserialize(&mut deserializer)
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, code))?;
@@ -1328,7 +1361,7 @@ fn to_json<T: Serialize>(value: T) -> std::result::Result<Json<Value>, HttpError
 }
 
 #[derive(Debug)]
-struct HttpError {
+pub(crate) struct HttpError {
     status: StatusCode,
     code: &'static str,
     details: Option<Value>,

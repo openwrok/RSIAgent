@@ -133,6 +133,24 @@ impl Serialize for AuthRole {
     }
 }
 
+impl<'de> Deserialize<'de> for AuthRole {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "agent" => Ok(Self::Core(Role::Agent)),
+            "host" => Ok(Self::Core(Role::Host)),
+            "evaluator" => Ok(Self::Core(Role::Evaluator)),
+            "admin" => Ok(Self::Core(Role::Admin)),
+            "worker" => Ok(Self::Core(Role::Worker)),
+            "observer" => Ok(Self::Observer),
+            _ => Err(serde::de::Error::custom("unknown auth role")),
+        }
+    }
+}
+
 /// Startup credential material accepted by [`AuthRegistry::from_credentials`].
 #[derive(Clone)]
 pub enum AuthCredential {
