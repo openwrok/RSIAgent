@@ -37,7 +37,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ("dispatch.rs", "record_background_error", 1, ChecksGroup),
     (
         "dispatch.rs",
-        "persist_management",
+        "persist_management_with_approval_presence",
         1,
         Unrelated("creates the job Queued"),
     ),
@@ -49,7 +49,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
-        "execute_request_with_smoke_transport",
+        "execute_request_with_smoke_and_approval",
         1,
         AfterClosing("worker outcome, persisted only by finish_observed_worker"),
     ),
@@ -241,6 +241,12 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
         "service_register_failed_outcome",
         1,
         Unrelated("service.register only"),
+    ),
+    (
+        "dispatch.rs",
+        "run_host_surface_register",
+        4,
+        Unrelated("host_surface.register only"),
     ),
     (
         "dispatch.rs",
