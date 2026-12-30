@@ -484,6 +484,11 @@ name = "rsia.identities.v1"
 reason = "local startup identity configuration file read by rsia serve; never stored in SQLite"
 anchor = "plan2:AM-22"
 
+[[not_a_format_added]]
+name = "rsia.management.development_control_register.v1"
+reason = "management request payload schema for development.control.register; wrapped inside management private input and never stored as a top-level record format"
+anchor = "plan2:D-123"
+
 [[format]]
 schema = "rsia.release_candidate.v3"
 kind = "artifact"
@@ -1068,3 +1073,8 @@ anchor = "plan2:D-83"
 name = "rsia.memory_promotion_payload.v1"
 reason = "canonical digest preimage schema string used to compute promote_scope payload_sha256; never stored as a record"
 anchor = "plan2:RV-67"
+
+[[not_a_format_added]]
+name = "rsia.credential_reachability.v1"
+reason = "local measurement file produced by scripts/probe_credential_reachability.py and read once by rsia serve for GET /v2/health; never stored in RSIA server storage"
+anchor = "plan2:RV-115"
