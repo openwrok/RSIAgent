@@ -1089,6 +1089,12 @@ pub struct ManagementJobV2 {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "management_finished_at_present"
+    )]
+    pub finished_at: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "management_cancel_arrival_present"
     )]
     pub cancel_arrival: Option<ManagementCancelArrival>,
@@ -1170,6 +1176,12 @@ fn management_optimization_present<'de, D: serde::Deserializer<'de>>(
 }
 
 // Missing is different from explicit JSON null. Both fields have finite vocabularies.
+fn management_finished_at_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
+
 fn management_cancel_arrival_present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<ManagementCancelArrival>, D::Error> {
@@ -1248,6 +1260,7 @@ impl VersionedManagementJob {
                     generation: job.generation,
                     diagnostics: job.diagnostics,
                     created_at: job.created_at,
+                    finished_at: None,
                     cancel_arrival: after.then_some(ManagementCancelArrival::AfterSideEffect),
                     pending_terminal_state: None,
                     optimization: None,
@@ -1302,6 +1315,13 @@ impl VersionedManagementJob {
         match self {
             Self::V1(_) => None,
             Self::V2(job) => job.pending_terminal_state,
+        }
+    }
+
+    pub fn finished_at(&self) -> Option<i64> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(job) => job.finished_at,
         }
     }
 

@@ -1445,6 +1445,7 @@ fn running_job(id: &str) -> ManagementJobV2 {
             ledger: None,
         }],
         created_at: 1,
+        finished_at: None,
         cancel_arrival: None,
         pending_terminal_state: None,
         optimization: None,
