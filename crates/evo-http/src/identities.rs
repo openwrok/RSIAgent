@@ -65,7 +65,7 @@ pub const RESERVED_ACTORS: [&str; 8] = [
 pub enum AuthRole {
     /// A kernel role from `evo_core::Role`.
     Core(Role),
-    /// Read-only observer principal; allowed on health endpoints in this slice.
+    /// Read-only observer principal; allowed on health endpoints and read-only views.
     Observer,
 }
 
@@ -98,6 +98,16 @@ impl AuthRole {
         matches!(
             self,
             Self::Core(Role::Agent | Role::Host | Role::Admin | Role::Evaluator) | Self::Observer
+        )
+    }
+
+    /// Whether this role may call registered `POST /v1/manage/view.*` endpoints
+    /// (`plan2:AM-27`, `plan2:H1-02`).
+    #[must_use]
+    pub const fn can_read_views(self) -> bool {
+        matches!(
+            self,
+            Self::Core(Role::Admin | Role::Evaluator) | Self::Observer
         )
     }
 
