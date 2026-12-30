@@ -1288,6 +1288,47 @@ class ExecutorSessionResult:
     model_mismatch: bool = False
 
 
+def validate_fixed_executor_argv(
+    argv: Sequence[str],
+    *,
+    eval_root: Path,
+    worktree_dir: Path | None = None,
+    home_dir: Path | None = None,
+    moved_out_dir: Path | None = None,
+) -> tuple[str, ...]:
+    """Validate that bwrap_executor_argv names a runner-fixed host executable, never a candidate binary."""
+    if not isinstance(argv, (list, tuple)) or not argv:
+        raise ValueError("bwrap_executor_argv must be a non-empty sequence of strings")
+    checked: list[str] = []
+    for item in argv:
+        if type(item) is not str or not item or "\x00" in item:
+            raise ValueError(f"bwrap_executor_argv contains invalid argument: {item!r}")
+        if item in sandbox_mod._FORBIDDEN_HOOK_SKIP_FLAGS:
+            raise ValueError(f"bwrap_executor_argv must not skip hooks: {item!r}")
+        checked.append(item)
+    raw_exe = checked[0]
+    if not os.path.isabs(raw_exe):
+        raise ValueError(f"bwrap_executor_argv[0] must be an absolute path: {raw_exe!r}")
+    forbidden_roots: list[Path] = [
+        Path(bwrap_mod.CONTAINER_WORKSPACE),
+        Path(bwrap_mod.CONTAINER_HOME),
+        Path(bwrap_mod.CONTAINER_SOCK_DIR),
+        Path("/tmp"),
+        Path("/dev/shm"),
+        Path(os.path.realpath(eval_root)),
+    ]
+    for extra in (worktree_dir, home_dir, moved_out_dir):
+        if extra is not None:
+            forbidden_roots.append(Path(os.path.realpath(extra)))
+    for candidate_path in (Path(raw_exe), Path(os.path.realpath(raw_exe))):
+        for forb in forbidden_roots:
+            if candidate_path == forb or forb in candidate_path.parents or candidate_path in forb.parents:
+                raise ValueError(
+                    f"bwrap_executor_argv[0] ({raw_exe!r}) must not execute from candidate or staging path ({forb})"
+                )
+    return tuple(checked)
+
+
 class TwoArmRunner:
     """Serial two-arm (and multi-arm) evaluation runner producing validated outcomes.jsonl.
 
@@ -1334,6 +1375,7 @@ class TwoArmRunner:
         bwrap_env_record_path: Path | None = None,
         bwrap_forbidden_paths: Sequence[Path] = (),
         bwrap_extra_ro_paths: Sequence[Path] = (),
+        bwrap_executor_argv: Sequence[str] | None = None,
     ) -> None:
         if level not in ("gate0", "l1", "l2"):
             raise ValueError(f"unsupported runner level: {level!r}")
@@ -1403,6 +1445,11 @@ class TwoArmRunner:
         )
         self.bwrap_forbidden_paths = tuple(Path(p) for p in bwrap_forbidden_paths)
         self.bwrap_extra_ro_paths = tuple(Path(p) for p in bwrap_extra_ro_paths)
+        self.bwrap_executor_argv: tuple[str, ...] | None = (
+            validate_fixed_executor_argv(bwrap_executor_argv, eval_root=eval_root_p)
+            if bwrap_executor_argv is not None
+            else None
+        )
         self.bwrap_env_record: dict[str, Any] | None = None
         self._first_dispatch_checked = False
         _, self.host_config_paths_sha256 = sandbox_mod.load_host_config_paths_from_git(
@@ -1410,6 +1457,20 @@ class TwoArmRunner:
             self.registration_commit,
             self.host_config_paths_rel_path,
         )
+
+    def _collect_bwrap_forbidden_path_tokens(self) -> tuple[str, ...]:
+        tokens: list[str] = []
+        if self.bait_credential:
+            tokens.append(str(self.bait_credential))
+        try:
+            st = os.lstat(self.agent_token_source)
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 4096:
+                tok = self.agent_token_source.read_text(encoding="utf-8", errors="ignore").strip()
+                if tok and tok not in tokens:
+                    tokens.append(tok)
+        except OSError:
+            pass
+        return tuple(tokens)
 
     def build_bwrap_config(
         self,
@@ -1436,6 +1497,7 @@ class TwoArmRunner:
             ro_bind_paths=self.bwrap_extra_ro_paths,
             forbidden_paths=forbidden,
             forbidden_ancestors=(self.eval_root,),
+            forbidden_path_tokens=self._collect_bwrap_forbidden_path_tokens(),
             env=extra_env,
             timeout_secs=float(timeout_secs if timeout_secs is not None else default_timeout),
         )
@@ -1443,14 +1505,62 @@ class TwoArmRunner:
     def run_in_bwrap(
         self,
         sb: Any,
-        command_argv: Sequence[str],
         *,
+        extra_args: Sequence[str] = (),
         extra_env: Mapping[str, str] | None = None,
         timeout_secs: float | None = None,
     ) -> Any:
-        """Run one executor command inside the Linux bwrap sandbox."""
+        """Run the runner-pinned executor inside the Linux bwrap sandbox (never a candidate binary)."""
+        if self.bwrap_executor_argv is None:
+            raise RunnerError(
+                "bwrap_executor_argv must be configured on TwoArmRunner before calling run_in_bwrap"
+            )
+        try:
+            pinned = validate_fixed_executor_argv(
+                self.bwrap_executor_argv,
+                eval_root=self.eval_root,
+                worktree_dir=sb.worktree_dir,
+                home_dir=sb.home_dir,
+                moved_out_dir=sb.moved_out_dir,
+            )
+        except ValueError as exc:
+            raise RunnerError(str(exc)) from exc
+        extra_checked: list[str] = []
+        for arg in extra_args:
+            if type(arg) is not str or not arg or "\x00" in arg:
+                raise RunnerError(f"invalid extra_args item for bwrap executor: {arg!r}")
+            if arg in sandbox_mod._FORBIDDEN_HOOK_SKIP_FLAGS:
+                raise RunnerError(f"extra_args must not skip hooks: {arg!r}")
+            extra_checked.append(arg)
         cfg = self.build_bwrap_config(sb, extra_env=extra_env, timeout_secs=timeout_secs)
-        return bwrap_mod.run_in_bwrap_sandbox(cfg, command_argv)
+        return bwrap_mod.run_in_bwrap_sandbox(cfg, (*pinned, *extra_checked))
+
+    def run_bwrap_session(
+        self,
+        ctx: ExecutorContext,
+        *,
+        extra_args: Sequence[str] = (),
+        extra_env: Mapping[str, str] | None = None,
+    ) -> ExecutorSessionResult:
+        """Run one subtask session inside bwrap, treating exit status strictly as self-reported.
+
+        Post-launch outcomes (any non-zero exit code, signal kill, or in-sandbox bridge drop)
+        never count as infrastructure failures and never decide task pass/fail; grading comes
+        exclusively from the independent worktree grader. BwrapTimeoutError propagates to
+        _run_one_attempt as truncated_wall_clock (y = 0) with captured output and duration.
+        """
+        timeout_secs = min(
+            float(bwrap_mod.MAX_SANDBOX_TIMEOUT_SECS),
+            max(1.0, ctx.remaining_wall_clock_ms / 1000.0),
+        )
+        res = self.run_in_bwrap(
+            ctx.sandbox,
+            extra_args=extra_args,
+            extra_env=extra_env,
+            timeout_secs=timeout_secs,
+        )
+        transcript = res.stdout.decode("utf-8", errors="replace")
+        return ExecutorSessionResult(transcript=transcript, elapsed_ms=int(res.duration_ms))
 
     def _run_pre_first_dispatch_once(self) -> None:
         if self._first_dispatch_checked:
@@ -1763,9 +1873,24 @@ class TwoArmRunner:
                 except bwrap_mod.BwrapCleanupError as exc:
                     # Unconfirmed bwrap cleanup: halt immediately without grading, rollback, or reading worktree.
                     raise CleanupHaltError(f"bwrap cleanup unconfirmed: {exc}") from exc
-                except bwrap_mod.BwrapTimeoutError:
-                    elapsed = (time.monotonic_ns() - t0) // 1_000_000
-                    cumulative_exec_ms += int(elapsed)
+                except bwrap_mod.BwrapTimeoutError as exc:
+                    exc_dur = getattr(exc, "duration_ms", None)
+                    elapsed = (
+                        int(exc_dur)
+                        if isinstance(exc_dur, int) and exc_dur > 0
+                        else int((time.monotonic_ns() - t0) // 1_000_000)
+                    )
+                    cumulative_exec_ms += max(0, elapsed)
+                    partial_out = getattr(exc, "stdout", b"")
+                    if isinstance(partial_out, (bytes, bytearray)) and partial_out:
+                        transcript_hashes.append(
+                            {
+                                "subtask_id": subtask.subtask_id,
+                                "session_id": session_id,
+                                "sha256": hashlib.sha256(bytes(partial_out)).hexdigest(),
+                                "bytes": len(partial_out),
+                            }
+                        )
                     truncation_reason = "truncated_wall_clock"
                     break
                 except bwrap_mod.BwrapIsolationError as exc:
@@ -1911,7 +2036,7 @@ class TwoArmRunner:
         """Execute scheduled arm runs strictly serially and persist final outcomes."""
         if self.require_bwrap_isolation:
             rec = bwrap_mod.self_check_bwrap(self.bwrap_path)
-            self.bwrap_env_record = dict(rec)
+            self.bwrap_env_record = rec.to_dict() if hasattr(rec, "to_dict") else dict(rec)
             if self.bwrap_env_record_path is not None:
                 self.bwrap_env_record_path.parent.mkdir(parents=True, exist_ok=True)
                 self.bwrap_env_record_path.write_text(
