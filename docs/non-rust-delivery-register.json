@@ -166,6 +166,7 @@
         "scripts/test_runner_sandbox.py",
         "scripts/test_sampler_sha256_rank.py",
         "scripts/test_signflip_descriptive.py",
+        "scripts/test_two_arm_runner.py",
         "scripts/test_validate_budget_authorization.py",
         "scripts/test_validate_funnel_registration.py",
         "scripts/test_verify_pool.py",
