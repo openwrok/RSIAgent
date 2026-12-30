@@ -580,7 +580,6 @@ fn routed_dispatcher(
         StageBrokerAccount {
             billing_scope: scope.into(),
             actor: "optimizer".into(),
-            max_cost_micros: ROUTED_CAP,
             lease_seconds: 180,
         },
     )
