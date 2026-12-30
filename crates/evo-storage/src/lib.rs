@@ -12,6 +12,7 @@ pub mod revocation;
 pub mod routing;
 pub mod typed_budget;
 pub mod upgrade_scan;
+pub mod upgrade_snapshot;
 pub mod views;
 pub use sqlx;
 
@@ -3891,7 +3892,10 @@ async fn check_pre_migration_watermarks(conn: &mut sqlx::SqliteConnection) -> Re
         .collect();
     if !missing.is_empty() {
         return Err(Error::Conflict(format!(
-            "missing source revoke watermark before migration for namespace(s): {}; run `rsia upgrade-snapshot` before upgrading",
+            "missing source revoke watermark before migration for namespace(s): {}; \
+             if the trusted database has not yet backfilled level-0 rows, run `rsia upgrade-snapshot` before upgrading; \
+             if the trusted database already backfilled level-0 rows, such an older backup cannot be restored — \
+             use the snapshot produced by `rsia upgrade-snapshot` instead",
             missing.join(", ")
         )));
     }

@@ -69,7 +69,7 @@ pub enum BackupDurability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BackupPhysicalIdentity {
+pub(crate) struct BackupPhysicalIdentity {
     device: u64,
     inode: u64,
     uid: u32,
@@ -630,7 +630,7 @@ fn backup_source_root(store: &Store) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentity> {
+pub(crate) fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -657,7 +657,7 @@ fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentit
     }
 }
 
-fn check_backup_ancestors(path: &Path) -> Result<()> {
+pub(crate) fn check_backup_ancestors(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -681,7 +681,7 @@ fn check_backup_ancestors(path: &Path) -> Result<()> {
     }
 }
 
-fn create_backup_dir(path: &Path) -> Result<()> {
+pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -691,7 +691,7 @@ fn create_backup_dir(path: &Path) -> Result<()> {
     builder.create(path).map_err(internal)
 }
 
-async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -703,7 +703,7 @@ async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all().await.map_err(internal)
 }
 
-async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
+pub(crate) async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
     if manifest.schema_version != BACKUP_SCHEMA
         || !manifest.complete
         || manifest.database.path != "rsia.sqlite3"
@@ -1820,7 +1820,7 @@ fn registered_execution_source_ids(request: &serde_json::Value) -> Option<Vec<St
         .collect()
 }
 
-fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -2036,7 +2036,7 @@ async fn copy_backup_blobs(store: &Store, temp: &Path) -> Result<Vec<BackupFileE
     Ok(entries)
 }
 
-async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
+pub(crate) async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
     let bytes = tokio::fs::read(path).await.map_err(internal)?;
     Ok(BackupFileEntry {
         path: relative.into(),
@@ -2045,7 +2045,7 @@ async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
     })
 }
 
-async fn sync_file(path: &Path) -> Result<()> {
+pub(crate) async fn sync_file(path: &Path) -> Result<()> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
         .open(path)
@@ -2054,14 +2054,14 @@ async fn sync_file(path: &Path) -> Result<()> {
     file.sync_all().await.map_err(internal)
 }
 
-async fn sync_directory(path: PathBuf) -> Result<()> {
+pub(crate) async fn sync_directory(path: PathBuf) -> Result<()> {
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
         .await
         .map_err(internal)?
         .map_err(internal)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
