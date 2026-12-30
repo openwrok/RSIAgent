@@ -496,16 +496,26 @@ async fn unwired_views_refuse_agent_and_host_before_not_wired() {
                 let payload = match entry.name {
                     "view.skills.list" => json!({"profile_id": "default"}),
                     "view.skills.search" => json!({"profile_id": "default", "query": "skill"}),
+                    "view.candidate.diff" => json!({"candidate_id": "nonexistent"}),
+                    "view.releases.chain" => json!({"profile_id": "default"}),
                     _ => json!({}),
                 };
                 let raw = serde_json::to_vec(&payload).unwrap();
-                let page = dispatcher
+                let res = dispatcher
                     .execute_view(&view_ctx, entry.name, &payload, raw.len())
-                    .await
-                    .unwrap();
-                assert!(page["items"].is_array(), "{}: {page}", entry.name);
-                assert!(page["next_cursor"].is_null(), "{}: {page}", entry.name);
-                assert!(page["as_of_ms"].is_i64(), "{}: {page}", entry.name);
+                    .await;
+                if entry.name == "view.candidate.diff" {
+                    assert!(
+                        matches!(res, Err(Error::NotFound)),
+                        "{}: {res:?}",
+                        entry.name
+                    );
+                } else {
+                    let page = res.unwrap();
+                    assert!(page["items"].is_array(), "{}: {page}", entry.name);
+                    assert!(page["next_cursor"].is_null(), "{}: {page}", entry.name);
+                    assert!(page["as_of_ms"].is_i64(), "{}: {page}", entry.name);
+                }
             } else {
                 assert!(
                     matches!(&error, Error::Invalid(m) if m == "management_operation_not_wired"),
