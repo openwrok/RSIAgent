@@ -11,6 +11,11 @@ CI and every working environment use the same versions.
 | Rust | 1.98.1 (pinned in `rust-toolchain.toml`) | `rustc --version` |
 | `gh` | GitHub CLI | `gh --version` |
 
+Tests run with the profile in the root `Cargo.toml` and nothing else: this workspace's own
+crates without optimization, third-party crates with `opt-level = 2`, line tables as the only
+debug information of Rust code. Do not set `CARGO_PROFILE_*` or `RUST_MIN_STACK`: smaller stack
+frames or a larger stack would hide an overflow.
+
 ## Clones carry full history and tags
 
 Every clone used for implementation or verification holds the full history and all tags. Shallow clones are not allowed: ancestry checks do not hold on them.
