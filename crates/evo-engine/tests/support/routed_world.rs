@@ -53,6 +53,7 @@ static WORKSPACE: (Mutex<Option<(ThreadId, usize)>>, Condvar) = (Mutex::new(None
 pub struct WorkspaceTurn(ThreadId);
 
 impl WorkspaceTurn {
+    #[allow(dead_code)] // not every test crate that shares this module runs config projection
     pub fn take() -> Self {
         let (holder, free) = &WORKSPACE;
         let me = std::thread::current().id();
@@ -81,11 +82,13 @@ impl Drop for WorkspaceTurn {
 /// The directory of a world, and its turn at the workspace if it takes one.
 pub struct WorldDir {
     _dir: tempfile::TempDir,
+    #[allow(dead_code)] // held when a test crate takes a workspace turn
     turn: Option<WorkspaceTurn>,
 }
 
 impl WorldDir {
     /// Held as long as the world is.
+    #[allow(dead_code)] // not every test crate that shares this module runs config projection
     pub fn take_turn(&mut self) {
         self.turn.get_or_insert_with(WorkspaceTurn::take);
     }
@@ -553,6 +556,14 @@ fn loopback_answer(request: &Value) -> String {
         "reflection-success" => ("preserve-rule", "applicability", json!([source])),
         other => panic!("unexpected batch {other}"),
     };
+    // A `nulled-…` model writes each field name as a map holding a null.
+    let written = |field: &str| {
+        if model.starts_with("nulled-") {
+            json!({ field: null })
+        } else {
+            json!(field)
+        }
+    };
     let edits: Vec<_> = (0..count)
         .map(|n| {
             json!({
@@ -562,7 +573,7 @@ fn loopback_answer(request: &Value) -> String {
                 "support": [source],
                 "counterexamples": counterexamples,
                 "dependencies": [source],
-                "edit": {"field": field,
+                "edit": {"field": written(field),
                          "operation": {"op": "insert", "at": "end",
                                        "text": if field == "content" { order } else { " [fixture]" }}},
             })
