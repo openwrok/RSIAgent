@@ -790,6 +790,11 @@ async fn export_publish_then_job_crash_recovers_actual_receipt() {
     let status = terminal(&dispatcher, &ctx, &job_id).await;
     assert_eq!(status.state, ManagementJobState::Succeeded, "{status:?}");
     assert_eq!(status.step, "export_completed");
+    let stored = dispatcher.status(&ctx, &job_id).await.unwrap();
+    assert!(
+        stored.finished_at().is_some(),
+        "export.complete recovery Succeeded must record finished_at"
+    );
     let completed = artifact_value(&store, &ctx, &attempt.id).await;
     assert_eq!(completed["payload"]["state"], "completed");
     let audit_id = completed["payload"]["delivery_audit_id"]
@@ -892,6 +897,15 @@ async fn export_published_tree_mismatch_stays_draining() {
     let draining = wait_state(&dispatcher, &ctx, &job_id, ManagementJobState::Draining).await;
     assert_eq!(draining.state, ManagementJobState::Draining);
     assert_eq!(
+        dispatcher
+            .status(&ctx, &job_id)
+            .await
+            .unwrap()
+            .finished_at(),
+        None,
+        "Draining export.complete must not record finished_at"
+    );
+    assert_eq!(
         draining.step, "export_tree_unverified_operator_action",
         "PARENT-EXPECTED-FAILURE: an unverified tree must tell the operator what to do"
     );
@@ -920,6 +934,15 @@ async fn export_published_tree_mismatch_stays_draining() {
     .await;
     assert_eq!(failed.state, ManagementJobState::Failed, "{failed:?}");
     assert!(failed.result.is_none());
+    assert!(
+        restarted
+            .status(&ctx, &job_id)
+            .await
+            .unwrap()
+            .finished_at()
+            .is_some(),
+        "export.complete recovery Failed after tree removal must record finished_at"
+    );
     assert_eq!(
         artifact_value(&store, &ctx, &attempt.id).await["payload"]["state"],
         "prepared",
@@ -1559,6 +1582,15 @@ async fn redacted_export_complete_without_a_tree_fails_as_source_revoked() {
     assert_eq!(failed.error_code.as_deref(), Some("source_revoked"));
     assert!(failed.result.is_none());
     assert_eq!(failed.generation, seeded.generation, "no new claim");
+    assert!(
+        dispatcher
+            .status(&ctx, &seeded.id)
+            .await
+            .unwrap()
+            .finished_at()
+            .is_some(),
+        "redacted export.complete recovery Failed must record finished_at"
+    );
     store.close().await;
 }
 
