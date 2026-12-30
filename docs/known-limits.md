@@ -16,6 +16,7 @@ These can lose data, or block an instance, a namespace or a rollback for good.
 - **Do not issue evaluation tickets you cannot run.** A ticket is the permission to run one evaluation on protected test tasks, and issuing it uses them up. See [What can be evaluated](#what-can-be-evaluated).
 - **Keep the old authority program while you may need to roll back.** A new build cannot roll back releases approved under the old one. See [Registrations and builds](#registrations-and-builds).
 - **Do not activate a release under the `profile_id` `default` in a namespace that `rsia serve` or `rsia mcp` uses.** If the release was registered in the current formats, these programs then refuse every new `evo_prepare` call in that namespace, and no command takes the activation back. See [Delivering a release](#delivering-a-release).
+- **Do not configure two `host` entries with different `host_class` values in one identities file until host scoping is implemented, because one host can read run snapshots belonging to agents of another `host_class`.**
 
 ## Who is affected
 
@@ -47,6 +48,26 @@ This has been tested for `backup.create` and restore only; that it also unblocks
 - **Nothing expires.** Each `evo_prepare` stores one run and each skill proposal one skill. A skill cannot be revoked or deleted by itself. Runs stored by `evo_prepare`, runs recorded by the host (`/v1/host/trace`) and imported sources can be revoked; they, and records derived from them, give up their places once cleanup is `complete`. A skill proposal is the exception: cleanup clears its text, but it keeps its skill place. Only a skill proposal does: a proposal of another kind takes no skill place, neither before cleanup nor once it is `complete`. An instance that holds 1,000 runs refuses new ones until a cleanup frees a place; otherwise the only way on is a new instance with a new data directory. Plan for this.
 - **Management jobs run out too.** Every management operation accepted with a new `request_key` stores one job record, including each `cleanup.continue` call, and the record is never released. After 10,000 of them the instance refuses every new management job (`item`: `management_job_records`). Sending an earlier `request_key` again, reading a job and cancelling a job still work. The shipped programs can then no longer revoke a source on this instance: stop the service if the source must not be used, and continue on a new instance. A custom host can still revoke through the library function `LifecycleStore::begin_revoke` and clear the text with `LifecycleStore::cleanup_step`, which store no job record. Do not call `cleanup.continue` or `backup.create` in an unbounded loop.
 - **No automatic retirement of skills.** The runtime computes no usefulness score and does not retire or prune skills.
+- **Admission write-lock latency when cleared rows accumulate.** Cleanup replaces revoked rows in place with `rsia.redacted.v1` markers; those marked rows remain in the capacity partial indexes. As long as occupied rows plus marked rows stay below an item's limit, admission is answered by an index bound in under 1 ms. Once occupied plus marked rows reach the limit **and** marked cleared rows exceed the per-item threshold `K`, every subsequent admission must verify cleanup proofs inside the write lock, which increases write-lock hold time and reduces write throughput. Capacity counts remain exact, and exceeding `K` emits a health warning only (it never refuses admission). **There is no in-place command or cleanup path to remove or shrink marked cleared rows**; starting with zero cleared rows requires a new instance with a new data directory.
+  - **Authoritative threshold `K`:** **TBD** (must be measured on the authoritative reference environment with `rsia-bench capacity` before a threshold value is pinned; do not treat the development-machine measurements below as the authoritative `K`).
+  - **Measured admission latency inside the write lock** (`rsia-bench capacity`, release build, 500 admissions per row, two runs on a shared non-reference machine):
+
+  | Item | Occupied | Cleared | P50 (ms) | P99 (ms) |
+  |---|---:|---:|---:|---:|
+  | runs | 10,000 | 0 | 4.0 / 4.6 | 5.7 / 7.5 |
+  | runs | 10,000 | 1 | 4.2 / 4.7 | 8.1 / 7.2 |
+  | runs | 10,000 | 100 | 6.3 / 7.4 | 10.0 / 11.0 |
+  | runs | 10,000 | 200 | 7.4 / 8.5 | 14.2 / 11.7 |
+  | runs | 10,000 | 500 | 10.6 / 12.0 | 13.9 / 16.2 |
+  | runs | 10,000 | 1,000 | 15.8 / 17.7 | 20.6 / 22.3 |
+  | runs | 10,000 | 2,000 | 27.1 / 28.2 | 35.4 / 36.0 |
+  | runs (bound fits) | 500 | 499 | 0.1 / 0.1 | 0.3 / 0.2 |
+  | skills (bound fits) | 900 | 0 | 0.0 / 0.0 | 0.1 / 0.1 |
+  | skills | 900 | 101 | 2.5 / 2.7 | 3.2 / 3.3 |
+  | skills | 900 | 400 | 6.4 / 6.5 | 7.9 / 8.5 |
+  | skills | 900 | 1,000 | 14.9 / 13.5 | 18.6 / 22.2 |
+  | skills (bound fits) | 500 | 499 | 0.1 / 0.0 | 0.1 / 0.1 |
+
 - **No verified benefit from application records.** The runtime stores which skills the host reports as offered, attached and used. It does not record a verified benefit for them.
 
 ## Revocation cleanup
@@ -94,6 +115,7 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 - **`backup.create` can fail on a normal service.** It fails with a conflict if any namespace that holds data has never had a revocation. A new service is in that state. See [the throwaway revocation](#start-each-namespace-with-one-throwaway-revocation).
 - **A `backup.create` backup cannot be restored against its own source.** With the source's live database as the trusted database, the restore is refused, because the record of the backup job itself differs. Do not count on such a backup. Stop the service and copy the whole data directory instead.
 - **How to stop.** Stop the service with SIGTERM or Ctrl-C and check that no `rsia.sqlite3-wal` is left. If one is left (after a crash), start and stop the service once, then copy. Without that file a copy of the database misses the latest data, including revocations.
+- **Stopping can wait without end.** A client that has sent only part of a request (its headers or its body) and then stays silent keeps the service from exiting until that client disconnects. If the service is still there 30 seconds after SIGTERM, end it with SIGKILL, start the same version again on the same data directory, wait until it answers, and stop it normally before you copy anything. A SIGKILL after 30 seconds of waiting was tried on a later development build, where no answered write was lost; it was not tried on v1.0.1.
 - **No tool turns a stopped copy into a restorable backup.** You have to write the backup manifest and the revoke delta file yourself. The formats are defined by [restore_backup.py](../scripts/restore_backup.py). List every file under `blobs/` with its size and SHA-256; the script does not notice a blob you leave out. Take the watermarks from the copied database. Leave `.rsia.lock`, `backups/`, `rsia.sqlite3-wal` and `rsia.sqlite3-shm` out. Do not copy the example in `smoke_cli.py`: it is a test that writes to its source database and lists no blobs.
 
 ### Restoring
@@ -175,3 +197,16 @@ These items concern the shipped programs too.
 - **Optimization calls outside formal evaluation** can still be compiled by another build on an old profile, and a custom host can run them through its own model transport. Their results cannot get a ticket, so check the build before you spend money.
 - **A repeated command is refused as `forbidden` although the credential is right.** Often nothing is damaged: the answer is the same when an id is sent again with different content, and when `bootstrap` is repeated after the authority program was restarted. If the first command succeeded, do not repeat it. Otherwise the record that the first command stored may be damaged; it is not replaced. Send the command again with a new id. The id of a host or profile in the `v2` format is computed from the record, so it changes only when the record changes. For `freeze_profile` use a new `profile_id` as well, or the existing releases stop; a new `profile_id` also needs a new host registration (see the host item above). Whatever names the old id must also be made again with the new one: a profile names its host and provider, an evaluation names its candidate.
 - **Damage from repeated commands in earlier builds is not repaired.** If an earlier build ran the same registration command twice, what depended on the first run stays unusable. Restore a backup taken before the repeat, if the restore accepts it (this path has not been tested), or promote a new, different candidate. After such a promotion the earlier releases stay unreadable and cannot be rollback targets.
+
+## Memory extraction
+
+Deterministic memory extraction runs without a model and gates every emitted byte through the admission rules (plan2:AM-11, plan2:D-64, plan2:D-39). Known limitations of these rules:
+
+- **Instruction text without a locator.** Plain-English imperative sentences that contain no URL, hostname, email, or IP address are rejected on a best-effort basis by signal phrases and can still reach stored candidates.
+- **Multi-line payloads.** Admission inspects one line at a time; an instruction or credential split across multiple lines may not be caught.
+- **Two-label domains ending in a code extension.** Two-label names whose suffix matches a common source or configuration file extension (such as `.rs`, `.py`, `.sh`, `.go`, `.md`) are treated as file names rather than bare hostnames.
+- **Non-ASCII diagnostic lines.** Free-text diagnostic lines containing non-ASCII letters are dropped rather than stored.
+- **Short bare passwords in prose.** Short passwords written inline without an assignment, flag, secret keyword, or URL structure are not caught.
+- **Short passwords separated from a secret keyword by a non-ordinary word.** Secret-word masking skips up to four ordinary words or pure punctuation tokens in the same clause; when a non-ordinary word (or more than four ordinary words) sits between the secret keyword and the password (for example `password for root is hunter2` or `credentials bob hunter2`), the following short password is not caught.
+- **Short passwords embedded inside filter expressions or call arguments.** Short passwords written inside a non-secret flag's quoted expression or single function-call argument (for example `-k "login('hunter2')"`) are not recognized as credentials unless they match an opaque, hex, or vendor-token rule.
+- **Command gate budget and nesting limits.** Commands that exceed the gate's byte-reading budget or nesting limit (8) are treated as read-only without emitting a gap reason. Arithmetic shifts such as `$((1<<2))` are conservatively treated as here-documents and refused by the gate.

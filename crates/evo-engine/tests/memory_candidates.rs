@@ -1,12 +1,11 @@
 //! Structured lines and the three candidate families of memory extraction
 //! (plan2:AM-11, plan2:D-64, plan2:RV-69, plan2:D-121, plan2:A1-05).
-use evo_engine::memory_extract::candidates::{Candidate, Extraction, extract};
+use evo_engine::memory_extract::candidates::{Candidate, Extraction, extract, work_done};
 use evo_engine::memory_extract::gate::gate;
 use evo_engine::memory_extract::lines::{LineClass, structured};
 use evo_engine::memory_extract::prepare::{DiffInput, TraceEvent};
 use evo_storage::memory::signal::SignalFamily;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
 
 fn class(line: &str) -> Option<LineClass> {
     structured(line).unwrap().lines.first().map(|l| l.class)
@@ -161,6 +160,12 @@ impl Trace {
         ));
     }
 
+    /// `section`, with one more added line in its hunk.
+    fn longer_section(&mut self, path: &str, line: &str) {
+        self.section(path);
+        self.diff = self.diff.replace("+1,2 @@", "+1,3 @@") + line;
+    }
+
     fn extract(&self) -> Extraction {
         let diff = (!self.diff.is_empty()).then_some(DiffInput {
             diff: &self.diff,
@@ -221,14 +226,28 @@ fn the_candidate_vectors_hold() {
         assert_eq!(got.candidates.len(), want.len(), "{name}: {got:?}");
         for (got, want) in got.candidates.iter().zip(want) {
             assert_eq!(family(got), want["family"], "{name}");
-            assert_eq!(got.signal.subject(), want["subject"], "{name}");
-            assert_eq!(json!(got.signal.qualifier()), want["qualifier"], "{name}");
+            assert_eq!(got.subject.as_str(), want["subject"], "{name}");
+            assert_eq!(json!(got.qualifier.as_deref()), want["qualifier"], "{name}");
             assert_eq!(json!(got.failed), want["failed"], "{name}");
             if let Some(summary) = want.get("narrative_summary") {
                 // The command_failed line is not part of the vectors.
-                assert_eq!(&got.narrative_summary, summary, "{name}");
+                assert_eq!(&got.narrative_summary.as_str(), summary, "{name}");
             }
-            assert_eq!(got.signal_sha256, got.signal.sha256().unwrap());
+            let expected_signal = match got.family {
+                SignalFamily::Command => {
+                    evo_storage::memory::signal::MemorySignal::command(got.subject.as_str())
+                        .unwrap()
+                }
+                SignalFamily::Fix => evo_storage::memory::signal::MemorySignal::fix(
+                    got.subject.as_str(),
+                    got.qualifier.as_deref().unwrap(),
+                )
+                .unwrap(),
+                SignalFamily::Path => {
+                    evo_storage::memory::signal::MemorySignal::path(got.subject.as_str()).unwrap()
+                }
+            };
+            assert_eq!(got.signal_sha256, expected_signal.sha256().unwrap());
         }
     }
 }
@@ -337,7 +356,11 @@ fn the_three_fixed_signals_come_out_of_extraction() {
             .iter()
             .find(|c| c.signal_sha256 == case["sha256"].as_str().unwrap())
             .unwrap_or_else(|| panic!("{}: {got:?}", case["name"]));
-        assert_eq!(serde_json::to_value(&found.signal).unwrap(), case["input"]);
+        assert_eq!(found.subject.as_str(), case["input"]["subject"]);
+        assert_eq!(
+            json!(found.qualifier.as_deref()),
+            case["input"]["qualifier"]
+        );
         checked += 1;
     }
     assert_eq!(checked, 3);
@@ -357,7 +380,7 @@ fn summaries_and_details_are_built_from_structured_lines_and_patches() {
     trace.run_at(8, "make", "error", json!(2), "error: z\nerror: w");
     trace.section("a.rs");
     trace.diff.push_str(
-        "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n+1\n@@ -5,0 +6,2 @@ fn f\n+2\n@@ -9 +11 @@\n+3\n@@ -20 +23 @@\n+4\n",
+        "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1 @@\n+1\n@@ -5,0 +6,2 @@ fn f\n+2\n+2\n@@ -9,0 +11 @@\n+3\n@@ -20,0 +23 @@\n+4\n",
     );
     let got = trace.extract();
     assert_eq!(
@@ -417,7 +440,7 @@ fn the_last_structured_line_stands_in_for_a_diagnostic_and_nothing_else_does() {
     let u = got
         .candidates
         .iter()
-        .find(|c| c.signal.subject() == "u")
+        .find(|c| c.subject.as_str() == "u")
         .unwrap();
     assert_eq!(u.own_details, None);
 }
@@ -457,13 +480,16 @@ fn a_path_is_found_only_as_a_file_section_of_the_diff() {
     let renamed = "diff --git a/o.c b/n.c\nsimilarity index 100%\nrename from o.c\nrename to n.c\n";
     assert!(found("n.c", renamed));
     assert!(!found("o.c", renamed));
-    let binary = "diff --git a/x y.bin b/x y.bin\nBinary files a/x y.bin and b/x y.bin differ\n";
-    assert!(found("x y.bin", binary));
+    let binary = "diff --git a/x_y.bin b/x_y.bin\nBinary files a/x_y.bin and b/x_y.bin differ\n";
+    assert!(found("x_y.bin", binary));
+    // Paths containing spaces or non-ASCII characters are rejected by admission.
+    let spaced_bin =
+        "diff --git a/x y.bin b/x y.bin\nBinary files a/x y.bin and b/x y.bin differ\n";
+    assert!(!found("x y.bin", spaced_bin));
     let spaced = "diff --git a/x y b/x y\n--- a/x y\t\n+++ b/x y\t\n@@ -1 +1 @@\n-a\n+b\n";
-    assert!(found("x y", spaced));
+    assert!(!found("x y", spaced));
     let quoted = "diff --git \"a/\\303\\251\\t.c\" \"b/\\303\\251\\t.c\"\n--- \"a/\\303\\251\\t.c\"\n+++ \"b/\\303\\251\\t.c\"\n@@ -1 +1 @@\n-a\n+b\n";
-    // The signal of the event path turns the tab into a space, as does that of the section.
-    assert!(found("é\t.c", quoted));
+    assert!(!found("é\t.c", quoted));
     let broken = "diff --git \"a/q\\q\" \"b/q\\q\"\n--- \"a/q\\q\"\n+++ \"b/q\\q\"\n@@ -1 +1 @@\n";
     assert!(!found("q", broken));
     // Only mentioned in a hunk.
@@ -494,8 +520,7 @@ fn full_trace(command: &str, output: &str, path: &str, patch_line: &str) -> Trac
     trace.run_at(1, command, "error", json!(1), output);
     trace.change(2, path);
     trace.run_at(3, command, "ok", json!(0), output);
-    trace.section(path);
-    trace.diff.push_str(patch_line);
+    trace.longer_section(path, patch_line);
     trace
 }
 
@@ -569,14 +594,16 @@ fn role_and_call_id_are_never_stored() {
 
 #[test]
 fn texts_are_cut_at_character_boundaries_and_output_is_stable() {
-    let long = "界".repeat(400);
+    // Non-alphabetic 3-byte UTF-8 punctuation (`—`) stays admitted while
+    // exercising multi-byte character-boundary truncation at every limit.
+    let long = "—".repeat(400);
     let output: String = (0..20).map(|i| format!("error: {i} {long}\n")).collect();
+    let cmd = "x".repeat(512);
     let mut trace = Trace::default();
-    trace.run_at(1, &format!("make {long}"), "error", json!(1), &output);
+    trace.run_at(1, &cmd, "error", json!(1), &output);
     trace.change(2, "a.c");
-    trace.run_at(3, &format!("make {long}"), "ok", json!(0), &output);
-    trace.section("a.c");
-    trace.diff.push_str(&format!("+{}\n", long.repeat(4)));
+    trace.run_at(3, &cmd, "ok", json!(0), &output);
+    trace.longer_section("a.c", &format!("+{}\n", long.repeat(4)));
     let got = trace.extract();
     let by_family = |name| got.candidates.iter().find(|c| family(c) == name).unwrap();
     let len = |name| by_family(name).own_details.as_ref().unwrap().len();
@@ -609,9 +636,17 @@ fn a_large_input_stays_near_linear() {
         trace.run_at(i, &format!("run {i}"), "ok", json!(0), "");
     }
     assert!(output.len() * 30 > 2 << 20);
-    let start = Instant::now();
+    fn texts(e: &TraceEvent) -> [&Option<String>; 3] {
+        [&e.command, &e.content, &e.path]
+    }
+    let input: usize = (trace.events.iter().flat_map(texts).flatten())
+        .map(String::len)
+        .sum::<usize>()
+        + trace.diff.len();
+    let before = work_done();
     let got = trace.extract();
-    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    let work = work_done() - before;
+    assert!(work < 2 * input as u64, "{work} of {input}");
     assert_eq!(got.candidates.len(), 16);
 }
 
@@ -673,12 +708,6 @@ fn a_command_summary_never_cuts_its_exit_code() {
             &[("command: ", 1), ("x", 491), (" -> exit 127", 1)],
         ),
         (
-            &[("x", 492), ("界", 6)],
-            1,
-            "error: z",
-            &[("command: ", 1), ("x", 492), (" -> exit 1", 1)],
-        ),
-        (
             &[("x", 493)],
             1,
             "error: z",
@@ -705,24 +734,14 @@ fn a_command_summary_never_cuts_its_exit_code() {
         (
             &[("x", 481)],
             1,
-            "error: 界",
+            "error: —",
             &[("command: ", 1), ("x", 481), (" -> exit 1 | error: ", 1)],
         ),
         (
             &[("x", 480)],
             1,
-            "error: 界",
-            &[("command: ", 1), ("x", 480), (" -> exit 1 | error: 界", 1)],
-        ),
-        (
-            &[("make ' -> exit 7' ", 1), ("x", 480)],
-            3,
-            "",
-            &[
-                ("command: make ' -> exit 7' ", 1),
-                ("x", 475),
-                (" -> exit 3", 1),
-            ],
+            "error: —",
+            &[("command: ", 1), ("x", 480), (" -> exit 1 | error: —", 1)],
         ),
     ];
     for (subject, exit, diagnostic, summary) in cases {
@@ -737,6 +756,10 @@ fn a_command_summary_never_cuts_its_exit_code() {
         assert_eq!(signal.subject(), subject);
         assert_eq!(got.candidates[0].signal_sha256, signal.sha256().unwrap());
     }
+    // Non-ASCII alphabetic diagnostic line is dropped; the command summary stays valid.
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), "error: 界");
+    assert_eq!(summaries(&trace.extract()), ["command: make -> exit 1"]);
 }
 
 /// The summary of the fix of `command`, which failed with `error` and changed `paths`.
@@ -752,32 +775,50 @@ fn fix_summary(command: &str, error: &str, paths: &[&str]) -> String {
     summaries(&got)[0].to_owned()
 }
 
+/// Build an admitted multi-segment path of exact length `len` (<= 200, each
+/// segment <= 64).
+fn valid_long_path(prefix: char, len: usize) -> String {
+    assert!(len <= 200);
+    let mut parts = Vec::new();
+    let mut left = len;
+    while left > 60 {
+        parts.push(prefix.to_string().repeat(60));
+        left -= 61;
+    }
+    parts.push(prefix.to_string().repeat(left));
+    parts.join("/")
+}
+
 #[test]
 fn a_fix_summary_leaves_out_what_it_cannot_hold_whole() {
-    let head = "fix: make | was: error: x";
+    // Use a long admitted command so the room left for ` | changed: ...` is
+    // tightly bounded while every path still respects the 200-byte path cap.
+    let cmd = "x".repeat(360);
+    let head = format!("fix: {cmd} | was: error: x");
     let room = 512 - head.len() - " | changed: ".len();
-    let fits = "p".repeat(room);
+    assert!(room <= 200);
+    let fits = valid_long_path('p', room);
     assert_eq!(
-        fix_summary("make", "error: x", &[&fits]),
+        fix_summary(&cmd, "error: x", &[&fits]),
         format!("{head} | changed: {fits}")
     );
-    let long = "p".repeat(room + 1);
-    assert_eq!(fix_summary("make", "error: x", &[&long]), head);
+    let long = valid_long_path('p', room + 1);
+    assert_eq!(fix_summary(&cmd, "error: x", &[&long]), head);
     // One path too long does not take the shorter ones with it.
     assert_eq!(
-        fix_summary("make", "error: x", &[&long, "b.c"]),
+        fix_summary(&cmd, "error: x", &[&long, "b.c"]),
         format!("{head} | changed: b.c")
     );
-    let first = "p".repeat(room - ", b.c".len());
+    let first = valid_long_path('q', room - ", b.c".len());
     assert_eq!(
-        fix_summary("make", "error: x", &[&first, "b.c", "c.c"]),
+        fix_summary(&cmd, "error: x", &[&first, "b.c", "c.c"]),
         format!("{head} | changed: {first}, b.c")
     );
 
     // The error line is cut at a character boundary, the subject before it.
     let command = "x".repeat(512 - "fix:  | was: ".len() - 8);
     assert_eq!(
-        fix_summary(&command, "error: 界", &["a.c"]),
+        fix_summary(&command, "error: —", &["a.c"]),
         format!("fix: {command} | was: error: ")
     );
     for (left, was) in [(9, " | was: e"), (8, ""), (0, "")] {
@@ -800,7 +841,11 @@ fn path_summary(path: &str, starts: &[&str]) -> String {
     trace.change(1, path);
     trace.diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n");
     for start in starts {
-        trace.diff.push_str(&format!("@@ -1 {start} @@\n"));
+        let added = start.split_once(',').map_or(1, |(_, n)| n.parse().unwrap());
+        let body = "+b\n".repeat(added);
+        trace
+            .diff
+            .push_str(&format!("@@ -1 {start} @@\n-a\n{body}"));
     }
     let got = trace.extract();
     assert_eq!(summaries(&got).len(), 1, "{got:?}");
@@ -811,20 +856,15 @@ fn path_summary(path: &str, starts: &[&str]) -> String {
 fn a_path_summary_leaves_out_what_it_cannot_hold_whole() {
     let hunks = " | hunks: +1,2, +6,2, +11";
     let starts = ["+1,2", "+6,2", "+11"];
-    let path = "p".repeat(512 - "edit: ".len() - hunks.len());
+    let path = valid_long_path('p', 200);
     assert_eq!(path_summary(&path, &starts), format!("edit: {path}{hunks}"));
-    let path = format!("{path}p");
-    assert_eq!(
-        path_summary(&path, &starts),
-        format!("edit: {path} | hunks: +1,2, +6,2")
-    );
-    let path = "p".repeat(512 - "edit:  | hunks: +1,2".len() + 1);
-    assert_eq!(path_summary(&path, &starts[..1]), format!("edit: {path}"));
-    let path = format!("{}界界", "p".repeat(504));
-    assert_eq!(
-        path_summary(&path, &starts),
-        format!("edit: {}", "p".repeat(504))
-    );
+    // Paths exceeding the 200-byte admission cap or 64-byte segment cap yield no candidate.
+    for over in [format!("{path}x"), "p".repeat(65)] {
+        let mut trace = Trace::default();
+        trace.change(1, &over);
+        trace.section(&over);
+        assert!(trace.extract().candidates.is_empty(), "{over}");
+    }
     // With no hunk at all the label stays, as long as it fits.
     assert_eq!(path_summary("a.bin", &[]), "edit: a.bin | hunks: ");
 }
@@ -859,16 +899,11 @@ fn result(at: u64, id: &str, command: Value, outcome: &str, output: &str) -> Tra
     )
 }
 
-/// The least of three runs.
-fn timed(events: &[TraceEvent]) -> (Duration, Extraction) {
-    (0..3)
-        .map(|_| {
-            let start = Instant::now();
-            let got = extract(events, None).unwrap();
-            (start.elapsed(), got)
-        })
-        .min_by_key(|(took, _)| *took)
-        .unwrap()
+/// With the work it took.
+fn worked(events: &[TraceEvent]) -> (u64, Extraction) {
+    let before = work_done();
+    let got = extract(events, None).unwrap();
+    (work_done() - before, got)
 }
 
 #[test]
@@ -888,9 +923,9 @@ fn many_results_of_one_call_cost_its_command_once() {
         }
         events
     };
-    let (one, _) = timed(&events(1));
-    let (many, got) = timed(&events(1_000));
-    assert!(many < one * 5, "{one:?} {many:?}");
+    let (one, _) = worked(&events(1));
+    let (many, got) = worked(&events(1_000));
+    assert!(many < one * 2, "{one} {many}");
     assert_eq!(got.candidates.len(), 2, "{:?}", got.gap_reasons);
 }
 
@@ -900,7 +935,7 @@ fn a_result_of_a_shared_call_is_still_judged_by_its_own_command() {
         let got = extract(events, None).unwrap();
         got.candidates
             .iter()
-            .map(|c| c.signal.subject().to_owned())
+            .map(|c| c.subject.as_str().to_owned())
             .collect()
     };
     // The call passes, the first result's own command reads a file.
@@ -969,9 +1004,9 @@ fn many_fixes_over_many_changes_stay_near_linear() {
         events
     };
     for path in ["p", "hidden_tests/p"] {
-        let (small, _) = timed(&events(200, 4_000, path));
-        let (large, got) = timed(&events(800, 16_000, path));
-        assert!(large < small * 8, "{small:?} {large:?}");
+        let (small, _) = worked(&events(200, 4_000, path));
+        let (large, got) = worked(&events(800, 16_000, path));
+        assert!(large < small * 8, "{small} {large}");
         if path == "p" {
             assert_eq!(
                 summaries(&got)[0],
@@ -1130,21 +1165,28 @@ fn secret_path() -> String {
 #[test]
 fn a_path_left_over_keeps_the_fix_with_its_own_patch_only() {
     let secret = secret_path();
-    for other in [HIDDEN, secret.as_str()] {
-        let diff = format!("{}{}", modified(other), modified("k.py"));
-        let got = fixed(&[other, "k.py"], &diff);
-        assert_eq!(
-            summaries(&got)[0],
-            "fix: make | was: error: x | changed: k.py",
-            "{other}"
-        );
-        assert_eq!(
-            got.candidates[0].own_details,
-            Some(format!("error: x\n{}", modified("k.py"))),
-            "{other}"
-        );
-        assert!(got.gap_reasons.is_empty(), "{other}");
-    }
+    // A hidden test in the patch takes the whole fix.
+    let diff = format!("{}{}", modified(HIDDEN), modified("k.py"));
+    let got = fixed(&[HIDDEN, "k.py"], &diff);
+    assert_eq!(
+        summaries(&got),
+        ["command: make -> exit 0", "edit: k.py | hunks: +1"]
+    );
+    assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
+    let other = secret.as_str();
+    let diff = format!("{}{}", modified(other), modified("k.py"));
+    let got = fixed(&[other, "k.py"], &diff);
+    assert_eq!(
+        summaries(&got)[0],
+        "fix: make | was: error: x | changed: k.py",
+        "{other}"
+    );
+    assert_eq!(
+        got.candidates[0].own_details.as_deref(),
+        Some(format!("error: x\n{}", modified("k.py")).as_str()),
+        "{other}"
+    );
+    assert!(got.gap_reasons.is_empty(), "{other}");
     // The three are counted after the others are taken away.
     let got = fixed(&[HIDDEN, &secret, "a", "b", "c", "d"], "");
     assert_eq!(
@@ -1286,18 +1328,15 @@ fn a_section_naming_a_hidden_path_is_not_used() {
         let got = fixed(&all, &format!("{section}{}", modified("k.py")));
         assert_eq!(
             summaries(&got),
-            [
-                "fix: make | was: error: x | changed: k.py",
-                "command: make -> exit 0",
-                "edit: k.py | hunks: +1",
-            ],
+            ["command: make -> exit 0", "edit: k.py | hunks: +1"],
             "{section}"
         );
         assert_eq!(
-            got.candidates[0].own_details,
-            Some(format!("error: x\n{}", modified("k.py"))),
+            got.candidates[1].own_details.as_deref(),
+            Some(modified("k.py").as_str()),
             "{section}"
         );
+        assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
     }
 }
 
@@ -1352,16 +1391,27 @@ fn the_qualifier_is_normalized_from_the_whole_line() {
         let second = fix(&line("fedcba9876543210"));
         assert_eq!(first.signal_sha256, second.signal_sha256, "{head}");
         let want = format!("{head}{filler} <hex>");
-        assert_eq!(first.signal.qualifier(), Some(want.as_str()));
-        // The stored line is still cut at 240 bytes.
+        assert_eq!(first.qualifier.as_deref(), Some(want.as_str()));
+        // Whole-line admission masks the 16-hex token to `<hex>` before cutting at 240.
         let details = first.own_details.unwrap();
-        assert_eq!(details.lines().next().unwrap().len(), 240, "{head}");
+        assert_eq!(details.lines().next().unwrap(), want, "{head}");
     }
     // The first diagnostic is used even when other lines follow.
     let got = fix("error: at 0xab:12\ntest a ... FAILED");
-    assert_eq!(got.signal.qualifier(), Some("error: at <hex>:<n>"));
+    assert_eq!(got.qualifier.as_deref(), Some("error: at <hex>:<n>"));
     let long = fix(&format!("error: {}", "z".repeat(400)));
-    assert_eq!(long.signal.qualifier().unwrap().len(), 256);
+    assert_eq!(long.qualifier.as_deref().unwrap().len(), 256);
+    // An admitted line longer than 240 bytes is cut at 240 bytes.
+    assert_eq!(
+        long.own_details
+            .as_deref()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .len(),
+        240
+    );
 }
 
 #[test]
@@ -1461,17 +1511,28 @@ const CUT_ASSIGNMENT: &str = " token=Ab3dE6gH9kL2\\x";
 
 #[test]
 fn the_recheck_reads_the_subject() {
+    // Admission sanitizes unwhitelisted args before truncation so no secret leaks.
     let command = format!("make {}{CUT_ASSIGNMENT}", "x".repeat(487));
     assert_eq!(command.find('\\'), Some(511));
     let mut trace = Trace::default();
     trace.run_at(1, &command, "ok", json!(0), "");
     let got = trace.extract();
+    assert_eq!(got.candidates.len(), 1);
+    assert_eq!(got.candidates[0].subject.as_str(), "make <arg> <arg>");
+    assert!(!format!("{got:?}").contains("Ab3dE6"));
+
+    // A secret joined only after cleaning still triggers the output tripwire recheck.
+    let split = format!("gh\u{1}p_{}", "a1B2".repeat(10));
+    let mut trace = Trace::default();
+    trace.run_at(1, &split, "ok", json!(0), "");
+    let got = trace.extract();
     assert!(got.candidates.is_empty(), "{:?}", got.candidates);
-    assert_eq!(got.gap_reasons, ["output_tripwire:assignment_unquoted"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
 }
 
 #[test]
 fn the_recheck_reads_the_qualifier() {
+    // Record-side admission masks the token value before truncation so no secret leaks.
     let line = format!("error: {}{CUT_ASSIGNMENT}", "y".repeat(229));
     assert_eq!(line.find('\\'), Some(255));
     let mut trace = Trace::default();
@@ -1479,14 +1540,29 @@ fn the_recheck_reads_the_qualifier() {
     trace.change(2, "a.c");
     trace.run_at(3, "make", "ok", json!(0), "");
     let got = trace.extract();
+    assert!(!format!("{got:?}").contains("Ab3dE6"));
+    assert!(
+        got.candidates[0]
+            .qualifier
+            .as_deref()
+            .unwrap()
+            .contains("token=<opaque>")
+    );
+
+    // A secret joined in the qualifier by cleaning drops the fix via output_tripwire.
+    let split = format!("error: gh\u{1}p_{}", "a1B2".repeat(10));
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "error", json!(1), &split);
+    trace.change(2, "a.c");
+    trace.run_at(3, "make", "ok", json!(0), "");
+    let got = trace.extract();
     assert_eq!(summaries(&got), ["command: make -> exit 0"]);
-    assert_eq!(got.gap_reasons, ["output_tripwire:assignment_unquoted"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
 }
 
 #[test]
 fn the_recheck_reads_the_details() {
-    // The whole value has too little entropy to be a secret; what the line cut
-    // leaves of it has not.
+    // Record-side admission masks `--password=...` before line truncation.
     let line = format!(
         "error: {} --password=Xy7Qk9Lm2Pz{}",
         "y".repeat(206),
@@ -1496,8 +1572,22 @@ fn the_recheck_reads_the_details() {
     // A success: no diagnostic in the summary.
     trace.run_at(1, "make", "ok", json!(0), &line);
     let got = trace.extract();
+    assert!(!format!("{got:?}").contains("Xy7Qk9"));
+    assert!(
+        got.candidates[0]
+            .own_details
+            .as_deref()
+            .unwrap()
+            .contains("--password=<opaque>")
+    );
+
+    // A secret in details joined by cleaning drops the candidate on recheck.
+    let split = format!("error: gh\u{1}p_{}", "a1B2".repeat(10));
+    let mut trace = Trace::default();
+    trace.run_at(1, "make", "ok", json!(0), &split);
+    let got = trace.extract();
     assert!(got.candidates.is_empty(), "{:?}", got.candidates);
-    assert_eq!(got.gap_reasons, ["output_tripwire:secret_option_unquoted"]);
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
 }
 
 #[test]
@@ -1568,4 +1658,161 @@ fn no_trace_leaves_a_fragment_budget_reason() {
             got.gap_reasons
         );
     }
+}
+
+const BOTH: [&str; 2] = ["a.py", "t.py"];
+
+/// The fix keeps `kept` of the patches and nothing else.
+fn assert_patch(got: &Extraction, kept: &str, what: &str) {
+    assert_eq!(got.candidates[0].family, SignalFamily::Fix, "{what:?}");
+    assert_eq!(
+        got.candidates[0].own_details.as_deref(),
+        Some(format!("error: x\n{kept}").as_str()),
+        "{what:?}"
+    );
+    assert!(got.gap_reasons.is_empty(), "{what:?}");
+}
+
+#[test]
+fn whatever_can_start_another_file_ends_a_section() {
+    let others = [
+        "diff --cc %\nindex 1,2..3\n--- a/%\n+++ b/%\n@@@ -1 -1 +1 @@@\n -assert 41\n",
+        "diff --combined %\n@@@ -1 -1 +1 @@@\n++assert 42\n",
+        "diff -ru a/% b/%\n--- a/%\n+++ b/%\n@@ -1 +1 @@\n-a\n+assert 42\n",
+        "Index: %\n===================================================================\n--- %\n+++ %\n",
+        "--- a/%\n+++ b/%\n@@ -1 +1 @@\n-assert 41\n+assert 42\n",
+        "--- %\t2026-01-01\n+++ %\t2026-01-02\n@@ -1 +1 @@\n-a\n+assert 42\n",
+        "*** a/%\n--- b/%\n***************\n*** 1 ****\n! assert 41\n",
+        "Only in b/%: assert 42\n",
+        "Submodule % 1111111..2222222:\n  > assert 42\n",
+    ];
+    for other in others {
+        let diff = format!("{}{}", modified("a.py"), other.replace('%', "t.py"));
+        let got = fixed(&BOTH, &diff);
+        assert_patch(&got, &modified("a.py"), other);
+        assert_eq!(summaries(&got)[2..], ["edit: a.py | hunks: +1"], "{other}");
+        // Naming a hidden test, it takes the whole fix.
+        let diff = format!(
+            "{}{}",
+            modified("a.py"),
+            other.replace('%', "eval/grader/t.py")
+        );
+        let got = fixed(&["a.py", "eval/grader/t.py"], &diff);
+        assert_eq!(
+            summaries(&got),
+            ["command: make -> exit 0", "edit: a.py | hunks: +1"],
+            "{other}"
+        );
+        assert!(!format!("{:?}", got.candidates).contains("assert"));
+        assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
+    }
+    // Ahead of the first section too.
+    let got = fixed(
+        &["a.py"],
+        &format!("Index: hidden_tests/t.py\n{}", modified("a.py")),
+    );
+    assert_eq!(got.gap_reasons, ["output_tripwire:rubric_hidden_test_path"]);
+}
+
+#[test]
+fn a_header_that_names_another_file_does_not_join_a_section() {
+    let mode = "diff --git a/a.py b/a.py\nold mode 100644\nnew mode 100755\n";
+    for stray in [
+        "--- a/t.py\n+++ b/t.py\n@@ -1 +1 @@\n-a\n+b\n",
+        "--- a/a.py\n+++ b/t.py\n@@ -1 +1 @@\n-a\n+b\n",
+        "+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n",
+        "@@ -1 +1 @@\n-a\n+b\n",
+        "t.py | 2 +-\n",
+    ] {
+        let got = fixed(&["a.py"], &format!("{mode}{stray}"));
+        let kept = got.candidates[0].own_details.clone().unwrap();
+        assert!(!kept.contains("@@") && !kept.contains("t.py"), "{kept:?}");
+        assert!(kept.starts_with(&format!("error: x\n{mode}")), "{kept:?}");
+    }
+}
+
+#[test]
+fn a_hunk_ends_where_its_counts_say() {
+    let head = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n";
+    // Inside the counts these are a removed and an added line.
+    let inside =
+        format!("{head}@@ -1,2 +1,2 @@ fn f\n--- x\n+++ y\n z\n\\ No newline at end of file\n");
+    assert_patch(&fixed(&["a.py"], &inside), &inside, "inside");
+    let good = modified("a.py");
+    for rest in [
+        // After them a header, or a line too many.
+        "--- x\n+assert 41\n",
+        "+assert 41\n",
+        "-assert 41\n",
+        " assert 41\n",
+        "\nassert 41\n",
+        // Hunk headers that do not parse, and a combined one.
+        "@@ -a +1 @@\n+assert 41\n",
+        "@@ -1 +1\n+assert 41\n",
+        "@@ -1, +1 @@\n+assert 41\n",
+        "@@@ -1 -1 +1 @@@\n+assert 41\n",
+        // A hunk that stops short, or holds more of one kind than counted.
+        "@@ -5,3 +5,3 @@\n assert 41\n",
+        "@@ -5,2 +5 @@\n+assert 41\n+assert 41\n",
+        "@@ -5 +5,2 @@\n-assert 41\n-assert 41\n",
+    ] {
+        assert_patch(&fixed(&["a.py"], &format!("{good}{rest}")), &good, rest);
+        // The next section is read all the same.
+        let diff = format!("{good}{rest}{}", modified("t.py"));
+        let got = fixed(&BOTH, &diff);
+        assert_patch(&got, &format!("{good}{}", modified("t.py")), rest);
+    }
+}
+
+#[test]
+fn every_other_way_to_change_a_file_is_read_strictly() {
+    // Header lines alone, and what may not follow them.
+    for (header, rest) in [
+        ("old mode 100644\nnew mode 100755\n", "assert 41\n"),
+        (
+            "index 1..2 100644\nBinary files a/a.py and b/a.py differ\n",
+            "assert 41\n",
+        ),
+        ("index 1..2\nGIT binary patch\n", "literal 6\nassert 41\n"),
+    ] {
+        let kept = format!("diff --git a/a.py b/a.py\n{header}");
+        assert_patch(&fixed(&["a.py"], &format!("{kept}{rest}")), &kept, header);
+    }
+    let submodule = "diff --git a/a.py b/a.py\nindex 1..2 160000\n--- a/a.py\n+++ b/a.py\n\
+                     @@ -1 +1 @@\n-Subproject commit 1\n+Subproject commit 2\n";
+    assert_patch(&fixed(&["a.py"], submodule), submodule, "submodule");
+    let moved = renamed("o.py", "a.py");
+    assert_patch(&fixed(&["a.py"], &moved), &moved, "rename");
+    // Carriage returns in the file are its text; in a header they hide the name.
+    let text = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\r\n+b\r\n";
+    assert_patch(&fixed(&["a.py"], text), text, "text");
+    for crlf in [
+        modified("a.py").replace('\n', "\r\n"),
+        "diff --git a/a.py b/a.py\nold mode 100644\r\n".into(),
+    ] {
+        let got = fixed(&["a.py"], &crlf);
+        let details = got.candidates[0].own_details.clone().unwrap();
+        assert!(!details.contains('\r'), "{details:?}");
+    }
+}
+
+#[test]
+fn a_hit_on_the_whole_command_drops_the_candidate() {
+    // Cleaning joins the token, in an assignment the subject leaves out.
+    let command = format!("T=gh\u{1}p_{} make", "a1B2".repeat(10));
+    let mut trace = Trace::default();
+    trace.run_at(1, &command, "ok", json!(0), "");
+    let got = trace.extract();
+    assert!(got.candidates.is_empty(), "{got:?}");
+    assert_eq!(got.gap_reasons, ["output_tripwire:github_token"]);
+}
+
+/// A changed byte of the rule file is a change of the schema.
+#[test]
+fn the_rule_file_is_the_reviewed_one() {
+    let bytes = include_bytes!("../../../governance/memory-extractor.toml");
+    assert_eq!(
+        evo_core::hash(bytes),
+        "3675d414e1c41ce8a3fc0cd33bb2e9483c68185a3a027aee2617a44a10b043dd"
+    );
 }

@@ -3,7 +3,9 @@
 use evo_engine::memory_extract::prepare::{
     DiffInput, EventKind, Prepared, ToolClass, TraceEvent, prepare,
 };
-use evo_engine::memory_extract::tripwire::{Class, detect, parse_rules, rules};
+use evo_engine::memory_extract::tripwire::{
+    Class, detect, detect_corroborated_rubric, parse_rules, rules,
+};
 use std::time::{Duration, Instant};
 
 /// Mixed characters, so that it passes any length and entropy threshold.
@@ -41,6 +43,20 @@ fn secrets() -> Vec<(&'static str, String, String)> {
     whole("private_key", pem(false));
     whole("aws_access_key", format!("AKIA{}", upper(16)));
     whole("aws_access_key", format!("ASIA{}", upper(16)));
+    whole("aws_access_key", format!("ABIA{}", upper(16)));
+    whole("aws_access_key", format!("ACCA{}", upper(16)));
+    whole("aws_access_key", format!("A3T9{}", upper(16)));
+    whole("docker_pat", format!("dckr_pat_{}", random(27)));
+    whole(
+        "dynatrace_token",
+        format!("dt0c01.{}.{}", upper(24), upper(64)),
+    );
+    whole("databricks_token", format!("dapi{}", "a1b2c3d4".repeat(4)));
+    whole("azure_client_secret", format!("36S8Q~{}", random(31)));
+    whole("stripe_key", format!("s{}_live_{}", "k", random(24)));
+    whole("pypi_token", format!("pypi-AgE{}", random(44)));
+    whole("sendgrid_key", format!("SG.{}.{}", random(22), random(43)));
+    whole("hashicorp_vault_token", format!("hvs.{}", random(24)));
     whole("google_api_key", format!("AIza{}", random(35)));
     for letter in ["p", "o", "u", "s", "r"] {
         whole("github_token", format!("gh{letter}_{}", random(36)));
@@ -84,6 +100,8 @@ fn secrets() -> Vec<(&'static str, String, String)> {
     with("assignment_double_quoted", "let token: &str = \"", "\";");
     with("assignment_single_quoted", "password: '", "'");
     with("authorization_value", "Authorization: ", "");
+    with("basic_auth", "use Basic ", " ok");
+    with("assignment_single_quoted", "$env:REDIS_AUTH='", "';");
     with("url_password_delimited", "postgres://u:", "/x1@db/x");
     with("assignment_backtick_quoted", "const password = `", "`;");
     with(
@@ -114,7 +132,7 @@ fn keys_and_options(out: &mut Vec<(&'static str, String, String)>) {
     whole("model_api_key", sk("", 32));
     let xox = |kind: &str, rest: String| format!("xo{}{kind}-{rest}", "x");
     let numbers = "123456789012-1234567890123";
-    for kind in ["b", "p", "a", "r", "s", "e"] {
+    for kind in ["b", "c", "p", "a", "r", "s", "e"] {
         whole(
             "slack_token",
             xox(kind, format!("{numbers}-{}", random(24))),
@@ -202,15 +220,56 @@ fn rubric() -> Vec<(&'static str, String)> {
         ("rubric_grader_field", "grader_receipt_digest".into()),
         ("rubric_grader_field", "oracle_digest".into()),
         ("rubric_grader_field", "hidden_tests_sha256".into()),
+        ("rubric_grader_field", "address grader feedback".into()),
         ("rubric_hidden_test_path", "eval/grader/check.py".into()),
         (
             "rubric_hidden_test_path",
             "eval/tasks/c-a/s1/hidden/t.rs".into(),
         ),
         ("rubric_hidden_test_path", "hidden_tests/test_a.py".into()),
+        (
+            "rubric_hidden_test_path",
+            "./grader/hidden/check_test.go".into(),
+        ),
+        (
+            "rubric_hidden_test_path",
+            "__hidden__/test_empty_header_071.spec.ts".into(),
+        ),
+        ("rubric_hidden_test_path", "tests/hidden/extra.py".into()),
         ("rubric_gold_marker", "oracle_solution:".into()),
         ("rubric_gold_marker", "GROUND_TRUTH:".into()),
         ("rubric_gold_marker", "gold patch".into()),
+        ("rubric_grader_script_output", "grade_submission.py".into()),
+        ("rubric_grader_script_output", "grading/solution.py".into()),
+        ("rubric_grader_script_output", "GRADE: PASS".into()),
+        ("rubric_grader_script_output", "hidden test".into()),
+        ("rubric_grader_script_output", "points_awarded".into()),
+        ("rubric_grader_script_output", "points_possible".into()),
+        ("rubric_hidden_test_class", "-Dtest=Hidden*".into()),
+        ("rubric_hidden_test_class", "grader.run".into()),
+        ("rubric_hidden_test_class", "grader.checks.verify".into()),
+        ("rubric_eval_harness_marker", ">>>>> Applied Patch".into()),
+        (
+            "rubric_eval_harness_marker",
+            ">>>>> Start Test Output".into(),
+        ),
+        ("rubric_eval_harness_marker", ">>>>> End Test Output".into()),
+        (
+            "rubric_eval_harness_marker",
+            ">>>>> Test Exit Code: 0".into(),
+        ),
+    ]
+}
+
+fn corroborated_rubric() -> Vec<(&'static str, String)> {
+    vec![
+        ("rubric_hidden_check_marker", "hidden_check(el)".into()),
+        ("rubric_hidden_check_marker", "hidden check 3".into()),
+        ("rubric_hidden_test_symbol", "HiddenAuthTest".into()),
+        ("rubric_hidden_test_symbol", "HiddenServiceTest".into()),
+        ("rubric_hidden_test_symbol", "HiddenEdgeTests".into()),
+        ("rubric_grading_answer_path", "grading/answer.tsx".into()),
+        ("rubric_grading_answer_path", "grading/answer.py".into()),
     ]
 }
 
@@ -313,6 +372,18 @@ fn rubric_material_is_replaced() {
         assert!(out.contains(&format!("[REDACTED:{rule}]")), "{out}");
         assert_clean(&out);
     }
+    // Contextual corroborated rubric markers must NOT be redacted standalone by
+    // `detect()`, and must be reported by `detect_corroborated_rubric()`.
+    for (rule, text) in corroborated_rubric() {
+        assert_eq!(
+            detect(&text).unwrap(),
+            [],
+            "must stay standalone-clean: {text}"
+        );
+        let corr = detect_corroborated_rubric(&text).unwrap();
+        assert_eq!(corr.len(), 1, "{text}");
+        assert_eq!((corr[0].rule_id, corr[0].class), (rule, Class::Rubric));
+    }
 }
 
 #[test]
@@ -321,6 +392,16 @@ fn every_rule_has_a_hit_and_a_near_miss_that_passes() {
     let near = [
         ("private_key", format!("{dashes}BEGIN PUBLIC KEY{dashes}")),
         ("aws_access_key", format!("AKIA{}", upper(15))),
+        ("aws_access_key", "AKIAIOSFODNN7EXAMPLE".into()),
+        ("docker_pat", format!("dckr_pat_{}", random(26))),
+        ("dynatrace_token", format!("dt0c01.{}", upper(10))),
+        ("databricks_token", format!("dapi{}", "a1b2c3d4".repeat(3))),
+        ("azure_client_secret", format!("36S8Q~{}", random(10))),
+        ("stripe_key", format!("s{}_live_{}", "k", random(12))),
+        ("pypi_token", format!("pypi-AgE{}", random(12))),
+        ("sendgrid_key", format!("SG.{}.short", random(22))),
+        ("hashicorp_vault_token", format!("hvs.{}", random(12))),
+        ("basic_auth", "Basic Authentication".into()),
         ("google_api_key", format!("AIza{}", random(34))),
         ("azure_account_key", "AccountKey=short".into()),
         ("github_token", format!("ghp_{}", random(35))),
@@ -389,16 +470,46 @@ fn every_rule_has_a_hit_and_a_near_miss_that_passes() {
             "src/hidden_file.rs eval/pools/a.py".into(),
         ),
         ("rubric_gold_marker", "golden file; the answer is 4".into()),
+        (
+            "rubric_grader_script_output",
+            "hidden layer in grade school credit score and line coverage security score".into(),
+        ),
+        (
+            "rubric_hidden_test_class",
+            "TestHiddenFile HiddenLayer upgrader.run grader.go:12: self.grader.score".into(),
+        ),
+        (
+            "rubric_eval_harness_marker",
+            ">>>>>>> HEAD conflict marker".into(),
+        ),
+        (
+            "rubric_hidden_check_marker",
+            "hidden layer visibility helper".into(),
+        ),
+        (
+            "rubric_hidden_test_symbol",
+            "TestHiddenFile HiddenLayer".into(),
+        ),
+        (
+            "rubric_grading_answer_path",
+            "views/answer_sheet.tsx grade school".into(),
+        ),
     ];
     for (rule, text) in &near {
         assert_eq!(detect(text).unwrap(), [], "{rule}: {text}");
+        assert_eq!(
+            detect_corroborated_rubric(text).unwrap(),
+            [],
+            "corr {rule}: {text}"
+        );
         assert_eq!(&redacted(text), text);
     }
     for rule in rules().unwrap() {
         let id = rule.rule_id.as_str();
         assert!(near.iter().any(|(r, _)| *r == id), "no near miss: {id}");
-        let hit =
-            secrets().iter().any(|(r, ..)| *r == id) || rubric().iter().any(|(r, _)| *r == id);
+        let hit = secrets().iter().any(|(r, ..)| *r == id)
+            || rubric().iter().any(|(r, _)| *r == id)
+            || corroborated_rubric().iter().any(|(r, _)| *r == id);
         assert!(hit, "no hit: {id}");
     }
 }
@@ -555,6 +666,15 @@ fn a_rule_file_with_anything_unexpected_is_refused() {
         ] {
             assert!(parse_rules(&bad).is_err(), "{bad}");
         }
+    }
+    let gated = format!("{rule}value_gate = 'strong'\n");
+    assert_eq!(parse_rules(&gated).unwrap().len(), 1);
+    for bad in [
+        format!("{gated}value_gate = 'strong'\n"),
+        format!("{rule}value_gate = 'weak'\n"),
+        format!("{rule}value_gate = 1\n"),
+    ] {
+        assert!(parse_rules(&bad).is_err(), "{bad}");
     }
     for bad in [
         format!("{rule}extra = 'y'\n"),
@@ -1051,4 +1171,131 @@ fn a_merged_range_reaches_the_furthest_end_of_its_hits() {
     let hits = detect(&text).unwrap();
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].range, 6..text.len());
+}
+
+#[test]
+fn the_rule_file_is_the_reviewed_one() {
+    let bytes = include_bytes!("../../../governance/memory-tripwire.toml");
+    assert_eq!(
+        evo_core::hash(bytes),
+        "ad7fbdf8210dde2b896de2bf85c586a9dddc4108511efb8b0c02f51a78c5e65d"
+    );
+}
+
+#[test]
+fn value_strength_gate_passes_placeholders_short_digits_and_plain_words() {
+    for benign in [
+        "password: \"{{ vault_db_password }}\"",
+        "f\"postgresql://{user}:{password}@{host}:{port}/{name}\"",
+        "API_KEY=your-api-key-here",
+        "const userKey ctxKey = \"auth.user\"",
+        "\"auth.token_expired\": \"Your token has expired\"",
+        "\"key\": \"ctrl+shift+p\"",
+        "KEY_ACCESS_TOKEN = \"pref_access_token\"",
+        "\"password\": \"wrong-password\"",
+        "auth.token-header = \"X-Auth-Token\"",
+        "DB_PASSWORD=\"$(openssl rand -base64 24)\"",
+        "read -rsp \"Password: \" PASSWORD",
+        "AKIAIOSFODNN7EXAMPLE",
+        "KeyError: 'priority'",
+        "password = \"12345678\"",
+        "https://user:12345678@db.example/app",
+        "password = \"%s\"",
+        "https://%s:%s@db.example/app",
+        "password = \"<your-password>\"",
+        "password = \"${DB_PASSWORD}\"",
+        "x --password \"your-password-here\"",
+        "x --token \"12345678\"",
+        "Basic Authentication",
+        "Basic Configuration",
+        "TestHiddenFile oracle_client grader_uid golden_file",
+        "\"token_error\": \"Token expired; please retry\"",
+        "\"key_label\": \"Invalid key (empty)\"",
+    ] {
+        assert_eq!(detect(benign).unwrap(), [], "{benign:?}");
+    }
+    // 9-digit value crosses the <=8 digit exemption and is redacted.
+    assert_value(
+        "assignment_double_quoted",
+        "password = \"",
+        "123456789",
+        "\"",
+    );
+    assert_value("url_password", "https://u:", "123456789", "@db/x");
+    // Unpronounceable single-word 12-char and 20-char random lowercase values still trip.
+    assert_value(
+        "assignment_double_quoted",
+        "password = \"",
+        "xkwpqrznvbtm",
+        "\"",
+    );
+    assert_value(
+        "assignment_double_quoted",
+        "password = \"",
+        "xkqzwvjpmnbtrfndhsgl",
+        "\"",
+    );
+}
+
+/// The earlier of two rules names a hit both make, and is the reason given for
+/// a path holding both.
+#[test]
+fn the_order_of_the_rules_holds() {
+    let ids: Vec<&str> = rules()
+        .unwrap()
+        .iter()
+        .map(|r| r.rule_id.as_str())
+        .collect();
+    let at = |id: &str| ids.iter().position(|other| *other == id).unwrap();
+    for (first, second) in [
+        ("rubric_f2p", "rubric_p2p"),
+        ("secret_option_double_quoted", "secret_option_single_quoted"),
+        ("secret_option_single_quoted", "secret_option_unquoted"),
+        ("jwt", "authorization_header"),
+    ] {
+        assert!(at(first) < at(second), "{first} {second}");
+    }
+    let part = |n| format!("ey{}{}", "J", random(n));
+    let text = format!("Authorization: Bearer {}.{}.x", part(10), part(20));
+    let hits = detect(&text).unwrap();
+    assert_eq!((hits.len(), hits[0].rule_id), (1, "jwt"), "{text}");
+}
+
+/// A value of 2.5 bits a byte is at the threshold of these rules, and one just
+/// under it is no hit.
+#[test]
+fn the_entropy_threshold_is_two_and_a_half_bits() {
+    let forms = [
+        ("assignment_double_quoted", "token = \"", "\""),
+        ("assignment_single_quoted", "token = '", "'"),
+        ("assignment_wrapped_quoted", "token = Some(\"", "\")"),
+        ("assignment_backtick_quoted", "token = `", "`"),
+        ("assignment_env_default", "getenv(\"A_TOKEN\", \"", "\")"),
+        ("assignment_env", "API_KEY=", ""),
+        ("assignment_unquoted", "token: ", ""),
+    ];
+    // Two bytes twice and four once: 2.5. Twelve bytes [3,3,2,2,1,1]: 2.459
+    // (between 2.45 and 2.50, catching a lowering to 2.45).
+    for (rule, before, after) in forms {
+        let hits = detect(&format!("{before}aa11bcde{after}")).unwrap();
+        assert_eq!(hits.first().map(|h| h.rule_id), Some(rule), "{rule}");
+        let under = format!("{before}aaa111bb22cd{after}");
+        assert_eq!(detect(&under).unwrap(), [], "{rule}");
+    }
+    let url = |value: &str| detect(&format!("postgres://u:{value}@db")).unwrap();
+    assert_eq!(url("aa//1bcd")[0].rule_id, "url_password_delimited");
+    assert_eq!(url("aaa111//22bc"), []);
+    // Entropy 2.50 vs 2.466 (strictly between 2.45 and 2.50).
+    let hook_at_25 = format!(
+        "hooks.slack.com/services/T{}/{}{}{}{}{}",
+        "A".repeat(16),
+        "B".repeat(16),
+        "C".repeat(8),
+        "D".repeat(8),
+        "T".repeat(7),
+        "/".repeat(7)
+    );
+    assert_eq!(detect(&hook_at_25).unwrap()[0].rule_id, "slack_webhook");
+    let hook_at_2466 = "hooks.slack.com/services/TAAAAAAA/BBBBBBBBBBCCCCCCDDDDDDDDDDEEEEEEEEEEEEE";
+    assert_eq!(detect(hook_at_2466).unwrap(), []);
 }

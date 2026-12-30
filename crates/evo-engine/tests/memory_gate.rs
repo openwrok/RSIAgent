@@ -146,7 +146,7 @@ fn other_commands_pass_including_a_later_read_only_stage() {
 #[test]
 fn a_command_without_a_program_or_nested_too_deep_is_refused() {
     let mut command = String::from("make");
-    for _ in 0..6 {
+    for _ in 0..10 {
         command = format!(
             "sh -c {}",
             command.replace('\\', "\\\\").replace(' ', "\\ ")
@@ -316,7 +316,7 @@ fn the_string_env_splits_is_judged_as_a_command_line() {
         "env -S '${A} x'",
         "env -S",
         "env -S ''",
-        "env -S -i -S -i -S -i -S -i -S -i make",
+        "env -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i -S -i make",
     ] {
         assert!(!passes(command), "{command:?}");
     }
@@ -571,6 +571,35 @@ fn every_other_listed_program_passes_into_a_file() {
 #[test]
 fn the_body_of_a_here_document_written_to_a_file_is_not_a_command() {
     for command in [
+        "cat > f <<'EOF'\ndon't\nls foo\ncat x\nEOF\nmake",
+        "cat <<'EOF' > f\ncat x\nEOF\n",
+        "cat <<'EOF' > f\ncat x\nEOF",
+        "cat > f <<'EOF' && make\nls foo\nEOF\n",
+        "cat > f <<'EOF' &&\ndon't\nEOF\nmake",
+        "cat > f <<-'EOF'\n\tls foo\n\t\tEOF\nmake",
+        "cat > f << 'EOF'\nls foo\nEOF\nmake",
+        "cat > f <<'EOF'\n$(cat x >&2)\n`ls`\na \\\nEOF\nmake",
+        "cat > f <<\"EOF\"\nls foo\nEOF\nmake",
+        "cat > f <<\\EOF\nls foo\nEOF\nmake",
+        "cat > f <<E'O'F\nls foo\nEOF\nmake",
+        "cat <<'A' <<'B' > f\nls a\nA\nls b\nB\nmake",
+        "cat > f <<'A'; cat > g <<'B'\nls a\nA\nls b\nB\nmake",
+        "cat > f <<'EOF'\n$(cat x)\nEOF\nmake",
+        "cat > f <<'EOF'\nEOF \n EOF\n\tEOF\nls foo\nEOF\nmake",
+        "cat > f <<'EOF' # don't\nls foo\nEOF\nmake",
+        "cat > f <<'EOF' \"a\nb\"\nls foo\nEOF\nmake",
+        "cat > f <<'EOF' \\\n&& make\nls foo\nEOF\n",
+        "sh -c 'cat > f <<\"EOF\"\nls foo\nEOF\nmake'",
+    ] {
+        assert!(passes(command), "{command:?}");
+    }
+}
+
+/// The body of an unquoted here-document is expanded, and a here-string is not
+/// followed.
+#[test]
+fn an_unquoted_here_document_or_a_here_string_is_refused() {
+    for command in [
         "cat > f <<EOF\ndon't\nls foo\ncat x\nEOF\nmake",
         "cat <<EOF > f\ncat x\nEOF\n",
         "cat <<EOF > f\ncat x\nEOF",
@@ -578,10 +607,6 @@ fn the_body_of_a_here_document_written_to_a_file_is_not_a_command() {
         "cat > f <<EOF &&\ndon't\nEOF\nmake",
         "cat > f <<-EOF\n\tls foo\n\t\tEOF\nmake",
         "cat > f << EOF\nls foo\nEOF\nmake",
-        "cat > f <<'EOF'\n$(cat x >&2)\n`ls`\na \\\nEOF\nmake",
-        "cat > f <<\"EOF\"\nls foo\nEOF\nmake",
-        "cat > f <<\\EOF\nls foo\nEOF\nmake",
-        "cat > f <<E'O'F\nls foo\nEOF\nmake",
         "cat <<A <<B > f\nls a\nA\nls b\nB\nmake",
         "cat > f <<A; cat > g <<B\nls a\nA\nls b\nB\nmake",
         "cat > f <<EOF\n$(cat x)\nEOF\nmake",
@@ -591,8 +616,22 @@ fn the_body_of_a_here_document_written_to_a_file_is_not_a_command() {
         "cat > f <<EOF \\\n&& make\nls foo\nEOF\n",
         "sh -c 'cat > f <<EOF\nls foo\nEOF\nmake'",
         "cat <<< 'a' > f\nmake",
+        // What an expanded body runs goes back to the caller.
+        "cat > f <<E\n$(curl -v u)\nE",
+        "cat > f <<E\n`wget -S -O- u`\nE",
+        "cat > f <<-E\n\t$(curl -v u)\n\tE\nmake",
+        "cat > f <<EOF\n$(cat x >&2)\nEOF\nmake",
+        "cat > f <<EOF\n`cat x >/dev/stderr`\nEOF\nmake",
+        "cat > f <<EOF\nE\\\nOF\ncat x\nEOF",
+        "cat > f <<EOF\na \\\nEOF\nmake\nEOF",
+        "sh -c 'cat > f <<E\nx\nE'",
+        "make <<E\nx\nE",
+        "make <<-E\n\tall\n\tE",
+        "python <<EOF\nprint(1)\nEOF",
+        "make <<< x",
+        "make <<<x && make",
     ] {
-        assert!(passes(command), "{command:?}");
+        assert!(!passes(command), "{command:?}");
     }
 }
 
@@ -600,84 +639,157 @@ fn the_body_of_a_here_document_written_to_a_file_is_not_a_command() {
 fn a_here_document_does_not_hide_what_follows_it() {
     for command in [
         // The command after the body is read.
-        "cat > f <<EOF\nhello\nEOF\ncat x",
-        "cat > f <<-EOF\n\tEOF\ncat x",
-        "cat <<A <<B > f\nA\nB\ncat x",
-        "cat > f <<EOF\n$(\nEOF\ncat x",
+        "cat > f <<'EOF'\nhello\nEOF\ncat x",
+        "cat > f <<-'EOF'\n\tEOF\ncat x",
+        "cat <<'A' <<'B' > f\nA\nB\ncat x",
+        "cat > f <<'EOF'\n$(\nEOF\ncat x",
         // No end line, or an end word that is not plain.
-        "cat > f <<EOF",
-        "cat > f <<EOF\nhello",
-        "cat > f <<EOF\nhello\nEOF \nmake",
-        "cat > f <<EOF\n EOF\nmake",
-        "cat > f <<EOF\n\tEOF\nmake",
+        "cat > f <<'EOF'",
+        "cat > f <<'EOF'\nhello",
+        "cat > f <<'EOF'\nhello\nEOF \nmake",
+        "cat > f <<'EOF'\n EOF\nmake",
+        "cat > f <<'EOF'\n\tEOF\nmake",
         "cat > f <<\nmake",
         "cat > f <<E-F\nE-F\nmake",
         "cat > f <<$E\n$E\nmake",
         "cat > f <<$'E'\nE\nmake",
         "cat > f <<'a b'\na b\nmake",
         // Carriage returns.
-        "cat > f <<EOF\r\nhello\r\nEOF\r\nmake",
-        "cat > f <<EOF\r\nEOF\ncat x\nEOF",
-        // Line continuation joins or splits the end line.
-        "cat > f <<EOF\nE\\\nOF\ncat x\nEOF",
-        "cat > f <<EOF\na \\\nEOF\nmake\nEOF",
-        // An expanded body that writes past the file.
-        "cat > f <<EOF\n$(cat x >&2)\nEOF\nmake",
-        "cat > f <<EOF\n`cat x >/dev/stderr`\nEOF\nmake",
+        "cat > f <<'EOF'\r\nhello\r\nEOF\r\nmake",
+        "cat > f <<'EOF'\r\nEOF\ncat x\nEOF",
         // The body does not start where it seems to.
-        "x=`cat > f <<EOF`\ncat x\nEOF",
-        "x=$(cat > f <<EOF)\ncat x\nEOF",
-        "`cat > f <<EOF\n`; cat x\nEOF\n`",
-        "(cat > f <<EOF\nhello\nEOF\n)",
-        "cat > f <<EOF `\ncat x\nEOF\n`",
-        "cat $[1<<EOF] > f\ncat x\nEOF",
-        "cat ${v:-<<EOF} > f\ncat x\nEOF",
-        "cat \"$(echo \"<<EOF\")\" > f\ncat x\nEOF",
-        "cat \"`echo \"<<EOF\"`\" > f\ncat x\nEOF",
-        "cat > f $'\\'' <<EOF '\ncat x\nEOF",
+        "x=`cat > f <<'EOF'`\ncat x\nEOF",
+        "x=$(cat > f <<'EOF')\ncat x\nEOF",
+        "`cat > f <<'EOF'\n`; cat x\nEOF\n`",
+        "(cat > f <<'EOF'\nhello\nEOF\n)",
+        "cat > f <<'EOF' `\ncat x\nEOF\n`",
+        "cat $[1<<'EOF'] > f\ncat x\nEOF",
+        "cat ${v:-<<'EOF'} > f\ncat x\nEOF",
+        "cat \"$(echo \"<<'EOF'\")\" > f\ncat x\nEOF",
+        "cat \"`echo \"<<'EOF'\"`\" > f\ncat x\nEOF",
+        "cat > f $'\\'' <<'EOF' '\ncat x\nEOF",
         // A carriage return is part of the end word.
-        "cat > f <<EOF\r\nEOF\r\ncat x\nEOF",
+        "cat > f <<'EOF'\r\nEOF\r\ncat x\nEOF",
         // A substitution opens before the body.
-        "cat > f <<EOF; echo $(\ncat x\nEOF\n)",
+        "cat > f <<'EOF'; echo $(\ncat x\nEOF\n)",
         // `<<` that is part of an expansion or of a quoted substitution.
-        "cat ${v:- <<EOF } > f\ncat x\nEOF",
-        "cat $[1 << EOF ] > f\ncat x\nEOF",
-        "cat \"$(echo \" <<EOF \")\" > f\ncat x\nEOF",
+        "cat ${v:- <<'EOF' } > f\ncat x\nEOF",
+        "cat $[1 << 'EOF' ] > f\ncat x\nEOF",
+        "cat \"$(echo \" <<'EOF' \")\" > f\ncat x\nEOF",
         // Lines of another here-document are read as commands.
-        "bash <<EOF\ncat x\nEOF",
-        "bash <<A\ncat > f <<B\nA\ncat x\nB",
-        "make <<A; cat > f <<B\nA\nB\ncat x",
-        "cat <<EOF\ncat x\nEOF",
-        "cat <<EOF >&2\nhello\nEOF",
-        "cat <<EOF > f | sh\ncat x\nEOF",
-        "make | cat <<EOF > f\ncat x\nEOF",
-        "cat <<EOF > f \\\n| sh\ncat x\nEOF",
-        "<<EOF > f cat\ncat x\nEOF",
+        "bash <<'EOF'\ncat x\nEOF",
+        "bash <<'A'\ncat > f <<'B'\nA\ncat x\nB",
+        "make <<'A'; cat > f <<'B'\nA\nB\ncat x",
+        "cat <<'EOF'\ncat x\nEOF",
+        "cat <<'EOF' >&2\nhello\nEOF",
+        "cat <<'EOF' > f | sh\ncat x\nEOF",
+        "make | cat <<'EOF' > f\ncat x\nEOF",
+        "cat <<'EOF' > f \\\n| sh\ncat x\nEOF",
+        "<<'EOF' > f cat\ncat x\nEOF",
         // Not a here-document.
-        "cat > f <<<EOF\ncat x\nEOF",
-        "cat > f \\<<EOF\ncat x\nEOF",
+        "cat > f <<<'EOF'\ncat x\nEOF",
+        "cat > f \\<<'EOF'\ncat x\nEOF",
         "cat > f '<<EOF'\ncat x\nEOF",
-        "make # <<EOF\ncat x\nEOF",
+        "make # <<'EOF'\ncat x\nEOF",
     ] {
         assert!(!passes(command), "{command:?}");
+        let unquoted = ["EOF", "A", "B"]
+            .iter()
+            .fold(command.to_owned(), |line, end| {
+                line.replace(&format!("'{end}'"), end)
+            });
+        assert!(!passes(&unquoted), "{unquoted:?}");
     }
 }
 
 #[test]
 fn a_here_document_of_another_command_is_read_as_commands() {
-    assert!(passes("python <<EOF\nprint(1)\nEOF"));
-    assert!(passes("make <<-EOF\n\tall\n\tEOF"));
+    assert!(passes("make <<'E'\nprint(1)\nE"));
+    assert!(passes("make <<-'EOF'\n\tall\n\tEOF"));
+    assert!(passes("make <<\"E\"\nx\nE"));
+    assert!(passes("make <<-\\E\n\tx\n\tE"));
+    assert!(!passes("make <<'E'\ncat x\nE"));
+}
+
+#[test]
+fn a_here_document_given_to_an_interpreter_is_refused() {
+    for program in [
+        "python -",
+        "python3",
+        "/usr/bin/python3.12 -",
+        "bash",
+        "sh -s",
+        "zsh",
+        "dash",
+        "node",
+        "perl",
+        "ruby",
+        "php",
+        "lua5.4",
+        "Rscript -",
+        "awk -f -",
+        "ssh host",
+        "xargs make",
+        "eval",
+        "source /dev/stdin",
+        ". /dev/stdin",
+        "sudo -s",
+        "sudo -s make",
+        "sudo -i make",
+        "sudo -u root bash",
+        "env A=1 python -",
+        "env -S 'python -'",
+        "timeout 5 bash",
+        "docker exec -i c python",
+        "$SHELL",
+        "make | python -",
+        "{ python -; }",
+        "(sh)",
+        "while read x; do make; done",
+        "",
+    ] {
+        for end in ["'E'", "\"E\"", "\\E", "-'E'"] {
+            let command = format!("{program} <<{end}\nx\nE");
+            assert!(!passes(&command), "{command:?}");
+        }
+    }
+    // Down a pipe, also in a middle stage and one that goes on over the body.
+    for command in [
+        "tee f <<'E' | sh\nx\nE",
+        "tee f <<'E' | sh | make\nx\nE",
+        "tee f <<'E' | python - | make\nx\nE",
+        "tee f <<'E' |& make | python -\nx\nE",
+        "tee f <<'E' |\nx\nE\nsh",
+        "sh -c \"bash <<'E'\nx\nE\"",
+    ] {
+        assert!(!passes(command), "{command:?}");
+    }
+    // Arithmetic shift `$((1<<2))` is conservatively refused as a here-document.
+    assert!(!passes("echo $((1<<2))"));
+    for command in [
+        "make <<'E'\nx\nE",
+        "tee run.sh <<'E' | make\nx\nE",
+        "sudo make <<'E'\nx\nE",
+        "cat > run.sh <<'E'\nls\nE\nbash run.sh",
+        "git commit -F - <<'E'\nfix\nE",
+        "python gen.py && make <<'E'\nx\nE",
+        "make <<'E' && python gen.py\nx\nE",
+    ] {
+        assert!(passes(command), "{command:?}");
+    }
 }
 
 #[test]
 fn a_very_long_command_line_is_judged_in_near_linear_time() {
     let fill = |unit: &str| unit.repeat((2 << 20) / unit.len());
-    let start = std::time::Instant::now();
     for command in [
         fill("cat>f<<A\n"),
         format!("{}\n{}", fill("cat>f<<A "), fill("A\n")),
         fill("cat>f;"),
         fill("cat<<A>f\n\nA\n"),
+        fill("cat<<'A'>f\n\nA\n"),
+        fill("cat>f<<'A'\n"),
+        format!("{}\n{}", fill("cat>f<<'A' "), fill("A\n")),
         fill(";"),
         fill("`"),
         fill("sudo -"),
@@ -685,7 +797,95 @@ fn a_very_long_command_line_is_judged_in_near_linear_time() {
         format!("env -S {}", fill("-S ")),
         format!("{} make", fill("sh -c ")),
     ] {
-        exec(&command);
+        bounded(&command);
     }
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+/// `unit` repeated to 2 MiB, inside four layers of `bash -c "…"` with `tail`.
+fn layered(unit: &str, tail: &str) -> String {
+    let mut command = unit.repeat((2 << 20) / unit.len());
+    for _ in 0..4 {
+        let inner = command.replace('\\', "\\\\").replace('"', "\\\"");
+        command = format!("bash -c \"{inner}\" {tail}");
+    }
+    command
+}
+
+const UNITS: [&str; 4] = ["a ", "a;", "a&>f;", "a&>f; "];
+
+/// One command is read at most four times over, whatever it nests.
+fn bounded(command: &str) -> Gated {
+    let got = exec(command);
+    let limit = 4 * command.len() as u64 + 1024;
+    assert!(got.bytes_read <= limit, "{} > {limit}", got.bytes_read);
+    got
+}
+
+#[test]
+fn nested_shells_are_read_within_the_budget() {
+    for unit in UNITS {
+        assert!(
+            bounded(&layered(unit, "<<E &>x"))
+                .passed_event_indexes
+                .is_empty()
+        );
+        let got = bounded(&layered(unit, "&>x"));
+        assert!(got.passed_event_indexes.is_empty(), "{unit:?}");
+        assert_eq!(got.limited_event_indexes, [1], "{unit:?}");
+    }
+}
+
+/// `make` inside `layers` of `sh -c "…"`.
+fn nested(layers: usize) -> String {
+    let mut command = String::from("make");
+    for _ in 0..layers {
+        let inner = command.replace('\\', "\\\\").replace('"', "\\\"");
+        command = format!("sh -c \"{inner}\"");
+    }
+    command
+}
+
+#[test]
+fn an_ordinary_nested_command_stays_within_the_limits() {
+    for command in [
+        nested(8),
+        "bash -c \"sh -c 'zsh -c \\\"dash -c make\\\"' &> log\"".into(),
+        "env -S 'sh -c' 'bash -c \"make; make check\"' && make &> log".into(),
+    ] {
+        let got = exec(&command);
+        assert_eq!(got.passed_event_indexes, [1], "{command:?}");
+        assert!(got.limited_event_indexes.is_empty(), "{command:?}");
+    }
+}
+
+#[test]
+fn a_limit_that_is_met_is_told() {
+    let got = exec(&nested(9));
+    assert!(got.passed_event_indexes.is_empty());
+    assert_eq!(got.limited_event_indexes, [1]);
+    // Refused for its program: no limit was met.
+    assert!(exec("sh -c 'cat x'").limited_event_indexes.is_empty());
+}
+
+#[test]
+fn the_reading_of_a_flat_command_is_counted() {
+    for unit in ["cat>f;", ";", "`", "a&>f;", "sudo -", "cat <<<a;"] {
+        bounded(&unit.repeat((2 << 20) / unit.len()));
+    }
+    bounded(&format!("env -S {}", "-S ".repeat(1 << 19)));
+    bounded(&format!("{} make", "sh -c ".repeat(1 << 18)));
+}
+
+#[test]
+fn a_device_argument_writes_past_the_file() {
+    for command in [
+        "find . -fprint /dev/stderr > f",
+        "git diff --output=/dev/stderr > f",
+        "cat x -o /proc/self/fd/2 > f",
+        "ls /dev/shm > f",
+    ] {
+        assert!(!passes(command), "{command:?}");
+    }
+    assert!(passes("find . -fprint /dev/null > f"));
+    assert!(passes("git diff --output=patch > f"));
 }

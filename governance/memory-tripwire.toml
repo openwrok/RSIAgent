@@ -8,7 +8,8 @@
 # `value`) is an initial value, as are the lengths in the patterns. Where hits
 # overlap, the earliest start wins, then the earliest rule in this file.
 # `value_needs` is a pattern the value must also match; a match that `unless`
-# matches is no hit.
+# matches is no hit. `value_gate = 'strong'` skips placeholders, up to 8 digits,
+# and values made only of plain-case alphabetical words.
 # Only the TOML used here is read: single-quoted strings and plain numbers.
 
 # Through the END line when there is one, else to the end of the base64 block:
@@ -18,12 +19,61 @@
 [[rule]]
 rule_id = 'private_key'
 class = 'secret'
-pattern = '-----BEGIN[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----(?:(?:[^-]|-{1,4}[^-])*-*-----END[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----|(?:(?:[ \t]*(?:\r?\n|\r|\\r|\\n))+[-+> \t]*(?:[A-Za-z-]+: [^\r\n\\]*|[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]+={1,2}))*(?:(?:[ \t]*(?:\r?\n|\r|\\r|\\n))+[-+> \t]*[A-Za-z0-9+/]*(?:[0-9+/]|[A-Za-z][A-Z])[A-Za-z0-9+/]*[ \t]*(?mR:$))?)'
+pattern = '-----BEGIN[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----(?:(?:[^-]|-{1,4}[^-])*-*-----END[ A-Z0-9]*PRIVATE KEY[ A-Z0-9]*-----|(?:(?:[ \t]*(?:\r?\n|\r|\\r|\\n))+[-+> \t]*(?:[A-Za-z-]+: [^\r\n\\]*|[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]+={1,2}|=[A-Za-z0-9+/]{4}))*(?:(?:[ \t]*(?:\r?\n|\r|\\r|\\n))+[-+> \t]*[A-Za-z0-9+/]*(?:[0-9+/]|[A-Za-z][A-Z])[A-Za-z0-9+/]*[ \t]*(?mR:$))?)'
 
 [[rule]]
 rule_id = 'aws_access_key'
 class = 'secret'
-pattern = '(?:AKIA|ASIA)[0-9A-Z]{16}'
+pattern = '(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}'
+unless = 'EXAMPLE'
+
+[[rule]]
+rule_id = 'docker_pat'
+class = 'secret'
+pattern = 'dckr_pat_[A-Za-z0-9_-]{27,}'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'dynatrace_token'
+class = 'secret'
+pattern = 'dt0[a-z][0-9]{2}\.[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]{16,})?'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'databricks_token'
+class = 'secret'
+pattern = '\bdapi[0-9a-f]{32}(?:-[0-9])?\b'
+min_entropy = 2.5
+
+[[rule]]
+rule_id = 'azure_client_secret'
+class = 'secret'
+pattern = '[A-Za-z0-9_.-]{3,5}8Q~[A-Za-z0-9_.-]{20,}'
+min_entropy = 3.0
+
+[[rule]]
+rule_id = 'stripe_key'
+class = 'secret'
+pattern = '(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{24,}'
+min_entropy = 3.0
+
+[[rule]]
+rule_id = 'pypi_token'
+class = 'secret'
+pattern = 'pypi-AgE[A-Za-z0-9_-]{40,}'
+min_entropy = 3.0
+
+[[rule]]
+rule_id = 'sendgrid_key'
+class = 'secret'
+pattern = 'SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}'
+min_entropy = 3.0
+
+[[rule]]
+rule_id = 'hashicorp_vault_token'
+class = 'secret'
+pattern = '\bhv[sb]\.[A-Za-z0-9_-]{24,}\b'
+min_entropy = 3.0
 
 [[rule]]
 rule_id = 'google_api_key'
@@ -56,7 +106,7 @@ min_entropy = 3.0
 [[rule]]
 rule_id = 'slack_token'
 class = 'secret'
-pattern = '(?:xoxe\.)?(?:xox[abeprs]-(?:[0-9]+-)+[A-Za-z0-9][A-Za-z0-9-]{5,}|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[A-Za-z0-9-]{8,})'
+pattern = '(?:xoxe\.)?(?:xox[abceprs]-(?:[0-9]+-)+[A-Za-z0-9][A-Za-z0-9-]{5,}|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[A-Za-z0-9-]{8,})'
 min_entropy = 2.0
 
 [[rule]]
@@ -81,6 +131,7 @@ class = 'secret'
 pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)\\?\x22(?P<value>[^\x22\\\r\n\t $<\[{%.,;)+/~-][^\x22\\\r\n]{5,})'
 min_entropy = 2.0
 unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+value_gate = 'strong'
 
 [[rule]]
 rule_id = 'secret_option_single_quoted'
@@ -88,6 +139,7 @@ class = 'secret'
 pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)\\?\x27(?P<value>[^\x27\\\r\n\t $<\[{%.,;)+/~-][^\x27\\\r\n]{5,})'
 min_entropy = 2.0
 unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+value_gate = 'strong'
 
 [[rule]]
 rule_id = 'secret_option_unquoted'
@@ -95,6 +147,7 @@ class = 'secret'
 pattern = '--(?:password|passwd|token|secret(?:[_-]key)?|api[_-]?(?:key|secret|token)|client[_-]?secret|(?:access|auth|refresh)[_-]?token)(?:=|[ \t]+)(?P<value>[0-9!#^*+?][^\s\x22\x27`\\;|&<>()]{3,}|[^\s\x22\x27`\\;|&<>()0-9!@#^*+?$\[\]{}%./~-][^\s\x22\x27`\\;|&<>()0-9!@#^*+~?]*[0-9!@#^*+~?][^\s\x22\x27`\\;|&<>()]*)'
 min_entropy = 2.0
 unless = '^--secret(?:=|[ \t]+)\\?[\x22\x27]?(?:projects/|[^/]*/[^/]*/)'
+value_gate = 'strong'
 
 [[rule]]
 rule_id = 'jwt'
@@ -106,6 +159,15 @@ pattern = 'eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*'
 rule_id = 'authorization_header'
 class = 'secret'
 pattern = '(?i:authorization)(?:\\{0,3}[\x22\x27]\]?[ \t]*(?:=>|[:=,])|[ \t]*[:=])[ \t]*(?:\\{0,3}[\x22\x27])?(?i:bearer|basic|token|api-?key)[ \t]+(?:\\{0,3}[\x22\x27])?(?P<value>[A-Za-z0-9._~+/=-]{8,})'
+
+# Bare HTTP Basic credential (base64 token of at least 16 chars after `Basic`).
+[[rule]]
+rule_id = 'basic_auth'
+class = 'secret'
+pattern = '\bBasic[ \t]+(?P<value>(?:[A-Za-z0-9+/]{4}){3,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4}))(?:\z|[^A-Za-z0-9+/=])'
+value_needs = '[A-Z].*[a-z]|[a-z].*[A-Z]|[0-9]'
+min_entropy = 3.0
+value_gate = 'strong'
 
 # A value without a scheme name: a whole token of 16 or more with a lower case
 # letter and a digit, or upper case and digits only, so that a constant name
@@ -122,6 +184,7 @@ min_entropy = 3.0
 rule_id = 'url_password'
 class = 'secret'
 pattern = '://[^\s/?#:\x22\x27]*:(?P<value>(?:[^\s/?#\x22\x27\[]|\[[^R\s/?#\x22\x27])[^\s/?#\x22\x27]*)@'
+value_gate = 'strong'
 
 # A password holding `/` or `#`: letters and digits, and not only digits before
 # the first of them, which would be a port.
@@ -131,46 +194,52 @@ class = 'secret'
 pattern = '://[^\s/?#:@\x22\x27]*:(?P<value>[0-9]*[A-Za-z_.~!%^&*+=-][A-Za-z0-9_.~!%^&*+=-]*[/#][A-Za-z0-9_.~!%^&*+=/#-]*)@[A-Za-z0-9\[]'
 value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
 min_entropy = 2.5
+value_gate = 'strong'
 
 # The assignment rules never start a value with `[R`, so that a marker is not
 # taken for one. A quoted value may follow a type annotation.
 [[rule]]
 rule_id = 'assignment_double_quoted'
 class = 'secret'
-pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\\{0,3}\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
+pattern = '(?i:key|token|secret|password|passwd|credential|_auth\b)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\\{0,3}\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
 min_entropy = 2.5
+value_gate = 'strong'
 
 [[rule]]
 rule_id = 'assignment_single_quoted'
 class = 'secret'
-pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\\{0,3}\x27(?P<value>(?:[^\x27\\\r\n\[]|\\[^\r\n]|\[[^R\x27\\\r\n])(?:[^\x27\\\r\n]|\\[^\r\n]){7,})'
+pattern = '(?i:key|token|secret|password|passwd|credential|_auth\b)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\\{0,3}\x27(?P<value>(?:[^\x27\\\r\n\[]|\\[^\r\n]|\[[^R\x27\\\r\n])(?:[^\x27\\\r\n]|\\[^\r\n]){7,})'
 min_entropy = 2.5
+value_gate = 'strong'
 
 # `b"..."`, `Some("...")` and `String::from("...")`. Labels and fixtures are
 # often written so: the value needs a letter and a digit.
 [[rule]]
 rule_id = 'assignment_wrapped_quoted'
 class = 'secret'
-pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*(?:(?:(?:Some|String::from)\([ \t]*){1,2}b?|b)\\{0,3}\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
+pattern = '(?i:key|token|secret|password|passwd|credential|_auth\b)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*(?:(?:(?:Some|String::from)\([ \t]*){1,2}b?|b)\\{0,3}\x22(?P<value>(?:[^\x22\\\r\n\[]|\\[^\r\n]|\[[^R\x22\\\r\n])(?:[^\x22\\\r\n]|\\[^\r\n]){7,})'
 value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
 min_entropy = 2.5
+value_gate = 'strong'
 
 # A backtick value holds no white space, a letter and a digit, and no `${`.
 [[rule]]
 rule_id = 'assignment_backtick_quoted'
 class = 'secret'
-pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\x60(?P<value>[^\x60\s\\\[$<{][^\x60\s\\]{7,})\x60'
+pattern = '(?i:key|token|secret|password|passwd|credential|_auth\b)[A-Za-z0-9_.-]*(?:\[\])?(?:\\{0,3}[\x22\x27]\]?)?[ \t]*(?:\??:[ \t]*&?[A-Za-z0-9_<>\x27 ]+(?:(?:::|[.|\[\]])[A-Za-z0-9_<>\x27, ]*)*=|=>|:=|=|\??:)[ \t]*\x60(?P<value>[^\x60\s\\\[$<{][^\x60\s\\]{7,})\x60'
 value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
 unless = '\$\{'
 min_entropy = 2.5
+value_gate = 'strong'
 
 # The default given for a secret environment variable.
 [[rule]]
 rule_id = 'assignment_env_default'
 class = 'secret'
-pattern = '(?:\benviron\.(?:get|setdefault)|\bgetenv)\([ \t]*\\?[\x22\x27][A-Za-z0-9_]*(?i:key|token|secret|password)[A-Za-z0-9_]*\\?[\x22\x27][ \t]*,[ \t]*\\?[\x22\x27](?P<value>[^\x22\x27\\\r\n$<{\[][^\x22\x27\\\r\n]{7,})'
+pattern = '(?:\benviron\.(?:get|setdefault)|\bgetenv)\([ \t]*\\?[\x22\x27][A-Za-z0-9_]*(?i:key|token|secret|password|passwd|credential|_auth\b)[A-Za-z0-9_]*\\?[\x22\x27][ \t]*,[ \t]*\\?[\x22\x27](?P<value>[^\x22\x27\\\r\n$<{\[][^\x22\x27\\\r\n]{7,})'
 value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
 min_entropy = 2.5
+value_gate = 'strong'
 
 # The environment form, `NAME=value`: an upper case name, no space around `=`.
 # A value starting `$`, `<` or `(` refers to one. Before the unquoted rule, so
@@ -178,8 +247,9 @@ min_entropy = 2.5
 [[rule]]
 rule_id = 'assignment_env'
 class = 'secret'
-pattern = '(?:(?m:^)[+-]?|[ \t\r\n;\x22\x27\x60]|&&|\\n)[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*=(?P<value>(?:[^\s\x22\x27\x60=$<(\[]|\[[^R\s\x22\x27\x60])[^\s\x22\x27\x60]{7,})'
+pattern = '(?:(?m:^)[+-]?|[ \t\r\n;\x22\x27\x60]|&&|\\n)[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|_AUTH)(?:[A-Z0-9_]*)?=(?P<value>(?:[^\s\x22\x27\x60=$<(\[]|\[[^R\s\x22\x27\x60])[^\s\x22\x27\x60]{7,})'
 min_entropy = 2.5
+value_gate = 'strong'
 
 # Any other unquoted form: a whole token with a letter and a digit. It ends the
 # text or stands before white space, a quote, closing punctuation, an escape or
@@ -188,10 +258,11 @@ min_entropy = 2.5
 [[rule]]
 rule_id = 'assignment_unquoted'
 class = 'secret'
-pattern = '(?i:key|token|secret|password)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?:=>|:=|=|:)[ \t]*(?P<value>[A-Za-z0-9+/~!@#%^*][A-Za-z0-9+/=_.~!@#$%^*&-]{7,})(?:\z|\s|(?:[\x22\x27\x60]|[,;)}\]]+)\.?(?:[^A-Za-z0-9+/=_.~!@#$%^*&-]|\z)|\\(?:[nrt\x22\x27\r\n]|\z)|[;,][ \t]*[A-Za-z_][A-Za-z0-9_ .-]{0,40}=)'
+pattern = '(?i:key|token|secret|password|passwd|credential)[A-Za-z0-9_.-]*(?:\\?[\x22\x27]\]?)?[ \t]*(?:=>|:=|=|:)[ \t]*(?P<value>[A-Za-z0-9+/~!@#%^*][A-Za-z0-9+/=_.~!@#$%^*&-]{7,})(?:\z|\s|(?:[\x22\x27\x60]|[,;)}\]]+)\.?(?:[^A-Za-z0-9+/=_.~!@#$%^*&-]|\z)|\\(?:[nrt\x22\x27\r\n]|\z)|[;,][ \t]*[A-Za-z_][A-Za-z0-9_ .-]{0,40}=)'
 unless = '^(?i:secret)=projects/'
 value_needs = '[A-Za-z].*[0-9]|[0-9].*[A-Za-z]'
 min_entropy = 2.5
+value_gate = 'strong'
 
 [[rule]]
 rule_id = 'rubric_f2p'
@@ -206,14 +277,52 @@ pattern = '(?i:pass_to_pass)'
 [[rule]]
 rule_id = 'rubric_grader_field'
 class = 'rubric'
-pattern = '(?:grader|oracle|scorer)_(?:receipt_ids?|receipt_digest|payload_digest|code_digest|digest|answer_json|answer)|hidden_tests_sha256|solution_sha256|expected_text_digest'
+pattern = '(?:grader|oracle|scorer)_(?:receipt_ids?|receipt_digest|payload_digest|code_digest|digest|answer_json|answer)|hidden_tests_sha256|solution_sha256|expected_text_digest|(?i:\bgrader[_ -](?:feedback|rubric|harness|verdict)\b)'
 
 [[rule]]
 rule_id = 'rubric_hidden_test_path'
 class = 'rubric'
-pattern = '(?:eval/grader|eval/tasks/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:hidden|solution))[A-Za-z0-9_./-]*|hidden[_-]tests?/[A-Za-z0-9_./-]*'
+pattern = '(?:eval/grader|eval/tasks/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:hidden|solution)|(?:\b|/)grader/(?:hidden|rubric|eval|private|holdout|heldout)|__hidden__|(?:\b|/)(?:hidden|holdout|heldout|blind)[_-]tests?/|(?:\b|/)(?:tests?|spec)/(?:hidden|holdout|heldout|blind)/)[A-Za-z0-9_./-]*'
 
 [[rule]]
 rule_id = 'rubric_gold_marker'
 class = 'rubric'
 pattern = '(?:HIDDEN_EVAL|GROUND_TRUTH|oracle_eval|oracle_solution):|\bANSWER:|(?i:\bgold[_ -](?:patch|solution))'
+
+[[rule]]
+rule_id = 'rubric_grader_script_output'
+class = 'rubric'
+pattern = '(?i:\b(?:grade|grader|grading)[_/-](?:submission|solution)s?|\b(?:submission|solution)s?[_/-](?:grade|grader|grading)\b|\bhidden[_ -]tests?(?:_[0-9]+)?\b|\bpoints_(?:awarded|possible)\b)|\bGRADE:[ \t]*[A-Za-z0-9+/_.-]+'
+
+[[rule]]
+rule_id = 'rubric_hidden_test_class'
+class = 'rubric'
+pattern = '-D(?:it\.)?test=(?:\x22(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*\x22|\x27(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*\x27|(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*)|(?:^|[^A-Za-z0-9_.$])(?P<value>grader\.(?:[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]*|(?:run|eval|evaluate|check|checks|verify|verifier|score|scorer|grade|harness|runner|driver|suite|tests?|hidden|oracle|rubric|main|cli)\b))'
+unless = '(?i:grader\.(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:go|rs|ts|tsx|js|jsx|py|java|rb|c|cc|cpp|h|hpp|cs|kt|swift|php|json|yaml|yml|toml|md|txt|html|css|xml|sql)\b)'
+
+[[rule]]
+rule_id = 'rubric_eval_harness_marker'
+class = 'rubric'
+pattern = '>{5}[ \t]*(?i:Applied Patch|Start Test Output|End Test Output|Test Exit Code:)'
+
+# Contextual grader markers that can occur in ordinary developer code when
+# alone (`hidden_check(el)`, `HiddenServiceTest`, `grading/answer.tsx`).
+# `corroboration = 'pair'` requires another distinct grader marker in the same
+# execution before voiding that execution.
+[[rule]]
+rule_id = 'rubric_hidden_check_marker'
+class = 'rubric'
+corroboration = 'pair'
+pattern = '(?i:\bhidden[_ -]checks?(?:_[0-9]+)?\b)'
+
+[[rule]]
+rule_id = 'rubric_hidden_test_symbol'
+class = 'rubric'
+corroboration = 'pair'
+pattern = '\bHidden(?:[A-Z0-9][A-Za-z0-9]*)?Tests?\b'
+
+[[rule]]
+rule_id = 'rubric_grading_answer_path'
+class = 'rubric'
+corroboration = 'pair'
+pattern = '(?i:\b(?:grade|grader|grading)[_/-]answers?\b|\banswers?[_/-](?:grade|grader|grading)\b)'
