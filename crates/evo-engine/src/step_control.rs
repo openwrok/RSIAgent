@@ -155,6 +155,13 @@ impl DevelopmentStepControlV1 {
         Ok(())
     }
 
+    /// Whether this stored record may admit another step, or give the sources
+    /// of the candidate under evaluation. Only there: a record over the bound
+    /// still parses and validates, so that it can be read and cleaned up.
+    pub fn judge_admission(&self) -> std::result::Result<(), StepLimitExceeded> {
+        judge_source_count(self.source_ids.len())
+    }
+
     /// A record that already exists under this id must be, byte for byte,
     /// what would be written now.
     pub fn require_stored_bytes(&self, stored: &str) -> Result<()> {
@@ -222,6 +229,11 @@ pub fn judge_lineage(
             actual: generation,
         });
     }
+    judge_source_count(source_count)?;
+    Ok(generation)
+}
+
+fn judge_source_count(source_count: usize) -> std::result::Result<(), StepLimitExceeded> {
     if source_count > MAX_STEP_CONTROL_SOURCES {
         return Err(exceeded(
             StepLimit::LineageSources,
@@ -229,7 +241,7 @@ pub fn judge_lineage(
             source_count,
         ));
     }
-    Ok(generation)
+    Ok(())
 }
 
 /// Judges a step's source selection, one entry per selected run. The run count
