@@ -141,11 +141,13 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
         }
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), "{}").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
-        assert_eq!(
-            answer,
-            json!({"error": {"code": "management_operation_not_wired"}}),
-            "{name}"
-        );
+        let expected_code = match name {
+            "development.edit_template.register" | "development.improver_patch.register" => {
+                "invalid_input"
+            }
+            _ => "management_operation_not_wired",
+        };
+        assert_eq!(answer, json!({"error": {"code": expected_code}}), "{name}");
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), "{not json").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         assert_eq!(
