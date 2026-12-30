@@ -22,7 +22,7 @@ pub const PHASE2_TABLES: [&str; 16] = [
 ];
 
 /// New indexes, including those on tables that existed before.
-pub const PHASE2_INDEXES: [&str; 54] = [
+pub const PHASE2_INDEXES: [&str; 56] = [
     "memory_banks_namespace",
     "memory_ingests_host_recent",
     "memory_recall_receipt_items_record",
@@ -36,12 +36,14 @@ pub const PHASE2_INDEXES: [&str; 54] = [
     "memory_records_state_seq",
     "memory_snapshots_expires",
     "memory_token_postings_record",
+    "objects_capacity_archive",
     "objects_capacity_event",
     "objects_capacity_run",
     "objects_capacity_skill",
     "objects_view_job",
     "objects_view_job_operation",
     "objects_view_job_state",
+    "revoke_cleanup_events_proof",
     "revoke_cleanup_jobs_open",
     "root_budget_namespaces_ns",
     "sqlite_autoindex_code_rounds_1",

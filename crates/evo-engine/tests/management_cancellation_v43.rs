@@ -2,69 +2,54 @@
 //! No external provider, OS isolation or real payment is claimed.
 #[path = "support/model_answer.rs"]
 mod model_answer;
+#[path = "support/routed_world.rs"]
+mod routed_world;
 #[path = "support/small_stack.rs"]
 mod small_stack;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
 use async_trait::async_trait;
-use evo_core::contract::{HostCapabilities, ImproverPatch, SkillSnapshot};
+use evo_core::contract::SkillSnapshot;
 use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
 use evo_core::optimization::{
-    EditSuggestion, ModelRequest, ModelStage, OptimizationTrace, SkillFailureDiagnosis,
-    SkillFailureKind, TraceOutcome,
+    EditSuggestion, ModelRequest, ModelStage, OptimizationTrace, TraceOutcome,
 };
-use evo_core::routing::{RoutingPolicy, ServicePrice, price_set_version};
-use evo_core::skill_edit::{
-    EvidenceClosure, EvidenceRef, SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_SCHEMA, SkillEditBatch,
-    SkillTextEdit, SkillTextField, TextEditOperation, skill_snapshot_digest,
-};
-use evo_core::{Context, Error, Result, Role, Strategy, fingerprint, hash, now};
+use evo_core::skill_edit::{SkillTextEdit, SkillTextField, TextEditOperation};
+use evo_core::{Context, Error, Result, Role, fingerprint, hash, now};
 use evo_engine::broker::{
     BrokerConfig, ModelTransport, PersistentModelBroker, TransportCompletion,
 };
-use evo_engine::curriculum_profiles::RegisteredPureFunctionProfileV1;
-use evo_engine::development::{
-    DevelopmentControlV1, DevelopmentEvidenceScope, DevelopmentTaskSpecV1,
-    RegisteredDevelopmentRunner, RegisteredTargetInputV1, register_development_control,
-    registered_runner_digest,
-};
 use evo_engine::dispatch::{
     ExperimentRegisterRequestV2, ManagementDispatcher, ManagementJobState, ManagementJobV2,
-    OptimizationStepManagementRequest, VersionedManagementJob,
+    VersionedManagementJob,
 };
 use evo_engine::evidence::{
     StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
 };
-use evo_engine::formal_authority::CompilerInputRequest;
 use evo_engine::model::{ModelExecutionProvenance, ModelPort};
 use evo_engine::optimization::{
     ManagementOptimizationRuntime, ManagementOptimizationSettings, RoutedOptimizationSettings,
 };
-use evo_engine::service_registration::{
-    ServiceRegisterRequest, parse_service_register_request, registration_record,
-    transport_code_digest,
-};
-use evo_engine::stage_router::{StageBrokerAccount, StageBrokerRouter};
+use evo_engine::stage_router::StageBrokerRouter;
 use evo_engine::streaming_evaluator::{
-    FixedGraderMethod, FixedGraderSpec, IndependentEvaluationControl, ProtectedHoldoutRecordV2,
-    RegisteredEvaluationControlV3,
+    IndependentEvaluationControl, ProtectedHoldoutRecordV2, RegisteredEvaluationControlV3,
 };
 use evo_storage::budget::{
     BudgetCallFence, BudgetCallRecord, BudgetCallReservation, BudgetCallState, BudgetStage,
     RootBudgetAuthorization, RootStagePlanBindRequest, UsageCharge,
 };
 use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
-use evo_storage::routing::ServiceRegistration;
 use evo_storage::{
     ManagementDiagnosticLedger, ManagementForeignLedgerCall, ManagementLedgerAmount,
     ManagementLedgerCallEvent, ManagementMissingLedgerCall, ManagementOptimizationResultV2,
     ManagementResultV2, Store, decode_management_job, sqlx,
 };
+use routed_world::{
+    LoopbackService, PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runner, paid_world,
+};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -1043,253 +1028,9 @@ struct PaidFixture {
     dispatcher: ManagementDispatcher,
     request: Value,
 }
-struct PaidWorld {
-    dir: tempfile::TempDir,
-    path: std::path::PathBuf,
-    store: Store,
-    admin: Context,
-    journal: Context,
-    request: Value,
-}
-/// Everything `optimization.step` needs but the model backend and the runner.
-async fn paid_world(
-    pricing_version: &str,
-    per_call_cap_micros: i64,
-    run_ids: &[&str],
-) -> PaidWorld {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("paid.sqlite3");
-    let store = Store::open(&path).await.unwrap();
-    let admin = Context::new("n", "admin", Role::Admin).unwrap();
-    let host = Context::new("n", "host", Role::Host).unwrap();
-    let journal = Context::new("n", "optimizer", Role::Worker).unwrap();
-    let caps = HostCapabilities {
-        available: BTreeSet::new(),
-        granted: BTreeSet::new(),
-    };
-    let skill = SkillSnapshot {
-        content: "old".into(),
-        applicability: "applies".into(),
-        counterexample: "counter".into(),
-        required_capabilities: vec![],
-        dependencies: vec![],
-    };
-    let originals = trusted_compiler_inputs::inputs(
-        "n",
-        "management-profile",
-        skill,
-        Strategy::default(),
-        caps.clone(),
-        &hash(b"environment"),
-    );
-    trusted_compiler_inputs::install(&store, &originals)
-        .await
-        .unwrap();
-    let compiler = CompilerInputRequest {
-        profile: originals.profile.clone(),
-        search_parent: originals.root.skill.clone(),
-        baseline: originals.frozen.baseline_skill.clone(),
-        search_parent_strategy: originals.root.strategy.clone(),
-        expected_parent_strategy_digest: None,
-        baseline_strategy: originals.frozen.baseline_strategy.clone(),
-        capabilities: caps,
-        environment_digest: hash(b"environment"),
-        purpose: Purpose::Development,
-        revoke_watermark: 1,
-    };
-    for (id, family, outcome) in [
-        ("run-failure", "family-a", TraceOutcome::TaskFailure),
-        ("run-success", "family-b", TraceOutcome::Success),
-    ] {
-        let trace = OptimizationTrace {
-            run_id: id.into(),
-            parent_family: family.into(),
-            source_digest: hash(id.as_bytes()),
-            purpose: Purpose::Development,
-            outcome,
-            diagnosis: (outcome == TraceOutcome::TaskFailure).then(|| SkillFailureDiagnosis {
-                kind: SkillFailureKind::SkillDefect,
-                skill_id: "skill-a".into(),
-                bundle_digest: compiler.profile.parent_digest.clone(),
-                request_digest: hash(b"task-request"),
-                rule_id: Some("rule-a".into()),
-                support: vec![EvidenceRef {
-                    id: id.into(),
-                    digest: hash(id.as_bytes()),
-                }],
-                counterexamples: vec![],
-                reason: "fixture defect".into(),
-            }),
-            excerpt: id.into(),
-            seed: 1,
-        };
-        store_trace_authority(
-            &store,
-            &host,
-            &StoredTraceAuthority {
-                schema_version: "rsia.optimization.source.v1".into(),
-                record: StoredRunRecord {
-                    id: id.into(),
-                    body: id.as_bytes().to_vec(),
-                    parent_family: family.into(),
-                    task_origin: TaskOrigin::TrustedRun,
-                    execution_attestation: ExecutionAttestation::TrustedHost,
-                    purpose: Purpose::Development,
-                },
-                trace,
-                excerpt_start: 0,
-                excerpt_end: id.len(),
-            },
-        )
-        .await
-        .unwrap();
-    }
-    let selection = SourceSelection {
-        roots: vec![],
-        run_ids: run_ids.iter().map(|id| (*id).into()).collect(),
-        purpose: Purpose::Development,
-        allow_model_excerpts: true,
-    };
-    store_source_selection(&store, &host, &selection)
-        .await
-        .unwrap();
-    let mut s = store.session().await.unwrap();
-    s.bump_watermark(&admin, &hash(b"initial-watermark"))
-        .await
-        .unwrap();
-    let template = SkillEditBatch {
-        schema_version: SKILL_EDIT_SCHEMA.into(),
-        compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
-        namespace: "n".into(),
-        profile_id: compiler.profile.id.clone(),
-        skill_id: "skill-a".into(),
-        skill_version: "v1".into(),
-        input_digest: skill_snapshot_digest(&compiler.search_parent).unwrap(),
-        approved_parent_digest: compiler.profile.parent_digest.clone(),
-        safe_baseline_digest: compiler.profile.baseline_digest.clone(),
-        evidence: EvidenceClosure {
-            support: vec![],
-            counterexamples: vec![],
-            dependencies: vec![],
-        },
-        edits: vec![],
-    };
-    s.put(
-        &admin,
-        "artifact",
-        "management-edit-template",
-        admin.actor(),
-        &template,
-    )
-    .await
-    .unwrap();
-    s.put(
-        &admin,
-        "artifact",
-        "management-improver-patch",
-        admin.actor(),
-        &ImproverPatch::default(),
-    )
-    .await
-    .unwrap();
-    s.commit().await.unwrap();
-    store
-        .authorize_root_budget(
-            &admin,
-            &RootBudgetAuthorization {
-                root_budget_id: "management-root".into(),
-                billing_scope: "management-scope".into(),
-                allowed_namespaces: vec!["n".into()],
-                currency: "USD".into(),
-                pricing_version: pricing_version.into(),
-                payment_subject: "fixture-only".into(),
-                authorization_receipt_digest: hash(b"real-admin-software-authorization"),
-                per_call_cap_micros,
-                total_limit_micros: 50 * per_call_cap_micros,
-                created_at: 1,
-            },
-        )
-        .await
-        .unwrap();
-    let profile = RegisteredPureFunctionProfileV1::clamp_i64();
-    let grader = FixedGraderSpec {
-        schema_version: FixedGraderSpec::SCHEMA.into(),
-        version: "exact-json-v1".into(),
-        method: FixedGraderMethod::ExactJsonAnswerV1,
-    };
-    let mut control = DevelopmentControlV1 {
-        schema_version: DevelopmentControlV1::SCHEMA.into(),
-        id: "management-development".into(),
-        namespace: "n".into(),
-        billing_scope: "management-scope".into(),
-        root_budget_id: "management-root".into(),
-        executor_actor: "dev-executor".into(),
-        grader_actor: "dev-grader".into(),
-        proposer_actor: "optimizer".into(),
-        manifest_id: "management-manifest".into(),
-        manifest_digest: String::new(),
-        tasks: vec![
-            DevelopmentTaskSpecV1::registered(
-                "task-a",
-                "family-a",
-                RegisteredTargetInputV1::ClampI64 {
-                    value: 2,
-                    min: -1,
-                    max: 1,
-                },
-            )
-            .unwrap(),
-        ],
-        environment_digest: compiler.environment_digest.clone(),
-        fixed_grader: grader.clone(),
-        grader_digest: fingerprint(&grader).unwrap(),
-        oracle_digest: profile.oracle_digest,
-        target_digest: profile.target_digest,
-        runner_digest: registered_runner_digest().unwrap(),
-        rules_digest: hash(b"rules"),
-        tools_digest: hash(b"tools"),
-        source_ids: vec!["run-failure".into(), "run-success".into()],
-        evidence_scope: DevelopmentEvidenceScope::RegisteredPureFunctionExecution,
-        created_at_unix_seconds: 1,
-    };
-    control.manifest_digest = control.manifest().unwrap().digest;
-    register_development_control(&admin, &store, control)
-        .await
-        .unwrap();
-    let request = serde_json::to_value(OptimizationStepManagementRequest {
-        schema_version: "rsia.management.optimization_step.v1".into(),
-        request_key: "paid-management".into(),
-        compiler,
-        source_selection_ref: format!("optgrant-{}", fingerprint(&selection).unwrap()),
-        edit_template_ref: "management-edit-template".into(),
-        improver_patch_ref: "management-improver-patch".into(),
-        development_control_id: "management-development".into(),
-    })
-    .unwrap();
-    PaidWorld {
-        dir,
-        path,
-        store,
-        admin,
-        journal,
-        request,
-    }
-}
-fn paid_runner(store: &Store) -> Arc<RegisteredDevelopmentRunner> {
-    Arc::new(
-        RegisteredDevelopmentRunner::new(
-            store.clone(),
-            Context::new("n", "dev-executor", Role::Worker).unwrap(),
-            Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
-            "management-development",
-            180,
-        )
-        .unwrap(),
-    )
-}
 async fn paid_fixture(mode: u8) -> PaidFixture {
     let PaidWorld {
-        dir,
+        _dir: dir,
         path,
         store,
         admin,
@@ -2930,6 +2671,10 @@ async fn ledger_terminal(
     assert_eq!(done.step, "optimization_ledger_unbalanced");
     assert_eq!(done.pending_terminal_state, None);
     assert_eq!(done.lease_token, None);
+    assert!(
+        done.finished_at.is_some_and(|ts| ts >= done.created_at),
+        "ledger-imbalance terminal job must record finished_at: {done:?}"
+    );
     let Some(ManagementResultV2::Optimization(
         ManagementOptimizationResultV2::OptimizationLedgerUnbalanced {
             foreign_calls,
@@ -4356,7 +4101,25 @@ async fn a_terminal_of_exactly_the_record_limit_is_written_and_one_byte_less_is_
     paid_state(&fx, &queued.id, ManagementJobState::Draining).await;
     let draining = raw_record(&fx.store, &fx.admin, &queued.id).await;
     ledger_terminal(&fx, &queued.id, "foreign_ledger_call").await;
-    let exact = raw_record(&fx.store, &fx.admin, &queued.id).await.len();
+    let exact_body = raw_record(&fx.store, &fx.admin, &queued.id).await;
+    let exact = exact_body.len();
+    let mut without_finished: Value = serde_json::from_str(&exact_body).unwrap();
+    assert!(
+        without_finished
+            .as_object_mut()
+            .unwrap()
+            .remove("finished_at")
+            .is_some(),
+        "ledger-imbalance terminal JSON must include finished_at"
+    );
+    let without_finished_len = serde_json::to_string(&without_finished).unwrap().len();
+    assert!(
+        without_finished_len < exact - 1,
+        "limit exact - 1 ({}) must fit without finished_at ({}) and overflow only with finished_at ({})",
+        exact - 1,
+        without_finished_len,
+        exact
+    );
     for limit in [exact, exact - 1] {
         let done = sqlx::query("UPDATE objects SET body=? WHERE kind='job' AND id=?")
             .bind(&draining)
@@ -4375,12 +4138,17 @@ async fn a_terminal_of_exactly_the_record_limit_is_written_and_one_byte_less_is_
         .await;
         if limit == exact {
             assert_eq!(closed.state, ManagementJobState::Blocked);
+            assert!(
+                closed.finished_at.is_some_and(|ts| ts >= closed.created_at),
+                "terminal record at exact limit must carry finished_at"
+            );
             assert_eq!(
                 raw_record(&fx.store, &fx.admin, &queued.id).await.len(),
                 exact
             );
         } else {
             assert_eq!(closed.state, ManagementJobState::Draining);
+            assert_eq!(closed.finished_at, None);
             assert!(closed.result.is_none());
             assert_eq!(overflow(&closed)[0].limit_bytes, limit as u64);
         }
@@ -4472,283 +4240,14 @@ async fn an_unreadable_request_still_ends_a_step_that_lost_its_outcome() {
 // The routed runtime: one registered service per stage, over loopback HTTP
 // ---------------------------------------------------------------------------
 
-/// A loopback endpoint that answers reflection requests as one model, or refuses
-/// with `status`, and records every request body.
-struct LoopbackService {
-    endpoint: String,
-    bodies: Arc<Mutex<Vec<Value>>>,
-    hold: Arc<Mutex<Option<Hold>>>,
-}
-
-/// Holds the answer of the next request between the two signals.
-struct Hold {
-    received: std::sync::mpsc::Sender<()>,
-    release: std::sync::mpsc::Receiver<()>,
-}
-
-impl LoopbackService {
-    fn new(model: &str, status: u16) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        let bodies = Arc::new(Mutex::new(Vec::new()));
-        let seen = bodies.clone();
-        let hold = Arc::new(Mutex::new(None::<Hold>));
-        let paused = hold.clone();
-        let model = model.to_owned();
-        std::thread::spawn(move || {
-            // Status 0: the request is taken and never answered.
-            let mut held = Vec::new();
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut bytes = Vec::new();
-                let mut buffer = [0; 4096];
-                let request = loop {
-                    let n = stream.read(&mut buffer).unwrap_or(0);
-                    bytes.extend_from_slice(&buffer[..n]);
-                    let text = String::from_utf8_lossy(&bytes);
-                    let body = text.split_once("\r\n\r\n").and_then(|(head, body)| {
-                        let length = head
-                            .lines()
-                            .filter_map(|line| line.split_once(':'))
-                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                            .and_then(|(_, value)| value.trim().parse::<usize>().ok())?;
-                        (body.len() >= length).then(|| serde_json::from_str(body).unwrap())
-                    });
-                    if let Some(body) = body {
-                        break body;
-                    }
-                    assert!(n > 0, "request ended early");
-                };
-                let request: Value = request;
-                let count = {
-                    let mut seen = seen.lock().unwrap();
-                    seen.push(request.clone());
-                    seen.len()
-                };
-                if status == 0 {
-                    held.push(stream);
-                    continue;
-                }
-                let body = if status == 200 {
-                    json!({
-                        "id": format!("chatcmpl-{model}-{count}"),
-                        "model": model,
-                        "choices": [{"message": {"content": loopback_answer(&request)},
-                                     "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 3, "completion_tokens": 5},
-                    })
-                    .to_string()
-                } else {
-                    String::new()
-                };
-                if let Some(hold) = paused.lock().unwrap().take() {
-                    hold.received.send(()).unwrap();
-                    hold.release.recv().unwrap();
-                }
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        Self {
-            endpoint,
-            bodies,
-            hold,
-        }
-    }
-
-    fn hold_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-        let (received, arrived) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        *self.hold.lock().unwrap() = Some(Hold {
-            received,
-            release: released,
-        });
-        (arrived, release)
-    }
-
-    fn count(&self) -> usize {
-        self.bodies.lock().unwrap().len()
-    }
-}
-
-/// The edit `fixture_suggestion` makes, in the words of the output contract.
-/// A model named `wide-…` answers every batch with three edits, so that two
-/// batches leave more than the final selection and the step asks for a ranking.
-fn loopback_answer(request: &Value) -> String {
-    let batch: Value =
-        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-    // A ranking request has the parent Skill there; the pool follows it.
-    if batch.get("source_closure").is_none() {
-        let pool: Value =
-            serde_json::from_str(request["messages"][2]["content"].as_str().unwrap()).unwrap();
-        return json!([pool[0]["id"]]).to_string();
-    }
-    let count = match request["model"].as_str() {
-        Some(model) if model.starts_with("wide-") => 3,
-        _ => 1,
-    };
-    let source = batch["source_closure"][0].clone();
-    let (id, field, counterexamples) = match batch["id"].as_str().unwrap() {
-        "reflection-failure" => ("fix-rule", "content", json!([])),
-        "reflection-success" => ("preserve-rule", "applicability", json!([source])),
-        other => panic!("unexpected batch {other}"),
-    };
-    let edits: Vec<_> = (0..count)
-        .map(|n| {
-            json!({
-                "id": if n == 0 { id.to_owned() } else { format!("{id}-{n}") },
-                "hypothesis": "bounded fixture hypothesis",
-                "batch_ids": [batch["id"]],
-                "support": [source],
-                "counterexamples": counterexamples,
-                "dependencies": [source],
-                "edit": {"field": field,
-                         "operation": {"op": "insert", "at": "end", "text": " [fixture]"}},
-            })
-        })
-        .collect();
-    json!(edits).to_string()
-}
-
-const ROUTED_SLOTS: [&str; 4] = ["reflection", "merge", "ranking", "consolidation"];
-const ROUTED_CAP: i64 = 1_000;
-
 /// Service ids take no underscore.
 fn service_id(slot: &str) -> String {
     format!("svc-{}", slot.replace('_', "-"))
 }
 
-/// A routing policy over `slots`; `model` names the models behind them.
-struct RoutingTable {
-    services: BTreeMap<&'static str, LoopbackService>,
-    registrations: BTreeMap<String, ServiceRegistration>,
-    prices: BTreeMap<String, ServicePrice>,
-    policy: RoutingPolicy,
-}
-
 impl RoutingTable {
     fn new(model: &str, slots: &[&'static str], status: u16) -> Self {
-        let development = slots.contains(&"development_execution");
-        let services: BTreeMap<_, _> = ROUTED_SLOTS
-            .into_iter()
-            .chain(development.then_some("development_execution"))
-            .map(|slot| {
-                (
-                    slot,
-                    LoopbackService::new(&format!("{model}-{slot}"), status),
-                )
-            })
-            .collect();
-        let mut registrations = BTreeMap::new();
-        let mut prices = BTreeMap::new();
-        for (slot, service) in &services {
-            let id = service_id(slot);
-            let ServiceRegisterRequest::Register(description) =
-                parse_service_register_request(&json!({
-                    "request_key": format!("register-{id}"),
-                    "service_id": id,
-                    "protocol": "chat_completions_nonstream_v1",
-                    "endpoint": service.endpoint,
-                    "model": format!("{model}-{slot}"),
-                    "credential_kind": "local_loopback",
-                    "credential_environment_key": null,
-                    "credential_principal": "fixture-account",
-                    "max_output_tokens": 64,
-                    "timeout_ms": 5_000,
-                    "price": {"currency": "USD", "input_micros_per_mtok": 1_500_000,
-                              "output_micros_per_mtok": 2_000_000},
-                    "sampling_support": ["temperature_zero_v1"],
-                    "declared_default_effort": null,
-                }))
-                .unwrap()
-            else {
-                panic!("registration expected")
-            };
-            let record = registration_record("n", &description, &transport_code_digest()).unwrap();
-            registrations.insert(
-                id.clone(),
-                ServiceRegistration {
-                    registration_json: record.registration_json,
-                    registration_digest: record.registration_digest,
-                    model_digest: record.model_digest,
-                    retired: false,
-                },
-            );
-            prices.insert(
-                id,
-                ServicePrice {
-                    input_micros_per_mtok: 1_500_000,
-                    output_micros_per_mtok: 2_000_000,
-                },
-            );
-        }
-        let stages: BTreeMap<&str, Value> = [
-            "history_collection",
-            "reflection",
-            "merge",
-            "ranking",
-            "development_execution",
-            "development_scoring",
-            "practice",
-            "consolidation",
-            "guidance",
-            "curriculum",
-            "candidate_generation",
-        ]
-        .into_iter()
-        .map(|stage| {
-            let route = if slots.contains(&stage) {
-                json!({"mode": "service", "service_id": service_id(stage)})
-            } else {
-                json!({"mode": "none"})
-            };
-            (stage, route)
-        })
-        .collect();
-        let policy = RoutingPolicy::parse(
-            &json!({
-                "schema": "rsia.model_routing_policy.v1",
-                "namespace": "n",
-                "sampling_profile": "temperature_zero_v1",
-                "stages": stages,
-            }),
-            "n",
-        )
-        .unwrap();
-        Self {
-            services,
-            registrations,
-            prices,
-            policy,
-        }
-    }
-
-    fn price_version(&self) -> String {
-        price_set_version(&self.policy, &self.prices).unwrap()
-    }
-
-    fn router(&self, store: &Store) -> Arc<StageBrokerRouter> {
-        Arc::new(
-            StageBrokerRouter::new(
-                store.clone(),
-                "n",
-                &self.policy,
-                &self.registrations,
-                StageBrokerAccount {
-                    billing_scope: "management-scope".into(),
-                    actor: "optimizer".into(),
-                    max_cost_micros: ROUTED_CAP,
-                    lease_seconds: 180,
-                },
-            )
-            .unwrap(),
-        )
+        Self::named("n", "svc", model, slots, status, 1_500_000)
     }
 }
 
@@ -4823,7 +4322,7 @@ impl Routed {
             },
         );
         Self {
-            _dir: world.dir,
+            _dir: world._dir,
             path: world.path,
             journal: world.journal,
             store: world.store,
@@ -5329,21 +4828,20 @@ async fn a_retired_service_of_a_stage_the_step_does_not_surely_call_lets_it_comp
 
 #[tokio::test]
 async fn a_retired_service_of_a_sure_stage_refuses_the_job_at_its_start() {
-    for (slot, allow_rank_call) in [
-        ("reflection", true),
-        ("reflection", false),
-        ("ranking", true),
-    ] {
+    for (slot, allow_rank_call) in [("reflection", true), ("reflection", false)] {
         let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
         let fx = Routed::of(table, &["run-failure"], 8, &[slot], allow_rank_call).await;
         assert_refused_at_start(&fx);
         assert_eq!(fx.counts(), [0; 4]);
         assert!(ledger(&fx).await.0.is_empty());
     }
-    let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
-    let fx = Routed::of(table, &["run-failure"], 8, &["ranking"], false).await;
-    fx.completed().await;
-    assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    // Ranking is not sure to be called: one batch leaves nothing to rank.
+    for allow_rank_call in [false, true] {
+        let table = RoutingTable::new("model", &ROUTED_SLOTS, 200);
+        let fx = Routed::of(table, &["run-failure"], 8, &["ranking"], allow_rank_call).await;
+        fx.completed().await;
+        assert_eq!(fx.counts(), [1, 0, 0, 0]);
+    }
 }
 
 /// How often the job reached a terminal state and its step a terminal record.

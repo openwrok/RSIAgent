@@ -38,6 +38,9 @@
 //! finalized call with a response is left to `recover_settled_open_executions`
 //! (T6, T8).
 //!
+//! That step passes over a dispatched formal task execution whose lease has not
+//! ended, and for at most 86400 seconds ahead (T9-T11, plan2:H2-12).
+//!
 //! Real SQLite store and real budget APIs; no model, no provider, and the only
 //! money is the fixture charge of a settlement.
 
@@ -1269,4 +1272,212 @@ async fn t8_a_call_reconciled_before_the_restart_has_only_its_execution_closed()
             .as_deref(),
         Some(RECOVERED)
     );
+}
+
+// ---------------------------------------------------------------------------
+// T9-T11 (plan2:H2-12): formal task executions still inside their lease
+// ---------------------------------------------------------------------------
+
+/// The schema of the request of a formal task execution.
+const FORMAL_SCHEMA: &str = "rsia.formal_task_request.v1";
+
+/// Reserves and dispatches, in a root of its own, a call of `stage` whose request
+/// has `schema` (`None`: no request) and whose lease ends at `lease_until`.
+async fn dispatched_as(
+    store: &Store,
+    call_id: &str,
+    stage: BudgetStage,
+    schema: Option<&str>,
+    lease_until: i64,
+    now: i64,
+) -> BudgetCallRecord {
+    let scope = format!("scope-{call_id}");
+    authorize(store, &scope, &[NS_A]).await;
+    let mut request = reservation(&scope, call_id, now);
+    request.stage = stage;
+    request.request_artifact = schema.map(|schema| {
+        let body = json!({"request_id": call_id, "source_closure": []});
+        BudgetArtifact::from_serializable(schema, &body).unwrap()
+    });
+    request.lease_until = lease_until;
+    // The closure reader does not read a formal task request, so its call is
+    // dispatched over a registered source closure: one run that is never revoked.
+    let call = if schema == Some(FORMAL_SCHEMA) {
+        let mut session = store.session().await.unwrap();
+        let run = json!({"id": "run-live", "schema_version": "rsia.optimization.source.v1"});
+        session
+            .put(&admin(), "run", "run-live", admin().actor(), &run)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        let sources = ["run-live".to_string()];
+        store
+            .reserve_budget_call_with_sources(&host(NS_A), &request, &sources)
+            .await
+    } else {
+        store.reserve_budget_call(&host(NS_A), &request).await
+    }
+    .unwrap();
+    assert_eq!(begin(store, &call, now).await, Ok(true), "{call_id}");
+    call_of(store, &scope, call_id).await
+}
+
+/// A formal task execution dispatched at 10 whose lease ends at `lease_until`.
+async fn formal(store: &Store, call_id: &str, lease_until: i64) -> BudgetCallRecord {
+    let stage = BudgetStage::TaskExecution;
+    dispatched_as(store, call_id, stage, Some(FORMAL_SCHEMA), lease_until, 10).await
+}
+
+/// The stored row of `call`, column by column.
+fn row_of(rows: &Rows, call: &BudgetCallRecord) -> String {
+    let prefix = format!("'{}'|'{}'|", call.billing_scope, call.call_id);
+    rows["root_budget_calls"]
+        .iter()
+        .find(|row| row.starts_with(&prefix))
+        .unwrap()
+        .clone()
+}
+
+async fn assert_recovered(store: &Store, path: &Path, call: &BudgetCallRecord, now: i64) {
+    let mut expected = call.clone();
+    expected.state = BudgetCallState::Uncertain;
+    expected.terminal_reason = Some(RESTARTED.into());
+    expected.execution_closed = true;
+    expected.execution_closed_at = Some(now);
+    expected.execution_close_reason = Some(RESTARTED.into());
+    assert_eq!(
+        call_of(store, &call.billing_scope, &call.call_id).await,
+        expected,
+        "{}",
+        call.call_id
+    );
+    assert_eq!(
+        events_of(path, &call.call_id, "execution_closed").await,
+        [(
+            now,
+            json!({"dispatch_id": call.dispatch_id, "reason": RESTARTED})
+        )],
+        "{}",
+        call.call_id
+    );
+}
+
+/// T9. The process that runs a formal task execution is not the one that holds the
+/// lock, so only the end of its lease shows that it ended. A lease that ends from
+/// `now` to `now + 86400` leaves the call as it is; every other dispatched call is
+/// recovered as before.
+#[tokio::test]
+async fn t9_only_formal_task_executions_inside_their_lease_are_passed_over() {
+    const NOW: i64 = 1_000;
+    let (_dir, path, store) = database().await;
+    let kept = [
+        formal(&store, "a-now", NOW).await,
+        formal(&store, "b-next", NOW + 1).await,
+        formal(&store, "c-day", NOW + 86_400).await,
+    ];
+    let task = BudgetStage::TaskExecution;
+    let recovered_calls = [
+        formal(&store, "d-ended", NOW - 1).await,
+        formal(&store, "e-past-day", NOW + 86_401).await,
+        dispatched_as(&store, "f-bare", task, None, NOW + 1, 10).await,
+        dispatched_as(
+            &store,
+            "g-other",
+            task,
+            Some(MODEL_REQUEST_SCHEMA),
+            NOW + 1,
+            10,
+        )
+        .await,
+        dispatched_as(
+            &store,
+            "h-stage",
+            BudgetStage::Reflection,
+            Some(FORMAL_SCHEMA),
+            NOW + 1,
+            10,
+        )
+        .await,
+    ];
+    let before = all_rows(&path).await;
+
+    let recovered = store.recover_interrupted_dispatches(NOW).await.unwrap();
+
+    assert_eq!(
+        recovered,
+        recovered_calls.iter().map(key_of).collect::<Vec<_>>()
+    );
+    let after = all_rows(&path).await;
+    for call in &kept {
+        assert_eq!(row_of(&after, call), row_of(&before, call));
+        for kind in ["usage_uncertain", "execution_closed"] {
+            assert!(events_of(&path, &call.call_id, kind).await.is_empty());
+        }
+    }
+    for call in &recovered_calls {
+        assert_recovered(&store, &path, call, NOW).await;
+    }
+
+    // Once their leases have ended the next start recovers them.
+    assert_eq!(
+        store.recover_interrupted_dispatches(NOW + 2).await.unwrap(),
+        [key_of(&kept[0]), key_of(&kept[1])]
+    );
+    assert_recovered(&store, &path, &kept[0], NOW + 2).await;
+    assert_recovered(&store, &path, &kept[1], NOW + 2).await;
+    assert_eq!(
+        row_of(&all_rows(&path).await, &kept[2]),
+        row_of(&before, &kept[2])
+    );
+}
+
+/// T10. The upper bound of the window does not overflow at the end of time.
+#[tokio::test]
+async fn t10_the_window_does_not_overflow_at_the_last_second() {
+    let (_dir, path, store) = database().await;
+    let call = formal(&store, "call-last", i64::MAX).await;
+    let before = all_rows(&path).await;
+    assert!(
+        store
+            .recover_interrupted_dispatches(i64::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_nothing_written(&before, &all_rows(&path).await, &call.call_id);
+}
+
+/// T11. More calls than a page holds, with calls inside their lease among them, one
+/// on each side of the page boundary: the run reaches every other call and ends.
+#[tokio::test]
+async fn t11_a_page_of_calls_with_passed_over_calls_among_them_is_recovered_whole() {
+    const CALLS: i64 = 135;
+    const NOW: i64 = 10_000;
+    let (_dir, path, store) = database().await;
+    let (mut kept, mut ended) = (Vec::new(), Vec::new());
+    for index in 0..CALLS {
+        let call_id = format!("call-{index:03}");
+        let now = 10 + 10 * index;
+        let stage = BudgetStage::TaskExecution;
+        let inside = [0, 64, 127, 128, 134].contains(&index);
+        let lease = if inside { NOW + 100 } else { now + LEASE };
+        let call = dispatched_as(&store, &call_id, stage, Some(FORMAL_SCHEMA), lease, now).await;
+        if inside {
+            kept.push(call);
+        } else {
+            ended.push(call);
+        }
+    }
+    let before = all_rows(&path).await;
+
+    let recovered = store.recover_interrupted_dispatches(NOW).await.unwrap();
+
+    assert_eq!(recovered, ended.iter().map(key_of).collect::<Vec<_>>());
+    let after = all_rows(&path).await;
+    for call in &kept {
+        assert_eq!(row_of(&after, call), row_of(&before, call));
+    }
+    for call in &ended {
+        assert_recovered(&store, &path, call, NOW).await;
+    }
 }

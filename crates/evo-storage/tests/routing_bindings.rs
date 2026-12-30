@@ -953,3 +953,105 @@ async fn a_write_after_a_read_that_a_retirement_overtook_fails() {
         ServiceState::Active
     );
 }
+
+/// [`policy`] with `merge` routed to `merge` as well.
+fn policy_with_merge(service: &str, merge: &str) -> Value {
+    let mut policy = policy(NS, service);
+    policy["stages"]["merge"] = json!({"mode": "service", "service_id": merge});
+    policy
+}
+
+#[tokio::test]
+async fn a_policy_is_read_by_digest_with_all_its_services() {
+    let fixture = fixture().await;
+    let store = &fixture.store;
+    register(store, &admin(), "svc-b", 3).await.unwrap();
+    register(store, &admin(), "svc-a", 2).await.unwrap();
+    let first = bind(store, "k1", 0, &policy_with_merge("svc-b", "svc-a"))
+        .await
+        .unwrap();
+    bind(store, "k2", 1, &policy(NS, "svc-a")).await.unwrap();
+    retire(store, &admin(), "svc-a").await.unwrap();
+
+    let mut session = store.session().await.unwrap();
+    let read = session
+        .routing_policy_with_services(&admin(), &first.policy_digest)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.policy.digest().unwrap(), first.policy_digest);
+    assert_eq!(read.services.keys().collect::<Vec<_>>(), ["svc-a", "svc-b"]);
+    assert!(read.services["svc-a"].retired);
+    assert!(!read.services["svc-b"].retired);
+
+    // The environment component covers every referenced service.
+    let digests = read
+        .services
+        .iter()
+        .map(|(id, service)| (id.clone(), service.registration_digest.clone()))
+        .collect();
+    let expected = canonical_fingerprint(&json!({
+        "policy_digest": first.policy_digest,
+        "services": [
+            {"service_id": "svc-a",
+             "registration_digest": read.services["svc-a"].registration_digest},
+            {"service_id": "svc-b",
+             "registration_digest": read.services["svc-b"].registration_digest},
+        ],
+    }))
+    .unwrap();
+    assert_eq!(
+        evo_core::routing::component_sha256(&read.policy, &digests).unwrap(),
+        expected
+    );
+
+    for (ctx, digest) in [
+        (admin(), hash(b"unknown")),
+        (ctx("other", "admin-1", Role::Admin), first.policy_digest),
+    ] {
+        assert!(
+            session
+                .routing_policy_with_services(&ctx, &digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_policy_without_one_of_its_registrations_is_not_read() {
+    let fixture = fixture().await;
+    register(&fixture.store, &admin(), "svc-a", 2)
+        .await
+        .unwrap();
+    let policy = policy_with_merge("svc-a", "svc-none");
+    let digest = canonical_fingerprint(&policy).unwrap();
+    forge_policy(&fixture, &digest, &policy).await;
+    let mut session = fixture.store.session().await.unwrap();
+    let read = session
+        .routing_policy_with_services(&admin(), &digest)
+        .await;
+    assert!(matches!(read, Err(Error::Internal)), "{read:?}");
+}
+
+#[tokio::test]
+async fn the_price_version_follows_the_service_set_not_the_route() {
+    let fixture = fixture().await;
+    let store = &fixture.store;
+    for id in ["svc-a", "svc-b", "svc-c"] {
+        register(store, &admin(), id, 2).await.unwrap();
+    }
+    let first = bind(store, "k1", 0, &policy_with_merge("svc-a", "svc-b"))
+        .await
+        .unwrap();
+    let rerouted = bind(store, "k2", 1, &policy_with_merge("svc-b", "svc-a"))
+        .await
+        .unwrap();
+    assert_ne!(rerouted.policy_digest, first.policy_digest);
+    assert_eq!(rerouted.pricing_version, first.pricing_version);
+    let swapped = bind(store, "k3", 2, &policy_with_merge("svc-a", "svc-c"))
+        .await
+        .unwrap();
+    assert_ne!(swapped.pricing_version, first.pricing_version);
+}
