@@ -810,9 +810,11 @@ async fn management_view(
     operation: &str,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    // Role check runs before wiring lookup, body-size limit, and JSON parsing
-    // so Agent, Host, and Worker always receive 403 forbidden (plan2:AM-27,
-    // plan2:H1-02).
+    // Role check runs before wiring lookup, the 16 KiB view body-size limit,
+    // and JSON parsing so Agent, Host, and Worker receive 403 forbidden on
+    // payloads within the outer 64 KiB HTTP limit (plan2:AM-27, plan2:H1-02).
+    // The outer 64 KiB RequestBodyLimitLayer and body read run before role
+    // checking, matching every other route on this server.
     if !identity.role().can_read_views() {
         return Err(HttpError::new(StatusCode::FORBIDDEN, "forbidden"));
     }

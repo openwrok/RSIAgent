@@ -6,7 +6,7 @@ mod trusted_compiler_inputs;
 
 use evo_core::contract::{
     CompileParts, HostCapabilities, ImproverPatch, Profile, ResolvedBundleV3, SkillPatch,
-    SkillSnapshot, SystemSnapshot,
+    SkillSnapshot, SystemSnapshot, resolved_bundle_digest_v3,
 };
 use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
 use evo_core::optimization::{OptimizationTrace, TraceOutcome};
@@ -20,10 +20,13 @@ use evo_engine::release_store::{
     PersistentProfilePointer, PersistentRelease, PersistentReleaseState, ReleaseStore,
     TypedSourceRef,
 };
-use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
+use evo_storage::lifecycle::{
+    CleanupState, LifecycleStore, REVOKE_TOMBSTONE_SCHEMA, TypedObjectRef,
+};
 use evo_storage::{Store, sqlx};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sqlx::{Connection, Row};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -245,7 +248,10 @@ async fn run_view(
         .await
 }
 
-async fn snapshot_db(db_path: &Path) -> (i64, i64, String) {
+/// Full-database zero-write snapshot: captures `skill_fts` row count plus the
+/// row count and sorted `quote(...)`-encoded content digest of every
+/// non-internal table listed in `sqlite_master` (`plan2:H1-04`).
+async fn snapshot_db(db_path: &Path) -> (i64, Vec<(String, i64, String)>) {
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", db_path.display()))
         .await
         .unwrap();
@@ -253,18 +259,64 @@ async fn snapshot_db(db_path: &Path) -> (i64, i64, String) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let objects: Vec<String> = sqlx::query_scalar(
-        "SELECT namespace || '|' || kind || '|' || id || '|' || body FROM objects ORDER BY namespace, kind, id",
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master \
+         WHERE type = 'table' \
+           AND name NOT LIKE 'sqlite_%' \
+           AND name NOT LIKE 'skill_fts_%' \
+         ORDER BY name",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
+        let info = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA table_xinfo({quoted_table})"
+        )))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let cols: Vec<String> = info
+            .into_iter()
+            .filter(|row| row.get::<i64, _>(6) == 0)
+            .map(|row| {
+                let name: String = row.get(1);
+                format!("quote(\"{}\")", name.replace('"', "\"\""))
+            })
+            .collect();
+        let mut rows: Vec<String> = if cols.is_empty() {
+            Vec::new()
+        } else {
+            let expr = cols.join(" || '|' || ");
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT {expr} FROM {quoted_table}"
+            )))
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        rows.sort();
+        let count = rows.len() as i64;
+        let digest = hash(rows.join("\n").as_bytes());
+        out.push((table, count, digest));
+    }
     pool.close().await;
-    (fts_count, audit_count, hash(objects.join("\n").as_bytes()))
+    (fts_count, out)
+}
+
+async fn watch(db_path: &Path) -> sqlx::SqliteConnection {
+    sqlx::SqliteConnection::connect(&format!("sqlite://{}?mode=ro", db_path.display()))
+        .await
+        .unwrap()
+}
+
+async fn data_version(conn: &mut sqlx::SqliteConnection) -> i64 {
+    sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(conn)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -974,5 +1026,512 @@ async fn skills_views_return_conflict_on_unrelated_revocation_and_record_tamper(
                 path.display()
             );
         }
+    }
+}
+
+async fn read_object_json(db_path: &Path, kind: &str, id: &str) -> Value {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", db_path.display()))
+        .await
+        .unwrap();
+    let body: String = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace = ?1 AND kind = ?2 AND id = ?3",
+    )
+    .bind(NS)
+    .bind(kind)
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn write_object_json_raw(
+    db_path: &Path,
+    kind: &str,
+    id: &str,
+    body: &Value,
+    ignore_checks: bool,
+) {
+    let mut conn =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}?mode=rw", db_path.display()))
+            .await
+            .unwrap();
+    if ignore_checks {
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let affected =
+        sqlx::query("UPDATE objects SET body = ?1 WHERE namespace = ?2 AND kind = ?3 AND id = ?4")
+            .bind(serde_json::to_string(body).unwrap())
+            .bind(NS)
+            .bind(kind)
+            .bind(id)
+            .execute(&mut conn)
+            .await
+            .unwrap()
+            .rows_affected();
+    assert_eq!(affected, 1, "expected 1 updated row for ({kind}, {id})");
+    conn.close().await.unwrap();
+}
+
+async fn resign_pointer_witness(store: &Store, admin: &Context, id: &str, body: &Value) {
+    let typed: PersistentProfilePointer = serde_json::from_value(body.clone()).unwrap();
+    let mut s = store.session().await.unwrap();
+    write_admin_witness(&mut s, admin, "pointer", id, &typed).await;
+    s.commit().await.unwrap();
+}
+
+async fn resign_release_witness(store: &Store, admin: &Context, id: &str, body: &Value) {
+    let typed: PersistentRelease = serde_json::from_value(body.clone()).unwrap();
+    let mut s = store.session().await.unwrap();
+    write_admin_witness(&mut s, admin, "release", id, &typed).await;
+    s.commit().await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SkillCorruption {
+    // Pointer checks (re-signed so field checks are tested independently of witness)
+    PointerIdMismatch,
+    PointerProfileIdMismatch,
+    PointerSchemaVersionMismatch,
+    InactivePointerWithBundleDigest,
+    ActivePointerMissingBundleDigest,
+    // Release checks
+    ReleaseMissing,
+    ReleaseWitnessTamperedReportId,
+    ReleaseIdMismatch,
+    ReleaseSchemaVersionMismatch,
+    ReleaseProfileIdMismatch,
+    ReleaseBundleDigestMismatch,
+    // Candidate checks
+    CandidateMissing,
+    CandidateIdMismatch,
+    CandidateBundleDigestMismatch,
+    CandidateProfileIdMismatch,
+    CandidateNonBuiltinImproverStrategy,
+    // Watermark & source-closure checks
+    MissingRevokeWatermark,
+    SourceClosureRevokedOnlyNotCandidateClosure,
+    // Source run authority checks
+    SourceRunBodyTamperedDigestUnchanged,
+    SourceRunValidRebuiltDigestChanged,
+    SourceRunMissing,
+    SourceRunWrongSchemaVersion,
+    // Bundle identity & digest checks
+    BundleContentTamperedBreaksValidateIdentity,
+    BundleValidDigestDiffersFromPointer,
+}
+
+/// Table-driven verification of every `load_active_profile_skill` invariant:
+/// corrupts exactly ONE stored field/row at a time and asserts that both
+/// `view.skills.list` and `view.skills.search` fail closed with `409 Conflict`
+/// and leave the entire SQLite database and `PRAGMA data_version` unchanged.
+#[tokio::test]
+async fn load_active_profile_skill_corruption_table_returns_409_with_zero_writes() {
+    let cases = [
+        SkillCorruption::PointerIdMismatch,
+        SkillCorruption::PointerProfileIdMismatch,
+        SkillCorruption::PointerSchemaVersionMismatch,
+        SkillCorruption::InactivePointerWithBundleDigest,
+        SkillCorruption::ActivePointerMissingBundleDigest,
+        SkillCorruption::ReleaseMissing,
+        SkillCorruption::ReleaseWitnessTamperedReportId,
+        SkillCorruption::ReleaseIdMismatch,
+        SkillCorruption::ReleaseSchemaVersionMismatch,
+        SkillCorruption::ReleaseProfileIdMismatch,
+        SkillCorruption::ReleaseBundleDigestMismatch,
+        SkillCorruption::CandidateMissing,
+        SkillCorruption::CandidateIdMismatch,
+        SkillCorruption::CandidateBundleDigestMismatch,
+        SkillCorruption::CandidateProfileIdMismatch,
+        SkillCorruption::CandidateNonBuiltinImproverStrategy,
+        SkillCorruption::MissingRevokeWatermark,
+        SkillCorruption::SourceClosureRevokedOnlyNotCandidateClosure,
+        SkillCorruption::SourceRunBodyTamperedDigestUnchanged,
+        SkillCorruption::SourceRunValidRebuiltDigestChanged,
+        SkillCorruption::SourceRunMissing,
+        SkillCorruption::SourceRunWrongSchemaVersion,
+        SkillCorruption::BundleContentTamperedBreaksValidateIdentity,
+        SkillCorruption::BundleValidDigestDiffersFromPointer,
+    ];
+
+    for (idx, case) in cases.into_iter().enumerate() {
+        let profile_id = format!("corrupt-prof-{idx:02}");
+        let fx = setup_active_skill(
+            &profile_id,
+            SkillSnapshot {
+                content: "alpha beta verified skill rule".into(),
+                applicability: "always apply".into(),
+                counterexample: "never in dry run".into(),
+                required_capabilities: vec![],
+                dependencies: vec![],
+            },
+        )
+        .await;
+
+        // Sanity check: healthy fixture serves both views before the single corruption.
+        let healthy = run_view(
+            &fx.dispatcher,
+            "view.skills.list",
+            json!({"profile_id": profile_id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(healthy["items"].as_array().unwrap().len(), 1, "{case:?}");
+
+        match case {
+            SkillCorruption::PointerIdMismatch => {
+                let mut ptr = read_object_json(&fx.db_path, "pointer", &fx.pointer_id).await;
+                ptr["id"] = json!("profile-pointer-other");
+                write_object_json_raw(&fx.db_path, "pointer", &fx.pointer_id, &ptr, true).await;
+                resign_pointer_witness(&fx.store, &fx.admin, &fx.pointer_id, &ptr).await;
+            }
+            SkillCorruption::PointerProfileIdMismatch => {
+                let mut ptr = read_object_json(&fx.db_path, "pointer", &fx.pointer_id).await;
+                ptr["profile_id"] = json!("other-profile");
+                write_object_json_raw(&fx.db_path, "pointer", &fx.pointer_id, &ptr, false).await;
+                resign_pointer_witness(&fx.store, &fx.admin, &fx.pointer_id, &ptr).await;
+            }
+            SkillCorruption::PointerSchemaVersionMismatch => {
+                let mut ptr = read_object_json(&fx.db_path, "pointer", &fx.pointer_id).await;
+                ptr["schema_version"] = json!("wrong.profile_pointer.schema");
+                write_object_json_raw(&fx.db_path, "pointer", &fx.pointer_id, &ptr, false).await;
+                resign_pointer_witness(&fx.store, &fx.admin, &fx.pointer_id, &ptr).await;
+            }
+            SkillCorruption::InactivePointerWithBundleDigest => {
+                let mut ptr = read_object_json(&fx.db_path, "pointer", &fx.pointer_id).await;
+                ptr["active_release_id"] = Value::Null;
+                assert!(ptr["active_bundle_digest"].is_string());
+                write_object_json_raw(&fx.db_path, "pointer", &fx.pointer_id, &ptr, false).await;
+                resign_pointer_witness(&fx.store, &fx.admin, &fx.pointer_id, &ptr).await;
+            }
+            SkillCorruption::ActivePointerMissingBundleDigest => {
+                let mut ptr = read_object_json(&fx.db_path, "pointer", &fx.pointer_id).await;
+                assert!(ptr["active_release_id"].is_string());
+                ptr["active_bundle_digest"] = Value::Null;
+                write_object_json_raw(&fx.db_path, "pointer", &fx.pointer_id, &ptr, false).await;
+                resign_pointer_witness(&fx.store, &fx.admin, &fx.pointer_id, &ptr).await;
+            }
+            SkillCorruption::ReleaseMissing => {
+                let pool = sqlx::SqlitePool::connect(&format!(
+                    "sqlite://{}?mode=rw",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                sqlx::query(
+                    "DELETE FROM objects WHERE namespace = ?1 AND kind = 'release' AND id = ?2",
+                )
+                .bind(NS)
+                .bind(&fx.release_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
+            SkillCorruption::ReleaseWitnessTamperedReportId => {
+                // Alter only `report_id` (not checked by release field comparisons)
+                // without re-signing the Admin content witness: caught solely by
+                // `require_admin_content_witness(tx, "release", ...)`.
+                let mut rel = read_object_json(&fx.db_path, "release", &fx.release_id).await;
+                rel["report_id"] = json!("rep-tampered-without-witness");
+                write_object_json_raw(&fx.db_path, "release", &fx.release_id, &rel, false).await;
+            }
+            SkillCorruption::ReleaseIdMismatch => {
+                let mut rel = read_object_json(&fx.db_path, "release", &fx.release_id).await;
+                rel["id"] = json!("rel-other-id");
+                write_object_json_raw(&fx.db_path, "release", &fx.release_id, &rel, true).await;
+                resign_release_witness(&fx.store, &fx.admin, &fx.release_id, &rel).await;
+            }
+            SkillCorruption::ReleaseSchemaVersionMismatch => {
+                let mut rel = read_object_json(&fx.db_path, "release", &fx.release_id).await;
+                rel["schema_version"] = json!("wrong.persistent_release.schema");
+                write_object_json_raw(&fx.db_path, "release", &fx.release_id, &rel, false).await;
+                resign_release_witness(&fx.store, &fx.admin, &fx.release_id, &rel).await;
+            }
+            SkillCorruption::ReleaseProfileIdMismatch => {
+                let mut rel = read_object_json(&fx.db_path, "release", &fx.release_id).await;
+                rel["profile_id"] = json!("other-profile");
+                write_object_json_raw(&fx.db_path, "release", &fx.release_id, &rel, false).await;
+                resign_release_witness(&fx.store, &fx.admin, &fx.release_id, &rel).await;
+            }
+            SkillCorruption::ReleaseBundleDigestMismatch => {
+                let mut rel = read_object_json(&fx.db_path, "release", &fx.release_id).await;
+                rel["bundle_digest"] = json!(d("mismatched-release-bundle-digest"));
+                write_object_json_raw(&fx.db_path, "release", &fx.release_id, &rel, false).await;
+                resign_release_witness(&fx.store, &fx.admin, &fx.release_id, &rel).await;
+            }
+            SkillCorruption::CandidateMissing => {
+                let pool = sqlx::SqlitePool::connect(&format!(
+                    "sqlite://{}?mode=rw",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                sqlx::query(
+                    "DELETE FROM objects WHERE namespace = ?1 AND kind = 'artifact' AND id = ?2",
+                )
+                .bind(NS)
+                .bind(&fx.candidate_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
+            SkillCorruption::CandidateIdMismatch => {
+                let mut cand = read_object_json(&fx.db_path, "artifact", &fx.candidate_id).await;
+                cand["id"] = json!("cand-other-id");
+                write_object_json_raw(&fx.db_path, "artifact", &fx.candidate_id, &cand, true).await;
+            }
+            SkillCorruption::CandidateBundleDigestMismatch => {
+                // Replace both `candidate.bundle` and `candidate.bundle_digest`
+                // with a valid second bundle for the same profile so
+                // `candidate.current()` / `validate_content()` succeeds, and
+                // only the active-pointer bundle_digest comparison catches it.
+                let second_bundle = build_bundle(
+                    &profile_id,
+                    SkillSnapshot {
+                        content: "second valid skill bundle".into(),
+                        applicability: "always apply".into(),
+                        counterexample: "never in dry run".into(),
+                        required_capabilities: vec![],
+                        dependencies: vec![],
+                    },
+                );
+                let mut cand = read_object_json(&fx.db_path, "artifact", &fx.candidate_id).await;
+                assert_ne!(
+                    cand["bundle_digest"].as_str().unwrap(),
+                    second_bundle.digest
+                );
+                cand["bundle_digest"] = json!(second_bundle.digest);
+                cand["parent_digest"] = json!(second_bundle.parent_digest);
+                cand["bundle"] = serde_json::to_value(&second_bundle).unwrap();
+                write_object_json_raw(&fx.db_path, "artifact", &fx.candidate_id, &cand, false)
+                    .await;
+            }
+            SkillCorruption::CandidateProfileIdMismatch => {
+                // Build a valid bundle for `"other-profile"` and align
+                // candidate/release/pointer bundle digests (with valid Admin
+                // witnesses) so `candidate.current()` and bundle_digest checks
+                // both pass and only `current.profile_id != profile_id` rejects it.
+                let other_bundle = build_bundle(
+                    "other-profile",
+                    SkillSnapshot {
+                        content: "alpha beta verified skill rule".into(),
+                        applicability: "always apply".into(),
+                        counterexample: "never in dry run".into(),
+                        required_capabilities: vec![],
+                        dependencies: vec![],
+                    },
+                );
+                let mut cand = read_object_json(&fx.db_path, "artifact", &fx.candidate_id).await;
+                cand["profile_id"] = json!("other-profile");
+                cand["bundle_digest"] = json!(other_bundle.digest);
+                cand["parent_digest"] = json!(other_bundle.parent_digest);
+                cand["bundle"] = serde_json::to_value(&other_bundle).unwrap();
+                write_object_json_raw(&fx.db_path, "artifact", &fx.candidate_id, &cand, false)
+                    .await;
+
+                let mut rel = read_object_json(&fx.db_path, "release", &fx.release_id).await;
+                rel["bundle_digest"] = json!(other_bundle.digest);
+                write_object_json_raw(&fx.db_path, "release", &fx.release_id, &rel, false).await;
+                resign_release_witness(&fx.store, &fx.admin, &fx.release_id, &rel).await;
+
+                let mut ptr = read_object_json(&fx.db_path, "pointer", &fx.pointer_id).await;
+                ptr["active_bundle_digest"] = json!(other_bundle.digest);
+                write_object_json_raw(&fx.db_path, "pointer", &fx.pointer_id, &ptr, false).await;
+                resign_pointer_witness(&fx.store, &fx.admin, &fx.pointer_id, &ptr).await;
+            }
+            SkillCorruption::CandidateNonBuiltinImproverStrategy => {
+                // Mutate `bundle.improver` to a valid non-builtin strategy and
+                // recompute `bundle.digest` + update pointer/release/candidate
+                // digests & Admin witnesses so `validate_identity()` would pass
+                // and only `require_builtin_parent_strategy` rejects it.
+                let mut cand = read_object_json(&fx.db_path, "artifact", &fx.candidate_id).await;
+                let mut bundle: ResolvedBundleV3 =
+                    serde_json::from_value(cand["bundle"].clone()).unwrap();
+                bundle.improver.instruction = "Non-builtin custom improver strategy.".into();
+                let new_digest = resolved_bundle_digest_v3(&bundle).unwrap();
+                bundle.digest = new_digest.clone();
+                cand["bundle"] = serde_json::to_value(&bundle).unwrap();
+                cand["bundle_digest"] = json!(new_digest);
+                write_object_json_raw(&fx.db_path, "artifact", &fx.candidate_id, &cand, false)
+                    .await;
+
+                let mut rel = read_object_json(&fx.db_path, "release", &fx.release_id).await;
+                rel["bundle_digest"] = json!(new_digest);
+                write_object_json_raw(&fx.db_path, "release", &fx.release_id, &rel, false).await;
+                resign_release_witness(&fx.store, &fx.admin, &fx.release_id, &rel).await;
+
+                let mut ptr = read_object_json(&fx.db_path, "pointer", &fx.pointer_id).await;
+                ptr["active_bundle_digest"] = json!(new_digest);
+                write_object_json_raw(&fx.db_path, "pointer", &fx.pointer_id, &ptr, false).await;
+                resign_pointer_witness(&fx.store, &fx.admin, &fx.pointer_id, &ptr).await;
+            }
+            SkillCorruption::MissingRevokeWatermark => {
+                let pool = sqlx::SqlitePool::connect(&format!(
+                    "sqlite://{}?mode=rw",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                sqlx::query("DELETE FROM revoke_watermark WHERE namespace = ?1")
+                    .bind(NS)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                pool.close().await;
+            }
+            SkillCorruption::SourceClosureRevokedOnlyNotCandidateClosure => {
+                // Drop candidate's dependency edges so candidate-closure upstream
+                // scan sees nothing, leave watermark equal to candidate's watermark
+                // and leave the `run` object intact, and plant a valid run tombstone
+                // for `source_run_id`: only the source-roots closure check catches it.
+                let pool = sqlx::SqlitePool::connect(&format!(
+                    "sqlite://{}?mode=rw",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                sqlx::query(
+                    "DELETE FROM dependencies WHERE namespace = ?1 AND (src_id = ?2 OR dst_id = ?2)",
+                )
+                .bind(NS)
+                .bind(&fx.candidate_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                let tombstone = json!({
+                    "id": fx.source_run_id,
+                    "schema_version": REVOKE_TOMBSTONE_SCHEMA,
+                    "source_kind": "run",
+                    "reason": "source-only closure test",
+                    "watermark_seq": 1,
+                    "watermark_digest": d("wm"),
+                    "created_at": 1_700_000_050,
+                });
+                sqlx::query(
+                    "INSERT INTO objects (namespace, kind, id, owner, body) \
+                     VALUES (?1, 'tombstone', ?2, 'admin-1', ?3)",
+                )
+                .bind(NS)
+                .bind(&fx.source_run_id)
+                .bind(tombstone.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
+            SkillCorruption::SourceRunBodyTamperedDigestUnchanged => {
+                // Tamper `record.body` bytes while keeping `trace.source_digest`
+                // identical to `source.content_digest`: caught solely by
+                // `StoredTraceAuthority::validate()`.
+                let mut run = read_object_json(&fx.db_path, "run", &fx.source_run_id).await;
+                let body = run["record"]["body"].as_array_mut().unwrap();
+                let first = body[0].as_u64().unwrap();
+                body[0] = json!((first + 1) % 128);
+                write_object_json_raw(&fx.db_path, "run", &fx.source_run_id, &run, false).await;
+            }
+            SkillCorruption::SourceRunValidRebuiltDigestChanged => {
+                // Replace stored source run with a DIFFERENT valid `StoredTraceAuthority`
+                // (so `authority.validate()` passes), whose `trace.source_digest`
+                // differs from `candidate.sources[0].content_digest`: caught solely
+                // by the `authority.trace.source_digest != source.content_digest` check.
+                let replacement = authority(
+                    &fx.source_run_id,
+                    "different valid trusted source trace body",
+                );
+                replacement.validate().unwrap();
+                let val = serde_json::to_value(&replacement).unwrap();
+                write_object_json_raw(&fx.db_path, "run", &fx.source_run_id, &val, false).await;
+            }
+            SkillCorruption::SourceRunMissing => {
+                let pool = sqlx::SqlitePool::connect(&format!(
+                    "sqlite://{}?mode=rw",
+                    fx.db_path.display()
+                ))
+                .await
+                .unwrap();
+                sqlx::query(
+                    "DELETE FROM objects WHERE namespace = ?1 AND kind = 'run' AND id = ?2",
+                )
+                .bind(NS)
+                .bind(&fx.source_run_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                pool.close().await;
+            }
+            SkillCorruption::SourceRunWrongSchemaVersion => {
+                let mut run = read_object_json(&fx.db_path, "run", &fx.source_run_id).await;
+                run["schema_version"] = json!("wrong.optimization_source.schema");
+                write_object_json_raw(&fx.db_path, "run", &fx.source_run_id, &run, false).await;
+            }
+            SkillCorruption::BundleContentTamperedBreaksValidateIdentity => {
+                let mut cand = read_object_json(&fx.db_path, "artifact", &fx.candidate_id).await;
+                cand["bundle"]["skill"]["content"] = json!("tampered skill content");
+                write_object_json_raw(&fx.db_path, "artifact", &fx.candidate_id, &cand, false)
+                    .await;
+            }
+            SkillCorruption::BundleValidDigestDiffersFromPointer => {
+                // Replace `candidate.bundle` with a valid second bundle whose own
+                // `bundle.digest` passes `validate_identity()`, while leaving
+                // `candidate.bundle_digest`, release, and pointer on the original
+                // digest: caught solely by `current.bundle.digest != expected_bundle_digest`.
+                let second_bundle = build_bundle(
+                    &profile_id,
+                    SkillSnapshot {
+                        content: "second valid skill bundle".into(),
+                        applicability: "always apply".into(),
+                        counterexample: "never in dry run".into(),
+                        required_capabilities: vec![],
+                        dependencies: vec![],
+                    },
+                );
+                let mut cand = read_object_json(&fx.db_path, "artifact", &fx.candidate_id).await;
+                assert_ne!(
+                    cand["bundle_digest"].as_str().unwrap(),
+                    second_bundle.digest
+                );
+                cand["bundle"] = serde_json::to_value(&second_bundle).unwrap();
+                write_object_json_raw(&fx.db_path, "artifact", &fx.candidate_id, &cand, false)
+                    .await;
+            }
+        }
+
+        let before = snapshot_db(&fx.db_path).await;
+        assert_eq!(before.0, 0, "{case:?}: skill_fts must remain empty");
+        let mut watcher = watch(&fx.db_path).await;
+        let dv_before = data_version(&mut watcher).await;
+
+        for (op, req) in [
+            ("view.skills.list", json!({"profile_id": profile_id})),
+            (
+                "view.skills.search",
+                json!({"profile_id": profile_id, "query": "alpha"}),
+            ),
+        ] {
+            let err = run_view(&fx.dispatcher, op, req).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Conflict(_)),
+                "{case:?} on {op} must return 409 Conflict, got {err:?}"
+            );
+        }
+
+        assert_eq!(
+            data_version(&mut watcher).await,
+            dv_before,
+            "{case:?}: PRAGMA data_version must not advance"
+        );
+        assert_eq!(
+            snapshot_db(&fx.db_path).await,
+            before,
+            "{case:?}: full-database snapshot must remain unchanged"
+        );
+        watcher.close().await.unwrap();
+        fx.store.close().await;
     }
 }
