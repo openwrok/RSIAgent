@@ -4350,6 +4350,82 @@ fn validate_commit_execution_fields(
     Ok(())
 }
 
+/// Derives the deterministic formal grader receipt ID from `(ticket_id, target_id)`
+/// (`plan2:D-107`, `plan2:D-113`).
+pub fn formal_grader_receipt_id(ticket_id: &str, target_id: &str) -> Result<String> {
+    identifier(ticket_id)?;
+    identifier(target_id)?;
+    Ok(format!(
+        "formal-grader-{}",
+        &fingerprint(&(ticket_id, target_id))?[..32]
+    ))
+}
+
+/// Derives the deterministic formal grade capture ID from `(ticket_id, target_id)`
+/// (`plan2:D-107`, `plan2:D-113`).
+pub fn formal_grade_capture_id(ticket_id: &str, target_id: &str) -> Result<String> {
+    identifier(ticket_id)?;
+    identifier(target_id)?;
+    Ok(format!(
+        "formal-grade-{}",
+        &fingerprint(&(ticket_id, target_id))?[..32]
+    ))
+}
+
+/// Wire response payload for formal-socket `operation: "prepare_grade"`
+/// (`plan2:D-107`, `plan2:D-113`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareGradeResponse {
+    pub candidate_execution_receipt_id: String,
+    pub baseline_execution_receipt_id: String,
+    pub candidate_output_digest: String,
+    pub baseline_output_digest: String,
+    pub grader_digest: String,
+}
+
+impl PrepareGradeResponse {
+    pub fn validate_shape(&self) -> Result<()> {
+        identifier(&self.candidate_execution_receipt_id)?;
+        identifier(&self.baseline_execution_receipt_id)?;
+        digest(&self.candidate_output_digest)?;
+        digest(&self.baseline_output_digest)?;
+        digest(&self.grader_digest)?;
+        Ok(())
+    }
+}
+
+/// Wire response payload for formal-socket `operation: "commit_grade"`
+/// (`plan2:D-107`, `plan2:D-113`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitGradeResponse {
+    pub grader_receipt_id: String,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub grade_capture_id: Option<String>,
+    pub ticket_lifecycle: crate::streaming_evaluator::TicketLifecycle,
+}
+
+impl CommitGradeResponse {
+    pub fn validate_shape(&self) -> Result<()> {
+        validate_prefixed_hex32(&self.grader_receipt_id, "formal-grader-")?;
+        if let Some(capture_id) = &self.grade_capture_id {
+            validate_prefixed_hex32(capture_id, "formal-grade-")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CommitGradeInput {
+    pub ticket_id: String,
+    pub target_id: String,
+    pub candidate_execution_receipt_id: String,
+    pub baseline_execution_receipt_id: String,
+    pub client_code_digest: String,
+    pub client_workspace: String,
+}
+
 /// Fixed operator operations. The peer cannot submit a Role, UID, Context or
 /// an arbitrary closure to execute inside the private credential scope.
 #[derive(Debug, Clone, Serialize)]
@@ -5453,6 +5529,36 @@ impl PrincipalAuthorityService {
                             client_code_digest,
                             client_workspace,
                             outcome,
+                        },
+                    )
+                })
+                .await
+            }
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id,
+                target_id,
+            } => {
+                crate::boxed(|| self.execute_prepare_grade(store, ctx, ticket_id, target_id)).await
+            }
+            FormalOperatorCommand::CommitGrade {
+                ticket_id,
+                target_id,
+                candidate_execution_receipt_id,
+                baseline_execution_receipt_id,
+                client_code_digest,
+                client_workspace,
+            } => {
+                crate::boxed(|| {
+                    self.execute_commit_grade(
+                        store,
+                        ctx,
+                        CommitGradeInput {
+                            ticket_id,
+                            target_id,
+                            candidate_execution_receipt_id,
+                            baseline_execution_receipt_id,
+                            client_code_digest,
+                            client_workspace,
                         },
                     )
                 })
@@ -8436,6 +8542,611 @@ impl PrincipalAuthorityService {
         persist_formal_capture(&mut s, ctx, &candidate.id, capture).await?;
         s.commit().await
     }
+    async fn execute_prepare_grade(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        ticket_id: String,
+        target_id: String,
+    ) -> OperatorOutcome {
+        crate::boxed(|| async move {
+            let Some(serving_host) = self.host.serving() else {
+                return OperatorOutcome::Error(Error::Forbidden);
+            };
+            if let Err(err) = ctx.require(&[Role::Evaluator]) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = serving_host.validate(ctx) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = identifier(&ticket_id).and_then(|()| identifier(&target_id)) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = crate::optimization::refuse_job_group(&ticket_id) {
+                return OperatorOutcome::Error(err);
+            }
+
+            let mut s = match store.session().await {
+                Ok(s) => s,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let set = match principal_set(&mut s, ctx, &self.host).await {
+                Ok(set) => set,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if let Err(err) = set.validate_serving_host(serving_host) {
+                return OperatorOutcome::Error(err);
+            }
+            if ctx.actor() != set.grader.actor {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            if let Err(err) = verify_v3_grader_operator_peer(
+                ctx,
+                &self.host,
+                serving_host,
+                &set,
+                &self.observed,
+                "prepare_grade",
+            ) {
+                return OperatorOutcome::Error(err);
+            }
+
+            // Registration Check 1: window host must match latest registration (plan2:UV-38).
+            if let Err(outcome) = check_latest_registration_for_new_fact(
+                &mut s,
+                ctx,
+                &self.host.id,
+                &self.host.snapshot.profile_id,
+                None,
+            )
+            .await
+            {
+                return outcome;
+            }
+
+            let ticket: crate::streaming_evaluator::ReadEvaluationTicket =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &ticket_id,
+                )
+                .await
+                {
+                    Ok(ticket) => ticket,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            if ticket.id != ticket_id
+                || ticket.evaluator_actor != ctx.actor()
+                || ctx.actor() == ticket.proposer_actor
+                || ctx.actor() == ticket.approver_actor
+            {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            let control: crate::streaming_evaluator::ReadRegisteredEvaluationControl =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    "registered_evaluation_control_v41",
+                    &ticket.registration_id,
+                )
+                .await
+                {
+                    Ok(control) => control,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let control_digest = match control.digest() {
+                Ok(digest) => digest,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if control.id != ticket.registration_id || control_digest != ticket.registration_digest
+            {
+                return OperatorOutcome::Error(Error::Conflict(
+                    "registered control digest differs from frozen ticket".into(),
+                ));
+            }
+
+            // Registration Check 2: candidate pinned profile must match latest registration.
+            if let Err(outcome) = self
+                .check_ticket_pinned_registration_in_session(&mut s, ctx, &ticket)
+                .await
+            {
+                return outcome;
+            }
+
+            let Some(target) = ticket.targets.iter().find(|t| t.target_id == target_id) else {
+                return OperatorOutcome::Error(Error::NotFound);
+            };
+            let pair_ids =
+                match resolve_target_execution_receipt_ids(&mut s, ctx, &ticket, target).await {
+                    Ok(Some(ids)) => ids,
+                    Ok(None) => {
+                        return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                            ticket_lifecycle_conflict_state(ticket.lifecycle),
+                        ));
+                    }
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let (candidate_receipt, baseline_receipt) =
+                match load_execution_receipt_pair(&mut s, ctx, &pair_ids.0, &pair_ids.1).await {
+                    Ok(pair) => pair,
+                    Err(Error::NotFound) => {
+                        return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                            ticket_lifecycle_conflict_state(ticket.lifecycle),
+                        ));
+                    }
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            if let Err(err) = verify_execution_receipt_pair_for_target(
+                &ticket,
+                &target_id,
+                &candidate_receipt,
+                &baseline_receipt,
+            ) {
+                return OperatorOutcome::Error(err);
+            }
+            drop(s);
+
+            let response = PrepareGradeResponse {
+                candidate_execution_receipt_id: candidate_receipt.receipt_id,
+                baseline_execution_receipt_id: baseline_receipt.receipt_id,
+                candidate_output_digest: candidate_receipt.output_digest,
+                baseline_output_digest: baseline_receipt.output_digest,
+                grader_digest: control.grader_digest.clone(),
+            };
+            if let Err(err) = response.validate_shape() {
+                return OperatorOutcome::Error(err);
+            }
+            match serde_json::to_value(response) {
+                Ok(value) => OperatorOutcome::Complete(value),
+                Err(_) => OperatorOutcome::Error(Error::Internal),
+            }
+        })
+        .await
+    }
+    async fn execute_commit_grade(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        input: CommitGradeInput,
+    ) -> OperatorOutcome {
+        let now = match evo_core::now() {
+            Ok(now) => now,
+            Err(err) => return OperatorOutcome::Error(err),
+        };
+        self.execute_commit_grade_at(store, ctx, input, now).await
+    }
+    async fn execute_commit_grade_at(
+        &self,
+        store: &Store,
+        ctx: &Context,
+        input: CommitGradeInput,
+        now: i64,
+    ) -> OperatorOutcome {
+        crate::boxed(|| async move {
+            let Some(serving_host) = self.host.serving() else {
+                return OperatorOutcome::Error(Error::Forbidden);
+            };
+            if let Err(err) = ctx.require(&[Role::Evaluator]) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = serving_host.validate(ctx) {
+                return OperatorOutcome::Error(err);
+            }
+            if let Err(err) = identifier(&input.ticket_id)
+                .and_then(|()| identifier(&input.target_id))
+                .and_then(|()| identifier(&input.candidate_execution_receipt_id))
+                .and_then(|()| identifier(&input.baseline_execution_receipt_id))
+                .and_then(|()| digest(&input.client_code_digest))
+            {
+                return OperatorOutcome::Error(err);
+            }
+            let self_report = ClientSelfReport {
+                code_digest: input.client_code_digest.clone(),
+                workspace: input.client_workspace.clone(),
+            };
+            if let Err(refusal) =
+                check_client_self_report_for_host(&self.host, Role::Evaluator, &self_report)
+            {
+                return OperatorOutcome::Coded(refusal);
+            }
+            if let Err(err) = crate::optimization::refuse_job_group(&input.ticket_id) {
+                return OperatorOutcome::Error(err);
+            }
+
+            let mut s = match store.session().await {
+                Ok(s) => s,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let set = match principal_set(&mut s, ctx, &self.host).await {
+                Ok(set) => set,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if let Err(err) = set.validate_serving_host(serving_host) {
+                return OperatorOutcome::Error(err);
+            }
+            if ctx.actor() != set.grader.actor {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            let (_peer_uid, peer_pid) = match verify_v3_grader_operator_peer(
+                ctx,
+                &self.host,
+                serving_host,
+                &set,
+                &self.observed,
+                "commit_grade",
+            ) {
+                Ok(peer) => peer,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+
+            // Registration Check 1: window host must match latest registration (plan2:UV-38).
+            if let Err(outcome) = check_latest_registration_for_new_fact(
+                &mut s,
+                ctx,
+                &self.host.id,
+                &self.host.snapshot.profile_id,
+                None,
+            )
+            .await
+            {
+                return outcome;
+            }
+
+            let ticket: crate::streaming_evaluator::ReadEvaluationTicket =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &input.ticket_id,
+                )
+                .await
+                {
+                    Ok(ticket) => ticket,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            if ticket.id != input.ticket_id
+                || ticket.evaluator_actor != ctx.actor()
+                || ctx.actor() == ticket.proposer_actor
+                || ctx.actor() == ticket.approver_actor
+            {
+                return OperatorOutcome::Error(Error::Forbidden);
+            }
+            let control: crate::streaming_evaluator::ReadRegisteredEvaluationControl =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    "registered_evaluation_control_v41",
+                    &ticket.registration_id,
+                )
+                .await
+                {
+                    Ok(control) => control,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let control_digest = match control.digest() {
+                Ok(digest) => digest,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if control.id != ticket.registration_id || control_digest != ticket.registration_digest
+            {
+                return OperatorOutcome::Error(Error::Conflict(
+                    "registered control digest differs from frozen ticket".into(),
+                ));
+            }
+
+            // Registration Check 2: candidate pinned profile must match latest registration.
+            if let Err(outcome) = self
+                .check_ticket_pinned_registration_in_session(&mut s, ctx, &ticket)
+                .await
+            {
+                return outcome;
+            }
+
+            let Some(target) = ticket
+                .targets
+                .iter()
+                .find(|t| t.target_id == input.target_id)
+            else {
+                return OperatorOutcome::Error(Error::NotFound);
+            };
+            let grader_receipt_id =
+                match formal_grader_receipt_id(&input.ticket_id, &input.target_id) {
+                    Ok(id) => id,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let expected_grade_capture_id =
+                match formal_grade_capture_id(&input.ticket_id, &input.target_id) {
+                    Ok(id) => id,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+
+            let existing_receipt: Option<crate::streaming_evaluator::IndependentGraderReceiptV2> =
+                match crate::streaming_evaluator::need_record(
+                    &mut s,
+                    ctx,
+                    "independent_grader_receipt_v2",
+                    &grader_receipt_id,
+                )
+                .await
+                {
+                    Ok(receipt) => Some(receipt),
+                    Err(Error::NotFound) => None,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+
+            if let Some(existing) = existing_receipt {
+                if existing.ticket_id != ticket.id || existing.target_id != input.target_id {
+                    return OperatorOutcome::Error(Error::Conflict(
+                        "stored grader receipt disagrees with ticket/target".into(),
+                    ));
+                }
+                if control.evidence_scope
+                    == crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
+                {
+                    let (cand_rcpt, base_rcpt) = match load_execution_receipt_pair(
+                        &mut s,
+                        ctx,
+                        &existing.candidate_execution_receipt_id,
+                        &existing.baseline_execution_receipt_id,
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(err) => return OperatorOutcome::Error(err),
+                    };
+                    if let Err(outcome) = verify_grader_pid_independent_of_target_captures(
+                        &mut s,
+                        ctx,
+                        &control.billing_scope,
+                        &cand_rcpt,
+                        &base_rcpt,
+                        peer_pid,
+                    )
+                    .await
+                    {
+                        return outcome;
+                    }
+                }
+                if existing.candidate_execution_receipt_id != input.candidate_execution_receipt_id
+                    || existing.baseline_execution_receipt_id != input.baseline_execution_receipt_id
+                {
+                    return OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+                        FormalRefusalCode::FormalIdempotencyConflict,
+                    ));
+                }
+                let grade_capture_id = match s
+                    .get::<IndependentGradeCapture>(ctx, "artifact", &expected_grade_capture_id)
+                    .await
+                {
+                    Ok(Some(cap)) => {
+                        if cap.ticket_id != ticket.id || cap.target_id != input.target_id {
+                            return OperatorOutcome::Error(Error::Conflict(
+                                "stored grade capture disagrees with ticket/target".into(),
+                            ));
+                        }
+                        Some(cap.id)
+                    }
+                    Ok(None) => None,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+                drop(s);
+                return complete_commit_grade_response(CommitGradeResponse {
+                    grader_receipt_id: existing.receipt_id,
+                    grade_capture_id,
+                    ticket_lifecycle: ticket.lifecycle,
+                });
+            }
+
+            let was_stopping = is_ticket_stopping_lifecycle(ticket.lifecycle);
+            if !was_stopping {
+                match &target.state {
+                    crate::streaming_evaluator::TargetState::Running {
+                        candidate: Some(c_slot),
+                        baseline: Some(b_slot),
+                    } if c_slot.receipt_id.is_some() && b_slot.receipt_id.is_some() => {
+                        if c_slot.receipt_id.as_deref()
+                            != Some(input.candidate_execution_receipt_id.as_str())
+                            || b_slot.receipt_id.as_deref()
+                                != Some(input.baseline_execution_receipt_id.as_str())
+                        {
+                            return OperatorOutcome::Error(Error::Conflict(
+                                "execution receipt ids do not match recorded target slots".into(),
+                            ));
+                        }
+                    }
+                    crate::streaming_evaluator::TargetState::Completed { .. } => {
+                        return OperatorOutcome::Error(Error::Conflict(
+                            "completed target score is immutable".into(),
+                        ));
+                    }
+                    _ => {
+                        return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                            ticket_lifecycle_conflict_state(ticket.lifecycle),
+                        ));
+                    }
+                }
+            }
+
+            let (candidate_receipt, baseline_receipt) = match load_execution_receipt_pair(
+                &mut s,
+                ctx,
+                &input.candidate_execution_receipt_id,
+                &input.baseline_execution_receipt_id,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(Error::NotFound) => {
+                    return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                        ticket_lifecycle_conflict_state(ticket.lifecycle),
+                    ));
+                }
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if let Err(err) = verify_execution_receipt_pair_for_target(
+                &ticket,
+                &input.target_id,
+                &candidate_receipt,
+                &baseline_receipt,
+            ) {
+                return OperatorOutcome::Error(err);
+            }
+
+            if control.evidence_scope
+                == crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
+                && let Err(outcome) = verify_grader_pid_independent_of_target_captures(
+                    &mut s,
+                    ctx,
+                    &control.billing_scope,
+                    &candidate_receipt,
+                    &baseline_receipt,
+                    peer_pid,
+                )
+                .await
+            {
+                return outcome;
+            }
+            drop(s);
+
+            let receipt = match crate::boxed(|| {
+                crate::streaming_evaluator::IndependentEvaluationControl::record_grader_receipt(
+                    ctx,
+                    store,
+                    crate::streaming_evaluator::GraderReceiptRequest {
+                        receipt_id: grader_receipt_id.clone(),
+                        ticket_id: ticket.id.clone(),
+                        target_id: input.target_id.clone(),
+                        candidate_execution_receipt_id: input.candidate_execution_receipt_id,
+                        baseline_execution_receipt_id: input.baseline_execution_receipt_id,
+                        issued_at_unix_seconds: now,
+                    },
+                )
+            })
+            .await
+            {
+                Ok(receipt) => receipt,
+                Err(err) if is_grading_failure_error(&err) => {
+                    let mut s_after = match store.session().await {
+                        Ok(s) => s,
+                        Err(e) => return OperatorOutcome::Error(e),
+                    };
+                    let ticket_after: crate::streaming_evaluator::ReadEvaluationTicket =
+                        match crate::streaming_evaluator::need_record(
+                            &mut s_after,
+                            ctx,
+                            crate::streaming_evaluator::TICKET_KIND,
+                            &ticket.id,
+                        )
+                        .await
+                        {
+                            Ok(tk) => tk,
+                            Err(e) => return OperatorOutcome::Error(e),
+                        };
+                    drop(s_after);
+                    return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
+                        ticket_lifecycle_conflict_state(ticket_after.lifecycle),
+                    ));
+                }
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+
+            let mut s_after = match store.session().await {
+                Ok(s) => s,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            let ticket_after: crate::streaming_evaluator::ReadEvaluationTicket =
+                match crate::streaming_evaluator::need_record(
+                    &mut s_after,
+                    ctx,
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &ticket.id,
+                )
+                .await
+                {
+                    Ok(tk) => tk,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+            let grade_capture_id = if !was_stopping
+                && control.evidence_scope
+                    == crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
+            {
+                match attested_read::<IndependentGradeCapture>(
+                    &mut s_after,
+                    ctx,
+                    "artifact",
+                    &expected_grade_capture_id,
+                    Role::Evaluator,
+                )
+                .await
+                {
+                    Ok(cap) => Some(cap.id),
+                    Err(err) => return OperatorOutcome::Error(err),
+                }
+            } else {
+                None
+            };
+            drop(s_after);
+
+            complete_commit_grade_response(CommitGradeResponse {
+                grader_receipt_id: receipt.receipt_id,
+                grade_capture_id,
+                ticket_lifecycle: ticket_after.lifecycle,
+            })
+        })
+        .await
+    }
+    async fn check_ticket_pinned_registration_in_session(
+        &self,
+        s: &mut Session,
+        ctx: &Context,
+        ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
+    ) -> std::result::Result<(), OperatorOutcome> {
+        let mut pinned_profile_id: Option<String> = None;
+        let mut check_profile_id = self.host.snapshot.profile_id.clone();
+        if let Ok(Some(candidate)) = s
+            .get::<crate::release_store::ReadCandidate>(ctx, "artifact", &ticket.candidate_digest)
+            .await
+        {
+            check_profile_id = candidate.profile_id.clone();
+            if let Ok(Some(pid)) = load_candidate_pinned_profile_registration_id(
+                s,
+                ctx,
+                &candidate.id,
+                &candidate.bundle_digest,
+            )
+            .await
+            {
+                pinned_profile_id = Some(pid);
+            }
+        }
+        if pinned_profile_id.is_none()
+            && let Some(dep_binding) = &ticket.candidate_dependency_binding
+        {
+            for node in &dep_binding.nodes {
+                if node.kind == "artifact"
+                    && matches!(
+                        node.schema_version.as_str(),
+                        PROFILE_SCHEMA_V2 | PROFILE_SCHEMA
+                    )
+                {
+                    pinned_profile_id = Some(node.id.clone());
+                    break;
+                }
+            }
+        }
+        if let Some(pinned_id) = pinned_profile_id.as_deref() {
+            check_latest_registration_for_new_fact(
+                s,
+                ctx,
+                &self.host.id,
+                &check_profile_id,
+                Some(pinned_id),
+            )
+            .await?;
+        }
+        Ok(())
+    }
     async fn execute_status(
         &self,
         store: &Store,
@@ -9069,6 +9780,224 @@ fn build_commit_execution_capture(
         capture,
         output_utf8,
     })
+}
+
+fn complete_commit_grade_response(response: CommitGradeResponse) -> OperatorOutcome {
+    if let Err(err) = response.validate_shape() {
+        return OperatorOutcome::Error(err);
+    }
+    match serde_json::to_value(response) {
+        Ok(value) => OperatorOutcome::Complete(value),
+        Err(_) => OperatorOutcome::Error(Error::Internal),
+    }
+}
+
+fn is_ticket_stopping_lifecycle(state: crate::streaming_evaluator::TicketLifecycle) -> bool {
+    matches!(
+        state,
+        crate::streaming_evaluator::TicketLifecycle::StopRequested
+            | crate::streaming_evaluator::TicketLifecycle::Draining
+            | crate::streaming_evaluator::TicketLifecycle::EarlyStopped
+            | crate::streaming_evaluator::TicketLifecycle::CompleteBatch
+            | crate::streaming_evaluator::TicketLifecycle::Invalid
+    )
+}
+
+fn is_grading_failure_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Invalid(msg)
+            if msg == "execution output violates fixed grader schema"
+                || msg == "JSON contains invalid or duplicate fields"
+                || msg == "JSON contains trailing content"
+                || msg == "baseline failed a frozen critical anchor; comparison is invalid"
+    )
+}
+
+async fn resolve_target_execution_receipt_ids(
+    s: &mut Session,
+    ctx: &Context,
+    ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
+    target: &crate::streaming_evaluator::EvaluationTarget,
+) -> Result<Option<(String, String)>> {
+    let stopping = is_ticket_stopping_lifecycle(ticket.lifecycle);
+    match &target.state {
+        crate::streaming_evaluator::TargetState::Completed {
+            candidate_receipt_id,
+            baseline_receipt_id,
+            ..
+        } => Ok(Some((
+            candidate_receipt_id.clone(),
+            baseline_receipt_id.clone(),
+        ))),
+        crate::streaming_evaluator::TargetState::Running {
+            candidate: Some(c_slot),
+            baseline: Some(b_slot),
+        }
+        | crate::streaming_evaluator::TargetState::CancelledAfterDispatch {
+            candidate: Some(c_slot),
+            baseline: Some(b_slot),
+        }
+        | crate::streaming_evaluator::TargetState::RunningUsageUnknown {
+            candidate: Some(c_slot),
+            baseline: Some(b_slot),
+        } => {
+            let mut resolved = Vec::with_capacity(2);
+            for slot in [c_slot, b_slot] {
+                if let Some(rcpt_id) = &slot.receipt_id {
+                    resolved.push(rcpt_id.clone());
+                } else if stopping
+                    && let crate::streaming_evaluator::ExecutionSlotPhase::Dispatched {
+                        dispatch_id,
+                        ..
+                    } = &slot.phase
+                {
+                    let candidate_id = formal_execution_receipt_id(dispatch_id)?;
+                    match crate::streaming_evaluator::need_record::<
+                        crate::streaming_evaluator::ExecutionReceiptV2,
+                    >(s, ctx, "execution_receipt_v2", &candidate_id)
+                    .await
+                    {
+                        Ok(_) => resolved.push(candidate_id),
+                        Err(Error::NotFound) => return Ok(None),
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
+            Ok(Some((resolved[0].clone(), resolved[1].clone())))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn load_execution_receipt_pair(
+    s: &mut Session,
+    ctx: &Context,
+    candidate_receipt_id: &str,
+    baseline_receipt_id: &str,
+) -> Result<(
+    crate::streaming_evaluator::ExecutionReceiptV2,
+    crate::streaming_evaluator::ExecutionReceiptV2,
+)> {
+    let candidate = crate::streaming_evaluator::need_record(
+        s,
+        ctx,
+        "execution_receipt_v2",
+        candidate_receipt_id,
+    )
+    .await?;
+    let baseline = crate::streaming_evaluator::need_record(
+        s,
+        ctx,
+        "execution_receipt_v2",
+        baseline_receipt_id,
+    )
+    .await?;
+    Ok((candidate, baseline))
+}
+
+fn verify_execution_receipt_pair_for_target(
+    ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
+    target_id: &str,
+    candidate: &crate::streaming_evaluator::ExecutionReceiptV2,
+    baseline: &crate::streaming_evaluator::ExecutionReceiptV2,
+) -> Result<()> {
+    if candidate.ticket_id != ticket.id
+        || baseline.ticket_id != ticket.id
+        || candidate.target_id != target_id
+        || baseline.target_id != target_id
+        || candidate.side != crate::streaming_evaluator::ExecutionSide::Candidate
+        || baseline.side != crate::streaming_evaluator::ExecutionSide::Baseline
+        || candidate.bundle_digest != ticket.candidate_bundle_digest
+        || baseline.bundle_digest != ticket.baseline_bundle_digest
+        || candidate.environment_digest != ticket.environment_digest
+        || baseline.environment_digest != ticket.environment_digest
+    {
+        return Err(Error::Conflict(
+            "execution receipts do not form the frozen candidate/baseline pair".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_grader_pid_independent_of_target_captures(
+    s: &mut Session,
+    ctx: &Context,
+    billing_scope: &str,
+    candidate_receipt: &crate::streaming_evaluator::ExecutionReceiptV2,
+    baseline_receipt: &crate::streaming_evaluator::ExecutionReceiptV2,
+    grader_peer_pid: u32,
+) -> std::result::Result<(), OperatorOutcome> {
+    for receipt in [candidate_receipt, baseline_receipt] {
+        let call = match s
+            .budget_call(ctx, billing_scope, &receipt.budget_call_id)
+            .await
+        {
+            Ok(Some(call)) => call,
+            Ok(None) => return Err(OperatorOutcome::Error(Error::NotFound)),
+            Err(err) => return Err(OperatorOutcome::Error(err)),
+        };
+        let Some(dispatch_id) = call.dispatch_id.as_deref() else {
+            return Err(OperatorOutcome::Error(Error::Conflict(
+                "executed budget call missing dispatch_id".into(),
+            )));
+        };
+        let cap_id = match formal_capture_id(dispatch_id) {
+            Ok(id) => id,
+            Err(err) => return Err(OperatorOutcome::Error(err)),
+        };
+        let capture: FormalProviderCaptureRecord =
+            match attested_read(s, ctx, "artifact", &cap_id, Role::Host).await {
+                Ok(cap) => cap,
+                Err(err) => return Err(OperatorOutcome::Error(err)),
+            };
+        if capture.host_pid == 0 || capture.host_pid == grader_peer_pid {
+            return Err(OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+                FormalRefusalCode::FormalGraderNotIndependent,
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_v3_grader_operator_peer(
+    ctx: &Context,
+    host: &LoadedRegisteredFormalHost,
+    serving_host: &RegisteredFormalHostV3,
+    set: &RegisteredPrincipalSet,
+    service_observed: &crate::executor::ObservedProcessIdentity,
+    expected_operation: &str,
+) -> Result<(u32, u32)> {
+    let host_digest = fingerprint(host)?;
+    let set_digest = set.binding_digest()?;
+    let serving = &serving_host.serving_principal;
+    OPERATOR_CREDENTIAL
+        .try_with(|cap| -> Result<(u32, u32)> {
+            if cap.role != Role::Evaluator
+                || cap.namespace != ctx.namespace()
+                || cap.actor != set.grader.actor
+                || cap.operation != expected_operation
+                || cap.host_digest != host_digest
+                || cap.principals.binding_digest()? != set_digest
+                || cap.peer.uid() != set.grader.uid
+                || cap.peer.uid() != host.grader_uid
+                || cap.authority.pid != service_observed.pid
+                || cap.authority.uid != service_observed.uid
+                || cap.authority.uid != serving.uid
+                || cap.authority.executable_digest != service_observed.executable_digest
+                || cap.authority.executable_digest != serving.code_digest
+            {
+                return Err(Error::Forbidden);
+            }
+            let peer_pid = cap.peer.pid().ok_or(Error::Forbidden)?;
+            if peer_pid == 0 || peer_pid == service_observed.pid {
+                return Err(Error::Forbidden);
+            }
+            Ok((cap.peer.uid(), peer_pid))
+        })
+        .map_err(|_| Error::Forbidden)?
 }
 
 fn verify_v3_host_operator_peer(
@@ -45083,6 +46012,2009 @@ mod commit_execution_tests {
             v2_store.verify_audit(&v2_admin_ctx).await.unwrap(),
             before_v2
         );
+        v2_store.close().await;
+
+        store.close().await;
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+mod prepare_commit_grade_tests {
+    use super::formal_socket_transport_status_tests::{decode_framed_wire, exchange_frame};
+    use super::prepare_execution_preflight_tests::{
+        authorize_root_and_plan, make_control, register_holdout_and_issue_ticket, seed_source_run,
+        seed_v3_host_store,
+    };
+    use super::*;
+    use crate::streaming_evaluator::{
+        EvaluationEvidenceScope, ExecutionReceiptRequest, ExecutionSide,
+        IndependentEvaluationControl, IndependentGraderReceiptV2, TICKET_KIND, TicketLifecycle,
+    };
+    use evo_core::contract::{
+        ImproverPatch, PatchOp, Profile, SkillPatch, SkillSnapshot, SystemSnapshotV3,
+    };
+    use evo_core::{Strategy, hash};
+    use evo_storage::budget::{
+        BudgetCallFence, BudgetCallReservation, BudgetStage, E05TicketWitness,
+        StagePlanAttribution, UsageCharge,
+    };
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    #[test]
+    fn prepare_commit_grade_wire_conformance_and_derived_ids() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let vectors_dir = repo_root.join("conformance-vectors/formal-socket");
+
+        // 1) derived-ids.json: grader_receipt_id and grade_capture_id.
+        let derived: Value = serde_json::from_str(
+            &std::fs::read_to_string(vectors_dir.join("derived-ids.json")).unwrap(),
+        )
+        .unwrap();
+        let mut checked_derived = 0usize;
+        for case in derived["cases"].as_array().unwrap() {
+            match case["id"].as_str().unwrap() {
+                "grader_receipt_id" => {
+                    let tid = case["input"]["ticket_id"].as_str().unwrap();
+                    let tgt = case["input"]["target_id"].as_str().unwrap();
+                    assert_eq!(
+                        formal_grader_receipt_id(tid, tgt).unwrap(),
+                        case["expected"].as_str().unwrap()
+                    );
+                    checked_derived += 1;
+                }
+                "grade_capture_id" => {
+                    let tid = case["input"]["ticket_id"].as_str().unwrap();
+                    let tgt = case["input"]["target_id"].as_str().unwrap();
+                    assert_eq!(
+                        formal_grade_capture_id(tid, tgt).unwrap(),
+                        case["expected"].as_str().unwrap()
+                    );
+                    checked_derived += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(checked_derived, 2);
+
+        // 2) cases.json: prepare-grade.{request,response} and commit-grade.{request,response}.
+        let cases: Value =
+            serde_json::from_str(&std::fs::read_to_string(vectors_dir.join("cases.json")).unwrap())
+                .unwrap();
+
+        let parse_req = |inst: &Value| -> Result<FormalOperatorCommand> {
+            let bytes = serde_json::to_vec(inst).map_err(|_| Error::Internal)?;
+            let cmd: FormalOperatorCommand =
+                strict_raw_object(&bytes, MAX_DEFAULT_REQUEST_FRAME_BYTES)?;
+            cmd.validate_request()?;
+            Ok(cmd)
+        };
+        let parse_prepare_resp = |inst: &Value| -> Result<PrepareGradeResponse> {
+            let bytes = serde_json::to_vec(inst).map_err(|_| Error::Internal)?;
+            let resp: PrepareGradeResponse =
+                strict_raw_object(&bytes, MAX_DEFAULT_REQUEST_FRAME_BYTES)?;
+            resp.validate_shape()?;
+            Ok(resp)
+        };
+        let parse_commit_resp = |inst: &Value| -> Result<CommitGradeResponse> {
+            let bytes = serde_json::to_vec(inst).map_err(|_| Error::Internal)?;
+            let resp: CommitGradeResponse =
+                strict_raw_object(&bytes, MAX_DEFAULT_REQUEST_FRAME_BYTES)?;
+            resp.validate_shape()?;
+            Ok(resp)
+        };
+
+        let mut counts = [0usize; 8];
+        for case in cases["valid"].as_array().unwrap() {
+            match case["schema"].as_str().unwrap() {
+                "prepare-grade.request" => {
+                    let cmd = parse_req(&case["instance"]).expect("valid prepare-grade.request");
+                    assert!(matches!(cmd, FormalOperatorCommand::PrepareGrade { .. }));
+                    counts[0] += 1;
+                }
+                "prepare-grade.response" => {
+                    parse_prepare_resp(&case["instance"]).expect("valid prepare-grade.response");
+                    counts[1] += 1;
+                }
+                "commit-grade.request" => {
+                    let cmd = parse_req(&case["instance"]).expect("valid commit-grade.request");
+                    assert!(matches!(cmd, FormalOperatorCommand::CommitGrade { .. }));
+                    counts[2] += 1;
+                }
+                "commit-grade.response" => {
+                    parse_commit_resp(&case["instance"]).expect("valid commit-grade.response");
+                    counts[3] += 1;
+                }
+                _ => {}
+            }
+        }
+        for case in cases["invalid"].as_array().unwrap() {
+            match case["schema"].as_str().unwrap() {
+                "prepare-grade.request" => {
+                    assert!(
+                        parse_req(&case["instance"]).is_err(),
+                        "invalid prepare-grade.request accepted: {}",
+                        case["id"]
+                    );
+                    counts[4] += 1;
+                }
+                "prepare-grade.response" => {
+                    assert!(
+                        parse_prepare_resp(&case["instance"]).is_err(),
+                        "invalid prepare-grade.response accepted: {}",
+                        case["id"]
+                    );
+                    counts[5] += 1;
+                }
+                "commit-grade.request" => {
+                    assert!(
+                        parse_req(&case["instance"]).is_err(),
+                        "invalid commit-grade.request accepted: {}",
+                        case["id"]
+                    );
+                    counts[6] += 1;
+                }
+                "commit-grade.response" => {
+                    assert!(
+                        parse_commit_resp(&case["instance"]).is_err(),
+                        "invalid commit-grade.response accepted: {}",
+                        case["id"]
+                    );
+                    counts[7] += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(counts, [1, 1, 1, 2, 14, 27, 32, 14]);
+    }
+
+    #[tokio::test]
+    async fn prepare_commit_grade_happy_replay_independence_invalidation_and_refusals() {
+        const CHILD: &str = "RSIA_PREP_COMMIT_GRADE_CHILD";
+        const SERVING_KEY: &str = "RSIA_PCG_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-secret-prep-commit-grade-32b-1";
+        const V2_GRADER_KEY: &str = "RSIA_PCG_V2_GRADER_KEY";
+        const V2_GRADER_SECRET: &str = "grader-secret-v2-prep-commit-grade-32b";
+        const DONE: &str = "PREP-COMMIT-GRADE-COMPLETE";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::prepare_commit_grade_tests::prepare_commit_grade_happy_replay_independence_invalidation_and_refusals",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .env(V2_GRADER_KEY, V2_GRADER_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains(DONE));
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_uid = crate::executor::observe_kernel_peer(&left).unwrap().uid();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        let admin_secret = "admin-secret-pcg-32bytes-000000000001";
+        let worker_secret = "worker-secret-pcg-32bytes-00000000001";
+        let grader_secret = "grader-secret-pcg-32bytes-00000000001";
+        let host_secret = "host-secret-pcg-32bytes-0000000000001";
+        let provider_secret = "provider-secret-pcg-32bytes-000000001";
+        let mandatory_context = "mandatory context for prepare/commit grade test";
+        let mandatory_context_digest = hash(mandatory_context.as_bytes());
+        let profile_id = "prof-pcg-1";
+
+        let principal = |uid: u32, actor: &str, secret: &str| RegisteredPrincipal {
+            uid,
+            actor: actor.into(),
+            principal: hash(secret.as_bytes()),
+            credential_digest: hash(secret.as_bytes()),
+        };
+        let serving = ServingPrincipal {
+            actor: "serving-pcg".into(),
+            uid: self_uid,
+            principal: hash(SERVING_SECRET.as_bytes()),
+            code_digest: exe_digest.clone(),
+            workspace: cwd_str.clone(),
+            credential_environment_key: SERVING_KEY.into(),
+        };
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: self_uid + 70,
+                actor: "host-pcg".into(),
+                principal: hash(provider_secret.as_bytes()),
+                credential_digest: hash(host_secret.as_bytes()),
+            },
+            grader: principal(self_uid + 71, "grader-pcg", grader_secret),
+            administrator: principal(self_uid + 72, "admin-pcg", admin_secret),
+            worker: principal(self_uid, "worker-pcg", worker_secret),
+        };
+        let snapshot = SystemSnapshotV3 {
+            schema_version: "rsia.system_snapshot.v3".into(),
+            profile_id: profile_id.into(),
+            host_id: "host-pcg-id".into(),
+            host_version: "1.0.0-pcg".into(),
+            model_id: "model-v3".into(),
+            tools: vec![],
+            mandatory_context_digest,
+            tool_source: evo_core::contract::ToolSourceV1 {
+                schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+                domain: "registered_chat_wire_v1_adapter".into(),
+                producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                definitions: vec![],
+            },
+        };
+        let caps = HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        };
+        let mut host = RegisteredFormalHostV3 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V3.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"host-code-pcg"),
+            grader_code_digest: hash(b"grader-code-pcg"),
+            host_uid: set.host.uid,
+            grader_uid: set.grader.uid,
+            administrator_uid: set.administrator.uid,
+            host_workspace: "/opt/rsia/host-pcg".into(),
+            grader_workspace: "/opt/rsia/grader-pcg".into(),
+            grader_credential_environment_key: "RSIA_PCG_GRADER_KEY".into(),
+            host_principal: set.host.principal.clone(),
+            grader_principal: set.grader.principal.clone(),
+            administrator_principal: set.administrator.principal.clone(),
+            worker_principal: set.worker.principal.clone(),
+            credential_binding_digest: hash(b"placeholder"),
+            isolated_workspace_digest: hash(b"host-ws-pcg"),
+            grader_workspace_digest: hash(b"grader-ws-pcg"),
+            snapshot: snapshot.clone(),
+            capabilities: caps.clone(),
+            host_surface_digest: hash(b"surface-pcg"),
+            adapter_digest: hash(b"adapter-pcg"),
+            authorized_by: set.administrator.actor.clone(),
+            serving_principal: serving,
+        };
+        host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+        let loaded: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&host).unwrap()).unwrap();
+        let prov = RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+            id: "prov-pcg-v3".into(),
+            schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://provider.invalid/v1/chat/completions".into(),
+            provider_model: "model-v3".into(),
+            model_digest: hash(b"unused"),
+            transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+            credential_environment_key: "RSIA_PCG_PROVIDER_KEY".into(),
+            credential_principal: host.host_principal.clone(),
+            currency: "USD".into(),
+            pricing_version: "pricing-v1".into(),
+            input_micros_per_million_tokens: 1_000,
+            output_micros_per_million_tokens: 2_000,
+            max_output_tokens: 128,
+            authorized_by: set.administrator.actor.clone(),
+            service_category: ExternalServiceCategory::Model,
+            protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+            sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+                evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+            )
+            .unwrap(),
+            request_timeout_seconds: 30,
+        })
+        .unwrap();
+        let meter = RegisteredResourceInstrumentation {
+            id: "meter-pcg".into(),
+            schema_version: METER_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://meter.invalid/v1/measure".into(),
+            credential_environment_key: "RSIA_PCG_METER_KEY".into(),
+            credential_principal: host.host_principal.clone(),
+            instrumentation_code_digest: hash(b"meter-code-pcg"),
+            authorized_by: set.administrator.actor.clone(),
+        };
+
+        let store = Store::open(&cwd.join("pcg.sqlite3")).await.unwrap();
+        let admin_ctx = Context::new("n", &set.administrator.actor, Role::Admin).unwrap();
+        let worker_ctx = Context::new("n", &set.worker.actor, Role::Worker).unwrap();
+        let grader_ctx = Context::new("n", &set.grader.actor, Role::Evaluator).unwrap();
+        let host_ctx = Context::new("n", &set.host.actor, Role::Host).unwrap();
+
+        let peer_for = |uid: u32, pid: u32| {
+            crate::executor::ObservedPeerIdentity::for_test(uid, 100, Some(pid))
+        };
+        let admin_peer = peer_for(set.administrator.uid, 87001);
+        let worker_peer = peer_for(set.worker.uid, 87002);
+        let grader_peer = peer_for(set.grader.uid, 87003);
+        let grader_peer_2 = peer_for(set.grader.uid, 87999);
+        let host_peer_1 = peer_for(set.host.uid, 87004);
+        let host_peer_2 = peer_for(set.host.uid, 87005);
+
+        let src_1_id = "run-pcg-src-1";
+        let src_1_digest = seed_source_run(&store, &host_ctx, src_1_id, "trusted pcg src").await;
+        let watermark_seq = {
+            let mut s = store.session().await.unwrap();
+            let wm = s.bump_watermark(&host_ctx, &hash(b"pcg-wm")).await.unwrap();
+            s.commit().await.unwrap();
+            u64::try_from(wm).unwrap()
+        };
+
+        crate::boxed(|| {
+            seed_v3_host_store(
+                &store,
+                &admin_ctx,
+                &host,
+                &loaded,
+                &set,
+                Some(&prov),
+                Some(&meter),
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+            )
+        })
+        .await;
+        let service = std::sync::Arc::new(
+            PrincipalAuthorityService::new(loaded.clone(), set.clone()).unwrap(),
+        );
+
+        let mut prof = FrozenCompilerProfileV2 {
+            id: String::new(),
+            schema_version: PROFILE_SCHEMA_V2.into(),
+            namespace: "n".into(),
+            profile_id: profile_id.into(),
+            version: 1,
+            host_registration_id: host.id.clone(),
+            provider_registration_id: prov.id.clone(),
+            resource_instrumentation_id: Some(meter.id.clone()),
+            system_snapshot: host.snapshot.clone(),
+            capabilities: host.capabilities.clone(),
+            environment_digest: host
+                .snapshot
+                .environment_digest(&host.capabilities)
+                .unwrap(),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: set.administrator.actor.clone(),
+        };
+        prof.id = prof.recompute_id().unwrap();
+        let loaded_prof: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&prof).unwrap()).unwrap();
+        let root = EmptyRootAuthorization {
+            id: "empty-root-pcg".into(),
+            schema_version: ROOT_SCHEMA.into(),
+            namespace: "n".into(),
+            profile_registration_id: prof.id.clone(),
+            profile_digest: fingerprint(&loaded_prof).unwrap(),
+            host_registration_id: prof.host_registration_id.clone(),
+            skill: SkillSnapshot::empty(),
+            strategy: empty_root_strategy(),
+            authorized_by: prof.authorized_by.clone(),
+        };
+        for cmd in [
+            FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof.clone()),
+            },
+            FormalOperatorCommand::EmptyRoot {
+                root: Box::new(root.clone()),
+            },
+        ] {
+            let bytes =
+                serde_json::to_vec(&json!({"credential": admin_secret, "command": cmd})).unwrap();
+            let (res, _) = exchange_frame(&service, &store, admin_peer.clone(), &bytes).await;
+            res.unwrap();
+        }
+
+        let bundle_1 = {
+            let mut s = store.session().await.unwrap();
+            let req = CompilerInputRequest {
+                profile: Profile {
+                    id: prof.profile_id.clone(),
+                    evolution_enabled: true,
+                    parent_digest: root.digest().unwrap(),
+                    baseline_digest: loaded_prof.baseline_digest().unwrap(),
+                },
+                search_parent: SkillSnapshot::empty(),
+                baseline: prof.baseline_skill.clone(),
+                search_parent_strategy: empty_root_strategy(),
+                expected_parent_strategy_digest: None,
+                baseline_strategy: prof.baseline_strategy.clone(),
+                capabilities: prof.capabilities.clone(),
+                environment_digest: prof.environment_digest.clone(),
+                purpose: Purpose::Development,
+                revoke_watermark: watermark_seq,
+            };
+            let inputs =
+                crate::boxed(|| resolve_current_compiler_inputs(&mut s, &worker_ctx, &req))
+                    .await
+                    .unwrap();
+            let b = inputs
+                .compile(
+                    &SkillPatch {
+                        content: PatchOp::Set {
+                            value: "skill pcg v1".into(),
+                        },
+                        ..Default::default()
+                    },
+                    &ImproverPatch::default(),
+                )
+                .unwrap();
+            s.commit().await.unwrap();
+            b
+        };
+        let cid_1 = hash(b"cand-pcg-1");
+        {
+            let mut s = store.session().await.unwrap();
+            crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                &admin_ctx,
+                &mut s,
+                crate::release_store::CurrentStageBundleRequest {
+                    candidate_id: cid_1.clone(),
+                    bundle: bundle_1.clone(),
+                    environment_digest: prof.environment_digest.clone(),
+                    proposer_actor: set.worker.actor.clone(),
+                    sources: vec![crate::release_store::TypedSourceRef {
+                        kind: "run".into(),
+                        id: src_1_id.into(),
+                        content_digest: src_1_digest,
+                    }],
+                    revoke_watermark: watermark_seq,
+                },
+                "job-pcg-1",
+                1_000,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        let sbr_resp: StageByReferenceResponse = {
+            let bytes = serde_json::to_vec(&json!({
+                "credential": worker_secret,
+                "command": FormalOperatorCommand::StageByReference {
+                    request: StageByReferenceRequest {
+                        schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                        candidate_id: cid_1.clone(),
+                        bundle_digest: bundle_1.digest.clone(),
+                    },
+                },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&service, &store, worker_peer.clone(), &bytes).await;
+            serde_json::from_value(res.unwrap()).unwrap()
+        };
+
+        let send_wire_with = |svc: std::sync::Arc<PrincipalAuthorityService>,
+                              st: Store,
+                              peer: crate::executor::ObservedPeerIdentity,
+                              secret: &str,
+                              cmd: FormalOperatorCommand| {
+            let secret = secret.to_owned();
+            async move {
+                let bytes =
+                    serde_json::to_vec(&json!({"credential": secret, "command": cmd})).unwrap();
+                exchange_frame(&svc, &st, peer, &bytes).await
+            }
+        };
+
+        let make_ticket_with_scope =
+            |tag: &'static str,
+             scope: &'static str,
+             ctrl_id: &'static str,
+             ev_scope: EvaluationEvidenceScope| {
+                let store = store.clone();
+                let service = service.clone();
+                let admin_ctx = admin_ctx.clone();
+                let grader_ctx = grader_ctx.clone();
+                let grader_peer = grader_peer.clone();
+                let set = set.clone();
+                let cid_1 = cid_1.clone();
+                let root_d = root.digest().unwrap();
+                let bundle_d = bundle_1.digest.clone();
+                let base_d = sbr_resp.baseline_bundle_digest.clone();
+                let env_d = prof.environment_digest.clone();
+                async move {
+                    let mut ctrl = make_control(
+                        &set,
+                        ctrl_id,
+                        &format!("att-{tag}"),
+                        scope,
+                        &format!("fam-{tag}"),
+                    );
+                    ctrl.evidence_scope = ev_scope;
+                    authorize_root_and_plan(&store, &admin_ctx, &ctrl, "USD", "pricing-v1", true)
+                        .await;
+                    let bytes = serde_json::to_vec(&json!({
+                        "credential": grader_secret,
+                        "command": FormalOperatorCommand::RegisterControlCurrent {
+                            control: Box::new(ctrl.clone()),
+                        },
+                    }))
+                    .unwrap();
+                    let (res, _) = exchange_frame(&service, &store, grader_peer, &bytes).await;
+                    res.unwrap();
+                    let (ticket, _, _) = crate::boxed(|| {
+                        register_holdout_and_issue_ticket(
+                            &store,
+                            &grader_ctx,
+                            &ctrl,
+                            tag,
+                            &cid_1,
+                            root_d,
+                            &bundle_d,
+                            &base_d,
+                            &env_d,
+                        )
+                    })
+                    .await;
+                    (ticket, ctrl)
+                }
+            };
+
+        let exec_side = |tid: &str,
+                         tag: &str,
+                         target: &str,
+                         side: ExecutionSide,
+                         peer: crate::executor::ObservedPeerIdentity,
+                         req_id: &str,
+                         answer_content: &str| {
+            let service = service.clone();
+            let store = store.clone();
+            let tid = tid.to_owned();
+            let target = target.to_owned();
+            let inp = format!("task-input-{tag}-{target}");
+            let host_code = host.code_digest.clone();
+            let host_ws = host.host_workspace.clone();
+            let body = json!({
+                "id": req_id,
+                "model": "model-v3",
+                "choices": [{"message": {"role": "assistant", "content": answer_content}}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+            })
+            .to_string();
+            async move {
+                let (prep_res, _) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    peer.clone(),
+                    host_secret,
+                    FormalOperatorCommand::PrepareExecution {
+                        ticket_id: tid.clone(),
+                        target_id: target.clone(),
+                        side,
+                        mandatory_context: mandatory_context.into(),
+                        task_input_utf8: inp,
+                        max_cost_micros: 50,
+                        lease_seconds: 3_600,
+                        client_code_digest: host_code.clone(),
+                        client_workspace: host_ws.clone(),
+                    },
+                )
+                .await;
+                let prep: PrepareExecutionResponse =
+                    serde_json::from_value(prep_res.unwrap()).unwrap();
+                let (com_res, _) = send_wire_with(
+                    service,
+                    store,
+                    peer,
+                    host_secret,
+                    FormalOperatorCommand::CommitExecution {
+                        ticket_id: tid,
+                        target_id: target,
+                        side,
+                        dispatch_id: prep.dispatch_id,
+                        latency_micros: 1_500,
+                        client_code_digest: host_code,
+                        client_workspace: host_ws,
+                        outcome: CommitExecutionOutcome::Response {
+                            response_utf8: body,
+                        },
+                    },
+                )
+                .await;
+                let com: CommitExecutionResponse =
+                    serde_json::from_value(com_res.unwrap()).unwrap();
+                com.receipt_id.unwrap()
+            }
+        };
+
+        let run_commit_grade_at = |peer: crate::executor::ObservedPeerIdentity,
+                                   tid: &str,
+                                   target: &str,
+                                   cand_rcpt: &str,
+                                   base_rcpt: &str,
+                                   now: i64| {
+            let service = service.clone();
+            let store = store.clone();
+            let grader_ctx = grader_ctx.clone();
+            let set = set.clone();
+            let cmd = FormalOperatorCommand::CommitGrade {
+                ticket_id: tid.into(),
+                target_id: target.into(),
+                candidate_execution_receipt_id: cand_rcpt.into(),
+                baseline_execution_receipt_id: base_rcpt.into(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            };
+            let input = CommitGradeInput {
+                ticket_id: tid.into(),
+                target_id: target.into(),
+                candidate_execution_receipt_id: cand_rcpt.into(),
+                baseline_execution_receipt_id: base_rcpt.into(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            };
+            async move {
+                let cap = OperatorCredential {
+                    namespace: grader_ctx.namespace().into(),
+                    actor: grader_ctx.actor().into(),
+                    role: Role::Evaluator,
+                    host_digest: fingerprint(&service.host).unwrap(),
+                    principals: set,
+                    peer,
+                    authority: service.observed.clone(),
+                    operation: "commit_grade".into(),
+                    request_digest: cmd.authentication_digest().unwrap(),
+                    client_self_report: cmd.client_self_report(),
+                };
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        cap,
+                        crate::boxed(|| {
+                            service.execute_commit_grade_at(&store, &grader_ctx, input, now)
+                        }),
+                    )
+                    .await
+            }
+        };
+
+        // --- PART 1: PrepareGrade preconditions (reserved, single-side running) & read-only allow ---
+        let (ticket_1, ctrl_1) = make_ticket_with_scope(
+            "pcg1",
+            "billing-pcg-1",
+            "ctrl-pcg-1",
+            EvaluationEvidenceScope::RegisteredExternalHost,
+        )
+        .await;
+        let audit_t1_start = store.verify_audit(&admin_ctx).await.unwrap();
+
+        // Reserved ticket (no executions) -> PrepareGrade & CommitGrade both return formal_state_conflict(reserved), ZERO writes.
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": "reserved"}
+                }
+            })
+        );
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: "formal-execution-00000000000000000000000000000001"
+                    .into(),
+                baseline_execution_receipt_id: "formal-execution-00000000000000000000000000000002"
+                    .into(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": "reserved"}
+                }
+            })
+        );
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_t1_start
+        );
+
+        // Execute candidate side ONLY (host_pid = 87004) -> PrepareGrade & CommitGrade return formal_state_conflict(running), ZERO writes.
+        let r0_cand_rcpt = exec_side(
+            &ticket_1.id,
+            "pcg1",
+            "r0",
+            ExecutionSide::Candidate,
+            host_peer_1.clone(),
+            "req-pcg1-r0-c",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let audit_one_side = store.verify_audit(&admin_ctx).await.unwrap();
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": "running"}
+                }
+            })
+        );
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                baseline_execution_receipt_id: "formal-execution-00000000000000000000000000000002"
+                    .into(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": "running"}
+                }
+            })
+        );
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_one_side
+        );
+
+        // Execute baseline side with DIFFERENT host_pid (87005) -> PrepareGrade succeeds, ZERO writes, exact 5 fields, NO scores/outputs.
+        let r0_base_rcpt = exec_side(
+            &ticket_1.id,
+            "pcg1",
+            "r0",
+            ExecutionSide::Baseline,
+            host_peer_2.clone(),
+            "req-pcg1-r0-b",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let audit_both_sides = store.verify_audit(&admin_ctx).await.unwrap();
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+            },
+        )
+        .await;
+        let prep_grade_val = res.expect("PrepareGrade with both receipts must succeed");
+        let prep_grade_obj = prep_grade_val.as_object().unwrap();
+        assert_eq!(
+            prep_grade_obj.len(),
+            5,
+            "PrepareGrade must expose only 5 fields and no scores"
+        );
+        assert!(!prep_grade_obj.contains_key("candidate_score_micros"));
+        assert!(!prep_grade_obj.contains_key("baseline_score_micros"));
+        assert_eq!(decode_framed_wire(&raw)["status"], "complete");
+        let prep_grade: PrepareGradeResponse = serde_json::from_value(prep_grade_val).unwrap();
+        prep_grade.validate_shape().unwrap();
+        assert_eq!(prep_grade.candidate_execution_receipt_id, r0_cand_rcpt);
+        assert_eq!(prep_grade.baseline_execution_receipt_id, r0_base_rcpt);
+        assert_eq!(
+            prep_grade.candidate_output_digest,
+            hash(br#"{"answer":"ok"}"#)
+        );
+        assert_eq!(
+            prep_grade.baseline_output_digest,
+            hash(br#"{"answer":"ok"}"#)
+        );
+        assert_eq!(prep_grade.grader_digest, ctrl_1.grader_digest);
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_both_sides
+        );
+
+        // --- PART 2: CommitGrade PID independence (both candidate & baseline host_pid), happy path, and replay ---
+        // Peer PID matches candidate capture host_pid (87004) OR baseline capture host_pid (87005) -> formal_grader_not_independent, ZERO writes!
+        for same_pid in [87004_u32, 87005_u32] {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                peer_for(set.grader.uid, same_pid),
+                grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket_1.id.clone(),
+                    target_id: "r0".into(),
+                    candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                    baseline_execution_receipt_id: r0_base_rcpt.clone(),
+                    client_code_digest: host.grader_code_digest.clone(),
+                    client_workspace: host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_grader_not_independent"
+                    }
+                })
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_both_sides
+            );
+        }
+
+        // Independent grader PID (87003) -> CommitGrade succeeds, persists receipt + IndependentGradeCapture!
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                baseline_execution_receipt_id: r0_base_rcpt.clone(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert_eq!(decode_framed_wire(&raw)["status"], "complete");
+        let cg_resp: CommitGradeResponse = serde_json::from_value(res.unwrap()).unwrap();
+        cg_resp.validate_shape().unwrap();
+        let expected_grader_id = formal_grader_receipt_id(&ticket_1.id, "r0").unwrap();
+        let expected_grade_cap_id = formal_grade_capture_id(&ticket_1.id, "r0").unwrap();
+        assert_eq!(cg_resp.grader_receipt_id, expected_grader_id);
+        assert_eq!(
+            cg_resp.grade_capture_id.as_deref(),
+            Some(expected_grade_cap_id.as_str())
+        );
+        assert_eq!(cg_resp.ticket_lifecycle, TicketLifecycle::Running);
+        {
+            let mut s = store.session().await.unwrap();
+            let gr: IndependentGraderReceiptV2 = crate::streaming_evaluator::need_record(
+                &mut s,
+                &grader_ctx,
+                "independent_grader_receipt_v2",
+                &expected_grader_id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(gr.candidate_execution_receipt_id, r0_cand_rcpt);
+            assert_eq!(gr.baseline_execution_receipt_id, r0_base_rcpt);
+            let cap: IndependentGradeCapture = attested_read(
+                &mut s,
+                &grader_ctx,
+                "artifact",
+                &expected_grade_cap_id,
+                Role::Evaluator,
+            )
+            .await
+            .unwrap();
+            assert_eq!(cap.grader_pid, 87003);
+            assert_eq!(cap.grader_uid, set.grader.uid);
+            assert_eq!(cap.grader_principal, host.grader_principal);
+            assert_eq!(cap.grader_code_digest, host.grader_code_digest);
+            assert_eq!(cap.grader_workspace, host.grader_workspace);
+            drop(s);
+        }
+
+        // Replay from DIFFERENT grader PID (87999) and LATER timestamp -> returns identical CommitGradeResponse, ZERO writes!
+        let audit_after_grade = store.verify_audit(&admin_ctx).await.unwrap();
+        let replay_out = run_commit_grade_at(
+            grader_peer_2.clone(),
+            &ticket_1.id,
+            "r0",
+            &r0_cand_rcpt,
+            &r0_base_rcpt,
+            99_999_999,
+        )
+        .await;
+        let replay_resp: CommitGradeResponse = match replay_out {
+            OperatorOutcome::Complete(v) => serde_json::from_value(v).unwrap(),
+            other => panic!("expected CommitGrade replay Complete, got {other:?}"),
+        };
+        assert_eq!(replay_resp, cg_resp);
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_after_grade
+        );
+
+        // Replay with different candidate_execution_receipt_id OR baseline_execution_receipt_id -> formal_idempotency_conflict, ZERO writes!
+        for (c_id, b_id) in [
+            (
+                "formal-execution-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                r0_base_rcpt.as_str(),
+            ),
+            (
+                r0_cand_rcpt.as_str(),
+                "formal-execution-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+        ] {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket_1.id.clone(),
+                    target_id: "r0".into(),
+                    candidate_execution_receipt_id: c_id.into(),
+                    baseline_execution_receipt_id: b_id.into(),
+                    client_code_digest: host.grader_code_digest.clone(),
+                    client_workspace: host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_idempotency_conflict"
+                    }
+                })
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_grade
+            );
+        }
+
+        // Replay from spoofed PID matching capture host_pid (87004) -> formal_grader_not_independent, ZERO writes!
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            peer_for(set.grader.uid, 87004),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                baseline_execution_receipt_id: r0_base_rcpt.clone(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_grader_not_independent"
+                }
+            })
+        );
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_after_grade
+        );
+
+        // PrepareGrade on already-Completed target still returns the 5 fields, ZERO writes.
+        let (res, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_value::<PrepareGradeResponse>(res.unwrap()).unwrap(),
+            prep_grade
+        );
+        assert_eq!(
+            store.verify_audit(&admin_ctx).await.unwrap(),
+            audit_after_grade
+        );
+
+        // --- PART 3: Grading failure -> committed Invalid + formal_state_conflict(invalid), plus after_final_report late grading ---
+        // 3a) Candidate output violates fixed grader schema -> commits Invalid, returns formal_state_conflict(invalid).
+        let (ticket_inv1, _) = make_ticket_with_scope(
+            "pcg2",
+            "billing-pcg-2",
+            "ctrl-pcg-2",
+            EvaluationEvidenceScope::RegisteredExternalHost,
+        )
+        .await;
+        let t2_r0_c = exec_side(
+            &ticket_inv1.id,
+            "pcg2",
+            "r0",
+            ExecutionSide::Candidate,
+            host_peer_1.clone(),
+            "req-t2-r0-c",
+            "not-json",
+        )
+        .await;
+        let t2_r0_b = exec_side(
+            &ticket_inv1.id,
+            "pcg2",
+            "r0",
+            ExecutionSide::Baseline,
+            host_peer_1.clone(),
+            "req-t2-r0-b",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let t2_r1_c = exec_side(
+            &ticket_inv1.id,
+            "pcg2",
+            "r1",
+            ExecutionSide::Candidate,
+            host_peer_1.clone(),
+            "req-t2-r1-c",
+            "bad-late-json",
+        )
+        .await;
+        let t2_r1_b = exec_side(
+            &ticket_inv1.id,
+            "pcg2",
+            "r1",
+            ExecutionSide::Baseline,
+            host_peer_1.clone(),
+            "req-t2-r1-b",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let t2_r2_c = exec_side(
+            &ticket_inv1.id,
+            "pcg2",
+            "r2",
+            ExecutionSide::Candidate,
+            host_peer_1.clone(),
+            "req-t2-r2-c",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let t2_r2_b = exec_side(
+            &ticket_inv1.id,
+            "pcg2",
+            "r2",
+            ExecutionSide::Baseline,
+            host_peer_1.clone(),
+            "req-t2-r2-b",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_inv1.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: t2_r0_c,
+                baseline_execution_receipt_id: t2_r0_b,
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": "invalid"}
+                }
+            })
+        );
+        {
+            let mut s = store.session().await.unwrap();
+            let tk: crate::streaming_evaluator::ReadEvaluationTicket =
+                crate::streaming_evaluator::need_record(
+                    &mut s,
+                    &grader_ctx,
+                    TICKET_KIND,
+                    &ticket_inv1.id,
+                )
+                .await
+                .unwrap();
+            assert_eq!(tk.lifecycle, TicketLifecycle::Invalid);
+            drop(s);
+        }
+
+        // Late grading ERROR after final Invalid report -> audit written, ticket stays Invalid, returns formal_state_conflict(invalid).
+        let audit_before_late_err = store.verify_audit(&admin_ctx).await.unwrap();
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_inv1.id.clone(),
+                target_id: "r1".into(),
+                candidate_execution_receipt_id: t2_r1_c,
+                baseline_execution_receipt_id: t2_r1_b,
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": "invalid"}
+                }
+            })
+        );
+        assert!(
+            store.verify_audit(&admin_ctx).await.unwrap() > audit_before_late_err,
+            "late grading error after final report must write audit entry"
+        );
+
+        // Late VALID grading on already-Invalid ticket -> succeeds, NO IndependentGradeCapture written (grade_capture_id == null)!
+        let (res, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_inv1.id.clone(),
+                target_id: "r2".into(),
+                candidate_execution_receipt_id: t2_r2_c,
+                baseline_execution_receipt_id: t2_r2_b,
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        let late_ok: CommitGradeResponse = serde_json::from_value(res.unwrap()).unwrap();
+        late_ok.validate_shape().unwrap();
+        assert_eq!(
+            late_ok.grader_receipt_id,
+            formal_grader_receipt_id(&ticket_inv1.id, "r2").unwrap()
+        );
+        assert_eq!(late_ok.grade_capture_id, None);
+        assert_eq!(late_ok.ticket_lifecycle, TicketLifecycle::Invalid);
+        {
+            let mut s = store.session().await.unwrap();
+            assert!(
+                s.get::<Value>(
+                    &grader_ctx,
+                    "artifact",
+                    &formal_grade_capture_id(&ticket_inv1.id, "r2").unwrap()
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            drop(s);
+        }
+
+        // 3b) Anchor baseline failure -> commits Invalid, returns formal_state_conflict(invalid).
+        let (ticket_anc, _) = make_ticket_with_scope(
+            "pcg3",
+            "billing-pcg-3",
+            "ctrl-pcg-3",
+            EvaluationEvidenceScope::RegisteredExternalHost,
+        )
+        .await;
+        let t3_a0_c = exec_side(
+            &ticket_anc.id,
+            "pcg3",
+            "a0",
+            ExecutionSide::Candidate,
+            host_peer_1.clone(),
+            "req-t3-a0-c",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let t3_a0_b = exec_side(
+            &ticket_anc.id,
+            "pcg3",
+            "a0",
+            ExecutionSide::Baseline,
+            host_peer_1.clone(),
+            "req-t3-a0-b",
+            r#"{"answer":"wrong"}"#,
+        )
+        .await;
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_anc.id.clone(),
+                target_id: "a0".into(),
+                candidate_execution_receipt_id: t3_a0_c,
+                baseline_execution_receipt_id: t3_a0_b,
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": "invalid"}
+                }
+            })
+        );
+
+        // --- PART 4: preserve_confirmed_stop (EarlyStopped with pending_certificate) ---
+        let (ticket_es, _) = make_ticket_with_scope(
+            "pcg4",
+            "billing-pcg-4",
+            "ctrl-pcg-4",
+            EvaluationEvidenceScope::RegisteredExternalHost,
+        )
+        .await;
+        let t4_r0_c = exec_side(
+            &ticket_es.id,
+            "pcg4",
+            "r0",
+            ExecutionSide::Candidate,
+            host_peer_1.clone(),
+            "req-t4-r0-c",
+            "bad-es-json",
+        )
+        .await;
+        let t4_r0_b = exec_side(
+            &ticket_es.id,
+            "pcg4",
+            "r0",
+            ExecutionSide::Baseline,
+            host_peer_1.clone(),
+            "req-t4-r0-b",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let t4_r1_c = exec_side(
+            &ticket_es.id,
+            "pcg4",
+            "r1",
+            ExecutionSide::Candidate,
+            host_peer_1.clone(),
+            "req-t4-r1-c",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let t4_r1_b = exec_side(
+            &ticket_es.id,
+            "pcg4",
+            "r1",
+            ExecutionSide::Baseline,
+            host_peer_1.clone(),
+            "req-t4-r1-b",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+        let t4_a0_c = exec_side(
+            &ticket_es.id,
+            "pcg4",
+            "a0",
+            ExecutionSide::Candidate,
+            host_peer_1.clone(),
+            "req-t4-a0-c",
+            r#"{"answer":"wrong"}"#,
+        )
+        .await;
+        let t4_a0_b = exec_side(
+            &ticket_es.id,
+            "pcg4",
+            "a0",
+            ExecutionSide::Baseline,
+            host_peer_1.clone(),
+            "req-t4-a0-b",
+            r#"{"answer":"ok"}"#,
+        )
+        .await;
+
+        let (res, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_es.id.clone(),
+                target_id: "a0".into(),
+                candidate_execution_receipt_id: t4_a0_c,
+                baseline_execution_receipt_id: t4_a0_b,
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        let es_resp: CommitGradeResponse = serde_json::from_value(res.unwrap()).unwrap();
+        assert_eq!(es_resp.ticket_lifecycle, TicketLifecycle::EarlyStopped);
+        assert_eq!(
+            es_resp.grade_capture_id.as_deref(),
+            Some(
+                formal_grade_capture_id(&ticket_es.id, "a0")
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        // Grading r0 with invalid output preserves EarlyStopped (does NOT turn Invalid)!
+        let (res, raw) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_es.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: t4_r0_c,
+                baseline_execution_receipt_id: t4_r0_b,
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            decode_framed_wire(&raw),
+            json!({
+                "status": "refused",
+                "error": {
+                    "schema_version": "rsia.formal_operator_refusal.v1",
+                    "code": "formal_state_conflict",
+                    "details": {"state": "early_stopped"}
+                }
+            })
+        );
+        // Late valid grading on EarlyStopped r1 writes NO IndependentGradeCapture (grade_capture_id == null).
+        let (res, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_es.id.clone(),
+                target_id: "r1".into(),
+                candidate_execution_receipt_id: t4_r1_c,
+                baseline_execution_receipt_id: t4_r1_b,
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        let es_late: CommitGradeResponse = serde_json::from_value(res.unwrap()).unwrap();
+        assert_eq!(es_late.grade_capture_id, None);
+        assert_eq!(es_late.ticket_lifecycle, TicketLifecycle::EarlyStopped);
+
+        // --- PART 5: ProgramFixture does NOT write IndependentGradeCapture (grade_capture_id == null) ---
+        let (ticket_pf, ctrl_pf) = make_ticket_with_scope(
+            "pcg5",
+            "billing-pcg-5",
+            "ctrl-pcg-5",
+            EvaluationEvidenceScope::ProgramFixture,
+        )
+        .await;
+        let mut pf_rcpts = Vec::new();
+        for side in [ExecutionSide::Candidate, ExecutionSide::Baseline] {
+            let task = broker_view_for_ticket(&ticket_pf, "r0", side).unwrap();
+            let cid = formal_call_id(&task.request_digest).unwrap();
+            let mut s = store.session().await.unwrap();
+            let tw = StagePlanAttribution::E05Ticket(E05TicketWitness {
+                ticket_kind: TICKET_KIND.into(),
+                ticket_id: ticket_pf.id.clone(),
+                ticket_storage_id: crate::streaming_evaluator::storage_id(
+                    TICKET_KIND,
+                    &ticket_pf.id,
+                )
+                .unwrap(),
+                ticket_digest: stored_formal_ticket_digest(&mut s, &host_ctx, &ticket_pf.id)
+                    .await
+                    .unwrap(),
+            });
+            let c = s
+                .reserve_budget_call_with_stage_plan_typed(
+                    &host_ctx,
+                    &BudgetCallReservation {
+                        billing_scope: "billing-pcg-5".into(),
+                        call_id: cid.clone(),
+                        dispatch_group_id: ticket_pf.id.clone(),
+                        stage: BudgetStage::TaskExecution,
+                        actual_input_digest: task.request_digest.clone(),
+                        request_artifact: None,
+                        max_cost_micros: 10,
+                        lease_token: format!("pf-tok-{side:?}"),
+                        lease_until: 50_000,
+                        now: 40_000,
+                    },
+                    &[src_1_id.to_owned()],
+                    &tw,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            s.commit().await.unwrap();
+            let dec = IndependentEvaluationControl::start_execution(
+                &host_ctx,
+                &store,
+                crate::streaming_evaluator::StartExecutionRequest {
+                    ticket_id: ticket_pf.id.clone(),
+                    target_id: "r0".into(),
+                    side,
+                    fence: BudgetCallFence {
+                        billing_scope: "billing-pcg-5".into(),
+                        call_id: c.call_id.clone(),
+                        actual_input_digest: c.actual_input_digest.clone(),
+                        lease_token: c.lease_token.clone(),
+                        lease_epoch: c.lease_epoch,
+                        now: 40_000,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let disp = dec.call.dispatch_id.unwrap();
+            let rcpt_id = formal_execution_receipt_id(&disp).unwrap();
+            let pf_fence = BudgetCallFence {
+                billing_scope: "billing-pcg-5".into(),
+                call_id: c.call_id.clone(),
+                actual_input_digest: c.actual_input_digest.clone(),
+                lease_token: c.lease_token.clone(),
+                lease_epoch: c.lease_epoch,
+                now: 40_005,
+            };
+            store
+                .finalize_budget_call(
+                    &host_ctx,
+                    &pf_fence,
+                    &UsageCharge {
+                        amount_micros: 1,
+                        currency: "USD".into(),
+                        pricing_version: "pricing-v1".into(),
+                        provider_request_id: format!("pf-req-{side:?}"),
+                        usage_record_id: format!("pf-usage-{side:?}"),
+                        output_digest: Some(hash(br#"{"answer":"ok"}"#)),
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .close_budget_call_execution(
+                    &host_ctx,
+                    "billing-pcg-5",
+                    &c.call_id,
+                    &disp,
+                    "program_fixture_done",
+                    40_005,
+                )
+                .await
+                .unwrap();
+            IndependentEvaluationControl::record_execution_receipt(
+                &host_ctx,
+                &store,
+                ExecutionReceiptRequest {
+                    receipt_id: rcpt_id.clone(),
+                    ticket_id: ticket_pf.id.clone(),
+                    target_id: "r0".into(),
+                    side,
+                    request_digest: task.request_digest,
+                    output_artifact_id: formal_output_artifact_id(&disp).unwrap(),
+                    output_utf8: r#"{"answer":"ok"}"#.into(),
+                    budget_call_id: cid,
+                    latency_micros: 100,
+                    issued_at_unix_seconds: 40_005,
+                },
+            )
+            .await
+            .unwrap();
+            pf_rcpts.push(rcpt_id);
+        }
+        let (res, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: ticket_pf.id.clone(),
+                target_id: "r0".into(),
+            },
+        )
+        .await;
+        let pf_prep: PrepareGradeResponse = serde_json::from_value(res.unwrap()).unwrap();
+        assert_eq!(pf_prep.grader_digest, ctrl_pf.grader_digest);
+
+        let (res, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_pf.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: pf_rcpts[0].clone(),
+                baseline_execution_receipt_id: pf_rcpts[1].clone(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        let pf_cg: CommitGradeResponse = serde_json::from_value(res.unwrap()).unwrap();
+        pf_cg.validate_shape().unwrap();
+        assert_eq!(
+            pf_cg.grader_receipt_id,
+            formal_grader_receipt_id(&ticket_pf.id, "r0").unwrap()
+        );
+        assert_eq!(pf_cg.grade_capture_id, None);
+        assert_eq!(pf_cg.ticket_lifecycle, TicketLifecycle::Running);
+        {
+            let mut s = store.session().await.unwrap();
+            assert!(
+                s.get::<Value>(
+                    &grader_ctx,
+                    "artifact",
+                    &formal_grade_capture_id(&ticket_pf.id, "r0").unwrap()
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            drop(s);
+        }
+        // Replay on ProgramFixture -> identical grade_capture_id: null, ZERO writes!
+        let audit_pf = store.verify_audit(&admin_ctx).await.unwrap();
+        let (res, _) = send_wire_with(
+            service.clone(),
+            store.clone(),
+            grader_peer_2.clone(),
+            grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_pf.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: pf_rcpts[0].clone(),
+                baseline_execution_receipt_id: pf_rcpts[1].clone(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_value::<CommitGradeResponse>(res.unwrap()).unwrap(),
+            pf_cg
+        );
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_pf);
+
+        // --- PART 6: Security Gates (non-Grader peer, client mismatch, wrong cap.operation, Check 1, Check 2) & V2 Invariance ---
+        let audit_sec = store.verify_audit(&admin_ctx).await.unwrap();
+        for (peer, sec) in [
+            (admin_peer.clone(), admin_secret),
+            (host_peer_1.clone(), host_secret),
+            (worker_peer.clone(), worker_secret),
+        ] {
+            for cmd in [
+                FormalOperatorCommand::PrepareGrade {
+                    ticket_id: ticket_1.id.clone(),
+                    target_id: "r0".into(),
+                },
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket_1.id.clone(),
+                    target_id: "r0".into(),
+                    candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                    baseline_execution_receipt_id: r0_base_rcpt.clone(),
+                    client_code_digest: host.grader_code_digest.clone(),
+                    client_workspace: host.grader_workspace.clone(),
+                },
+            ] {
+                let (res, raw) =
+                    send_wire_with(service.clone(), store.clone(), peer.clone(), sec, cmd).await;
+                assert!(res.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw),
+                    json!({
+                        "status": "refused",
+                        "error": {
+                            "schema_version": "rsia.formal_operator_refusal.v1",
+                            "code": "formal_peer_role_mismatch"
+                        }
+                    })
+                );
+            }
+        }
+        // Client self-report mismatch (code_digest & workspace) -> formal_client_mismatch, ZERO writes.
+        for (bad_code, bad_ws) in [
+            (hash(b"wrong-grader-code"), host.grader_workspace.clone()),
+            (host.grader_code_digest.clone(), "/wrong/grader/ws".into()),
+        ] {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket_1.id.clone(),
+                    target_id: "r0".into(),
+                    candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                    baseline_execution_receipt_id: r0_base_rcpt.clone(),
+                    client_code_digest: bad_code,
+                    client_workspace: bad_ws,
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_client_mismatch"
+                    }
+                })
+            );
+        }
+        // Direct call with mismatched OPERATOR_CREDENTIAL operation -> Forbidden, ZERO writes.
+        {
+            let bad_op_cap = OperatorCredential {
+                namespace: grader_ctx.namespace().into(),
+                actor: grader_ctx.actor().into(),
+                role: Role::Evaluator,
+                host_digest: fingerprint(&service.host).unwrap(),
+                principals: set.clone(),
+                peer: grader_peer.clone(),
+                authority: service.observed.clone(),
+                operation: "commit_grade".into(),
+                request_digest: hash(b"wrong-op-pg"),
+                client_self_report: None,
+            };
+            let out_pg = OPERATOR_CREDENTIAL
+                .scope(
+                    bad_op_cap,
+                    crate::boxed(|| {
+                        service.execute_prepare_grade(
+                            &store,
+                            &grader_ctx,
+                            ticket_1.id.clone(),
+                            "r0".into(),
+                        )
+                    }),
+                )
+                .await;
+            assert!(matches!(out_pg, OperatorOutcome::Error(Error::Forbidden)));
+
+            let bad_op_cap2 = OperatorCredential {
+                namespace: grader_ctx.namespace().into(),
+                actor: grader_ctx.actor().into(),
+                role: Role::Evaluator,
+                host_digest: fingerprint(&service.host).unwrap(),
+                principals: set.clone(),
+                peer: grader_peer.clone(),
+                authority: service.observed.clone(),
+                operation: "prepare_grade".into(),
+                request_digest: hash(b"wrong-op-cg"),
+                client_self_report: Some(ClientSelfReport {
+                    code_digest: host.grader_code_digest.clone(),
+                    workspace: host.grader_workspace.clone(),
+                }),
+            };
+            let out_cg = OPERATOR_CREDENTIAL
+                .scope(
+                    bad_op_cap2,
+                    crate::boxed(|| {
+                        service.execute_commit_grade_at(
+                            &store,
+                            &grader_ctx,
+                            CommitGradeInput {
+                                ticket_id: ticket_1.id.clone(),
+                                target_id: "r0".into(),
+                                candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                                baseline_execution_receipt_id: r0_base_rcpt.clone(),
+                                client_code_digest: host.grader_code_digest.clone(),
+                                client_workspace: host.grader_workspace.clone(),
+                            },
+                            50_000,
+                        )
+                    }),
+                )
+                .await;
+            assert!(matches!(out_cg, OperatorOutcome::Error(Error::Forbidden)));
+        }
+        assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_sec);
+
+        // Registration Check 1 (registration_not_latest before ticket lookup) on BOTH PrepareGrade & CommitGrade.
+        let mut old_host = host.clone();
+        old_host.host_version = "0.9.0-pcg-old".into();
+        old_host.snapshot.host_version = "0.9.0-pcg-old".into();
+        old_host.id = old_host.recompute_id().unwrap();
+        let mut old_set = set.clone();
+        old_set.host_registration_id = old_host.id.clone();
+        old_set.id = format!("formal-principals-{}", old_host.id);
+        old_host.credential_binding_digest = old_set.credential_binding_digest_v2().unwrap();
+        old_host.id = old_host.recompute_id().unwrap();
+        old_set.host_registration_id = old_host.id.clone();
+        old_set.id = format!("formal-principals-{}", old_host.id);
+        let old_loaded: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&old_host).unwrap()).unwrap();
+        crate::boxed(|| {
+            seed_v3_host_store(
+                &store,
+                &admin_ctx,
+                &old_host,
+                &old_loaded,
+                &old_set,
+                None,
+                None,
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+            )
+        })
+        .await;
+        let old_service =
+            std::sync::Arc::new(PrincipalAuthorityService::new(old_loaded, old_set).unwrap());
+        for cmd in [
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: "nonexistent-ticket-for-pg-check1".into(),
+                target_id: "r0".into(),
+            },
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: "nonexistent-ticket-for-cg-check1".into(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                baseline_execution_receipt_id: r0_base_rcpt.clone(),
+                client_code_digest: old_host.grader_code_digest.clone(),
+                client_workspace: old_host.grader_workspace.clone(),
+            },
+        ] {
+            let (res, raw) = send_wire_with(
+                old_service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                cmd,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "registration_not_latest"}
+                    }
+                })
+            );
+        }
+
+        // Registration Check 2 (registration_stale after appending profile v2) on BOTH PrepareGrade & CommitGrade.
+        let mut prof_v2 = prof.clone();
+        prof_v2.version = 2;
+        prof_v2.id = prof_v2.recompute_id().unwrap();
+        let bytes_v2 = serde_json::to_vec(&json!({
+            "credential": admin_secret,
+            "command": FormalOperatorCommand::FreezeProfileComplete {
+                profile: Box::new(prof_v2),
+            },
+        }))
+        .unwrap();
+        let (res_v2, _) = exchange_frame(&service, &store, admin_peer, &bytes_v2).await;
+        res_v2.unwrap();
+        for cmd in [
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+            },
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: r0_cand_rcpt.clone(),
+                baseline_execution_receipt_id: r0_base_rcpt.clone(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            },
+        ] {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                grader_peer.clone(),
+                grader_secret,
+                cmd,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "registration_stale"}
+                    }
+                })
+            );
+        }
+
+        // V2 host invariance: BOTH PrepareGrade and CommitGrade refused with bare refusal, ZERO writes.
+        let v2_store = Store::open(&cwd.join("pcg-v2.sqlite3")).await.unwrap();
+        let mut v2_set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: self_uid + 370,
+                actor: "host-pcg-v2".into(),
+                principal: hash(b"provider-secret-v2-pcg-32-bytes-min"),
+                credential_digest: hash(host_secret.as_bytes()),
+            },
+            grader: principal(self_uid, "grader-pcg-v2", V2_GRADER_SECRET),
+            administrator: principal(self_uid + 372, "admin-pcg-v2", admin_secret),
+            worker: principal(self_uid + 373, "worker-pcg-v2", worker_secret),
+        };
+        let mut v2_host = RegisteredFormalHostV2 {
+            id: String::new(),
+            schema_version: HOST_SCHEMA_V2.into(),
+            namespace: "n".into(),
+            host_id: snapshot.host_id.clone(),
+            host_version: snapshot.host_version.clone(),
+            code_digest: hash(b"host-code-pcg-v2"),
+            grader_code_digest: exe_digest,
+            host_uid: v2_set.host.uid,
+            grader_uid: v2_set.grader.uid,
+            administrator_uid: v2_set.administrator.uid,
+            host_workspace: "/opt/rsia/host-pcg-v2".into(),
+            grader_workspace: cwd_str,
+            grader_credential_environment_key: V2_GRADER_KEY.into(),
+            host_principal: v2_set.host.principal.clone(),
+            grader_principal: v2_set.grader.principal.clone(),
+            administrator_principal: v2_set.administrator.principal.clone(),
+            worker_principal: v2_set.worker.principal.clone(),
+            credential_binding_digest: hash(b"placeholder"),
+            isolated_workspace_digest: hash(b"host-ws-pcg-v2"),
+            grader_workspace_digest: hash(b"grader-ws-pcg-v2"),
+            snapshot,
+            capabilities: caps,
+            host_surface_digest: hash(b"surface-pcg-v2"),
+            adapter_digest: hash(b"adapter-pcg-v2"),
+            authorized_by: v2_set.administrator.actor.clone(),
+        };
+        v2_host.credential_binding_digest = v2_set.credential_binding_digest_v2().unwrap();
+        v2_host.id = v2_host.recompute_id().unwrap();
+        v2_set.host_registration_id = v2_host.id.clone();
+        v2_set.id = format!("formal-principals-{}", v2_host.id);
+        let v2_loaded: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v2_host).unwrap()).unwrap();
+        let v2_service =
+            std::sync::Arc::new(PrincipalAuthorityService::new(v2_loaded, v2_set.clone()).unwrap());
+        let v2_admin_ctx = Context::new("n", &v2_set.administrator.actor, Role::Admin).unwrap();
+        let before_v2 = v2_store.verify_audit(&v2_admin_ctx).await.unwrap();
+        for cmd in [
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r0".into(),
+            },
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_1.id,
+                target_id: "r0".into(),
+                candidate_execution_receipt_id: r0_cand_rcpt,
+                baseline_execution_receipt_id: r0_base_rcpt,
+                client_code_digest: v2_host.grader_code_digest,
+                client_workspace: v2_host.grader_workspace,
+            },
+        ] {
+            let (res, raw) = send_wire_with(
+                v2_service.clone(),
+                v2_store.clone(),
+                peer_for(v2_set.grader.uid, 87500),
+                V2_GRADER_SECRET,
+                cmd,
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            assert_eq!(
+                v2_store.verify_audit(&v2_admin_ctx).await.unwrap(),
+                before_v2
+            );
+        }
         v2_store.close().await;
 
         store.close().await;
