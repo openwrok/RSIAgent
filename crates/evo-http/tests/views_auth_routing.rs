@@ -379,7 +379,8 @@ async fn wired_views_allow_admin_evaluator_observer_with_namespace_isolation_and
         assert!(budgets["as_of_ms"].as_i64().unwrap() > 0);
     }
 
-    // Observer in NS_B sees ONLY NS_B records (strict namespace isolation).
+    // Observer in NS_B sees ONLY NS_B records (strict namespace isolation),
+    // and NS_A callers never see NS_B records.
     let (status, jobs_b) = send_raw(
         &app,
         "POST",
@@ -397,6 +398,7 @@ async fn wired_views_allow_admin_evaluator_observer_with_namespace_isolation_and
         .map(|row| row["job_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids_b, vec!["job-b-01", "job-b-00"]);
+    assert!(ids_b.iter().all(|id| !id.contains("-a-")));
 
     let (status, budgets_b) = send_raw(
         &app,
@@ -410,6 +412,7 @@ async fn wired_views_allow_admin_evaluator_observer_with_namespace_isolation_and
     assert_eq!(status, StatusCode::OK, "{budgets_b}");
     assert_eq!(budgets_b["items"].as_array().unwrap().len(), 1);
     assert_eq!(budgets_b["items"][0]["billing_scope"], "scope-b");
+    assert_ne!(budgets_b["items"][0]["billing_scope"], "scope-a");
 
     // Multi-page pagination over HTTP using Observer token.
     let (status, page1) = send_raw(
@@ -579,7 +582,8 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
     }
 
     // 3. Unwired ViewReader operations return 400 management_operation_not_wired
-    // for Observer, Admin, and Evaluator.
+    // (with no data) for Observer, Admin, and Evaluator, including on malformed
+    // JSON or body-identity payloads because wiring runs before body parsing.
     let unwired_views: Vec<&str> = MANAGEMENT_CATALOG
         .iter()
         .filter(|entry| {
@@ -593,13 +597,15 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
     for op in unwired_views {
         let uri = format!("/v1/manage/{op}");
         for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
-            let (status, answer) = send_raw(&app, "POST", &uri, Some(token), &[], "{}").await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{op}: {answer}");
-            assert_eq!(
-                answer,
-                json!({"error": {"code": "management_operation_not_wired"}}),
-                "{op}"
-            );
+            for body in ["{}", "{malformed", r#"{"actor":"admin-a"}"#] {
+                let (status, answer) = send_raw(&app, "POST", &uri, Some(token), &[], body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{op} ({body}): {answer}");
+                assert_eq!(
+                    answer,
+                    json!({"error": {"code": "management_operation_not_wired"}}),
+                    "{op} ({body})"
+                );
+            }
         }
     }
 
@@ -690,7 +696,23 @@ async fn wired_views_enforce_request_bounds_cursor_and_identity_guards_over_http
         );
     }
 
-    // 4. Body > 16 KiB -> 400 view_bound_exceeded.
+    // 4. Exact 16 KiB body (16,384 bytes) is accepted; 16,385 bytes is
+    // rejected with 400 view_bound_exceeded (plan2:H1-04).
+    let exact_pad = " ".repeat(16 * 1024 - 2);
+    let exact_limit = format!("{{{exact_pad}}}");
+    assert_eq!(exact_limit.len(), 16 * 1024);
+    let (status, answer) = send_raw(
+        &app,
+        "POST",
+        "/v1/manage/view.jobs.list",
+        Some(OBSERVER_A_TOKEN),
+        &[],
+        exact_limit,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "exact 16,384 B body: {answer}");
+    assert_eq!(answer["items"].as_array().unwrap().len(), 3);
+
     let pad = " ".repeat(16 * 1024 - 1);
     let too_big = format!("{{{pad}}}");
     assert_eq!(too_big.len(), 16 * 1024 + 1);
@@ -705,6 +727,20 @@ async fn wired_views_enforce_request_bounds_cursor_and_identity_guards_over_http
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     assert_eq!(answer, json!({"error": {"code": "view_bound_exceeded"}}));
+
+    // Outer 64 KiB HTTP RequestBodyLimitLayer runs before role check (same as
+    // every other route on this server): Agent sending > 64 KiB gets 413.
+    let over_http_limit = " ".repeat(65 * 1024);
+    let (status, _) = send_raw(
+        &app,
+        "POST",
+        "/v1/manage/view.jobs.list",
+        Some(AGENT_TOKEN),
+        &[],
+        over_http_limit,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 
     // 5. page_size bounds & cursor > 512 B -> 400 view_bound_exceeded.
     for body in [
