@@ -769,6 +769,7 @@ async fn extraction_disabled_refuses_every_input_with_zero_work_and_zero_writes(
     // Confirm zero records / events were written to the bank.
     let mut session = store.session().await.unwrap();
     let bank_after = session.memory_bank(&admin, &created.bank_id).await.unwrap();
+    session.commit().await.unwrap();
     assert_eq!(
         (
             bank_after.current_seq,
@@ -780,8 +781,31 @@ async fn extraction_disabled_refuses_every_input_with_zero_work_and_zero_writes(
         (0, 0, 0, 0, false)
     );
 
-    // When enabled, extraction succeeds.
-    let ok = extract_if_enabled(true, &trace, None).unwrap();
+    // Even with `extraction_enabled = true`, the master kill-switch keeps
+    // `extract_if_enabled` closed with 409 `extraction_disabled` and zero work.
+    let before_true = work_done();
+    let err_true = extract_if_enabled(true, &trace, None).unwrap_err();
+    assert_eq!(work_done() - before_true, 0);
+    assert!(
+        matches!(err_true, Error::Conflict(ref code) if code == "extraction_disabled"),
+        "{err_true:?}"
+    );
+    let mut session = store.session().await.unwrap();
+    let bank_after_true = session.memory_bank(&admin, &created.bank_id).await.unwrap();
+    session.commit().await.unwrap();
+    assert_eq!(
+        (
+            bank_after_true.current_seq,
+            bank_after_true.record_count,
+            bank_after_true.active_count,
+            bank_after_true.session_active_count,
+            bank_after_true.extraction_enabled,
+        ),
+        (0, 0, 0, 0, false)
+    );
+
+    // Direct test-feature invocation still exercises the underlying extractor.
+    let ok = extract(&trace, None).unwrap();
     assert_eq!(ok.candidates.len(), 1);
 }
 

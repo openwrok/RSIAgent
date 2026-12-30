@@ -292,6 +292,16 @@ fn inherited_block(previous_summary: &str) -> String {
 }
 
 impl Session {
+    /// Persist extracted memory records in one short write transaction
+    /// (`plan2:D-36`, `plan2:D-37`, `plan2:D-40`, `plan2:A1-08`).
+    ///
+    /// This storage method checks only the bank's `extraction_enabled` flag and
+    /// does not see the engine-level master kill-switch
+    /// (`EXTRACTION_RULES_FINAL`). Every production caller must gate on
+    /// `extract_if_enabled` (or the same master kill-switch, returning `409
+    /// extraction_disabled` with zero writes when `false`) inside the single
+    /// engine entry point (`crates/evo-engine/src/memory_ingest.rs`), as
+    /// enforced statically by `scripts/check_memory_extractor.py`.
     pub async fn ingest_memory_trace(
         &mut self,
         ctx: &Context,

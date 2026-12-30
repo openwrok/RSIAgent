@@ -1426,7 +1426,7 @@ spec = importlib.util.spec_from_file_location("restore_backup", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 con = sqlite3.connect("file:" + sys.argv[2] + "?mode=ro", uri=True)
-keys = sorted("/".join(fact[:3]) for fact in module.protected_facts(con, {"n"}) if len(fact) == 4)
+keys = sorted("/".join(fact[:3]) for fact in module.protected_facts(con, module.database_namespaces(con)) if len(fact) == 4)
 print(json.dumps(keys))
 "#;
     let output = Command::new("python3")
@@ -1491,9 +1491,11 @@ async fn the_script_and_the_reader_select_the_same_objects_in_a_database_holding
 
     let store = Store::open(&scenario.live).await.unwrap();
     put_facts(&store, &facts).await;
-    // a namespace with no revoke watermark is out of scope for both implementations
+    // plan2:D-119: a newly written namespace gets a level-0 revoke watermark
+    // and every namespace in objects is in scope for both implementations.
     let other = Context::new("m", "admin", Role::Admin).unwrap();
     let claim = claim_fact(ConsolidationClaimState::Claimed);
+    all_keys.insert(format!("m/{}/{}", claim.kind, claim.id));
     let mut session = store.session().await.unwrap();
     session
         .put(&other, claim.kind, &claim.id, other.actor(), &claim.body)
@@ -1924,7 +1926,13 @@ fn private_input_v2_fact() -> Fact {
 fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list() {
     let script = std::fs::read_to_string(RESTORE_SCRIPT).unwrap();
     let not_protected = python_tuple(&script, "NOT_PROTECTED_SCHEMAS = (");
-    assert_eq!(not_protected, [PRIVATE_INPUT_SCHEMA_V2]);
+    assert_eq!(
+        not_protected,
+        [
+            PRIVATE_INPUT_SCHEMA_V2,
+            evo_storage::views::FINDING_ACK_SCHEMA
+        ]
+    );
     let protected = &script[script.find("def protected_facts").unwrap()..];
     let protected = &protected[..protected.find("def verify_delta").unwrap()];
     let in_script = python_tuple(protected, "schema in (");

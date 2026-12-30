@@ -1204,6 +1204,68 @@ fn detach_row(catalog: &Value, id: &str) -> (Value, Vec<String>, Vec<Value>) {
     (remainder, columns, row)
 }
 
+fn detach_expected_view_report_insert(
+    before: &Value,
+    after: &Value,
+    report_id: &str,
+    report_digest: &str,
+) -> Value {
+    let before_table = before["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|table| table[0] == "view_report_index")
+        .unwrap();
+    assert!(
+        before_table[2].as_array().unwrap().is_empty(),
+        "legacy fixture starts without view_report_index rows"
+    );
+    let mut remainder = after.clone();
+    let after_table = remainder["tables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|table| table[0] == "view_report_index")
+        .unwrap();
+    let columns: Vec<_> = after_table[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|column| column.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        columns.len(),
+        12,
+        "every view_report_index column must be verified"
+    );
+    let rows = after_table[2].as_array_mut().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected exactly one live view_report_index row"
+    );
+    let removed = rows.remove(0);
+    let row: Vec<Value> = serde_json::from_str(removed.as_str().unwrap()).unwrap();
+    let cell = |name: &str| {
+        let index = columns.iter().position(|column| column == name).unwrap();
+        &row[index]
+    };
+    assert_eq!(cell("namespace"), &json!(["str", NAMESPACE]));
+    assert_eq!(cell("seq"), &json!(["int", 1]));
+    assert_eq!(cell("report_id"), &json!(["str", report_id]));
+    assert_eq!(cell("report_digest"), &json!(["str", report_digest]));
+    assert_eq!(cell("record_kind"), &json!(["str", FORMAL_KIND]));
+    assert_eq!(cell("report_kind"), &json!(["str", "formal"]));
+    assert_eq!(cell("verdict"), &json!(["str", "invalid"]));
+    assert_eq!(cell("grader_isolation"), &json!(["NoneType", null]));
+    assert_eq!(cell("applicable_config_json"), &json!(["str", "null"]));
+    assert_eq!(cell("model_unverified"), &json!(["int", 0]));
+    assert_eq!(cell("state"), &json!(["str", "active"]));
+    assert_eq!(cell("created_at_ms")[0], json!("int"));
+    assert!(cell("created_at_ms")[1].as_i64().unwrap() > 0);
+    remainder
+}
+
 fn assert_only_object_updates(before: &Value, after: &Value, expected: &[(String, Value)]) {
     let mut before_rest = before.clone();
     let mut after_rest = after.clone();
@@ -1547,9 +1609,15 @@ async fn positive_history(case: &str, schema: &str) {
     );
     let after_repeat = catalog(&fixture.db_path);
     persist(&fixture, "after-repeat-full-catalog.json", &after_repeat);
-    assert_only_object_updates(
+    let after_repeat_without_projected_report = detach_expected_view_report_insert(
         &before_repeat,
         &after_repeat,
+        fixture.ticket_id(),
+        &fingerprint(&original_formal.payload).unwrap(),
+    );
+    assert_only_object_updates(
+        &before_repeat,
+        &after_repeat_without_projected_report,
         &[
             (
                 physical_id(TICKET_KIND, fixture.ticket_id()),
