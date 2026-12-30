@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static regression scan (MT-17) and route/tool surface assertions (MT-19).
 
-Honest boundary (plan2:CP-7, plan2:ER-16, plan2:MT-17):
+Honest boundary (plan2:ER-16, plan2:MT-17):
 This scan checks only that RSIA source code contains zero references to host
 configuration paths listed in governance/host-config-paths.txt and zero
 training/weight-tuning substrings listed in governance/vendor-path-denylist.txt.

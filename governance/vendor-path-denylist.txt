@@ -1,4 +1,4 @@
-# Training/weight-tuning code substrings forbidden in RSIA source (plan2:CP-7, plan2:ER-16, plan2:MT-17).
+# Training/weight-tuning code substrings forbidden in RSIA source (plan2:ER-16, plan2:MT-17).
 # Host configuration paths live exclusively in governance/host-config-paths.txt (zero duplicates).
 fine_tun
 fine-tun
