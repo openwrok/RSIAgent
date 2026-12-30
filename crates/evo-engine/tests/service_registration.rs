@@ -1531,8 +1531,33 @@ async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopbac
         assert!(captured[0].contains("Bearer smoke-secret"));
     }
 
-    // 4. 302 redirect, HTTP 503, model mismatch, and empty content (under
-    // frozen `bounded_chat.rs`) all return Uncertain after 1 request.
+    // 4. Empty content with valid protocol fields and usage passes smoke
+    // (plan2:H2-09).
+    let empty_content_json = json!({
+        "id": "chatcmpl-smoke-empty",
+        "model": "example-model",
+        "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+    })
+    .to_string();
+    {
+        let (ep, reqs) = one_shot_http(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_content_json}",
+            empty_content_json.len()
+        ));
+        let mut s = base_spec.clone();
+        s.endpoint = ep;
+        let SmokeOutcome::Passed(charge) = transport.send(&s).await else {
+            panic!("empty content with full usage must pass smoke");
+        };
+        assert_eq!(charge.amount_micros, 10);
+        assert_eq!(charge.provider_request_id, "chatcmpl-smoke-empty");
+        assert_eq!(charge.output_digest, Some(hash(b"")));
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+    }
+
+    // 5. 302 redirect, HTTP 503, model mismatch, non-string content, and
+    // missing choices all return Uncertain after 1 request.
     let mismatch_json = json!({
         "id": "chatcmpl-smoke-2",
         "model": "other-model",
@@ -1540,10 +1565,17 @@ async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopbac
         "usage": {"prompt_tokens": 10, "completion_tokens": 5},
     })
     .to_string();
-    let empty_content_json = json!({
+    let non_string_content_json = json!({
         "id": "chatcmpl-smoke-3",
         "model": "example-model",
-        "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+        "choices": [{"message": {"content": 123}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+    })
+    .to_string();
+    let empty_choices_json = json!({
+        "id": "chatcmpl-smoke-4",
+        "model": "example-model",
+        "choices": [],
         "usage": {"prompt_tokens": 10, "completion_tokens": 0},
     })
     .to_string();
@@ -1555,8 +1587,12 @@ async fn bounded_chat_smoke_transport_sends_through_send_bounded_chat_on_loopbac
             mismatch_json.len()
         ),
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_content_json}",
-            empty_content_json.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{non_string_content_json}",
+            non_string_content_json.len()
+        ),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty_choices_json}",
+            empty_choices_json.len()
         ),
     ] {
         let (ep, reqs) = one_shot_http(http_resp);
@@ -1717,15 +1753,18 @@ async fn stopping_parent_after_opening_sub_root_aborts_before_dispatch_with_zero
     session.commit().await.unwrap();
 }
 
-/// T2 (Ruling 17): empty-string and null `content` responses with complete usage
-/// map to `smoke_uncertain`, write no registration row, hold the full sub-root
-/// reservation with the sub-root stopped, and charge the parent root once.
-// Temporary deviation from the plan2:H2-09 empty-content rule (Ruling 17 A1):
-// under frozen `bounded_chat.rs`, empty or null `content` with complete usage
-// maps to `smoke_uncertain` until the follow-up empty-output switch lands.
+/// Empty-string, null, and missing `content` responses with valid protocol
+/// fields and complete usage pass remote smoke registration (plan2:H2-09),
+/// settle actual cost, stop the sub-root with `smoke_complete`, charge the
+/// parent root once, and write revision 1.
 #[tokio::test]
-async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
-    for (tag, content_val) in [("empty", json!("")), ("null", Value::Null)] {
+async fn empty_null_and_missing_content_with_full_usage_pass_smoke_and_register_service() {
+    let cases = [
+        ("empty", json!({"content": ""})),
+        ("null", json!({"content": Value::Null})),
+        ("missing", json!({})),
+    ];
+    for (tag, message_val) in cases {
         let (dir, store) = funded().await;
         let req_key = format!("reg-empty-{tag}");
         let svc_id = format!("svc-empty-{tag}");
@@ -1733,7 +1772,7 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
         let resp_json = json!({
             "id": format!("chatcmpl-empty-{tag}"),
             "model": "example-model",
-            "choices": [{"message": {"content": content_val}, "finish_reason": "stop"}],
+            "choices": [{"message": message_val, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         })
         .to_string();
@@ -1751,10 +1790,9 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
             sends: sends.clone(),
         };
 
-        conflict(
-            run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport).await,
-            "smoke_uncertain",
-        );
+        run_remote_smoke_registration(&store, &admin(NS), &accepted(&body), &transport)
+            .await
+            .unwrap();
         assert_eq!(sends.load(Ordering::SeqCst), 1, "{tag}");
         assert_eq!(seen.lock().unwrap().len(), 1, "{tag}");
 
@@ -1767,8 +1805,8 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
         assert!(sub_root.stopped, "{tag}");
         assert_eq!(sub_root.stop_reason.as_deref(), Some("smoke_complete"));
         assert_eq!(sub_root.total_limit_micros, 200, "{tag}");
-        assert_eq!(sub_root.reserved_micros, 200, "{tag}");
-        assert_eq!(sub_root.spent_micros, 0, "{tag}");
+        assert_eq!(sub_root.reserved_micros, 0, "{tag}");
+        assert_eq!(sub_root.spent_micros, 10, "{tag}");
 
         let call_id = format!("smoke-call-{}", &hash(scope.as_bytes())[..32]);
         let call = store
@@ -1776,7 +1814,8 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(call.state, BudgetCallState::Uncertain, "{tag}");
+        assert_eq!(call.state, BudgetCallState::Finalized, "{tag}");
+        assert_eq!(call.actual_cost_micros, Some(10), "{tag}");
         assert!(call.execution_closed, "{tag}");
 
         assert_eq!(parent_total(&store).await, PARENT_TOTAL - 200, "{tag}");
@@ -1790,11 +1829,15 @@ async fn empty_and_null_content_with_full_usage_map_to_smoke_uncertain() {
         assert_eq!(limit_amend_rows, 1, "{tag}");
 
         let mut session = store.session().await.unwrap();
-        session
-            .check_service_admissible(&admin(NS), &svc_id)
+        conflict(
+            session.check_service_admissible(&admin(NS), &svc_id).await,
+            "service_already_registered",
+        );
+        session.commit().await.unwrap();
+        let stored = bind(&store, &svc_id, &transport_code_digest())
             .await
             .unwrap();
-        session.commit().await.unwrap();
+        verify_stored_registration(NS, &stored).unwrap();
     }
 }
 

@@ -626,3 +626,20 @@ fn the_credential_comes_from_the_named_variable_and_is_never_shown() {
     assert!(shown.contains("service-a"));
     assert!(!shown.contains(env!("CARGO_MANIFEST_DIR")));
 }
+
+#[tokio::test]
+async fn empty_null_and_missing_content_remain_refused_for_routed_transport() {
+    for message in [
+        json!({"content": ""}),
+        json!({"content": Value::Null}),
+        json!({}),
+    ] {
+        let body = json!({
+            "id": "chatcmpl-empty-routed",
+            "model": "fixture-model",
+            "choices": [{"message": message, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+        });
+        assert_uncertain_once(Reply::Json(body.to_string())).await;
+    }
+}

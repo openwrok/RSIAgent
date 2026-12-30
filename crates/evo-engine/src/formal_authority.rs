@@ -6542,6 +6542,7 @@ impl RegisteredExternalTransport {
             expected_model: &self.provider.provider_model,
             input_micros_per_million_tokens: self.provider.input_micros_per_million_tokens,
             output_micros_per_million_tokens: self.provider.output_micros_per_million_tokens,
+            allow_empty_output: false,
         })
         .await?;
         let completion = crate::broker::TransportCompletion {
