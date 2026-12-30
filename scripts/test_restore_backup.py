@@ -2085,6 +2085,32 @@ class NewNamespaceRestoreTests(unittest.TestCase):
         self.add(self.anchor, "ns-new", mark=None)
         self.assert_refused(self.NO_WATERMARK)
 
+    def test_a_new_namespace_with_only_audit_rows_needs_a_watermark_row(self):
+        audit = "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES('ns-new','{}','p','d')"
+        con = connect(self.anchor)
+        con.execute(audit)
+        con.close()
+        self.assert_refused(self.NO_WATERMARK)
+        con = connect(self.anchor)
+        con.execute("INSERT INTO revoke_watermark VALUES('ns-new',?,?)", self.LEVEL_0)
+        con.close()
+        self.assert_accepted(["ns-new"])
+
+    def test_a_tombstone_at_level_0_is_refused(self):
+        self.add(self.anchor, "ns-new", kind="tombstone")
+        self.assert_refused("namespace added after the backup has a tombstone at revocation level 0")
+
+    def test_a_later_revocation_of_a_namespace_the_manifest_does_not_know_is_refused(self):
+        self.add(self.scenario.history, "ns-old", mark=None)
+        self.backup = self.scenario.backup("with-ns-old")
+        self.add(self.anchor, "ns-old")
+        self.assert_accepted([])
+        shutil.rmtree(self.scenario.base / "restored")
+        con = connect(self.anchor)
+        con.execute("UPDATE revoke_watermark SET seq=1,digest=? WHERE namespace='ns-old'", (sha256_text("1"),))
+        con.close()
+        self.assert_refused("namespace without a watermark in the backup was revoked later; make a fresh backup")
+
     def test_a_protected_kind_in_a_new_namespace_is_refused(self):
         self.add(self.anchor, "ns-new", kind="budget")
         self.assert_refused(self.FACT_CHANGED)

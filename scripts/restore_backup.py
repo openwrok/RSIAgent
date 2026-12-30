@@ -633,7 +633,7 @@ UNCOMPARED_STORED_SCHEMAS = (
 
 def database_namespaces(con):
     # The root_budget% tables need no entry here: protected_facts compares them whole.
-    return {row[0] for row in con.execute("SELECT namespace FROM revoke_watermark UNION SELECT namespace FROM objects")}
+    return {row[0] for row in con.execute("SELECT namespace FROM revoke_watermark UNION SELECT namespace FROM objects UNION SELECT namespace FROM audit")}
 
 def protected_facts(con,namespaces):
     # Conservative restore: later consumption requires a new backup; never reset a ledger.
@@ -743,6 +743,13 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
                 raise IsolationError("namespace added after the backup has no revoke watermark")
             if mark!=(0,"0"*64):
                 raise IsolationError("namespace added after the backup is not at revocation level 0; make a fresh backup")
+            if trusted.execute("SELECT 1 FROM objects WHERE namespace=? AND kind='tombstone'",(ns,)).fetchone():
+                raise IsolationError("namespace added after the backup has a tombstone at revocation level 0")
+        # The delta covers only the namespaces of the manifest: a later revocation elsewhere would be lost.
+        for ns in sorted(backed_up-base.keys()):
+            mark=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
+            if mark not in (None,(0,"0"*64)):
+                raise IsolationError("namespace without a watermark in the backup was revoked later; make a fresh backup")
         for entry in entries:
             ns=entry["namespace"]; seq,digest=base[ns]
             latest=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
