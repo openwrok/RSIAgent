@@ -3,13 +3,14 @@
 //!
 //! Opens the target Phase-1 database without running migrations and without
 //! creating missing files (`open_upgrade_database`), executes the full
-//! read-only scan first, and only on non-`--check` passes with zero hard
-//! blockers and matching `--accept-listed` commits level-0 watermarks + kernel-
-//! readable 5-key audit rows in one transaction, checkpoints WAL with
-//! `PRAGMA wal_checkpoint(TRUNCATE)`, builds a non-WAL `VACUUM INTO` snapshot
-//! with complete `blobs/` and a 7-key `rsia.backup.v2` manifest, self-verifies,
-//! and atomically publishes both the snapshot directory and its empty
-//! `rsia.revoke_delta.v1` file.
+//! read-only scan first (leaving the main database file and any uncheckpointed
+//! `-wal` unchanged, while SQLite itself may create or update `-shm`), and only
+//! on non-`--check` passes with zero hard blockers and matching
+//! `--accept-listed` commits level-0 watermarks + kernel-readable 5-key audit
+//! rows in one transaction, checkpoints WAL with `PRAGMA wal_checkpoint(TRUNCATE)`,
+//! builds a non-WAL `VACUUM INTO` snapshot with complete `blobs/` and a 7-key
+//! `rsia.backup.v2` manifest, self-verifies, and atomically publishes both the
+//! snapshot directory and its empty `rsia.revoke_delta.v1` file.
 
 use crate::internal;
 use crate::lifecycle::{

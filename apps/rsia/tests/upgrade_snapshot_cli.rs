@@ -339,11 +339,12 @@ fn cli_normal_path_check_mode_capacity_full_and_arg_errors() {
     let fix_skill = Phase1Fixture::new("skill-cap");
     run_python(
         r#"
-import pathlib, sqlite3, sys
+import json, pathlib, sqlite3, sys
 con = sqlite3.connect(sys.argv[1])
+digest = "e" * 64
 con.executemany(
-    "INSERT INTO objects(namespace, kind, id, owner, body) VALUES('ns_s', 'artifact', ?, 'admin', '{\"schema_version\":\"rsia.release_candidate.v2\"}')",
-    [(f"rc-{i}",) for i in range(1000)],
+    "INSERT INTO objects(namespace, kind, id, owner, body) VALUES('ns_s', 'artifact', ?, 'admin', ?)",
+    [(f"rc-{i}", json.dumps({"id": f"rc-{i}", "schema_version": "rsia.release_candidate.v2", "bundle_digest": digest})) for i in range(1000)],
 )
 con.commit()
 con.execute("PRAGMA wal_checkpoint(TRUNCATE);")

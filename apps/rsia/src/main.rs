@@ -211,6 +211,10 @@ enum Command {
     /// Render host MCP or hook configuration snippets to stdout without opening a data directory.
     McpConfig(mcp_config_cli::McpConfigArgs),
     /// Offline pre-upgrade scanner, level-0 watermark backfill, and non-WAL snapshot creator.
+    ///
+    /// With `--check`, opens the database strictly read-only: when an uncheckpointed `-wal` is
+    /// present, the main database file and `-wal` remain unchanged, while SQLite may create or
+    /// update `-shm`.
     #[command(name = "upgrade-snapshot")]
     UpgradeSnapshot {
         #[arg(long = "data-dir")]
