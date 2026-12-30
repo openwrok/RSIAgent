@@ -60937,14 +60937,16 @@ print(json.dumps(result, sort_keys=True))
         let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
         let bytes = payload.to_vec();
         let client_task = tokio::spawn(async move {
-            client
+            if client
                 .write_u32(u32::try_from(bytes.len()).unwrap())
                 .await
-                .unwrap();
-            client.write_all(&bytes).await.unwrap();
-            client.flush().await.unwrap();
+                .is_ok()
+            {
+                let _ = client.write_all(&bytes).await;
+                let _ = client.flush().await;
+            }
             let mut resp = Vec::new();
-            client.read_to_end(&mut resp).await.unwrap();
+            let _ = client.read_to_end(&mut resp).await;
             resp
         });
         let server_res = owner.serve_connection_with_peer(&mut server, peer).await;
@@ -61158,34 +61160,34 @@ print(json.dumps(result, sort_keys=True))
         (rec, dep)
     }
 
-    struct H212Fixture {
-        db_path: std::path::PathBuf,
-        owner: Option<OwnedPrincipalAuthority>,
-        host: RegisteredFormalHostV3,
-        loaded: LoadedRegisteredFormalHost,
-        set: RegisteredPrincipalSet,
-        meter: RegisteredResourceInstrumentation,
-        prof: FrozenCompilerProfileV2,
-        root: EmptyRootAuthorization,
-        admin_ctx: Context,
-        worker_ctx: Context,
-        grader_ctx: Context,
-        host_ctx: Context,
-        admin_peer: crate::executor::ObservedPeerIdentity,
-        worker_peer: crate::executor::ObservedPeerIdentity,
-        grader_peer: crate::executor::ObservedPeerIdentity,
-        host_peer: crate::executor::ObservedPeerIdentity,
-        admin_secret: &'static str,
-        worker_secret: &'static str,
-        grader_secret: &'static str,
-        host_secret: &'static str,
-        mandatory_context: &'static str,
-        src_1_id: String,
-        src_1_digest: String,
-        watermark_seq: u64,
+    pub(super) struct H212Fixture {
+        pub(super) db_path: std::path::PathBuf,
+        pub(super) owner: Option<OwnedPrincipalAuthority>,
+        pub(super) host: RegisteredFormalHostV3,
+        pub(super) loaded: LoadedRegisteredFormalHost,
+        pub(super) set: RegisteredPrincipalSet,
+        pub(super) meter: RegisteredResourceInstrumentation,
+        pub(super) prof: FrozenCompilerProfileV2,
+        pub(super) root: EmptyRootAuthorization,
+        pub(super) admin_ctx: Context,
+        pub(super) worker_ctx: Context,
+        pub(super) grader_ctx: Context,
+        pub(super) host_ctx: Context,
+        pub(super) admin_peer: crate::executor::ObservedPeerIdentity,
+        pub(super) worker_peer: crate::executor::ObservedPeerIdentity,
+        pub(super) grader_peer: crate::executor::ObservedPeerIdentity,
+        pub(super) host_peer: crate::executor::ObservedPeerIdentity,
+        pub(super) admin_secret: &'static str,
+        pub(super) worker_secret: &'static str,
+        pub(super) grader_secret: &'static str,
+        pub(super) host_secret: &'static str,
+        pub(super) mandatory_context: &'static str,
+        pub(super) src_1_id: String,
+        pub(super) src_1_digest: String,
+        pub(super) watermark_seq: u64,
     }
 
-    async fn build_h2_12_bootstrapped_fixture(
+    pub(super) async fn build_h2_12_bootstrapped_fixture(
         cwd: &std::path::Path,
         db_name: &str,
         profile_id: &str,
@@ -61465,18 +61467,18 @@ print(json.dumps(result, sort_keys=True))
     }
 
     impl H212Fixture {
-        fn owner(&self) -> &OwnedPrincipalAuthority {
+        pub(super) fn owner(&self) -> &OwnedPrincipalAuthority {
             self.owner.as_ref().expect("authority must be open")
         }
 
-        async fn stop_authority(&mut self) {
+        pub(super) async fn stop_authority(&mut self) {
             if let Some(owner) = self.owner.take() {
                 owner.store.close().await;
                 drop(owner);
             }
         }
 
-        async fn start_authority(&mut self) {
+        pub(super) async fn start_authority(&mut self) {
             assert!(self.owner.is_none());
             self.owner = Some(
                 open_owned_authority(&self.db_path, self.loaded.clone(), self.set.clone()).await,
@@ -61484,7 +61486,7 @@ print(json.dumps(result, sort_keys=True))
         }
     }
 
-    async fn stage_and_issue_ticket(
+    pub(super) async fn stage_and_issue_ticket(
         fx: &H212Fixture,
         tag: &str,
         currency: &str,
@@ -63101,6 +63103,1079 @@ print(json.dumps(result, sort_keys=True))
         }
 
         mock_task.abort();
+        fx.owner().store.close().await;
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+mod h2_12_e2e_part2_tests {
+    use super::*;
+    use crate::formal_authority::h2_12_e2e_part1_tests::{
+        build_h2_12_bootstrapped_fixture, exchange_owned_frame, persistent_db_snapshot,
+        send_owned_cmd, stage_and_issue_ticket,
+    };
+    use crate::formal_authority::serving_witness_observation_tests::{
+        observation_v2_json, put_serving_audit, valid_v3_host_and_set,
+    };
+    use crate::streaming_evaluator::ExecutionSide;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    /// `plan2:H2-12` (4): verifies all 19 `serving_principal` places directly
+    /// and confirms the normative grep over production `formal_authority.rs`
+    /// matches `governance/record-formats.toml`'s `serving_identity` inventory
+    /// with zero unlisted sites.
+    #[tokio::test]
+    async fn h2_12_part4_all_19_serving_places_and_regex_inventory_membership() {
+        const CHILD: &str = "RSIA_H212_P4_CHILD";
+        const SERVING_KEY: &str = "RSIA_H212_P4_SERVING_KEY";
+        const SERVING_SECRET: &str = "h212-p4-serving-secret-32-bytes01!";
+        const DONE: &str = "H212_PART4_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::h2_12_e2e_part2_tests::h2_12_part4_all_19_serving_places_and_regex_inventory_membership",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        // Part A: Run scripts/check_record_formats.py and verify exact regex inventory membership.
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let check_out = std::process::Command::new("python3")
+            .arg(repo_root.join("scripts/check_record_formats.py"))
+            .args(["--repo-root"])
+            .arg(repo_root)
+            .output()
+            .expect("check_record_formats.py must execute");
+        let check_stdout = String::from_utf8_lossy(&check_out.stdout);
+        assert!(
+            check_out.status.success(),
+            "check_record_formats.py failed:\nstdout={check_stdout}\nstderr={}",
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+        assert!(
+            check_stdout.contains("serving identity place 17, found by reading: principal_set")
+        );
+        assert!(
+            check_stdout
+                .contains("serving identity place 18, found by reading: require_principal_action")
+        );
+        assert!(
+            check_stdout
+                .contains("serving identity place 19, found by reading: read_typed_closure")
+        );
+
+        let audit_script = r##"
+import re, sys, tomllib
+from collections import Counter
+from pathlib import Path
+
+root = Path(sys.argv[1])
+reg = tomllib.loads((root / "governance/record-formats.toml").read_text(encoding="utf-8"))
+places = reg["serving_place"]
+assert sorted(p["n"] for p in places) == list(range(1, 20)), "must declare places 1..=19"
+inv = next(i for i in reg["inventory"] if i["id"] == "serving_identity")
+expected_pattern = r"grader_(uid|code_digest|workspace|pid|executable_digest|credential_environment_key|principal)\b|principals\.grader|set\.grader|service\.grader|self\.grader|process_principal\(|cap\.authority|authority\.(uid|pid|executable_digest)|observed\.(pid|uid)"
+assert inv["pattern"] == expected_pattern, f"pattern drifted: {inv['pattern']}"
+
+raw = (root / "crates/evo-engine/src/formal_authority.rs").read_text(encoding="utf-8")
+lines = raw.split("\n")
+test_mod = re.compile(r"(\s*)(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+\s*\{")
+at = 0
+while at < len(lines):
+    if lines[at].strip() == "#[cfg(test)]":
+        start = at + 1
+        while start < len(lines) and lines[start].strip().startswith("#["):
+            start += 1
+        opened = test_mod.match(lines[start]) if start < len(lines) else None
+        if opened:
+            closing = opened[1] + "}"
+            end = next((n for n in range(start + 1, len(lines)) if lines[n] == closing), None)
+            if end is not None:
+                lines[at : end + 1] = [""] * (end + 1 - at)
+                at = end
+    at += 1
+
+item_re = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe)\s+)*fn\s+(\w+)"
+    r"|^(?:pub(?:\([^)]*\))?\s+)?(struct|enum|impl|trait|const|static|type)\b(?:<[^>]*>)?\s*(\w+)"
+)
+pat = re.compile(expected_pattern)
+found = Counter()
+item = "top"
+for line in lines:
+    m = item_re.match(line)
+    if m:
+        item = m[1] or f"{m[2]} {m[3]}"
+    if pat.search(line):
+        found[f"crates/evo-engine/src/formal_authority.rs::{item}"] += 1
+
+listed = inv["sites"]
+assert dict(found) == listed, f"mismatch found={dict(found)} listed={listed}"
+print(f"SERVING_INVENTORY_EXACT_MATCH sites={len(listed)} lines={sum(listed.values())}")
+"##;
+        let audit_out = std::process::Command::new("python3")
+            .args(["-c", audit_script])
+            .arg(repo_root)
+            .output()
+            .expect("python3 serving_identity audit must execute");
+        let audit_stdout = String::from_utf8_lossy(&audit_out.stdout);
+        assert!(
+            audit_out.status.success() && audit_stdout.contains("SERVING_INVENTORY_EXACT_MATCH"),
+            "audit failed:\nstdout={audit_stdout}\nstderr={}",
+            String::from_utf8_lossy(&audit_out.stderr)
+        );
+
+        // Part B: Direct behavioral assertions across ALL 19 serving_principal places (1..=19).
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let self_uid = std::fs::metadata(&cwd).unwrap().uid();
+        let self_obs = observe_current_formal_client_self().unwrap();
+        let (v3_host, v3_set) = valid_v3_host_and_set(
+            self_uid,
+            self_obs.code_digest.clone(),
+            self_obs.workspace.clone(),
+            SERVING_KEY,
+            SERVING_SECRET,
+        );
+        let loaded_v3: LoadedRegisteredFormalHost = v3_host.clone().into();
+        let admin_ctx =
+            Context::new(&v3_host.namespace, &v3_set.administrator.actor, Role::Admin).unwrap();
+        let grader_ctx =
+            Context::new(&v3_host.namespace, &v3_set.grader.actor, Role::Evaluator).unwrap();
+        let serving_ctx = Context::new(
+            &v3_host.namespace,
+            &v3_host.serving_principal.actor,
+            Role::Worker,
+        )
+        .unwrap();
+
+        let mut verified_places: BTreeSet<u8> = BTreeSet::new();
+
+        // Place 2 (process_principal): V3 returns serving_principal for Role::Worker, never grader/Role::Evaluator.
+        {
+            let proc_obs =
+                process_principal(&serving_ctx, &loaded_v3, &v3_set, Role::Worker).unwrap();
+            assert_eq!(proc_obs.uid, v3_host.serving_principal.uid);
+            assert_eq!(
+                proc_obs.executable_digest,
+                v3_host.serving_principal.code_digest
+            );
+            assert_eq!(proc_obs.workspace, v3_host.serving_principal.workspace);
+            assert_ne!(proc_obs.uid, v3_host.grader_uid);
+            assert!(process_principal(&grader_ctx, &loaded_v3, &v3_set, Role::Evaluator).is_err());
+            verified_places.insert(2);
+        }
+
+        // Place 7 (PrincipalAuthorityService::new): accepts self as serving_principal, refuses wrong serving_uid.
+        {
+            let svc = PrincipalAuthorityService::new(loaded_v3.clone(), v3_set.clone()).unwrap();
+            assert_eq!(svc.observed.uid, v3_host.serving_principal.uid);
+            let mut wrong_host = v3_host.clone();
+            wrong_host.serving_principal.uid = v3_host.serving_principal.uid.wrapping_add(111);
+            let wrong_loaded: LoadedRegisteredFormalHost = wrong_host.into();
+            assert!(PrincipalAuthorityService::new(wrong_loaded, v3_set.clone()).is_err());
+            verified_places.insert(7);
+        }
+
+        // Place 8 (PrincipalAuthorityService::execute(Bootstrap)): V3 refused on unowned service.
+        {
+            let svc = PrincipalAuthorityService::new(loaded_v3.clone(), v3_set.clone()).unwrap();
+            let tmp_store = Store::open(&cwd.join("p4-unowned.sqlite3")).await.unwrap();
+            assert!(
+                svc.execute(&tmp_store, &admin_ctx, FormalOperatorCommand::Bootstrap)
+                    .await
+                    .is_err()
+            );
+            tmp_store.close().await;
+            verified_places.insert(8);
+        }
+
+        // Place 14 (serve_owned / validate_serving_socket_parent): requires serving_principal.uid & 0750, rejects symlink & bad mode.
+        {
+            let ok_dir = cwd.join("sock-ok-0750");
+            std::fs::create_dir(&ok_dir).unwrap();
+            std::fs::set_permissions(&ok_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+            validate_serving_socket_parent(&loaded_v3, &ok_dir.join("formal.sock")).unwrap();
+
+            let bad_mode_dir = cwd.join("sock-bad-0755");
+            std::fs::create_dir(&bad_mode_dir).unwrap();
+            std::fs::set_permissions(&bad_mode_dir, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert!(
+                validate_serving_socket_parent(&loaded_v3, &bad_mode_dir.join("formal.sock"))
+                    .is_err()
+            );
+
+            let symlink_dir = cwd.join("sock-symlink");
+            std::os::unix::fs::symlink(&ok_dir, &symlink_dir).unwrap();
+            assert!(
+                validate_serving_socket_parent(&loaded_v3, &symlink_dir.join("formal.sock"))
+                    .is_err()
+            );
+            verified_places.insert(14);
+        }
+
+        // Places 1, 17 (principal_set), 15, 16 (bootstrap_complete), 3, 4, 6, 18 (operator/persist/require action),
+        // 5 (record_grader_action), 11, 12 (preflight_current_candidate_principal), 13 (check_provider_source_scope),
+        // 9 (capture_independent_grade), 10 (issue_complete_authority_in_session), 19 (read_typed_closure).
+        let fx = build_h2_12_bootstrapped_fixture(
+            &cwd,
+            "p4",
+            "default:reference-host:http",
+            SERVING_KEY,
+            SERVING_SECRET,
+            "p4",
+        )
+        .await;
+        {
+            let mut s = fx.owner().store.session().await.unwrap();
+            // Places 15 & 16: Bootstrap wrote PrincipalSetObservationV2 with serving_* and formal.serving witness.
+            let obs: PrincipalSetObservationV2 =
+                s.need(&fx.admin_ctx, "artifact", &fx.set.id).await.unwrap();
+            assert_eq!(obs.schema_version, PRINCIPAL_SET_OBSERVATION_SCHEMA_V2);
+            assert_eq!(obs.serving_uid, fx.host.serving_principal.uid);
+            assert_eq!(
+                obs.serving_executable_digest,
+                fx.host.serving_principal.code_digest
+            );
+            assert_eq!(obs.serving_workspace, fx.host.serving_principal.workspace);
+            verified_places.insert(15);
+            verified_places.insert(16);
+
+            // Places 1 & 17: principal_set accepts V3 observation with Admin + formal.serving witness,
+            // and refuses Evaluator-only observation.
+            let loaded_set = principal_set(&mut s, &fx.admin_ctx, &fx.loaded)
+                .await
+                .unwrap();
+            assert_eq!(loaded_set.id, fx.set.id);
+            verified_places.insert(1);
+            verified_places.insert(17);
+
+            // Place 13: V3 provider registration recorded PrincipalAction with serving authority fields.
+            let prov_action_id =
+                principal_action_id("artifact", &fx.prof.provider_registration_id, Role::Admin)
+                    .unwrap();
+            let prov_action: PrincipalAction = s
+                .need(&fx.admin_ctx, "artifact", &prov_action_id)
+                .await
+                .unwrap();
+            assert_eq!(prov_action.authority_uid, fx.host.serving_principal.uid);
+            assert_eq!(
+                prov_action.authority_executable_digest,
+                fx.host.serving_principal.code_digest
+            );
+            assert_ne!(prov_action.authority_uid, fx.host.grader_uid);
+            verified_places.insert(13);
+
+            // Places 3, 4, 6, 18: PrincipalAction on FreezeProfileComplete verified via require_principal_action
+            // (serving authority fields + formal.serving witness + owner == serving.actor).
+            let prof_val = serde_json::to_value(&fx.prof).unwrap();
+            require_principal_action(
+                &mut s,
+                &fx.admin_ctx,
+                &fx.loaded,
+                "artifact",
+                &fx.prof.id,
+                &prof_val,
+                Role::Admin,
+            )
+            .await
+            .unwrap();
+            verified_places.insert(3);
+            verified_places.insert(4);
+            verified_places.insert(6);
+            verified_places.insert(18);
+
+            // Place 19: read_typed_closure accepts V3 host + observation.v2 + action with formal.serving witness,
+            // and refuses a tampered action signed only by Evaluator!
+            read_typed_closure(
+                &mut s,
+                &fx.admin_ctx,
+                &[
+                    ("artifact".into(), fx.host.id.clone()),
+                    ("artifact".into(), fx.set.id.clone()),
+                    ("artifact".into(), prov_action_id.clone()),
+                ],
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        // Negative check for places 1, 6, 17, 18, 19 on a clean scratch store: Evaluator-only witness MUST fail!
+        {
+            let neg_store = Store::open(&cwd.join("p4-neg.sqlite3")).await.unwrap();
+            let mut s = neg_store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &v3_host.id,
+                admin_ctx.actor(),
+                &v3_host,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &v3_host.id, &v3_host)
+                .await
+                .unwrap();
+            let obs_val = observation_v2_json(&v3_host, &v3_set, 55);
+            s.put(
+                &serving_ctx,
+                "artifact",
+                &v3_set.id,
+                serving_ctx.actor(),
+                &obs_val,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &v3_set.id, &obs_val)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &grader_ctx, "artifact", &v3_set.id, &obs_val)
+                .await
+                .unwrap();
+            assert!(principal_set(&mut s, &admin_ctx, &loaded_v3).await.is_err());
+            assert!(
+                read_typed_closure(
+                    &mut s,
+                    &admin_ctx,
+                    &[("artifact".into(), v3_set.id.clone())]
+                )
+                .await
+                .is_err()
+            );
+            // Adding formal.serving witness makes both principal_set and read_typed_closure pass!
+            put_serving_audit(
+                &mut s,
+                &v3_host.namespace,
+                serving_ctx.actor(),
+                "artifact",
+                &v3_set.id,
+                &obs_val,
+            )
+            .await;
+            principal_set(&mut s, &admin_ctx, &loaded_v3).await.unwrap();
+            read_typed_closure(
+                &mut s,
+                &admin_ctx,
+                &[("artifact".into(), v3_set.id.clone())],
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+            neg_store.close().await;
+            verified_places.insert(19);
+        }
+
+        // Places 5, 9, 10, 11, 12: StageByReference + preflight_current_candidate_principal + RegisterControlCurrent + CommitGrade!
+        let (cid, bundle, _ctrl, ticket) =
+            stage_and_issue_ticket(&fx, "p4", "USD", "pricing-v1").await;
+        {
+            // Places 11 & 12: preflight_current_candidate_principal refuses grader authority_uid and accepts serving authority!
+            let binding_id = format!(
+                "compiler-binding-{}",
+                fingerprint(&(cid.as_str(), &bundle.digest)).unwrap()
+            );
+            let mut s = fx.owner().store.session().await.unwrap();
+            let stored_binding: crate::release_store::CurrentPersistedCompilerBinding = s
+                .need(&fx.admin_ctx, "artifact", &binding_id)
+                .await
+                .unwrap();
+            let stored_cand: crate::release_store::CurrentReleaseCandidateRecord =
+                s.need(&fx.admin_ctx, "artifact", &cid).await.unwrap();
+            let bad_cap = OperatorCredential {
+                role: Role::Worker,
+                namespace: fx.host.namespace.clone(),
+                actor: fx.set.worker.actor.clone(),
+                operation: "stage".into(),
+                request_digest: fingerprint(&stored_cand).unwrap(),
+                host_digest: fingerprint(&fx.loaded).unwrap(),
+                principals: fx.set.clone(),
+                peer: fx.worker_peer.clone(),
+                authority: crate::executor::ObservedProcessIdentity {
+                    pid: std::process::id(),
+                    uid: fx.host.grader_uid,
+                    executable_digest: fx.host.grader_code_digest.clone(),
+                    workspace: fx.host.grader_workspace.clone(),
+                },
+                client_self_report: None,
+            };
+            assert!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        bad_cap,
+                        preflight_current_candidate_principal(
+                            &mut s,
+                            &fx.worker_ctx,
+                            &stored_binding.binding,
+                            &stored_cand,
+                        ),
+                    )
+                    .await
+                    .is_err()
+            );
+            let ok_cap = OperatorCredential {
+                role: Role::Worker,
+                namespace: fx.host.namespace.clone(),
+                actor: fx.set.worker.actor.clone(),
+                operation: "stage".into(),
+                request_digest: fingerprint(&stored_cand).unwrap(),
+                host_digest: fingerprint(&fx.loaded).unwrap(),
+                principals: fx.set.clone(),
+                peer: fx.worker_peer.clone(),
+                authority: fx.owner().service.observed.clone(),
+                client_self_report: None,
+            };
+            OPERATOR_CREDENTIAL
+                .scope(
+                    ok_cap,
+                    preflight_current_candidate_principal(
+                        &mut s,
+                        &fx.worker_ctx,
+                        &stored_binding.binding,
+                        &stored_cand,
+                    ),
+                )
+                .await
+                .unwrap();
+            verified_places.insert(11);
+            verified_places.insert(12);
+        }
+        {
+            // Place 5 (record_grader_action): records authority_* from serving_principal and peer_* from SO_PEERCRED grader,
+            // refusing grader_uid in authority.uid!
+            let subj_id = "place5-grader-subject";
+            let subj_body = json!({"schema_version": "rsia.fixture.v1", "id": subj_id});
+            let mut s = fx.owner().store.session().await.unwrap();
+            let bad_cap = OperatorCredential {
+                role: Role::Evaluator,
+                namespace: fx.host.namespace.clone(),
+                actor: fx.set.grader.actor.clone(),
+                operation: "issue_report".into(),
+                request_digest: hash(b"p5-req"),
+                host_digest: fingerprint(&fx.loaded).unwrap(),
+                principals: fx.set.clone(),
+                peer: fx.grader_peer.clone(),
+                authority: crate::executor::ObservedProcessIdentity {
+                    pid: std::process::id(),
+                    uid: fx.host.grader_uid,
+                    executable_digest: fx.host.grader_code_digest.clone(),
+                    workspace: fx.host.grader_workspace.clone(),
+                },
+                client_self_report: None,
+            };
+            assert!(
+                OPERATOR_CREDENTIAL
+                    .scope(
+                        bad_cap,
+                        record_grader_action(
+                            &mut s,
+                            &fx.grader_ctx,
+                            &fx.loaded,
+                            "artifact",
+                            subj_id,
+                            &subj_body,
+                            "issue_report",
+                        ),
+                    )
+                    .await
+                    .is_err()
+            );
+            let ok_cap = OperatorCredential {
+                role: Role::Evaluator,
+                namespace: fx.host.namespace.clone(),
+                actor: fx.set.grader.actor.clone(),
+                operation: "issue_report".into(),
+                request_digest: hash(b"p5-req"),
+                host_digest: fingerprint(&fx.loaded).unwrap(),
+                principals: fx.set.clone(),
+                peer: fx.grader_peer.clone(),
+                authority: fx.owner().service.observed.clone(),
+                client_self_report: None,
+            };
+            OPERATOR_CREDENTIAL
+                .scope(
+                    ok_cap,
+                    record_grader_action(
+                        &mut s,
+                        &fx.grader_ctx,
+                        &fx.loaded,
+                        "artifact",
+                        subj_id,
+                        &subj_body,
+                        "issue_report",
+                    ),
+                )
+                .await
+                .unwrap();
+            let act_id = principal_action_id("artifact", subj_id, Role::Evaluator).unwrap();
+            let act: PrincipalAction = s.need(&fx.admin_ctx, "artifact", &act_id).await.unwrap();
+            assert_eq!(act.authority_uid, fx.host.serving_principal.uid);
+            assert_eq!(
+                act.authority_executable_digest,
+                fx.host.serving_principal.code_digest
+            );
+            assert_eq!(act.peer_uid, fx.set.grader.uid);
+            assert_eq!(act.peer_pid, fx.grader_peer.pid());
+            s.commit().await.unwrap();
+            verified_places.insert(5);
+        }
+
+        // Place 9: CommitGrade uses SO_PEERCRED grader peer + self-report without reading grader env var.
+        let t0 = &ticket.targets[0];
+        let mut rcpts = Vec::new();
+        for side in [ExecutionSide::Candidate, ExecutionSide::Baseline] {
+            let (pr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::PrepareExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: t0.target_id.clone(),
+                    side,
+                    mandatory_context: fx.mandatory_context.into(),
+                    task_input_utf8: format!("task-input-p4-{}", t0.target_id),
+                    max_cost_micros: 50,
+                    lease_seconds: 3_600,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            )
+            .await;
+            let prep: PrepareExecutionResponse = serde_json::from_value(pr.unwrap()).unwrap();
+            let body = json!({
+                "id": format!("chatcmpl-p4-{side:?}"),
+                "model": "model-v3",
+                "choices": [{"message": {"role": "assistant", "content": r#"{"answer":"ok"}"#}}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+            })
+            .to_string();
+            let (cr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.host_peer.clone(),
+                fx.host_secret,
+                FormalOperatorCommand::CommitExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: t0.target_id.clone(),
+                    side,
+                    dispatch_id: prep.dispatch_id,
+                    latency_micros: 200,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                    outcome: CommitExecutionOutcome::Response {
+                        response_utf8: body,
+                    },
+                },
+            )
+            .await;
+            let com: CommitExecutionResponse = serde_json::from_value(cr.unwrap()).unwrap();
+            rcpts.push(com.receipt_id.unwrap());
+        }
+        let (cgr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.grader_peer.clone(),
+            fx.grader_secret,
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket.id.clone(),
+                target_id: t0.target_id.clone(),
+                candidate_execution_receipt_id: rcpts[0].clone(),
+                baseline_execution_receipt_id: rcpts[1].clone(),
+                client_code_digest: fx.host.grader_code_digest.clone(),
+                client_workspace: fx.host.grader_workspace.clone(),
+            },
+        )
+        .await;
+        let cg: CommitGradeResponse = serde_json::from_value(cgr.unwrap()).unwrap();
+        let grade_cap_id = cg.grade_capture_id.unwrap();
+        {
+            let mut s = fx.owner().store.session().await.unwrap();
+            let gcap: IndependentGradeCapture = attested_read(
+                &mut s,
+                &fx.admin_ctx,
+                "artifact",
+                &grade_cap_id,
+                Role::Evaluator,
+            )
+            .await
+            .unwrap();
+            assert_eq!(gcap.grader_uid, fx.set.grader.uid);
+            assert_eq!(gcap.grader_pid, fx.grader_peer.pid().unwrap());
+            assert_eq!(gcap.grader_code_digest, fx.host.grader_code_digest);
+            verified_places.insert(9);
+        }
+
+        // Place 10: verify_per_target_grader_pid_independence enforces per-target PID separation
+        // while permitting OS PID reuse across distinct targets!
+        {
+            // Different target reuses host PID 500 as grader PID on second target -> ALLOWED!
+            verify_per_target_grader_pid_independence(&[(500, 501, 600), (700, 701, 500)]).unwrap();
+            // Same target shares host PID 500 == grader PID 500 -> REFUSED!
+            assert!(
+                verify_per_target_grader_pid_independence(&[(500, 501, 500), (700, 701, 800)])
+                    .is_err()
+            );
+            verified_places.insert(10);
+        }
+
+        let expected_all_19: BTreeSet<u8> = (1..=19).collect();
+        assert_eq!(
+            verified_places, expected_all_19,
+            "all 19 serving_principal places must be asserted"
+        );
+
+        fx.owner().store.close().await;
+        println!("{DONE}");
+    }
+
+    /// `plan2:H2-12` (5): `Status`, `PrepareGrade`, and `CaptureCost` preserve
+    /// the exact full-database persistent table snapshot (zero writes), and
+    /// `CommitGrade`, `PrepareGrade`, and `Status` never leak scores or answers.
+    #[tokio::test]
+    async fn h2_12_part5_readonly_commands_zero_writes_and_zero_score_or_answer_leak() {
+        const CHILD: &str = "RSIA_H212_P5_CHILD";
+        const SERVING_KEY: &str = "RSIA_H212_P5_SERVING_KEY";
+        const SERVING_SECRET: &str = "h212-p5-serving-secret-32-bytes01!";
+        const DONE: &str = "H212_PART5_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::h2_12_e2e_part2_tests::h2_12_part5_readonly_commands_zero_writes_and_zero_score_or_answer_leak",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        fn assert_no_score_or_answer_fields(val: &Value, label: &str) {
+            const FORBIDDEN_KEYS: &[&str] = &[
+                "score",
+                "scores",
+                "candidate_score",
+                "baseline_score",
+                "delta",
+                "gain",
+                "verdict",
+                "passed",
+                "oracle",
+                "expected_answer",
+                "expected_answer_json",
+                "answer",
+                "output_utf8",
+                "response_utf8",
+                "task_input_utf8",
+                "points",
+            ];
+            fn walk(v: &Value, label: &str) {
+                match v {
+                    Value::Object(map) => {
+                        for (k, child) in map {
+                            assert!(
+                                !FORBIDDEN_KEYS.contains(&k.as_str()),
+                                "{label} leaked forbidden key {k:?} in {v}"
+                            );
+                            walk(child, label);
+                        }
+                    }
+                    Value::Array(arr) => {
+                        for item in arr {
+                            walk(item, label);
+                        }
+                    }
+                    Value::String(s) => {
+                        assert!(
+                            !s.contains("\"answer\"") && !s.contains("task-input-p5"),
+                            "{label} leaked raw answer/input string: {s}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            walk(val, label);
+        }
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let pid = "default:reference-host:http";
+        let fx =
+            build_h2_12_bootstrapped_fixture(&cwd, "p5", pid, SERVING_KEY, SERVING_SECRET, "p5")
+                .await;
+        let (_cid, _bundle, _ctrl, ticket) =
+            stage_and_issue_ticket(&fx, "p5", "USD", "pricing-v1").await;
+
+        // 1) Status before executions: exact persistent DB snapshot equality + no score/answer leak.
+        for (peer, secret) in [
+            (&fx.host_peer, fx.host_secret),
+            (&fx.grader_peer, fx.grader_secret),
+            (&fx.admin_peer, fx.admin_secret),
+        ] {
+            let before = persistent_db_snapshot(&fx.db_path);
+            let (sr, _) = send_owned_cmd(
+                fx.owner(),
+                peer.clone(),
+                secret,
+                FormalOperatorCommand::Status {
+                    ticket_id: Some(ticket.id.clone()),
+                    pointer_profile_id: Some(pid.into()),
+                },
+            )
+            .await;
+            let val = sr.unwrap();
+            assert_no_score_or_answer_fields(&val, "Status(reserved)");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // 2) Drive all targets; check PrepareGrade zero-write & zero-leak AND CommitGrade zero-leak on every target!
+        for target in &ticket.targets {
+            let mut rcpts = Vec::new();
+            for side in [ExecutionSide::Candidate, ExecutionSide::Baseline] {
+                let (pr, _) = send_owned_cmd(
+                    fx.owner(),
+                    fx.host_peer.clone(),
+                    fx.host_secret,
+                    FormalOperatorCommand::PrepareExecution {
+                        ticket_id: ticket.id.clone(),
+                        target_id: target.target_id.clone(),
+                        side,
+                        mandatory_context: fx.mandatory_context.into(),
+                        task_input_utf8: format!("task-input-p5-{}", target.target_id),
+                        max_cost_micros: 50,
+                        lease_seconds: 3_600,
+                        client_code_digest: fx.host.code_digest.clone(),
+                        client_workspace: fx.host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                let prep: PrepareExecutionResponse = serde_json::from_value(pr.unwrap()).unwrap();
+                let body = json!({
+                    "id": format!("chatcmpl-p5-{}-{side:?}", target.target_id),
+                    "model": "model-v3",
+                    "choices": [{"message": {"role": "assistant", "content": r#"{"answer":"ok"}"#}}],
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 50}
+                })
+                .to_string();
+                let (cr, _) = send_owned_cmd(
+                    fx.owner(),
+                    fx.host_peer.clone(),
+                    fx.host_secret,
+                    FormalOperatorCommand::CommitExecution {
+                        ticket_id: ticket.id.clone(),
+                        target_id: target.target_id.clone(),
+                        side,
+                        dispatch_id: prep.dispatch_id,
+                        latency_micros: 210,
+                        client_code_digest: fx.host.code_digest.clone(),
+                        client_workspace: fx.host.host_workspace.clone(),
+                        outcome: CommitExecutionOutcome::Response {
+                            response_utf8: body,
+                        },
+                    },
+                )
+                .await;
+                let com: CommitExecutionResponse = serde_json::from_value(cr.unwrap()).unwrap();
+                rcpts.push(com.receipt_id.unwrap());
+            }
+
+            let before_pg = persistent_db_snapshot(&fx.db_path);
+            let (pgr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::PrepareGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target.target_id.clone(),
+                },
+            )
+            .await;
+            let pg_val = pgr.unwrap();
+            assert_no_score_or_answer_fields(&pg_val, "PrepareGrade");
+            assert_eq!(
+                persistent_db_snapshot(&fx.db_path),
+                before_pg,
+                "PrepareGrade must write zero rows"
+            );
+
+            let (cgr, _) = send_owned_cmd(
+                fx.owner(),
+                fx.grader_peer.clone(),
+                fx.grader_secret,
+                FormalOperatorCommand::CommitGrade {
+                    ticket_id: ticket.id.clone(),
+                    target_id: target.target_id.clone(),
+                    candidate_execution_receipt_id: rcpts[0].clone(),
+                    baseline_execution_receipt_id: rcpts[1].clone(),
+                    client_code_digest: fx.host.grader_code_digest.clone(),
+                    client_workspace: fx.host.grader_workspace.clone(),
+                },
+            )
+            .await;
+            let cg_val = cgr.unwrap();
+            assert_no_score_or_answer_fields(&cg_val, "CommitGrade");
+        }
+
+        // 3) SealBudget, then CaptureCost -> exact persistent DB snapshot equality (zero writes)!
+        let (sbr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.admin_peer.clone(),
+            fx.admin_secret,
+            FormalOperatorCommand::SealBudget {
+                ticket_id: ticket.id.clone(),
+                reason: "seal-h212-p5".into(),
+            },
+        )
+        .await;
+        sbr.unwrap();
+        let before_cc = persistent_db_snapshot(&fx.db_path);
+        let (ccr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: ticket.id.clone(),
+                profile_registration_id: fx.prof.id.clone(),
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let _cap: CaptureCostResponse = serde_json::from_value(ccr.unwrap()).unwrap();
+        assert_eq!(
+            persistent_db_snapshot(&fx.db_path),
+            before_cc,
+            "CaptureCost must write zero rows"
+        );
+
+        // Status after SealBudget: still zero writes & zero score/answer leak!
+        let before_st2 = persistent_db_snapshot(&fx.db_path);
+        let (sr2, _) = send_owned_cmd(
+            fx.owner(),
+            fx.grader_peer.clone(),
+            fx.grader_secret,
+            FormalOperatorCommand::Status {
+                ticket_id: Some(ticket.id.clone()),
+                pointer_profile_id: Some(pid.into()),
+            },
+        )
+        .await;
+        assert_no_score_or_answer_fields(&sr2.unwrap(), "Status(ready_for_final)");
+        assert_eq!(persistent_db_snapshot(&fx.db_path), before_st2);
+
+        fx.owner().store.close().await;
+        println!("{DONE}");
+    }
+
+    /// `plan2:H2-12` (6): a full 2 MiB provider response is accepted by
+    /// `CommitExecution`, while requests exceeding each per-command frame limit
+    /// (5 MiB `CommitExecution`, 2 MiB `RecordCost`, 1 MiB default & non-Host)
+    /// are rejected with zero database writes.
+    #[tokio::test]
+    async fn h2_12_part6_two_mib_provider_response_and_per_command_frame_caps() {
+        const CHILD: &str = "RSIA_H212_P6_CHILD";
+        const SERVING_KEY: &str = "RSIA_H212_P6_SERVING_KEY";
+        const SERVING_SECRET: &str = "h212-p6-serving-secret-32-bytes01!";
+        const DONE: &str = "H212_PART6_OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let ws = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::h2_12_e2e_part2_tests::h2_12_part6_two_mib_provider_response_and_per_command_frame_caps",
+                    "--nocapture",
+                ])
+                .current_dir(ws.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "stdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let pid = "default:reference-host:http";
+        let fx =
+            build_h2_12_bootstrapped_fixture(&cwd, "p6", pid, SERVING_KEY, SERVING_SECRET, "p6")
+                .await;
+        let (_cid, _bundle, _ctrl, ticket) =
+            stage_and_issue_ticket(&fx, "p6", "USD", "pricing-v1").await;
+        let t0 = &ticket.targets[0];
+
+        // 1) Prepare target 0 Candidate and submit an EXACT 2 MiB (2,097,152-byte) valid provider response!
+        let (pr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::PrepareExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: t0.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                mandatory_context: fx.mandatory_context.into(),
+                task_input_utf8: format!("task-input-p6-{}", t0.target_id),
+                max_cost_micros: 50,
+                lease_seconds: 3_600,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+            },
+        )
+        .await;
+        let prep: PrepareExecutionResponse = serde_json::from_value(pr.unwrap()).unwrap();
+
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        let prefix = r#"{"id":"chatcmpl-2mib-p6","model":"model-v3","choices":[{"message":{"role":"assistant","content":"{\"answer\":\"ok\"}"}}],"usage":{"prompt_tokens":1000,"completion_tokens":50},"padding":""#;
+        let suffix = r#""}"#;
+        let pad_len = TWO_MIB - prefix.len() - suffix.len();
+        let mut two_mib_resp = String::with_capacity(TWO_MIB);
+        two_mib_resp.push_str(prefix);
+        two_mib_resp.extend(std::iter::repeat_n('x', pad_len));
+        two_mib_resp.push_str(suffix);
+        assert_eq!(two_mib_resp.len(), TWO_MIB);
+
+        let (cr, _) = send_owned_cmd(
+            fx.owner(),
+            fx.host_peer.clone(),
+            fx.host_secret,
+            FormalOperatorCommand::CommitExecution {
+                ticket_id: ticket.id.clone(),
+                target_id: t0.target_id.clone(),
+                side: ExecutionSide::Candidate,
+                dispatch_id: prep.dispatch_id.clone(),
+                latency_micros: 450,
+                client_code_digest: fx.host.code_digest.clone(),
+                client_workspace: fx.host.host_workspace.clone(),
+                outcome: CommitExecutionOutcome::Response {
+                    response_utf8: two_mib_resp,
+                },
+            },
+        )
+        .await;
+        let com: CommitExecutionResponse = serde_json::from_value(cr.unwrap()).unwrap();
+        assert_eq!(com.response_usable, Some(true));
+        assert!(com.receipt_id.is_some());
+        assert!(com.capture_id.is_some());
+
+        // 2) Over-cap frames for EVERY tier -> rejected with ZERO database writes!
+        let before = persistent_db_snapshot(&fx.db_path);
+
+        // Tier A: Host CommitExecution > 5 MiB (rejected at length pre-parse).
+        {
+            let over_5mib = vec![b' '; MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES + 1];
+            let (r, raw) = exchange_owned_frame(fx.owner(), fx.host_peer.clone(), &over_5mib).await;
+            assert!(r.is_err());
+            assert!(raw.is_empty(), "pre-auth over-frame must close silently");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // Tier B: Host RecordCost > 2 MiB (passes 5 MiB pre-parse, rejected by per-command 2 MiB cap!).
+        {
+            let huge_meter = "m".repeat(MAX_RECORD_COST_REQUEST_FRAME_BYTES);
+            let payload = serde_json::to_vec(&json!({
+                "credential": fx.host_secret,
+                "command": FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket.id.clone(),
+                    profile_registration_id: fx.prof.id.clone(),
+                    meter_response_utf8: huge_meter,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            }))
+            .unwrap();
+            assert!(payload.len() > MAX_RECORD_COST_REQUEST_FRAME_BYTES);
+            assert!(payload.len() <= MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES);
+            let (r, raw) = exchange_owned_frame(fx.owner(), fx.host_peer.clone(), &payload).await;
+            assert!(r.is_err());
+            assert!(raw.is_empty(), "over-cap RecordCost must close silently");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // Tier C: Host default command (PrepareExecution) > 1 MiB (passes 5 MiB pre-parse, rejected by 1 MiB default cap!).
+        {
+            let huge_ctx = "c".repeat(MAX_DEFAULT_REQUEST_FRAME_BYTES);
+            let payload = serde_json::to_vec(&json!({
+                "credential": fx.host_secret,
+                "command": FormalOperatorCommand::PrepareExecution {
+                    ticket_id: ticket.id.clone(),
+                    target_id: t0.target_id.clone(),
+                    side: ExecutionSide::Baseline,
+                    mandatory_context: huge_ctx,
+                    task_input_utf8: format!("task-input-p6-{}", t0.target_id),
+                    max_cost_micros: 50,
+                    lease_seconds: 3_600,
+                    client_code_digest: fx.host.code_digest.clone(),
+                    client_workspace: fx.host.host_workspace.clone(),
+                },
+            }))
+            .unwrap();
+            assert!(payload.len() > MAX_DEFAULT_REQUEST_FRAME_BYTES);
+            assert!(payload.len() <= MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES);
+            let (r, raw) = exchange_owned_frame(fx.owner(), fx.host_peer.clone(), &payload).await;
+            assert!(r.is_err());
+            assert!(
+                raw.is_empty(),
+                "over-cap PrepareExecution must close silently"
+            );
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
+        // Tier D: Non-Host peers (Grader, Admin, Worker) > 1 MiB rejected at pre-parse with 0 writes!
+        for (label, peer) in [
+            ("grader", fx.grader_peer.clone()),
+            ("admin", fx.admin_peer.clone()),
+            ("worker", fx.worker_peer.clone()),
+        ] {
+            let over_1mib = vec![b' '; MAX_DEFAULT_REQUEST_FRAME_BYTES + 1];
+            let (r, raw) = exchange_owned_frame(fx.owner(), peer, &over_1mib).await;
+            assert!(r.is_err(), "{label} over 1 MiB must fail");
+            assert!(raw.is_empty(), "{label} over 1 MiB must close silently");
+            assert_eq!(persistent_db_snapshot(&fx.db_path), before);
+        }
+
         fx.owner().store.close().await;
         println!("{DONE}");
     }
