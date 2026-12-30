@@ -30,6 +30,7 @@ use evo_core::curriculum::ProbeTerminal;
 use evo_core::replay::{ReplaySimulationProfile, WorldPartition};
 use evo_core::strategy::{ElasticPolicyV1, ExplorationCapsV1};
 use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, now};
+pub use evo_storage::memory::banks::InstanceKind;
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -835,6 +836,12 @@ impl ManagementDispatcher {
         dispatcher.optimization_runtime =
             Some(Arc::new(OptimizationSource::PerJob(Box::new(factory))));
         Ok(dispatcher)
+    }
+
+    /// Applies process-level configuration for synchronous management commands.
+    pub fn with_command_config(mut self, config: CommandConfig) -> Self {
+        self.command_config = config;
+        self
     }
 
     /// Lets a test reach the oversized closing without millions of ledger rows.
