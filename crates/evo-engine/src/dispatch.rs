@@ -5056,6 +5056,32 @@ fn invalid_field(field: &'static str) -> CommandError {
     CommandError::detailed("invalid_input", [("field", serde_json::json!(field))])
 }
 
+fn validate_development_control_selectors_with<T, K, F>(
+    value: &Value,
+    mut parse_and_validate: F,
+) -> std::result::Result<Vec<T>, CommandError>
+where
+    K: Ord,
+    F: FnMut(&Value) -> std::result::Result<(K, T), CommandError>,
+{
+    let Some(items) = value.as_array() else {
+        return Err(invalid_field("task_selectors"));
+    };
+    if items.is_empty() || items.len() > DEV_CONTROL_MAX_TASKS {
+        return Err(invalid_field("task_selectors"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::with_capacity(items.len());
+    for item in items {
+        let (key, parsed) = parse_and_validate(item)?;
+        if !seen.insert(key) {
+            return Err(invalid_field("task_selectors"));
+        }
+        resolved.push(parsed);
+    }
+    Ok(resolved)
+}
+
 fn validate_development_control_selectors(
     value: &Value,
 ) -> std::result::Result<
@@ -5069,15 +5095,7 @@ fn validate_development_control_selectors(
     use evo_core::evaluation::config_precedence_generator::{
         ClosedCaseSelector, Layers, generate_case, parse_case_selector,
     };
-    let Some(items) = value.as_array() else {
-        return Err(invalid_field("task_selectors"));
-    };
-    if items.is_empty() || items.len() > DEV_CONTROL_MAX_TASKS {
-        return Err(invalid_field("task_selectors"));
-    }
-    let mut seen = BTreeSet::new();
-    let mut resolved = Vec::with_capacity(items.len());
-    for item in items {
+    validate_development_control_selectors_with(value, |item| {
         let parsed = parse_case_selector(item).map_err(|_| invalid_field("task_selectors"))?;
         let ClosedCaseSelector::Task {
             template,
@@ -5096,9 +5114,6 @@ fn validate_development_control_selectors(
             placement.code(),
             seed.number(),
         );
-        if !seen.insert(key) {
-            return Err(invalid_field("task_selectors"));
-        }
         let case = generate_case(parsed).map_err(|_| invalid_field("task_selectors"))?;
         if case.data_use() != DataUse::Development {
             return Err(invalid_field("task_selectors"));
@@ -5114,9 +5129,8 @@ fn validate_development_control_selectors(
             "placement": placement.code(),
             "seed": seed.number(),
         });
-        resolved.push((parsed, canonical));
-    }
-    Ok(resolved)
+        Ok((key, (parsed, canonical)))
+    })
 }
 
 fn validate_development_control_submit_stateless(
@@ -11069,6 +11083,35 @@ impl ManagementDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_control_selector_limit_accepts_64_distinct_and_refuses_65_distinct() {
+        let parse_id = |item: &Value| {
+            let id = item
+                .as_u64()
+                .ok_or_else(|| invalid_field("task_selectors"))?;
+            Ok((id, id))
+        };
+        assert!(matches!(
+            validate_development_control_selectors_with(&serde_json::json!([]), parse_id),
+            Err(CommandError::Refusal {
+                code: "invalid_input",
+                details: Some(map),
+            }) if map.get("field") == Some(&serde_json::json!("task_selectors"))
+        ));
+        let sixty_four = Value::Array((0u64..64).map(|i| serde_json::json!(i)).collect());
+        let ok = validate_development_control_selectors_with(&sixty_four, parse_id).unwrap();
+        assert_eq!(ok.len(), 64);
+
+        let sixty_five = Value::Array((0u64..65).map(|i| serde_json::json!(i)).collect());
+        assert!(matches!(
+            validate_development_control_selectors_with(&sixty_five, parse_id),
+            Err(CommandError::Refusal {
+                code: "invalid_input",
+                details: Some(map),
+            }) if map.get("field") == Some(&serde_json::json!("task_selectors"))
+        ));
+    }
 
     #[test]
     fn new_operation_families_are_disjoint_stubs() {
