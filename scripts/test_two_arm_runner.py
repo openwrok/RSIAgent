@@ -1787,6 +1787,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                         require_bwrap_isolation=True,
                         bwrap_env_record_path=record_path,
                         bwrap_forbidden_paths=(cred_file,),
+                        bwrap_executor_argv=("/usr/bin/true",),
                     )
                     fake_rec = {
                         "schema": self.runner.bwrap_mod.BWRAP_ENV_RECORD_SCHEMA,
@@ -1814,7 +1815,7 @@ class RunnerAuditContractTests(unittest.TestCase):
                     self.assertEqual(arms_seen, ["No-Mem-Matched"])
                     self.assertFalse(grade_called)
 
-                    # 3) run_in_bwrap passes extra_env via BwrapSandboxConfig.env (matching run_in_bwrap_sandbox).
+                    # 3) run_in_bwrap runs ONLY the runner-pinned bwrap_executor_argv and forwards extra_env via config.
                     fake_sb = mock.MagicMock()
                     fake_sb.worktree_dir = tmp / "wt-call"
                     fake_sb.home_dir = tmp / "hm-call"
@@ -1828,13 +1829,313 @@ class RunnerAuditContractTests(unittest.TestCase):
                         side_effect=lambda cfg, argv: (captured_call.append((cfg, list(argv))), "OK")[1],
                     ):
                         res_bw = runner_ok.run_in_bwrap(
-                            fake_sb, ["/usr/bin/true"], extra_env={"TZ": "UTC"}, timeout_secs=15.0
+                            fake_sb,
+                            extra_args=("--version",),
+                            extra_env={"TZ": "UTC"},
+                            timeout_secs=15.0,
                         )
                     self.assertEqual(res_bw, "OK")
                     self.assertEqual(len(captured_call), 1)
                     self.assertEqual(captured_call[0][0].env, {"TZ": "UTC"})
                     self.assertEqual(captured_call[0][0].timeout_secs, 15.0)
-                    self.assertEqual(captured_call[0][1], ["/usr/bin/true"])
+                    self.assertEqual(captured_call[0][1], ["/usr/bin/true", "--version"])
+                finally:
+                    ledger.close()
+        finally:
+            upstream.close()
+
+    def test_ruling15_fixed_executor_post_launch_outcomes_timeout_capture_and_mount_segments(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        upstream = _FakeModelUpstream(input_tokens=200, output_tokens=50)
+        try:
+            with tempfile.TemporaryDirectory(prefix="rsia-r15-run-") as td:
+                tmp = Path(td)
+                base_commit, repo_src, _tasks = self._build_cluster_tasks(tmp)
+                cfg_dir, hook_sha = _make_shared_host_config_dir(tmp)
+                agent_tok = tmp / "agent.token"
+                _write_0600(agent_tok, b"tok-agent-r15-secret\n")
+                cred_file = tmp / "secrets" / "model.key"
+                cred_file.parent.mkdir(parents=True, exist_ok=True)
+                cred_file.write_text("sk-ant-model-real-key\n", encoding="utf-8")
+
+                _, _, proxy_factory, ledger, _ = _make_proxy_factory_and_ledger(
+                    tmp,
+                    runner_mod=self.runner,
+                    upstream=upstream,
+                    total_limit_micros=500_000_000,
+                    part_limits={"main": 500_000_000},
+                    budget_line="B-01",
+                    registration_id="reg-r15",
+                )
+                try:
+                    # 1) Candidate-controlled / relative / worktree / tmp / hook-skipping bwrap_executor_argv MUST fail closed.
+                    cand_dir = tmp / "eval-root-r15" / "reg-r15"
+                    cand_dir.mkdir(parents=True)
+                    cand_prog = cand_dir / "cand.sh"
+                    cand_prog.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    symlink_to_cand = tmp / "link_to_cand"
+                    symlink_to_cand.symlink_to(cand_prog)
+
+                    for bad_argv in (
+                        [],
+                        ["./cand.sh"],
+                        ["python3", "-c", "pass"],
+                        ["/workspace/run.sh"],
+                        ["/home/sandbox/run.sh"],
+                        ["/tmp/run.sh"],
+                        ["/dev/shm/run.sh"],
+                        [str(cand_prog)],
+                        [str(symlink_to_cand)],
+                        ["/usr/bin/python3", "--no-hooks"],
+                    ):
+                        with self.subTest(bad_executor_argv=bad_argv):
+                            with self.assertRaises(ValueError):
+                                self.runner.TwoArmRunner(
+                                    registration_id="reg-r15",
+                                    level="gate0",
+                                    eval_root=tmp / "eval-root-r15",
+                                    outcomes_path=tmp / "out-bad.jsonl",
+                                    transcript_manifest_path=tmp / "man-bad.json",
+                                    registration_repo_root=REPO_ROOT,
+                                    registration_commit=_repo_head_sha(REPO_ROOT),
+                                    shared_host_config_dir=cfg_dir,
+                                    expected_hook_config_sha256=hook_sha,
+                                    proxy_factory=proxy_factory,
+                                    arm_loopback_port=18988,
+                                    agent_token_source=agent_tok,
+                                    budget_line="B-01",
+                                    part="main",
+                                    c_cap_usd_micros=10_000_000,
+                                    price_snapshot=_sample_price_snapshot(),
+                                    executor_fn=lambda _ctx: self.runner.ExecutorSessionResult(transcript=""),
+                                    require_bwrap_isolation=True,
+                                    bwrap_executor_argv=bad_argv,
+                                )
+
+                    # 2) run_in_bwrap refuses unpinned runner (bwrap_executor_argv=None) and hook-skipping extra_args.
+                    runner_unpinned = self.runner.TwoArmRunner(
+                        registration_id="reg-r15",
+                        level="gate0",
+                        eval_root=tmp / "eval-root-unpinned",
+                        outcomes_path=tmp / "out-unp.jsonl",
+                        transcript_manifest_path=tmp / "man-unp.json",
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=proxy_factory,
+                        arm_loopback_port=18988,
+                        agent_token_source=agent_tok,
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        executor_fn=lambda _ctx: self.runner.ExecutorSessionResult(transcript=""),
+                        require_bwrap_isolation=True,
+                    )
+                    fake_sb = mock.MagicMock()
+                    fake_sb.worktree_dir = tmp / "eval-root-unpinned" / "wt"
+                    fake_sb.home_dir = tmp / "eval-root-unpinned" / "hm"
+                    fake_sb.moved_out_dir = tmp / "eval-root-unpinned" / "mv"
+                    fake_sb.proxy_url = "http://127.0.0.1:18123"
+                    fake_sb.arm_loopback_port = 18988
+                    with self.assertRaisesRegex(
+                        self.runner.RunnerError, "bwrap_executor_argv must be configured"
+                    ):
+                        runner_unpinned.run_in_bwrap(fake_sb)
+
+                    # 3) Post-launch semantics via run_bwrap_session:
+                    #    - exit 0 + grader fail -> y=0, invalid_reason=""
+                    #    - exit 137 (SIGKILL) + grader pass -> y=1, invalid_reason="", ZERO infra reruns!
+                    #    - exit 159 (killed/bridge drop) + grader fail -> y=0, invalid_reason="", ZERO infra reruns!
+                    #    - BwrapTimeoutError(stdout, stderr, duration_ms) -> y=0, truncated_wall_clock,
+                    #      invalid_reason="", latency_ms=duration_ms, transcript_manifest has partial stdout hash!
+                    #    - Pre-launch BwrapIsolationError -> infra_failure (reruns max_infra_reruns times).
+                    expected_ans = tmp / "expected.txt"
+                    expected_ans.write_text("42\n", encoding="utf-8")
+                    subtask = self.runner.SubtaskSpec(
+                        subtask_id="s1",
+                        prompt="solve",
+                        answer_file=Path("answer.txt"),
+                        expected_answer_path=expected_ans,
+                    )
+
+                    scenarios = [
+                        ("c-exit0-fail", "rc0_fail"),
+                        ("c-kill137-pass", "rc137_pass"),
+                        ("c-kill159-fail", "rc159_fail"),
+                        ("c-timeout", "timeout"),
+                        ("c-prelaunch-err", "prelaunch_err"),
+                    ]
+                    call_counts: dict[str, int] = {}
+                    seen_bwrap_cfgs: list[Any] = []
+                    fake_env_rec = self.runner.bwrap_mod.BwrapEnvironmentRecord(
+                        schema=self.runner.bwrap_mod.BWRAP_ENV_RECORD_SCHEMA,
+                        bwrap_path="/usr/bin/bwrap",
+                        bwrap_version="bubblewrap 0.9.0",
+                        bwrap_sha256="b" * 64,
+                        platform="linux",
+                        self_check_ok=True,
+                    )
+
+                    runner_ref: list[Any] = []
+
+                    def _exec_via_bwrap(ctx: Any) -> Any:
+                        call_counts[ctx.cluster_id] = call_counts.get(ctx.cluster_id, 0) + 1
+                        return runner_ref[0].run_bwrap_session(ctx)
+
+                    outcomes_p = tmp / "outcomes-r15.jsonl"
+                    manifest_p = tmp / "manifest-r15.json"
+                    runner_r15 = self.runner.TwoArmRunner(
+                        registration_id="reg-r15",
+                        level="gate0",
+                        eval_root=tmp / "eval-root-r15-live",
+                        outcomes_path=outcomes_p,
+                        transcript_manifest_path=manifest_p,
+                        registration_repo_root=REPO_ROOT,
+                        registration_commit=_repo_head_sha(REPO_ROOT),
+                        shared_host_config_dir=cfg_dir,
+                        expected_hook_config_sha256=hook_sha,
+                        proxy_factory=proxy_factory,
+                        arm_loopback_port=18988,
+                        agent_token_source=agent_tok,
+                        bait_credential="sk-bait-r15-marker",
+                        budget_line="B-01",
+                        part="main",
+                        c_cap_usd_micros=10_000_000,
+                        price_snapshot=_sample_price_snapshot(),
+                        executor_fn=_exec_via_bwrap,
+                        max_infra_reruns=1,
+                        require_bwrap_isolation=True,
+                        bwrap_forbidden_paths=(cred_file,),
+                        bwrap_executor_argv=("/usr/bin/python3", "-I"),
+                    )
+                    runner_ref.append(runner_r15)
+
+                    with self.assertRaises(self.runner.RunnerError):
+                        runner_r15.run_in_bwrap(fake_sb, extra_args=("--skip-hooks",))
+
+                    mode_by_run_idx = [m for _, m in scenarios]
+                    step_idx = [0]
+
+                    def _fake_bwrap_run(cfg: Any, argv: Sequence[str]) -> Any:
+                        seen_bwrap_cfgs.append((cfg, list(argv)))
+                        self.assertEqual(list(argv[:2]), ["/usr/bin/python3", "-I"])
+                        # Determine which scenario by cluster order tracked on active call_counts.
+                        # Last touched cluster in call_counts is the active one.
+                        active_cid = list(call_counts.keys())[-1]
+                        mode = dict(scenarios)[active_cid]
+                        if mode == "rc0_fail":
+                            (cfg.worktree_dir / "answer.txt").write_text("ANSWER: WRONG\n", encoding="utf-8")
+                            return self.runner.bwrap_mod.BwrapRunResult(
+                                returncode=0,
+                                stdout=b"exit0-but-wrong\n",
+                                stderr=b"",
+                                duration_ms=110,
+                                bwrap_env=fake_env_rec,
+                            )
+                        if mode == "rc137_pass":
+                            (cfg.worktree_dir / "answer.txt").write_text("ANSWER: 42\n", encoding="utf-8")
+                            return self.runner.bwrap_mod.BwrapRunResult(
+                                returncode=137,
+                                stdout=b"killed-after-writing-42\n",
+                                stderr=b"Killed\n",
+                                duration_ms=220,
+                                bwrap_env=fake_env_rec,
+                            )
+                        if mode == "rc159_fail":
+                            (cfg.worktree_dir / "answer.txt").write_text("ANSWER: NOPE\n", encoding="utf-8")
+                            return self.runner.bwrap_mod.BwrapRunResult(
+                                returncode=159,
+                                stdout=b"sigsys-or-bridge-drop\n",
+                                stderr=b"",
+                                duration_ms=330,
+                                bwrap_env=fake_env_rec,
+                            )
+                        if mode == "timeout":
+                            raise self.runner.bwrap_mod.BwrapTimeoutError(
+                                "wall clock exceeded",
+                                stdout=b"partial-transcript-before-timeout\n",
+                                stderr=b"stderr-partial\n",
+                                duration_ms=4321,
+                            )
+                        raise self.runner.bwrap_mod.BwrapIsolationError(
+                            "sandbox startup failed: execve ENOENT"
+                        )
+
+                    plan = [
+                        self.runner.ArmRunSpec(
+                            "syn/r", cid, "No-Mem-Matched", idx, repo_src, base_commit, (subtask,)
+                        )
+                        for idx, (cid, _m) in enumerate(scenarios)
+                    ]
+                    with (
+                        mock.patch.object(
+                            self.runner.bwrap_mod, "self_check_bwrap", return_value=fake_env_rec
+                        ),
+                        mock.patch.object(
+                            self.runner.bwrap_mod, "run_in_bwrap_sandbox", side_effect=_fake_bwrap_run
+                        ),
+                    ):
+                        summary = runner_r15.run_all(plan)
+
+                    by_cid = {row["cluster_id"]: row for row in summary["outcomes"]}
+                    # Exit 0 + grader fail -> y=0, valid, 1 call.
+                    self.assertEqual(by_cid["c-exit0-fail"]["y"], 0)
+                    self.assertEqual(by_cid["c-exit0-fail"]["invalid_reason"], "")
+                    self.assertEqual(call_counts["c-exit0-fail"], 1)
+
+                    # Exit 137 + grader pass -> y=1, valid, ZERO infra reruns!
+                    self.assertEqual(by_cid["c-kill137-pass"]["y"], 1)
+                    self.assertEqual(by_cid["c-kill137-pass"]["invalid_reason"], "")
+                    self.assertEqual(call_counts["c-kill137-pass"], 1)
+
+                    # Exit 159 + grader fail -> y=0, valid, ZERO infra reruns!
+                    self.assertEqual(by_cid["c-kill159-fail"]["y"], 0)
+                    self.assertEqual(by_cid["c-kill159-fail"]["invalid_reason"], "")
+                    self.assertEqual(call_counts["c-kill159-fail"], 1)
+
+                    # Timeout -> y=0, truncated_wall_clock, valid, ZERO infra reruns, duration & partial stdout preserved!
+                    self.assertEqual(by_cid["c-timeout"]["y"], 0)
+                    self.assertEqual(by_cid["c-timeout"]["truncation_reason"], "truncated_wall_clock")
+                    self.assertEqual(by_cid["c-timeout"]["invalid_reason"], "")
+                    self.assertEqual(by_cid["c-timeout"]["latency_ms"], 4321)
+                    self.assertEqual(call_counts["c-timeout"], 1)
+                    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+                    to_entry = next(e for e in manifest["entries"] if e["cluster_id"] == "c-timeout")
+                    self.assertEqual(len(to_entry["subtasks"]), 1)
+                    self.assertEqual(
+                        to_entry["subtasks"][0]["sha256"],
+                        hashlib.sha256(b"partial-transcript-before-timeout\n").hexdigest(),
+                    )
+                    self.assertEqual(
+                        to_entry["subtasks"][0]["bytes"],
+                        len(b"partial-transcript-before-timeout\n"),
+                    )
+
+                    # Pre-launch BwrapIsolationError -> infra_failure with rerun (1 + max_infra_reruns = 2 calls).
+                    self.assertIsNone(by_cid["c-prelaunch-err"]["y"])
+                    self.assertEqual(by_cid["c-prelaunch-err"]["invalid_reason"], "infra_failure")
+                    self.assertEqual(call_counts["c-prelaunch-err"], 2)
+
+                    # 4) Verify bwrap_config carries forbidden_path_tokens (agent token + bait) and
+                    #    mount path segments contain no token, username, or host HOME.
+                    first_cfg = seen_bwrap_cfgs[0][0]
+                    self.assertIn("tok-agent-r15-secret", first_cfg.forbidden_path_tokens)
+                    self.assertIn("sk-bait-r15-marker", first_cfg.forbidden_path_tokens)
+                    host_home_real = os.path.realpath(os.environ.get("HOME", ""))
+                    uname = os.environ.get("USER", "")
+                    for p in (first_cfg.worktree_dir, first_cfg.home_dir):
+                        rp = Path(os.path.realpath(p))
+                        self.assertNotIn("tok-agent-r15-secret", str(rp))
+                        self.assertNotIn("sk-bait-r15-marker", str(rp))
+                        if uname:
+                            self.assertNotIn(uname, rp.parts)
+                        if host_home_real:
+                            self.assertFalse(str(rp).startswith(host_home_real + os.sep))
                 finally:
                     ledger.close()
         finally:
