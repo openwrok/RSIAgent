@@ -521,6 +521,62 @@ fn skill_query() -> String {
     )
 }
 
+/// Index-only counts of rows carrying the `rsia.redacted.v1` marker in the
+/// three capacity partial indexes (plan2:D-104, plan2:A1-20).
+///
+/// Computed from covering index scans without reading object bodies or proving
+/// cleanups. Used for health warnings; never refuses admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MarkedCapacityRows {
+    pub runs: u64,
+    pub events: u64,
+    pub skills: u64,
+}
+
+/// Rows carrying the redaction marker in the run capacity index (covering index only).
+fn run_marked_count_query() -> String {
+    format!(
+        "SELECT COALESCE(SUM(({MARKER})=1),0) \
+         FROM objects INDEXED BY objects_capacity_run WHERE {RUN_PREDICATE}"
+    )
+}
+
+/// Rows carrying the redaction marker in the event capacity index (covering index only).
+fn event_marked_count_query() -> String {
+    format!(
+        "SELECT COALESCE(SUM(({MARKER})=1),0) \
+         FROM objects INDEXED BY objects_capacity_event WHERE {EVENT_PREDICATE}"
+    )
+}
+
+/// Rows carrying the redaction marker in the skill capacity index (covering index only).
+fn skill_marked_count_query() -> String {
+    format!(
+        "SELECT COALESCE(SUM(({MARKER})=1),0) \
+         FROM objects INDEXED BY objects_capacity_skill WHERE {SKILL_PREDICATE}"
+    )
+}
+
+/// Exact SQL statements used by [`marked_rows`] so `EXPLAIN QUERY PLAN` tests
+/// verify every cleared-row health count uses its covering capacity index.
+pub(crate) fn marked_rows_explain_sqls() -> [(&'static str, String); 3] {
+    [
+        ("capacity_runs_marked_count", run_marked_count_query()),
+        ("capacity_events_marked_count", event_marked_count_query()),
+        ("capacity_skills_marked_count", skill_marked_count_query()),
+    ]
+}
+
+/// Read the index-only count of marked (`rsia.redacted.v1`) rows in all three
+/// capacity partial indexes inside an existing SQLite transaction.
+pub(crate) async fn marked_rows(tx: &mut Transaction<'_, Sqlite>) -> Result<MarkedCapacityRows> {
+    Ok(MarkedCapacityRows {
+        runs: count(tx, run_marked_count_query()).await?,
+        events: count(tx, event_marked_count_query()).await?,
+        skills: count(tx, skill_marked_count_query()).await?,
+    })
+}
+
 /// Every identity in the run index, marked or not: never fewer than `runs`.
 fn run_bound_query() -> String {
     format!(
@@ -1277,6 +1333,12 @@ impl Session {
           AND json_extract(o.body,'$.record_kind')='learner_state_v2' AND json_type(f.value,'$.record_id')='text'")
           .bind(ctx.namespace()).fetch_all(&mut *self.tx).await.map_err(internal)?;
         Ok(ids.into_iter().collect())
+    }
+
+    /// Index-only count of rows carrying the `rsia.redacted.v1` marker in the
+    /// run, event, and skill capacity partial indexes (plan2:D-104, plan2:A1-20).
+    pub async fn marked_capacity_rows(&mut self) -> Result<MarkedCapacityRows> {
+        marked_rows(&mut self.tx).await
     }
 
     /// Aggregate counts only; this grants no cross-namespace content access.
