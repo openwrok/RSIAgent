@@ -390,6 +390,50 @@ def check():
             tc.assertFalse(out_missing.passed)
             tc.assertEqual(out_missing.returncode, 127)
             tc.assertEqual(out_missing.spawn_errno_name, "ENOENT")
+
+            # Self-SIGKILL test command inside live bwrap MUST classify as failed with returncode=137 (128+SIGKILL).
+            out_sigkill = _run_submission(
+                "import os, signal\n"
+                "def check():\n"
+                "    os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    return True\n"
+            )
+            tc.assertFalse(
+                out_sigkill.passed,
+                f"self-SIGKILL test command unexpectedly passed: {out_sigkill}",
+            )
+            tc.assertEqual(
+                out_sigkill.returncode,
+                137,
+                f"expected 128+SIGKILL=137 for self-SIGKILL test command, got {out_sigkill}",
+            )
+
+            # Non-/usr absolute command outside /usr MUST be auto-mounted read-only and succeed inside bwrap.
+            custom_tool_prefix = root / "custom-grader-tool"
+            custom_tool_bin = custom_tool_prefix / "bin" / "run-py-wrapper"
+            custom_tool_bin.parent.mkdir(parents=True)
+            custom_tool_bin.write_text(
+                f"#!/bin/sh\nexec {PYTHON} \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(custom_tool_bin, 0o755)
+            out_custom_tool = grader_mod.grade_worktree_copy(
+                repo_source=repo,
+                base_commit=base_commit,
+                worktree_dir=probe_sub,
+                test_command=[str(custom_tool_bin), "-I", "-B", "run_hidden_test.py"],
+                timeout_secs=20.0,
+                hidden_tests_dir=task_hidden_dir,
+                use_bwrap=True,
+                bwrap_path=BWRAP,
+                bwrap_forbidden_paths=forbidden,
+                bwrap_forbidden_ancestors=(outcomes_file.parent,),
+            )
+            tc.assertTrue(
+                out_custom_tool.passed,
+                f"non-/usr test_command failed inside bwrap (command mount missing?): {out_custom_tool}",
+            )
+            tc.assertEqual(out_custom_tool.returncode, 0)
         finally:
             proxy_srv.close()
 
