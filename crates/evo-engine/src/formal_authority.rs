@@ -38174,9 +38174,8 @@ c.close()
         let cwd = std::env::current_dir().unwrap();
         let cwd_str = cwd.to_string_lossy().into_owned();
         let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
-        let store = Store::open(&cwd.join("t6_freeze_orig.sqlite3"))
-            .await
-            .unwrap();
+        let db_path = cwd.join("t6_freeze_orig.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
 
         // 1) V1 host (no PrincipalSet): first freeze succeeds, same-profile replay succeeds,
         //    different registration_id is refused with zero writes and unchanged selection bytes!
@@ -38337,11 +38336,54 @@ c.close()
             &set_v3.administrator.actor,
             vec![],
         );
+        // Supply a valid V3 Admin OPERATOR_CREDENTIAL so require_registered_admin
+        // passes and the refusal specifically exercises the V3 guard in
+        // freeze_profile_original (plan2:D-124).
+        let svc_v3 = PrincipalAuthorityService::new(loaded_v3.clone(), set_v3.clone()).unwrap();
+        let make_cap_v3 = || OperatorCredential {
+            namespace: "n".into(),
+            actor: set_v3.administrator.actor.clone(),
+            role: Role::Admin,
+            host_digest: fingerprint(&loaded_v3).unwrap(),
+            principals: set_v3.clone(),
+            peer: crate::executor::ObservedPeerIdentity::for_test(
+                set_v3.administrator.uid,
+                100,
+                Some(9611),
+            ),
+            authority: svc_v3.observed.clone(),
+            operation: "freeze_profile".into(),
+            request_digest: hash(b"t6-v3-freeze-orig"),
+            client_self_report: None,
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            OPERATOR_CREDENTIAL
+                .scope(
+                    make_cap_v3(),
+                    require_registered_admin(&mut s, &admin_v3, &loaded_v3),
+                )
+                .await
+                .expect("valid V3 admin credential must pass require_registered_admin");
+            s.commit().await.unwrap();
+        }
+        let dump_before_v3 = dump_sqlite_all_tables(&db_path);
         let audit_before_v3 = store.verify_audit(&admin_v3).await.unwrap();
-        assert!(matches!(
-            FormalRegistry::freeze_complete_profile(&admin_v3, &store, prof_v3.clone()).await,
-            Err(Error::Forbidden)
-        ));
+        let v3_res = OPERATOR_CREDENTIAL
+            .scope(
+                make_cap_v3(),
+                FormalRegistry::freeze_complete_profile(&admin_v3, &store, prof_v3.clone()),
+            )
+            .await;
+        assert!(
+            matches!(v3_res, Err(Error::Forbidden)),
+            "V3 host guard in freeze_profile_original must return Forbidden even with valid admin credential, got {v3_res:?}"
+        );
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            dump_before_v3,
+            "V3 freeze_profile_original refusal must leave zero writes across all SQLite tables"
+        );
         assert_eq!(
             store.verify_audit(&admin_v3).await.unwrap(),
             audit_before_v3
@@ -38360,6 +38402,548 @@ c.close()
                     .unwrap()
                     .is_none()
             );
+        }
+
+        store.close().await;
+        println!("{DONE}");
+    }
+
+    /// Pins that both `verify_read_issued_authority` and legacy
+    /// `verify_issued_authority` invoke
+    /// `require_unversioned_selection_matches_profile` when an authority record
+    /// targets an unversioned Phase 1 profile (`pinned_ver.is_none()`,
+    /// `plan2:UV-38`, `plan2:D-124`).
+    ///
+    /// Defense-in-depth note: on real unversioned Phase 1 records,
+    /// `formal-profile-<profile_id>` is also included in `record.closure` (and
+    /// checked again during GA-18 capture-ref candidate validation), so
+    /// `verify_typed_closure` and `require_unversioned_selection_matches_profile`
+    /// form multi-layer protection against mutating the selection. After asserting
+    /// that the real Phase 1 closure contains the selection node, this test
+    /// isolates each function's `require_unversioned_selection_matches_profile`
+    /// guard behind a valid `verify_typed_closure` (rooted at `prof_v1.id` only)
+    /// and asserts its specific `Conflict("profile selection changed for
+    /// unversioned registration")` refusal so removing either guard individually
+    /// turns the test red.
+    #[tokio::test]
+    async fn t4b_unversioned_selection_guard_in_verify_issued_and_read_issued_authority() {
+        const CHILD: &str = "RSIA_REGVER_T4B_CHILD";
+        const GRADER_KEY: &str = "RSIA_TEST_T4B_GRADER_KEY";
+        const GRADER_SECRET: &str = "grader-t4b-v1-secret-32-bytes-minimum";
+        const DONE: &str = "REGVER-T4B-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::registration_version_hardening_tests::t4b_unversioned_selection_guard_in_verify_issued_and_read_issued_authority",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(GRADER_KEY, GRADER_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_uid = crate::executor::observe_kernel_peer(&left).unwrap().uid();
+        let self_pid = std::process::id();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+        let store = Store::open(&cwd.join("t4b_unversioned_sel.sqlite3"))
+            .await
+            .unwrap();
+        let peer_pid = |offset: u32| Some(self_pid.wrapping_add(offset).max(1));
+        let admin_peer = crate::executor::ObservedPeerIdentity::for_test(
+            self_uid.wrapping_add(13),
+            100,
+            peer_pid(81),
+        );
+
+        let profile_id = "prof-t4b-unver";
+        let (_host_v1, set_v1, loaded_v1, prov_v1, meter_v1, prof_v1, root_v1, svc_v1) =
+            seed_phase1_v2_profile_env(
+                &store,
+                profile_id,
+                "t4bv1",
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+                GRADER_KEY,
+                GRADER_SECRET,
+                &admin_peer,
+            )
+            .await;
+        let admin_ctx = Context::new("n", &set_v1.administrator.actor, Role::Admin).unwrap();
+        let worker_ctx = Context::new("n", &set_v1.worker.actor, Role::Worker).unwrap();
+        let grader_ctx = Context::new("n", &set_v1.grader.actor, Role::Evaluator).unwrap();
+        let host_ctx = Context::new("n", &set_v1.host.actor, Role::Host).unwrap();
+        let worker_peer =
+            crate::executor::ObservedPeerIdentity::for_test(set_v1.worker.uid, 100, peer_pid(82));
+        let grader_peer =
+            crate::executor::ObservedPeerIdentity::for_test(set_v1.grader.uid, 100, peer_pid(83));
+        let host_peer =
+            crate::executor::ObservedPeerIdentity::for_test(set_v1.host.uid, 100, peer_pid(84));
+        let (wm, src_auth) = seed_watermark_and_source(&store, &host_ctx, "src-t4b").await;
+        let base_v1 = compile_from_empty_root(
+            &store,
+            &worker_ctx,
+            &prof_v1,
+            &root_v1,
+            wm,
+            SkillPatch {
+                content: PatchOp::ResetToBaseline,
+                applicability: PatchOp::ResetToBaseline,
+                counterexample: PatchOp::ResetToBaseline,
+                required_capabilities: PatchOp::ResetToBaseline,
+                dependencies: PatchOp::ResetToBaseline,
+            },
+            ImproverPatch {
+                instruction: PatchOp::ResetToBaseline,
+                max_candidates: PatchOp::ResetToBaseline,
+                max_rounds: PatchOp::ResetToBaseline,
+            },
+        )
+        .await;
+        let bundle_cur = compile_from_empty_root(
+            &store,
+            &worker_ctx,
+            &prof_v1,
+            &root_v1,
+            wm,
+            SkillPatch {
+                content: PatchOp::Set {
+                    value: "t4b phase1 unversioned skill".into(),
+                },
+                ..Default::default()
+            },
+            ImproverPatch::default(),
+        )
+        .await;
+        let cid_cur = hash(b"t4b-cand-cur");
+        {
+            let req = crate::release_store::CurrentStageBundleRequest {
+                candidate_id: cid_cur.clone(),
+                bundle: bundle_cur.clone(),
+                environment_digest: prof_v1.environment_digest.clone(),
+                revoke_watermark: wm,
+                sources: vec![crate::release_store::TypedSourceRef {
+                    kind: "run".into(),
+                    id: "src-t4b".into(),
+                    content_digest: src_auth.trace.source_digest.clone(),
+                }],
+                proposer_actor: set_v1.worker.actor.clone(),
+            };
+            let bytes = serde_json::to_vec(&json!({
+                "credential": WORKER_SECRET,
+                "command": FormalOperatorCommand::StageCurrent { request: Box::new(req) },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&svc_v1, &store, worker_peer, &bytes).await;
+            res.unwrap();
+        }
+        let rep_id = Box::pin(run_complete_eval_for_host(
+            &store,
+            &svc_v1,
+            &set_v1,
+            &loaded_v1,
+            &prov_v1,
+            &meter_v1,
+            &prof_v1,
+            &cid_cur,
+            &bundle_cur,
+            &base_v1,
+            "src-t4b",
+            GRADER_SECRET,
+            &grader_peer,
+            &host_peer,
+            self_uid,
+            &exe_digest,
+            &cwd_str,
+            "t4bv1",
+        ))
+        .await;
+
+        let sel_id = format!("formal-profile-{profile_id}");
+        let auth_id = format!("formal-authority-{rep_id}");
+
+        // 1) Confirm real unversioned Phase 1 record has double protection:
+        //    its closure already contains formal-profile-<profile_id>.
+        let (orig_auth, cand_cur, orig_sel): (
+            CurrentIssuedFormalAuthority,
+            crate::release_store::ReadCandidate,
+            ProfileSelection,
+        ) = {
+            let mut s = store.session().await.unwrap();
+            let a: CurrentIssuedFormalAuthority =
+                s.need(&admin_ctx, "artifact", &auth_id).await.unwrap();
+            let c: crate::release_store::ReadCandidate =
+                s.need(&admin_ctx, "artifact", &cid_cur).await.unwrap();
+            let sel: ProfileSelection = s.need(&admin_ctx, "artifact", &sel_id).await.unwrap();
+            s.commit().await.unwrap();
+            (a, c, sel)
+        };
+        assert!(
+            orig_auth
+                .closure
+                .nodes
+                .iter()
+                .any(|n| n.kind == "artifact" && n.id == sel_id),
+            "real Phase 1 unversioned authority record carries formal-profile selection in its closure (double protection with require_unversioned_selection_matches_profile)"
+        );
+
+        // Prepare a second valid unversioned profile under the same profile_id.
+        let mut alt_prof = prof_v1.clone();
+        alt_prof.version = 2;
+        alt_prof.id = alt_prof.recompute_id().unwrap();
+        let loaded_alt: LoadedFrozenCompilerProfile =
+            serde_json::from_value(serde_json::to_value(&alt_prof).unwrap()).unwrap();
+        let moved_sel = ProfileSelection {
+            id: sel_id.clone(),
+            schema_version: "rsia.formal_profile_selection.v1".into(),
+            profile_id: profile_id.into(),
+            registration_id: loaded_alt.id.clone(),
+            registration_digest: fingerprint(&loaded_alt).unwrap(),
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            immutable(&mut s, &admin_ctx, "artifact", &loaded_alt.id, &loaded_alt)
+                .await
+                .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &loaded_alt.id, &loaded_alt)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        // Build an isolated closure rooted only at prof_v1.id (omitting formal-profile-<pid>)
+        // so verify_typed_closure passes and cannot mask require_unversioned_selection_matches_profile.
+        let isolated_roots = vec![("artifact".to_string(), prof_v1.id.clone())];
+        let isolated_closure = {
+            let mut s = store.session().await.unwrap();
+            let c = read_typed_closure(&mut s, &grader_ctx, &isolated_roots)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            c
+        };
+        assert!(
+            !isolated_closure
+                .nodes
+                .iter()
+                .any(|n| n.kind == "artifact" && n.id == sel_id),
+            "isolated closure must not contain formal-profile selection"
+        );
+
+        // 2) Isolate verify_read_issued_authority's require_unversioned_selection_matches_profile.
+        let mut iso_auth_cur = orig_auth.clone();
+        iso_auth_cur.closure_roots = isolated_roots.clone();
+        iso_auth_cur.closure = isolated_closure.clone();
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &grader_ctx,
+                "artifact",
+                &auth_id,
+                grader_ctx.actor(),
+                &iso_auth_cur,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &grader_ctx, "artifact", &auth_id, &iso_auth_cur)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        // Control: selection still matches prof_v1 -> both verify_typed_closure and verify_read_issued_authority pass.
+        {
+            let mut s = store.session().await.unwrap();
+            verify_typed_closure(&mut s, &admin_ctx, &isolated_roots, &isolated_closure)
+                .await
+                .expect("control: isolated closure must verify");
+            verify_read_issued_authority(&mut s, &admin_ctx, &rep_id, &cand_cur)
+                .await
+                .expect("control: verify_read_issued_authority must pass when unversioned selection matches");
+            s.commit().await.unwrap();
+        }
+        let sel_act_id = principal_action_id("artifact", &sel_id, Role::Admin).unwrap();
+        let orig_sel_act: PrincipalAction = {
+            let mut s = store.session().await.unwrap();
+            let act: PrincipalAction = s.need(&admin_ctx, "artifact", &sel_act_id).await.unwrap();
+            s.commit().await.unwrap();
+            act
+        };
+        let mut moved_sel_act = orig_sel_act.clone();
+        moved_sel_act.subject_content_digest = content_digest(&moved_sel).unwrap();
+
+        // Move formal-profile-<pid> to alt_prof (with valid Admin content witness
+        // and valid Admin PrincipalAction witness) -> verify_typed_closure STILL
+        // passes, so ONLY require_unversioned_selection_matches_profile rejects
+        // verify_read_issued_authority.
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &sel_id,
+                admin_ctx.actor(),
+                &moved_sel,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &sel_id, &moved_sel)
+                .await
+                .unwrap();
+            s.put(
+                &grader_ctx,
+                "artifact",
+                &sel_act_id,
+                grader_ctx.actor(),
+                &moved_sel_act,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &grader_ctx, "artifact", &sel_act_id, &moved_sel_act)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        {
+            let mut s = store.session().await.unwrap();
+            verify_typed_closure(&mut s, &admin_ctx, &isolated_roots, &isolated_closure)
+                .await
+                .expect("negative: isolated closure must remain valid after selection move");
+            let err = verify_read_issued_authority(&mut s, &admin_ctx, &rep_id, &cand_cur)
+                .await
+                .expect_err(
+                    "verify_read_issued_authority must refuse when unversioned selection moved",
+                );
+            assert!(
+                matches!(&err, Error::Conflict(msg) if msg.contains("profile selection changed for unversioned registration")),
+                "expected unversioned selection conflict from verify_read_issued_authority, got {err:?}"
+            );
+            s.commit().await.unwrap();
+        }
+
+        // 3) Isolate legacy verify_issued_authority's require_unversioned_selection_matches_profile.
+        // Use a distinct legacy candidate id (leaving cand_cur and its Worker
+        // PrincipalAction untouched for GA-18 ticket cycle verification) and
+        // restore selection to orig_sel for the legacy control check first.
+        let cid_leg = hash(b"t4b-cand-legacy");
+        let cand_leg = crate::release_store::ReleaseCandidateRecord {
+            id: cid_leg.clone(),
+            schema_version: crate::release_store::RELEASE_CANDIDATE_SCHEMA.into(),
+            bundle: evo_core::contract::ResolvedBundle {
+                schema_version: evo_core::contract::BUNDLE_SCHEMA.into(),
+                profile_id: bundle_cur.profile_id.clone(),
+                parent_digest: bundle_cur.parent_digest.clone(),
+                baseline_digest: bundle_cur.baseline_digest.clone(),
+                skill: bundle_cur.skill.clone(),
+                improver: bundle_cur.improver.clone(),
+                origins: bundle_cur.origins.clone(),
+                digest: bundle_cur.digest.clone(),
+            },
+            bundle_digest: cand_cur.bundle_digest.clone(),
+            environment_digest: cand_cur.environment_digest.clone(),
+            profile_id: cand_cur.profile_id.clone(),
+            parent_digest: cand_cur.parent_digest.clone(),
+            proposer_actor: cand_cur.proposer_actor.clone(),
+            sources: cand_cur.sources.clone(),
+            revoke_watermark: cand_cur.revoke_watermark,
+        };
+        let mut leg_binding = FormalCompilerInputBinding {
+            schema_version: BINDING_SCHEMA.into(),
+            namespace: orig_auth.compiler_binding.namespace.clone(),
+            profile_registration_id: orig_auth.compiler_binding.profile_registration_id.clone(),
+            profile_digest: orig_auth.compiler_binding.profile_digest.clone(),
+            parent_digest: orig_auth.compiler_binding.parent_digest.clone(),
+            baseline_digest: orig_auth.compiler_binding.baseline_digest.clone(),
+            parent_skill_digest: orig_auth.compiler_binding.parent_skill_digest.clone(),
+            parent_strategy_digest: orig_auth.compiler_binding.parent_strategy_digest.clone(),
+            search_parent_skill_digest: orig_auth
+                .compiler_binding
+                .search_parent_skill_digest
+                .clone(),
+            search_parent_strategy_digest: orig_auth
+                .compiler_binding
+                .search_parent_strategy_digest
+                .clone(),
+            baseline_skill_digest: orig_auth.compiler_binding.baseline_skill_digest.clone(),
+            baseline_strategy_digest: orig_auth.compiler_binding.baseline_strategy_digest.clone(),
+            environment_digest: orig_auth.compiler_binding.environment_digest.clone(),
+            capabilities_digest: orig_auth.compiler_binding.capabilities_digest.clone(),
+            purpose: orig_auth.compiler_binding.purpose,
+            application_order: orig_auth.compiler_binding.application_order.clone(),
+            watermark: orig_auth.compiler_binding.watermark.clone(),
+            live_profile_pointer_digest: orig_auth
+                .compiler_binding
+                .live_profile_pointer_digest
+                .clone(),
+            closure: isolated_closure.clone(),
+            binding_digest: String::new(),
+        };
+        leg_binding.binding_digest = fingerprint(&leg_binding).unwrap();
+        let iso_auth_leg = IssuedFormalAuthority {
+            id: orig_auth.id.clone(),
+            schema_version: FORMAL_SCHEMA.into(),
+            report_id: orig_auth.report_id.clone(),
+            raw_report_digest: orig_auth.raw_report_digest.clone(),
+            ticket_digest: orig_auth.ticket_digest.clone(),
+            candidate_id: cand_leg.id.clone(),
+            candidate_bundle_digest: orig_auth.candidate_bundle_digest.clone(),
+            environment_digest: orig_auth.environment_digest.clone(),
+            compiler_binding: leg_binding,
+            billing_scope: orig_auth.billing_scope.clone(),
+            root_seal_digest: orig_auth.root_seal_digest.clone(),
+            episode_cost_digest: orig_auth.episode_cost_digest.clone(),
+            host_registration_id: orig_auth.host_registration_id.clone(),
+            principal_set_digest: orig_auth.principal_set_digest.clone(),
+            report_principal_action_id: orig_auth.report_principal_action_id.clone(),
+            provider_captures: orig_auth.provider_captures.clone(),
+            grader_captures: orig_auth.grader_captures.clone(),
+            closure_roots: isolated_roots.clone(),
+            closure: isolated_closure.clone(),
+            watermark: orig_auth.watermark.clone(),
+            issued_by: orig_auth.issued_by.clone(),
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &sel_id,
+                admin_ctx.actor(),
+                &orig_sel,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &sel_id, &orig_sel)
+                .await
+                .unwrap();
+            s.put(
+                &grader_ctx,
+                "artifact",
+                &sel_act_id,
+                grader_ctx.actor(),
+                &orig_sel_act,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &grader_ctx, "artifact", &sel_act_id, &orig_sel_act)
+                .await
+                .unwrap();
+            let orig_cand_act_id =
+                principal_action_id("artifact", &cand_cur.id, Role::Worker).unwrap();
+            let mut leg_cand_act: PrincipalAction = s
+                .need(&admin_ctx, "artifact", &orig_cand_act_id)
+                .await
+                .unwrap();
+            let leg_cand_act_id =
+                principal_action_id("artifact", &cand_leg.id, Role::Worker).unwrap();
+            leg_cand_act.id = leg_cand_act_id.clone();
+            leg_cand_act.subject_id = cand_leg.id.clone();
+            leg_cand_act.subject_content_digest = content_digest(&cand_leg).unwrap();
+            s.put(
+                &grader_ctx,
+                "artifact",
+                &leg_cand_act_id,
+                grader_ctx.actor(),
+                &leg_cand_act,
+            )
+            .await
+            .unwrap();
+            write_content_witness(
+                &mut s,
+                &grader_ctx,
+                "artifact",
+                &leg_cand_act_id,
+                &leg_cand_act,
+            )
+            .await
+            .unwrap();
+            s.put(
+                &grader_ctx,
+                "artifact",
+                &auth_id,
+                grader_ctx.actor(),
+                &iso_auth_leg,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &grader_ctx, "artifact", &auth_id, &iso_auth_leg)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        // Control: selection matches prof_v1 -> both verify_typed_closure and verify_issued_authority pass.
+        {
+            let mut s = store.session().await.unwrap();
+            verify_typed_closure(&mut s, &admin_ctx, &isolated_roots, &isolated_closure)
+                .await
+                .expect("legacy control: isolated closure must verify");
+            verify_issued_authority(&mut s, &admin_ctx, &rep_id, &cand_leg)
+                .await
+                .expect("legacy control: verify_issued_authority must pass when unversioned selection matches");
+            s.commit().await.unwrap();
+        }
+        // Move formal-profile-<pid> to alt_prof (with valid Admin content witness
+        // and valid Admin PrincipalAction witness) -> verify_typed_closure STILL
+        // passes, so ONLY require_unversioned_selection_matches_profile rejects
+        // verify_issued_authority.
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin_ctx,
+                "artifact",
+                &sel_id,
+                admin_ctx.actor(),
+                &moved_sel,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &admin_ctx, "artifact", &sel_id, &moved_sel)
+                .await
+                .unwrap();
+            s.put(
+                &grader_ctx,
+                "artifact",
+                &sel_act_id,
+                grader_ctx.actor(),
+                &moved_sel_act,
+            )
+            .await
+            .unwrap();
+            write_content_witness(&mut s, &grader_ctx, "artifact", &sel_act_id, &moved_sel_act)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        {
+            let mut s = store.session().await.unwrap();
+            verify_typed_closure(&mut s, &admin_ctx, &isolated_roots, &isolated_closure)
+                .await
+                .expect("legacy negative: isolated closure must remain valid after selection move");
+            let err = verify_issued_authority(&mut s, &admin_ctx, &rep_id, &cand_leg)
+                .await
+                .expect_err("verify_issued_authority must refuse when unversioned selection moved");
+            assert!(
+                matches!(&err, Error::Conflict(msg) if msg.contains("profile selection changed for unversioned registration")),
+                "expected unversioned selection conflict from verify_issued_authority, got {err:?}"
+            );
+            s.commit().await.unwrap();
         }
 
         store.close().await;
@@ -38715,6 +39299,24 @@ c.close()
             ImproverPatch::default(),
         )
         .await;
+        // Compile, stage, and evaluate a second v1 candidate WITHOUT approving it
+        // so Approve/not_latest and Approve/stale exercise execute_approve's
+        // registration gates rather than failing on an already-approved candidate.
+        let bundle_v1_unapproved = compile_from_empty_root(
+            &store,
+            &worker_ctx,
+            &prof_v1,
+            &root_v1,
+            wm,
+            SkillPatch {
+                content: PatchOp::Set {
+                    value: "t7 v1 unapproved eval skill".into(),
+                },
+                ..Default::default()
+            },
+            ImproverPatch::default(),
+        )
+        .await;
         let cid_v1 = hash(b"t7-cand-v1");
         {
             let req = crate::release_store::CurrentStageBundleRequest {
@@ -38756,6 +39358,49 @@ c.close()
             &exe_digest,
             &cwd_str,
             "t7v1",
+        ))
+        .await;
+        let cid_v1_approve = hash(b"t7-cand-v1-unapproved");
+        {
+            let req = crate::release_store::CurrentStageBundleRequest {
+                candidate_id: cid_v1_approve.clone(),
+                bundle: bundle_v1_unapproved.clone(),
+                environment_digest: prof_v1.environment_digest.clone(),
+                revoke_watermark: wm,
+                sources: vec![crate::release_store::TypedSourceRef {
+                    kind: "run".into(),
+                    id: "src-t7".into(),
+                    content_digest: src_auth.trace.source_digest.clone(),
+                }],
+                proposer_actor: set_a.worker.actor.clone(),
+            };
+            let bytes = serde_json::to_vec(&json!({
+                "credential": WORKER_SECRET,
+                "command": FormalOperatorCommand::StageCurrent { request: Box::new(req) },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&service_a, &store, worker_peer.clone(), &bytes).await;
+            res.unwrap();
+        }
+        let rep_v1_approve = Box::pin(run_complete_eval_for_host(
+            &store,
+            &service_a,
+            &set_a,
+            &loaded_a,
+            &prov_a,
+            &meter_a,
+            &prof_v1,
+            &cid_v1_approve,
+            &bundle_v1_unapproved,
+            &base_v1,
+            "src-t7",
+            GRADER_SECRET,
+            &grader_peer,
+            &host_peer,
+            self_uid,
+            &exe_digest,
+            &cwd_str,
+            "t7v1app",
         ))
         .await;
         // Approve + create synthetic Approved & Canary rows pinned to v1 so Approve/Canary/Activate/Rollback can all be probed via execute()!
@@ -38800,10 +39445,98 @@ c.close()
             s.commit().await.unwrap();
         }
 
-        // Freeze v2 on host_b so host_a is non-latest AND all v1-pinned artifacts are stale!
-        let prof_v2 = make_profile_v2(
+        let make_scoped_cap = |service: &PrincipalAuthorityService,
+                               loaded: &LoadedRegisteredFormalHost,
+                               set: &RegisteredPrincipalSet,
+                               ctx: &Context,
+                               cmd: &FormalOperatorCommand| {
+            let peer = match ctx.role() {
+                Role::Admin => admin_peer.clone(),
+                Role::Worker => worker_peer.clone(),
+                Role::Evaluator => grader_peer.clone(),
+                Role::Host => host_peer.clone(),
+                _ => unreachable!(),
+            };
+            OperatorCredential {
+                namespace: ctx.namespace().into(),
+                actor: ctx.actor().into(),
+                role: ctx.role(),
+                host_digest: fingerprint(loaded).unwrap(),
+                principals: set.clone(),
+                peer,
+                authority: service.observed.clone(),
+                operation: cmd.operation().into(),
+                request_digest: cmd.authentication_digest().unwrap(),
+                client_self_report: cmd.client_self_report(),
+            }
+        };
+
+        // 0) Freeze v2 on the SAME host_a (rotating only the resource meter) so
+        //    host_a remains latest while v1-pinned (cid_v1_approve, rep_v1_approve)
+        //    is stale. Because host_a matches both the pinned profile and the
+        //    current profile selection, bypassing execute_approve directly to
+        //    ReleaseStore::approve_verified would succeed; direct execute() must
+        //    refuse with Err(Forbidden) and zero writes (plan2:UV-38).
+        let mut meter_a2 = meter_a.clone();
+        meter_a2.id = "meter-t7a-rotated-v2".into();
+        {
+            let bytes = serde_json::to_vec(&json!({
+                "credential": ADMIN_SECRET,
+                "command": FormalOperatorCommand::RegisterMeter {
+                    meter: Box::new(meter_a2.clone()),
+                },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&service_a, &store, admin_peer.clone(), &bytes).await;
+            res.unwrap();
+        }
+        let prof_v2_same_host = make_profile_v2(
             profile_id,
             2,
+            &host_a.id,
+            &prov_a.id,
+            Some(meter_a2.id.clone()),
+            &host_a.snapshot,
+            &host_a.capabilities,
+            &set_a.administrator.actor,
+            vec![],
+        );
+        {
+            let bytes = serde_json::to_vec(&json!({
+                "credential": ADMIN_SECRET,
+                "command": FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(prof_v2_same_host),
+                },
+            }))
+            .unwrap();
+            let (res, _) = exchange_frame(&service_a, &store, admin_peer.clone(), &bytes).await;
+            res.unwrap();
+        }
+        {
+            let audit_before_same_host = store.verify_audit(&admin_ctx).await.unwrap();
+            let approve_cmd = FormalOperatorCommand::Approve {
+                candidate_id: cid_v1_approve.clone(),
+                report_id: rep_v1_approve.clone(),
+            };
+            let cap = make_scoped_cap(&service_a, &loaded_a, &set_a, &admin_ctx, &approve_cmd);
+            let res = OPERATOR_CREDENTIAL
+                .scope(cap, service_a.execute(&store, &admin_ctx, approve_cmd))
+                .await;
+            assert!(
+                matches!(res, Err(Error::Forbidden)),
+                "T7 Approve/stale_same_host: expected Err(Forbidden), got {res:?}"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_before_same_host,
+                "T7 Approve/stale_same_host: must leave zero writes"
+            );
+        }
+
+        // Freeze v3 on host_b so host_a is non-latest AND all v1-pinned artifacts are stale!
+        let prof_v3 = make_profile_v2(
+            profile_id,
+            3,
             &host_b.id,
             &prov_b.id,
             Some(meter_b.id.clone()),
@@ -38816,7 +39549,7 @@ c.close()
             let bytes = serde_json::to_vec(&json!({
                 "credential": ADMIN_SECRET,
                 "command": FormalOperatorCommand::FreezeProfileComplete {
-                    profile: Box::new(prof_v2),
+                    profile: Box::new(prof_v3),
                 },
             }))
             .unwrap();
@@ -38931,8 +39664,8 @@ c.close()
                 "Approve/not_latest",
                 &admin_ctx,
                 FormalOperatorCommand::Approve {
-                    candidate_id: cid_v1.clone(),
-                    report_id: rep_v1.clone(),
+                    candidate_id: cid_v1_approve.clone(),
+                    report_id: rep_v1_approve.clone(),
                 },
             ),
             (
@@ -38961,32 +39694,6 @@ c.close()
                 },
             ),
         ];
-        let make_scoped_cap = |service: &PrincipalAuthorityService,
-                               loaded: &LoadedRegisteredFormalHost,
-                               set: &RegisteredPrincipalSet,
-                               ctx: &Context,
-                               cmd: &FormalOperatorCommand| {
-            let peer = match ctx.role() {
-                Role::Admin => admin_peer.clone(),
-                Role::Worker => worker_peer.clone(),
-                Role::Evaluator => grader_peer.clone(),
-                Role::Host => host_peer.clone(),
-                _ => unreachable!(),
-            };
-            OperatorCredential {
-                namespace: ctx.namespace().into(),
-                actor: ctx.actor().into(),
-                role: ctx.role(),
-                host_digest: fingerprint(loaded).unwrap(),
-                principals: set.clone(),
-                peer,
-                authority: service.observed.clone(),
-                operation: cmd.operation().into(),
-                request_digest: cmd.authentication_digest().unwrap(),
-                client_self_report: cmd.client_self_report(),
-            }
-        };
-
         for (label, ctx, cmd) in check1_cases {
             let cap = make_scoped_cap(&service_a, &loaded_a, &set_a, ctx, &cmd);
             let res = OPERATOR_CREDENTIAL
@@ -39016,8 +39723,8 @@ c.close()
                 "Approve/stale",
                 &admin_ctx,
                 FormalOperatorCommand::Approve {
-                    candidate_id: cid_v1,
-                    report_id: rep_v1,
+                    candidate_id: cid_v1_approve,
+                    report_id: rep_v1_approve,
                 },
             ),
             (
@@ -39053,12 +39760,12 @@ c.close()
         }
 
         // 3) Rollback on latest service_b with broken chain via execute() -> Err(Forbidden) & zero writes!
-        let ver_v2_id = FormalRegistrationVersion::compute_id("n", profile_id, 2).unwrap();
+        let ver_v3_id = FormalRegistrationVersion::compute_id("n", profile_id, 3).unwrap();
         {
             let mut s = store.session().await.unwrap();
-            let mut bad: Value = s.need(&admin_ctx, "artifact", &ver_v2_id).await.unwrap();
+            let mut bad: Value = s.need(&admin_ctx, "artifact", &ver_v3_id).await.unwrap();
             bad["previous_version_digest"] = json!(hash(b"t7-broken-link"));
-            s.put(&admin_ctx, "artifact", &ver_v2_id, admin_ctx.actor(), &bad)
+            s.put(&admin_ctx, "artifact", &ver_v3_id, admin_ctx.actor(), &bad)
                 .await
                 .unwrap();
             s.commit().await.unwrap();
