@@ -16,6 +16,8 @@ SITES = {
     ("apps/rsia/src/main.rs", "bootstrap"): 1,
     ("crates/evo-engine/src/bin/formal_local_host.rs", "run"): 1,
     ("crates/evo-engine/src/formal_authority.rs", "serve_owned"): 1,
+    # The benchmark's own temporary database, never a data directory.
+    ("apps/rsia-bench/src/capacity.rs", "fresh_store"): 1,
 }
 
 
@@ -113,6 +115,10 @@ def functions(code: str) -> list[tuple[str, int, int]]:
     return result
 
 
+def text_of(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
 def check_tree(root: Path) -> list[str]:
     errors = []
     counts = {site: 0 for site in SITES}
@@ -144,6 +150,11 @@ def check_tree(root: Path) -> list[str]:
             counts[key] += 1
             body = code[owner[1]:owner[2]]
             offset = match.start() - owner[1]
+            if relative == "apps/rsia-bench/src/capacity.rs":
+                normalized = re.sub(r"\s+", "", text_of(root / relative))
+                temporary = 'letdirectory=tempfile::tempdir().map_err(failed)?;letstore=Store::open(&directory.path().join("rsia.sqlite3")).await?;'
+                if "asyncfnfresh_store()->" not in normalized or temporary not in normalized:
+                    errors.append(f"{relative}:{owner[0]}: benchmark may open only its own temporary database")
             if relative.endswith("formal_local_host.rs"):
                 gate = re.search(r"\bmount_gate\s*\(", body)
                 if gate is None or gate.start() >= offset:
