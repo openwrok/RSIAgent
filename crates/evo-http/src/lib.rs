@@ -420,11 +420,19 @@ impl PrepareConfigTable {
     > {
         let host_classes: BTreeSet<String> = pairs.iter().map(|(hc, _)| hc.clone()).collect();
         let now = store.now()?;
+        let certifications_by_class =
+            evo_engine::hosts::collect_certified_surface_ranks_for_classes(
+                admin,
+                store,
+                &host_classes,
+                now,
+            )
+            .await?;
         let resolved = evo_engine::hosts::resolve_host_surfaces_for_classes(
             admin,
             store,
             &host_classes,
-            &BTreeMap::new(),
+            &certifications_by_class,
             now,
         )
         .await?;
@@ -845,9 +853,9 @@ async fn v2_health(
     let caller = health_caller(&state, &headers, &body)?;
     let v1 = health_v1(&state, caller.namespace()).await?;
     let identity_host_classes = state.auth.identity_host_classes();
-    let (credential_reachability, item2_ok) = health.evaluate_reachability(&identity_host_classes);
-    let self_approval_prevented =
-        evaluate_self_approval_prevented(false, item2_ok, false, current_supported_platform());
+    let (credential_reachability, _item2_ok) = health.evaluate_reachability(&identity_host_classes);
+    let self_approval_prevented = state.management.current_approval_presence()
+        == evo_engine::host_certification::ApprovalPresence::Enforced;
     Ok(Json(HealthResponseV2 {
         version: v1.version,
         git_sha: v1.git_sha,
@@ -1250,6 +1258,21 @@ fn management_response(
         }
         Err(Error::Invalid(message)) if message == "management_operation_not_wired" => {
             HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
+        }
+        Err(Error::Conflict(message))
+            if operation == "host_surface.register"
+                && matches!(
+                    message.as_str(),
+                    evo_engine::host_certification::HOST_SURFACE_REJECTED
+                        | evo_engine::host_certification::HOST_CERTIFICATION_INVALID
+                ) =>
+        {
+            let code = if message == evo_engine::host_certification::HOST_SURFACE_REJECTED {
+                evo_engine::host_certification::HOST_SURFACE_REJECTED
+            } else {
+                evo_engine::host_certification::HOST_CERTIFICATION_INVALID
+            };
+            HttpError::new(StatusCode::CONFLICT, code)
         }
         Err(error) => error.into(),
     })?;
