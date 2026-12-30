@@ -605,7 +605,19 @@ pub enum ManagementResultV2 {
     Seed(ManagementSeedResultV2),
     Revocation(ManagementRevocationResultV2),
     ProbeCompose(ManagementProbeComposeResultV2),
+    DevelopmentControl(ManagementDevelopmentControlResultV2),
     HostSurface(ManagementHostSurfaceResultV2),
+}
+
+/// Closed management result of `development.control.register` (plan2:D-58,
+/// plan2:D-123). Stored inside `rsia.management_job.v2`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementDevelopmentControlResultV2 {
+    DevelopmentControlRegistered {
+        control_id: String,
+        control_digest: String,
+    },
 }
 
 /// Closed management result of `host_surface.register` (plan2:D-57,
@@ -1594,6 +1606,23 @@ fn probe_compose_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     }
 }
 
+fn development_control_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    match job.result.as_ref() {
+        Some(ManagementResultV2::DevelopmentControl(
+            ManagementDevelopmentControlResultV2::DevelopmentControlRegistered {
+                control_id,
+                control_digest,
+            },
+        )) => {
+            job.operation == "development.control.register"
+                && job.state == ManagementJobState::Succeeded
+                && evo_core::identifier(control_id).is_ok()
+                && storage_sha256_is_valid(control_digest)
+        }
+        _ => true,
+    }
+}
+
 fn host_surface_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     let valid_token = |value: &str, max: usize| {
         let trimmed = value.trim();
@@ -1733,6 +1762,7 @@ fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
                 || !budget_result_binding_is_valid(&job)
                 || !revocation_result_binding_is_valid(&job)
                 || !probe_compose_result_binding_is_valid(&job)
+                || !development_control_result_binding_is_valid(&job)
                 || !host_surface_result_binding_is_valid(&job)
             {
                 return Err(invalid_shape());
@@ -2094,6 +2124,12 @@ async fn walk_audit_in_tx(
         #[serde(borrow)]
         entity: std::borrow::Cow<'a, str>,
         timestamp: i64,
+        #[serde(default, borrow)]
+        actor_host: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        actor_host_class: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default)]
+        source_ingress: Option<evo_core::ServiceRunIngress>,
     }
     let invalid_chain = || Error::Conflict("audit chain or payload mismatch".into());
     let mut scanned = start.map(|state| state.count).unwrap_or(0);
@@ -2198,7 +2234,22 @@ async fn walk_audit_in_tx(
             }
             let payload: AuditPayload<'_> =
                 serde_json::from_slice(raw_payload).map_err(|_| invalid_chain())?;
-            if payload.timestamp < 0 || identifier(payload.actor.as_ref()).is_err() {
+            let attribution_valid = match (
+                payload.actor_host.as_deref(),
+                payload.actor_host_class.as_deref(),
+            ) {
+                (None, None) => payload.source_ingress.is_none(),
+                (Some(actor_host), Some(actor_host_class)) => {
+                    payload.role == evo_core::Role::Host
+                        && identifier(actor_host).is_ok()
+                        && evo_core::validate_host_class(actor_host_class).is_ok()
+                }
+                _ => false,
+            };
+            if payload.timestamp < 0
+                || identifier(payload.actor.as_ref()).is_err()
+                || !attribution_valid
+            {
                 return Err(invalid_chain());
             }
             match subject {
@@ -5783,6 +5834,34 @@ impl Session {
             .collect()
     }
 
+    /// Counts `rsia.registered_formal_host.v1/v2/v3` objects across all
+    /// namespaces, including rows replaced by `rsia.redacted.v1` whose
+    /// `original_schema` names one of those three schemas (plan2:D-122).
+    pub async fn count_formal_host_registrations_instance(&mut self) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects
+             WHERE json_valid(body) AND (
+                 json_extract(body, '$.schema_version') IN (
+                     'rsia.registered_formal_host.v1',
+                     'rsia.registered_formal_host.v2',
+                     'rsia.registered_formal_host.v3'
+                 )
+                 OR (
+                     json_extract(body, '$.schema_version') = 'rsia.redacted.v1'
+                     AND json_extract(body, '$.original_schema') IN (
+                         'rsia.registered_formal_host.v1',
+                         'rsia.registered_formal_host.v2',
+                         'rsia.registered_formal_host.v3'
+                     )
+                 )
+             )",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        u64::try_from(count).map_err(|_| Error::Internal)
+    }
+
     /// Reads all live artifacts in `ctx.namespace()` whose physical `id` starts
     /// with `prefix`, paginated in ascending `id` order without truncation
     /// (plan2:D-57, plan2:AM-41).
@@ -6281,7 +6360,23 @@ impl Session {
     }
 
     pub async fn audit(&mut self, ctx: &Context, operation: &str, entity: &str) -> Result<()> {
-        self.append_audit(ctx, operation, entity).await?;
+        self.append_audit(ctx, operation, entity, None).await?;
+        Ok(())
+    }
+
+    /// Appends an audit row optionally carrying multi-identity Host attribution
+    /// metadata while keeping the kernel `Context` actor unchanged (plan2:AM-42,
+    /// plan2:MT-14). Single-identity calls (`None`) emit the exact 5-key baseline
+    /// payload.
+    pub async fn audit_with_host_attribution(
+        &mut self,
+        ctx: &Context,
+        operation: &str,
+        entity: &str,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<()> {
+        self.append_audit(ctx, operation, entity, attribution)
+            .await?;
         Ok(())
     }
 
@@ -6297,7 +6392,7 @@ impl Session {
         identifier(run_id)?;
         identifier(subject_id)?;
         let operation = kind.operation();
-        let (sequence, digest) = self.append_audit(ctx, operation, subject_id).await?;
+        let (sequence, digest) = self.append_audit(ctx, operation, subject_id, None).await?;
         let fact = ServiceSuccessFactV1 {
             schema_version: "rsia.service_success_fact.v1".into(),
             run_id: run_id.into(),
@@ -6316,7 +6411,12 @@ impl Session {
         ctx: &Context,
         operation: &str,
         entity: &str,
+        attribution: Option<&evo_core::HostAttribution>,
     ) -> Result<(i64, String)> {
+        if let Some(attr) = attribution {
+            ctx.require(&[evo_core::Role::Host])?;
+            attr.validate()?;
+        }
         let timestamp = self.clock.seconds()?;
         let prev: Option<String> = sqlx::query_scalar(
             "SELECT digest FROM audit WHERE namespace=? ORDER BY seq DESC LIMIT 1",
@@ -6326,7 +6426,20 @@ impl Session {
         .await
         .map_err(internal)?;
         let prev = prev.unwrap_or_default();
-        let payload=json!({"actor":ctx.actor(),"role":ctx.role(),"operation":operation,"entity":entity,"timestamp":timestamp}).to_string();
+        let payload = match attribution {
+            None => json!({"actor":ctx.actor(),"role":ctx.role(),"operation":operation,"entity":entity,"timestamp":timestamp}).to_string(),
+            Some(attr) => json!({
+                "actor": ctx.actor(),
+                "role": ctx.role(),
+                "operation": operation,
+                "entity": entity,
+                "timestamp": timestamp,
+                "actor_host": attr.actor_host,
+                "actor_host_class": attr.actor_host_class,
+                "source_ingress": attr.source_ingress
+            })
+            .to_string(),
+        };
         let digest = hash(format!("{prev}\n{payload}").as_bytes());
         ensure_level0_revoke_watermark_for_write(&mut self.tx, ctx.namespace()).await?;
         let inserted = sqlx::query(
@@ -11765,6 +11878,145 @@ mod q03_publication_tests {
         let derived: Value = next.need(&admin, "artifact", "derived").await.unwrap();
         assert_eq!(derived["created_at"], valid_now);
         next.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn development_control_result_validation_and_formal_host_instance_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("dev-ctl.sqlite3"))
+            .await
+            .unwrap();
+        let ns_a = Context::new("ns-a", "admin", Role::Admin).unwrap();
+        let ns_b = Context::new("ns-b", "admin", Role::Admin).unwrap();
+
+        let digest = "a".repeat(64);
+        let base_job = |operation: &str, state: ManagementJobState, control_id: &str, d: &str| {
+            json!({
+                "id": "management-job-000000000000000000000001",
+                "schema_version": MANAGEMENT_JOB_V2_SCHEMA,
+                "operation": operation,
+                "request_key": "rk-1",
+                "payload_digest": "b".repeat(64),
+                "owner_actor": "admin",
+                "owner_role": "admin",
+                "state": state,
+                "step": "development_control_registered",
+                "private_input_ref": "management-input-000000000000000000000001",
+                "result": {
+                    "result": "development_control_registered",
+                    "control_id": control_id,
+                    "control_digest": d
+                },
+                "error_code": null,
+                "cancel_requested": false,
+                "lease_token": null,
+                "lease_until": 0,
+                "generation": 1,
+                "diagnostics": [],
+                "created_at": 1,
+                "finished_at": 2
+            })
+        };
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                &digest
+            ))
+            .is_ok()
+        );
+        // Wrong operation, non-succeeded state, invalid id, invalid digest must fail.
+        assert!(
+            management_job_from_value(base_job(
+                "optimization.step",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Failed,
+                "ctrl-1",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "bad id!",
+                &digest
+            ))
+            .is_err()
+        );
+        assert!(
+            management_job_from_value(base_job(
+                "development.control.register",
+                ManagementJobState::Succeeded,
+                "ctrl-1",
+                "not-a-sha256"
+            ))
+            .is_err()
+        );
+
+        let mut s = store.session().await.unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            0
+        );
+        s.put(
+            &ns_b,
+            "artifact",
+            "host-v1",
+            ns_b.actor(),
+            &json!({"schema_version": "rsia.registered_formal_host.v1", "id": "host-v1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            1
+        );
+        s.put(
+            &ns_a,
+            "artifact",
+            "host-v3-redacted",
+            ns_a.actor(),
+            &json!({
+                "schema_version": "rsia.redacted.v1",
+                "original_schema": "rsia.registered_formal_host.v3",
+                "id": "host-v3-redacted"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            2
+        );
+        s.put(
+            &ns_a,
+            "artifact",
+            "unrelated-redacted",
+            ns_a.actor(),
+            &json!({
+                "schema_version": "rsia.redacted.v1",
+                "original_schema": "rsia.other.v1",
+                "id": "unrelated-redacted"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.count_formal_host_registrations_instance().await.unwrap(),
+            2
+        );
+        s.commit().await.unwrap();
     }
 
     #[tokio::test]
