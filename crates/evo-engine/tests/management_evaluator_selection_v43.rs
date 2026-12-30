@@ -7,13 +7,14 @@ mod routed_world;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
-use evo_core::{hash, now};
+use evo_core::{Context, Role, hash, now};
 use evo_engine::development::projection::{
     ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
 };
-use evo_engine::development::{CONTROL_KIND, storage_id};
+use evo_engine::development::{CONTROL_KIND, RegisteredDevelopmentRunner, storage_id};
 use evo_engine::dispatch::{
-    ManagementDispatcher, ManagementJobState, ManagementJobV2, VersionedManagementJob,
+    ManagementDispatcher, ManagementFeeKnowledge, ManagementJobState, ManagementJobStatusV1,
+    ManagementJobV2, VersionedManagementJob,
 };
 use evo_engine::optimization::{
     ManagementOptimizationRuntime, RoutedOptimizationSettings, StageFact,
@@ -57,9 +58,26 @@ async fn world(model: &str) -> (PaidWorld, RoutingTable) {
 }
 
 async fn run(world: &PaidWorld, table: &RoutingTable) -> ManagementJobV2 {
+    run_with_runner(world, table, paid_runner(&world.store))
+        .await
+        .0
+}
+
+async fn run_with_view(
+    world: &PaidWorld,
+    table: &RoutingTable,
+) -> (ManagementJobV2, ManagementJobStatusV1) {
+    run_with_runner(world, table, paid_runner(&world.store)).await
+}
+
+async fn run_with_runner(
+    world: &PaidWorld,
+    table: &RoutingTable,
+    runner: std::sync::Arc<RegisteredDevelopmentRunner>,
+) -> (ManagementJobV2, ManagementJobStatusV1) {
     let runtime = ManagementOptimizationRuntime::routed(
         table.router(&world.store),
-        paid_runner(&world.store),
+        runner,
         world.journal.clone(),
         RoutedOptimizationSettings {
             max_suggestions: 8,
@@ -94,12 +112,13 @@ async fn run(world: &PaidWorld, table: &RoutingTable) -> ManagementJobV2 {
         assert!(start.elapsed() < Duration::from_secs(120), "{job:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    let view = dispatcher.status_view(&world.admin, &id).await.unwrap();
     // An evaluator refusing an empty parent never reaches the job's code.
     assert_ne!(
         job.error_code.as_deref(),
         Some("development_projection_mismatch")
     );
-    job
+    (job, view)
 }
 
 fn outcome(job: &ManagementJobV2) -> (ManagementJobState, &str, Option<&str>) {
@@ -245,6 +264,155 @@ async fn a_control_of_another_proposer_is_a_conflict() {
         .await
         .unwrap();
     assert_runtime_differs(world, &table, "proposed-elsewhere").await;
+}
+
+#[tokio::test]
+async fn a_control_of_another_executor_is_a_conflict() {
+    let (world, table) = world("scoring").await;
+    let environment = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap();
+    let control = ConfigProjectionControlV1::registered(
+        "executed-elsewhere",
+        "n",
+        "management-scope",
+        "management-root",
+        "another-executor",
+        "dev-grader",
+        "optimizer",
+        "executed-elsewhere-manifest",
+        vec![
+            ConfigProjectionTaskV1::registered(
+                "family-a",
+                json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+            )
+            .unwrap(),
+        ],
+        environment.into(),
+        hash(b"rules"),
+        hash(b"tools"),
+        vec!["run-failure".into(), "run-success".into()],
+        1,
+    )
+    .unwrap();
+    register_config_projection_control(&world.admin, &world.store, control)
+        .await
+        .unwrap();
+    assert_runtime_differs(world, &table, "executed-elsewhere").await;
+}
+
+#[tokio::test]
+async fn a_control_of_another_grader_is_a_conflict() {
+    let (world, table) = world("scoring").await;
+    let environment = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap();
+    let control = ConfigProjectionControlV1::registered(
+        "graded-elsewhere",
+        "n",
+        "management-scope",
+        "management-root",
+        "dev-executor",
+        "another-grader",
+        "optimizer",
+        "graded-elsewhere-manifest",
+        vec![
+            ConfigProjectionTaskV1::registered(
+                "family-a",
+                json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+            )
+            .unwrap(),
+        ],
+        environment.into(),
+        hash(b"rules"),
+        hash(b"tools"),
+        vec!["run-failure".into(), "run-success".into()],
+        1,
+    )
+    .unwrap();
+    register_config_projection_control(&world.admin, &world.store, control)
+        .await
+        .unwrap();
+    assert_runtime_differs(world, &table, "graded-elsewhere").await;
+}
+
+/// The step selects the evaluator from the control named in the request, not
+/// the process-configured control id on the runner host.
+#[tokio::test]
+async fn a_request_naming_another_valid_control_uses_that_records_evaluator_type() {
+    let (mut world, table) = world("scoring").await;
+    let environment = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    register_identity_control(
+        &world.store,
+        &world.admin,
+        "management",
+        "identity-development",
+        &environment,
+    )
+    .await;
+    let alternate = ConfigProjectionControlV1::registered(
+        "alternate-development",
+        "n",
+        "management-scope",
+        "management-root",
+        "dev-executor",
+        "dev-grader",
+        "optimizer",
+        "alternate-manifest",
+        vec![
+            ConfigProjectionTaskV1::registered(
+                "family-a",
+                json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+            )
+            .unwrap(),
+        ],
+        environment,
+        hash(b"rules"),
+        hash(b"tools"),
+        vec!["run-failure".into(), "run-success".into()],
+        1,
+    )
+    .unwrap();
+    register_config_projection_control(&world.admin, &world.store, alternate)
+        .await
+        .unwrap();
+    world.request["development_control_id"] = json!("alternate-development");
+    let host_runner = std::sync::Arc::new(
+        RegisteredDevelopmentRunner::new(
+            world.store.clone(),
+            Context::new("n", "dev-executor", Role::Worker).unwrap(),
+            Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
+            "identity-development",
+            180,
+        )
+        .unwrap(),
+    );
+    let (job, _) = run_with_runner(&world, &table, host_runner).await;
+    assert_eq!(
+        outcome(&job),
+        (
+            ManagementJobState::Succeeded,
+            "optimization_completed",
+            None
+        )
+    );
+    let payload = completed_payload(&world, &job).await;
+    assert_eq!(payload["status"], "candidate");
+    assert_evaluated(&world, &job).await;
+    let pool = sql(&world).await;
+    let receipt_control_id: String = sqlx::query_scalar(
+        "SELECT json_extract(body, '$.payload.execution.control_id') FROM objects \
+         WHERE kind='artifact' AND json_extract(body, '$.record_kind')='development_execution_receipt_v1' \
+         LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(receipt_control_id, "alternate-development");
 }
 
 #[tokio::test]
@@ -402,8 +570,13 @@ async fn an_identity_only_control_is_blocked_before_any_reservation() {
     )
     .await;
     world.request["development_control_id"] = json!("identity-development");
-    let job = run(&world, &table).await;
+    let (job, view) = run_with_view(&world, &table).await;
     assert_eq!(outcome(&job), blocked("development_runner_identity_only"));
+    assert!(matches!(
+        view.fee_knowledge,
+        ManagementFeeKnowledge::KnownNone
+    ));
+    assert!(view.pending_fees.as_ref().is_some_and(Vec::is_empty));
     assert_unspent(&world, &table, &job).await;
 }
 
@@ -446,8 +619,13 @@ async fn an_empty_root_without_its_credential_is_blocked_and_nothing_is_written_
             .unwrap();
     assert_eq!(removed.rows_affected(), 1);
     pool.close().await;
-    let job = run(&world, &table).await;
+    let (job, view) = run_with_view(&world, &table).await;
     assert_eq!(outcome(&job), blocked("zero_skill_bundle_missing"));
+    assert!(matches!(
+        view.fee_knowledge,
+        ManagementFeeKnowledge::KnownNone
+    ));
+    assert!(view.pending_fees.as_ref().is_some_and(Vec::is_empty));
     assert_unspent(&world, &table, &job).await;
     let credentials = count(
         &world,
@@ -455,6 +633,37 @@ async fn an_empty_root_without_its_credential_is_blocked_and_nothing_is_written_
     )
     .await;
     assert_eq!(credentials, 0);
+}
+
+#[tokio::test]
+async fn a_tampered_zero_skill_credential_is_blocked_before_any_reservation() {
+    let (world, table) = world("scoring").await;
+    let pool = sql(&world).await;
+    let (id, raw): (String, String) = sqlx::query_as(
+        "SELECT id, body FROM objects WHERE kind='artifact' AND id LIKE 'formal-bundle-%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut body: Value = serde_json::from_str(&raw).unwrap();
+    body["bundle"]["skill"]["applicability"] = json!("tampered");
+    let updated = serde_json::to_string(&body).unwrap();
+    let changed = sqlx::query("UPDATE objects SET body=? WHERE kind='artifact' AND id=?")
+        .bind(&updated)
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    pool.close().await;
+    let (job, view) = run_with_view(&world, &table).await;
+    assert_eq!(outcome(&job), blocked("zero_skill_bundle_missing"));
+    assert!(matches!(
+        view.fee_knowledge,
+        ManagementFeeKnowledge::KnownNone
+    ));
+    assert!(view.pending_fees.as_ref().is_some_and(Vec::is_empty));
+    assert_unspent(&world, &table, &job).await;
 }
 
 /// Run as root this is the refusal; run otherwise, the same world evaluates.
