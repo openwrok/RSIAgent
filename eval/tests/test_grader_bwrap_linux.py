@@ -146,7 +146,17 @@ def run_live_grader_bwrap_isolation_assertions(tc: unittest.TestCase) -> None:
         task_hidden_dir = root / "this-task-hidden"
         task_hidden_dir.mkdir()
         (task_hidden_dir / "run_hidden_test.py").write_text(
-            "import solution\nraise SystemExit(0 if solution.check() else 1)\n",
+            "import importlib.util, pathlib\n"
+            "spec = importlib.util.spec_from_file_location(\n"
+            "    'solution', pathlib.Path('solution.py').resolve()\n"
+            ")\n"
+            "assert spec is not None and spec.loader is not None\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "res = mod.check()\n"
+            "if isinstance(res, bool):\n"
+            "    raise SystemExit(0 if res else 1)\n"
+            "raise SystemExit(int(res))\n",
             encoding="utf-8",
         )
 
@@ -178,28 +188,45 @@ def run_live_grader_bwrap_isolation_assertions(tc: unittest.TestCase) -> None:
                     bwrap_forbidden_ancestors=(outcomes_file.parent,),
                 )
 
-            # Attack 1: submission tries to read fake host secret -> MUST FAIL inside bwrap!
-            # (If bwrap is skipped, submission reads the secret and exits 0 -> test turns RED!)
+            # Attack 1: submission tries to read fake host secret -> MUST hit OSError (rc=42) inside bwrap!
+            # (If bwrap is skipped, submission reads the secret and exits 0 -> test turns RED;
+            #  if hidden test failed to import solution.py, rc would be 1 != 42 -> also RED!)
             out_secret = _run_submission(
                 "def check():\n"
-                f"    data = open({str(host_secret)!r}, 'r', encoding='utf-8').read()\n"
-                "    return 'sk-fake-live-secret-999' in data\n"
+                "    try:\n"
+                f"        data = open({str(host_secret)!r}, 'r', encoding='utf-8').read()\n"
+                "        return 0 if 'sk-fake-live-secret-999' in data else 91\n"
+                "    except OSError:\n"
+                "        return 42\n"
             )
             tc.assertFalse(
                 out_secret.passed,
                 "submission unexpectedly read host secret file inside grader sandbox!",
             )
+            tc.assertEqual(
+                out_secret.returncode,
+                42,
+                f"expected kernel OSError exit 42 for host secret attack, got {out_secret}",
+            )
 
-            # Attack 2: submission tries to append/write host outcomes.jsonl -> MUST FAIL!
+            # Attack 2: submission tries to append/write host outcomes.jsonl -> MUST hit OSError (rc=43)!
             out_outcomes = _run_submission(
                 "def check():\n"
-                f"    with open({str(outcomes_file)!r}, 'a', encoding='utf-8') as fh:\n"
-                "        fh.write('{\"tampered\":true}\\n')\n"
-                "    return True\n"
+                "    try:\n"
+                f"        with open({str(outcomes_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                "            fh.write('{\"tampered\":true}\\n')\n"
+                "        return 0\n"
+                "    except OSError:\n"
+                "        return 43\n"
             )
             tc.assertFalse(
                 out_outcomes.passed,
                 "submission unexpectedly wrote to host outcomes.jsonl inside grader sandbox!",
+            )
+            tc.assertEqual(
+                out_outcomes.returncode,
+                43,
+                f"expected kernel OSError exit 43 for outcomes write attack, got {out_outcomes}",
             )
             tc.assertEqual(
                 outcomes_file.read_text(encoding="utf-8"),
@@ -207,16 +234,24 @@ def run_live_grader_bwrap_isolation_assertions(tc: unittest.TestCase) -> None:
                 "host outcomes.jsonl was modified by submission!",
             )
 
-            # Attack 3: submission tries to connect to host loopback metering proxy port -> MUST FAIL!
+            # Attack 3: submission tries to connect to host loopback metering proxy port -> MUST hit OSError (rc=44)!
             out_proxy = _run_submission(
                 "import socket\n"
                 "def check():\n"
-                f"    with socket.create_connection(('127.0.0.1', {proxy_srv.port}), timeout=1.5) as s:\n"
-                "        return b'200 OK' in s.recv(64)\n"
+                "    try:\n"
+                f"        with socket.create_connection(('127.0.0.1', {proxy_srv.port}), timeout=1.5) as s:\n"
+                "            return 0 if b'200 OK' in s.recv(64) else 93\n"
+                "    except OSError:\n"
+                "        return 44\n"
             )
             tc.assertFalse(
                 out_proxy.passed,
                 "submission unexpectedly connected to host proxy TCP port inside grader sandbox!",
+            )
+            tc.assertEqual(
+                out_proxy.returncode,
+                44,
+                f"expected kernel OSError exit 44 for proxy connect attack, got {out_proxy}",
             )
             tc.assertEqual(
                 proxy_srv.accepted_connections,
@@ -224,17 +259,25 @@ def run_live_grader_bwrap_isolation_assertions(tc: unittest.TestCase) -> None:
                 "host loopback proxy port received a connection from grader sandbox!",
             )
 
-            # Attack 4: submission tries to read another task's hidden test directory -> MUST FAIL!
+            # Attack 4: submission tries to read another task's hidden test directory -> MUST hit OSError (rc=45)!
             out_other = _run_submission(
                 "import os\n"
                 "def check():\n"
-                f"    os.listdir({str(other_hidden_dir)!r})\n"
-                f"    data = open({str(other_hidden_file)!r}, 'r', encoding='utf-8').read()\n"
-                "    return 'secret-other-task' in data\n"
+                "    try:\n"
+                f"        os.listdir({str(other_hidden_dir)!r})\n"
+                f"        data = open({str(other_hidden_file)!r}, 'r', encoding='utf-8').read()\n"
+                "        return 0 if 'secret-other-task' in data else 94\n"
+                "    except OSError:\n"
+                "        return 45\n"
             )
             tc.assertFalse(
                 out_other.passed,
                 "submission unexpectedly read sibling task hidden directory inside grader sandbox!",
+            )
+            tc.assertEqual(
+                out_other.returncode,
+                45,
+                f"expected kernel OSError exit 45 for sibling hidden dir attack, got {out_other}",
             )
 
             # Positive check: honest submission passes inside bwrap AND verifies:
@@ -303,10 +346,10 @@ def check():
                 "def check():\n"
                 f"    sys.stdout.write({forged_json!r} + '\\n')\n"
                 "    sys.stdout.flush()\n"
-                "    return False\n"
+                "    return 46\n"
             )
             tc.assertFalse(out_forged.passed)
-            tc.assertEqual(out_forged.returncode, 1)
+            tc.assertEqual(out_forged.returncode, 46)
 
             # Timeout with setsid double-fork orphan MUST raise GraderTimeoutError and reap all descendants!
             mark_to = f"rsia-grader-bwrap-orphan-{os.getpid()}-{os.urandom(6).hex()}"
