@@ -177,6 +177,36 @@ impl HostService {
         ))
         .await
     }
+    async fn replay_cached_prepare_in_session(
+        &self,
+        session: &mut Session,
+        caller: &Context,
+        config: &PrepareConfiguration<'_>,
+        existing: Prepared,
+    ) -> Result<Prepared> {
+        let live = ReleaseStore::validate_run_snapshot_live_in_session(
+            &self.trusted_host,
+            session,
+            &existing.run.id,
+        )
+        .await?;
+        config.matches(&live)?;
+        let run: Run = session
+            .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+            .await?;
+        caller.owns(&run.owner)?;
+        if fingerprint(&run)? != fingerprint(&existing.run)? {
+            return Err(Error::Conflict("cached service run changed".into()));
+        }
+        ReleaseStore::validate_run_capability_for_new_use_in_session(
+            &self.trusted_host,
+            session,
+            &live,
+        )
+        .await?;
+        Ok(existing)
+    }
+
     async fn prepare_inner(
         &self,
         caller: &Context,
@@ -209,28 +239,11 @@ impl HostService {
                 .cached::<Prepared, _>(caller, "service.prepare", &request.request_key, &operation)
                 .await?
             {
-                let live = ReleaseStore::validate_run_snapshot_live_in_session(
-                    &self.trusted_host,
-                    &mut session,
-                    &existing.run.id,
-                )
-                .await?;
-                config.matches(&live)?;
-                let run: Run = session
-                    .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+                let verified = self
+                    .replay_cached_prepare_in_session(&mut session, caller, &config, existing)
                     .await?;
-                caller.owns(&run.owner)?;
-                if fingerprint(&run)? != fingerprint(&existing.run)? {
-                    return Err(Error::Conflict("cached service run changed".into()));
-                }
-                ReleaseStore::validate_run_capability_for_new_use_in_session(
-                    &self.trusted_host,
-                    &mut session,
-                    &live,
-                )
-                .await?;
                 session.commit().await?;
-                return Ok(existing);
+                return Ok(verified);
             }
             // Idempotent replays above are not new derivations. A miss is:
             // refuse here, before the run snapshot is frozen, so a refused
@@ -312,28 +325,11 @@ impl HostService {
             .cached::<Prepared, _>(caller, "service.prepare", &request.request_key, &operation)
             .await?
         {
-            let live = ReleaseStore::validate_run_snapshot_live_in_session(
-                &self.trusted_host,
-                &mut session,
-                &existing.run.id,
-            )
-            .await?;
-            config.matches(&live)?;
-            let run: Run = session
-                .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+            let verified = self
+                .replay_cached_prepare_in_session(&mut session, caller, &config, existing)
                 .await?;
-            caller.owns(&run.owner)?;
-            if fingerprint(&run)? != fingerprint(&existing.run)? {
-                return Err(Error::Conflict("cached service run changed".into()));
-            }
-            ReleaseStore::validate_run_capability_for_new_use_in_session(
-                &self.trusted_host,
-                &mut session,
-                &live,
-            )
-            .await?;
             session.commit().await?;
-            return Ok(existing);
+            return Ok(verified);
         }
         let live = ReleaseStore::validate_run_snapshot_live_in_session(
             &self.trusted_host,
