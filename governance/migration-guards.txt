@@ -153,6 +153,9 @@ scripts/budget_report.py	7: "631ca7337e43bac5e5341c8b857e417031595e7fe117127154e
 scripts/budget_report.py	8: "d37b7c7a0c00590a3059389a64be0f2ae526e1413c75dfa3a95ed9b06612097081cd1dcd8a1e8c5ec8b16ef005af91c0",	d37b7c7a0c00590a3059389a64be0f2ae526e1413c75dfa3a95ed9b06612097081cd1dcd8a1e8c5ec8b16ef005af91c0
 scripts/budget_report.py	9: "2822bfb6dbf2aede14f0f84a16692547331164489271681c80a974ba4317beb65a8595322199c9db4e651a49a179a508",	2822bfb6dbf2aede14f0f84a16692547331164489271681c80a974ba4317beb65a8595322199c9db4e651a49a179a508
 scripts/budget_report.py	MIGRATION_SHA384 = {	MIGRATION_SHA384 =
+scripts/check_non_goals.py	mig9 = repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
+scripts/check_non_goals.py	return "fail", "0009_memory_substrate.sql weakened attached_status CHECK(attached_status = 'not_claimed')"	0009
+scripts/check_non_goals.py	return "fail", "missing 0009_memory_substrate.sql"	0009
 scripts/gen_ledger.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 scripts/gen_ledger.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/gen_ledger.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
@@ -170,6 +173,8 @@ scripts/smoke_workspace.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b3252534
 scripts/smoke_workspace.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/smoke_workspace.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
 scripts/test_budget_report.py	self.assertEqual(list(sorted(expected)), [1, 2, 4, 5, 6, 7, 8, 9, 10])	1, 2, 4, 5, 6, 7
+scripts/test_check_non_goals.py	"crates/evo-storage/migrations/0009_memory_substrate.sql",	0009
+scripts/test_check_non_goals.py	m = self.repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
 scripts/test_gen_ledger.py	self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 9)	frozen_migration_count
 scripts/test_restore_backup.py	CURRENT = [1, 2, 4, 5, 6, 7, 8, 9, 10]	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	[1, 2, 4, 5, 6, 7, 999],	1, 2, 4, 5, 6, 7
