@@ -194,6 +194,81 @@ class MemoryExtractorTests(unittest.TestCase):
             bench_rs.unlink()
             self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
 
+    def test_ingest_write_single_entry_guard(self):
+        self.assertEqual(extractor.check_ingest_write_scope(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _make_minimal_repo(tmp)
+            ingest_def = tmp / "crates/evo-storage/src/memory/ingest.rs"
+            ingest_def.parent.mkdir(parents=True, exist_ok=True)
+            ingest_def.write_text(
+                "impl Session { pub async fn ingest_memory_trace(&mut self) {} }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_ingest_write_scope(tmp), [])
+
+            # Calling ingest_memory_trace from any other production file fails.
+            http_lib = tmp / "crates/evo-http/src/lib.rs"
+            http_lib.write_text(
+                "pub async fn bad(s: &mut Session) { s.ingest_memory_trace().await; }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_ingest_write_scope(tmp))
+
+            # Calling it inside #[cfg(test)] or integration tests/ is allowed.
+            http_lib.write_text(
+                "#[cfg(test)] mod tests { async fn ok(s: &mut Session) { s.ingest_memory_trace().await; } }\n",
+                encoding="utf-8",
+            )
+            integ_test = tmp / "crates/evo-storage/tests/memory_ingest.rs"
+            integ_test.parent.mkdir(parents=True, exist_ok=True)
+            integ_test.write_text(
+                "async fn ok(s: &mut Session) { s.ingest_memory_trace().await; }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_ingest_write_scope(tmp), [])
+
+            # Single gated entry without extract_if_enabled / EXTRACTION_RULES_FINAL check fails.
+            entry = tmp / "crates/evo-engine/src/memory_ingest.rs"
+            entry.write_text(
+                "pub async fn ingest(s: &mut Session) { s.ingest_memory_trace().await; }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_ingest_write_scope(tmp))
+
+            # Single gated entry with extract_if_enabled and one call passes.
+            entry.write_text(
+                "pub async fn ingest(s: &mut Session) {\n"
+                "    let _ = extract_if_enabled(true, &[], None);\n"
+                "    s.ingest_memory_trace().await;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_ingest_write_scope(tmp), [])
+
+            # Second call inside the single gated entry fails.
+            entry.write_text(
+                "pub async fn ingest(s: &mut Session) {\n"
+                "    let _ = extract_if_enabled(true, &[], None);\n"
+                "    s.ingest_memory_trace().await;\n"
+                "    s.ingest_memory_trace().await;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_ingest_write_scope(tmp))
+
+            # Second reference inside ingest.rs production code fails.
+            entry.unlink()
+            ingest_def.write_text(
+                "impl Session {\n"
+                "    pub async fn ingest_memory_trace(&mut self) {}\n"
+                "    pub async fn wrapper(&mut self) { self.ingest_memory_trace().await; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_ingest_write_scope(tmp))
+
 
 if __name__ == "__main__":
     unittest.main()

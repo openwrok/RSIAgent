@@ -50,6 +50,12 @@ POLICY_FIELD_MUTATION = re.compile(
 PUB_POLICY_DECL = re.compile(
     r"\bpub\s+(?:struct\s+AdmitPolicy\b|fn\s+(?:extract|extract_with_policy|admit_[a-z_]+_with_policy)\b)"
 )
+INGEST_WRITE_DEF_FILE = "crates/evo-storage/src/memory/ingest.rs"
+INGEST_WRITE_SINGLE_ENTRY = "crates/evo-engine/src/memory_ingest.rs"
+INGEST_WRITE_CALL = re.compile(r"\bingest_memory_trace\b")
+INGEST_WRITE_GATE = re.compile(
+    r"\bextract_if_enabled\s*\(|\bif\s+!\s*(?:[A-Za-z0-9_:]+::)?EXTRACTION_RULES_FINAL\b"
+)
 
 # The syntax Rust `regex` and Python `re` read alike; anything else is refused.
 _PUNCTUATION = "".join("\\" + c for c in string.punctuation if c not in "<>")
@@ -272,6 +278,60 @@ def _check_dependency_table(rel: str, section: str, deps: dict, failures: list[s
             )
 
 
+def _production_rs_files(root: Path) -> list[Path]:
+    root_resolved = root.resolve()
+    rs_files: list[Path] = []
+    for rs_file in sorted(root_resolved.rglob("*.rs")):
+        rel_parts = rs_file.relative_to(root_resolved).parts
+        if any(p in ("target", ".git") for p in rel_parts):
+            continue
+        # External integration tests (`crates/<crate>/tests/...`,
+        # `apps/<app>/tests/...`) are test-only targets; every other `.rs` file
+        # in the repository (including `build.rs`, `examples/`, `benches/`,
+        # `bin/`, and all `src/`) is scanned.
+        if (
+            len(rel_parts) >= 3
+            and rel_parts[0] in ("crates", "apps")
+            and rel_parts[2] == "tests"
+        ):
+            continue
+        rs_files.append(rs_file)
+    return rs_files
+
+
+def check_ingest_write_scope(root: Path) -> list[str]:
+    """Ensure `Session::ingest_memory_trace` has at most one gated production caller."""
+    failures: list[str] = []
+    root_resolved = root.resolve()
+    for rs_file in _production_rs_files(root_resolved):
+        rel = rs_file.relative_to(root_resolved).as_posix()
+        code = _strip_rust_comments(rs_file.read_text(encoding="utf-8"))
+        prod_code = _strip_cfg_test_items(code)
+        matches = list(INGEST_WRITE_CALL.finditer(prod_code))
+        if not matches:
+            continue
+        if rel == INGEST_WRITE_DEF_FILE:
+            if len(matches) > 1:
+                failures.append(
+                    f"{rel}: expected only the definition of ingest_memory_trace in production code, found {len(matches)} references"
+                )
+        elif rel == INGEST_WRITE_SINGLE_ENTRY:
+            if len(matches) > 1:
+                failures.append(
+                    f"{rel}: expected at most one production call to ingest_memory_trace, found {len(matches)}"
+                )
+            gate_match = INGEST_WRITE_GATE.search(prod_code)
+            if gate_match is None:
+                failures.append(
+                    f"{rel}: production call to ingest_memory_trace must be gated by extract_if_enabled or EXTRACTION_RULES_FINAL"
+                )
+        else:
+            failures.append(
+                f"{rel}: production code references ingest_memory_trace outside the single gated entry {INGEST_WRITE_SINGLE_ENTRY}"
+            )
+    return failures
+
+
 def check_admit_policy_scope(root: Path) -> list[str]:
     """Ensure `AdmitPolicy` and `test-admit-policy` stay strictly test-only."""
     failures: list[str] = []
@@ -336,22 +396,7 @@ def check_admit_policy_scope(root: Path) -> list[str]:
 
     internal_dir = (root / "crates/evo-engine/src/memory_extract").resolve()
     root_resolved = root.resolve()
-    rs_files: list[Path] = []
-    for rs_file in sorted(root_resolved.rglob("*.rs")):
-        rel_parts = rs_file.relative_to(root_resolved).parts
-        if any(p in ("target", ".git") for p in rel_parts):
-            continue
-        # External integration tests (`crates/<crate>/tests/...`,
-        # `apps/<app>/tests/...`) are test-only targets; every other `.rs` file
-        # in the repository (including `build.rs`, `examples/`, `benches/`,
-        # `bin/`, and all `src/`) is scanned.
-        if (
-            len(rel_parts) >= 3
-            and rel_parts[0] in ("crates", "apps")
-            and rel_parts[2] == "tests"
-        ):
-            continue
-        rs_files.append(rs_file)
+    rs_files = _production_rs_files(root_resolved)
 
     for rs_file in rs_files:
         rel = rs_file.relative_to(root_resolved).as_posix()
@@ -430,6 +475,7 @@ def check(root: Path) -> list[str]:
             if got != case["normalized"]:
                 failures.append(f"{path}: {case['name']}: {got!r}")
     failures.extend(check_admit_policy_scope(root))
+    failures.extend(check_ingest_write_scope(root))
     return failures
 
 
