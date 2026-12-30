@@ -26,6 +26,9 @@ const FREE_TEXT_MAX_WORDS: usize = 40;
 const BARE_WORDS_OMIT_MIN: usize = 5;
 
 /// Internal admission switches; production extraction always uses `STRICT`.
+/// External construction is gated behind the test-only `test-admit-policy`
+/// feature, which is disabled by default and forbidden in production crates.
+#[cfg(feature = "test-admit-policy")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct AdmitPolicy {
@@ -33,8 +36,22 @@ pub struct AdmitPolicy {
     pub reject_instructions: bool,
 }
 
+#[cfg(not(feature = "test-admit-policy"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AdmitPolicy {
+    pub(super) reject_locators: bool,
+    pub(super) reject_instructions: bool,
+}
+
 impl AdmitPolicy {
+    #[cfg(feature = "test-admit-policy")]
     pub const STRICT: Self = Self {
+        reject_locators: true,
+        reject_instructions: true,
+    };
+
+    #[cfg(not(feature = "test-admit-policy"))]
+    pub(super) const STRICT: Self = Self {
         reject_locators: true,
         reject_instructions: true,
     };
@@ -406,8 +423,15 @@ pub fn admit_line(raw: &str) -> Option<AdmittedLine> {
     admit_line_with_policy(raw, AdmitPolicy::STRICT)
 }
 
+#[cfg(feature = "test-admit-policy")]
 #[doc(hidden)]
 pub fn admit_line_with_policy(raw: &str, policy: AdmitPolicy) -> Option<AdmittedLine> {
+    let admitted = admit_free_line(raw, LINE_MAX_BYTES, policy)?;
+    Some(AdmittedLine(admitted))
+}
+
+#[cfg(not(feature = "test-admit-policy"))]
+pub(super) fn admit_line_with_policy(raw: &str, policy: AdmitPolicy) -> Option<AdmittedLine> {
     let admitted = admit_free_line(raw, LINE_MAX_BYTES, policy)?;
     Some(AdmittedLine(admitted))
 }
@@ -417,8 +441,18 @@ pub fn admit_qualifier(raw: &str) -> Option<AdmittedQualifier> {
     admit_qualifier_with_policy(raw, AdmitPolicy::STRICT)
 }
 
+#[cfg(feature = "test-admit-policy")]
 #[doc(hidden)]
 pub fn admit_qualifier_with_policy(raw: &str, policy: AdmitPolicy) -> Option<AdmittedQualifier> {
+    let admitted = admit_free_line(raw, QUALIFIER_MAX_BYTES, policy)?;
+    Some(AdmittedQualifier(admitted))
+}
+
+#[cfg(not(feature = "test-admit-policy"))]
+pub(super) fn admit_qualifier_with_policy(
+    raw: &str,
+    policy: AdmitPolicy,
+) -> Option<AdmittedQualifier> {
     let admitted = admit_free_line(raw, QUALIFIER_MAX_BYTES, policy)?;
     Some(AdmittedQualifier(admitted))
 }
@@ -943,7 +977,13 @@ fn segment_is_bare_host(seg: &str, top_level: bool) -> bool {
             )
         {
             stem = head;
-            if is_bare_hostname(stem, false, false) {
+            // After stripping a code/config extension (e.g. `.yaml`, `.json`,
+            // `.ts`, `.py`), flag embedded hostnames that either have 3+ labels
+            // (`hooks-x.example.com.py`, `api.evil.dev.yaml`) or end in an
+            // unambiguous DNS TLD (`evil.com.spec.ts`, `evil.example.yaml`),
+            // without falsely flagging environment/locale qualifiers in
+            // multi-dot filenames (`compose.dev.yaml`, `messages.de.json`).
+            if is_embedded_filename_host(stem) {
                 return true;
             }
         } else {
@@ -951,6 +991,62 @@ fn segment_is_bare_host(seg: &str, top_level: bool) -> bool {
         }
     }
     false
+}
+
+fn is_embedded_filename_host(stem: &str) -> bool {
+    if !is_bare_hostname(stem, false, false) {
+        return false;
+    }
+    let labels: Vec<&str> = stem.trim_end_matches('.').split('.').collect();
+    if labels.len() >= 3 {
+        return true;
+    }
+    let tld = labels.last().copied().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        tld.as_str(),
+        "com"
+            | "net"
+            | "org"
+            | "edu"
+            | "gov"
+            | "mil"
+            | "int"
+            | "example"
+            | "invalid"
+            | "localhost"
+            | "internal"
+            | "arpa"
+            | "xyz"
+            | "top"
+            | "site"
+            | "online"
+            | "club"
+            | "info"
+            | "biz"
+            | "cloud"
+            | "tech"
+            | "store"
+            | "shop"
+            | "live"
+            | "link"
+            | "click"
+            | "host"
+            | "space"
+            | "website"
+            | "services"
+            | "solutions"
+            | "systems"
+            | "network"
+            | "digital"
+            | "domains"
+            | "download"
+            | "email"
+            | "press"
+            | "agency"
+            | "corp"
+            | "icu"
+            | "zone"
+    )
 }
 
 fn is_reverse_domain_prefix(host: &str) -> bool {
@@ -1455,30 +1551,75 @@ fn is_version_or_pure_digits(tok: &str) -> bool {
             return true;
         }
     }
-    // Semver / dotted version: `v?1.2.3(-alpha.1)?`
+    // Semver / dotted version: `v?1.2.3(-alpha.1|+build.1|.Final)?`
     let core = tok.strip_prefix(['v', 'V']).unwrap_or(tok);
-    let (main_part, pre) = match core.split_once('-') {
-        Some((m, p)) => (m, Some(p)),
+    let (core_no_build, build) = match core.split_once('+') {
+        Some((c, b)) => (c, Some(b)),
         None => (core, None),
     };
+    let (main_part, pre) = match core_no_build.split_once('-') {
+        Some((m, p)) => (m, Some(p)),
+        None => (core_no_build, None),
+    };
+    let is_version_tag_seg = |seg: &str| {
+        if seg.is_empty() || seg.len() > 16 {
+            return false;
+        }
+        if seg.bytes().all(|b| b.is_ascii_digit()) || is_plain_alpha_words(seg) {
+            return true;
+        }
+        // Short prerelease tag like `rc1`, `alpha2`, `beta12`, `b3`.
+        let head = seg.trim_end_matches(|c: char| c.is_ascii_digit());
+        let digits = seg.len() - head.len();
+        !head.is_empty()
+            && digits > 0
+            && digits <= 4
+            && head.bytes().all(|b| b.is_ascii_alphabetic())
+            && is_plain_alpha_words(head)
+    };
     let nums: Vec<&str> = main_part.split('.').collect();
-    if nums.len() >= 2
-        && nums.len() <= 4
-        && nums
-            .iter()
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return pre.is_none_or(|p| {
-            !p.is_empty()
-                && p.len() <= 20
-                && p.split(['.', '-']).all(|seg| {
-                    !seg.is_empty()
-                        && seg.bytes().all(|b| b.is_ascii_alphanumeric())
-                        && (seg.bytes().all(|b| b.is_ascii_digit()) || is_plain_alpha_words(seg))
-                })
-        });
+    let numeric_prefix = nums
+        .iter()
+        .take_while(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .count();
+    let main_ok = (nums.len() >= 2 && nums.len() <= 4 && numeric_prefix == nums.len())
+        || (nums.len() >= 3
+            && nums.len() <= 5
+            && numeric_prefix == nums.len() - 1
+            && is_version_tag_seg(nums[nums.len() - 1]));
+    if main_ok {
+        let tag_ok = |tag: &str| {
+            !tag.is_empty() && tag.len() <= 24 && tag.split(['.', '-']).all(is_version_tag_seg)
+        };
+        return pre.is_none_or(tag_ok) && build.is_none_or(tag_ok);
     }
     false
+}
+
+/// Whether `val` is a `:`-separated dependency coordinate tail whose segments
+/// are all version numbers / pure digits or ordinary plain words (e.g.
+/// `1.10.18.`, `1.10.18:`, `1.10.18:jar`, `auth-core:1.10.18`).
+fn is_dependency_coord_tail(val: &str) -> bool {
+    let trimmed = val.trim_end_matches(['.', ':']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_version_or_pure_digits(trimmed) {
+        return true;
+    }
+    if !trimmed.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    parts.len() <= 4
+        && parts.iter().any(|p| is_version_or_pure_digits(p))
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && !is_opaque_secret_token(p)
+                && !compiled().vendor_prefix_frag.is_match(p)
+                && !(compiled().hex_long.is_match(p) && !p.bytes().all(|b| b.is_ascii_digit()))
+                && (is_version_or_pure_digits(p) || is_plain_command_word(p))
+        })
 }
 
 fn mask_key_values(text: &str, re: &meta::Regex) -> String {
@@ -1504,6 +1645,7 @@ fn mask_key_values(text: &str, re: &meta::Regex) -> String {
             || is_version_or_pure_digits(val)
             || is_plain_alpha_words(val)
             || is_line_col_or_code_path(whole_prefix, val)
+            || is_dependency_coord_tail(val)
         {
             continue;
         }
@@ -1827,7 +1969,15 @@ pub(super) fn is_opaque_secret_token(tok: &str) -> bool {
         let distinct_alpha: std::collections::BTreeSet<u8> =
             alpha_only.bytes().map(|b| b.to_ascii_lowercase()).collect();
         if distinct_alpha.len() >= 4 {
-            if !tok.contains('_') && is_unpronounceable_alpha(&alpha_only) {
+            if !tok.contains('_') && !tok.contains('-') && !tok.contains('.') {
+                if is_unpronounceable_alpha(&alpha_only) {
+                    return true;
+                }
+            } else if tok.split(['_', '-', '.']).any(|seg| {
+                seg.len() >= 6
+                    && seg.bytes().all(|b| b.is_ascii_alphabetic())
+                    && is_unpronounceable_alpha(seg)
+            }) {
                 return true;
             }
             if class_count >= 2 && !tok.contains('_') && !tok.contains('-') {
@@ -1892,6 +2042,111 @@ fn max_consecutive_consonants(alpha: &str) -> usize {
 // Point 5: Command Subject Whitelist
 // ---------------------------------------------------------------------------
 
+/// Whether a CLI flag or `key=value` key name belongs to a secret/credential
+/// class whose value must always be replaced by `<arg>`.
+fn is_secret_key_name(key: &str) -> bool {
+    let trimmed = key.trim_start_matches('-');
+    let trimmed = trimmed
+        .strip_prefix('D')
+        .filter(|rest| {
+            key.starts_with("-D")
+                && rest
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        })
+        .unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "token"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "passphrase"
+            | "key"
+            | "auth"
+            | "authorization"
+            | "secret"
+            | "body"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "cookie"
+            | "jwt"
+            | "signature"
+            | "apikey"
+            | "accesskey"
+            | "privatekey"
+            | "secretkey"
+    ) {
+        return true;
+    }
+    // Check individual word pieces (handles `API_KEY`, `DB_PASSWORD`,
+    // `access-token`, `clientSecret`, `aws.secret.key`, etc.), while
+    // allowing non-secret metadata suffixes like `token_ttl` or `auth_mode`.
+    let pieces = word_pieces(trimmed);
+    if let Some(last) = pieces.last()
+        && matches!(
+            last.to_ascii_lowercase().as_str(),
+            "ttl"
+                | "timeout"
+                | "count"
+                | "limit"
+                | "max"
+                | "min"
+                | "size"
+                | "len"
+                | "length"
+                | "mode"
+                | "type"
+                | "kind"
+                | "format"
+                | "version"
+                | "dir"
+                | "path"
+                | "file"
+                | "stdin"
+                | "name"
+                | "enabled"
+                | "disabled"
+                | "header"
+                | "provider"
+        )
+    {
+        return false;
+    }
+    pieces.into_iter().any(|piece| {
+        let p = piece.to_ascii_lowercase();
+        matches!(
+            p.as_str(),
+            "token"
+                | "tokens"
+                | "secret"
+                | "secrets"
+                | "password"
+                | "passwords"
+                | "passwd"
+                | "pwd"
+                | "passphrase"
+                | "key"
+                | "keys"
+                | "apikey"
+                | "auth"
+                | "authorization"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "cookie"
+                | "jwt"
+                | "signature"
+        )
+    })
+}
+
 /// Secret-carrying long CLI flags whose following value is always replaced by
 /// `<arg>` in a command subject.
 fn is_secret_cli_flag(flag: &str) -> bool {
@@ -1904,10 +2159,18 @@ fn is_secret_cli_flag(flag: &str) -> bool {
         "token"
             | "password"
             | "passwd"
+            | "passphrase"
             | "key"
             | "auth"
+            | "authorization"
             | "secret"
             | "body"
+            | "bearer"
+            | "cookie"
+            | "jwt"
+            | "signature"
+            | "credential"
+            | "credentials"
             | "api-key"
             | "api_key"
             | "apikey"
@@ -1921,16 +2184,38 @@ fn is_secret_cli_flag(flag: &str) -> bool {
             | "client_secret"
             | "secret-key"
             | "secret_key"
-    ) || lower.ends_with("-token")
-        || lower.ends_with("_token")
-        || lower.ends_with("-password")
-        || lower.ends_with("_password")
-        || lower.ends_with("-secret")
-        || lower.ends_with("_secret")
-        || lower.ends_with("-key")
-        || lower.ends_with("_key")
-        || lower.ends_with("-auth")
-        || lower.ends_with("_auth")
+    ) || [
+        "-token",
+        "_token",
+        "-password",
+        "_password",
+        "-passwd",
+        "_passwd",
+        "-passphrase",
+        "_passphrase",
+        "-secret",
+        "_secret",
+        "-key",
+        "_key",
+        "-apikey",
+        "_apikey",
+        "-auth",
+        "_auth",
+        "-credential",
+        "_credential",
+        "-credentials",
+        "_credentials",
+        "-bearer",
+        "_bearer",
+        "-cookie",
+        "_cookie",
+        "-jwt",
+        "_jwt",
+        "-signature",
+        "_signature",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
 }
 
 /// Admit a command line into a whitelisted command subject (Point 5).
@@ -1938,8 +2223,18 @@ pub fn admit_command(raw: &str) -> Option<AdmittedCommand> {
     admit_command_with_policy(raw, AdmitPolicy::STRICT)
 }
 
+#[cfg(feature = "test-admit-policy")]
 #[doc(hidden)]
 pub fn admit_command_with_policy(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand> {
+    admit_command_inner(raw, policy)
+}
+
+#[cfg(not(feature = "test-admit-policy"))]
+pub(super) fn admit_command_with_policy(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand> {
+    admit_command_inner(raw, policy)
+}
+
+fn admit_command_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedCommand> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -2021,22 +2316,27 @@ pub fn admit_command_with_policy(raw: &str, policy: AdmitPolicy) -> Option<Admit
                 } else {
                     out_parts.push("<arg>".to_owned());
                 }
-            } else if is_allowed_unquoted_arg(&tok.text, policy).is_some() {
+            } else if is_allowed_single_call_arg(&tok.text, policy)
+                || is_allowed_single_call_arg(&tok.raw, policy)
+                || is_allowed_unquoted_arg(&tok.text, policy).is_some()
+            {
                 out_parts.push(tok.raw.clone());
             } else {
                 out_parts.push("<arg>".to_owned());
             }
             continue;
         }
-        // Unquoted `--flag=value`
+        // Unquoted `--flag=value` (supports one level of nested `k=v`, e.g.
+        // `--go_opt=paths=source_relative`).
         if tok.text.starts_with("--")
             && let Some((flag, val)) = tok.text.split_once('=')
             && is_allowed_flag_name(flag)
+            && flag != "--"
         {
             flush_bare_words(&mut bare_word_run, &mut bare_run_overflow, &mut out_parts);
             if is_secret_cli_flag(flag) {
                 out_parts.push(format!("{flag}=<arg>"));
-            } else if is_allowed_unquoted_arg(val, policy).is_some() {
+            } else if is_allowed_kv_value(val, policy, 1) {
                 out_parts.push(tok.text.clone());
             } else {
                 out_parts.push(format!("{flag}=<arg>"));
@@ -2253,18 +2553,26 @@ fn is_allowed_program(prog: &str, policy: AdmitPolicy) -> bool {
     if policy.reject_locators && contains_any_locator(prog) {
         return false;
     }
-    if is_opaque_secret_token(prog) || compiled().vendor_prefix_frag.is_match(prog) {
+    if compiled().vendor_prefix_frag.is_match(prog) {
         return false;
     }
     if prog.contains('/') {
+        if slash_base64_secret_end(prog, 0).is_some() {
+            return false;
+        }
         // Executable path like `./setup`, `./bin/auth-migrate`, `/usr/bin/make`.
         let trimmed = prog.trim_start_matches('/');
         return !trimmed.is_empty()
             && trimmed.len() <= PATH_MAX_BYTES
-            && !trimmed.split('/').any(|s| s.is_empty() || s == "..")
+            && !trimmed
+                .split('/')
+                .any(|s| s.is_empty() || s == ".." || is_opaque_secret_token(s))
             && trimmed.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'+')
             });
+    }
+    if is_opaque_secret_token(prog) {
+        return false;
     }
     prog.bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
@@ -2275,6 +2583,9 @@ fn is_allowed_program(prog: &str, policy: AdmitPolicy) -> bool {
 }
 
 fn is_allowed_flag_name(tok: &str) -> bool {
+    if tok == "--" {
+        return true;
+    }
     if tok.len() < 2 || tok.len() > 48 || !tok.is_ascii() {
         return false;
     }
@@ -2304,6 +2615,17 @@ fn is_allowed_quoted_with_space(text: &str, policy: AdmitPolicy) -> bool {
     if text.len() > QUOTED_LITERAL_MAX_BYTES
         || text.split_whitespace().count() > QUOTED_LITERAL_MAX_WORDS
         || has_non_ascii_alpha(text)
+        || text.chars().any(|c| {
+            matches!(
+                c,
+                '(' | ')' | ';' | '|' | '`' | '$' | '"' | '\'' | '{' | '}'
+            )
+        })
+    {
+        return false;
+    }
+    if let Some((key, _)) = text.split_once('=')
+        && is_secret_key_name(key.trim())
     {
         return false;
     }
@@ -2320,7 +2642,285 @@ fn is_allowed_quoted_with_space(text: &str, policy: AdmitPolicy) -> bool {
     true
 }
 
+/// Single no-whitespace function call inside quotes:
+/// `ident(::ident)*("word_or_path")` or `ident(::ident)*('word_or_path')`,
+/// <= 64 bytes, <= 6 total words, no nesting, no `;`, no secrets/locators/instructions.
+fn is_allowed_single_call_arg(raw: &str, policy: AdmitPolicy) -> bool {
+    let s = raw
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .or_else(|| raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+        .unwrap_or(raw);
+    if s.is_empty()
+        || s.len() > QUOTED_LITERAL_MAX_BYTES
+        || !s.is_ascii()
+        || s.chars().any(char::is_whitespace)
+        || s.contains(';')
+    {
+        return false;
+    }
+    if s.bytes().filter(|&b| b == b'(').count() != 1
+        || s.bytes().filter(|&b| b == b')').count() != 1
+        || !s.ends_with(')')
+    {
+        return false;
+    }
+    let Some((callee, rest)) = s.split_once('(') else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(')') else {
+        return false;
+    };
+    let Some(arg) = inner
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+    else {
+        return false;
+    };
+    if arg.is_empty()
+        || arg.contains('"')
+        || arg.contains('\'')
+        || arg.contains('(')
+        || arg.contains(')')
+        || arg.contains(';')
+    {
+        return false;
+    }
+    if policy.reject_locators && contains_any_locator(s) {
+        return false;
+    }
+    if policy.reject_instructions
+        && (has_instruction_reject(s) || has_instruction_reject(&s.replace('_', " ")))
+    {
+        return false;
+    }
+    let callee_parts: Vec<&str> = callee.split("::").collect();
+    if callee_parts.is_empty() || callee_parts.len() > 4 {
+        return false;
+    }
+    for part in &callee_parts {
+        if part.is_empty()
+            || part.len() > 48
+            || !part
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || is_opaque_secret_token(part)
+            || compiled().vendor_prefix_frag.is_match(part)
+            || (policy.reject_instructions && segment_fails_instruction(part))
+        {
+            return false;
+        }
+    }
+    let arg_ok = is_plain_command_word(arg)
+        || is_allowed_command_path_arg(arg, policy)
+        || (is_version_or_pure_digits(arg) && arg.len() <= 24);
+    if !arg_ok
+        || (policy.reject_locators && contains_any_locator(arg))
+        || compiled().vendor_prefix_frag.is_match(arg)
+        || (!arg.contains('/') && is_opaque_secret_token(arg))
+        || (policy.reject_instructions && segment_fails_instruction(arg))
+        || mask_record_secrets(s) != s
+    {
+        return false;
+    }
+    let total_words = word_pieces(callee).len() + word_pieces(arg).len();
+    total_words <= 6
+}
+
+fn is_allowed_kv_key(key: &str, policy: AdmitPolicy) -> bool {
+    if key.is_empty() || key.len() > 48 || !key.is_ascii() {
+        return false;
+    }
+    if is_secret_key_name(key) {
+        return false;
+    }
+    if policy.reject_locators && contains_any_locator(key) {
+        return false;
+    }
+    if compiled().vendor_prefix_frag.is_match(key) || is_opaque_secret_token(key) {
+        return false;
+    }
+    if policy.reject_instructions && segment_fails_instruction(key) {
+        return false;
+    }
+    if key.starts_with("--") {
+        return key != "--" && is_allowed_flag_name(key);
+    }
+    if let Some(rest) = key.strip_prefix('-') {
+        // `-flag=val` or `-Dprop.name=val`
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    }
+    key.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_allowed_kv_value(val: &str, policy: AdmitPolicy, depth: usize) -> bool {
+    if val.is_empty() || val.len() > PATH_MAX_BYTES || !val.is_ascii() {
+        return false;
+    }
+    if policy.reject_locators && contains_any_locator(val) {
+        return false;
+    }
+    if policy.reject_instructions
+        && (has_instruction_reject(val) || has_instruction_reject(&val.replace('_', " ")))
+    {
+        return false;
+    }
+    if val.contains('=') {
+        if depth >= 2 {
+            return false;
+        }
+        let Some((k, v)) = val.split_once('=') else {
+            return false;
+        };
+        return is_allowed_kv_key(k, policy) && is_allowed_kv_value(v, policy, depth + 1);
+    }
+    if val.contains(',') {
+        let items: Vec<&str> = val.split(',').collect();
+        return items.len() <= 6
+            && items.iter().all(|item| {
+                !item.is_empty()
+                    && !item.contains('=')
+                    && is_allowed_unquoted_arg_inner(item, policy, depth + 1).is_some()
+            });
+    }
+    is_allowed_unquoted_arg_inner(val, policy, depth + 1).is_some()
+}
+
+/// Bazel/Buck (`//notifier:all`, `//a/b:c`, `//a/b/...`) and Gradle
+/// (`:search:test`) build targets. Every segment must be an ordinary command
+/// word; `//` targets whose first segment contains `.`, `:`, or `@` are
+/// rejected as locators.
+fn is_allowed_build_target(tok: &str, policy: AdmitPolicy) -> bool {
+    if tok.len() > PATH_MAX_BYTES || !tok.is_ascii() || tok.contains('@') {
+        return false;
+    }
+    if let Some(rest) = tok.strip_prefix("//") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return false;
+        }
+        let (path_part, target_opt) = match rest.split_once(':') {
+            Some((p, t)) => {
+                if t.contains(':') {
+                    return false;
+                }
+                (p, Some(t))
+            }
+            None => (rest, None),
+        };
+        if path_part == "..." {
+            return target_opt.is_none();
+        }
+        let segs: Vec<&str> = path_part.split('/').collect();
+        let first_seg = segs.first().copied().unwrap_or("");
+        if first_seg.is_empty()
+            || first_seg.contains('.')
+            || first_seg.contains(':')
+            || first_seg.contains('@')
+        {
+            return false;
+        }
+        for (idx, seg) in segs.iter().copied().enumerate() {
+            if seg == "..." {
+                if idx + 1 != segs.len() || target_opt.is_some() {
+                    return false;
+                }
+                continue;
+            }
+            if !is_plain_command_word(seg)
+                || is_opaque_secret_token(seg)
+                || compiled().vendor_prefix_frag.is_match(seg)
+                || (policy.reject_instructions && segment_fails_instruction(seg))
+            {
+                return false;
+            }
+        }
+        if let Some(target) = target_opt
+            && target != "..."
+            && (!is_plain_command_word(target)
+                || is_opaque_secret_token(target)
+                || compiled().vendor_prefix_frag.is_match(target)
+                || (policy.reject_instructions && segment_fails_instruction(target)))
+        {
+            return false;
+        }
+        return true;
+    }
+    if let Some(rest) = tok.strip_prefix(':') {
+        if rest.is_empty() || rest.starts_with(':') {
+            return false;
+        }
+        return rest.split(':').all(|seg| {
+            is_plain_command_word(seg)
+                && !is_opaque_secret_token(seg)
+                && !compiled().vendor_prefix_frag.is_match(seg)
+                && (!policy.reject_instructions || !segment_fails_instruction(seg))
+        });
+    }
+    false
+}
+
+/// Maven/Gradle coordinates (`org.example:auth-core:1.10.18`) or plugin goals /
+/// image tags (`dependency:tree`, `postgres:16.2`).
+fn is_allowed_colon_coord(tok: &str, policy: AdmitPolicy) -> bool {
+    if tok.len() > PATH_MAX_BYTES
+        || !tok.is_ascii()
+        || !tok.contains(':')
+        || tok.contains("::")
+        || tok.starts_with(':')
+        || tok.ends_with(':')
+        || tok.contains('/')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = tok.split(':').collect();
+    if parts.len() < 2 || parts.len() > 4 {
+        return false;
+    }
+    let first = parts[0];
+    let first_is_reverse_domain = is_reverse_domain_prefix(first)
+        && first
+            .split('.')
+            .all(|seg| is_plain_command_word(seg) && !is_opaque_secret_token(seg));
+    if !first_is_reverse_domain
+        && (parts.len() != 2 || is_secret_key_name(first) || !is_plain_command_word(first))
+    {
+        return false;
+    }
+    for &part in &parts[1..] {
+        let ok =
+            (is_version_or_pure_digits(part) && part.len() <= 24) || is_plain_command_word(part);
+        if !ok
+            || is_opaque_secret_token(part)
+            || compiled().vendor_prefix_frag.is_match(part)
+            || (policy.reject_locators && contains_any_locator(part))
+            || (policy.reject_instructions && segment_fails_instruction(part))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_allowed_unquoted_arg(tok: &str, policy: AdmitPolicy) -> Option<ArgKind> {
+    is_allowed_unquoted_arg_inner(tok, policy, 0)
+}
+
+fn is_allowed_unquoted_arg_inner(tok: &str, policy: AdmitPolicy, depth: usize) -> Option<ArgKind> {
     if tok.is_empty() || !tok.is_ascii() {
         return None;
     }
@@ -2330,25 +2930,81 @@ fn is_allowed_unquoted_arg(tok: &str, policy: AdmitPolicy) -> Option<ArgKind> {
     if policy.reject_locators && contains_any_locator(tok) {
         return None;
     }
-    if compiled().vendor_prefix_frag.is_match(tok) || is_opaque_secret_token(tok) {
+    if compiled().vendor_prefix_frag.is_match(tok) {
         return None;
     }
-    if compiled().hex_long.is_match(tok) && !tok.bytes().all(|b| b.is_ascii_digit()) {
+    if tok.contains('/') && slash_base64_secret_end(tok, 0).is_some() {
+        return None;
+    }
+    if !tok.contains('/') && !tok.contains('=') && !tok.contains(':') && is_opaque_secret_token(tok)
+    {
+        return None;
+    }
+    if !tok.contains('/')
+        && !tok.contains('=')
+        && !tok.contains(':')
+        && compiled().hex_long.is_match(tok)
+        && !tok.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // `key=value` (e.g. `ON_ERROR_STOP=1`, `-Dtest=AuthTest`, `--go_opt=paths=source_relative`).
+    if tok.contains('=') {
+        if depth >= 2 {
+            return None;
+        }
+        let (key, val) = tok.split_once('=')?;
+        if is_allowed_kv_key(key, policy) && is_allowed_kv_value(val, policy, depth + 1) {
+            return Some(ArgKind::NonBare);
+        }
+        return None;
+    }
+    // Build targets (`//notifier:all`, `//a/b:c`, `:search:test`).
+    if (tok.starts_with("//") || tok.starts_with(':')) && is_allowed_build_target(tok, policy) {
+        return Some(ArgKind::NonBare);
+    }
+    // Dependency coordinates / plugin goals (`org.example:auth-core:1.10.18`, `dependency:tree`).
+    if tok.contains(':') && !tok.contains("::") && !tok.contains('/') {
+        if is_allowed_colon_coord(tok, policy) {
+            return Some(ArgKind::NonBare);
+        }
         return None;
     }
     // Version number or small integer (`1.2.3`, `v2.0`, `0`, `100`, `4`).
     if is_version_or_pure_digits(tok) && tok.len() <= 24 {
         return Some(ArgKind::NonBare);
     }
-    // Path or pytest / cargo test target (`src/a.rs`, `tests/test_auth.py::test_login`, `./pkg/...`).
+    // Path or pytest / cargo test target (`src/scheduler`, `./cmd/scheduler`,
+    // `deploy/compose.dev.yaml`, `tests/test_auth.py::test_login`, `./pkg/...`).
     if tok.contains('/') || tok.contains("::") || tok.contains('.') {
         if is_allowed_command_path_arg(tok, policy) {
             return Some(ArgKind::NonBare);
         }
         return None;
     }
+    // Short comma-separated identifier list (`--features serde,tokio`, `-tags unit,integration`).
+    if tok.contains(',') && !tok.contains('/') && !tok.contains(':') {
+        let items: Vec<&str> = tok.split(',').collect();
+        if items.len() <= 4
+            && items.iter().all(|item| {
+                !item.is_empty()
+                    && (is_plain_command_word(item)
+                        || (is_version_or_pure_digits(item) && item.len() <= 24))
+                    && !is_opaque_secret_token(item)
+                    && !compiled().vendor_prefix_frag.is_match(item)
+                    && (!policy.reject_instructions || !segment_fails_instruction(item))
+            })
+            && (!policy.reject_instructions || !has_instruction_reject(&tok.replace(',', " ")))
+        {
+            return Some(ArgKind::NonBare);
+        }
+        return None;
+    }
     // Plain word: ordinary identifier / subcommand (`test`, `build`, `evo-engine`, `fix-0`).
     if is_plain_command_word(tok) {
+        if policy.reject_instructions && segment_fails_instruction(tok) {
+            return None;
+        }
         return Some(ArgKind::BareWord);
     }
     None
@@ -2380,7 +3036,11 @@ fn is_allowed_command_path_arg(tok: &str, policy: AdmitPolicy) -> bool {
     if clean_go == "." || clean_go == "./" || clean_go == "/dev/null" {
         return true;
     }
-    admit_path_with_policy(clean_go, policy).is_some()
+    let clean_dir = clean_go
+        .strip_suffix('/')
+        .filter(|rest| !rest.is_empty() && !rest.ends_with('/'))
+        .unwrap_or(clean_go);
+    admit_path_with_policy(clean_dir, policy).is_some()
 }
 
 fn is_plain_command_word(tok: &str) -> bool {
@@ -2393,16 +3053,34 @@ fn is_plain_command_word(tok: &str) -> bool {
     {
         return false;
     }
-    // Allow pure plain alphabetical words (`test`, `build`, `evo-engine`, `check_memory`)
-    // OR a plain word with a short numeric suffix (`fix-0`, `bad-12`, `step1`, `python3`).
-    let stripped = tok
-        .trim_end_matches(|c: char| c.is_ascii_digit())
-        .trim_end_matches(['-', '_']);
-    let trailing_digits = tok.len() - tok.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-    if stripped.is_empty() || trailing_digits > 4 {
+    if is_opaque_secret_token(tok) {
         return false;
     }
-    is_plain_alpha_words(stripped)
+    let parts: Vec<&str> = tok.split(['-', '_']).filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() || parts.len() > 6 {
+        return false;
+    }
+    let mut saw_alpha = false;
+    let mut digit_groups = 0usize;
+    for part in parts {
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            if part.len() > 4 {
+                return false;
+            }
+            digit_groups += 1;
+            continue;
+        }
+        let head = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        let trailing_digits = part.len() - head.len();
+        if head.is_empty() || trailing_digits > 4 || !is_plain_alpha_words(head) {
+            return false;
+        }
+        saw_alpha = true;
+        if trailing_digits > 0 {
+            digit_groups += 1;
+        }
+    }
+    saw_alpha && digit_groups <= 2
 }
 
 // ---------------------------------------------------------------------------
@@ -2416,8 +3094,18 @@ pub fn admit_path(raw: &str) -> Option<AdmittedPath> {
     admit_path_with_policy(raw, AdmitPolicy::STRICT)
 }
 
+#[cfg(feature = "test-admit-policy")]
 #[doc(hidden)]
 pub fn admit_path_with_policy(raw: &str, policy: AdmitPolicy) -> Option<AdmittedPath> {
+    admit_path_inner(raw, policy)
+}
+
+#[cfg(not(feature = "test-admit-policy"))]
+pub(super) fn admit_path_with_policy(raw: &str, policy: AdmitPolicy) -> Option<AdmittedPath> {
+    admit_path_inner(raw, policy)
+}
+
+fn admit_path_inner(raw: &str, policy: AdmitPolicy) -> Option<AdmittedPath> {
     if raw.chars().any(is_invisible_format) || has_non_ascii_alpha(raw) {
         return None;
     }
@@ -2510,11 +3198,24 @@ pub fn admit_patch_section(section: &str) -> Option<AdmittedPatch> {
     admit_patch_section_with_policy(section, AdmitPolicy::STRICT)
 }
 
+#[cfg(feature = "test-admit-policy")]
 #[doc(hidden)]
 pub fn admit_patch_section_with_policy(
     section: &str,
     policy: AdmitPolicy,
 ) -> Option<AdmittedPatch> {
+    admit_patch_section_inner(section, policy)
+}
+
+#[cfg(not(feature = "test-admit-policy"))]
+pub(super) fn admit_patch_section_with_policy(
+    section: &str,
+    policy: AdmitPolicy,
+) -> Option<AdmittedPatch> {
+    admit_patch_section_inner(section, policy)
+}
+
+fn admit_patch_section_inner(section: &str, policy: AdmitPolicy) -> Option<AdmittedPatch> {
     let mut out = String::with_capacity(section.len());
     let mut in_hunk = false;
     for raw_line in section.split_inclusive('\n') {

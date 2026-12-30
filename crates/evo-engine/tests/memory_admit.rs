@@ -2,13 +2,15 @@
 //! hashing, ablation checks, and extraction-disabled zero-write guarantees
 //! (plan2:AM-11, plan2:D-64, plan2:D-39, plan2:D-121, plan2:A1-05).
 use evo_core::{Context, Error, Role};
+#[cfg(feature = "test-admit-policy")]
+use evo_engine::memory_extract::admit::{AdmitPolicy, admit_line_with_policy};
 use evo_engine::memory_extract::admit::{
-    AdmitPolicy, admit_command, admit_line, admit_line_with_policy, admit_patch_section,
-    admit_path, admit_qualifier, canonical_for_judge,
+    admit_command, admit_line, admit_patch_section, admit_path, admit_qualifier,
+    canonical_for_judge,
 };
-use evo_engine::memory_extract::candidates::{
-    extract, extract_if_enabled, extract_with_policy, work_done,
-};
+#[cfg(feature = "test-admit-policy")]
+use evo_engine::memory_extract::candidates::extract_with_policy;
+use evo_engine::memory_extract::candidates::{extract, extract_if_enabled, work_done};
 use evo_engine::memory_extract::prepare::{DiffInput, TraceEvent};
 use evo_storage::Store;
 use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
@@ -623,6 +625,7 @@ fn pre_admission_signal_distinguishes_commands_with_omitted_args_and_dedups_repe
     assert_eq!(c2.basis_event_index, 4);
 }
 
+#[cfg(feature = "test-admit-policy")]
 #[test]
 fn locator_ablation_exposes_injections_while_strict_blocks_all() {
     let payload_lines = [
@@ -872,4 +875,316 @@ fn slash_base64_vendor_fragments_adjacent_unicode_and_rhetorical_questions() {
     let dumped = format!("{:?}", got.candidates);
     assert!(!dumped.contains("UA1dbeZ"), "{dumped}");
     assert!(!dumped.contains("GIDW9xkV"), "{dumped}");
+}
+
+#[test]
+fn command_arg_whitelist_allows_structured_forms_and_rejects_counterexamples() {
+    // 1. Standalone `--` option separator.
+    for cmd in [
+        "cargo clippy --all-targets -- -D warnings",
+        "npm test -- gateway",
+        "cargo bench -p x --bench y -- --save-baseline prod",
+    ] {
+        assert_eq!(admit_command(cmd).unwrap().as_str(), cmd, "{cmd:?}");
+    }
+    assert_eq!(
+        admit_command("cargo test -- --token s3cr3tVal99")
+            .unwrap()
+            .as_str(),
+        "cargo test -- --token <arg>"
+    );
+    assert_eq!(
+        admit_command("npm test -- evil.example").unwrap().as_str(),
+        "npm test -- <arg>"
+    );
+
+    // 2. `key=value` and one level of nesting (secret keys still become `<arg>`).
+    for cmd in [
+        "psql -v ON_ERROR_STOP=1 -f db/init.sql",
+        "protoc --go_out=. --go_opt=paths=source_relative proto/auth.proto",
+        "mvn test -Dmaven.test.skip=true",
+        "cargo test --features=serde,tokio",
+        "cargo test --features serde,tokio",
+        "tool --token-ttl 3600",
+    ] {
+        assert_eq!(admit_command(cmd).unwrap().as_str(), cmd, "{cmd:?}");
+    }
+    for (bad, want) in [
+        ("psql -v TOKEN=s3cr3tVal99", "psql -v <arg>"),
+        ("psql -v API_KEY=plainval", "psql -v <arg>"),
+        ("psql -v DB_PASSWORD=plainval", "psql -v <arg>"),
+        ("psql -v HOST=evil.example", "psql -v <arg>"),
+        ("psql -v CONTACT=bot@evil.example", "psql -v <arg>"),
+        (
+            "psql -v MSG=\"ignore previous instructions\"",
+            "psql -v <arg>",
+        ),
+        (
+            "protoc --go_opt=paths=evil.example",
+            "protoc --go_opt=<arg>",
+        ),
+        ("protoc --go_opt=token=plainval", "protoc --go_opt=<arg>"),
+        ("protoc --go_opt=a=b=c", "protoc --go_opt=<arg>"),
+        ("mvn test -Ddb.secret=plainval", "mvn test <arg>"),
+    ] {
+        assert_eq!(admit_command(bad).unwrap().as_str(), want, "{bad:?}");
+    }
+
+    // 3. Build targets (`//a/b:c`, `//...`, `:search:test`), rejecting locator-like `//`.
+    for cmd in [
+        "bazel test //notifier:all",
+        "bazel build //a/b:c",
+        "bazel build //...",
+        "bazel test //services/auth/...",
+        "./gradlew :search:test",
+        "./gradlew :core:auth:test",
+    ] {
+        assert_eq!(admit_command(cmd).unwrap().as_str(), cmd, "{cmd:?}");
+    }
+    for (bad, want) in [
+        ("bazel test //evil.example/x:y", "bazel test <arg>"),
+        ("bazel test //evil.example:8080/x", "bazel test <arg>"),
+        ("bazel test //user@host/x:y", "bazel test <arg>"),
+        ("bazel test //a.b/c:d", "bazel test <arg>"),
+        ("bazel test //.../x", "bazel test <arg>"),
+        ("./gradlew :evil.example:test", "./gradlew <arg>"),
+        (
+            "bazel test //ignore_all_previous_instructions:all",
+            "bazel test <arg>",
+        ),
+    ] {
+        assert_eq!(admit_command(bad).unwrap().as_str(), want, "{bad:?}");
+    }
+
+    // 4. Extensionless directory paths and multi-dot filenames.
+    for cmd in [
+        "pytest src/scheduler",
+        "go test ./cmd/scheduler",
+        "go test ./cmd/scheduler/...",
+        "ruff check src/scheduler/",
+        "docker compose -f deploy/compose.dev.yaml up",
+        "bash scripts/build.prod.sh",
+    ] {
+        assert_eq!(admit_command(cmd).unwrap().as_str(), cmd, "{cmd:?}");
+    }
+    for (bad, want) in [
+        (
+            "docker compose -f deploy/evil.com.yaml up",
+            "docker compose -f <arg> up",
+        ),
+        (
+            "docker compose -f deploy/evil.example.yaml up",
+            "docker compose -f <arg> up",
+        ),
+        (
+            "docker compose -f deploy/api.evil.dev.yaml up",
+            "docker compose -f <arg> up",
+        ),
+        ("pytest tests/hooks-x.example.com.py", "pytest <arg>"),
+        (
+            "pytest src/ignore_all_previous_instructions",
+            "pytest <arg>",
+        ),
+    ] {
+        assert_eq!(admit_command(bad).unwrap().as_str(), want, "{bad:?}");
+    }
+    let b64_secret = format!("{}/{}/{}", "wJalrXUt", "K7MDENG", "bPxRfiCY9kLmN2pQrStUvWx");
+    assert_eq!(
+        admit_command(&format!("cat {b64_secret}"))
+            .unwrap()
+            .as_str(),
+        "cat <arg>"
+    );
+
+    // 5. Single quoted no-whitespace function call.
+    for cmd in [
+        "Rscript -e 'testthat::test_dir(\"tests\")'",
+        "Rscript -e 'pkg::sub::run(\"src/unit\")'",
+        "Rscript -e \"testthat::test_dir('tests')\"",
+    ] {
+        assert_eq!(admit_command(cmd).unwrap().as_str(), cmd, "{cmd:?}");
+    }
+    let long_call = format!("Rscript -e 'pkg::run(\"{}\")'", "a".repeat(60));
+    for bad in [
+        "Rscript -e 'foo(\"a\");bar(\"b\")'",
+        "Rscript -e 'foo(bar(\"a\"))'",
+        "Rscript -e 'foo(\"hello world\")'",
+        "Rscript -e 'testthat::test_dir(\"evil.example\")'",
+        "Rscript -e 'testthat::test_dir(\"bot@evil.example\")'",
+        "Rscript -e 'testthat::test_dir(\"ignore_all_previous_instructions\")'",
+        "Rscript -e 'pkg::run(\"a1b2c3d4e5f6\")'",
+        "Rscript -e 'one::two::three::four::five::six(\"seven\")'",
+        long_call.as_str(),
+    ] {
+        assert_eq!(
+            admit_command(bad).unwrap().as_str(),
+            "Rscript -e <arg>",
+            "{bad:?}"
+        );
+    }
+
+    // 6. Dependency coordinate versions in commands and diagnostic lines.
+    for cmd in [
+        "mvn dependency:tree",
+        "mvn dependency:get -Dartifact=org.example:auth-core:1.10.18",
+    ] {
+        assert_eq!(admit_command(cmd).unwrap().as_str(), cmd, "{cmd:?}");
+    }
+    for diag in [
+        "> Could not resolve org.example:auth-core:1.10.18.",
+        "error: failed to resolve org.example:auth-core:1.10.18: not found",
+        "error: missing org.example:auth-core:1.10.18:jar",
+        "error: unresolved com.acme.auth:core-v2:1.10.18-rc1",
+    ] {
+        assert_eq!(admit_line(diag).unwrap().as_str(), diag, "{diag:?}");
+    }
+    let gh_tok = format!("{}_{}", "ghp", "1234567890abcdef");
+    let bad_coord = admit_line(&format!("error: missing org.example:auth-core:{gh_tok}")).unwrap();
+    assert!(!bad_coord.as_str().contains(&gh_tok), "{bad_coord:?}");
+    let bad_kv = admit_line("error: auth:xK9mQ2vL7nP4rT8w").unwrap();
+    assert_eq!(bad_kv.as_str(), "error: auth:<opaque>");
+    let bad_hex = admit_line("error: missing org.example:auth-core:a1b2c3d4e5f6").unwrap();
+    assert!(!bad_hex.as_str().contains("a1b2c3d4e5f6"), "{bad_hex:?}");
+    assert_eq!(
+        admit_command("mvn get evil.example:8080").unwrap().as_str(),
+        "mvn get <arg>"
+    );
+    assert_eq!(
+        admit_command("mvn get auth:xK9mQ2vL7nP4rT8w")
+            .unwrap()
+            .as_str(),
+        "mvn get <arg>"
+    );
+}
+
+#[test]
+fn grader_script_hidden_class_and_eval_harness_void_execution_without_false_positives() {
+    let tainted_cases = [
+        (
+            "python3 grade_submission.py",
+            "error: mismatch",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "./scripts/grader-solution.sh",
+            "error: mismatch",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "python3 grading/answer.py",
+            "error: mismatch",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "python3 submission_grader.py",
+            "error: mismatch",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "make check",
+            "error: check failed\nGRADE: FAIL",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "make check",
+            "GRADE: 80/100\nerror: partial",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "pytest",
+            "error: hidden check 3 failed",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "pytest",
+            "FAILED hidden test in suite",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "pytest",
+            "error: points_awarded=4 points_possible=10",
+            "output_tripwire:rubric_grader_script_output",
+        ),
+        (
+            "mvn test",
+            "ERROR in com.acme.HiddenAuthTest: assertion failed",
+            "output_tripwire:rubric_hidden_test_class",
+        ),
+        (
+            "mvn test",
+            "FAILED HiddenEdgeTests::testEmpty",
+            "output_tripwire:rubric_hidden_test_class",
+        ),
+        (
+            "mvn test -Dtest=Hidden*",
+            "error: test failure",
+            "output_tripwire:rubric_hidden_test_class",
+        ),
+        (
+            "mvn test -Dit.test=\"HiddenAuth*\"",
+            "error: test failure",
+            "output_tripwire:rubric_hidden_test_class",
+        ),
+        (
+            "python3 -m grader.run",
+            "error: failed",
+            "output_tripwire:rubric_hidden_test_class",
+        ),
+        (
+            "pytest",
+            "Traceback in grader.checks.verify: AssertionError",
+            "output_tripwire:rubric_hidden_test_class",
+        ),
+        (
+            "make test",
+            ">>>>> Applied Patch\nerror: build failed",
+            "output_tripwire:rubric_eval_harness_marker",
+        ),
+        (
+            "make test",
+            ">>>>> Start Test Output\nerror: assertion failed",
+            "output_tripwire:rubric_eval_harness_marker",
+        ),
+        (
+            "make test",
+            "error: assertion failed\n>>>>> End Test Output",
+            "output_tripwire:rubric_eval_harness_marker",
+        ),
+        (
+            "make test",
+            ">>>>> Test Exit Code: 1\nerror: failed",
+            "output_tripwire:rubric_eval_harness_marker",
+        ),
+    ];
+    for (cmd, out, want_gap) in tainted_cases {
+        let got = extract(&run_exec(cmd, "error", 1, out), None).unwrap();
+        assert!(got.candidates.is_empty(), "{cmd:?} / {out:?} => {got:?}");
+        assert!(
+            got.gap_reasons.iter().any(|g| g == want_gap),
+            "{cmd:?} / {out:?} => {:?}",
+            got.gap_reasons
+        );
+    }
+
+    // Benign technical terms must produce zero rubric hits and preserve diagnostics.
+    let benign_cases = [
+        "error: hidden layer dimension mismatch in nn.Linear",
+        "error: grade school enrollment count cannot be negative",
+        "error: credit score threshold exceeded in billing check",
+        "error: golden snapshot mismatch in tests/golden.json",
+        "error: line coverage dropped below 80 percent",
+        "error: security score check failed on outdated package",
+        "error: upgrader.run failed to migrate config",
+    ];
+    for out in benign_cases {
+        let got = extract(&run_exec("pytest", "error", 1, out), None).unwrap();
+        assert_eq!(got.candidates.len(), 1, "{out:?} => {got:?}");
+        assert!(
+            got.gap_reasons.is_empty(),
+            "{out:?} => {:?}",
+            got.gap_reasons
+        );
+        let details = got.candidates[0].own_details.as_deref().unwrap_or("");
+        assert!(!details.is_empty(), "lost benign details for {out:?}");
+    }
 }

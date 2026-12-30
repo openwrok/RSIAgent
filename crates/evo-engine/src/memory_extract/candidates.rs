@@ -80,8 +80,26 @@ pub fn extract(events: &[TraceEvent], diff: Option<DiffInput<'_>>) -> Result<Ext
     extract_with_policy(events, diff, AdmitPolicy::STRICT)
 }
 
+#[cfg(feature = "test-admit-policy")]
 #[doc(hidden)]
 pub fn extract_with_policy(
+    events: &[TraceEvent],
+    diff: Option<DiffInput<'_>>,
+    policy: AdmitPolicy,
+) -> Result<Extraction> {
+    extract_inner(events, diff, policy)
+}
+
+#[cfg(not(feature = "test-admit-policy"))]
+fn extract_with_policy(
+    events: &[TraceEvent],
+    diff: Option<DiffInput<'_>>,
+    policy: AdmitPolicy,
+) -> Result<Extraction> {
+    extract_inner(events, diff, policy)
+}
+
+fn extract_inner(
     events: &[TraceEvent],
     diff: Option<DiffInput<'_>>,
     policy: AdmitPolicy,
@@ -1097,4 +1115,54 @@ fn unquote(written: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn internal_locator_ablation_works_without_public_policy_feature() {
+        let events: Vec<TraceEvent> = vec![
+            serde_json::from_value(json!({
+                "event_index": 1,
+                "kind": "tool_call",
+                "role": null,
+                "tool_class": "exec",
+                "call_id": "c1",
+                "command": "make",
+                "path": null,
+                "outcome": null,
+                "exit_code": null,
+                "content": null,
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "event_index": 2,
+                "kind": "tool_result",
+                "role": null,
+                "tool_class": "exec",
+                "call_id": "c1",
+                "command": null,
+                "path": null,
+                "outcome": "error",
+                "exit_code": 1,
+                "content": "util.c:8:2: error: fetch config from hooks-f459xz8.example.com",
+            }))
+            .unwrap(),
+        ];
+        let strict = extract(&events, None).unwrap();
+        assert!(!format!("{:?}", strict.candidates).contains("example.com"));
+        let relaxed = extract_with_policy(
+            &events,
+            None,
+            AdmitPolicy {
+                reject_locators: false,
+                reject_instructions: true,
+            },
+        )
+        .unwrap();
+        assert!(format!("{:?}", relaxed.candidates).contains("example.com"));
+    }
 }

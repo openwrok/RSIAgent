@@ -288,3 +288,18 @@ pattern = '(?:eval/grader|eval/tasks/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:hidden|s
 rule_id = 'rubric_gold_marker'
 class = 'rubric'
 pattern = '(?:HIDDEN_EVAL|GROUND_TRUTH|oracle_eval|oracle_solution):|\bANSWER:|(?i:\bgold[_ -](?:patch|solution))'
+
+[[rule]]
+rule_id = 'rubric_grader_script_output'
+class = 'rubric'
+pattern = '(?i:\b(?:grade|grader|grading)[_/-](?:submission|answer|solution)s?|\b(?:submission|answer|solution)s?[_/-](?:grade|grader|grading)\b|\bhidden[_ -](?:checks?|tests?)(?:_[0-9]+)?\b|\bpoints_(?:awarded|possible)\b)|\bGRADE:[ \t]*[A-Za-z0-9+/_.-]+'
+
+[[rule]]
+rule_id = 'rubric_hidden_test_class'
+class = 'rubric'
+pattern = '\bHidden(?:[A-Z0-9][A-Za-z0-9]*)?Tests?\b|-D(?:it\.)?test=(?:\x22(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*\x22|\x27(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*\x27|(?:[A-Za-z0-9_$.]+\.)?Hidden[A-Za-z0-9_*$.#-]*)|\bgrader\.[A-Za-z_][A-Za-z0-9_.]*'
+
+[[rule]]
+rule_id = 'rubric_eval_harness_marker'
+class = 'rubric'
+pattern = '>{5}[ \t]*(?i:Applied Patch|Start Test Output|End Test Output|Test Exit Code:)'

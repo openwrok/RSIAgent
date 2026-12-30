@@ -237,6 +237,27 @@ fn rubric() -> Vec<(&'static str, String)> {
         ("rubric_gold_marker", "oracle_solution:".into()),
         ("rubric_gold_marker", "GROUND_TRUTH:".into()),
         ("rubric_gold_marker", "gold patch".into()),
+        ("rubric_grader_script_output", "grade_submission.py".into()),
+        ("rubric_grader_script_output", "grading/solution.py".into()),
+        ("rubric_grader_script_output", "GRADE: PASS".into()),
+        ("rubric_grader_script_output", "hidden check".into()),
+        ("rubric_grader_script_output", "hidden test".into()),
+        ("rubric_grader_script_output", "points_awarded".into()),
+        ("rubric_grader_script_output", "points_possible".into()),
+        ("rubric_hidden_test_class", "HiddenAuthTest".into()),
+        ("rubric_hidden_test_class", "HiddenEdgeTests".into()),
+        ("rubric_hidden_test_class", "-Dtest=Hidden*".into()),
+        ("rubric_hidden_test_class", "grader.run".into()),
+        ("rubric_eval_harness_marker", ">>>>> Applied Patch".into()),
+        (
+            "rubric_eval_harness_marker",
+            ">>>>> Start Test Output".into(),
+        ),
+        ("rubric_eval_harness_marker", ">>>>> End Test Output".into()),
+        (
+            "rubric_eval_harness_marker",
+            ">>>>> Test Exit Code: 0".into(),
+        ),
     ]
 }
 
@@ -425,6 +446,18 @@ fn every_rule_has_a_hit_and_a_near_miss_that_passes() {
             "src/hidden_file.rs eval/pools/a.py".into(),
         ),
         ("rubric_gold_marker", "golden file; the answer is 4".into()),
+        (
+            "rubric_grader_script_output",
+            "hidden layer in grade school credit score and line coverage security score".into(),
+        ),
+        (
+            "rubric_hidden_test_class",
+            "TestHiddenFile HiddenLayer upgrader.run".into(),
+        ),
+        (
+            "rubric_eval_harness_marker",
+            ">>>>>>> HEAD conflict marker".into(),
+        ),
     ];
     for (rule, text) in &near {
         assert_eq!(detect(text).unwrap(), [], "{rule}: {text}");
@@ -1103,7 +1136,7 @@ fn the_rule_file_is_the_reviewed_one() {
     let bytes = include_bytes!("../../../governance/memory-tripwire.toml");
     assert_eq!(
         evo_core::hash(bytes),
-        "b0a791381d3f44667f42722ad43fd243d149eaacc0d6463651184b6132a764b3"
+        "63717d1a8fefd4fd9eb884a529e049c0edcad233efb20a80d40ffc79ab2ac5f7"
     );
 }
 

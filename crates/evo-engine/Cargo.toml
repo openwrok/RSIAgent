@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license-file.workspace = true
+[features]
+default = []
+# Test-only feature exposing admission policy toggles for ablation tests.
+# Must never be enabled in default features or production binaries.
+test-admit-policy = []
 [dependencies]
 evo-core = { path = "../evo-core" }
 evo-storage = { path = "../evo-storage" }

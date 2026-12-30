@@ -20,6 +20,24 @@ VECTORS = (
     "docs/phase2/norms/n5-memory-manage-ops/vectors/signal-normalization.json",
     "crates/evo-storage/tests/vectors/memory-signal-boundaries.json",
 )
+TEST_ADMIT_POLICY_FEATURE = "test-admit-policy"
+FORBIDDEN_PROD_SYMBOLS = re.compile(
+    r"\b(?:"
+    r"AdmitPolicy|"
+    r"extract_with_policy|"
+    r"admit_line_with_policy|"
+    r"admit_qualifier_with_policy|"
+    r"admit_command_with_policy|"
+    r"admit_path_with_policy|"
+    r"admit_patch_section_with_policy"
+    r")\b"
+)
+RELAXED_POLICY_LITERAL = re.compile(
+    r"\b(?:reject_locators|reject_instructions)\s*:\s*false\b"
+)
+PUB_POLICY_DECL = re.compile(
+    r"\bpub\s+(?:struct\s+AdmitPolicy\b|fn\s+(?:extract|admit_[a-z_]+)_with_policy\b)"
+)
 
 # The syntax Rust `regex` and Python `re` read alike; anything else is refused.
 _PUNCTUATION = "".join("\\" + c for c in string.punctuation if c not in "<>")
@@ -101,6 +119,247 @@ def normalize(rules: dict, kind: str, raw: str) -> str | None:
     return text.encode()[:limit].decode(errors="ignore") or None
 
 
+def _strip_rust_comments(source: str) -> str:
+    """Strip Rust // and nested /* */ comments while preserving string literals."""
+    out: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        # Line comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        # Nested block comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        # Raw string literal: r#"..."# / br#"..."#
+        if ch in ("r", "b") and i + 1 < n:
+            j = i + 1
+            if ch == "b" and j < n and source[j] == "r":
+                j += 1
+            elif ch == "b":
+                j = -1
+            if j != -1:
+                hashes = 0
+                while j < n and source[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and source[j] == '"':
+                    end_marker = '"' + "#" * hashes
+                    close = source.find(end_marker, j + 1)
+                    if close == -1:
+                        out.append(source[i:])
+                        break
+                    end = close + len(end_marker)
+                    out.append(source[i:end])
+                    i = end
+                    continue
+        # Standard double-quoted string literal
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(source[i])
+                    i += 1
+                elif c == '"':
+                    break
+            continue
+        # Char literal (avoid confusing lifetimes like `'a` with `'/'`)
+        if ch == "'" and i + 2 < n:
+            if source[i + 1] == "\\" and i + 3 < n:
+                end = source.find("'", i + 2)
+                if end != -1 and end - i <= 10:
+                    out.append(source[i : end + 1])
+                    i = end + 1
+                    continue
+            elif source[i + 2] == "'":
+                out.append(source[i : i + 3])
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_cfg_test_items(code: str) -> str:
+    """Remove `#[cfg(test)]` modules/functions from comment-stripped Rust code."""
+    marker = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+    out: list[str] = []
+    pos = 0
+    n = len(code)
+    while match := marker.search(code, pos):
+        out.append(code[pos : match.start()])
+        i = match.end()
+        # Advance past attributes and item header to `{` or `;`.
+        while i < n and code[i] not in "{;":
+            i += 1
+        if i >= n:
+            pos = n
+            break
+        if code[i] == ";":
+            pos = i + 1
+            continue
+        depth = 0
+        while i < n:
+            c = code[i]
+            if c == '"':
+                i += 1
+                while i < n:
+                    if code[i] == "\\" and i + 1 < n:
+                        i += 2
+                    elif code[i] == '"':
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        pos = i
+    out.append(code[pos:])
+    return "".join(out)
+
+
+def _check_dependency_table(rel: str, section: str, deps: dict, failures: list[str]) -> None:
+    if not isinstance(deps, dict):
+        return
+    for dep_name, spec in deps.items():
+        if not isinstance(spec, dict):
+            continue
+        features = spec.get("features")
+        if isinstance(features, list) and any(
+            isinstance(f, str) and TEST_ADMIT_POLICY_FEATURE in f for f in features
+        ):
+            failures.append(
+                f"{rel}: [{section}] dependency {dep_name!r} enables {TEST_ADMIT_POLICY_FEATURE!r}"
+            )
+
+
+def check_admit_policy_scope(root: Path) -> list[str]:
+    """Ensure `AdmitPolicy` and `test-admit-policy` stay strictly test-only."""
+    failures: list[str] = []
+    manifest_paths = [root / "Cargo.toml"]
+    for parent in ("crates", "apps"):
+        base = root / parent
+        if base.is_dir():
+            manifest_paths.extend(sorted(base.glob("*/Cargo.toml")))
+
+    evo_engine_manifest = root / "crates/evo-engine/Cargo.toml"
+    for manifest in manifest_paths:
+        if not manifest.is_file():
+            continue
+        rel = manifest.relative_to(root).as_posix()
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        features = data.get("features", {})
+        if isinstance(features, dict):
+            for feat_name, members in features.items():
+                if not isinstance(members, list):
+                    continue
+                if any(
+                    isinstance(m, str) and TEST_ADMIT_POLICY_FEATURE in m
+                    for m in members
+                ):
+                    failures.append(
+                        f"{rel}: [features].{feat_name} enables {TEST_ADMIT_POLICY_FEATURE!r}"
+                    )
+        if manifest == evo_engine_manifest:
+            if not isinstance(features, dict) or TEST_ADMIT_POLICY_FEATURE not in features:
+                failures.append(
+                    f"{rel}: missing empty [features].{TEST_ADMIT_POLICY_FEATURE}"
+                )
+            elif features[TEST_ADMIT_POLICY_FEATURE] != []:
+                failures.append(
+                    f"{rel}: [features].{TEST_ADMIT_POLICY_FEATURE} must be []"
+                )
+        _check_dependency_table(rel, "dependencies", data.get("dependencies"), failures)
+        _check_dependency_table(
+            rel, "build-dependencies", data.get("build-dependencies"), failures
+        )
+        ws = data.get("workspace", {})
+        if isinstance(ws, dict):
+            _check_dependency_table(
+                rel, "workspace.dependencies", ws.get("dependencies"), failures
+            )
+        targets = data.get("target", {})
+        if isinstance(targets, dict):
+            for target_cfg, target_body in targets.items():
+                if isinstance(target_body, dict):
+                    _check_dependency_table(
+                        rel,
+                        f"target.{target_cfg}.dependencies",
+                        target_body.get("dependencies"),
+                        failures,
+                    )
+                    _check_dependency_table(
+                        rel,
+                        f"target.{target_cfg}.build-dependencies",
+                        target_body.get("build-dependencies"),
+                        failures,
+                    )
+
+    internal_dir = (root / "crates/evo-engine/src/memory_extract").resolve()
+    for parent in ("crates", "apps"):
+        base = root / parent
+        if not base.is_dir():
+            continue
+        for rs_file in sorted(base.glob("*/src/**/*.rs")):
+            rel = rs_file.relative_to(root).as_posix()
+            code = _strip_rust_comments(rs_file.read_text(encoding="utf-8"))
+            prod_code = _strip_cfg_test_items(code)
+            in_internal = rs_file.resolve().is_relative_to(internal_dir)
+            if not in_internal:
+                if match := FORBIDDEN_PROD_SYMBOLS.search(prod_code):
+                    failures.append(
+                        f"{rel}: production code references test-only symbol {match.group(0)!r}"
+                    )
+                if TEST_ADMIT_POLICY_FEATURE in prod_code:
+                    failures.append(
+                        f"{rel}: production code references feature {TEST_ADMIT_POLICY_FEATURE!r}"
+                    )
+            else:
+                if match := RELAXED_POLICY_LITERAL.search(prod_code):
+                    failures.append(
+                        f"{rel}: non-test code disables admission check ({match.group(0)!r})"
+                    )
+                # Every public AdmitPolicy / *_with_policy item must be gated directly by
+                # `#[cfg(feature = "test-admit-policy")]`.
+                lines = prod_code.splitlines()
+                for idx, line in enumerate(lines):
+                    if PUB_POLICY_DECL.search(line):
+                        window = "\n".join(lines[max(0, idx - 4) : idx])
+                        if f'cfg(feature = "{TEST_ADMIT_POLICY_FEATURE}")' not in window:
+                            failures.append(
+                                f"{rel}:{idx + 1}: public policy item is not gated by "
+                                f"#[cfg(feature = {TEST_ADMIT_POLICY_FEATURE!r})]"
+                            )
+    return failures
+
+
 def check(root: Path) -> list[str]:
     rules = tomllib.loads((root / RULES).read_text(encoding="utf-8"))
     failures = []
@@ -112,6 +371,7 @@ def check(root: Path) -> list[str]:
             got = normalize(rules, case["kind"], case["raw"])
             if got != case["normalized"]:
                 failures.append(f"{path}: {case['name']}: {got!r}")
+    failures.extend(check_admit_policy_scope(root))
     return failures
 
 
