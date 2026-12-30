@@ -3701,4 +3701,192 @@ mod local_host_execution_client_tests {
 
         println!("{DONE}");
     }
+
+    /// `plan2:H2-12` (9): loopback mock model server refuses at least 2 TCP
+    /// connections before accepting 1 request (succeeds with exactly 1 request
+    /// received by the server), and server disconnects immediately after
+    /// reading the request (client submits `failed` with 0 retries).
+    #[tokio::test]
+    async fn h2_12_part9_provider_refuses_twice_then_accepts_once_and_post_write_disconnect() {
+        const CHILD: &str = "RSIA_H212_P9_CLIENT_CHILD";
+        const SOCKET_KEY: &str = "RSIA_H212_P9_SOCK_KEY";
+        const SOCKET_SECRET: &str = "h212-p9-socket-secret-32-bytes-01!";
+        const PROV_KEY: &str = "RSIA_H212_P9_PROV_KEY";
+        const PROV_SECRET: &str = "h212-p9-provider-secret-32-bytes!!";
+        const DONE: &str = "H212_P9_CLIENT_OK";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_host_execution_client_tests::h2_12_part9_provider_refuses_twice_then_accepts_once_and_post_write_disconnect",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SOCKET_KEY, SOCKET_SECRET)
+                .env(PROV_KEY, PROV_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let uid = current_euid();
+        let cwd = std::env::current_dir().unwrap();
+        let prov = sample_provider_v3(PROV_KEY, PROV_SECRET);
+        let projection = RunProjection {
+            bundle_digest: evo_core::hash(b"bundle-p9"),
+            instructions: vec!["solve task".into()],
+            tools: vec![],
+        };
+        let projected = project_formal_chat_v1("ctx-p9", &projection, "task-p9", &prov).unwrap();
+
+        // 1) Refuses >= 2 TCP connect attempts, then accepts 1 request -> succeeds & server sees 1 hit.
+        {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = hits.clone();
+            let server = tokio::spawn(async move {
+                // With 120ms backoff: attempt 0 at t~0ms (refused), attempt 1 at t~120ms (refused),
+                // bind at t=190ms so attempt 2 at t~240ms succeeds (>= 2 refused connects)!
+                tokio::time::sleep(Duration::from_millis(190)).await;
+                let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+                let (mut s, _) = tokio::time::timeout(Duration::from_secs(3), tcp.accept())
+                    .await
+                    .expect("expected pre-write retry to connect")
+                    .unwrap();
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await.unwrap();
+                let body = json!({
+                    "id": "chatcmpl-p9-retry-twice",
+                    "model": "model-client-v1",
+                    "choices": [{"message": {"role": "assistant", "content": "{\"answer\":\"ok\"}"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let url = format!("http://{addr}/v1/chat/completions");
+            let (outcome, attempts) = send_provider_request_with_pre_write_retries(
+                &prov,
+                PROV_SECRET,
+                &projected,
+                Duration::from_millis(120),
+                Some(&url),
+            )
+            .await;
+            server.await.unwrap();
+            assert!(
+                matches!(outcome, ProviderCallOutcome::Body(_)),
+                "expected Body after >=2 refused connects, got {outcome:?}"
+            );
+            assert!(
+                (3..=6).contains(&attempts),
+                "expected >=2 refused attempts + 1 success (3..=6), got {attempts}"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 2) Server accepts connection, reads request bytes, and drops TCP immediately ->
+        //    client submits CommitExecution(Failed) with ZERO retries (exact 1 server hit).
+        {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = hits.clone();
+            let server = tokio::spawn(async move {
+                let (mut s, _) = tcp.accept().await.unwrap();
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = s.read(&mut buf).await;
+                drop(s);
+                if let Ok(Ok((_s2, _))) =
+                    tokio::time::timeout(Duration::from_millis(150), tcp.accept()).await
+                {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let sock = cwd.join("p9-disconnect.sock");
+            let prep_val = json!({
+                "call_id": "formal-call-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "dispatch_id": "disp-p9-disconnect",
+                "new_dispatch": true,
+                "projection": projection,
+                "model_digest": prov.model_digest,
+                "provider_registration": prov,
+            });
+            let failed_commit = json!({
+                "status": "complete",
+                "value": {
+                    "receipt_id": null,
+                    "capture_id": null,
+                    "call_state": "uncertain",
+                    "response_usable": null,
+                    "block_reason": null
+                }
+            });
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let auth = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let req1 = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s1, &json!({"status": "complete", "value": prep_val}))
+                    .await;
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let req2 =
+                    read_one_framed_json(&mut s2, MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES).await;
+                write_one_framed_json(&mut s2, &failed_commit).await;
+                (req1, req2)
+            });
+            let url = format!("http://{addr}/v1/chat/completions");
+            let mut stderr = Vec::new();
+            let out = execute_task_inner(
+                ExecuteTaskInput {
+                    socket: sock.to_string_lossy().into_owned(),
+                    expected_authority_uid: uid,
+                    credential_environment_key: SOCKET_KEY.into(),
+                    forbidden_secret_environment_keys: vec![],
+                    ticket_id: "ticket-p9-disc".into(),
+                    target_id: "target-p9-disc".into(),
+                    side: evo_engine::streaming_evaluator::ExecutionSide::Candidate,
+                    mandatory_context: "ctx-p9".into(),
+                    task_input_utf8: "task-p9".into(),
+                    max_cost_micros: 50,
+                    lease_seconds: 3_600,
+                },
+                Duration::ZERO,
+                Duration::ZERO,
+                Some(&url),
+                &mut stderr,
+            )
+            .await
+            .unwrap();
+            let (_req1, req2) = auth.await.unwrap();
+            server.await.unwrap();
+            assert_eq!(out["value"]["call_state"], "uncertain");
+            assert_eq!(req2["command"]["outcome"]["kind"], "failed");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+
+        println!("{DONE}");
+    }
 }
