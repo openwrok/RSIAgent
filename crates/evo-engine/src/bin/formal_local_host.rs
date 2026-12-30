@@ -1,28 +1,23 @@
 //! Finite trusted host/grader entry point. A deterministic probe remains a
-//! ProgramFixture. The external mode obtains an opaque capability only from
-//! the registered transport and the observed OS principal/workspace.
-use evo_core::{Context, Error, Result, Role};
-use evo_engine::broker::{BrokerConfig, PersistentModelBroker};
-use evo_engine::data_directory_lock::mount_gate;
+//! ProgramFixture. All formal-plane operations execute as pure Unix-socket
+//! clients against `PrincipalAuthorityService::serve_owned` (plan2:AM-43,
+//! plan2:LC-05); this binary never calls `mount_gate` or `Store::open` directly.
+use evo_core::{Error, Result};
 use evo_engine::formal_authority::{
-    CaptureCostResponse, CommitExecutionOutcome, CommitGradeResponse, FormalAuthorityIssuer,
-    FormalOperatorCommand, FormalOperatorRefusal, FormalStateConflictState, HostMeterFailureKind,
+    CaptureCostResponse, CommitExecutionOutcome, CommitGradeResponse, FormalOperatorCommand,
+    FormalOperatorRefusal, FormalStateConflictState, HostMeterFailureKind,
     MAX_COMMIT_EXECUTION_REQUEST_FRAME_BYTES, MAX_DEFAULT_REQUEST_FRAME_BYTES,
     MAX_RESPONSE_FRAME_BYTES, PrepareExecutionResponse, PrepareGradeResponse, RecordCostResponse,
-    RegisteredExternalProviderV3, RegisteredExternalTransport, TypedContentRef,
-    build_registered_chat_http_request_v3, fetch_host_meter_response,
+    RegisteredExternalProviderV3, build_registered_chat_http_request_v3, fetch_host_meter_response,
     format_call_uncertain_reconciliation_line, format_host_meter_failure_stderr_line,
-    observe_current_formal_client_self, prepare_formal_task, project_formal_chat_v1,
+    observe_current_formal_client_self, project_formal_chat_v1,
     read_registered_provider_credential_v3, validate_submitted_provider_response_bytes,
 };
 #[cfg(test)]
 use evo_engine::formal_authority::{
     HOST_METER_MAX_BODY_BYTES, HostMeterClientError, validate_host_meter_response_bytes,
 };
-use evo_engine::streaming_evaluator::{
-    BrokerTaskView, ExecutionSide, GraderReceiptRequest, IndependentEvaluationControl,
-};
-use evo_storage::Store;
+use evo_engine::streaming_evaluator::ExecutionSide;
 use serde::Deserialize;
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -44,7 +39,7 @@ enum Command {
     Authority {
         database: String,
         host: Box<evo_engine::formal_authority::LoadedRegisteredFormalHost>,
-        principals: evo_engine::formal_authority::RegisteredPrincipalSet,
+        principals: Box<evo_engine::formal_authority::RegisteredPrincipalSet>,
         socket: String,
         connections: u16,
     },
@@ -100,53 +95,6 @@ enum Command {
         forbidden_secret_environment_keys: Vec<String>,
         ticket_id: String,
         profile_registration_id: String,
-    },
-    Execute {
-        database: String,
-        namespace: String,
-        actor: String,
-        provider_registration_id: String,
-        task: BrokerTaskView,
-        mandatory_context: String,
-        task_input_utf8: String,
-        billing_scope: String,
-        currency: String,
-        pricing_version: String,
-        max_cost_micros: i64,
-        lease_seconds: i64,
-    },
-    Grade {
-        database: String,
-        namespace: String,
-        actor: String,
-        receipt_id: String,
-        ticket_id: String,
-        target_id: String,
-        candidate_execution_receipt_id: String,
-        baseline_execution_receipt_id: String,
-        issued_at_unix_seconds: i64,
-    },
-    Cost {
-        database: String,
-        namespace: String,
-        actor: String,
-        ticket_id: String,
-        profile_registration_id: String,
-        measurements: evo_core::evaluation::CompleteEpisodeCostMeasurements,
-        sources: Vec<TypedContentRef>,
-    },
-    CaptureCost {
-        database: String,
-        namespace: String,
-        actor: String,
-        ticket_id: String,
-        profile_registration_id: String,
-    },
-    Finalize {
-        database: String,
-        namespace: String,
-        actor: String,
-        ticket_id: String,
     },
 }
 
@@ -243,59 +191,42 @@ async fn run() -> std::result::Result<serde_json::Value, HostFailure> {
             "host command exceeds bound".into(),
         )));
     }
-    if let Command::Fixture { input } = command {
-        evo_core::text(&input, "fixture input", 128 * 1024)?;
-        return Ok(
-            serde_json::json!({"schema_version":"rsia.local_host_fixture.v1","output":input,
-            "evidence_scope":"program_fixture","ordinary_p_eligible":false,"promotion_eligible":false}),
-        );
-    }
-    if let Command::Authority {
-        database,
-        host,
-        principals,
-        socket,
-        connections,
-    } = command
-    {
-        return authority(database, *host, principals, socket, connections)
+    match command {
+        Command::Fixture { input } => {
+            evo_core::text(&input, "fixture input", 128 * 1024)?;
+            Ok(
+                serde_json::json!({"schema_version":"rsia.local_host_fixture.v1","output":input,
+                "evidence_scope":"program_fixture","ordinary_p_eligible":false,"promotion_eligible":false}),
+            )
+        }
+        Command::Authority {
+            database,
+            host,
+            principals,
+            socket,
+            connections,
+        } => authority(database, *host, *principals, socket, connections)
             .await
-            .map_err(HostFailure::from);
-    }
-    if let Command::Operator {
-        socket,
-        expected_authority_uid,
-        credential_environment_key,
-        credential_keychain_entry,
-        expected_command_sha256,
-        command,
-    } = command
-    {
-        return operator(
+            .map_err(HostFailure::from),
+        Command::Operator {
             socket,
             expected_authority_uid,
             credential_environment_key,
             credential_keychain_entry,
             expected_command_sha256,
             command,
-        )
-        .await;
-    }
-    if let Command::ExecuteTask {
-        socket,
-        expected_authority_uid,
-        credential_environment_key,
-        forbidden_secret_environment_keys,
-        ticket_id,
-        target_id,
-        side,
-        mandatory_context,
-        task_input_utf8,
-        max_cost_micros,
-        lease_seconds,
-    } = command
-    {
-        return execute_task(ExecuteTaskInput {
+        } => {
+            operator(
+                socket,
+                expected_authority_uid,
+                credential_environment_key,
+                credential_keychain_entry,
+                expected_command_sha256,
+                command,
+            )
+            .await
+        }
+        Command::ExecuteTask {
             socket,
             expected_authority_uid,
             credential_environment_key,
@@ -307,226 +238,56 @@ async fn run() -> std::result::Result<serde_json::Value, HostFailure> {
             task_input_utf8,
             max_cost_micros,
             lease_seconds,
-        })
-        .await;
-    }
-    if let Command::GradeTarget {
-        socket,
-        expected_authority_uid,
-        credential_environment_key,
-        ticket_id,
-        target_id,
-    } = command
-    {
-        return grade_target(GradeTargetInput {
+        } => {
+            execute_task(ExecuteTaskInput {
+                socket,
+                expected_authority_uid,
+                credential_environment_key,
+                forbidden_secret_environment_keys,
+                ticket_id,
+                target_id,
+                side,
+                mandatory_context,
+                task_input_utf8,
+                max_cost_micros,
+                lease_seconds,
+            })
+            .await
+        }
+        Command::GradeTarget {
             socket,
             expected_authority_uid,
             credential_environment_key,
             ticket_id,
             target_id,
-        })
-        .await;
-    }
-    if let Command::CaptureAndRecordCost {
-        socket,
-        expected_authority_uid,
-        credential_environment_key,
-        forbidden_secret_environment_keys,
-        ticket_id,
-        profile_registration_id,
-    } = command
-    {
-        return capture_and_record_cost(CaptureAndRecordCostInput {
+        } => {
+            grade_target(GradeTargetInput {
+                socket,
+                expected_authority_uid,
+                credential_environment_key,
+                ticket_id,
+                target_id,
+            })
+            .await
+        }
+        Command::CaptureAndRecordCost {
             socket,
             expected_authority_uid,
             credential_environment_key,
             forbidden_secret_environment_keys,
             ticket_id,
             profile_registration_id,
-        })
-        .await;
-    }
-    let (database, namespace, actor, role) = match &command {
-        Command::Execute {
-            database,
-            namespace,
-            actor,
-            ..
-        }
-        | Command::Cost {
-            database,
-            namespace,
-            actor,
-            ..
-        }
-        | Command::CaptureCost {
-            database,
-            namespace,
-            actor,
-            ..
-        } => (database, namespace, actor, Role::Host),
-        Command::Grade {
-            database,
-            namespace,
-            actor,
-            ..
-        }
-        | Command::Finalize {
-            database,
-            namespace,
-            actor,
-            ..
-        } => (database, namespace, actor, Role::Evaluator),
-        Command::Fixture { .. }
-        | Command::Authority { .. }
-        | Command::Operator { .. }
-        | Command::ExecuteTask { .. }
-        | Command::GradeTarget { .. }
-        | Command::CaptureAndRecordCost { .. } => {
-            return Err(HostFailure::Engine(Error::Internal));
-        }
-    };
-    // These launch fields are trusted supervisor input. Skill and task text
-    // enter only the fixed request projection and never choose a role or path.
-    let ctx = Context::new(namespace, actor, role)?;
-    let (_data_lock, gate) = mount_gate(std::path::Path::new(database), None)
-        .await
-        .map_err(|error| match error {
-            evo_engine::startup_gate::StartupGateError::Rejected(reason)
-                if reason == "data_directory_insecure" =>
-            {
-                Error::Invalid(reason)
-            }
-            other => Error::Conflict(other.to_string()),
-        })?;
-    let store = Store::open(std::path::Path::new(database)).await?;
-    let result = async {
-        gate.admit().map_err(|error| match error {
-            evo_engine::startup_gate::StartupGateError::Rejected(reason)
-                if reason == "data_directory_insecure" =>
-            {
-                Error::Invalid(reason)
-            }
-            other => Error::Conflict(other.to_string()),
-        })?;
-        execute(&ctx, &store, command).await
-    }
-    .await;
-    store.close().await;
-    result.map_err(HostFailure::from)
-}
-
-async fn execute(ctx: &Context, store: &Store, command: Command) -> Result<serde_json::Value> {
-    match command {
-        Command::Execute {
-            provider_registration_id,
-            task,
-            mandatory_context,
-            task_input_utf8,
-            billing_scope,
-            currency,
-            pricing_version,
-            max_cost_micros,
-            lease_seconds,
-            ..
         } => {
-            let transport =
-                RegisteredExternalTransport::connect(ctx, store, &provider_registration_id).await?;
-            let request =
-                prepare_formal_task(ctx, store, task, mandatory_context, task_input_utf8).await?;
-            let broker = PersistentModelBroker::new(
-                store.clone(),
-                transport,
-                BrokerConfig {
-                    billing_scope,
-                    actor: ctx.actor().into(),
-                    currency,
-                    pricing_version,
-                    max_cost_micros,
-                    lease_seconds,
-                },
-            )?;
-            serde_json::to_value(
-                broker
-                    .dispatch_formal_task(ctx.namespace(), request)
-                    .await?,
-            )
-            .map_err(|_| Error::Internal)
+            capture_and_record_cost(CaptureAndRecordCostInput {
+                socket,
+                expected_authority_uid,
+                credential_environment_key,
+                forbidden_secret_environment_keys,
+                ticket_id,
+                profile_registration_id,
+            })
+            .await
         }
-        Command::Grade {
-            receipt_id,
-            ticket_id,
-            target_id,
-            candidate_execution_receipt_id,
-            baseline_execution_receipt_id,
-            issued_at_unix_seconds,
-            ..
-        } => serde_json::to_value(
-            IndependentEvaluationControl::record_grader_receipt(
-                ctx,
-                store,
-                GraderReceiptRequest {
-                    receipt_id,
-                    ticket_id,
-                    target_id,
-                    candidate_execution_receipt_id,
-                    baseline_execution_receipt_id,
-                    issued_at_unix_seconds,
-                },
-            )
-            .await?,
-        )
-        .map_err(|_| Error::Internal),
-        Command::Cost {
-            ticket_id,
-            profile_registration_id,
-            measurements,
-            sources,
-            ..
-        } => {
-            FormalAuthorityIssuer::record_episode_cost(
-                ctx,
-                store,
-                &ticket_id,
-                &profile_registration_id,
-                measurements,
-                sources,
-            )
-            .await?;
-            Ok(serde_json::json!({"status":"actual_cost_sources_recorded","ticket_id":ticket_id}))
-        }
-        Command::CaptureCost {
-            ticket_id,
-            profile_registration_id,
-            ..
-        } => {
-            FormalAuthorityIssuer::capture_episode_cost(
-                ctx,
-                store,
-                &ticket_id,
-                &profile_registration_id,
-            )
-            .await?;
-            Ok(
-                serde_json::json!({"status":"actual_episode_measurements_captured","ticket_id":ticket_id}),
-            )
-        }
-        Command::Finalize { ticket_id, .. } => serde_json::to_value(
-            IndependentEvaluationControl::finalize_complete(
-                ctx,
-                store,
-                &ticket_id,
-                evo_core::now()?,
-            )
-            .await?,
-        )
-        .map_err(|_| Error::Internal),
-        Command::Fixture { .. }
-        | Command::Authority { .. }
-        | Command::Operator { .. }
-        | Command::ExecuteTask { .. }
-        | Command::GradeTarget { .. }
-        | Command::CaptureAndRecordCost { .. } => Err(Error::Internal),
     }
 }
 
@@ -3430,6 +3191,512 @@ mod local_host_execution_client_tests {
                 "malformed RecordCostResponse must fail validate_shape, got {err:?}"
             );
             assert!(stderr.is_empty());
+        }
+
+        println!("{DONE}");
+    }
+
+    #[tokio::test]
+    async fn finalize_status_legacy_direct_db_refusal_and_authority_lock_conflict_e2e() {
+        const CHILD: &str = "RSIA_LOCAL_HOST_FINALIZE_CLIENT_CHILD";
+        const GRADER_KEY: &str = "RSIA_TEST_FIN_GRADER_KEY";
+        const GRADER_SECRET: &str = "grader-finalize-socket-secret-32b!!";
+        const HOST_KEY: &str = "RSIA_TEST_FIN_HOST_KEY";
+        const HOST_SECRET: &str = "host-status-socket-secret-32-bytes!";
+        const SERVING_KEY: &str = "RSIA_TEST_FIN_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-engine-socket-secret-32b!!!";
+        const DONE: &str = "LOCAL-HOST-FINALIZE-PURE-CLIENT-OK";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_host_execution_client_tests::finalize_status_legacy_direct_db_refusal_and_authority_lock_conflict_e2e",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(GRADER_KEY, GRADER_SECRET)
+                .env(HOST_KEY, HOST_SECRET)
+                .env(SERVING_KEY, SERVING_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let uid = current_euid();
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+
+        // 1) All five removed direct-DB commands MUST fail deserialization (plan2:AM-43, plan2:LC-05).
+        let legacy_direct_db_payloads = [
+            (
+                "execute",
+                json!({
+                    "operation": "execute",
+                    "database": "/tmp/never.sqlite3",
+                    "namespace": "ns",
+                    "actor": "host",
+                    "provider_registration_id": "prov-1",
+                    "task": {
+                        "task_id": "t1",
+                        "target_id": "target-1",
+                        "side": "candidate",
+                        "input_digest": evo_core::hash(b"in"),
+                        "projection": {"instructions": [], "digest": evo_core::hash(b"p")}
+                    },
+                    "mandatory_context": "ctx",
+                    "task_input_utf8": "input",
+                    "billing_scope": "scope",
+                    "currency": "USD",
+                    "pricing_version": "p1",
+                    "max_cost_micros": 100,
+                    "lease_seconds": 60
+                }),
+            ),
+            (
+                "grade",
+                json!({
+                    "operation": "grade",
+                    "database": "/tmp/never.sqlite3",
+                    "namespace": "ns",
+                    "actor": "grader",
+                    "receipt_id": "r1",
+                    "ticket_id": "t1",
+                    "target_id": "target-1",
+                    "candidate_execution_receipt_id": "c1",
+                    "baseline_execution_receipt_id": "b1",
+                    "issued_at_unix_seconds": 1
+                }),
+            ),
+            (
+                "cost",
+                json!({
+                    "operation": "cost",
+                    "database": "/tmp/never.sqlite3",
+                    "namespace": "ns",
+                    "actor": "host",
+                    "ticket_id": "t1",
+                    "profile_registration_id": "prof-1",
+                    "measurements": {
+                        "cpu_cost_micros": 1,
+                        "storage_cost_micros": 1,
+                        "history_cost_micros": 1,
+                        "human_review_cost_micros": 1,
+                        "gray_release_cost_micros": 1
+                    },
+                    "sources": []
+                }),
+            ),
+            (
+                "capture_cost",
+                json!({
+                    "operation": "capture_cost",
+                    "database": "/tmp/never.sqlite3",
+                    "namespace": "ns",
+                    "actor": "host",
+                    "ticket_id": "t1",
+                    "profile_registration_id": "prof-1"
+                }),
+            ),
+            (
+                "finalize",
+                json!({
+                    "operation": "finalize",
+                    "database": "/tmp/never.sqlite3",
+                    "namespace": "ns",
+                    "actor": "grader",
+                    "ticket_id": "t1"
+                }),
+            ),
+        ];
+        for (label, payload) in legacy_direct_db_payloads {
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            assert!(
+                serde_json::from_slice::<Command>(&bytes).is_err(),
+                "legacy direct-DB operation `{label}` must be removed from Command"
+            );
+        }
+
+        // 2) Pure-socket Finalize via Command::Operator (happy path, expected_command_sha256,
+        //    coded refusals seal_missing / cost_missing / invalid, and AuthorityUnavailable).
+        {
+            let sock = cwd.join("fin1.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let fin_cmd = FormalOperatorCommand::Finalize {
+                ticket_id: "ticket-fin-1".into(),
+            };
+            let fin_sha = evo_core::canonical_fingerprint(&fin_cmd).unwrap();
+            let report_digest = evo_core::hash(b"verified-formal-report");
+            let report_digest_c = report_digest.clone();
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let req1 = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                assert_eq!(req1["credential"], GRADER_SECRET);
+                assert_eq!(req1["command"]["operation"], "finalize");
+                assert_eq!(req1["command"]["ticket_id"], "ticket-fin-1");
+                write_one_framed_json(
+                    &mut s1,
+                    &json!({
+                        "status": "complete",
+                        "value": {
+                            "report_id": "formal-report-ticket-fin-1",
+                            "report_digest": report_digest_c,
+                            "environment_signature_id": "envsig-1541fa69cc5c9de3e578161080e10aa3"
+                        }
+                    }),
+                )
+                .await;
+                for state in ["seal_missing", "cost_missing", "invalid"] {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let _ = read_one_framed_json(&mut s, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                    write_one_framed_json(
+                        &mut s,
+                        &json!({
+                            "status": "refused",
+                            "error": {
+                                "schema_version": "rsia.formal_operator_refusal.v1",
+                                "code": "formal_state_conflict",
+                                "details": {"state": state}
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            });
+
+            let ok = operator(
+                sock.to_string_lossy().into_owned(),
+                uid,
+                Some(GRADER_KEY.into()),
+                None,
+                Some(fin_sha),
+                fin_cmd.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok["value"]["report_id"], "formal-report-ticket-fin-1");
+            assert_eq!(ok["value"]["report_digest"], report_digest);
+            assert_eq!(
+                ok["value"]["environment_signature_id"],
+                "envsig-1541fa69cc5c9de3e578161080e10aa3"
+            );
+
+            for state in ["seal_missing", "cost_missing", "invalid"] {
+                let err = operator(
+                    sock.to_string_lossy().into_owned(),
+                    uid,
+                    Some(GRADER_KEY.into()),
+                    None,
+                    None,
+                    fin_cmd.clone(),
+                )
+                .await
+                .unwrap_err();
+                match err {
+                    HostFailure::CodedOperatorRefusal(refusal) => {
+                        assert_eq!(
+                            refusal.to_client_refusal(),
+                            json!({
+                                "status": "refused",
+                                "reason": "conflict",
+                                "details": {"error_code": "formal_state_conflict", "state": state}
+                            })
+                        );
+                    }
+                    other => panic!("expected coded refusal {state}, got {other:?}"),
+                }
+            }
+            server.await.unwrap();
+
+            let unavail = operator(
+                cwd.join("fin-missing.sock").to_string_lossy().into_owned(),
+                uid,
+                Some(GRADER_KEY.into()),
+                None,
+                None,
+                fin_cmd,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(unavail, HostFailure::AuthorityUnavailable));
+        }
+
+        // 3) Pure-socket Status via Command::Operator (happy path read-only response).
+        {
+            let sock = cwd.join("st1.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let status_cmd = FormalOperatorCommand::Status {
+                ticket_id: Some("ticket-fin-1".into()),
+                pointer_profile_id: Some("profile-1".into()),
+            };
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let req = read_one_framed_json(&mut s1, MAX_DEFAULT_REQUEST_FRAME_BYTES).await;
+                assert_eq!(req["credential"], HOST_SECRET);
+                assert_eq!(req["command"]["operation"], "status");
+                write_one_framed_json(
+                    &mut s1,
+                    &json!({
+                        "status": "complete",
+                        "value": {
+                            "serving_principal_uid": uid,
+                            "uid_bindings": {
+                                "engine": uid,
+                                "host": uid + 1,
+                                "grader": uid + 2,
+                                "administrator": uid + 3
+                            },
+                            "ticket": {
+                                "ticket_id": "ticket-fin-1",
+                                "lifecycle": "complete_batch",
+                                "root_sealed": true,
+                                "cost_recorded": true,
+                                "report_id": "formal-report-ticket-fin-1"
+                            },
+                            "pointer": {
+                                "profile_id": "profile-1",
+                                "pointer_epoch": 2,
+                                "active_release_id": "rel-2"
+                            }
+                        }
+                    }),
+                )
+                .await;
+            });
+            let out = operator(
+                sock.to_string_lossy().into_owned(),
+                uid,
+                Some(HOST_KEY.into()),
+                None,
+                None,
+                status_cmd,
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            assert_eq!(out["value"]["serving_principal_uid"], uid);
+            assert_eq!(out["value"]["ticket"]["lifecycle"], "complete_batch");
+            assert_eq!(out["value"]["pointer"]["pointer_epoch"], 2);
+        }
+
+        // 4) Real Authority (serve_owned) lock conflict zero-mutation + real Unix socket
+        //    SO_PEERCRED formal_peer_role_mismatch & clean lock release (plan2:LC-05).
+        {
+            use evo_core::contract::{
+                HostCapabilities, SYSTEM_SNAPSHOT_SCHEMA_V3, SystemSnapshotV3, TOOL_SOURCE_SCHEMA,
+                ToolSourceV1,
+            };
+            use evo_engine::data_directory_lock::DataDirectoryLock;
+            use evo_engine::formal_authority::{
+                HOST_SCHEMA_V3, LoadedRegisteredFormalHost, PRINCIPALS_SCHEMA,
+                RegisteredFormalHostV3, RegisteredPrincipal, RegisteredPrincipalSet,
+                ServingPrincipal,
+            };
+            let self_obs = observe_current_formal_client_self().unwrap();
+            let mut other_uids = (20_001_u32..).filter(|u| *u != uid);
+            let (host_uid, grader_uid, admin_uid) = (
+                other_uids.next().unwrap(),
+                other_uids.next().unwrap(),
+                other_uids.next().unwrap(),
+            );
+            let host_sock_secret = "v3-host-socket-secret-32-bytes-0001";
+            let grader_sock_secret = "v3-grader-socket-secret-32-bytes-01";
+            let admin_sock_secret = "v3-admin-socket-secret-32-bytes-001";
+            let worker_sock_secret = "v3-worker-socket-secret-32-bytes-01";
+            let host_provider_principal = evo_core::hash(b"v3-provider-api-secret-distinct");
+            let mut principals = RegisteredPrincipalSet {
+                id: String::new(),
+                schema_version: PRINCIPALS_SCHEMA.into(),
+                namespace: "ns-pure".into(),
+                host_registration_id: String::new(),
+                version: 1,
+                host: RegisteredPrincipal {
+                    uid: host_uid,
+                    actor: "formal-host".into(),
+                    principal: host_provider_principal.clone(),
+                    credential_digest: evo_core::hash(host_sock_secret.as_bytes()),
+                },
+                grader: RegisteredPrincipal {
+                    uid: grader_uid,
+                    actor: "formal-grader".into(),
+                    principal: evo_core::hash(b"grader-principal-id"),
+                    credential_digest: evo_core::hash(grader_sock_secret.as_bytes()),
+                },
+                administrator: RegisteredPrincipal {
+                    uid: admin_uid,
+                    actor: "formal-admin".into(),
+                    principal: evo_core::hash(b"admin-principal-id"),
+                    credential_digest: evo_core::hash(admin_sock_secret.as_bytes()),
+                },
+                worker: RegisteredPrincipal {
+                    uid,
+                    actor: "formal-worker".into(),
+                    principal: evo_core::hash(b"worker-principal-id"),
+                    credential_digest: evo_core::hash(worker_sock_secret.as_bytes()),
+                },
+            };
+            let cred_binding = principals.credential_binding_digest_v2().unwrap();
+            let mut v3_host = RegisteredFormalHostV3 {
+                id: String::new(),
+                schema_version: HOST_SCHEMA_V3.into(),
+                namespace: "ns-pure".into(),
+                host_id: "formal-local-host".into(),
+                host_version: "3.0.0".into(),
+                code_digest: evo_core::hash(b"host-bin"),
+                grader_code_digest: evo_core::hash(b"grader-bin"),
+                host_uid,
+                grader_uid,
+                administrator_uid: admin_uid,
+                host_workspace: "/tmp/distinct-host-ws".into(),
+                grader_workspace: "/tmp/distinct-grader-ws".into(),
+                grader_credential_environment_key: "RSIA_UNUSED_GRADER_KEY".into(),
+                host_principal: principals.host.principal.clone(),
+                grader_principal: principals.grader.principal.clone(),
+                administrator_principal: principals.administrator.principal.clone(),
+                worker_principal: principals.worker.principal.clone(),
+                credential_binding_digest: cred_binding,
+                isolated_workspace_digest: evo_core::hash(b"host-ws-digest"),
+                grader_workspace_digest: evo_core::hash(b"grader-ws-digest"),
+                snapshot: SystemSnapshotV3 {
+                    schema_version: SYSTEM_SNAPSHOT_SCHEMA_V3.into(),
+                    profile_id: "profile-pure".into(),
+                    host_id: "formal-local-host".into(),
+                    host_version: "3.0.0".into(),
+                    model_id: "model-pure".into(),
+                    tools: vec![],
+                    mandatory_context_digest: evo_core::hash(b"mandatory-context"),
+                    tool_source: ToolSourceV1 {
+                        schema_version: TOOL_SOURCE_SCHEMA.into(),
+                        domain: "registered_chat_wire_v1_adapter".into(),
+                        producer_id: "evo-engine.RegisteredExternalTransport".into(),
+                        producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+                        definitions: vec![],
+                    },
+                },
+                capabilities: HostCapabilities {
+                    available: Default::default(),
+                    granted: Default::default(),
+                },
+                host_surface_digest: evo_core::hash(b"surface"),
+                adapter_digest: evo_core::hash(b"adapter"),
+                authorized_by: "formal-admin".into(),
+                serving_principal: ServingPrincipal {
+                    uid,
+                    actor: "formal-serving".into(),
+                    code_digest: self_obs.code_digest,
+                    workspace: self_obs.workspace,
+                    principal: evo_core::hash(SERVING_SECRET.as_bytes()),
+                    credential_environment_key: SERVING_KEY.into(),
+                },
+            };
+            v3_host.id = v3_host.recompute_id().unwrap();
+            principals.host_registration_id = v3_host.id.clone();
+            principals.id = format!("formal-principals-{}", v3_host.id);
+            principals.validate_serving_host(&v3_host).unwrap();
+            let loaded_host = LoadedRegisteredFormalHost::from(v3_host);
+
+            let data_dir = cwd.join("auth-data");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&data_dir)
+                .unwrap();
+            let sock_dir = cwd.join("auth-sock");
+            std::fs::DirBuilder::new()
+                .mode(0o750)
+                .create(&sock_dir)
+                .unwrap();
+            std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let db = data_dir.join("formal.sqlite3");
+            let sock = sock_dir.join("a.sock");
+            let sentinel = data_dir.join("sentinel");
+            std::fs::write(&sentinel, b"live-writer-sentinel").unwrap();
+
+            // 4a) Active lock conflict: authority refuses with Conflict and zero mutation.
+            let held_lock = DataDirectoryLock::acquire(&db).unwrap();
+            let conflict_err = authority(
+                db.to_string_lossy().into_owned(),
+                loaded_host.clone(),
+                principals.clone(),
+                sock.to_string_lossy().into_owned(),
+                1,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(conflict_err, Error::Conflict(_)),
+                "locked data directory must refuse Authority with Conflict, got {conflict_err:?}"
+            );
+            assert!(!db.exists());
+            assert!(!sock.exists());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"live-writer-sentinel");
+            drop(held_lock);
+
+            // 4b) Lock released -> Authority serves 1 real Unix connection; same-UID client
+            //     (UID_ENGINE == worker.uid) sending Status receives formal_peer_role_mismatch
+            //     over real SO_PEERCRED, and Authority drains, removes socket, closes Store,
+            //     and releases .rsia.lock cleanly.
+            let db_s = db.to_string_lossy().into_owned();
+            let sock_s = sock.to_string_lossy().into_owned();
+            let auth_task =
+                tokio::spawn(
+                    async move { authority(db_s, loaded_host, principals, sock_s, 1).await },
+                );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !sock.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "Authority did not bind Unix socket in time"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let peer_err = operator(
+                sock.to_string_lossy().into_owned(),
+                uid,
+                Some(HOST_KEY.into()),
+                None,
+                None,
+                FormalOperatorCommand::Status {
+                    ticket_id: None,
+                    pointer_profile_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            match peer_err {
+                HostFailure::CodedOperatorRefusal(refusal) => {
+                    assert_eq!(
+                        refusal.to_client_refusal(),
+                        json!({
+                            "status": "refused",
+                            "reason": "conflict",
+                            "details": {"error_code": "formal_peer_role_mismatch"}
+                        })
+                    );
+                }
+                other => panic!(
+                    "expected formal_peer_role_mismatch over real SO_PEERCRED, got {other:?}"
+                ),
+            }
+            let summary = auth_task.await.unwrap().unwrap();
+            assert_eq!(summary["completed"], 0);
+            assert_eq!(summary["refused"], 1);
+            assert!(!sock.exists(), "Authority must unlink socket on drain");
+            let reacquired = DataDirectoryLock::acquire(&db).unwrap();
+            drop(reacquired);
         }
 
         println!("{DONE}");
