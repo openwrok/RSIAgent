@@ -288,6 +288,7 @@ import json,sqlite3,sys
 payload=json.loads(sys.argv[2])
 con=sqlite3.connect(sys.argv[1])
 body=payload['body']
+con.execute("INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES('name-coverage',0,'0000000000000000000000000000000000000000000000000000000000000000')")
 con.execute("INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES('name-coverage','artifact',?,'trusted-actor',?,1)",(json.loads(body)['id'],body))
 con.executemany('INSERT INTO audit(seq,namespace,payload,previous_hash,digest) VALUES(?,?,?,?,?)',payload['audit'])
 con.commit()
@@ -486,6 +487,7 @@ async fn complete_legacy_run_snapshot_read_from_disk_keeps_original_projection()
 import json,sqlite3,sys
 payload=json.loads(sys.argv[2])
 con=sqlite3.connect(sys.argv[1])
+con.execute("INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES('name-coverage',0,'0000000000000000000000000000000000000000000000000000000000000000')")
 for body in payload['bodies']:
     identity=json.loads(body)['id']
     con.execute("INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES('name-coverage','artifact',?,'trusted-actor',?,1)",(identity,body))

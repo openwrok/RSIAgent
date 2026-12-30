@@ -161,11 +161,12 @@ pub(crate) async fn verify_registered_projection_runner_control(
                 let live = if control.record.source_ids.is_empty() {
                     Ok(())
                 } else {
-                    let watermark = session
+                    let (seq, _) = session
                         .watermark(ctx)
                         .await?
-                        .and_then(|(seq, _)| u64::try_from(seq).ok())
-                        .unwrap_or(0);
+                        .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+                    let watermark = u64::try_from(seq)
+                        .map_err(|_| Error::Conflict("unknown watermark".into()))?;
                     require_live_sources(session, ctx, &control.record.source_ids, watermark).await
                 };
                 match live {
@@ -731,6 +732,19 @@ pub(crate) async fn register_config_projection_control_from_management_in_sessio
             return Err(Error::Conflict(
                 "development control already registered with different content".into(),
             ));
+        }
+        if s.active_root_stage_plan(ctx, &c.billing_scope)
+            .await?
+            .is_some()
+        {
+            s.record_root_stage_plan_control(
+                ctx,
+                &c.billing_scope,
+                CONTROL_KIND,
+                &c.id,
+                &old_decoded.digest,
+            )
+            .await?;
         }
         return Ok((old_decoded.digest, true));
     }
