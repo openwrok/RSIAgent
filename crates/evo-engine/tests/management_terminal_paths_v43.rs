@@ -49,7 +49,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
-        "execute_request",
+        "execute_request_with_smoke_transport",
         1,
         AfterClosing("worker outcome, persisted only by finish_observed_worker"),
     ),
@@ -226,6 +226,24 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
+        "run_service_register",
+        5,
+        Unrelated("service.register only"),
+    ),
+    (
+        "dispatch.rs",
+        "finish_service_register",
+        3,
+        Unrelated("service.register only"),
+    ),
+    (
+        "dispatch.rs",
+        "service_register_failed_outcome",
+        1,
+        Unrelated("service.register only"),
+    ),
+    (
+        "dispatch.rs",
         "run_cleanup_continue",
         4,
         Unrelated("cleanup.continue only"),
@@ -279,7 +297,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     (
         "dispatch.rs",
         "consumer_progress",
-        11,
+        13,
         AfterClosing("rebuilds outcomes that only finish_observed_worker applies"),
     ),
     (
