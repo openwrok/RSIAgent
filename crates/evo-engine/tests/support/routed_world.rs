@@ -411,6 +411,8 @@ impl LoopbackService {
 /// The edit `fixture_suggestion` makes, in the words of the output contract.
 /// A model named `wide-…` answers every batch with three edits, so that two
 /// batches leave more than the final selection and the step asks for a ranking.
+/// `four-…` leaves exactly that selection (two and two), `five-…` one more
+/// (three and two).
 fn loopback_answer(request: &Value) -> String {
     let batch: Value =
         serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -420,8 +422,11 @@ fn loopback_answer(request: &Value) -> String {
             serde_json::from_str(request["messages"][2]["content"].as_str().unwrap()).unwrap();
         return json!([pool[0]["id"]]).to_string();
     }
-    let count = match request["model"].as_str() {
-        Some(model) if model.starts_with("wide-") => 3,
+    let model = request["model"].as_str().unwrap_or_default();
+    let count = match model.split('-').next() {
+        Some("wide") => 3,
+        Some("five") if batch["id"] == "reflection-failure" => 3,
+        Some("four" | "five") => 2,
         _ => 1,
     };
     let source = batch["source_closure"][0].clone();
