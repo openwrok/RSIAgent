@@ -1,9 +1,12 @@
 //! The local part of `service.register` (plan2:AM-38): the closed request, the
 //! values the server derives, loopback registration and retirement, and the
-//! figures of the smoke test. Nothing here sends a request.
+//! figures and billing of the smoke test. Nothing here sends a request.
 use evo_core::routing::{RoutingPolicy, RoutingStage, ServiceFacts};
 use evo_core::{Context, Error, Result, canonical_fingerprint, hash, identifier};
 use evo_storage::Session;
+use evo_storage::budget::{
+    BudgetCallFence, RootBudgetRecord, SmokeCallSettlement, SmokeRootRequest, UsageCharge,
+};
 use evo_storage::routing::{
     ServiceRegistration, StoredRegistration, check_registration, model_identity_digest,
 };
@@ -410,4 +413,115 @@ pub fn check_smoke_budget(cost_micros: u64) -> Result<()> {
         return Err(Error::Conflict("smoke_budget_refused".into()));
     }
     Ok(())
+}
+
+/// How the one smoke request ended. A response without complete usage billing
+/// is `Uncertain`, whatever else it showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmokeOutcome {
+    Passed(UsageCharge),
+    Failed(UsageCharge),
+    Uncertain,
+}
+
+/// A request that needs a smoke test, and the parent that pays for it.
+fn smoked(request: &ServiceRegisterRequest) -> Result<(&ServiceDescription, &str)> {
+    match request {
+        ServiceRegisterRequest::Register(description) => description
+            .parent_billing_scope
+            .as_deref()
+            .map(|parent| (description.as_ref(), parent))
+            .ok_or(Error::Internal),
+        ServiceRegisterRequest::Retire(_) => Err(Error::Internal),
+    }
+}
+
+/// The first write transaction of a remote registration: the admission checks,
+/// then the one-off root of the returned scope, paid for by the parent.
+/// `now` is the trusted clock in seconds. The caller owns the transaction and
+/// rolls it back on an error.
+pub async fn begin_smoke_test(
+    session: &mut Session,
+    ctx: &Context,
+    request: &ServiceRegisterRequest,
+    now: i64,
+) -> Result<RootBudgetRecord> {
+    let (description, parent) = smoked(request)?;
+    // Name, capacity, then cost, all before the parent is touched.
+    session
+        .check_service_admissible(ctx, &description.service_id)
+        .await?;
+    let cost = smoke_cost_micros(
+        description.input_micros_per_mtok,
+        description.output_micros_per_mtok,
+    );
+    check_smoke_budget(cost)?;
+    let record = registration_record(ctx.namespace(), description, &transport_code_digest())?;
+    session
+        .open_smoke_root(
+            ctx,
+            &SmokeRootRequest {
+                parent_billing_scope: parent.to_owned(),
+                billing_scope: smoke_billing_scope(
+                    ctx.namespace(),
+                    ctx.actor(),
+                    &description.service_id,
+                    &description.request_key,
+                )?,
+                pricing_version: record.pricing_version,
+                cost_micros: i64::try_from(cost).map_err(|_| Error::Internal)?,
+            },
+            now,
+        )
+        .await
+}
+
+/// The second write transaction: settles the call named by `fence`, stops the
+/// one-off root and, only for a passed test, writes revision 1. `request` is
+/// the one the test began with. The caller owns the transaction and rolls it
+/// back on an error, which leaves all three undone.
+pub async fn finish_smoke_test(
+    session: &mut Session,
+    ctx: &Context,
+    request: &ServiceRegisterRequest,
+    fence: &BudgetCallFence,
+    outcome: &SmokeOutcome,
+    now_ms: i64,
+) -> Result<()> {
+    let (description, _) = smoked(request)?;
+    let scope = smoke_billing_scope(
+        ctx.namespace(),
+        ctx.actor(),
+        &description.service_id,
+        &description.request_key,
+    )?;
+    let record = registration_record(ctx.namespace(), description, &transport_code_digest())?;
+    let root = session
+        .root_budget(ctx, &scope)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if fence.billing_scope != scope || root.pricing_version != record.pricing_version {
+        return Err(Error::Conflict("conflict".into()));
+    }
+    let settlement = match outcome {
+        SmokeOutcome::Passed(charge) | SmokeOutcome::Failed(charge) => {
+            SmokeCallSettlement::Charged(charge.clone())
+        }
+        SmokeOutcome::Uncertain => SmokeCallSettlement::Unknown,
+    };
+    session.close_smoke_root(ctx, fence, &settlement).await?;
+    if !matches!(outcome, SmokeOutcome::Passed(_)) {
+        return Ok(());
+    }
+    session
+        .insert_service_registration(
+            ctx,
+            &description.service_id,
+            &record.registration_json,
+            &record.registration_digest,
+            &description.request_key,
+            &description.request_sha256,
+            now_ms,
+        )
+        .await
 }

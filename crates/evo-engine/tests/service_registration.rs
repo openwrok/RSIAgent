@@ -2,15 +2,20 @@
 //! retirement, and the pure smoke-test figures (plan2:AM-38, plan2:RV-130,
 //! plan2:RV-131, plan2:RV-133, plan2:RV-134, plan2:RV-135; acceptance
 //! plan2:H2-02, plan2:H2-09).
+//! The last part bills the smoke test around a call that is never sent.
 use evo_core::routing::RoutingStage;
 use evo_core::{Context, Error, Result, Role, hash};
 use evo_engine::service_registration::{
-    ServiceRegisterRequest, apply_loopback_request, check_smoke_budget,
-    parse_service_register_request, registration_record, smoke_billing_scope, smoke_cost_micros,
-    transport_code_digest, verify_stored_registration,
+    ServiceRegisterRequest, SmokeOutcome, apply_loopback_request, begin_smoke_test,
+    check_smoke_budget, finish_smoke_test, parse_service_register_request, registration_record,
+    smoke_billing_scope, smoke_cost_micros, transport_code_digest, verify_stored_registration,
 };
-use evo_storage::Store;
+use evo_storage::budget::{
+    BudgetCallFence, BudgetCallReservation, BudgetCallState, BudgetStage, RootBudgetAuthorization,
+    RootBudgetRecord, UsageCharge,
+};
 use evo_storage::routing::{ServiceRegistration, parse_routing_bind_request};
+use evo_storage::{Store, sqlx};
 use serde_json::{Value, json};
 
 const NS: &str = "default";
@@ -608,4 +613,351 @@ async fn a_registration_too_large_to_store_is_refused_at_parse() {
     );
     assert_eq!(stored_length(&exact), 16_384);
     apply(&store, &exact).await.unwrap();
+}
+
+const PARENT: &str = "parent-scope";
+const PARENT_TOTAL: i64 = 20_000_000;
+
+/// A store whose parent root allows `default` and `other`.
+async fn funded() -> (tempfile::TempDir, Store) {
+    let (dir, store) = open().await;
+    store
+        .authorize_root_budget(
+            &admin(NS),
+            &RootBudgetAuthorization {
+                root_budget_id: "root-parent".into(),
+                billing_scope: PARENT.into(),
+                allowed_namespaces: vec![NS.into(), "other".into()],
+                currency: "USD".into(),
+                pricing_version: "price-v1".into(),
+                payment_subject: "payer-1".into(),
+                authorization_receipt_digest: hash(b"receipt"),
+                per_call_cap_micros: 100,
+                total_limit_micros: PARENT_TOTAL,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    (dir, store)
+}
+
+fn priced(key: &str, id: &str, input: u64, output: u64) -> Value {
+    let mut body = with(remote(), "request_key", json!(key));
+    body["service_id"] = json!(id);
+    body["price"] = json!({"currency": "USD",
+        "input_micros_per_mtok": input, "output_micros_per_mtok": output});
+    body
+}
+
+async fn begin(store: &Store, namespace: &str, body: &Value) -> Result<RootBudgetRecord> {
+    let request = accepted(body);
+    let mut session = store.session().await?;
+    let root = begin_smoke_test(&mut session, &admin(namespace), &request, 5).await?;
+    session.commit().await?;
+    Ok(root)
+}
+
+async fn finish(
+    store: &Store,
+    body: &Value,
+    fence: &BudgetCallFence,
+    outcome: &SmokeOutcome,
+) -> Result<()> {
+    let request = accepted(body);
+    let mut session = store.session().await?;
+    finish_smoke_test(&mut session, &admin(NS), &request, fence, outcome, NOW).await?;
+    session.commit().await
+}
+
+/// Reserves and dispatches the one call of `root`; nothing is sent.
+async fn dispatch(store: &Store, root: &RootBudgetRecord) -> BudgetCallFence {
+    let worker = Context::new(NS, "worker-1", Role::Worker).unwrap();
+    let call = store
+        .reserve_budget_call(
+            &worker,
+            &BudgetCallReservation {
+                billing_scope: root.billing_scope.clone(),
+                call_id: "smoke-call".into(),
+                dispatch_group_id: "smoke-group".into(),
+                stage: BudgetStage::DevelopmentExecution,
+                actual_input_digest: hash(b"input"),
+                request_artifact: None,
+                max_cost_micros: root.total_limit_micros,
+                lease_token: "lease".into(),
+                lease_until: 200,
+                now: 6,
+            },
+        )
+        .await
+        .unwrap();
+    let fence = BudgetCallFence {
+        billing_scope: call.billing_scope,
+        call_id: call.call_id,
+        actual_input_digest: call.actual_input_digest,
+        lease_token: call.lease_token,
+        lease_epoch: call.lease_epoch,
+        now: 7,
+    };
+    store.begin_budget_dispatch(&worker, &fence).await.unwrap();
+    fence
+}
+
+fn bill(root: &RootBudgetRecord) -> UsageCharge {
+    UsageCharge {
+        amount_micros: 1,
+        currency: "USD".into(),
+        pricing_version: root.pricing_version.clone(),
+        provider_request_id: "provider-1".into(),
+        usage_record_id: "usage-1".into(),
+        output_digest: Some(hash(b"")),
+    }
+}
+
+async fn sql(dir: &tempfile::TempDir) -> sqlx::SqlitePool {
+    let path = dir.path().join("rsia.sqlite3");
+    sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap()
+}
+
+/// The limits, amounts, call states and registrations a refusal must leave.
+async fn ledger(dir: &tempfile::TempDir) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT 'root:'||billing_scope||','||total_limit_micros||','||spent_micros||','
+                ||reserved_micros||','||stopped FROM root_budgets
+         UNION ALL SELECT 'call:'||billing_scope||','||state FROM root_budget_calls
+         UNION ALL SELECT 'event:'||seq||','||event_kind FROM root_budget_events
+         UNION ALL SELECT 'service:'||service_id||','||revision FROM model_service_registrations
+         UNION ALL SELECT 'audit:'||COUNT(*) FROM audit
+         ORDER BY 1",
+    )
+    .fetch_all(&sql(dir).await)
+    .await
+    .unwrap()
+}
+
+async fn parent_total(store: &Store) -> i64 {
+    let root = store.root_budget(&admin(NS), PARENT).await.unwrap();
+    root.unwrap().total_limit_micros
+}
+
+#[tokio::test]
+async fn free_prices_still_reserve_one_micro_under_the_derived_identity() {
+    let (_dir, store) = funded().await;
+    let body = priced("reg-1", "svc-a", 0, 0);
+    let root = begin(&store, NS, &body).await.unwrap();
+    assert_eq!(root.total_limit_micros, 1);
+    assert_eq!(root.per_call_cap_micros, 1);
+    assert_eq!(
+        root.billing_scope,
+        smoke_billing_scope(NS, "admin-1", "svc-a", "reg-1").unwrap()
+    );
+    let ServiceRegisterRequest::Register(description) = accepted(&body) else {
+        panic!("not a registration");
+    };
+    let record = registration_record(NS, &description, &transport_code_digest()).unwrap();
+    assert_eq!(root.pricing_version, record.pricing_version);
+    assert_eq!(parent_total(&store).await, PARENT_TOTAL - 1);
+}
+
+#[tokio::test]
+async fn the_parent_and_every_one_off_root_add_up_to_the_authorization() {
+    let (_dir, store) = funded().await;
+    let mut spent_on_tests = 0;
+    for (id, price) in [("svc-a", 1_000_000), ("svc-b", 2_500_000), ("svc-c", 7)] {
+        let root = begin(&store, NS, &priced(id, id, price, price))
+            .await
+            .unwrap();
+        spent_on_tests += root.total_limit_micros;
+    }
+    assert_eq!(spent_on_tests, 216 + 540 + 1);
+    assert_eq!(parent_total(&store).await + spent_on_tests, PARENT_TOTAL);
+}
+
+#[tokio::test]
+async fn two_namespaces_with_one_id_and_key_get_their_own_roots() {
+    let (_dir, store) = funded().await;
+    let body = priced("reg-1", "svc-a", 0, 0);
+    let first = begin(&store, NS, &body).await.unwrap();
+    let second = begin(&store, "other", &body).await.unwrap();
+    assert_ne!(first.billing_scope, second.billing_scope);
+    assert_eq!(second.allowed_namespaces, vec!["other".to_string()]);
+}
+
+#[tokio::test]
+async fn the_admission_checks_come_before_the_parent_is_charged() {
+    let (dir, store) = funded().await;
+    // 200 tokens at this price cost exactly the ceiling.
+    let ceiling = 25_000_000_000;
+    let over = priced("reg-over", "svc-over", ceiling + 5_000, 0);
+    let before = ledger(&dir).await;
+    conflict(
+        begin(&store, NS, &over).await.map(drop),
+        "smoke_budget_refused",
+    );
+    assert_eq!(ledger(&dir).await, before);
+    let root = begin(&store, NS, &priced("reg-max", "svc-max", ceiling, 0))
+        .await
+        .unwrap();
+    assert_eq!(root.total_limit_micros, 5_000_000);
+
+    apply(&store, &loopback()).await.unwrap();
+    apply(
+        &store,
+        &with(
+            with(loopback(), "service_id", json!("svc-gone")),
+            "request_key",
+            json!("reg-gone"),
+        ),
+    )
+    .await
+    .unwrap();
+    apply(&store, &retire("ret-1", "svc-gone")).await.unwrap();
+    let before = ledger(&dir).await;
+    for id in ["svc-local", "svc-gone"] {
+        // The name is judged before the cost.
+        conflict(
+            begin(&store, NS, &priced("reg-dup", id, ceiling + 5_000, 0))
+                .await
+                .map(drop),
+            "service_already_registered",
+        );
+    }
+    assert_eq!(ledger(&dir).await, before);
+
+    // Fill the namespace: one of the two services above is still active.
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<999)
+         INSERT INTO model_service_registrations
+         SELECT 'default','filler-'||i,1,'active','{}',
+                '0000000000000000000000000000000000000000000000000000000000000000',
+                'filler',0,'filler-'||i,
+                '0000000000000000000000000000000000000000000000000000000000000000'
+         FROM n",
+    )
+    .execute(&sql(&dir).await)
+    .await
+    .unwrap();
+    let before = ledger(&dir).await;
+    conflict(
+        begin(&store, NS, &over).await.map(drop),
+        "routing_capacity_exceeded",
+    );
+    assert_eq!(ledger(&dir).await, before);
+}
+
+#[tokio::test]
+async fn only_a_passed_test_registers_the_service() {
+    for (outcome_of, state, registered) in [
+        (
+            SmokeOutcome::Passed as fn(UsageCharge) -> SmokeOutcome,
+            BudgetCallState::Finalized,
+            true,
+        ),
+        (SmokeOutcome::Failed, BudgetCallState::Finalized, false),
+        (
+            |_| SmokeOutcome::Uncertain,
+            BudgetCallState::Uncertain,
+            false,
+        ),
+    ] {
+        let (dir, store) = funded().await;
+        let body = priced("reg-1", "svc-a", 1_000_000, 0);
+        let root = begin(&store, NS, &body).await.unwrap();
+        let fence = dispatch(&store, &root).await;
+        let outcome = outcome_of(bill(&root));
+        finish(&store, &body, &fence, &outcome).await.unwrap();
+
+        let ended = store
+            .budget_call(&admin(NS), &root.billing_scope, "smoke-call")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.state, state);
+        let after = store
+            .root_budget(&admin(NS), &root.billing_scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.stop_reason.as_deref(), Some("smoke_complete"));
+        let mut session = store.session().await.unwrap();
+        let service = session.check_service_admissible(&admin(NS), "svc-a").await;
+        session.commit().await.unwrap();
+        assert_eq!(service.is_err(), registered, "{outcome:?}");
+        if registered {
+            let stored = bind(&store, "svc-a", &transport_code_digest())
+                .await
+                .unwrap();
+            verify_stored_registration(NS, &stored).unwrap();
+        }
+
+        let before = ledger(&dir).await;
+        conflict(finish(&store, &body, &fence, &outcome).await, "conflict");
+        assert_eq!(ledger(&dir).await, before);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_row_insert_undoes_the_settlement_and_the_stop() {
+    let (dir, store) = funded().await;
+    let body = priced("reg-1", "svc-a", 1_000_000, 0);
+    let root = begin(&store, NS, &body).await.unwrap();
+    let fence = dispatch(&store, &root).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_registration BEFORE INSERT ON model_service_registrations
+         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&sql(&dir).await)
+    .await
+    .unwrap();
+    let before = ledger(&dir).await;
+    let passed = SmokeOutcome::Passed(bill(&root));
+    assert!(matches!(
+        finish(&store, &body, &fence, &passed).await,
+        Err(Error::Internal)
+    ));
+    assert_eq!(ledger(&dir).await, before);
+}
+
+#[tokio::test]
+async fn an_end_for_another_request_or_without_a_test_writes_nothing() {
+    let (dir, store) = funded().await;
+    let body = priced("reg-1", "svc-a", 1_000_000, 0);
+    let root = begin(&store, NS, &body).await.unwrap();
+    let fence = dispatch(&store, &root).await;
+    let before = ledger(&dir).await;
+    // The same scope under another price, and another scope's fence.
+    conflict(
+        finish(
+            &store,
+            &priced("reg-1", "svc-a", 2_000_000, 0),
+            &fence,
+            &SmokeOutcome::Uncertain,
+        )
+        .await,
+        "conflict",
+    );
+    let other = priced("reg-2", "svc-a", 1_000_000, 0);
+    begin(&store, NS, &other).await.unwrap();
+    let after_second = ledger(&dir).await;
+    conflict(
+        finish(&store, &other, &fence, &SmokeOutcome::Uncertain).await,
+        "conflict",
+    );
+    assert_eq!(ledger(&dir).await, after_second);
+    assert_ne!(before, after_second);
+
+    // Loopback and retirement have no smoke test.
+    for body in [loopback(), retire("ret-1", "svc-a")] {
+        assert!(matches!(
+            begin(&store, NS, &body).await,
+            Err(Error::Internal)
+        ));
+        assert!(matches!(
+            finish(&store, &body, &fence, &SmokeOutcome::Uncertain).await,
+            Err(Error::Internal)
+        ));
+    }
+    assert_eq!(ledger(&dir).await, after_second);
 }
