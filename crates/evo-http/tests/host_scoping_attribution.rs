@@ -13,13 +13,17 @@ use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
 use evo_core::optimization::{
     OptimizationTrace, SkillFailureDiagnosis, SkillFailureKind, TraceOutcome,
 };
-use evo_core::{Context, HostRegistration, Prepare, Role, ServiceRunIngress, hash};
+use evo_core::{
+    Application, ApplicationStage, Context, HostRegistration, Prepare, Receipt, Role,
+    ServiceRunIngress, hash,
+};
 use evo_engine::dispatch::ManagementDispatcher;
 use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority};
 use evo_engine::hosts::{
     HTTP_GATEWAY_HOST_ID, HTTP_GATEWAY_SURFACE_ID, MCP_GATEWAY_HOST_ID, MCP_GATEWAY_SURFACE_ID,
     REFERENCE_MANDATORY_CONTEXT_INPUT,
 };
+use evo_engine::release_store::HostApplicationRecord;
 use evo_engine::service::{
     CompleteHostPrepareConfig, HostPrepareConfig, HostService, ServiceRunMeta,
 };
@@ -1304,4 +1308,661 @@ async fn mt14_native_and_session_trace_rules_all_echo_vectors_and_attribution() 
         .unwrap();
     assert!(!facts.is_empty());
     session.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn mt14_inspect_host_scoping_roles_restart_and_native_trace_collision() {
+    let scratch = ScratchDir::new("mt14-inspect");
+    let db = scratch.0.join("rsia.sqlite3");
+    write_0600(&db, "");
+    let store = Store::open(&db).await.unwrap();
+    let trusted_host = Context::new(NS, GATEWAY_HOST_ACTOR, Role::Host).unwrap();
+    let admin = Context::new(NS, "service-admin", Role::Admin).unwrap();
+    let service = HostService::new(store.clone(), trusted_host.clone()).unwrap();
+    register_gateway_surface(
+        &admin,
+        &store,
+        HTTP_GATEWAY_SURFACE_ID,
+        HTTP_GATEWAY_HOST_ID,
+        "1.0.0",
+    )
+    .await;
+    register_gateway_surface(
+        &admin,
+        &store,
+        MCP_GATEWAY_SURFACE_ID,
+        MCP_GATEWAY_HOST_ID,
+        "1.0.0",
+    )
+    .await;
+
+    // 1. Single-identity baseline run (host_class = None) + its application receipt.
+    let single_agent = Context::new(NS, "single-agent", Role::Agent).unwrap();
+    let single_cfg = single_prepare_config(NS);
+    let single_run = service
+        .prepare_complete(
+            &single_agent,
+            Prepare {
+                request_key: "prep-inspect-single".into(),
+                goal: "single baseline run".into(),
+                capabilities: vec!["fs_read".into()],
+            },
+            &single_cfg,
+        )
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(single_run.host_class, None);
+
+    let single_auth = AuthRegistry::from_plaintext(vec![
+        (
+            SINGLE_HOST_TOKEN.into(),
+            AuthIdentity::new(NS, GATEWAY_HOST_ACTOR, Role::Host).unwrap(),
+        ),
+        (
+            SINGLE_AGENT_TOKEN.into(),
+            AuthIdentity::new(NS, "single-agent", Role::Agent).unwrap(),
+        ),
+        (
+            ADMIN_TOKEN.into(),
+            AuthIdentity::new(NS, "service-admin", Role::Admin).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let single_state = HttpState {
+        service: service.clone(),
+        prepare_config: single_prepare_config(NS),
+        management: ManagementDispatcher::new(
+            store.clone(),
+            single_auth.management_contexts().unwrap(),
+        )
+        .unwrap(),
+        auth: single_auth,
+    };
+    let single_app =
+        router_with_health_and_prepare_configs(single_state, HealthControl::default(), None);
+
+    let (st, snap_single_bytes) = send_json(
+        &single_app,
+        Method::POST,
+        "/v1/host/snapshot",
+        SINGLE_HOST_TOKEN,
+        &json!({"run_id": single_run.id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_single: Value = serde_json::from_slice(&snap_single_bytes).unwrap();
+    let (st, app_single_bytes) = send_json(
+        &single_app,
+        Method::POST,
+        "/v1/host/application",
+        SINGLE_HOST_TOKEN,
+        &application_body(&single_run.id, &snap_single),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let receipt_single_id = serde_json::from_slice::<Value>(&app_single_bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Multi-identity setup with two distinct host_classes + Evaluator + Admin.
+    let tok_agent_a = "tok-insp-agent-a-000000000000001";
+    let tok_host_a = "tok-insp-host-a-0000000000000001";
+    let tok_agent_b = "tok-insp-agent-b-000000000000002";
+    let tok_host_b = "tok-insp-host-b-0000000000000002";
+    let tok_eval = "tok-insp-evaluator-0000000000001";
+
+    let id_file = write_identities_file(
+        &scratch.0,
+        "identities-inspect.json",
+        &[
+            (
+                "agent-a",
+                "agent",
+                tok_agent_a,
+                Some("claude-code"),
+                Some("mcp_bridge"),
+            ),
+            ("host-a", "host", tok_host_a, Some("claude-code"), None),
+            ("agent-b", "agent", tok_agent_b, Some("codex"), Some("http")),
+            ("host-b", "host", tok_host_b, Some("codex"), None),
+        ],
+    );
+    let env = ServeAuthEnv {
+        identities_file: Some(OsString::from(id_file.as_os_str())),
+        http_token: None,
+        host_token: None,
+        admin_token: Some(ADMIN_TOKEN.into()),
+        admin_token_sha256: None,
+        evaluator_token: Some(tok_eval.into()),
+    };
+    let auth = load_serve_auth_registry_with_euid(
+        &env,
+        NS,
+        "http-agent",
+        "evaluator",
+        current_effective_uid().unwrap(),
+    )
+    .unwrap();
+    let table = PrepareConfigTable::build_from_store(
+        &admin,
+        &store,
+        "default",
+        &auth.agent_host_ingress_pairs(),
+    )
+    .await
+    .unwrap();
+    let management =
+        ManagementDispatcher::new(store.clone(), auth.management_contexts().unwrap()).unwrap();
+    let multi_state = HttpState {
+        service: service.clone(),
+        prepare_config: single_prepare_config(NS),
+        auth,
+        management,
+    };
+    let app =
+        router_with_health_and_prepare_configs(multi_state, HealthControl::default(), Some(table));
+
+    // Prepare run_a (claude-code) and run_b (codex) + record their application receipts.
+    let (st, bytes_a) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/prepare",
+        tok_agent_a,
+        &json!({"request_key": "prep-insp-a", "goal": "goal a", "capabilities": ["fs_read"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run_a_id = serde_json::from_slice::<Value>(&bytes_a).unwrap()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, bytes_b) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/prepare",
+        tok_agent_b,
+        &json!({"request_key": "prep-insp-b", "goal": "goal b", "capabilities": ["fs_read"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run_b_id = serde_json::from_slice::<Value>(&bytes_b).unwrap()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, snap_a_bytes) = send_json(
+        &app,
+        Method::POST,
+        "/v1/host/snapshot",
+        tok_host_a,
+        &json!({"run_id": run_a_id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_a: Value = serde_json::from_slice(&snap_a_bytes).unwrap();
+    let (st, app_a_bytes) = send_json(
+        &app,
+        Method::POST,
+        "/v1/host/application",
+        tok_host_a,
+        &application_body(&run_a_id, &snap_a),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let receipt_a_id = serde_json::from_slice::<Value>(&app_a_bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, snap_b_bytes) = send_json(
+        &app,
+        Method::POST,
+        "/v1/host/snapshot",
+        tok_host_b,
+        &json!({"run_id": run_b_id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_b: Value = serde_json::from_slice(&snap_b_bytes).unwrap();
+    let (st, app_b_bytes) = send_json(
+        &app,
+        Method::POST,
+        "/v1/host/application",
+        tok_host_b,
+        &application_body(&run_b_id, &snap_b),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let receipt_b_id = serde_json::from_slice::<Value>(&app_b_bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Store: (i) an orphan HostApplicationRecord whose run_id does not exist,
+    // (ii) a legacy Receipt without schema_version, (iii) a native trace from host-b,
+    // (iv) a feedback record from agent-b, and (v) a shadow "run" object under run_b_id
+    // to prove rejected service run inspect NEVER falls through to trace authority lookup.
+    let receipt_orphan_id = "rcpt-orphan-missing-run";
+    let receipt_legacy_id = "rcpt-legacy-no-schema";
+    let native_trace_b_id = "native-trace-from-host-b";
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/host/trace",
+        tok_host_b,
+        &serde_json::to_value(native_trace(native_trace_b_id, "fam-b", "native body b")).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, fb_b_bytes) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/feedback",
+        tok_agent_b,
+        &json!({
+            "request_key": "fb-insp-b",
+            "run_id": run_b_id,
+            "outcome": "success",
+            "details": "feedback from class b"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let feedback_b_id = serde_json::from_slice::<Value>(&fb_b_bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Empirical check of cross-host_class native trace id collision (known-limits item (b)):
+    // in a clean live namespace, submitting a native /v1/host/trace under another class's
+    // service run_id returns 409 Conflict, whereas an unused id returns 200 OK.
+    let (st_collide, body_collide) = send_json(
+        &app,
+        Method::POST,
+        "/v1/host/trace",
+        tok_host_a,
+        &serde_json::to_value(native_trace(&run_b_id, "fam-a", "collision probe")).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_collide,
+        StatusCode::CONFLICT,
+        "collide body={}",
+        String::from_utf8_lossy(&body_collide)
+    );
+
+    let (st_unused, body_unused) = send_json(
+        &app,
+        Method::POST,
+        "/v1/host/trace",
+        tok_host_a,
+        &serde_json::to_value(native_trace("native-unused-id-001", "fam-a", "unused ok")).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_unused,
+        StatusCode::OK,
+        "unused body={}",
+        String::from_utf8_lossy(&body_unused)
+    );
+
+    {
+        let mut session = store.session().await.unwrap();
+        let orphan = HostApplicationRecord {
+            id: receipt_orphan_id.into(),
+            schema_version: "rsia.host_application.v1".into(),
+            run_id: "run-does-not-exist-001".into(),
+            release_id: None,
+            actual_request_digest: hash(b"orphan"),
+            execution_receipt_id: None,
+            receipt: None,
+        };
+        session
+            .put(
+                &trusted_host,
+                "receipt",
+                receipt_orphan_id,
+                "host-b",
+                &orphan,
+            )
+            .await
+            .unwrap();
+        let legacy = Receipt {
+            id: receipt_legacy_id.into(),
+            owner: "agent-b".into(),
+            request: Application {
+                request_key: "app-legacy-1".into(),
+                run_id: run_b_id.clone(),
+                candidate_id: "cand-legacy-1".into(),
+                stage: ApplicationStage::Returned,
+                evidence_ref: "ev-legacy-1".into(),
+            },
+            attested_by: "host-b".into(),
+            created_at: 1_700_000_000,
+        };
+        session
+            .put(
+                &trusted_host,
+                "receipt",
+                receipt_legacy_id,
+                "agent-b",
+                &legacy,
+            )
+            .await
+            .unwrap();
+        // Plant a raw "run" entry sharing run_b_id directly in storage to ensure
+        // inspect(kind="run") returns NotFound on class mismatch instead of falling
+        // through to inspect_trace_authority.
+        let shadow = native_trace(&run_b_id, "fam-shadow", "shadow trace");
+        session
+            .put(&trusted_host, "run", &run_b_id, "host-b", &shadow)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    // 3. Host-A inspecting `run`: cross-class, classless, and nonexistent all return
+    //    byte-identical 404 (and cross-class does NOT fall through to the shadow "run").
+    let (st_run_b, body_run_b) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "run", "id": run_b_id}),
+    )
+    .await;
+    let (st_run_single, body_run_single) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "run", "id": single_run.id}),
+    )
+    .await;
+    let (st_run_missing, body_run_missing) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "run", "id": "run-nonexistent-9999"}),
+    )
+    .await;
+    assert_eq!(st_run_b, StatusCode::NOT_FOUND);
+    assert_eq!(st_run_single, StatusCode::NOT_FOUND);
+    assert_eq!(st_run_missing, StatusCode::NOT_FOUND);
+    assert_eq!(body_run_b, body_run_missing);
+    assert_eq!(body_run_single, body_run_missing);
+
+    // Same-class run returns 200 and matches single-identity baseline byte-for-byte.
+    let (st_run_a, body_run_a) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "run", "id": run_a_id}),
+    )
+    .await;
+    assert_eq!(st_run_a, StatusCode::OK);
+    let run_a_json: Value = serde_json::from_slice(&body_run_a).unwrap();
+    assert_eq!(run_a_json["kind"], "run");
+    assert_eq!(run_a_json["id"], run_a_id);
+    assert_eq!(run_a_json["owner"], "agent-a");
+
+    // 4. Host-A inspecting `receipt`: cross-class, classless, orphan-run, and nonexistent
+    //    all return byte-identical 404.
+    let (st_rcpt_b, body_rcpt_b) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "receipt", "id": receipt_b_id}),
+    )
+    .await;
+    let (st_rcpt_single, body_rcpt_single) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "receipt", "id": receipt_single_id}),
+    )
+    .await;
+    let (st_rcpt_orphan, body_rcpt_orphan) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "receipt", "id": receipt_orphan_id}),
+    )
+    .await;
+    let (st_rcpt_missing, body_rcpt_missing) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "receipt", "id": "rcpt-nonexistent-9999"}),
+    )
+    .await;
+    assert_eq!(st_rcpt_b, StatusCode::NOT_FOUND);
+    assert_eq!(st_rcpt_single, StatusCode::NOT_FOUND);
+    assert_eq!(st_rcpt_orphan, StatusCode::NOT_FOUND);
+    assert_eq!(st_rcpt_missing, StatusCode::NOT_FOUND);
+    assert_eq!(body_rcpt_b, body_rcpt_missing);
+    assert_eq!(body_rcpt_single, body_rcpt_missing);
+    assert_eq!(body_rcpt_orphan, body_rcpt_missing);
+
+    // Same-class application receipt and legacy Receipt both return 200 unchanged.
+    let (st_rcpt_a, body_rcpt_a) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "receipt", "id": receipt_a_id}),
+    )
+    .await;
+    assert_eq!(st_rcpt_a, StatusCode::OK);
+    let rcpt_a_json: Value = serde_json::from_slice(&body_rcpt_a).unwrap();
+    assert_eq!(rcpt_a_json["id"], receipt_a_id);
+    assert_eq!(rcpt_a_json["run_id"], run_a_id);
+
+    let (st_legacy, body_legacy) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "receipt", "id": receipt_legacy_id}),
+    )
+    .await;
+    assert_eq!(st_legacy, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body_legacy).unwrap()["id"],
+        receipt_legacy_id
+    );
+
+    // 5. Native trace and non-scoped kinds remain readable by Host-A (200 OK).
+    let (st_native, body_native) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "run", "id": native_trace_b_id}),
+    )
+    .await;
+    assert_eq!(st_native, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body_native).unwrap()["authority"],
+        "trusted_host"
+    );
+
+    let (st_fb, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "feedback", "id": feedback_b_id}),
+    )
+    .await;
+    assert_eq!(st_fb, StatusCode::OK);
+
+    // 6. Agent, Admin, Evaluator, and single-identity mode are byte-for-byte unchanged.
+    let (st_agent_own, body_agent_own) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_agent_a,
+        &json!({"kind": "run", "id": run_a_id}),
+    )
+    .await;
+    assert_eq!(st_agent_own, StatusCode::OK);
+    assert_eq!(body_agent_own, body_run_a);
+
+    let (st_agent_other, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_agent_a,
+        &json!({"kind": "run", "id": run_b_id}),
+    )
+    .await;
+    assert_eq!(st_agent_other, StatusCode::NOT_FOUND);
+
+    for (kind, id) in [
+        ("run", run_a_id.as_str()),
+        ("run", run_b_id.as_str()),
+        ("run", single_run.id.as_str()),
+        ("receipt", receipt_a_id.as_str()),
+        ("receipt", receipt_b_id.as_str()),
+        ("receipt", receipt_single_id.as_str()),
+        ("receipt", receipt_orphan_id),
+    ] {
+        let (st_admin, _) = send_json(
+            &app,
+            Method::POST,
+            "/v1/tools/inspect",
+            ADMIN_TOKEN,
+            &json!({"kind": kind, "id": id}),
+        )
+        .await;
+        assert_eq!(st_admin, StatusCode::OK, "admin inspect {kind}/{id}");
+    }
+
+    let (st_eval, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_eval,
+        &json!({"kind": "run", "id": run_a_id}),
+    )
+    .await;
+    assert_eq!(st_eval, StatusCode::FORBIDDEN);
+
+    // Single-identity Host sees every run and receipt and matches multi-identity bytes.
+    let (st_single_run_a, body_single_run_a) = send_json(
+        &single_app,
+        Method::POST,
+        "/v1/tools/inspect",
+        SINGLE_HOST_TOKEN,
+        &json!({"kind": "run", "id": run_a_id}),
+    )
+    .await;
+    assert_eq!(st_single_run_a, StatusCode::OK);
+    assert_eq!(body_single_run_a, body_run_a);
+
+    let (st_single_rcpt_a, body_single_rcpt_a) = send_json(
+        &single_app,
+        Method::POST,
+        "/v1/tools/inspect",
+        SINGLE_HOST_TOKEN,
+        &json!({"kind": "receipt", "id": receipt_a_id}),
+    )
+    .await;
+    assert_eq!(st_single_rcpt_a, StatusCode::OK);
+    assert_eq!(body_single_rcpt_a, body_rcpt_a);
+
+    for (kind, id) in [
+        ("run", run_b_id.as_str()),
+        ("run", single_run.id.as_str()),
+        ("receipt", receipt_b_id.as_str()),
+        ("receipt", receipt_single_id.as_str()),
+        ("receipt", receipt_orphan_id),
+    ] {
+        let (st_s, _) = send_json(
+            &single_app,
+            Method::POST,
+            "/v1/tools/inspect",
+            SINGLE_HOST_TOKEN,
+            &json!({"kind": kind, "id": id}),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK, "single-identity inspect {kind}/{id}");
+    }
+
+    // 7. After editing identities (removing original Agent-B and reassigning Agent-A
+    //    to another host_class) and restarting, inspect still judges old runs and
+    //    receipts by persisted Run.host_class.
+    let tok_agent_replacement = "tok-insp-agent-rep-0000000000003";
+    let id_file_restarted = write_identities_file(
+        &scratch.0,
+        "identities-inspect-restarted.json",
+        &[
+            (
+                "agent-replacement",
+                "agent",
+                tok_agent_replacement,
+                Some("claude-code"),
+                Some("mcp_bridge"),
+            ),
+            ("agent-a", "agent", tok_agent_a, Some("codex"), Some("http")),
+            ("host-a", "host", tok_host_a, Some("claude-code"), None),
+            ("host-b", "host", tok_host_b, Some("codex"), None),
+        ],
+    );
+    let (restarted_app, _, _) = setup_multi_identity_router(&store, &id_file_restarted).await;
+
+    let (st_r_a, body_r_a) = send_json(
+        &restarted_app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "run", "id": run_a_id}),
+    )
+    .await;
+    assert_eq!(st_r_a, StatusCode::OK);
+    assert_eq!(body_r_a, body_run_a);
+
+    let (st_r_rcpt_a, body_r_rcpt_a) = send_json(
+        &restarted_app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "receipt", "id": receipt_a_id}),
+    )
+    .await;
+    assert_eq!(st_r_rcpt_a, StatusCode::OK);
+    assert_eq!(body_r_rcpt_a, body_rcpt_a);
+
+    let (st_r_b, body_r_b) = send_json(
+        &restarted_app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "run", "id": run_b_id}),
+    )
+    .await;
+    assert_eq!(st_r_b, StatusCode::NOT_FOUND);
+    assert_eq!(body_r_b, body_run_missing);
+
+    let (st_r_rcpt_b, body_r_rcpt_b) = send_json(
+        &restarted_app,
+        Method::POST,
+        "/v1/tools/inspect",
+        tok_host_a,
+        &json!({"kind": "receipt", "id": receipt_b_id}),
+    )
+    .await;
+    assert_eq!(st_r_rcpt_b, StatusCode::NOT_FOUND);
+    assert_eq!(body_r_rcpt_b, body_rcpt_missing);
 }

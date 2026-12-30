@@ -136,7 +136,12 @@ async fn a_missing_source_or_a_kind_conflict_writes_no_revocation() {
     assert_eq!(missing["state"], json!("failed"), "{missing}");
     assert_eq!(missing["error_code"], json!("not_found"));
     assert_eq!(missing["result"], Value::Null);
-    assert_eq!(fixture.snapshot(), before);
+    // plan2:D-119: submitting the management job is this empty namespace's
+    // first real write and initializes the level-0 watermark row (seq = 0),
+    // while writing zero revocation tombstones, jobs, frontier, or events.
+    let mut expected_after_missing = before.clone();
+    expected_after_missing["watermark"] = json!([[0]]);
+    assert_eq!(fixture.snapshot(), expected_after_missing);
 
     // A run and an artifact share one id; the run is revoked first.
     fixture.run("shared").await;
