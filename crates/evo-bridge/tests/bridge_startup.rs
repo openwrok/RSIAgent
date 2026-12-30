@@ -4,7 +4,7 @@
 #[allow(dead_code)]
 mod support;
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use evo_bridge::bridge::{
@@ -984,5 +984,203 @@ async fn exit_7_bank_id_absent_null_or_not_active() {
             .unwrap_err()
             .exit_code(),
         EXIT_BANK_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn startup_ignores_http_https_all_proxy_env_vars() {
+    const CHILD_ENDPOINT_ENV: &str = "RSIA_BRIDGE_STARTUP_PROXY_TEST_ENDPOINT";
+    const CHILD_TOKEN_FILE_ENV: &str = "RSIA_BRIDGE_STARTUP_PROXY_TEST_TOKEN_FILE";
+
+    if let (Ok(endpoint), Ok(token_file)) = (
+        std::env::var(CHILD_ENDPOINT_ENV),
+        std::env::var(CHILD_TOKEN_FILE_ENV),
+    ) {
+        let expected = default_expected();
+        let cfg = base_config(endpoint, PathBuf::from(token_file));
+        let verified = startup_check_with_env(&cfg, &expected, |_| None)
+            .await
+            .expect("startup must bypass proxy env vars");
+        assert_eq!(verified.caller.role, "agent");
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let server = RunningMock::spawn(mock_config_with_banks(None, &expected)).await;
+    let tok = write_token_file(
+        dir.path(),
+        "agent.tok",
+        AGENT_BRIDGE_TOKEN.as_bytes(),
+        0o600,
+    );
+
+    // Counting fake proxy listener that records every attempted connection.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!(
+        "http://127.0.0.1:{}",
+        proxy_listener.local_addr().unwrap().port()
+    );
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_task = proxy_hits.clone();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            if let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_task.fetch_add(1, Ordering::SeqCst);
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            }
+        }
+    });
+
+    let endpoint = server.base_url.clone();
+    let tok_str = tok.to_string_lossy().into_owned();
+    let proxy_url_child = proxy_url.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "startup_ignores_http_https_all_proxy_env_vars",
+                "--nocapture",
+            ])
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HTTP_PROXY", &proxy_url_child)
+            .env("HTTPS_PROXY", &proxy_url_child)
+            .env("ALL_PROXY", &proxy_url_child)
+            .env("http_proxy", &proxy_url_child)
+            .env("https_proxy", &proxy_url_child)
+            .env("all_proxy", &proxy_url_child)
+            .env(CHILD_ENDPOINT_ENV, &endpoint)
+            .env(CHILD_TOKEN_FILE_ENV, &tok_str)
+            .output()
+            .expect("spawn child proxy test")
+    })
+    .await
+    .unwrap();
+    proxy_task.abort();
+
+    assert!(
+        output.status.success(),
+        "startup child failed under proxy env vars:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "startup health check must never contact HTTP_PROXY/HTTPS_PROXY/ALL_PROXY"
+    );
+}
+
+#[tokio::test]
+async fn startup_refuses_307_and_302_redirects_without_forwarding_token() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let tok = write_token_file(
+        dir.path(),
+        "agent.tok",
+        AGENT_BRIDGE_TOKEN.as_bytes(),
+        0o600,
+    );
+
+    // Second listener that must receive zero requests and zero bearer tokens.
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let second_saw_token = Arc::new(AtomicUsize::new(0));
+    let sh = second_hits.clone();
+    let st = second_saw_token.clone();
+    let exp_second = expected.clone();
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_base = format!(
+        "http://127.0.0.1:{}",
+        second_listener.local_addr().unwrap().port()
+    );
+    let second_app = Router::new().route(
+        "/v2/health",
+        get(move |headers: HeaderMap| {
+            let sh = sh.clone();
+            let st = st.clone();
+            let exp = exp_second.clone();
+            async move {
+                sh.fetch_add(1, Ordering::SeqCst);
+                if headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains(AGENT_BRIDGE_TOKEN))
+                {
+                    st.fetch_add(1, Ordering::SeqCst);
+                }
+                Json(json!({
+                    "version": exp.version,
+                    "git_sha": exp.git_sha,
+                    "schema_digests": exp.schema_digests,
+                    "guarantee_tier": "default_local_single_tenant",
+                    "capability_level": "tool_only",
+                    "host_claims": "none (reference_host_structural_only)",
+                    "bank_epoch_id": null,
+                    "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                    "caller": {
+                        "actor": "claude-code",
+                        "role": "agent",
+                        "host_class": "claude-code",
+                        "ingress": "mcp_bridge"
+                    },
+                    "credential_isolation": "attribution_only",
+                    "self_approval_prevented": false,
+                    "credential_reachability": {"status": "unmeasured"},
+                    "eval_arm_sha256": null,
+                    "memory_banks": null,
+                    "delivery_mismatch": null
+                }))
+            }
+        }),
+    );
+    let second_srv = tokio::spawn(async move {
+        let _ = axum::serve(second_listener, second_app).await;
+    });
+
+    for status in [StatusCode::TEMPORARY_REDIRECT, StatusCode::FOUND] {
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_ep = format!(
+            "http://127.0.0.1:{}",
+            redirect_listener.local_addr().unwrap().port()
+        );
+        let location = format!("{second_base}/v2/health");
+        let redirect_app = Router::new().route(
+            "/v2/health",
+            get(move || {
+                let loc = location.clone();
+                async move { (status, [("location", loc)], "") }
+            }),
+        );
+        let redirect_srv = tokio::spawn(async move {
+            let _ = axum::serve(redirect_listener, redirect_app).await;
+        });
+
+        let err =
+            startup_check_with_env(&base_config(redirect_ep, tok.clone()), &expected, |_| None)
+                .await
+                .expect_err("startup must refuse HTTP redirect");
+        redirect_srv.abort();
+        assert_eq!(
+            err,
+            BridgeError::VersionOrDigestMismatch,
+            "redirect status {status} must fail startup with VersionOrDigestMismatch"
+        );
+    }
+
+    second_srv.abort();
+    assert_eq!(
+        second_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must receive 0 requests on 307/302"
+    );
+    assert_eq!(
+        second_saw_token.load(Ordering::SeqCst),
+        0,
+        "bearer token must never be forwarded to redirect target"
     );
 }
