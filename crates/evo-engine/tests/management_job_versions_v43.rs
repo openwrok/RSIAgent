@@ -202,6 +202,20 @@ async fn legacy(case: &str) -> Fixture {
             LEGACY_CONTROL_AUDIT.len()
         );
     }
+    // plan2:D-119: raw-SQL legacy fixture rows must carry their pre-upgrade
+    // level-0 revoke watermark before subsequent Phase-2 writes run.
+    sqlx::query(
+        "INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest)
+         SELECT DISTINCT namespace, 0, ? FROM (
+             SELECT namespace FROM objects
+             UNION SELECT namespace FROM audit
+             UNION SELECT namespace FROM root_budget_namespaces
+         )",
+    )
+    .bind(evo_storage::ZERO_WATERMARK_DIGEST)
+    .execute(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     Fixture {
         _dir: dir,

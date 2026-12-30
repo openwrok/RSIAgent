@@ -1456,7 +1456,12 @@ async fn assert_epoch_refresh_rejects_tampered_health(
                     pc.fetch_add(1, Ordering::SeqCst);
                     (
                         StatusCode::CONFLICT,
-                        Json(json!({"error": {"code": "epoch_mismatch"}})),
+                        Json(json!({
+                            "error": {
+                                "code": "epoch_mismatch",
+                                "details": {"source": "first_409_verbatim"}
+                            }
+                        })),
                     )
                 }
             }),
@@ -1476,9 +1481,13 @@ async fn assert_epoch_refresh_rejects_tampered_health(
     let startup = startup_check_with_env(&cfg, &expected, |_| None)
         .await
         .expect("startup");
+    let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sl = stderr_lines.clone();
     let bridge = BridgeServer::new(startup)
         .unwrap()
-        .with_stderr_sink(Arc::new(|_| {}));
+        .with_stderr_sink(Arc::new(move |line: &str| {
+            sl.lock().unwrap().push(line.to_owned());
+        }));
     let (mut client, handle) = spawn_bridge_duplex(bridge);
     client.initialize().await;
 
@@ -1499,8 +1508,26 @@ async fn assert_epoch_refresh_rejects_tampered_health(
         "{case_name}: must return structured error"
     );
     assert_eq!(
-        resp["result"]["structuredContent"]["error"]["code"], expected_error_code,
-        "{case_name}: must return exact startup error code"
+        resp["result"]["structuredContent"]["error"]["code"], "epoch_mismatch",
+        "{case_name}: non-unreachable refresh failure must return original epoch_mismatch error code"
+    );
+    assert_eq!(
+        resp["result"]["structuredContent"]["error"]["details"]["source"], "first_409_verbatim",
+        "{case_name}: must preserve verbatim details from first 409 response"
+    );
+    let resp_str = resp.to_string();
+    assert!(
+        !resp_str.contains(AGENT_BRIDGE_TOKEN),
+        "{case_name}: MCP response must never leak token"
+    );
+    let logged = stderr_lines.lock().unwrap().join("\n");
+    assert!(
+        logged.contains(expected_error_code),
+        "{case_name}: stderr must record specific refresh failure reason {expected_error_code:?}, got {logged:?}"
+    );
+    assert!(
+        !logged.contains(AGENT_BRIDGE_TOKEN),
+        "{case_name}: stderr must never leak token"
     );
     assert_eq!(
         post_count.load(Ordering::SeqCst),
@@ -1612,6 +1639,144 @@ async fn epoch_refresh_rechecks_caller_ingress_field_and_blocks_second_post() {
         "auth_or_caller_rejected",
     )
     .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_bank_unavailable_returns_original_epoch_mismatch_and_logs_stderr() {
+    assert_epoch_refresh_rejects_tampered_health(
+        "bank_unavailable",
+        |body| {
+            body["memory_banks"] = json!([]);
+        },
+        "bank_unavailable",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_refresh_serve_unreachable_returns_serve_unreachable_without_second_post() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let health_calls = Arc::new(AtomicUsize::new(0));
+    let post_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let exp_h = expected.clone();
+    let hc = health_calls.clone();
+    let pc = post_count.clone();
+
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                let hc = hc.clone();
+                async move {
+                    let call_idx = hc.fetch_add(1, Ordering::SeqCst);
+                    if call_idx >= 1 {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": {"code": "service_unavailable"}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "version": exp.version,
+                            "git_sha": exp.git_sha,
+                            "schema_digests": exp.schema_digests,
+                            "guarantee_tier": "default_local_single_tenant",
+                            "capability_level": "tool_only",
+                            "host_claims": "none (reference_host_structural_only)",
+                            "bank_epoch_id": null,
+                            "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                            "caller": {
+                                "actor": "claude-code",
+                                "role": "agent",
+                                "host_class": "claude-code",
+                                "ingress": "mcp_bridge"
+                            },
+                            "credential_isolation": "attribution_only",
+                            "self_approval_prevented": false,
+                            "credential_reachability": {"status": "unmeasured"},
+                            "eval_arm_sha256": null,
+                            "memory_banks": [{
+                                "bank_id": "bank-solo",
+                                "repo_id": "repo-1",
+                                "bank_label": "main",
+                                "bank_epoch_id": "epoch-001",
+                                "state": "active"
+                            }],
+                            "delivery_mismatch": null
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(move || {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error": {"code": "epoch_mismatch"}})),
+                    )
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec!["proj:custom1".into()],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sl = stderr_lines.clone();
+    let bridge = BridgeServer::new(startup)
+        .unwrap()
+        .with_stderr_sink(Arc::new(move |line: &str| {
+            sl.lock().unwrap().push(line.to_owned());
+        }));
+    let (mut client, handle) = spawn_bridge_duplex(bridge);
+    client.initialize().await;
+
+    let resp = client
+        .call_tool(
+            "evo_prepare",
+            json!({
+                "protocol_version": 2,
+                "request_key": "refresh-unreachable",
+                "goal": "serve unreachable during epoch refresh",
+                "capabilities": ["fs_read"]
+            }),
+        )
+        .await;
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert_eq!(
+        resp["result"]["structuredContent"]["error"]["code"],
+        "serve_unreachable"
+    );
+    assert!(!resp.to_string().contains(AGENT_BRIDGE_TOKEN));
+    let logged = stderr_lines.lock().unwrap().join("\n");
+    assert!(!logged.contains(AGENT_BRIDGE_TOKEN));
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert_eq!(health_calls.load(Ordering::SeqCst), 2);
+
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
 }
 
 #[tokio::test]

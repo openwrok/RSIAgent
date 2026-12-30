@@ -535,10 +535,25 @@ enum ModelScript {
     Fail(String),
 }
 
+/// Non-completed ranking responses for testing incomplete ranking journal facts.
+#[derive(Clone)]
+enum RankOutcome {
+    Reject {
+        kind: ModelRejectionKind,
+        reason: String,
+        dispatched: bool,
+    },
+    Uncertain {
+        provider_request_id: Option<String>,
+        usage_record_id: Option<String>,
+    },
+}
+
 struct ScriptedModel {
     script: ModelScript,
     /// What the ranking call answers; `None` makes a ranking call fail.
     rank: Option<String>,
+    rank_outcome: Option<RankOutcome>,
     calls: AtomicUsize,
 }
 
@@ -547,6 +562,7 @@ impl ScriptedModel {
         Self {
             script,
             rank: None,
+            rank_outcome: None,
             calls: AtomicUsize::new(0),
         }
     }
@@ -692,6 +708,36 @@ impl ModelPort for ScriptedModel {
             _ => "other",
         };
         if request.stage == ModelStage::Rank {
+            if let Some(outcome) = &self.rank_outcome {
+                return Ok(match outcome {
+                    RankOutcome::Reject {
+                        kind,
+                        reason,
+                        dispatched,
+                    } => ModelResponse::Rejected {
+                        request_id: request.request_id,
+                        kind: *kind,
+                        reason: reason.clone(),
+                        dispatch: if *dispatched {
+                            RejectedDispatch::Dispatched {
+                                receipt: receipt(tag),
+                            }
+                        } else {
+                            RejectedDispatch::NotDispatched
+                        },
+                    },
+                    RankOutcome::Uncertain {
+                        provider_request_id,
+                        usage_record_id,
+                    } => ModelResponse::Uncertain {
+                        request_id: request.request_id,
+                        dispatch_id: format!("fixture-dispatch-{tag}"),
+                        root_budget_id: "fixture-budget".into(),
+                        provider_request_id: provider_request_id.clone(),
+                        usage_record_id: usage_record_id.clone(),
+                    },
+                });
+            }
             let output = self
                 .rank
                 .clone()
@@ -1395,6 +1441,7 @@ struct Setup {
     model: ModelScript,
     /// What the ranking call answers (the step must have been allowed one).
     rank: Option<String>,
+    rank_outcome: Option<RankOutcome>,
     runner: RunnerScript,
     fault: JournalFault,
     /// Changes the request after it is built: what a request that is not as the
@@ -1412,6 +1459,7 @@ impl Default for Setup {
             allow_rank_call: false,
             model: ModelScript::Edits,
             rank: None,
+            rank_outcome: None,
             runner: RunnerScript::Scores(500_000, 900_000, true, true),
             fault: JournalFault::None,
             mutate: None,
@@ -1443,6 +1491,7 @@ impl Setup {
         let env = Env::with(fixture).await;
         let mut model = ScriptedModel::new(self.model);
         model.rank = self.rank;
+        model.rank_outcome = self.rank_outcome;
         let runner = ScriptedRunner::new(self.runner);
         let faulty = FaultyJournal::new(env.journal.clone(), self.fault.clone());
         let request = || {
@@ -5004,4 +5053,163 @@ async fn only_the_engines_own_refusal_ends_a_step_as_a_retired_service() {
             assert!(!fact.payload.to_string().contains(RETIRED_REASON));
         }
     }
+}
+
+#[tokio::test]
+async fn ranking_incomplete_outcomes_record_stage_facts_and_receipt_dependencies() {
+    let receipt_deps = |fact: &StageFact| -> Vec<String> {
+        let mut ids: Vec<String> = fact
+            .dependencies
+            .iter()
+            .filter(|d| d.kind == "model_receipt")
+            .map(|d| d.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let assert_terminal_has_artifact_deps = |fact: &StageFact, expected: &[String]| {
+        for dep_id in expected {
+            assert!(
+                fact.dependencies
+                    .iter()
+                    .any(|d| d.kind == "artifact" && d.id == *dep_id),
+                "missing terminal dependency {dep_id} in {:?}",
+                fact.dependencies
+            );
+        }
+    };
+
+    // 1. Dispatched ranking rejection records Rank ResponseObserved and
+    // TerminalRejected with all five receipt dependency ids and no provider words.
+    let canary = "RANK-REJECT-PROVIDER-CANARY-9173";
+    let driven = Setup {
+        model: ModelScript::Many(3),
+        allow_rank_call: true,
+        rank_outcome: Some(RankOutcome::Reject {
+            kind: ModelRejectionKind::CancelledAfterDispatch,
+            reason: format!("provider rejection text {canary}"),
+            dispatched: true,
+        }),
+        ..Setup::default()
+    }
+    .drive()
+    .await;
+    assert_eq!(
+        class_of(driven.outcome.as_ref().unwrap()),
+        Some(StepTerminalClass::ModelRejected {
+            kind: ModelRejectionKind::CancelledAfterDispatch,
+        })
+    );
+    let expected_receipt = receipt("rank");
+    let mut expected_rejected_deps = vec![
+        expected_receipt.call_id,
+        expected_receipt.dispatch_id,
+        expected_receipt.root_budget_id,
+        expected_receipt.provider_request_id,
+        expected_receipt.usage_record_id,
+    ];
+    expected_rejected_deps.sort();
+    let facts = stage_facts(&driven.env.store).await;
+    let rank_observed: Vec<&StageFact> = facts
+        .iter()
+        .filter(|f| {
+            f.stage == OptimizationJournalStage::Rank && f.kind == StageFactKind::ResponseObserved
+        })
+        .collect();
+    assert_eq!(rank_observed.len(), 1);
+    assert_eq!(receipt_deps(rank_observed[0]), expected_rejected_deps);
+    let terminals = fact_of(&facts, StageFactKind::TerminalRejected);
+    assert_eq!(terminals.len(), 1);
+    assert!(fact_of(&facts, StageFactKind::TerminalUncertain).is_empty());
+    assert_eq!(
+        terminals[0].payload,
+        json!({
+            "reason": "model_rejected_cancelled_after_dispatch",
+            "class": {"class": "model_rejected", "kind": "cancelled_after_dispatch"},
+        })
+    );
+    assert_terminal_has_artifact_deps(terminals[0], &expected_rejected_deps);
+    assert!(files_holding(&driven.env.path, canary).is_empty());
+
+    // 2. Retired ranking service records Rank ResponseObserved and TerminalRejected.
+    let driven = Setup {
+        model: ModelScript::Many(3),
+        allow_rank_call: true,
+        rank_outcome: Some(RankOutcome::Reject {
+            kind: ModelRejectionKind::Unauthorized,
+            reason: RETIRED_REASON.into(),
+            dispatched: false,
+        }),
+        ..Setup::default()
+    }
+    .drive()
+    .await;
+    assert_eq!(
+        class_of(driven.outcome.as_ref().unwrap()),
+        Some(StepTerminalClass::RoutingServiceRetired)
+    );
+    let facts = stage_facts(&driven.env.store).await;
+    let rank_observed: Vec<&StageFact> = facts
+        .iter()
+        .filter(|f| {
+            f.stage == OptimizationJournalStage::Rank && f.kind == StageFactKind::ResponseObserved
+        })
+        .collect();
+    assert_eq!(rank_observed.len(), 1);
+    assert!(receipt_deps(rank_observed[0]).is_empty());
+    let terminals = fact_of(&facts, StageFactKind::TerminalRejected);
+    assert_eq!(terminals.len(), 1);
+    assert!(fact_of(&facts, StageFactKind::TerminalUncertain).is_empty());
+    assert_eq!(
+        terminals[0].payload,
+        json!({
+            "reason": "routing_service_retired",
+            "class": {"class": "routing_service_retired"},
+        })
+    );
+
+    // 3. Uncertain ranking outcome records Rank ResponseObserved and
+    // TerminalUncertain (never TerminalRejected) with full receipt dependencies.
+    let driven = Setup {
+        model: ModelScript::Many(3),
+        allow_rank_call: true,
+        rank_outcome: Some(RankOutcome::Uncertain {
+            provider_request_id: Some("rank-provider-req-1".into()),
+            usage_record_id: Some("rank-usage-rec-1".into()),
+        }),
+        ..Setup::default()
+    }
+    .drive()
+    .await;
+    assert_eq!(
+        class_of(driven.outcome.as_ref().unwrap()),
+        Some(StepTerminalClass::ModelUsageUnknown)
+    );
+    let mut expected_uncertain_deps = vec![
+        "fixture-dispatch-rank".to_string(),
+        "fixture-budget".to_string(),
+        "rank-provider-req-1".to_string(),
+        "rank-usage-rec-1".to_string(),
+    ];
+    expected_uncertain_deps.sort();
+    let facts = stage_facts(&driven.env.store).await;
+    let rank_observed: Vec<&StageFact> = facts
+        .iter()
+        .filter(|f| {
+            f.stage == OptimizationJournalStage::Rank && f.kind == StageFactKind::ResponseObserved
+        })
+        .collect();
+    assert_eq!(rank_observed.len(), 1);
+    assert_eq!(receipt_deps(rank_observed[0]), expected_uncertain_deps);
+    let terminals = fact_of(&facts, StageFactKind::TerminalUncertain);
+    assert_eq!(terminals.len(), 1);
+    assert!(fact_of(&facts, StageFactKind::TerminalRejected).is_empty());
+    assert_eq!(
+        terminals[0].payload,
+        json!({
+            "reason": "model_usage_unknown",
+            "class": {"class": "model_usage_unknown"},
+        })
+    );
+    assert_terminal_has_artifact_deps(terminals[0], &expected_uncertain_deps);
 }
