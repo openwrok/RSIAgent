@@ -37,7 +37,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ("dispatch.rs", "record_background_error", 1, ChecksGroup),
     (
         "dispatch.rs",
-        "persist_management",
+        "persist_management_detailed",
         1,
         Unrelated("creates the job Queued"),
     ),
@@ -217,6 +217,12 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
         "run_probe_compose_disable",
         3,
         Unrelated("development.probe_compose.disable only"),
+    ),
+    (
+        "dispatch.rs",
+        "run_development_control_register",
+        3,
+        Unrelated("development.control.register only"),
     ),
     (
         "dispatch.rs",
