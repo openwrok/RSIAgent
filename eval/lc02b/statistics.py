@@ -5,11 +5,14 @@ Covers:
     docs/phase2/norms/n9-evidence-interfaces/vectors/f1-variance.json and 25-cluster pilots;
   - Exact discrete skewed zero-mean counterexample (7.3986% / 4.2097%) and
     tests/statistics/golden/signflip_descriptive_v1.json;
-  - Full-size synthetic A-2 L2 (75 clusters x 4 arms x 3 = 900 rows) and A-3 L2
-    (75 clusters x 5 arms x 3 = 1,125 rows) outcome tables directly ingested by
-    scripts/signflip_descriptive.py;
+  - Fail-closed validity evaluation (W1..W5, CAL-2, B0x donor map, and budget_stopped)
+    with whole-cluster cross-arm exclusion before any hypothesis rejection
+    (plan2:D-44, plan2:D-55, plan2:G0-13, plan2:A2-06, plan2:A3-06);
+  - Full-size synthetic Gate 0 (80 clusters x 2 arms x 3 = 480 rows), A-2 L2
+    (75 clusters x 4 arms x 3 = 900 rows), and A-3 L2 (75 clusters x 5 arms x 3 =
+    1,125 rows) outcome tables directly ingested by scripts/signflip_descriptive.py;
   - Five-arm six-step fixed-sequence stopping order and static scaffold premise
-    (plan2:D-32);
+    guard (plan2:D-32);
   - Post-backfill worst-case dual calculation and verdict precedence for Gate 0
     (invalid > fail > pass) and L2 (invalid > not_rejected > rejected) with
     role-dependent arm zeroing (plan2:D-105, plan2:D-116).
@@ -43,6 +46,8 @@ SIGNFLIP_GOLDEN_PATH = (
 
 GATE0_VERDICT_PRIORITY = {"invalid": 0, "fail": 1, "pass": 2}
 L2_STATUS_PRIORITY = {"invalid": 0, "not_rejected": 1, "rejected": 2}
+A2_L2_ARMS: tuple[str, ...] = ("A", "B0", "B0x", "Mem-Min")
+A3_L2_ARMS: tuple[str, ...] = ("A", "B0", "B1", "C", "B0+C")
 A3_SIX_STEP_HYPOTHESES: tuple[tuple[str, str, str, bool], ...] = (
     ("H1", "B0+C", "A", False),
     ("H2", "B0+C", "B0", False),
@@ -51,10 +56,18 @@ A3_SIX_STEP_HYPOTHESES: tuple[tuple[str, str, str, bool], ...] = (
     ("H5", "C", "A", False),
     ("H6", "C", "B1", True),
 )
+W1_COUNTED_TRUNCATION_REASONS: frozenset[str] = frozenset(
+    {"truncated_cost_cap", "truncated_wall_clock"}
+)
 W1_MAX_TRUNCATION_RATIO = Fraction(1, 10)
 W2_MAX_INVALID_RATIO = Fraction(1, 10)
 MAX_RC = Fraction(11, 10)
 MAX_RL = Fraction(12, 10)
+
+STATIC_SCAFFOLD_BELOW_BASELINE_STATEMENT = (
+    "Static scaffold (B1) did not reach baseline (A); "
+    "steps 4 and 6 comparisons are not established."
+)
 
 
 def _load_signflip() -> Any:
@@ -147,11 +160,9 @@ def _make_outcome_row(
 
 def _arm_pass_outcome(arm: str, cluster_idx: int, run_idx: int, target_rate: float) -> int:
     """Deterministic binary outcome achieving an exact target pass rate across 75 or 80 clusters x 3 runs."""
-    # Spread wins evenly across clusters and runs using modular accumulator.
     slot = cluster_idx * 3 + run_idx
     total_slots = 240
     want = int(round(target_rate * total_slots))
-    # Use deterministic prime stride so different arms have distinct but realistic patterns.
     arm_offset = sum(ord(ch) for ch in arm) * 7
     bucket = (slot * 29 + arm_offset) % total_slots
     return 1 if bucket < want else 0
@@ -168,11 +179,9 @@ def build_synthetic_pilot_clusters(
     for idx in range(n_clusters):
         is_invalid = idx < invalid_count
         if high_variance:
-            # Alternating +1 and -1 cluster diffs -> large S^2_D (~1.0), failing F1.
             treat = [1, 1] if idx % 2 == 0 else [0, 0]
             ctrl = [0, 0] if idx % 2 == 0 else [1, 1]
         else:
-            # Uniform small positive diff with low dispersion -> passes F1 cleanly.
             treat = [1, 1] if idx % 5 != 0 else [1, 0]
             ctrl = [1, 0] if idx % 5 != 0 else [1, 0]
         clusters.append(
@@ -242,16 +251,15 @@ def build_synthetic_l2_outcomes(
 ) -> list[dict[str, Any]]:
     """Build full-size 75-cluster L2 outcome table (A-2: 4 arms = 900 rows; A-3: 5 arms = 1,125 rows)."""
     if stage == "a2":
-        arms = ("A", "B0", "B0x", "Mem-Min")
+        arms = A2_L2_ARMS
         budget_line = "B-07"
     elif stage == "a3":
-        arms = ("A", "B0", "B1", "C", "B0+C")
+        arms = A3_L2_ARMS
         budget_line = "B-09"
     else:
         raise SyntheticStatisticsError(f"unsupported L2 stage: {stage!r}")
 
     repos = [f"https://example.invalid/holdout/repo-{idx}" for idx in range(1, 5)]
-    # 75 clusters across 4 repos: 19, 19, 19, 18.
     repo_for_cluster = [repos[0]] * 19 + [repos[1]] * 19 + [repos[2]] * 19 + [repos[3]] * 18
     if n_clusters != 75:
         repo_for_cluster = [repos[idx % 4] for idx in range(n_clusters)]
@@ -340,6 +348,202 @@ def verify_signflip_golden_and_skewed_counterexample() -> dict[str, Any]:
     }
 
 
+def evaluate_validity_conditions(
+    outcomes: Sequence[Mapping[str, Any]],
+    *,
+    arms: Sequence[str],
+    w3_ok: bool | None = None,
+    w4_ok: bool | None = None,
+    w5_ok: bool | None = None,
+    cal2_ok: bool | None = None,
+    require_cal2: bool = False,
+    b0x_donor_map_ok: bool = True,
+    extra_truncated_ids: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Evaluate W1..W5, CAL-2, B0x donor map, and budget_stopped fail-closed.
+
+    Rules (plan2:D-44, plan2:D-55, plan2:G0-13, plan2:D-105, plan2:D-116):
+      - Any row on any arm with non-empty invalid_reason or y is None invalidates
+        the entire cluster across ALL arms simultaneously.
+      - Any row with invalid_reason == 'budget_stopped' fails validity immediately.
+      - W2: invalid_clusters / total_clusters <= 10% (total_clusters > 0).
+      - W1: for every arm in arms, among valid-cluster runs only,
+        (truncated_cost_cap + truncated_wall_clock + extra_truncated_ids) / valid_runs <= 10%
+        (token_cap_exceeded is NOT truncation and is excluded).
+      - Caller-supplied W3, W4, W5, and (when require_cal2=True) CAL-2 fail closed
+        unless explicitly passed as literal True.
+    """
+    all_cluster_ids: set[str] = set()
+    invalid_cluster_ids: set[str] = set()
+    budget_stopped = False
+
+    for row in outcomes:
+        cid = row.get("cluster_id")
+        if type(cid) is not str or not cid.strip():
+            raise SyntheticStatisticsError("outcome row missing non-empty string cluster_id")
+        all_cluster_ids.add(cid)
+        inv_reason = (row.get("invalid_reason") or "").strip()
+        if inv_reason == "budget_stopped":
+            budget_stopped = True
+        if inv_reason != "" or row.get("y") is None:
+            invalid_cluster_ids.add(cid)
+
+    total_clusters = len(all_cluster_ids)
+    valid_cluster_ids = all_cluster_ids - invalid_cluster_ids
+    valid_clusters = len(valid_cluster_ids)
+    invalid_clusters = len(invalid_cluster_ids)
+
+    if total_clusters == 0:
+        invalid_ratio: Fraction | None = None
+        w2_ok = False
+    else:
+        invalid_ratio = Fraction(invalid_clusters, total_clusters)
+        w2_ok = invalid_ratio <= W2_MAX_INVALID_RATIO
+
+    per_arm_w1: dict[str, dict[str, Any]] = {}
+    w1_ok = bool(arms)
+    for arm in arms:
+        arm_valid_rows = [
+            r
+            for r in outcomes
+            if r.get("arm") == arm and r["cluster_id"] in valid_cluster_ids
+        ]
+        valid_run_count = len(arm_valid_rows)
+        if valid_run_count == 0:
+            per_arm_w1[arm] = {
+                "valid_runs": 0,
+                "truncated_runs": 0,
+                "ratio": None,
+                "ok": False,
+            }
+            w1_ok = False
+            continue
+        truncated_runs = sum(
+            1
+            for r in arm_valid_rows
+            if r.get("truncation_reason") in W1_COUNTED_TRUNCATION_REASONS
+            or r.get("arm_run_id") in extra_truncated_ids
+        )
+        ratio = Fraction(truncated_runs, valid_run_count)
+        arm_ok = ratio <= W1_MAX_TRUNCATION_RATIO
+        per_arm_w1[arm] = {
+            "valid_runs": valid_run_count,
+            "truncated_runs": truncated_runs,
+            "ratio": sf.rational_payload(ratio),
+            "ok": arm_ok,
+        }
+        if not arm_ok:
+            w1_ok = False
+
+    w3_passed = w3_ok is True
+    w4_passed = w4_ok is True
+    w5_passed = w5_ok is True
+    cal2_passed: bool | None = (cal2_ok is True) if require_cal2 else None
+    b0x_passed = b0x_donor_map_ok is True
+
+    failed_conditions: list[str] = []
+    if budget_stopped:
+        failed_conditions.append("budget_stopped")
+    if not w1_ok:
+        failed_conditions.append("W1")
+    if not w2_ok:
+        failed_conditions.append("W2")
+    if not w3_passed:
+        failed_conditions.append("W3")
+    if not w4_passed:
+        failed_conditions.append("W4")
+    if not w5_passed:
+        failed_conditions.append("W5")
+    if require_cal2 and not cal2_passed:
+        failed_conditions.append("CAL-2")
+    if not b0x_passed:
+        failed_conditions.append("B0x_donor_map")
+
+    return {
+        "valid": len(failed_conditions) == 0,
+        "w1_ok": w1_ok,
+        "w2_ok": w2_ok,
+        "w3_ok": w3_passed,
+        "w4_ok": w4_passed,
+        "w5_ok": w5_passed,
+        "cal2_ok": cal2_passed,
+        "b0x_donor_map_ok": b0x_passed,
+        "budget_stopped": budget_stopped,
+        "total_clusters": total_clusters,
+        "valid_clusters": valid_clusters,
+        "invalid_clusters": invalid_clusters,
+        "invalid_cluster_ratio": (
+            sf.rational_payload(invalid_ratio) if invalid_ratio is not None else None
+        ),
+        "per_arm_w1": per_arm_w1,
+        "failed_conditions": failed_conditions,
+    }
+
+
+def evaluate_gate0_outcomes(
+    outcomes: Sequence[Mapping[str, Any]],
+    *,
+    treatment_arm: str = "mem_min",
+    control_arm: str = "no_mem_matched",
+    alpha: Fraction = Fraction(1, 20),
+    seed: int = 401,
+    mc_replicates: int = 10_000,
+    bootstrap_replicates: int = 10_000,
+    w3_ok: bool | None = None,
+    w4_ok: bool | None = None,
+    w5_ok: bool | None = None,
+    exploratory: bool = False,
+    interim_stopped: bool = False,
+    extra_truncated_ids: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Evaluate Gate 0 outcomes with fail-closed W1..W5 validity and spec precedence (plan2:G0-13)."""
+    validity = evaluate_validity_conditions(
+        outcomes,
+        arms=(treatment_arm, control_arm),
+        w3_ok=w3_ok,
+        w4_ok=w4_ok,
+        w5_ok=w5_ok,
+        require_cal2=False,
+        extra_truncated_ids=extra_truncated_ids,
+    )
+    recomp: dict[str, Any] | None = None
+    if validity["valid_clusters"] > 0:
+        recomp = sf.recompute_from_outcomes(
+            outcomes,
+            treatment_arm=treatment_arm,
+            control_arm=control_arm,
+            seed=seed,
+            mc_replicates=mc_replicates,
+            bootstrap_replicates=bootstrap_replicates,
+        )
+
+    if exploratory:
+        verdict = "exploratory"
+    elif not validity["valid"] or recomp is None or recomp["any_ratio_uncomputable"]:
+        verdict = "invalid"
+    elif (
+        interim_stopped
+        or _exact_fraction(recomp["signflip"]["p"]) >= alpha
+        or _exact_fraction(recomp["R_c"]["ratio"]) > MAX_RC
+        or _exact_fraction(recomp["R_l"]["ratio"]) > MAX_RL
+    ):
+        verdict = "fail"
+    else:
+        verdict = "pass"
+
+    return {
+        "ok": True,
+        "verdict": verdict,
+        "exploratory": exploratory,
+        "interim_stopped": interim_stopped,
+        "validity": validity,
+        "recompute": recomp,
+        "p": recomp["signflip"]["p"] if recomp is not None else None,
+        "R_c": recomp["R_c"] if recomp is not None else None,
+        "R_l": recomp["R_l"] if recomp is not None else None,
+    }
+
+
 def evaluate_a2_l2_outcomes(
     outcomes: Sequence[Mapping[str, Any]],
     *,
@@ -347,8 +551,65 @@ def evaluate_a2_l2_outcomes(
     seed: int = 101,
     mc_replicates: int = 10_000,
     bootstrap_replicates: int = 10_000,
+    w3_ok: bool | None = None,
+    w4_ok: bool | None = None,
+    w5_ok: bool | None = None,
+    cal2_ok: bool | None = None,
+    b0x_donor_map_ok: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate A-2 L2 outcomes: primary B0 > A sign-flip test + pure descriptive B0 vs Mem-Min."""
+    """Evaluate A-2 L2 outcomes with fail-closed W1..W5 + CAL-2 gating (plan2:A2-06, plan2:D-55).
+
+    Computes validity BEFORE any hypothesis rejection: if invalid, returns
+    status='invalid', effect_eligible=False, and never rejects any step.
+    B0 vs Mem-Min is strictly descriptive (NO p-value, NO non-inferiority gate).
+    """
+    validity = evaluate_validity_conditions(
+        outcomes,
+        arms=A2_L2_ARMS,
+        w3_ok=w3_ok,
+        w4_ok=w4_ok,
+        w5_ok=w5_ok,
+        cal2_ok=cal2_ok,
+        require_cal2=True,
+        b0x_donor_map_ok=b0x_donor_map_ok,
+    )
+
+    descriptive_only: dict[str, Any] | None = None
+    if validity["valid_clusters"] > 0:
+        raw_desc = sf.recompute_from_outcomes(
+            outcomes,
+            treatment_arm="B0",
+            control_arm="Mem-Min",
+            seed=seed,
+            mc_replicates=1,
+            bootstrap_replicates=bootstrap_replicates,
+        )
+        descriptive_only = {
+            "comparison": "B0 vs Mem-Min",
+            "descriptive_only": True,
+            "valid_clusters": raw_desc["valid_clusters"],
+            "point_estimate": raw_desc["signflip"]["point_estimate"],
+            "bootstrap_ci_95": raw_desc["signflip"]["bootstrap_ci_95"],
+            "repo_strata": raw_desc["signflip"]["repo_strata"],
+        }
+
+    if not validity["valid"]:
+        return {
+            "ok": True,
+            "status": "invalid",
+            "effect_eligible": False,
+            "validity": validity,
+            "primary_b0_vs_a": None,
+            "primary_tested": False,
+            "primary_rejected": False,
+            "primary_status": "invalid",
+            "secondary_b0_vs_b0x": None,
+            "secondary_tested": False,
+            "secondary_rejected": False,
+            "secondary_status": "invalid",
+            "descriptive_b0_vs_mem_min": descriptive_only,
+        }
+
     primary = sf.recompute_from_outcomes(
         outcomes,
         treatment_arm="B0",
@@ -359,42 +620,39 @@ def evaluate_a2_l2_outcomes(
     )
     p_primary = _exact_fraction(primary["signflip"]["p"])
     primary_rejected = p_primary < alpha
+    primary_status = "rejected" if primary_rejected else "not_rejected"
 
-    b0_vs_b0x = sf.recompute_from_outcomes(
-        outcomes,
-        treatment_arm="B0",
-        control_arm="B0x",
-        seed=seed,
-        mc_replicates=mc_replicates,
-        bootstrap_replicates=bootstrap_replicates,
-    )
     secondary_tested = primary_rejected
-    secondary_rejected = secondary_tested and (_exact_fraction(b0_vs_b0x["signflip"]["p"]) < alpha)
+    b0_vs_b0x: dict[str, Any] | None = None
+    if secondary_tested:
+        b0_vs_b0x = sf.recompute_from_outcomes(
+            outcomes,
+            treatment_arm="B0",
+            control_arm="B0x",
+            seed=seed,
+            mc_replicates=mc_replicates,
+            bootstrap_replicates=bootstrap_replicates,
+        )
+        secondary_rejected = _exact_fraction(b0_vs_b0x["signflip"]["p"]) < alpha
+        secondary_status = "rejected" if secondary_rejected else "not_rejected"
+    else:
+        secondary_rejected = False
+        secondary_status = "not_tested_stopped_earlier"
 
-    # B0 vs Mem-Min is strictly descriptive (NO p-value, NO non-inferiority gate, NO LCB/UCB).
-    raw_desc = sf.recompute_from_outcomes(
-        outcomes,
-        treatment_arm="B0",
-        control_arm="Mem-Min",
-        seed=seed,
-        mc_replicates=100,
-        bootstrap_replicates=bootstrap_replicates,
-    )
-    descriptive_only = {
-        "comparison": "B0 vs Mem-Min",
-        "descriptive_only": True,
-        "valid_clusters": raw_desc["valid_clusters"],
-        "point_estimate": raw_desc["signflip"]["point_estimate"],
-        "bootstrap_ci_95": raw_desc["signflip"]["bootstrap_ci_95"],
-        "repo_strata": raw_desc["signflip"]["repo_strata"],
-    }
+    effect_eligible = primary_rejected
     return {
         "ok": True,
+        "status": "pass" if effect_eligible else "fail",
+        "effect_eligible": effect_eligible,
+        "validity": validity,
         "primary_b0_vs_a": primary,
+        "primary_tested": True,
         "primary_rejected": primary_rejected,
+        "primary_status": primary_status,
         "secondary_b0_vs_b0x": b0_vs_b0x,
         "secondary_tested": secondary_tested,
         "secondary_rejected": secondary_rejected,
+        "secondary_status": secondary_status,
         "descriptive_b0_vs_mem_min": descriptive_only,
     }
 
@@ -406,35 +664,81 @@ def evaluate_a3_six_step_sequence(
     seed: int = 202,
     mc_replicates: int = 10_000,
     bootstrap_replicates: int = 10_000,
+    w3_ok: bool | None = None,
+    w4_ok: bool | None = None,
+    w5_ok: bool | None = None,
+    cal2_ok: bool | None = None,
 ) -> dict[str, Any]:
-    """Evaluate A-3 5-arm 6-step fixed-sequence stopping order and B1>=A baseline premise (plan2:D-32)."""
+    """Evaluate A-3 5-arm 6-step fixed-sequence stopping order and B1>=A premise (plan2:D-32, plan2:D-55).
+
+    Computes validity (W1..W5 + CAL-2) BEFORE any hypothesis rejection: if invalid,
+    returns status='invalid', effect_eligible=False, and every step as tested=False,
+    rejected=False, status='invalid'.
+    When valid and B1 < A, step 4 is NOT tested (tested=False, no p-value computed),
+    carries status='static_scaffold_below_baseline' with STATIC_SCAFFOLD_BELOW_BASELINE_STATEMENT,
+    stops steps 5 and 6, and leaves steps 1..3 effect_eligible unaffected.
+    """
+    validity = evaluate_validity_conditions(
+        outcomes,
+        arms=A3_L2_ARMS,
+        w3_ok=w3_ok,
+        w4_ok=w4_ok,
+        w5_ok=w5_ok,
+        cal2_ok=cal2_ok,
+        require_cal2=True,
+    )
+
+    if not validity["valid"]:
+        invalid_steps = [
+            {
+                "step": step_idx,
+                "hypothesis_id": hid,
+                "treatment_arm": treat,
+                "control_arm": ctrl,
+                "tested": False,
+                "rejected": False,
+                "status": "invalid",
+            }
+            for step_idx, (hid, treat, ctrl, _needs) in enumerate(A3_SIX_STEP_HYPOTHESES, 1)
+        ]
+        return {
+            "ok": True,
+            "status": "invalid",
+            "validity": validity,
+            "b1_baseline_premise_met": None,
+            "b1_vs_a_point_estimate": None,
+            "premise_statement": None,
+            "stopped_at_step": None,
+            "effect_eligible": False,
+            "steps": invalid_steps,
+        }
+
     b1_vs_a = sf.recompute_from_outcomes(
         outcomes,
         treatment_arm="B1",
         control_arm="A",
         seed=seed,
-        mc_replicates=100,
+        mc_replicates=1,
         bootstrap_replicates=bootstrap_replicates,
     )
     b1_pe = _exact_fraction(b1_vs_a["signflip"]["point_estimate"])
     b1_premise_met = b1_pe >= Fraction(0, 1)
+    premise_statement = None if b1_premise_met else STATIC_SCAFFOLD_BELOW_BASELINE_STATEMENT
 
     steps: list[dict[str, Any]] = []
     stopped = False
     stopped_at_step: int | None = None
 
     for step_idx, (hid, treat, ctrl, needs_b1_premise) in enumerate(A3_SIX_STEP_HYPOTHESES, 1):
-        recomp = sf.recompute_from_outcomes(
-            outcomes,
-            treatment_arm=treat,
-            control_arm=ctrl,
-            seed=seed,
-            mc_replicates=mc_replicates,
-            bootstrap_replicates=bootstrap_replicates,
-        )
-        pe = recomp["signflip"]["point_estimate"]
-        ci = recomp["signflip"]["bootstrap_ci_95"]
         if stopped:
+            desc = sf.recompute_from_outcomes(
+                outcomes,
+                treatment_arm=treat,
+                control_arm=ctrl,
+                seed=seed,
+                mc_replicates=1,
+                bootstrap_replicates=bootstrap_replicates,
+            )
             steps.append(
                 {
                     "step": step_idx,
@@ -444,8 +748,8 @@ def evaluate_a3_six_step_sequence(
                     "tested": False,
                     "rejected": False,
                     "status": "not_tested_stopped_earlier",
-                    "point_estimate": pe,
-                    "bootstrap_ci_95": ci,
+                    "point_estimate": desc["signflip"]["point_estimate"],
+                    "bootstrap_ci_95": desc["signflip"]["bootstrap_ci_95"],
                 }
             )
             continue
@@ -453,21 +757,38 @@ def evaluate_a3_six_step_sequence(
         if needs_b1_premise and not b1_premise_met:
             stopped = True
             stopped_at_step = step_idx
+            desc = sf.recompute_from_outcomes(
+                outcomes,
+                treatment_arm=treat,
+                control_arm=ctrl,
+                seed=seed,
+                mc_replicates=1,
+                bootstrap_replicates=bootstrap_replicates,
+            )
             steps.append(
                 {
                     "step": step_idx,
                     "hypothesis_id": hid,
                     "treatment_arm": treat,
                     "control_arm": ctrl,
-                    "tested": True,
+                    "tested": False,
                     "rejected": False,
                     "status": "static_scaffold_below_baseline",
-                    "point_estimate": pe,
-                    "bootstrap_ci_95": ci,
+                    "note": STATIC_SCAFFOLD_BELOW_BASELINE_STATEMENT,
+                    "point_estimate": desc["signflip"]["point_estimate"],
+                    "bootstrap_ci_95": desc["signflip"]["bootstrap_ci_95"],
                 }
             )
             continue
 
+        recomp = sf.recompute_from_outcomes(
+            outcomes,
+            treatment_arm=treat,
+            control_arm=ctrl,
+            seed=seed,
+            mc_replicates=mc_replicates,
+            bootstrap_replicates=bootstrap_replicates,
+        )
         p_val = _exact_fraction(recomp["signflip"]["p"])
         rejected = p_val < alpha
         if not rejected:
@@ -483,62 +804,24 @@ def evaluate_a3_six_step_sequence(
                 "rejected": rejected,
                 "status": "rejected" if rejected else "not_rejected",
                 "p": recomp["signflip"]["p"],
-                "point_estimate": pe,
-                "bootstrap_ci_95": ci,
+                "point_estimate": recomp["signflip"]["point_estimate"],
+                "bootstrap_ci_95": recomp["signflip"]["bootstrap_ci_95"],
             }
         )
 
-    # A-3 effect eligibility requires steps 1..3 (B0+C>A, B0+C>B0, B0+C>C) all rejected!
+    # A-3 effect eligibility requires steps 1..3 (B0+C>A, B0+C>B0, B0+C>C) all rejected.
     effect_eligible = all(steps[i]["rejected"] for i in range(3))
     return {
         "ok": True,
+        "status": "pass" if effect_eligible else "fail",
+        "validity": validity,
         "b1_baseline_premise_met": b1_premise_met,
         "b1_vs_a_point_estimate": b1_vs_a["signflip"]["point_estimate"],
+        "premise_statement": premise_statement,
         "stopped_at_step": stopped_at_step,
         "effect_eligible": effect_eligible,
         "steps": steps,
     }
-
-
-def _w1_truncation_ok(
-    outcomes: Sequence[Mapping[str, Any]],
-    *,
-    arms: Sequence[str],
-    extra_truncated_ids: frozenset[str] = frozenset(),
-) -> bool:
-    """W1: per-arm truncation rate (truncated_cost_cap / truncated_wall_clock + backfill hits) <= 10%."""
-    for arm in arms:
-        arm_rows = [
-            r for r in outcomes if r["arm"] == arm and not (r.get("invalid_reason") or "").strip()
-        ]
-        if not arm_rows:
-            return False
-        truncated = sum(
-            1
-            for r in arm_rows
-            if r.get("truncation_reason") in ("truncated_cost_cap", "truncated_wall_clock")
-            or r.get("arm_run_id") in extra_truncated_ids
-        )
-        if Fraction(truncated, len(arm_rows)) > W1_MAX_TRUNCATION_RATIO:
-            return False
-    return True
-
-
-def _gate0_verdict_from_recompute(
-    recomp: Mapping[str, Any],
-    *,
-    w1_ok: bool,
-    alpha: Fraction,
-) -> str:
-    invalid_ratio = _exact_fraction(recomp["invalid_cluster_ratio"])
-    if not w1_ok or invalid_ratio > W2_MAX_INVALID_RATIO or recomp["any_ratio_uncomputable"]:
-        return "invalid"
-    p_val = _exact_fraction(recomp["signflip"]["p"])
-    rc_val = _exact_fraction(recomp["R_c"]["ratio"])
-    rl_val = _exact_fraction(recomp["R_l"]["ratio"])
-    if p_val >= alpha or rc_val > MAX_RC or rl_val > MAX_RL:
-        return "fail"
-    return "pass"
 
 
 def _worst_gate0_verdict(verdicts: Sequence[str]) -> str:
@@ -559,53 +842,81 @@ def evaluate_gate0_backfill_worst_case(
     seed: int = 401,
     mc_replicates: int = 10_000,
     bootstrap_replicates: int = 10_000,
+    w3_ok: bool | None = None,
+    w4_ok: bool | None = None,
+    w5_ok: bool | None = None,
+    interim_stopped: bool = False,
 ) -> dict[str, Any]:
     """Gate 0 post-backfill dual evaluation without mutating original rows (invalid > fail > pass)."""
     hit_set = frozenset(backfill_cap_hit_arm_run_ids)
-    arms = (treatment_arm, control_arm)
 
-    orig_recomp = sf.recompute_from_outcomes(
+    orig = evaluate_gate0_outcomes(
         outcomes,
         treatment_arm=treatment_arm,
         control_arm=control_arm,
+        alpha=alpha,
         seed=seed,
         mc_replicates=mc_replicates,
         bootstrap_replicates=bootstrap_replicates,
+        w3_ok=w3_ok,
+        w4_ok=w4_ok,
+        w5_ok=w5_ok,
+        interim_stopped=interim_stopped,
+        extra_truncated_ids=frozenset(),
     )
-    orig_w1 = _w1_truncation_ok(outcomes, arms=arms)
-    orig_verdict = _gate0_verdict_from_recompute(orig_recomp, w1_ok=orig_w1, alpha=alpha)
 
     # Counterfactual: leave original rows untouched; clone rows and zero y ONLY on treatment arm hits;
-    # count ALL hit_set runs (both arms) into counterfactual W1.
+    # count ALL hit_set runs (both arms, restricted to valid clusters) into counterfactual W1.
     cf_rows: list[dict[str, Any]] = []
     for row in outcomes:
         cloned = dict(row)
-        if cloned["arm"] == treatment_arm and cloned["arm_run_id"] in hit_set:
+        if (
+            cloned.get("arm") == treatment_arm
+            and cloned.get("arm_run_id") in hit_set
+            and cloned.get("y") is not None
+            and not (cloned.get("invalid_reason") or "").strip()
+        ):
             cloned["y"] = 0
         cf_rows.append(cloned)
 
-    cf_recomp = sf.recompute_from_outcomes(
+    cf = evaluate_gate0_outcomes(
         cf_rows,
         treatment_arm=treatment_arm,
         control_arm=control_arm,
+        alpha=alpha,
         seed=seed,
         mc_replicates=mc_replicates,
         bootstrap_replicates=bootstrap_replicates,
+        w3_ok=w3_ok,
+        w4_ok=w4_ok,
+        w5_ok=w5_ok,
+        interim_stopped=interim_stopped,
+        extra_truncated_ids=hit_set,
     )
-    cf_w1 = _w1_truncation_ok(outcomes, arms=arms, extra_truncated_ids=hit_set)
-    cf_verdict = _gate0_verdict_from_recompute(cf_recomp, w1_ok=cf_w1, alpha=alpha)
 
-    final_verdict = _worst_gate0_verdict((orig_verdict, cf_verdict))
+    final_verdict = _worst_gate0_verdict((orig["verdict"], cf["verdict"]))
     return {
         "ok": True,
         "backfill_cap_hit_arm_run_ids": sorted(hit_set),
-        "original_verdict": orig_verdict,
-        "backfill_counterfactual_verdict": cf_verdict,
+        "original_verdict": orig["verdict"],
+        "backfill_counterfactual_verdict": cf["verdict"],
         "final_verdict": final_verdict,
-        "original_w1_ok": orig_w1,
-        "counterfactual_w1_ok": cf_w1,
-        "original_p": orig_recomp["signflip"]["p"],
-        "counterfactual_p": cf_recomp["signflip"]["p"],
+        "original_w1_ok": orig["validity"]["w1_ok"],
+        "counterfactual_w1_ok": cf["validity"]["w1_ok"],
+        "original_validity": orig["validity"],
+        "counterfactual_validity": cf["validity"],
+        "original_t": (
+            _exact_fraction(orig["recompute"]["signflip"]["T"])
+            if orig["recompute"] is not None
+            else None
+        ),
+        "counterfactual_t": (
+            _exact_fraction(cf["recompute"]["signflip"]["T"])
+            if cf["recompute"] is not None
+            else None
+        ),
+        "original_p": orig["p"],
+        "counterfactual_p": cf["p"],
     }
 
 
@@ -619,49 +930,86 @@ def evaluate_l2_hypothesis_backfill_worst_case(
     seed: int = 404,
     mc_replicates: int = 10_000,
     bootstrap_replicates: int = 10_000,
+    w3_ok: bool | None = None,
+    w4_ok: bool | None = None,
+    w5_ok: bool | None = None,
+    cal2_ok: bool | None = None,
+    b0x_donor_map_ok: bool = True,
 ) -> dict[str, Any]:
     """L2 per-hypothesis X > Y post-backfill dual evaluation (invalid > not_rejected > rejected).
 
     Only runs belonging to treatment_arm (X) in backfill_cap_hit_arm_run_ids have y set to 0;
-    control_arm (Y) outcomes remain unchanged. W1 checks both arms with hit_set counted.
+    control_arm (Y) outcomes remain unchanged. Validity (W1..W5 + CAL-2) checks all arms in the
+    table with hit_set counted in counterfactual W1 over valid-cluster runs.
     """
     hit_set = frozenset(backfill_cap_hit_arm_run_ids)
-    arms = (treatment_arm, control_arm)
-
-    orig_recomp = sf.recompute_from_outcomes(
-        outcomes,
-        treatment_arm=treatment_arm,
-        control_arm=control_arm,
-        seed=seed,
-        mc_replicates=mc_replicates,
-        bootstrap_replicates=bootstrap_replicates,
+    all_arms = tuple(
+        sorted({str(r["arm"]) for r in outcomes if r.get("arm")} | {treatment_arm, control_arm})
     )
-    orig_w1 = _w1_truncation_ok(outcomes, arms=arms)
+
+    orig_validity = evaluate_validity_conditions(
+        outcomes,
+        arms=all_arms,
+        w3_ok=w3_ok,
+        w4_ok=w4_ok,
+        w5_ok=w5_ok,
+        cal2_ok=cal2_ok,
+        require_cal2=True,
+        b0x_donor_map_ok=b0x_donor_map_ok,
+        extra_truncated_ids=frozenset(),
+    )
+    orig_recomp: dict[str, Any] | None = None
+    if orig_validity["valid_clusters"] > 0:
+        orig_recomp = sf.recompute_from_outcomes(
+            outcomes,
+            treatment_arm=treatment_arm,
+            control_arm=control_arm,
+            seed=seed,
+            mc_replicates=mc_replicates,
+            bootstrap_replicates=bootstrap_replicates,
+        )
     orig_status = (
         "invalid"
-        if (not orig_w1 or _exact_fraction(orig_recomp["invalid_cluster_ratio"]) > W2_MAX_INVALID_RATIO)
+        if (not orig_validity["valid"] or orig_recomp is None)
         else ("rejected" if _exact_fraction(orig_recomp["signflip"]["p"]) < alpha else "not_rejected")
     )
 
     cf_rows: list[dict[str, Any]] = []
     for row in outcomes:
         cloned = dict(row)
-        if cloned["arm"] == treatment_arm and cloned["arm_run_id"] in hit_set:
+        if (
+            cloned.get("arm") == treatment_arm
+            and cloned.get("arm_run_id") in hit_set
+            and cloned.get("y") is not None
+            and not (cloned.get("invalid_reason") or "").strip()
+        ):
             cloned["y"] = 0
         cf_rows.append(cloned)
 
-    cf_recomp = sf.recompute_from_outcomes(
+    cf_validity = evaluate_validity_conditions(
         cf_rows,
-        treatment_arm=treatment_arm,
-        control_arm=control_arm,
-        seed=seed,
-        mc_replicates=mc_replicates,
-        bootstrap_replicates=bootstrap_replicates,
+        arms=all_arms,
+        w3_ok=w3_ok,
+        w4_ok=w4_ok,
+        w5_ok=w5_ok,
+        cal2_ok=cal2_ok,
+        require_cal2=True,
+        b0x_donor_map_ok=b0x_donor_map_ok,
+        extra_truncated_ids=hit_set,
     )
-    cf_w1 = _w1_truncation_ok(outcomes, arms=arms, extra_truncated_ids=hit_set)
+    cf_recomp: dict[str, Any] | None = None
+    if cf_validity["valid_clusters"] > 0:
+        cf_recomp = sf.recompute_from_outcomes(
+            cf_rows,
+            treatment_arm=treatment_arm,
+            control_arm=control_arm,
+            seed=seed,
+            mc_replicates=mc_replicates,
+            bootstrap_replicates=bootstrap_replicates,
+        )
     cf_status = (
         "invalid"
-        if (not cf_w1 or _exact_fraction(cf_recomp["invalid_cluster_ratio"]) > W2_MAX_INVALID_RATIO)
+        if (not cf_validity["valid"] or cf_recomp is None)
         else ("rejected" if _exact_fraction(cf_recomp["signflip"]["p"]) < alpha else "not_rejected")
     )
 
@@ -669,11 +1017,13 @@ def evaluate_l2_hypothesis_backfill_worst_case(
         "ok": True,
         "treatment_arm": treatment_arm,
         "control_arm": control_arm,
-        "original_t": _exact_fraction(orig_recomp["signflip"]["T"]),
-        "counterfactual_t": _exact_fraction(cf_recomp["signflip"]["T"]),
+        "original_t": _exact_fraction(orig_recomp["signflip"]["T"]) if orig_recomp is not None else None,
+        "counterfactual_t": _exact_fraction(cf_recomp["signflip"]["T"]) if cf_recomp is not None else None,
         "original_status": orig_status,
         "counterfactual_status": cf_status,
         "final_status": _worst_l2_status((orig_status, cf_status)),
+        "original_validity": orig_validity,
+        "counterfactual_validity": cf_validity,
     }
 
 
@@ -686,13 +1036,31 @@ def run_lc02b_statistics_suite() -> dict[str, Any]:
         stage="a2",
         arm_pass_rates={"A": 0.30, "B0": 0.70, "B0x": 0.35, "Mem-Min": 0.65},
     )
-    a2 = evaluate_a2_l2_outcomes(a2_rows, seed=101, mc_replicates=400, bootstrap_replicates=400)
+    a2 = evaluate_a2_l2_outcomes(
+        a2_rows,
+        seed=101,
+        mc_replicates=400,
+        bootstrap_replicates=400,
+        w3_ok=True,
+        w4_ok=True,
+        w5_ok=True,
+        cal2_ok=True,
+    )
 
     a3_rows = build_synthetic_l2_outcomes(
         stage="a3",
         arm_pass_rates={"A": 0.25, "B0": 0.50, "B1": 0.35, "C": 0.55, "B0+C": 0.85},
     )
-    a3 = evaluate_a3_six_step_sequence(a3_rows, seed=202, mc_replicates=400, bootstrap_replicates=400)
+    a3 = evaluate_a3_six_step_sequence(
+        a3_rows,
+        seed=202,
+        mc_replicates=400,
+        bootstrap_replicates=400,
+        w3_ok=True,
+        w4_ok=True,
+        w5_ok=True,
+        cal2_ok=True,
+    )
 
     g0_rows = build_synthetic_gate0_outcomes(treat_pass_rate=0.70, ctrl_pass_rate=0.30)
     treat_26 = [r["arm_run_id"] for r in g0_rows if r["arm"] == "mem_min" and r["y"] == 1][:26]
@@ -702,6 +1070,9 @@ def run_lc02b_statistics_suite() -> dict[str, Any]:
         seed=401,
         mc_replicates=400,
         bootstrap_replicates=400,
+        w3_ok=True,
+        w4_ok=True,
+        w5_ok=True,
     )
     return {
         "ok": True,
