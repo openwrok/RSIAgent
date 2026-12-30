@@ -996,6 +996,31 @@ class GuardedDispatchGate:
     def unregister_proxy(self, proxy_id: str) -> None:
         self._inner_gate.unregister_proxy(proxy_id)
 
+    def ledger_stop_snapshot(self) -> tuple[bool, str | None]:
+        """Read (stopped, stop_reason) atomically under the inner ledger lock."""
+        inner = self._inner_gate
+        with inner._lock:
+            return bool(inner.stopped), inner.stop_reason
+
+    def recorded_arm_run_ids(self) -> frozenset[str]:
+        """Return all arm_run_id values recorded in ledger rows or inflight entries."""
+        inner = self._inner_gate
+        with inner._lock:
+            ids: set[str] = set()
+            for row in inner._rows:
+                val = row.get("arm_run_id")
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            for row in inner._prior_external_rows:
+                val = row.get("arm_run_id")
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            for entry in inner._inflight.values():
+                val = getattr(entry, "arm_run_id", None)
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            return frozenset(ids)
+
     def _verify_inner_ledger_matches_disk(
         self, proxy_rows_by_resolved: dict[Path, list[dict[str, Any]]]
     ) -> None:
