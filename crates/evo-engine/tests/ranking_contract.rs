@@ -9,9 +9,14 @@ mod routed_world;
 mod trusted_compiler_inputs;
 
 use evo_core::{Context, Role, hash};
-use evo_engine::dispatch::{ManagementDispatcher, ManagementJobState, VersionedManagementJob};
+use evo_engine::dispatch::{
+    ManagementDispatcher, ManagementJobState, ManagementPendingTerminalState,
+    VersionedManagementJob,
+};
 use evo_engine::optimization::{
-    ManagementOptimizationRuntime, RANKING_CONTRACT_V1, RoutedOptimizationSettings,
+    ManagementOptimizationRuntime, OPTIMIZATION_STAGE_FACT_SCHEMA,
+    OPTIMIZATION_STAGE_FACT_SCHEMA_V2, OptimizationJournalStage, RANKING_CONTRACT_V1,
+    RoutedOptimizationSettings, StageFact, StageFactKind,
 };
 use evo_engine::service_registration::{
     ServiceRegisterRequest, parse_service_register_request, registration_record,
@@ -19,11 +24,12 @@ use evo_engine::service_registration::{
 };
 use evo_storage::Store;
 use evo_storage::budget::parse_root_budget_amend;
-use evo_storage::sqlx::{self, Connection};
+use evo_storage::sqlx::{self, Connection, Row};
 use routed_world::{PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runner, paid_world};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
@@ -370,4 +376,577 @@ async fn a_cap_under_the_worst_case_blocks_the_job_before_any_request() {
     .await
     .unwrap();
     assert_eq!(rows, 0);
+}
+
+/// A loopback endpoint that reads each request body and either writes `bytes`
+/// or drops the socket without writing a response (`None`).
+fn serve_raw(
+    respond: impl Fn(&Value) -> Option<String> + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4096];
+            let request: Value = loop {
+                let n = stream.read(&mut buffer).unwrap_or(0);
+                bytes.extend_from_slice(&buffer[..n]);
+                let text = String::from_utf8_lossy(&bytes);
+                let body = text.split_once("\r\n\r\n").and_then(|(head, body)| {
+                    let length = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())?;
+                    (body.len() >= length).then(|| serde_json::from_str(body).unwrap())
+                });
+                if let Some(body) = body {
+                    break body;
+                }
+                assert!(n > 0, "request ended early");
+            };
+            seen.lock().unwrap().push(request.clone());
+            if let Some(raw) = respond(&request) {
+                let _ = stream.write_all(raw.as_bytes());
+            }
+        }
+    });
+    (endpoint, bodies)
+}
+
+async fn load_stage_facts(store: &Store) -> Vec<StageFact> {
+    let worker = Context::new("n", "optimizer", Role::Worker).unwrap();
+    let mut session = store.session().await.unwrap();
+    let values = session.list::<Value>(&worker, "artifact").await.unwrap();
+    session.commit().await.unwrap();
+    values
+        .into_iter()
+        .filter(|value| {
+            matches!(
+                value.get("schema_version").and_then(Value::as_str),
+                Some(OPTIMIZATION_STAGE_FACT_SCHEMA | OPTIMIZATION_STAGE_FACT_SCHEMA_V2)
+            )
+        })
+        .map(|value| serde_json::from_value::<StageFact>(value).unwrap())
+        .collect()
+}
+
+async fn assert_no_table_or_file_contains(path: &Path, needle: &str) {
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
+    )
+    .await
+    .unwrap();
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&mut sql)
+    .await
+    .unwrap();
+    for table in tables {
+        let cols: Vec<String> = sqlx::query("SELECT name FROM pragma_table_info(?)")
+            .bind(&table)
+            .fetch_all(&mut sql)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<String, _>(0))
+            .collect();
+        for col in cols {
+            let query = format!("SELECT CAST(\"{col}\" AS BLOB) FROM \"{table}\"");
+            let values: Vec<Option<Vec<u8>>> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+                .fetch_all(&mut sql)
+                .await
+                .unwrap();
+            for value in values.into_iter().flatten() {
+                assert!(
+                    !value.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                    "table {table}.{col} leaked provider text {needle:?}"
+                );
+            }
+        }
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let file = Path::new(&format!("{}{suffix}", path.display())).to_path_buf();
+        if let Ok(bytes) = std::fs::read(&file) {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "database file {} leaked provider text {needle:?}",
+                file.display()
+            );
+        }
+    }
+}
+
+async fn setup_routed_with(
+    reflect: impl Fn(&Value) -> Option<String> + Send + 'static,
+    rank: impl Fn(&Value) -> Option<String> + Send + 'static,
+) -> (
+    PaidWorld,
+    ManagementDispatcher,
+    Arc<Mutex<Vec<Value>>>,
+    Arc<Mutex<Vec<Value>>>,
+) {
+    let mut table = RoutingTable::named("n", "ranked", "ranked", &ROUTED_SLOTS, 200, 1_500_000);
+    let (reflection, reflected) = serve_raw(reflect);
+    let (ranking, ranked) = serve_raw(rank);
+    reroute(&mut table, "reflection", &reflection);
+    reroute(&mut table, "ranking", &ranking);
+    let world = paid_world(
+        &table.price_version(),
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    let mut session = world.store.session().await.unwrap();
+    for (id, registration) in &table.registrations {
+        session
+            .insert_service_registration(
+                &world.admin,
+                id,
+                &registration.registration_json,
+                &registration.registration_digest,
+                id,
+                &hash(id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    session.commit().await.unwrap();
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    (world, dispatcher, reflected, ranked)
+}
+
+async fn wait_job(
+    dispatcher: &ManagementDispatcher,
+    admin: &Context,
+    id: &str,
+) -> evo_storage::ManagementJobV2 {
+    let start = Instant::now();
+    loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(admin, id).await.unwrap() else {
+            panic!("expected a current job")
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_job_step_done(
+    dispatcher: &ManagementDispatcher,
+    admin: &Context,
+    id: &str,
+) -> evo_storage::ManagementJobV2 {
+    let start = Instant::now();
+    loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(admin, id).await.unwrap() else {
+            panic!("expected a current job")
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) || (job.state == ManagementJobState::Draining && job.step == "optimization_completed")
+        {
+            break job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn ok_reflection_http(request: &Value, count: usize) -> String {
+    let body = json!({
+        "id": format!("chatcmpl-ranked-reflection-{count}"),
+        "model": "ranked-reflection",
+        "choices": [{"message": {"content": three_suggestions(request)},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+    })
+    .to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn routed_ranking_provider_faults_record_uncertain_facts_and_leak_no_provider_words() {
+    let cases: [(&str, Option<String>, &str); 6] = [
+        (
+            "http-429",
+            Some(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"error\":\"PROVIDER-CANARY-429-RATE-LIMIT\"}"
+                    .into(),
+            ),
+            "PROVIDER-CANARY-429-RATE-LIMIT",
+        ),
+        (
+            "http-503",
+            Some(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 41\r\nConnection: close\r\n\r\n{\"error\":\"PROVIDER-CANARY-503-BACK-OFF!\"}"
+                    .into(),
+            ),
+            "PROVIDER-CANARY-503-BACK-OFF!",
+        ),
+        (
+            "http-529",
+            Some(
+                "HTTP/1.1 529 Overloaded\r\nContent-Length: 41\r\nConnection: close\r\n\r\n{\"error\":\"PROVIDER-CANARY-529-OVERLOAD!\"}"
+                    .into(),
+            ),
+            "PROVIDER-CANARY-529-OVERLOAD!",
+        ),
+        (
+            "content-filter",
+            {
+                let body = json!({
+                    "id": "chatcmpl-ranked-ranking-cf",
+                    "model": "ranked-ranking",
+                    "choices": [{"message": {"content": "PROVIDER-CANARY-CONTENT-FILTER"},
+                                 "finish_reason": "content_filter"}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+                })
+                .to_string();
+                Some(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ))
+            },
+            "PROVIDER-CANARY-CONTENT-FILTER",
+        ),
+        (
+            "model-mismatch",
+            {
+                let body = json!({
+                    "id": "chatcmpl-ranked-ranking-mm",
+                    "model": "wrong-model-PROVIDER-CANARY-MODEL-MISMATCH",
+                    "choices": [{"message": {"content": "PROVIDER-CANARY-MODEL-MISMATCH"},
+                                 "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+                })
+                .to_string();
+                Some(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ))
+            },
+            "PROVIDER-CANARY-MODEL-MISMATCH",
+        ),
+        ("disconnect", None, "PROVIDER-CANARY-DISCONNECT"),
+    ];
+
+    for (label, raw_response, canary) in cases {
+        let reflect_count = AtomicUsize::new(0);
+        let response_clone = raw_response.clone();
+        let (world, dispatcher, reflected, ranked) = setup_routed_with(
+            move |req| {
+                Some(ok_reflection_http(
+                    req,
+                    reflect_count.fetch_add(1, Ordering::SeqCst) + 1,
+                ))
+            },
+            move |_| response_clone.clone(),
+        )
+        .await;
+        let submitted = dispatcher
+            .submit(&world.admin, "optimization.step", world.request.clone())
+            .await
+            .unwrap();
+        let job = wait_job_step_done(&dispatcher, &world.admin, submitted.identity().id).await;
+        assert_eq!(
+            (
+                job.state,
+                job.pending_terminal_state,
+                job.step.as_str(),
+                job.error_code.as_deref()
+            ),
+            (
+                ManagementJobState::Draining,
+                Some(ManagementPendingTerminalState::Blocked),
+                "optimization_completed",
+                Some("model_usage_unknown"),
+            ),
+            "{label}: {job:?}"
+        );
+        assert_eq!(reflected.lock().unwrap().len(), 2, "{label}");
+        assert_eq!(ranked.lock().unwrap().len(), 1, "{label}");
+
+        let mut sql = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(&world.path),
+        )
+        .await
+        .unwrap();
+        let reflection_rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT state, actual_cost_micros FROM root_budget_calls WHERE stage='reflection'",
+        )
+        .fetch_all(&mut sql)
+        .await
+        .unwrap();
+        assert_eq!(reflection_rows.len(), 2, "{label}");
+        assert!(
+            reflection_rows
+                .iter()
+                .all(|(state, cost)| state == "finalized" && cost.is_some_and(|c| c > 0)),
+            "{label}: {reflection_rows:?}"
+        );
+
+        let ranking_rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT state, execution_closed, dispatch_id FROM root_budget_calls WHERE stage='ranking'",
+        )
+        .fetch_all(&mut sql)
+        .await
+        .unwrap();
+        assert_eq!(ranking_rows.len(), 1, "{label}");
+        assert_eq!(ranking_rows[0].0, "uncertain", "{label}");
+        assert_eq!(ranking_rows[0].1, 1, "{label}");
+        let rank_dispatch_id = ranking_rows[0].2.clone().expect("ranking dispatch_id");
+
+        let facts = load_stage_facts(&world.store).await;
+        let rank_observed: Vec<&StageFact> = facts
+            .iter()
+            .filter(|f| {
+                f.stage == OptimizationJournalStage::Rank
+                    && f.kind == StageFactKind::ResponseObserved
+            })
+            .collect();
+        assert_eq!(rank_observed.len(), 1, "{label}");
+        let mut observed_receipts: Vec<&str> = rank_observed[0]
+            .dependencies
+            .iter()
+            .filter(|d| d.kind == "model_receipt")
+            .map(|d| d.id.as_str())
+            .collect();
+        observed_receipts.sort_unstable();
+        let mut expected_receipts = vec![rank_dispatch_id.as_str(), "management-root"];
+        expected_receipts.sort_unstable();
+        assert_eq!(observed_receipts, expected_receipts, "{label}");
+
+        let terminal_uncertain: Vec<&StageFact> = facts
+            .iter()
+            .filter(|f| f.kind == StageFactKind::TerminalUncertain)
+            .collect();
+        let terminal_rejected: Vec<&StageFact> = facts
+            .iter()
+            .filter(|f| f.kind == StageFactKind::TerminalRejected)
+            .collect();
+        assert_eq!(terminal_uncertain.len(), 1, "{label}");
+        assert!(terminal_rejected.is_empty(), "{label}");
+        assert_eq!(
+            terminal_uncertain[0].payload,
+            json!({
+                "reason": "model_usage_unknown",
+                "class": {"class": "model_usage_unknown"},
+            }),
+            "{label}"
+        );
+        for dep_id in &expected_receipts {
+            assert!(
+                terminal_uncertain[0]
+                    .dependencies
+                    .iter()
+                    .any(|d| d.kind == "artifact" && d.id == *dep_id),
+                "{label}: missing terminal dependency {dep_id} in {:?}",
+                terminal_uncertain[0].dependencies
+            );
+        }
+
+        assert_no_table_or_file_contains(&world.path, canary).await;
+    }
+}
+
+#[tokio::test]
+async fn routed_ranking_service_retired_records_response_observed_and_terminal_rejected() {
+    let (arrived, in_flight) = channel::<()>();
+    let (release, released) = channel::<()>();
+    let reflect_count = AtomicUsize::new(0);
+    let (world, dispatcher, reflected, ranked) = setup_routed_with(
+        move |req| {
+            let n = reflect_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                arrived.send(()).unwrap();
+                released.recv().unwrap();
+            }
+            Some(ok_reflection_http(req, n))
+        },
+        |_| panic!("retired ranking service must not receive a request"),
+    )
+    .await;
+    let submitted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || in_flight.recv().unwrap())
+        .await
+        .unwrap();
+    let mut session = world.store.session().await.unwrap();
+    session
+        .retire_service_registration(
+            &world.admin,
+            "ranked-ranking",
+            "retire-ranking",
+            &hash(b"retire-ranking"),
+            10,
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    release.send(()).unwrap();
+
+    let job = wait_job(&dispatcher, &world.admin, submitted.identity().id).await;
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("routing_service_retired"))
+    );
+    assert_eq!(reflected.lock().unwrap().len(), 2);
+    assert!(ranked.lock().unwrap().is_empty());
+
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&world.path),
+    )
+    .await
+    .unwrap();
+    let ranking_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls WHERE stage='ranking'")
+            .fetch_one(&mut sql)
+            .await
+            .unwrap();
+    assert_eq!(ranking_rows, 0);
+
+    let facts = load_stage_facts(&world.store).await;
+    let rank_observed: Vec<&StageFact> = facts
+        .iter()
+        .filter(|f| {
+            f.stage == OptimizationJournalStage::Rank && f.kind == StageFactKind::ResponseObserved
+        })
+        .collect();
+    assert_eq!(rank_observed.len(), 1);
+    let terminal_rejected: Vec<&StageFact> = facts
+        .iter()
+        .filter(|f| f.kind == StageFactKind::TerminalRejected)
+        .collect();
+    assert_eq!(terminal_rejected.len(), 1);
+    assert!(
+        facts
+            .iter()
+            .all(|f| f.kind != StageFactKind::TerminalUncertain)
+    );
+    assert_eq!(
+        terminal_rejected[0].payload,
+        json!({
+            "reason": "routing_service_retired",
+            "class": {"class": "routing_service_retired"},
+        })
+    );
+}
+
+#[tokio::test]
+async fn routed_ranking_budget_exhausted_records_rejected_facts() {
+    let reflect_count = AtomicUsize::new(0);
+    let (world, dispatcher, reflected, ranked) = setup_routed_with(
+        move |req| {
+            let n = reflect_count.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(ok_reflection_http(req, n))
+        },
+        |_| panic!("budget-exhausted ranking must not receive a request"),
+    )
+    .await;
+    // Each reflection settles at 15 micros (ceil((3*1_500_000 + 5*2_000_000)/1e6)).
+    // Tightening the root total to ROUTED_CAP + 15 lets both reflections reserve
+    // and finalize (remaining = ROUTED_CAP - 15), then refuses ranking before dispatch.
+    let amend = evo_storage::budget::parse_root_budget_amend(&json!({
+        "request_key": "tighten-for-ranking-refusal",
+        "billing_scope": "management-scope",
+        "reason": "fit two reflections only",
+        "new_total_limit_micros": ROUTED_CAP + 15,
+    }))
+    .unwrap();
+    let mut session = world.store.session().await.unwrap();
+    session
+        .amend_root_budget(&world.admin, &amend, 10)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    let submitted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    let job = wait_job(&dispatcher, &world.admin, submitted.identity().id).await;
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (
+            ManagementJobState::Blocked,
+            Some("model_rejected_budget_unavailable")
+        )
+    );
+    assert_eq!(reflected.lock().unwrap().len(), 2);
+    assert!(ranked.lock().unwrap().is_empty());
+
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&world.path),
+    )
+    .await
+    .unwrap();
+    let ranking_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls WHERE stage='ranking'")
+            .fetch_one(&mut sql)
+            .await
+            .unwrap();
+    assert_eq!(ranking_rows, 0);
+
+    let facts = load_stage_facts(&world.store).await;
+    let rank_observed: Vec<&StageFact> = facts
+        .iter()
+        .filter(|f| {
+            f.stage == OptimizationJournalStage::Rank && f.kind == StageFactKind::ResponseObserved
+        })
+        .collect();
+    assert_eq!(rank_observed.len(), 1);
+    let terminal_rejected: Vec<&StageFact> = facts
+        .iter()
+        .filter(|f| f.kind == StageFactKind::TerminalRejected)
+        .collect();
+    assert_eq!(terminal_rejected.len(), 1);
+    assert!(
+        facts
+            .iter()
+            .all(|f| f.kind != StageFactKind::TerminalUncertain)
+    );
+    assert_eq!(
+        terminal_rejected[0].payload,
+        json!({
+            "reason": "model_rejected_budget_unavailable",
+            "class": {"class": "model_rejected", "kind": "budget_unavailable"},
+        })
+    );
 }
