@@ -21,6 +21,20 @@ ACTIONS = {
     "actions/upload-artifact": "ea165f8d65b6e75b540449e92b4886f43607fa02",
 }
 BUILD_WORKFLOWS = ("ci.yml", "dependency-audit.yml", "offline-build-kit.yml")
+MANUAL_WORKFLOWS = ("phase1-fixture-manual.yml",)
+MANUAL_WORKFLOW_JOBS = {"phase1-fixture-manual.yml": "phase1_fixture"}
+MANUAL_WORKFLOW_STEP_ORDER = {
+    "phase1-fixture-manual.yml": (
+        "ae09abdfada3497bfd363242c6fe0a98b00ad801aed227a82c068cb85c189b2f",
+        "483f544e1f470761204097a0457ca004c309516d2cb87fa72dd50616c19cd8bd",
+        "05b5016d0dbda5cd85c06c4fd8d37d25d42c61e127abcd6c2c6900c1b317b8e2",
+        "c8a4ec17087dcb4588d39a0b583af55b84978a346c2ebe2ceedf60e91ef927af",
+        "ec4df22d439ddaa8b5ec35ee753434bd5baa5a8a10df33865f8d507c93c63026",
+        "658444212d9554775d760276b147e466a51c3d4d5e038d2db27bebd6d66cca22",
+        "848eff1e055dddcf8a7a0967c560d42a179a4eaeb98e8ef3271f30160c7bb699",
+        "364f9036cc471687ca3d3f618f02d737b1f3a51e7bc71db06e7717964e6ffb36",
+    ),
+}
 LOCK_GATE = "\n".join((
     "test -f Cargo.lock", "test ! -L Cargo.lock",
     "git cat-file -e HEAD:Cargo.lock", "git diff --exit-code HEAD -- Cargo.lock",
@@ -282,6 +296,7 @@ REVIEWED_STEPS = {
         'ec4df22d439ddaa8b5ec35ee753434bd5baa5a8a10df33865f8d507c93c63026',
         'f5a004bcd710de40a1805e0cff5e7a0b29037f5cb27c4fc8fef44bf95d912e5c',
     )),
+    'phase1-fixture-manual.yml': frozenset(MANUAL_WORKFLOW_STEP_ORDER['phase1-fixture-manual.yml']),
 }
 
 
@@ -329,29 +344,43 @@ REQUIRED_DEPENDENCY_STAGES = {
 
 # Only the previously unparsed workflow/job prefix is fixed. Existing step
 # parsing and pinned/quoted Cargo admission remain unchanged.
-WORKFLOW_HEADERS = {'ci.yml': 'ba3bfa9cb3c2c13d9507e5b1e9d2170d64ad96e0c88fe21e16b3690a0e95e545', 'dependency-audit.yml': '646d8b5a12934b26744edfc07cc840b942abde35d38042f5217d74e110e39fc7', 'offline-build-kit.yml': '8075cbbf94ad69d3af378c0630bec4e83c0bece8b3564043ec4e6445530e2b5a'}
+WORKFLOW_HEADERS = {'ci.yml': 'ba3bfa9cb3c2c13d9507e5b1e9d2170d64ad96e0c88fe21e16b3690a0e95e545', 'dependency-audit.yml': '646d8b5a12934b26744edfc07cc840b942abde35d38042f5217d74e110e39fc7', 'offline-build-kit.yml': '8075cbbf94ad69d3af378c0630bec4e83c0bece8b3564043ec4e6445530e2b5a', 'phase1-fixture-manual.yml': 'e96f68c98dd93732fed0bbff2b67d49ba8838b0b78f64f281b0c134476101bdd'}
 
 def _workflow_errors(name: str, text: str) -> list[str]:
     if name == "non-rust-delivery.yml":
         from non_rust_delivery import workflow_errors
         return workflow_errors(text)
     errors = []
-    if name not in BUILD_WORKFLOWS:
+    is_build = name in BUILD_WORKFLOWS
+    is_manual = name in MANUAL_WORKFLOWS
+    if not is_build and not is_manual:
         errors.append(f"{name}: unknown workflow requires a reviewed contract")
-    if name in BUILD_WORKFLOWS:
+    if is_build or is_manual:
         prefix, marker, _ = text.partition("    steps:\n")
         if not marker or hashlib.sha256((prefix + marker).encode()).hexdigest() != WORKFLOW_HEADERS[name]:
             errors.append(f"{name}: unsupported workflow/job header differs from the finite prefix")
+    if is_manual:
+        prefix, _, _ = text.partition("    steps:\n")
+        if "workflow_dispatch:" not in prefix or re.search(r"(?m)^\s*(?:push|pull_request)\s*:", prefix):
+            errors.append(f"{name}: manual workflow must trigger only via workflow_dispatch")
+        if "  contents: read\n" not in prefix or re.search(r"(?m)^\s*contents\s*:\s*write\b", prefix):
+            errors.append(f"{name}: manual workflow must keep read-only contents permission")
     overrides = [l for l in text.splitlines() if re.match(r"\s*['\"]?RUSTUP_TOOLCHAIN['\"]?\s*:", l)]
-    if name in BUILD_WORKFLOWS and overrides != [f"      RUSTUP_TOOLCHAIN: '{TOOLCHAIN}'"]:
+    if (is_build or is_manual) and overrides != [f"      RUSTUP_TOOLCHAIN: '{TOOLCHAIN}'"]:
         errors.append(f"{name}: unsupported duplicate/step toolchain override")
-    if name in BUILD_WORKFLOWS and any(re.match(r"    (?:if|continue-on-error|defaults)\s*:", l) for l in text.splitlines()):
+    if (is_build or is_manual) and any(re.match(r"    (?:if|continue-on-error|defaults)\s*:", l) for l in text.splitlines()):
         errors.append(f"{name}: unsupported job execution condition/default")
     try:
         jobs, steps = _parse_workflow(text)
     except ValueError as error:
         return errors + [f"{name}: {error}"]
-    if name in BUILD_WORKFLOWS:
+    if is_manual:
+        if jobs != [MANUAL_WORKFLOW_JOBS[name]]:
+            errors.append(f"{name}: unsupported job structure")
+        digests = [_step_digest(step) for step in steps]
+        if digests != list(MANUAL_WORKFLOW_STEP_ORDER[name]):
+            errors.append(f"{name}: manual workflow steps differ from reviewed contract")
+    if is_build:
         if jobs != [dict(zip(BUILD_WORKFLOWS, ("verify", "audit", "kit")))[name]]:
             errors.append(f"{name}: unsupported job structure")
         checkout: dict[str, object] = {"uses": "actions/checkout@" + ACTIONS["actions/checkout"]}
@@ -446,6 +475,8 @@ def inspect_tree(root: Path, *, runtime: bool = False, kit: Path | None = None) 
         paths = sorted(list(directory.glob("*.yml")) + list(directory.glob("*.yaml")))
         if not set(BUILD_WORKFLOWS).issubset({p.name for p in paths}):
             errors.append("required build workflow missing")
+        if not set(MANUAL_WORKFLOWS).issubset({p.name for p in paths}):
+            errors.append("required manual workflow missing")
         for path in paths:
             errors.extend(_workflow_errors(path.name, _read_regular(path).decode()))
     except (OSError, UnicodeError, ValueError) as error:
