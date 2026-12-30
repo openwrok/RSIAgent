@@ -53,13 +53,21 @@ async fn call_ack(
     }
 }
 
-async fn call_findings_view(dispatcher: &ManagementDispatcher, body: Value) -> Value {
+async fn call_findings_view_in(
+    dispatcher: &ManagementDispatcher,
+    namespace: &str,
+    body: Value,
+) -> Value {
     let raw = serde_json::to_vec(&body).unwrap();
-    let vctx = ViewContext::new(NS).unwrap();
+    let vctx = ViewContext::new(namespace).unwrap();
     dispatcher
         .execute_view(&vctx, "view.findings.list", &body, raw.len())
         .await
         .unwrap()
+}
+
+async fn call_findings_view(dispatcher: &ManagementDispatcher, body: Value) -> Value {
+    call_findings_view_in(dispatcher, NS, body).await
 }
 
 async fn persistent_snapshot(db_path: &Path) -> Vec<(String, i64, String)> {
@@ -256,6 +264,21 @@ async fn count_ack_objects(db_path: &Path) -> i64 {
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM objects WHERE kind='artifact' AND id >= 'fack-' AND id < 'fack.'",
     )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    n
+}
+
+async fn count_ack_objects_in(db_path: &Path, namespace: &str) -> i64 {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", db_path.display()))
+        .await
+        .unwrap();
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM objects WHERE namespace = ?1 AND kind='artifact' AND id >= 'fack-' AND id < 'fack.'",
+    )
+    .bind(namespace)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -884,6 +907,215 @@ async fn finding_acks_is_refused_when_every_record_is_still_a_candidate() {
         before_ver,
         "replay zero writes"
     );
+
+    store.close().await;
+}
+
+/// Cross-namespace reclaim at the instance-wide `finding_acks` limit
+/// (`plan2:AM-07`, `plan2:H3-04`): when the caller's namespace has zero stale
+/// records, stale acknowledgements in other namespaces are reclaimed while
+/// every still-live acknowledgement in those other namespaces is preserved.
+#[tokio::test]
+async fn finding_acks_reclaims_stale_records_in_other_namespaces_without_dropping_live_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ack_cross_ns_reclaim.sqlite3");
+    let limits = CapacityLimits {
+        finding_acks: 8,
+        ..CapacityLimits::default()
+    };
+    let store = Store::open_with_seams(&db_path, Clock::process(), limits)
+        .await
+        .unwrap();
+    let admin = ctx("admin-1", Role::Admin);
+    let other_admin = Context::new(OTHER_NS, "other-admin", Role::Admin).unwrap();
+    let now_s = store.now().unwrap();
+    seed_fresh_backup_job(&store, &admin, now_s).await;
+    seed_fresh_backup_job(&store, &other_admin, now_s).await;
+    seed_rolled_back_releases(&store, &admin, 3, "xns-main").await;
+    seed_rolled_back_releases(&store, &other_admin, 3, "xns-other").await;
+
+    let dispatcher =
+        ManagementDispatcher::new(store.clone(), vec![admin.clone(), other_admin.clone()]).unwrap();
+    let ns_keys: Vec<String> = call_findings_view_in(&dispatcher, NS, json!({"page_size": 50}))
+        .await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["finding_key"].as_str().unwrap().to_owned())
+        .collect();
+    let other_keys: Vec<String> =
+        call_findings_view_in(&dispatcher, OTHER_NS, json!({"page_size": 50})).await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["finding_key"].as_str().unwrap().to_owned())
+            .collect();
+    assert_eq!(ns_keys.len(), 3);
+    assert_eq!(other_keys.len(), 3);
+
+    // 2 live acks in NS + 3 live acks in OTHER_NS + 3 stale acks in OTHER_NS = 8 (at limit).
+    for (i, key) in ns_keys[..2].iter().enumerate() {
+        let r = call_ack(
+            &dispatcher,
+            &admin,
+            json!({"request_key": format!("rk-ns-{i}"), "finding_key": key}),
+        )
+        .await
+        .unwrap();
+        assert_ack_response_schema(&r, false);
+    }
+    for (i, key) in other_keys.iter().enumerate() {
+        let r = call_ack(
+            &dispatcher,
+            &other_admin,
+            json!({"request_key": format!("rk-other-{i}"), "finding_key": key}),
+        )
+        .await
+        .unwrap();
+        assert_ack_response_schema(&r, false);
+    }
+    bulk_insert_stale_acks(&db_path, OTHER_NS, 3, store.now_millis().unwrap() - 1_000).await;
+    assert_eq!(count_ack_objects_in(&db_path, NS).await, 2);
+    assert_eq!(count_ack_objects_in(&db_path, OTHER_NS).await, 6);
+    assert_eq!(count_ack_objects(&db_path).await, 8);
+
+    // Acking a 3rd live finding in NS must reclaim the 3 stale acks in OTHER_NS,
+    // keep all 3 live acks in OTHER_NS intact, and write the new ack in NS.
+    let added = call_ack(
+        &dispatcher,
+        &admin,
+        json!({"request_key": "rk-ns-2", "finding_key": ns_keys[2]}),
+    )
+    .await
+    .unwrap();
+    assert_ack_response_schema(&added, false);
+
+    assert_eq!(
+        count_ack_objects_in(&db_path, OTHER_NS).await,
+        3,
+        "other namespace must lose only its 3 stale acks and keep all 3 live acks"
+    );
+    assert_eq!(count_ack_objects_in(&db_path, NS).await, 3);
+    assert_eq!(count_ack_objects(&db_path).await, 6);
+
+    let other_after = call_findings_view_in(&dispatcher, OTHER_NS, json!({"page_size": 50})).await;
+    let other_items = other_after["items"].as_array().unwrap();
+    assert_eq!(other_items.len(), 3);
+    assert!(
+        other_items.iter().all(|it| it["acked"] == true),
+        "every live ack in OTHER_NS must remain acked=true: {other_after}"
+    );
+
+    let ns_after = call_findings_view_in(&dispatcher, NS, json!({"page_size": 50})).await;
+    let ns_items = ns_after["items"].as_array().unwrap();
+    assert_eq!(ns_items.len(), 3);
+    assert!(
+        ns_items.iter().all(|it| it["acked"] == true),
+        "every live finding in NS including newly acked one must be acked=true: {ns_after}"
+    );
+
+    store.close().await;
+}
+
+/// Cross-namespace full-live capacity refusal (`plan2:AM-07`, `plan2:H3-04`):
+/// when every ack across all namespaces is still a live candidate at the limit,
+/// a new acknowledgement returns 409 `finding_ack_capacity_exceeded` with zero
+/// changes in any namespace.
+#[tokio::test]
+async fn finding_acks_refuses_when_all_records_across_namespaces_are_still_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ack_cross_ns_full.sqlite3");
+    let limits = CapacityLimits {
+        finding_acks: 8,
+        ..CapacityLimits::default()
+    };
+    let store = Store::open_with_seams(&db_path, Clock::process(), limits)
+        .await
+        .unwrap();
+    let admin = ctx("admin-1", Role::Admin);
+    let other_admin = Context::new(OTHER_NS, "other-admin", Role::Admin).unwrap();
+    let now_s = store.now().unwrap();
+    seed_fresh_backup_job(&store, &admin, now_s).await;
+    seed_fresh_backup_job(&store, &other_admin, now_s).await;
+    seed_rolled_back_releases(&store, &admin, 5, "xfull-main").await;
+    seed_rolled_back_releases(&store, &other_admin, 4, "xfull-other").await;
+
+    let dispatcher =
+        ManagementDispatcher::new(store.clone(), vec![admin.clone(), other_admin.clone()]).unwrap();
+    let ns_keys: Vec<String> = call_findings_view_in(&dispatcher, NS, json!({"page_size": 50}))
+        .await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["finding_key"].as_str().unwrap().to_owned())
+        .collect();
+    let other_keys: Vec<String> =
+        call_findings_view_in(&dispatcher, OTHER_NS, json!({"page_size": 50})).await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["finding_key"].as_str().unwrap().to_owned())
+            .collect();
+    assert_eq!(ns_keys.len(), 5);
+    assert_eq!(other_keys.len(), 4);
+
+    // 4 live acks in NS + 4 live acks in OTHER_NS = 8 (every ack across both namespaces is live).
+    for (i, key) in ns_keys[..4].iter().enumerate() {
+        let r = call_ack(
+            &dispatcher,
+            &admin,
+            json!({"request_key": format!("rk-full-ns-{i}"), "finding_key": key}),
+        )
+        .await
+        .unwrap();
+        assert_ack_response_schema(&r, false);
+    }
+    for (i, key) in other_keys.iter().enumerate() {
+        let r = call_ack(
+            &dispatcher,
+            &other_admin,
+            json!({"request_key": format!("rk-full-other-{i}"), "finding_key": key}),
+        )
+        .await
+        .unwrap();
+        assert_ack_response_schema(&r, false);
+    }
+    assert_eq!(count_ack_objects_in(&db_path, NS).await, 4);
+    assert_eq!(count_ack_objects_in(&db_path, OTHER_NS).await, 4);
+    assert_eq!(count_ack_objects(&db_path).await, 8);
+
+    let before_ver = data_version(&db_path).await;
+    let before_snap = persistent_snapshot(&db_path).await;
+
+    let err = call_ack(
+        &dispatcher,
+        &admin,
+        json!({"request_key": "rk-full-ns-4", "finding_key": ns_keys[4]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CommandError::Refusal {
+                code: "finding_ack_capacity_exceeded",
+                details: None
+            }
+        ),
+        "expected finding_ack_capacity_exceeded, got {err:?}"
+    );
+    assert_eq!(
+        data_version(&db_path).await,
+        before_ver,
+        "zero writes across all namespaces on 409"
+    );
+    assert_eq!(
+        persistent_snapshot(&db_path).await,
+        before_snap,
+        "zero changes in any namespace on 409"
+    );
+    assert_eq!(count_ack_objects_in(&db_path, NS).await, 4);
+    assert_eq!(count_ack_objects_in(&db_path, OTHER_NS).await, 4);
 
     store.close().await;
 }
