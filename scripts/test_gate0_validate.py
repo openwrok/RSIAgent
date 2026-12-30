@@ -855,6 +855,16 @@ class Gate0ValidatorTests(unittest.TestCase):
                 "source_grade": "first_hand",
             },
         ]
+        _git(
+            self.repo,
+            ["tag", "-a", "eval-config-gate0-g0-prior-1-main", "-m", "prior main 1"],
+            timestamp="1700000100 +0000",
+        )
+        _git(
+            self.repo,
+            ["tag", "-a", "eval-config-gate0-g0-prior-2-main", "-m", "prior main 2"],
+            timestamp="1700000200 +0000",
+        )
         doc["attempt_index"] = 3
         doc["exploratory"] = True
         doc["deletion_due_days"] = 3
@@ -1261,6 +1271,164 @@ class Gate0ValidatorTests(unittest.TestCase):
         aligned["max_attempts_M"] = 3
         res = self._validate(aligned)
         self.assertTrue(res["valid"], res["errors"])
+
+    def test_r9_attempt_index_matches_prior_main_tags(self) -> None:
+        # 0 main tags: attempt_index=1 passes, attempt_index=2 fails solely R-9.
+        doc = copy.deepcopy(self.template)
+        doc["attempt_index"] = 1
+        res = self._validate(doc)
+        self.assertTrue(res["valid"], res["errors"])
+
+        bad = copy.deepcopy(self.template)
+        bad["attempt_index"] = 2
+        self._assert_single_class_hit("R-9", bad, check_cli=True)
+
+        # Unrelated tags (pilot, non-gate0 main) do not change the count.
+        _git(
+            self.repo,
+            ["tag", "-a", "eval-config-v2.1-main", "-m", "funnel main"],
+            timestamp="1700000050 +0000",
+        )
+        res = self._validate(doc)
+        self.assertTrue(res["valid"], res["errors"])
+
+        # 1 prior main tag (own main tag not yet created): attempt_index must be 2.
+        _git(
+            self.repo,
+            ["tag", "-a", "eval-config-gate0-g0-20270101-a-main", "-m", "attempt 1 main"],
+            timestamp="1700000100 +0000",
+        )
+        self._assert_single_class_hit("R-9", doc)
+
+        attempt2 = copy.deepcopy(self.template)
+        attempt2["attempt_index"] = 2
+        res = self._validate(attempt2)
+        self.assertTrue(res["valid"], res["errors"])
+
+        # Exploratory attempt_index=3 still rejected when only 1 prior main tag exists.
+        too_high = copy.deepcopy(self.template)
+        too_high["attempt_index"] = 3
+        too_high["exploratory"] = True
+        self._assert_single_class_hit("R-9", too_high)
+
+        # Once own main tag exists (t=200) and a later registration's main tag exists (t=300),
+        # re-validating own registration excludes both own main tag and later main tags.
+        own_reg = attempt2["registration_id"]
+        _git(
+            self.repo,
+            ["tag", "-a", f"eval-config-gate0-{own_reg}-main", "-m", "own attempt 2 main"],
+            timestamp="1700000200 +0000",
+        )
+        _git(
+            self.repo,
+            ["tag", "-a", "eval-config-gate0-g0-20270301-c-main", "-m", "later attempt 3 main"],
+            timestamp="1700000300 +0000",
+        )
+        res = self._validate(attempt2)
+        self.assertTrue(res["valid"], res["errors"])
+
+        # Wrong attempt_index when own main tag exists fails solely R-9.
+        wrong_after_own = copy.deepcopy(attempt2)
+        wrong_after_own["attempt_index"] = 1
+        self._assert_single_class_hit("R-9", wrong_after_own)
+
+        # Re-validating attempt 1 after attempt 1 and later main tags exist passes for attempt_index=1.
+        first_reg = copy.deepcopy(self.template)
+        first_reg["registration_id"] = "g0-20270101-a"
+        first_reg["attempt_index"] = 1
+        first_auth_obj = json.loads(
+            (
+                self.repo
+                / "eval"
+                / "gate0"
+                / own_reg
+                / f"budget-auth-gate0-{own_reg}.json"
+            ).read_text(encoding="utf-8")
+        )
+        first_auth_obj["registration_id"] = "g0-20270101-a"
+        first_auth_path = (
+            self.repo / "eval" / "gate0" / "g0-20270101-a" / "budget-auth-gate0-g0-20270101-a.json"
+        )
+        _write_json(first_auth_path, first_auth_obj)
+        first_reg["budget_authorization_sha256"] = hashlib.sha256(
+            first_auth_path.read_bytes()
+        ).hexdigest()
+        (self.repo / "eval" / "gate0" / "g0-20270101-a" / "canary-probes.json").write_bytes(
+            (self.repo / "eval" / "gate0" / own_reg / "canary-probes.json").read_bytes()
+        )
+        src_hc = self.repo / "eval" / "runner" / "host-config" / own_reg
+        dst_hc = self.repo / "eval" / "runner" / "host-config" / "g0-20270101-a"
+        dst_hc.mkdir(parents=True, exist_ok=True)
+        for hc_file in src_hc.iterdir():
+            (dst_hc / hc_file.name).write_bytes(hc_file.read_bytes())
+        _git(self.repo, ["add", "."], timestamp="1700000350 +0000")
+        _git(self.repo, ["commit", "-q", "-m", "add attempt 1 fixtures"], timestamp="1700000350 +0000")
+        res = self._validate(first_reg)
+        self.assertTrue(res["valid"], res["errors"])
+
+        # Lightweight main tag (lacking taggerdate) fails closed (R-9) -- never falls back to commit timestamp.
+        # Note: commit timestamp is later than own_ts (1700000350 > 1700000200), so falling back to
+        # creatordate would falsely classify it as a later tag and let attempt2 pass!
+        _git(
+            self.repo,
+            ["tag", "eval-config-gate0-g0-20270201-lw-main"],
+            timestamp="1700000050 +0000",
+        )
+        lw_res = self._assert_single_class_hit("R-9", attempt2)
+        self.assertTrue(
+            any("taggerdate" in err["message"] for err in lw_res["errors"]),
+            lw_res["errors"],
+        )
+        _git(self.repo, ["tag", "-d", "eval-config-gate0-g0-20270201-lw-main"])
+
+        # Lightweight main tag also fails closed when own main tag does not yet exist!
+        no_own_reg = copy.deepcopy(self.template)
+        no_own_reg["registration_id"] = "g0-20270401-new"
+        no_own_reg["attempt_index"] = 5
+        no_own_reg["exploratory"] = True
+        _git(
+            self.repo,
+            ["tag", "eval-config-gate0-g0-20270201-lw2-main"],
+            timestamp="1700000050 +0000",
+        )
+        lw2_res = self._validate(no_own_reg)
+        self.assertFalse(lw2_res["valid"])
+        self.assertTrue(
+            any(err["class"] == "R-9" and "taggerdate" in err["message"] for err in lw2_res["errors"]),
+            lw2_res["errors"],
+        )
+        _git(self.repo, ["tag", "-d", "eval-config-gate0-g0-20270201-lw2-main"])
+
+        # Same-second timestamp tie between own main tag and another main tag fails closed (R-9).
+        _git(
+            self.repo,
+            ["tag", "-a", "eval-config-gate0-g0-20270201-tie-main", "-m", "tie main"],
+            timestamp="1700000200 +0000",
+        )
+        self._assert_single_class_hit("R-9", attempt2)
+        _git(self.repo, ["tag", "-d", "eval-config-gate0-g0-20270201-tie-main"])
+
+        # Malformed main tag registration_id fails closed (R-9) even when later than own tag.
+        _git(
+            self.repo,
+            ["tag", "-a", "eval-config-gate0--bad-main", "-m", "bad reg id"],
+            timestamp="1700000900 +0000",
+        )
+        bad_reg_res = self._assert_single_class_hit("R-9", attempt2)
+        self.assertTrue(
+            any("invalid registration_id" in err["message"] for err in bad_reg_res["errors"]),
+            bad_reg_res["errors"],
+        )
+        _git(self.repo, ["tag", "-d", "eval-config-gate0--bad-main"])
+
+        # Fail-closed when git for-each-ref for main tags cannot be inspected.
+        orig_list_main = getattr(gv._GitCommitReader, "list_main_tags", None)
+        if orig_list_main is not None:
+            try:
+                gv._GitCommitReader.list_main_tags = lambda self: None  # type: ignore[method-assign]
+                self._assert_single_class_hit("R-9", attempt2)
+            finally:
+                gv._GitCommitReader.list_main_tags = orig_list_main  # type: ignore[method-assign]
 
     def test_r10_cost_metric_edge_cases(self) -> None:
         # Unknown kind
