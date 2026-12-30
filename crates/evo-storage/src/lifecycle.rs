@@ -18,7 +18,9 @@ use tokio::sync::OwnedRwLockWriteGuard;
 
 pub const REVOKE_TOMBSTONE_SCHEMA: &str = "rsia.revoke_tombstone.v1";
 pub const MAX_CLEANUP_EDGE_PAGE: usize = 1_000;
-pub const BACKUP_SCHEMA: &str = "rsia.backup.v2";
+pub const BACKUP_SCHEMA: &str = "rsia.backup.v3";
+pub const BACKUP_SCHEMA_V2: &str = "rsia.backup.v2";
+pub const V2_BACKUP_MIGRATIONS: [i64; 7] = [1, 2, 4, 5, 6, 7, 8];
 
 /// A single validated component beneath this Store's fixed backup root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -703,8 +705,29 @@ async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all().await.map_err(internal)
 }
 
+/// Whether a backup manifest carries a supported schema version paired with
+/// an allowed migration ledger (`plan2:A1-03`):
+/// - `rsia.backup.v3` requires migration `0009` and every entry successful;
+/// - `rsia.backup.v2` is accepted only when the ledger is strictly `0001..0008`
+///   and every entry is successful.
+pub fn valid_backup_manifest_schema(manifest: &BackupManifest) -> bool {
+    if !manifest.migrations.iter().all(|entry| entry.success) {
+        return false;
+    }
+    let versions: Vec<i64> = manifest
+        .migrations
+        .iter()
+        .map(|entry| entry.version)
+        .collect();
+    match manifest.schema_version.as_str() {
+        BACKUP_SCHEMA => versions.contains(&9),
+        BACKUP_SCHEMA_V2 => versions == V2_BACKUP_MIGRATIONS,
+        _ => false,
+    }
+}
+
 async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
-    if manifest.schema_version != BACKUP_SCHEMA
+    if !valid_backup_manifest_schema(manifest)
         || !manifest.complete
         || manifest.database.path != "rsia.sqlite3"
     {
@@ -1087,14 +1110,13 @@ impl LifecycleStore {
         session
             .put(ctx, "tombstone", &source.id, ctx.actor(), &tombstone)
             .await?;
-        let job_hash = fingerprint(&(
+        let job_id = revoke_cleanup_job_id(
             ctx.namespace(),
             &source.kind,
             &source.id,
             watermark_seq,
             &watermark_digest,
-        ))?;
-        let job_id = format!("revoke-{}", &job_hash[..32]);
+        )?;
         sqlx::query(
             "INSERT INTO revoke_cleanup_jobs(
                namespace,job_id,source_kind,source_id,watermark_seq,watermark_digest,
@@ -5270,11 +5292,76 @@ fn is_protected_schema(schema: &str) -> bool {
         || PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema)
 }
 
+/// Deterministic cleanup job identifier shared by `begin_revoke_in_session`,
+/// `scripts/restore_backup.py::replay_delta`, and `startup_gate::compare_facts`.
+pub fn revoke_cleanup_job_id(
+    namespace: &str,
+    source_kind: &str,
+    source_id: &str,
+    watermark_seq: u64,
+    watermark_digest: &str,
+) -> Result<String> {
+    let job_hash = fingerprint(&(
+        namespace,
+        source_kind,
+        source_id,
+        watermark_seq,
+        watermark_digest,
+    ))?;
+    Ok(format!("revoke-{}", &job_hash[..32]))
+}
+
 /// The exact table selector `restore_backup.py::protected_facts` uses. SQLite
 /// `LIKE` treats `_` as a single-character wildcard; the same quirk is kept so
 /// both implementations select the same tables.
 pub const ROOT_BUDGET_TABLE_QUERY: &str =
     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'root_budget%'";
+
+/// Immutable identity and digest columns of the 0009 read-only projection
+/// tables (`view_candidate_index`, `view_report_index`) compared before scrub;
+/// mutable `state` is verified post-scrub (`plan2:AM-47`, `plan2:A1-03`).
+pub const PROJECTION_IMMUTABLE_TABLES: [(&str, &[&str]); 2] = [
+    (
+        "view_candidate_index",
+        &[
+            "namespace",
+            "seq",
+            "candidate_id",
+            "parent_digest",
+            "bundle_digest",
+            "edit_manifest_digest",
+            "report_id",
+            "report_digest",
+            "profile_id",
+            "proposer_actor",
+            "created_at_ms",
+        ],
+    ),
+    (
+        "view_report_index",
+        &[
+            "namespace",
+            "seq",
+            "report_id",
+            "report_digest",
+            "record_kind",
+            "report_kind",
+            "verdict",
+            "grader_isolation",
+            "applicable_config_json",
+            "model_unverified",
+            "created_at_ms",
+        ],
+    ),
+];
+
+/// The three 0010 routing and service registration tables included in
+/// [`ControlPlaneFacts`] (`plan2:A1-03`).
+pub const ROUTING_TABLES: [&str; 3] = [
+    "model_routing_policies",
+    "model_routing_bindings",
+    "model_service_registrations",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatermarkFact {
@@ -5283,7 +5370,7 @@ pub struct WatermarkFact {
 }
 
 /// One database's recovery-relevant facts, read through a read-only connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct ControlPlaneFacts {
     /// Every namespace present in `revoke_watermark`, `objects`, or `audit`
     /// (`restore_backup.py::database_namespaces`; plan2:D-119).
@@ -5305,6 +5392,29 @@ pub struct ControlPlaneFacts {
     /// comma-joined SQLite `quote()` of its columns, so value types are part of
     /// the fact (integer 1 and text '1' differ).
     pub root_budget_tables: BTreeMap<String, Vec<String>>,
+    /// Immutable columns of the 0009 projection tables (`view_candidate_index`,
+    /// `view_report_index`), sorted canonical rows (`quote()`-joined).
+    pub projection_tables: BTreeMap<String, Vec<String>>,
+    /// All columns of the three 0010 routing/service tables, sorted canonical
+    /// rows (`quote()`-joined).
+    pub routing_tables: BTreeMap<String, Vec<String>>,
+    /// `(namespace, source_id)` of tombstones stored under `owner = 'restore'`.
+    /// Read in the same transaction as the facts above so the startup gate can
+    /// bind exempted `source.revoke` jobs without TOCTOU; deliberately excluded
+    /// from [`PartialEq`] because tombstone owner differs on replayed rows.
+    pub restore_owned_tombstones: BTreeSet<(String, String)>,
+}
+
+impl PartialEq for ControlPlaneFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.namespaces == other.namespaces
+            && self.watermarks == other.watermarks
+            && self.tombstones == other.tombstones
+            && self.protected_objects == other.protected_objects
+            && self.root_budget_tables == other.root_budget_tables
+            && self.projection_tables == other.projection_tables
+            && self.routing_tables == other.routing_tables
+    }
 }
 
 /// Read the recovery facts of `path` without `Store::open`.
@@ -5446,9 +5556,10 @@ async fn read_facts_from(
     let namespaces: BTreeSet<String> = namespace_rows.into_iter().collect();
 
     let mut tombstones = BTreeMap::new();
+    let mut restore_owned_tombstones = BTreeSet::new();
     let mut protected_objects = BTreeMap::new();
     let rows = sqlx::query(
-        "SELECT namespace,kind,id,body,
+        "SELECT namespace,kind,id,owner,body,
          CASE WHEN objects.kind='artifact' AND json_valid(objects.body)
          THEN EXISTS (
              SELECT 1 FROM json_each(objects.body) AS member
@@ -5466,6 +5577,7 @@ async fn read_facts_from(
             .map_err(unreadable("object namespace"))?;
         let kind: String = row.try_get("kind").map_err(unreadable("object kind"))?;
         let id: String = row.try_get("id").map_err(unreadable("object id"))?;
+        let owner: String = row.try_get("owner").map_err(unreadable("object owner"))?;
         let body: String = row.try_get("body").map_err(unreadable("object body"))?;
         let current_host_surface: i64 = row
             .try_get("current_host_surface")
@@ -5506,6 +5618,9 @@ async fn read_facts_from(
             }
         }
         if kind == "tombstone" {
+            if owner == "restore" {
+                restore_owned_tombstones.insert((namespace.clone(), id.clone()));
+            }
             tombstones.insert((namespace.clone(), id.clone()), value.clone());
         }
         if PROTECTED_OBJECT_KINDS.contains(&kind.as_str())
@@ -5551,6 +5666,73 @@ async fn read_facts_from(
         rows.sort();
         root_budget_tables.insert(table, rows);
     }
+
+    let mut projection_tables = BTreeMap::new();
+    for (table, columns) in PROJECTION_IMMUTABLE_TABLES {
+        let existing: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(unreadable("projection table columns unreadable"))?;
+        if existing.is_empty()
+            || columns
+                .iter()
+                .any(|column| !existing.iter().any(|name| name == column))
+        {
+            return Err(Error::Invalid(format!(
+                "projection table {table} is missing expected immutable columns"
+            )));
+        }
+        let quoted = columns
+            .iter()
+            .map(|column| format!("quote({})", quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join("||','||");
+        // Audited: table and column names come from compiled constants and are
+        // quoted as SQL identifiers.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {quoted} FROM {}",
+            quote_identifier(table)
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unreadable("projection table rows unreadable"))?;
+        rows.sort();
+        projection_tables.insert(table.to_owned(), rows);
+    }
+
+    let mut routing_tables = BTreeMap::new();
+    for table in ROUTING_TABLES {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(unreadable("model routing table columns unreadable"))?;
+        if columns.is_empty() {
+            return Err(Error::Invalid(format!(
+                "model routing table {table} has no columns"
+            )));
+        }
+        let quoted = columns
+            .iter()
+            .map(|column| format!("quote({})", quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join("||','||");
+        // Audited: table name comes from a compiled constant and column names
+        // come from pragma_table_info, each quoted as an SQL identifier.
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {quoted} FROM {}",
+            quote_identifier(table)
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unreadable("model routing table rows unreadable"))?;
+        rows.sort();
+        routing_tables.insert(table.to_owned(), rows);
+    }
+
     tx.rollback()
         .await
         .map_err(unreadable("cannot end read transaction"))?;
@@ -5560,6 +5742,9 @@ async fn read_facts_from(
         tombstones,
         protected_objects,
         root_budget_tables,
+        projection_tables,
+        routing_tables,
+        restore_owned_tombstones,
     })
 }
 

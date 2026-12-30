@@ -253,7 +253,7 @@ async fn admin_backup_create_writes_one_complete_real_snapshot() {
             .len(),
         7
     );
-    assert_eq!(saved.schema_version, "rsia.backup.v2");
+    assert_eq!(saved.schema_version, "rsia.backup.v3");
     assert!(saved.complete && !saved.blobs.is_empty());
     let database_bytes = std::fs::read(path.join("rsia.sqlite3")).unwrap();
     assert_eq!(
@@ -443,7 +443,49 @@ async fn restored_snapshot_running_backup_job_never_reexecutes() {
     let delta = fixture.root.join("delta.json");
     std::fs::write(&delta, serde_json::to_vec(&json!({"schema_version":"rsia.revoke_delta.v1","base_manifest_sha256":hash(&raw),"namespaces":saved.watermarks.iter().map(|mark| json!({"namespace":mark.namespace,"base_seq":mark.seq,"base_digest":mark.digest,"events":[],"latest_seq":mark.seq,"latest_digest":mark.digest})).collect::<Vec<_>>()})).unwrap()).unwrap();
     let destination = fixture.root.join("restored");
-    let latest_refused = fixture.root.join("refused-latest-anchor");
+    // plan2:D-119 #4: the single backup.create job that produced this backup
+    // (Running/Preparing in the snapshot -> Succeeded/Verified with matching
+    // manifest_sha256 in the live anchor) is exempted by both restore_backup.py
+    // and StartupGate.
+    let output = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/restore_backup.py"
+        ))
+        .args([
+            "--backup",
+            backup.to_str().unwrap(),
+            "--dest",
+            destination.to_str().unwrap(),
+            "--revoke-delta",
+            delta.to_str().unwrap(),
+            "--trusted-revocations-db",
+            fixture.root.join("rsia.sqlite3").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let decision = evo_engine::startup_gate::StartupGate::new(
+        &destination.join("rsia.sqlite3"),
+        Some(&fixture.root.join("rsia.sqlite3")),
+    )
+    .evaluate()
+    .await
+    .unwrap();
+    assert_eq!(
+        decision.posture(),
+        evo_engine::startup_gate::RecoveryPosture::RestoredVerified
+    );
+    // Any second management job created after the backup still isolates a restore
+    // of the earlier backup against the advanced live anchor.
+    let second = fixture.create("restored-second", "second").await;
+    let second_done = fixture.terminal(second.identity().id).await;
+    assert_eq!(second_done.identity().state, ManagementJobState::Succeeded);
+    let latest_refused = fixture.root.join("refused-after-second-job");
     let refusal = std::process::Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -467,53 +509,20 @@ async fn restored_snapshot_running_backup_job_never_reexecutes() {
         String::from_utf8_lossy(&refusal.stderr)
             .contains("consumed query/alpha/dispatch/accounting facts changed")
     );
-    // The independent anchor below is a bounded software fixture of the real
-    // Running image. It is not represented as the newer live control plane.
-    let anchor = fixture.root.join("independent-running-anchor.sqlite3");
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&anchor)
-            .unwrap()
-            .write_all(&std::fs::read(backup.join("rsia.sqlite3")).unwrap())
-            .unwrap();
-    }
-    let output = std::process::Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../scripts/restore_backup.py"
-        ))
-        .args([
-            "--backup",
-            backup.to_str().unwrap(),
-            "--dest",
-            destination.to_str().unwrap(),
-            "--revoke-delta",
-            delta.to_str().unwrap(),
-            "--trusted-revocations-db",
-            anchor.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let decision = evo_engine::startup_gate::StartupGate::new(
+    // And the startup gate likewise quarantines the earlier restored directory
+    // once the live anchor records the second backup job.
+    let gate_err = evo_engine::startup_gate::StartupGate::new(
         &destination.join("rsia.sqlite3"),
-        Some(&anchor),
+        Some(&fixture.root.join("rsia.sqlite3")),
     )
     .evaluate()
     .await
-    .unwrap();
-    assert_eq!(
-        decision.posture(),
-        evo_engine::startup_gate::RecoveryPosture::RestoredVerified
+    .unwrap_err();
+    assert!(
+        gate_err
+            .to_string()
+            .contains("consumed accounting facts differ"),
+        "{gate_err}"
     );
     let restored = Store::open(&destination.join("rsia.sqlite3"))
         .await

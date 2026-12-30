@@ -1151,7 +1151,7 @@ async fn backup_manifest_and_restore_reject_incomplete_old_or_overwrite_cases() 
         serde_json::from_slice(&std::fs::read(backup.join("backup-manifest.json")).unwrap())
             .unwrap();
     assert!(manifest.complete);
-    assert_eq!(manifest.schema_version, "rsia.backup.v2");
+    assert_eq!(manifest.schema_version, "rsia.backup.v3");
     assert!(manifest.blobs.iter().any(|entry| entry.sha256 == blob));
     let delta = exact_delta(&backup);
     let restored = dir.path().join("restored");

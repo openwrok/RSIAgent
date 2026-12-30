@@ -6,9 +6,11 @@
 use evo_core::{Context, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{
-    ControlPlaneFacts, LifecycleStore, PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS,
-    PROTECTED_SCHEMA_VERSIONS, ROOT_BUDGET_TABLE_QUERY, TypedObjectRef, parse_strict_json,
-    read_control_plane_facts,
+    BACKUP_SCHEMA, BACKUP_SCHEMA_V2, BackupFileEntry, BackupManifest, BackupMigrationEntry,
+    ControlPlaneFacts, LifecycleStore, PROJECTION_IMMUTABLE_TABLES,
+    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS,
+    ROOT_BUDGET_TABLE_QUERY, ROUTING_TABLES, TypedObjectRef, V2_BACKUP_MIGRATIONS,
+    parse_strict_json, read_control_plane_facts, valid_backup_manifest_schema,
 };
 use serde_json::json;
 use sqlx::{ConnectOptions, Connection};
@@ -494,6 +496,21 @@ fn the_exported_selectors_are_the_restore_scripts() {
     // E16 budget refs preserve the original source snapshots through recovery.
     assert!(PROTECTED_SCHEMA_VERSIONS.contains(&"rsia.budget_call_e16_ref.v1"));
     assert!(ROOT_BUDGET_TABLE_QUERY.contains("LIKE 'root_budget%'"));
+    assert_eq!(BACKUP_SCHEMA, "rsia.backup.v3");
+    assert_eq!(BACKUP_SCHEMA_V2, "rsia.backup.v2");
+    assert_eq!(PROJECTION_IMMUTABLE_TABLES.len(), 2);
+    assert_eq!(PROJECTION_IMMUTABLE_TABLES[0].0, "view_candidate_index");
+    assert!(!PROJECTION_IMMUTABLE_TABLES[0].1.contains(&"state"));
+    assert_eq!(PROJECTION_IMMUTABLE_TABLES[1].0, "view_report_index");
+    assert!(!PROJECTION_IMMUTABLE_TABLES[1].1.contains(&"state"));
+    assert_eq!(
+        ROUTING_TABLES,
+        [
+            "model_routing_policies",
+            "model_routing_bindings",
+            "model_service_registrations",
+        ]
+    );
     let facts: Option<ControlPlaneFacts> = None;
     assert!(facts.is_none());
 }
@@ -2611,4 +2628,175 @@ async fn practice_v2_and_stage_v2_are_protected_and_cleanable() {
         }
     }
     session.commit().await.unwrap();
+}
+
+#[test]
+fn valid_backup_manifest_schema_enforces_v3_and_strict_v2_migration_pairing() {
+    let make = |schema: &str, versions: &[i64], all_ok: bool| BackupManifest {
+        schema_version: schema.into(),
+        complete: true,
+        database: BackupFileEntry {
+            path: "rsia.sqlite3".into(),
+            sha256: "a".repeat(64),
+            bytes: 1,
+        },
+        blobs: Vec::new(),
+        migrations: versions
+            .iter()
+            .enumerate()
+            .map(|(idx, &version)| BackupMigrationEntry {
+                version,
+                description: format!("m{version}"),
+                checksum_hex: "00".repeat(48),
+                success: all_ok || idx != 0,
+            })
+            .collect(),
+        watermarks: Vec::new(),
+        created_at: 1,
+    };
+    let mut with_nine = V2_BACKUP_MIGRATIONS.to_vec();
+    with_nine.push(9);
+    let mut with_ten = with_nine.clone();
+    with_ten.push(10);
+
+    // Allowed: v3 with phase-2 migrations; v2 with exact phase-1 set only.
+    assert!(valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA,
+        &with_ten,
+        true
+    )));
+    assert!(valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA,
+        &with_nine,
+        true
+    )));
+    assert!(valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA_V2,
+        &V2_BACKUP_MIGRATIONS,
+        true
+    )));
+
+    // Refused: v2 with phase-2 migration, v2 with shorter prefix, v3 without phase-2,
+    // unsuccessful entries, and unknown versions.
+    assert!(!valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA_V2,
+        &with_nine,
+        true
+    )));
+    assert!(!valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA_V2,
+        &with_ten,
+        true
+    )));
+    assert!(!valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA_V2,
+        &V2_BACKUP_MIGRATIONS[..6],
+        true
+    )));
+    assert!(!valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA,
+        &V2_BACKUP_MIGRATIONS,
+        true
+    )));
+    assert!(!valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA_V2,
+        &V2_BACKUP_MIGRATIONS,
+        false
+    )));
+    assert!(!valid_backup_manifest_schema(&make(
+        BACKUP_SCHEMA,
+        &with_ten,
+        false
+    )));
+    assert!(!valid_backup_manifest_schema(&make(
+        "rsia.backup.v1",
+        &V2_BACKUP_MIGRATIONS,
+        true
+    )));
+    assert!(!valid_backup_manifest_schema(&make(
+        "rsia.backup.v4",
+        &with_ten,
+        true
+    )));
+}
+
+#[tokio::test]
+async fn projection_immutable_columns_and_routing_tables_enter_control_plane_facts() {
+    let (_dir, store, path) = database().await;
+    bump_watermark(&store, "n").await;
+    store.close().await;
+    let d1 = "1".repeat(64);
+    let d2 = "2".repeat(64);
+    let d3 = "3".repeat(64);
+    let d4 = "4".repeat(64);
+    exec(
+        &path,
+        &format!(
+            "INSERT INTO view_candidate_index(namespace,seq,candidate_id,parent_digest,bundle_digest,edit_manifest_digest,report_id,report_digest,profile_id,proposer_actor,state,created_at_ms) \
+             VALUES('n',1,'cand-1','{d1}','{d2}','{d3}',NULL,NULL,'prof-1','agent','pending',1000);\n\
+             INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,state,created_at_ms) \
+             VALUES('n',1,'rep-1','{d4}','formal_evaluation_v2','formal','improved',NULL,'{{}}',0,'active',2000);\n\
+             INSERT INTO model_routing_policies(namespace,policy_digest,policy_json,created_by,created_at_ms) \
+             VALUES('n','{d1}','{{\"version\":1}}','admin',3000);\n\
+             INSERT INTO model_routing_bindings(namespace,binding_seq,policy_digest,bound_by,bound_at_ms,request_key,request_sha256) \
+             VALUES('n',1,'{d1}','admin',3001,'rk-1','{d2}');\n\
+             INSERT INTO model_service_registrations(namespace,service_id,revision,state,registration_json,registration_digest,registered_by,registered_at_ms,request_key,request_sha256) \
+             VALUES('n','svc-1',1,'active','{{\"id\":\"svc-1\"}}','{d3}','admin',3002,'rk-2','{d4}')"
+        ),
+    )
+    .await;
+    let base = read_control_plane_facts(&path).await.unwrap();
+    assert_eq!(base.projection_tables["view_candidate_index"].len(), 1);
+    assert_eq!(base.projection_tables["view_report_index"].len(), 1);
+    assert_eq!(base.routing_tables["model_routing_policies"].len(), 1);
+    assert_eq!(base.routing_tables["model_routing_bindings"].len(), 1);
+    assert_eq!(base.routing_tables["model_service_registrations"].len(), 1);
+
+    // Changing only mutable `state` on both projection tables keeps pre-scrub facts equal.
+    exec(
+        &path,
+        "UPDATE view_candidate_index SET state='revoked' WHERE candidate_id='cand-1';\n\
+         UPDATE view_report_index SET state='revoked' WHERE report_id='rep-1'",
+    )
+    .await;
+    let after_state_only = read_control_plane_facts(&path).await.unwrap();
+    assert_eq!(after_state_only, base);
+
+    // Changing an immutable projection column or any routing table row changes facts.
+    let d5 = "5".repeat(64);
+    for (label, sql_stmt) in [
+        (
+            "candidate bundle_digest",
+            format!(
+                "UPDATE view_candidate_index SET bundle_digest='{d5}' WHERE candidate_id='cand-1'"
+            ),
+        ),
+        (
+            "report report_digest",
+            format!("UPDATE view_report_index SET report_digest='{d5}' WHERE report_id='rep-1'"),
+        ),
+        (
+            "model_routing_policies",
+            "UPDATE model_routing_policies SET created_at_ms=3999 WHERE namespace='n'".into(),
+        ),
+        (
+            "model_routing_bindings",
+            "UPDATE model_routing_bindings SET bound_at_ms=3999 WHERE binding_seq=1".into(),
+        ),
+        (
+            "model_service_registrations",
+            "UPDATE model_service_registrations SET registered_at_ms=3999 WHERE service_id='svc-1'"
+                .into(),
+        ),
+    ] {
+        let copy_dir = tempfile::tempdir().unwrap();
+        let copy_path = copy_dir.path().join("rsia.sqlite3");
+        std::fs::copy(&path, &copy_path).unwrap();
+        exec(&copy_path, &sql_stmt).await;
+        let mutated = read_control_plane_facts(&copy_path).await.unwrap();
+        assert_ne!(
+            mutated, base,
+            "{label} mutation must change ControlPlaneFacts"
+        );
+    }
 }
