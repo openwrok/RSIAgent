@@ -4226,6 +4226,38 @@ enum ServeRuntimeResolution {
     Blocked(&'static str),
 }
 
+/// Live actor-availability policy re-checked at runtime construction and before
+/// every paid call under `rsia serve` so mid-job host/principal revocations or
+/// formal-host insertions take effect before the next paid dispatch
+/// (plan2:D-97, plan2:D-98, plan2:H2-09).
+#[derive(Debug, Clone)]
+pub(crate) struct ServeActorPolicy {
+    pub(crate) dev_bootstrap_enabled: bool,
+    pub(crate) proposer_actor: String,
+    pub(crate) executor_actor: String,
+    pub(crate) grader_actor: String,
+}
+
+pub(crate) async fn verify_serve_actor_policy_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    policy: &ServeActorPolicy,
+) -> Result<bool> {
+    let formal_host_count = session.count_formal_host_registrations_instance().await?;
+    if formal_host_count == 0 {
+        return Ok(policy.dev_bootstrap_enabled
+            && policy.proposer_actor == DEV_PROPOSER_ACTOR
+            && policy.executor_actor == DEV_EXECUTOR_ACTOR
+            && policy.grader_actor == DEV_GRADER_ACTOR);
+    }
+    if policy.executor_actor != FORMAL_EXECUTOR_ACTOR || policy.grader_actor != FORMAL_GRADER_ACTOR
+    {
+        return Ok(false);
+    }
+    let formal_worker_actors = registered_formal_worker_actors_in_session(session, ctx).await?;
+    Ok(formal_worker_actors.contains(&policy.proposer_actor))
+}
+
 async fn resolve_serve_optimization_runtime(
     ctx: &Context,
     store: &Store,
@@ -4241,12 +4273,6 @@ async fn resolve_serve_optimization_runtime(
         .routing_policy_with_services(ctx, policy_digest)
         .await?
         .ok_or(Error::Internal)?;
-    let formal_host_count = session.count_formal_host_registrations_instance().await?;
-    let formal_worker_actors = if formal_host_count > 0 {
-        registered_formal_worker_actors_in_session(&mut session, ctx).await?
-    } else {
-        BTreeSet::new()
-    };
     session.commit().await?;
 
     let StageRoute::Service {
@@ -4308,16 +4334,16 @@ async fn resolve_serve_optimization_runtime(
 
     // Built-in evaluator/executor/proposer identities are internal to `serve`
     // and never depend on HTTP tokens such as `RSIA_EVALUATOR_TOKEN` (plan2:H2-09).
-    let actors_available = if formal_host_count == 0 {
-        config.dev_bootstrap_enabled
-            && proposer_actor == DEV_PROPOSER_ACTOR
-            && executor_actor == DEV_EXECUTOR_ACTOR
-            && grader_actor == DEV_GRADER_ACTOR
-    } else {
-        executor_actor == FORMAL_EXECUTOR_ACTOR
-            && grader_actor == FORMAL_GRADER_ACTOR
-            && formal_worker_actors.contains(&proposer_actor)
+    let actor_policy = ServeActorPolicy {
+        dev_bootstrap_enabled: config.dev_bootstrap_enabled,
+        proposer_actor: proposer_actor.clone(),
+        executor_actor: executor_actor.clone(),
+        grader_actor: grader_actor.clone(),
     };
+    let mut actor_session = store.session().await?;
+    let actors_available =
+        verify_serve_actor_policy_in_session(&mut actor_session, ctx, &actor_policy).await?;
+    actor_session.commit().await?;
     if !actors_available {
         return Ok(ServeRuntimeResolution::Blocked(
             "optimization_backend_unconfigured",
@@ -4327,14 +4353,17 @@ async fn resolve_serve_optimization_runtime(
     let executor_ctx = Context::new(ctx.namespace(), &executor_actor, Role::Worker)?;
     let grader_ctx = Context::new(ctx.namespace(), &grader_actor, Role::Evaluator)?;
     let proposer_ctx = Context::new(ctx.namespace(), &proposer_actor, Role::Worker)?;
-    let runner = Arc::new(crate::development::RegisteredDevelopmentRunner::new(
-        store.clone(),
-        executor_ctx,
-        grader_ctx,
-        control_id,
-        config.lease_seconds,
-    )?);
-    let router = Arc::new(crate::stage_router::StageBrokerRouter::new(
+    let runner = Arc::new(
+        crate::development::RegisteredDevelopmentRunner::new(
+            store.clone(),
+            executor_ctx,
+            grader_ctx,
+            control_id,
+            config.lease_seconds,
+        )?
+        .with_serve_actor_policy(actor_policy.clone()),
+    );
+    let router = Arc::new(crate::stage_router::StageBrokerRouter::new_for_serve(
         store.clone(),
         ctx.namespace(),
         &routed.policy,
@@ -4344,6 +4373,7 @@ async fn resolve_serve_optimization_runtime(
             actor: proposer_actor,
             lease_seconds: config.lease_seconds,
         },
+        actor_policy,
     )?);
     let runtime = crate::optimization::ManagementOptimizationRuntime::routed(
         router,
@@ -6586,6 +6616,18 @@ async fn registered_formal_worker_actors_in_session(
                 continue;
             }
             let obs_id = format!("formal-principals-{}", host.id);
+            if !session
+                .revocation_sources_live(
+                    ctx,
+                    &[
+                        ("artifact".to_owned(), host_id.clone()),
+                        ("artifact".to_owned(), obs_id.clone()),
+                    ],
+                )
+                .await?
+            {
+                continue;
+            }
             let Some(obs_body) = session.get::<Value>(ctx, "artifact", &obs_id).await? else {
                 continue;
             };

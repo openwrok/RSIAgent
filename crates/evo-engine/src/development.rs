@@ -2817,6 +2817,7 @@ pub struct RegisteredDevelopmentRunner {
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
     uid_refused: fn() -> bool,
     management: Option<Arc<crate::dispatch::ManagementOptimizationClaim>>,
+    serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
 }
 
 impl RegisteredDevelopmentRunner {
@@ -2882,7 +2883,16 @@ impl RegisteredDevelopmentRunner {
             clock,
             uid_refused: crate::development_evaluator::process_uid_is_refused,
             management: None,
+            serve_actor_policy: None,
         })
+    }
+
+    pub(crate) fn with_serve_actor_policy(
+        mut self,
+        policy: crate::dispatch::ServeActorPolicy,
+    ) -> Self {
+        self.serve_actor_policy = Some(policy);
+        self
     }
 
     #[cfg(test)]
@@ -2905,6 +2915,7 @@ impl RegisteredDevelopmentRunner {
             clock: self.clock.clone(),
             uid_refused: self.uid_refused,
             management: Some(claim),
+            serve_actor_policy: self.serve_actor_policy.clone(),
         }
     }
 
@@ -2964,17 +2975,22 @@ impl RegisteredDevelopmentRunner {
                     self.clock.clone(),
                 )?,
             ),
-            SelectedEvaluator::ModelProjection(_) => JobDevRunner::ModelProjection(
-                model_projection::ModelProjectionDevelopmentRunner::with_result_clock(
-                    self.store.clone(),
-                    self.executor.clone(),
-                    self.grader.clone(),
-                    control_id,
-                    self.lease_seconds,
-                    model_transport.ok_or(Error::Internal)?,
-                    self.clock.clone(),
-                )?,
-            ),
+            SelectedEvaluator::ModelProjection(_) => {
+                let mut runner =
+                    model_projection::ModelProjectionDevelopmentRunner::with_result_clock(
+                        self.store.clone(),
+                        self.executor.clone(),
+                        self.grader.clone(),
+                        control_id,
+                        self.lease_seconds,
+                        model_transport.ok_or(Error::Internal)?,
+                        self.clock.clone(),
+                    )?;
+                if let Some(policy) = &self.serve_actor_policy {
+                    runner = runner.with_serve_actor_policy(policy.clone());
+                }
+                JobDevRunner::ModelProjection(runner)
+            }
             SelectedEvaluator::IdentityOnly(_) | SelectedEvaluator::OtherType => {
                 return Ok(Err("development_runner_identity_only"));
             }
