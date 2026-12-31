@@ -914,6 +914,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/lib.rs::upstream_rows_in_tx" = 3
 "crates/evo-storage/src/lifecycle.rs::begin_revoke_in_session" = 3
 "crates/evo-storage/src/lifecycle.rs::validate_source" = 1
+"crates/evo-storage/src/memory/ingest.rs::require_untaken_record_id" = 2
 "crates/evo-storage/src/revocation.rs::namespace_collision_in_tx" = 2
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
 "crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
@@ -1079,6 +1080,11 @@ anchor = "plan2:RV-67"
 name = "rsia.stage_by_reference.v1"
 reason = "formal-socket stage-by-reference wire request; never stored as a record"
 anchor = "plan2:D-107"
+
+[[not_a_format_added]]
+name = "rsia.host_adapter_manifest.v1"
+reason = "client-side generic host adapter manifest JSON validated by conformance tooling; never stored in RSIA server storage"
+anchor = "plan2:A2-28"
 
 [[not_a_format_added]]
 name = "rsia.credential_reachability.v1"

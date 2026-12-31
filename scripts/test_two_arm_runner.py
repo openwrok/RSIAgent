@@ -844,15 +844,14 @@ class TwoArmRunnerExecutionTests(unittest.TestCase):
                         step_num = ctx.subtask.subtask_id[1:]
                         prog.write_text(prev + f"step-{step_num}\n", encoding="utf-8")
 
-                        # Build transcript containing watermark ONLY for Mem-Min on subtasks 2 & 3.
+                        # Build transcript containing spec-valid watermark ONLY for Mem-Min on subtasks 2 & 3.
                         mem_items = memory_store.get(ctx.arm_run_id, [])
                         if ctx.arm == "Mem-Min" and mem_items:
-                            transcript = (
-                                "<rsia_memory_context watermark=\"wm-1\">\n"
-                                + "\n".join(f"<item>{m}</item>" for m in mem_items)
-                                + "\n</rsia_memory_context>\n"
-                                + f"session {ctx.session_id}"
+                            wm_block = self.runner.format_watermarked_block(
+                                "rsia_memory_context",
+                                "\n".join(f"<item>{m}</item>" for m in mem_items),
                             )
+                            transcript = f"{wm_block}\nsession {ctx.session_id}"
                         else:
                             transcript = f"session {ctx.session_id} no memory"
                         return self.runner.ExecutorSessionResult(
@@ -957,7 +956,7 @@ class TwoArmRunnerExecutionTests(unittest.TestCase):
                     self.assertEqual(rows[1]["subtasks"][2]["delivered_items"], 2)
                     self.assertGreater(rows[1]["subtasks"][1]["delivered_bytes"], 0)
                     # Transcript text is NOT in outcomes.jsonl; only sha256 in manifest.
-                    self.assertNotIn("wm-1", outcomes_path.read_text(encoding="utf-8"))
+                    self.assertNotIn("rsia-derived:", outcomes_path.read_text(encoding="utf-8"))
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                     self.assertEqual(len(manifest["entries"]), 2)
                 finally:
