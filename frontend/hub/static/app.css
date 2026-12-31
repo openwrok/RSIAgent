@@ -5,7 +5,9 @@ nav button[aria-current] { font-weight: 700; text-decoration: underline; }
 form { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; }
 label { display: flex; flex-direction: column; }
 article { border: 1px solid GrayText; border-radius: 4px; margin: 0.75rem 0; padding: 0.75rem; }
-dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0; }
+dl { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: 0.25rem 1rem; margin: 0; }
+dt { overflow-wrap: anywhere; }
 dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-pre { border: 1px solid GrayText; overflow: auto; padding: 0.75rem; }
+#command p { overflow-wrap: anywhere; }
+pre { border: 1px solid GrayText; box-sizing: border-box; max-width: 100%; overflow: auto; padding: 0.75rem; }
 #status.error, .warning { font-weight: 700; }

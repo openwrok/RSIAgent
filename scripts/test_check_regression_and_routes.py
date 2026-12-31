@@ -473,6 +473,155 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
             )
             self.assertTrue(any("duplicate" in e.lower() for e in dup_path.errors), dup_path.errors)
 
+    def test_mt19_bff_route_signature_allows_only_exact_forms(self):
+        checker = self._import_checker()
+        exact_new = "function route(url, views = VIEWS) {"
+
+        # Positive: exact 2-arg form (live repo) and legacy 1-arg form both pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertEqual(res.errors, [], res.errors)
+            self.assertEqual(res.bff_route_groups, 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            bff = repo / "frontend/hub/bff.mjs"
+            src = bff.read_text(encoding="utf-8")
+            self.assertIn(exact_new, src)
+            legacy = src.replace(exact_new, "function route(url) {", 1)
+            legacy = legacy.replace("if (views.includes(view))", "if (VIEWS.includes(view))", 1)
+            legacy = legacy.replace("const target = route(request.url, state.views);", "const target = route(request.url);", 1)
+            legacy = legacy.replace(", views = VIEWS }) {", " }) {", 1)
+            legacy = legacy.replace(
+                "  if (!Array.isArray(views) || views.some((name) => typeof name !== 'string' || !ALLOWED_VIEWS.has(name))) {\n"
+                "    throw badArguments();\n"
+                "  }\n"
+                "  const allowedViews = Object.freeze([...new Set(views)]);\n",
+                "",
+                1,
+            )
+            legacy = legacy.replace(", views: allowedViews };", " };", 1)
+            bff.write_text(legacy, encoding="utf-8")
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertEqual(res.errors, [], res.errors)
+            self.assertEqual(res.bff_route_groups, 4)
+
+        # Negative: any other parameter shape in route(...) MUST fail.
+        bad_signatures = (
+            ("missing_default", "function route(url, views) {"),
+            ("empty_default", "function route(url, views = []) {"),
+            ("h1_views_default", "function route(url, views = H1_VIEWS) {"),
+            ("renamed_param", "function route(url, list = VIEWS) {"),
+            ("extra_param", "function route(url, views = VIEWS, extra) {"),
+            ("destructured_param", "function route(url, { views = VIEWS }) {"),
+            ("rest_param", "function route(url, ...views) {"),
+        )
+        for label, bad_sig in bad_signatures:
+            with self.subTest(bad_sig=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt19_repo(Path(tmp))
+                    bff = repo / "frontend/hub/bff.mjs"
+                    src = bff.read_text(encoding="utf-8")
+                    bff.write_text(src.replace(exact_new, bad_sig, 1), encoding="utf-8")
+                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    self.assertNotEqual(res.errors, [], f"{label} must fail MT-19")
+                    self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
+
+    def test_mt19_bff_create_bff_requires_unweakened_allowed_views_filter(self):
+        checker = self._import_checker()
+        guard_block = (
+            "  if (!Array.isArray(views) || views.some((name) => typeof name !== 'string' || !ALLOWED_VIEWS.has(name))) {\n"
+            "    throw badArguments();\n"
+            "  }"
+        )
+        freeze_line = "  const allowedViews = Object.freeze([...new Set(views)]);"
+        state_line = "  const state = { authority, upstream, config, token, staticDir, render, upstreamMs, agent, views: allowedViews };"
+        allowed_def = "const ALLOWED_VIEWS = new Set(VIEWS);"
+        route_call = "  const target = route(request.url, state.views);"
+
+        mutations = (
+            ("delete_guard", guard_block, ""),
+            (
+                "comment_out_guard_line",
+                guard_block,
+                "\n".join(f"  // {line.strip()}" for line in guard_block.splitlines()),
+            ),
+            ("comment_out_guard_block", guard_block, f"  /*\n{guard_block}\n  */"),
+            (
+                "wrap_guard_in_dead_if",
+                guard_block,
+                f"  if (false) {{\n{guard_block}\n  }}",
+            ),
+            (
+                "drop_allowed_views_has",
+                "typeof name !== 'string' || !ALLOWED_VIEWS.has(name)",
+                "typeof name !== 'string'",
+            ),
+            (
+                "invert_allowed_views_has",
+                "!ALLOWED_VIEWS.has(name)",
+                "ALLOWED_VIEWS.has(name)",
+            ),
+            ("weaken_some_to_every", "views.some(", "views.every("),
+            (
+                "weaken_or_to_and",
+                "!Array.isArray(views) || views.some(",
+                "!Array.isArray(views) && views.some(",
+            ),
+            (
+                "drop_is_array_check",
+                "!Array.isArray(views) || views.some(",
+                "views.some(",
+            ),
+            (
+                "drop_typeof_check",
+                "typeof name !== 'string' || !ALLOWED_VIEWS.has(name)",
+                "!ALLOWED_VIEWS.has(name)",
+            ),
+            (
+                "replace_throw_with_noop",
+                guard_block,
+                guard_block.replace("throw badArguments();", "void badArguments();"),
+            ),
+            (
+                "weaken_allowed_views_set",
+                allowed_def,
+                "const ALLOWED_VIEWS = new Set([...VIEWS, 'admin.write']);",
+            ),
+            (
+                "drop_freeze_copy",
+                freeze_line,
+                "  const allowedViews = views;",
+            ),
+            (
+                "pass_raw_views_to_state",
+                state_line,
+                state_line.replace("views: allowedViews", "views"),
+            ),
+            (
+                "bypass_state_views_at_route_call",
+                route_call,
+                "  const target = route(request.url, VIEWS_OVERRIDE);",
+            ),
+            (
+                "drop_views_includes_gate_in_route",
+                "if (views.includes(view)) return { method: 'POST', kind: 'view', view };",
+                "if (view) return { method: 'POST', kind: 'view', view };",
+            ),
+        )
+        for label, old, new in mutations:
+            with self.subTest(mutation=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt19_repo(Path(tmp))
+                    bff = repo / "frontend/hub/bff.mjs"
+                    src = bff.read_text(encoding="utf-8")
+                    self.assertIn(old, src, f"test fixture missing anchor for {label}")
+                    bff.write_text(src.replace(old, new, 1), encoding="utf-8")
+                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    self.assertNotEqual(res.errors, [], f"mutation {label} must fail MT-19")
+                    self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

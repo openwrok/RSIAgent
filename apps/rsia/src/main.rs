@@ -19,6 +19,7 @@ use std::{
 };
 
 mod findings_cli;
+mod manage_cli;
 mod mcp_config_cli;
 
 const GATEWAY_HOST_ACTOR: &str = "reference-host-gateway";
@@ -203,6 +204,10 @@ enum Command {
         url: String,
         #[arg(long)]
         request_file: Option<PathBuf>,
+        #[arg(long)]
+        expect_digest: Option<String>,
+        #[arg(long, default_value = "default")]
+        namespace: String,
         #[arg(long)]
         job_id: Option<String>,
     },
@@ -543,65 +548,21 @@ async fn async_main(command: Command) -> Result<()> {
             operation,
             url,
             request_file,
+            expect_digest,
+            namespace,
             job_id,
         } => {
-            let auth_token = required_management_token()?;
-            let client = reqwest::Client::new();
-            let base = url.trim_end_matches('/');
-            let response = match operation.as_str() {
-                "job.status" => {
-                    let job_id = job_id.context("--job-id is required for job.status")?;
-                    client
-                        .get(format!("{base}/v1/manage/jobs/{job_id}"))
-                        .bearer_auth(&auth_token)
-                        .send()
-                        .await?
-                }
-                "job.cancel" => {
-                    let job_id = job_id.context("--job-id is required for job.cancel")?;
-                    client
-                        .post(format!("{base}/v1/manage/jobs/{job_id}/cancel"))
-                        .bearer_auth(&auth_token)
-                        .json(&serde_json::json!({}))
-                        .send()
-                        .await?
-                }
-                _ => {
-                    let entry = evo_core::management_registry::lookup(&operation);
-                    if entry.is_none_or(|entry| {
-                        entry.plane != evo_core::management_registry::Plane::Dispatch
-                    }) {
-                        let reason = if entry.is_none() {
-                            "unknown_management_operation"
-                        } else {
-                            "management_operation_plane_mismatch"
-                        };
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({
-                                "operation": operation,
-                                "status": "unsupported",
-                                "reason": reason
-                            })
-                        );
-                        bail!("management operation refused: {reason}");
-                    }
-                    let path = request_file.context("--request-file is required")?;
-                    let body = tokio::fs::read(path).await?;
-                    client
-                        .post(format!("{base}/v1/manage/{operation}"))
-                        .bearer_auth(&auth_token)
-                        .header("content-type", "application/json")
-                        .body(body)
-                        .send()
-                        .await?
-                }
-            };
-            let status = response.status();
-            let body = response.text().await?;
-            println!("{body}");
-            if !status.is_success() {
-                bail!("management request failed with HTTP {status}");
+            let code = manage_cli::run_manage(manage_cli::ManageArgs {
+                operation,
+                url,
+                request_file,
+                expect_digest,
+                namespace,
+                job_id,
+            })
+            .await;
+            if code != manage_cli::EXIT_OK {
+                std::process::exit(code);
             }
         }
         Command::UpgradeSnapshot {

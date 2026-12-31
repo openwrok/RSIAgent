@@ -411,7 +411,7 @@ def verify_delta_event(event):
     exact_int(event["seq"],"delta event seq",1)
     exact_hex(event["previous_digest"],64,"delta previous digest")
     exact_hex(event["digest"],64,"delta digest")
-    if event["source_kind"] not in ("run","artifact"): raise IsolationError("unsupported delta source kind")
+    if event["source_kind"] not in ("run","artifact","memory_record"): raise IsolationError("unsupported delta source kind")
     exact_string(event["source_id"],"delta source id")
     exact_hex(event["tombstone_digest"],64,"tombstone digest")
     exact_string(event["reason"],"delta reason")
@@ -811,8 +811,12 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
             for id,raw in trusted.execute("SELECT id,body FROM objects WHERE namespace=? AND kind='tombstone'",(ns,)):
                 t=read_json(raw)
                 required={"id","schema_version","source_kind","reason","watermark_seq","watermark_digest","created_at"}
-                if set(t)!=required or t["schema_version"]!="rsia.revoke_tombstone.v1" or t["id"]!=id or t["source_kind"] not in ("run","artifact"):
+                if set(t)!=required or t["schema_version"]!="rsia.revoke_tombstone.v1" or t["id"]!=id or t["source_kind"] not in ("run","artifact","memory_record"):
                     raise IsolationError("unknown trusted tombstone schema")
+                if t["source_kind"]=="memory_record":
+                    has_memory_tables=trusted.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('memory_records','memory_banks')").fetchone()[0]==2
+                    if not re.fullmatch(r"rec_[0-9a-f]{32}",id) or not has_memory_tables or trusted.execute("SELECT 1 FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id WHERE m.record_id=? AND b.namespace=?",(id,ns)).fetchone() is None:
+                        raise IsolationError("trusted memory record tombstone names no record")
                 anchored_tombstones.append((ns,id,t))
                 if t["watermark_seq"]<=seq:
                     row=old.execute("SELECT body FROM objects WHERE namespace=? AND kind='tombstone' AND id=?",(ns,id)).fetchone()
