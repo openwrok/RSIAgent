@@ -165,6 +165,12 @@ impl RoutedServiceTransport {
         CURRENCY
     }
 
+    /// Effective timeout for a single model-projection development execution
+    /// call, clamped to at most 120 s (plan2:D-123).
+    pub fn development_execution_timeout_ms(&self) -> u64 {
+        self.timeout_ms.min(DEVELOPMENT_EXECUTION_MAX_TIMEOUT_MS)
+    }
+
     /// Projects a model-projection development task request onto this routed
     /// service's ChatCompletions wire. Every field outside the evaluated
     /// bundle's skill projection (`messages[1].content`) is identical for
@@ -237,7 +243,7 @@ impl RoutedServiceTransport {
         &self,
         wire_utf8: &[u8],
     ) -> Result<TransportCompletion> {
-        let timeout_ms = self.timeout_ms.min(DEVELOPMENT_EXECUTION_MAX_TIMEOUT_MS);
+        let timeout_ms = self.development_execution_timeout_ms();
         let response = send_bounded_chat(BoundedChatCall {
             endpoint: &self.endpoint,
             credential: &self.credential,
