@@ -68,7 +68,7 @@ use evo_engine::dispatch::ManagementJobV2;
 use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
 use evo_engine::formal_authority::{
     CompilerInputRequest, DecodedOperatorError, EmptyRootAuthorization, EpisodeCostRecord,
-    FormalOperatorCommand, FormalOperatorRefusal, FormalProviderCaptureRecord,
+    FormalOperatorCommand, FormalOperatorRefusal, FormalProviderCaptureRecord, FormalRefusalCode,
     FormalRegistrationVersion, FormalStateConflictState, FrozenCompilerProfile,
     FrozenCompilerProfileV2, HOST_SCHEMA_V2, LoadedFrozenCompilerProfile,
     LoadedRegisteredFormalHost, METER_SCHEMA, PRINCIPALS_SCHEMA, PROFILE_SCHEMA_V2,
@@ -79,15 +79,15 @@ use evo_engine::formal_authority::{
     prepare_formal_task,
 };
 use evo_engine::release_store::{
-    CurrentStageBundleRequest, PersistentProfilePointer, PersistentRelease, PersistentReleaseState,
-    ReleaseStore, TypedSourceRef,
+    CurrentReleaseCandidateRecord, CurrentStageBundleRequest, PersistentProfilePointer,
+    PersistentRelease, PersistentReleaseState, ReleaseStore, TypedSourceRef,
 };
 use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
 use evo_engine::streaming_evaluator::{
     EvaluationEvidenceScope, ExecutionReceiptRequest, ExecutionSide, FixedGraderMethod,
     FixedGraderSpec, FrozenOracleEntry, IndependentEvaluationControl, IssueTicketRequest,
     ProtectedHoldoutRecordV2, ProtectedInputRef, RegisteredEvaluationControlV3,
-    StartExecutionRequest,
+    StartExecutionRequest, verified_report_view_in_session,
 };
 use evo_storage::budget::{
     BudgetArtifact, BudgetCallFence, BudgetCallReservation, BudgetExecutionProvenance, BudgetStage,
@@ -964,6 +964,106 @@ fn assert_coded_state_conflict(
         }),
         "{label}: exact wire refusal JSON mismatch"
     );
+}
+
+fn assert_coded_refusal(
+    raw: &[u8],
+    parsed: &Value,
+    expected_code: FormalRefusalCode,
+    expected_code_str: &str,
+    label: &str,
+) {
+    let decoded = decode_formal_operator_response_typed(raw);
+    assert_eq!(
+        decoded,
+        Err(DecodedOperatorError::Coded(FormalOperatorRefusal::Code(
+            expected_code
+        ))),
+        "{label}: typed wire refusal mismatch; raw={parsed}"
+    );
+    assert_eq!(
+        *parsed,
+        json!({
+            "status": "refused",
+            "error": {
+                "schema_version": "rsia.formal_operator_refusal.v1",
+                "code": expected_code_str
+            }
+        }),
+        "{label}: exact wire refusal JSON mismatch"
+    );
+}
+
+fn flip_hex_digest(hex: &str) -> String {
+    assert_eq!(hex.len(), 64, "expected 64-hex digest, got {hex:?}");
+    let mut out = hex.to_owned();
+    let replacement = if out.starts_with('0') { "1" } else { "0" };
+    out.replace_range(0..1, replacement);
+    assert_ne!(out, hex);
+    out
+}
+
+struct ApproveDbExpectations {
+    expected_bundle_digest: String,
+    expected_edit_manifest_digest: String,
+    expected_report_digest: String,
+    expected_active_release_id: Option<String>,
+    expected_pointer_epoch: u64,
+}
+
+async fn read_approve_expectations_from_db(
+    db_path: &Path,
+    admin: &Context,
+    candidate_id: &str,
+    report_id: &str,
+) -> ApproveDbExpectations {
+    let store = Store::open(db_path)
+        .await
+        .expect("open store to read approve expectations");
+    let mut session = store.session().await.expect("open read session");
+    let candidate: CurrentReleaseCandidateRecord = session
+        .need(admin, "artifact", candidate_id)
+        .await
+        .expect("read staged candidate artifact from store");
+    let expected_bundle_digest = candidate.bundle_digest.clone();
+    let expected_edit_manifest_digest = evo_storage::projection::candidate_edit_manifest_digest(
+        &candidate.bundle.schema_version,
+        &candidate.bundle.parent_digest,
+        &candidate.bundle.origins,
+        &candidate.bundle.skill,
+        &candidate.bundle.improver,
+        None,
+    )
+    .expect("compute edit_manifest_digest from stored candidate bundle");
+    let report_view = Box::pin(verified_report_view_in_session(
+        admin,
+        &mut session,
+        report_id,
+    ))
+    .await
+    .expect("read verified formal report view from store");
+    let expected_report_digest = report_view.report_digest;
+    let pointer_id = format!("profile-pointer-{}", candidate.profile_id);
+    let (expected_active_release_id, expected_pointer_epoch) = match session
+        .get::<PersistentProfilePointer>(admin, "pointer", &pointer_id)
+        .await
+        .expect("read profile pointer from store")
+    {
+        Some(pointer) => (pointer.active_release_id, pointer.epoch),
+        None => (None, 0),
+    };
+    drop(session);
+    store.close().await;
+    assert_eq!(expected_bundle_digest.len(), 64);
+    assert_eq!(expected_edit_manifest_digest.len(), 64);
+    assert_eq!(expected_report_digest.len(), 64);
+    ApproveDbExpectations {
+        expected_bundle_digest,
+        expected_edit_manifest_digest,
+        expected_report_digest,
+        expected_active_release_id,
+        expected_pointer_epoch,
+    }
 }
 
 async fn write_simulated_record<T: serde::Serialize>(
@@ -1859,6 +1959,84 @@ async fn run_versioned_candidate_cycle(
         }),
     );
 
+    let expect = Box::pin(read_approve_expectations_from_db(
+        &world.db,
+        &admin,
+        &candidate_id,
+        &ticket_id,
+    ))
+    .await;
+
+    if n == 1 {
+        let before_mismatch = sqlite_persistent_snapshot(&world.python_bin, &world.db);
+        let (raw, parsed) = world
+            .operate_raw(
+                bundle,
+                &[(
+                    meta.admin_uid,
+                    "admin",
+                    FormalOperatorCommand::Approve {
+                        candidate_id: candidate_id.clone(),
+                        report_id: ticket_id.clone(),
+                        expected_bundle_digest: expect.expected_bundle_digest.clone(),
+                        expected_edit_manifest_digest: expect.expected_edit_manifest_digest.clone(),
+                        expected_report_digest: flip_hex_digest(&expect.expected_report_digest),
+                        expected_active_release_id: expect.expected_active_release_id.clone(),
+                        expected_pointer_epoch: expect.expected_pointer_epoch,
+                    },
+                )],
+            )
+            .remove(0);
+        assert_coded_refusal(
+            &raw,
+            &parsed,
+            FormalRefusalCode::ApprovalMaterialMismatch,
+            "approval_material_mismatch",
+            "approve with mismatched expected_report_digest",
+        );
+        assert_eq!(
+            sqlite_persistent_snapshot(&world.python_bin, &world.db),
+            before_mismatch,
+            "mismatched expected_report_digest approve must perform zero writes"
+        );
+    } else if n == 2 {
+        assert!(
+            expect.expected_active_release_id.is_some() && expect.expected_pointer_epoch >= 1,
+            "second release cycle must observe non-empty persisted pointer before approve"
+        );
+        let before_mismatch = sqlite_persistent_snapshot(&world.python_bin, &world.db);
+        let (raw, parsed) = world
+            .operate_raw(
+                bundle,
+                &[(
+                    meta.admin_uid,
+                    "admin",
+                    FormalOperatorCommand::Approve {
+                        candidate_id: candidate_id.clone(),
+                        report_id: ticket_id.clone(),
+                        expected_bundle_digest: expect.expected_bundle_digest.clone(),
+                        expected_edit_manifest_digest: expect.expected_edit_manifest_digest.clone(),
+                        expected_report_digest: expect.expected_report_digest.clone(),
+                        expected_active_release_id: expect.expected_active_release_id.clone(),
+                        expected_pointer_epoch: expect.expected_pointer_epoch + 1,
+                    },
+                )],
+            )
+            .remove(0);
+        assert_coded_state_conflict(
+            &raw,
+            &parsed,
+            FormalStateConflictState::PointerMoved,
+            "pointer_moved",
+            "approve with mismatched expected_pointer_epoch",
+        );
+        assert_eq!(
+            sqlite_persistent_snapshot(&world.python_bin, &world.db),
+            before_mismatch,
+            "mismatched expected_pointer_epoch approve must perform zero writes"
+        );
+    }
+
     let approved = world.operate_ok(
         bundle,
         meta.admin_uid,
@@ -1866,6 +2044,11 @@ async fn run_versioned_candidate_cycle(
         FormalOperatorCommand::Approve {
             candidate_id: candidate_id.clone(),
             report_id: ticket_id,
+            expected_bundle_digest: expect.expected_bundle_digest,
+            expected_edit_manifest_digest: expect.expected_edit_manifest_digest,
+            expected_report_digest: expect.expected_report_digest,
+            expected_active_release_id: expect.expected_active_release_id,
+            expected_pointer_epoch: expect.expected_pointer_epoch,
         },
     );
     let release_id = approved["id"]
