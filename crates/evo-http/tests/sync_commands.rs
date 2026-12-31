@@ -151,6 +151,7 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
         // A wired command refuses the empty body at its own parser.
         let code = match name {
             "budget.root.amend"
+            | "findings.ack"
             | "service.routing.bind"
             | "development.edit_template.register"
             | "development.improver_patch.register"
