@@ -1346,6 +1346,11 @@ fn management_response(
         Err(Error::Invalid(message)) if message == "management_operation_not_wired" => {
             HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
         }
+        Err(Error::Invalid(message))
+            if operation == "service.register" && message == "credential_kind_forbidden" =>
+        {
+            HttpError::new(StatusCode::BAD_REQUEST, "credential_kind_forbidden")
+        }
         Err(Error::Conflict(message))
             if operation == "host_surface.register"
                 && matches!(
