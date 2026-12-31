@@ -1284,8 +1284,7 @@ impl DirectModelFixture {
         }
         session.commit().await.unwrap();
 
-        let compiler: CompilerInputRequest =
-            serde_json::from_value(world.request["compiler"].clone()).unwrap();
+        let compiler = world.compiler.clone();
         let environment = compiler.environment_digest.clone();
         let (profile, materials) = build_descriptive_catalog().unwrap();
         let tasks: Vec<ModelProjectionTaskV1> = cfg
