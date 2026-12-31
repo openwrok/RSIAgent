@@ -413,9 +413,21 @@ async fn exports_cleanup_jsonl_allows_valid_file_and_refuses_tampering() {
     store.close().await;
     drop(guard);
 
-    // 2. Bad mode (0644, 0400, 0700, sticky/SGID special bits) on exports/cleanup-<job_id>.jsonl is refused with zero changes.
-    for bad_mode in [0o644u32, 0o400u32, 0o700u32, 0o1600u32, 0o2600u32] {
+    // 2. Bad mode (0644, 0400, 0700, sticky/SUID/SGID special bits) on exports/cleanup-<job_id>.jsonl is refused with zero changes.
+    for bad_mode in [0o644u32, 0o400u32, 0o700u32, 0o1600u32, 0o4600u32] {
         fs::set_permissions(&cleanup_file, Permissions::from_mode(bad_mode)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&cleanup_file).unwrap().mode() & 0o7777,
+            bad_mode,
+            "filesystem must retain mode {bad_mode:#o}"
+        );
+        permission_refusal(&database, root.path()).await;
+    }
+    // On BSD/macOS under /tmp (group `wheel`), POSIX chmod silently strips SGID
+    // when the file's GID is not in the caller's groups; assert SGID refusal
+    // whenever the filesystem retains 0o2600 (Linux CI and staff-owned temp dirs).
+    fs::set_permissions(&cleanup_file, Permissions::from_mode(0o2600)).unwrap();
+    if fs::symlink_metadata(&cleanup_file).unwrap().mode() & 0o7777 == 0o2600 {
         permission_refusal(&database, root.path()).await;
     }
     fs::set_permissions(&cleanup_file, Permissions::from_mode(0o600)).unwrap();
