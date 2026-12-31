@@ -869,6 +869,28 @@ impl ReleaseStore {
         Ok(release)
     }
 
+    /// Verifies the stored Admin content witness and registered principal
+    /// authority for a persisted release record without mutating store state
+    /// (plan2:MT-22).
+    pub async fn verify_release_content_witness(
+        ctx: &Context,
+        store: &Store,
+        release: &PersistentRelease,
+    ) -> Result<()> {
+        let mut session = store.session().await?;
+        require_body_witness(
+            &mut session,
+            ctx,
+            "release",
+            &release.id,
+            release,
+            Role::Admin,
+        )
+        .await?;
+        session.commit().await?;
+        Ok(())
+    }
+
     pub async fn register_host_surface(
         ctx: &Context,
         store: &Store,
