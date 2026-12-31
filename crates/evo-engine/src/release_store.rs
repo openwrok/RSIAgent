@@ -801,6 +801,191 @@ impl ReleaseStore {
         Ok(release)
     }
 
+    pub(crate) async fn approve_verified_with_expectations(
+        ctx: &Context,
+        store: &Store,
+        candidate_id: &str,
+        report_id: &str,
+        expectations: &ApprovalExpectations,
+    ) -> std::result::Result<PersistentRelease, ApprovalFailure> {
+        ctx.require(&[Role::Admin])
+            .map_err(ApprovalFailure::Other)?;
+        identifier(candidate_id).map_err(ApprovalFailure::Other)?;
+        identifier(report_id).map_err(ApprovalFailure::Other)?;
+        let mut session = store.session().await.map_err(ApprovalFailure::Other)?;
+        let candidate: ReadCandidate = session
+            .need(ctx, "artifact", candidate_id)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        if candidate.proposer_actor == ctx.actor() {
+            return Err(ApprovalFailure::Other(Error::Forbidden));
+        }
+        crate::boxed(|| validate_read_candidate_sources(&mut session, ctx, &candidate))
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        let read = crate::boxed(|| {
+            crate::streaming_evaluator::read_verified_formal_report_in_session(
+                ctx,
+                &mut session,
+                report_id,
+            )
+        })
+        .await
+        .map_err(ApprovalFailure::Other)?;
+        validate_read_verified_report_identity(&candidate, read.historical_view())
+            .map_err(ApprovalFailure::Other)?;
+        validate_read_approval_actor(ctx, &candidate, read.historical_view())
+            .map_err(ApprovalFailure::Other)?;
+        if !candidate.is_current() {
+            return Err(ApprovalFailure::Other(Error::Conflict(
+                "source_legacy: formal report is not Current input".into(),
+            )));
+        }
+        candidate.current().map_err(ApprovalFailure::Other)?;
+        let view = read.current_view().map_err(ApprovalFailure::Other)?.clone();
+        validate_derived_report_storage_binding(&mut session, ctx, &view)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+
+        // Step (2): recompute edit_manifest_digest from stored candidate bundle
+        // inside the approval transaction, cross-check any projected candidate
+        // row, and verify all three digests (plan2:AM-05, plan2:D-75, plan2:AM-40, plan2:D-74).
+        let edit_manifest_digest = candidate
+            .edit_manifest_digest()
+            .map_err(ApprovalFailure::Other)?;
+        session
+            .verify_candidate_projection_manifest(
+                ctx,
+                &candidate.id,
+                &candidate.parent_digest,
+                &candidate.bundle_digest,
+                &edit_manifest_digest,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        if expectations.expected_bundle_digest != candidate.bundle_digest
+            || expectations.expected_edit_manifest_digest != edit_manifest_digest
+            || expectations.expected_report_digest != view.report_digest
+        {
+            return Err(ApprovalFailure::MaterialMismatch);
+        }
+
+        let release_id = format!(
+            "release-{}",
+            &fingerprint(&(candidate_id, report_id, &view.report_digest))
+                .map_err(ApprovalFailure::Other)?[..32]
+        );
+        let proposed = PersistentRelease {
+            id: release_id.clone(),
+            schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+            candidate_id: candidate.id.clone(),
+            bundle_digest: candidate.bundle_digest.clone(),
+            environment_digest: candidate.environment_digest.clone(),
+            profile_id: candidate.profile_id.clone(),
+            parent_digest: candidate.parent_digest.clone(),
+            baseline_bundle_digest: view.baseline_bundle_digest.clone(),
+            report_id: view.report_id,
+            report_digest: view.report_digest,
+            proposer_actor: candidate.proposer_actor.clone(),
+            evaluator_actor: view.evaluator_actor,
+            approved_by: ctx.actor().into(),
+            expected_parent_release_id: expectations.expected_active_release_id.clone(),
+            expected_pointer_epoch: expectations.expected_pointer_epoch,
+            state: PersistentReleaseState::Approved,
+        };
+
+        // Step (3): existing release idempotency replay vs conflict; never re-compare
+        // against the current pointer on replay, and perform zero writes (plan2:UV-37).
+        if let Some(existing) = session
+            .get::<PersistentRelease>(ctx, "release", &release_id)
+            .await
+            .map_err(ApprovalFailure::Other)?
+        {
+            if !same_release_approval_identity(&existing, &proposed)
+                || existing.expected_parent_release_id != expectations.expected_active_release_id
+                || existing.expected_pointer_epoch != expectations.expected_pointer_epoch
+            {
+                return Err(ApprovalFailure::IdempotencyConflict);
+            }
+            require_body_content_witness(
+                &mut session,
+                ctx,
+                "release",
+                &existing.id,
+                &existing,
+                Role::Admin,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+            require_body_witness(
+                &mut session,
+                ctx,
+                "release",
+                &existing.id,
+                &existing,
+                Role::Admin,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+            crate::boxed(|| {
+                crate::formal_authority::verify_parent_approval_exists_in_session(
+                    &mut session,
+                    ctx,
+                    &existing,
+                )
+            })
+            .await
+            .map_err(ApprovalFailure::Other)?;
+            return Ok(existing);
+        }
+
+        // Step (4): new release requires caller-supplied active release id and
+        // pointer epoch to match the current pointer (plan2:UV-37).
+        let pointer = load_pointer(&mut session, ctx, &candidate.profile_id)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        if pointer.active_release_id != expectations.expected_active_release_id
+            || pointer.epoch != expectations.expected_pointer_epoch
+        {
+            return Err(ApprovalFailure::PointerMoved);
+        }
+
+        // Step (5): persist the approved release with the caller-confirmed
+        // superseded release and pointer epoch.
+        crate::boxed(|| write_release_state(&mut session, ctx, &proposed))
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        crate::boxed(|| {
+            crate::formal_authority::record_parent_approval(&mut session, ctx, &proposed)
+        })
+        .await
+        .map_err(ApprovalFailure::Other)?;
+        session
+            .put_edge(ctx, "release", &proposed.id, "artifact", &candidate.id)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        session
+            .put_edge(
+                ctx,
+                "release",
+                &proposed.id,
+                "artifact",
+                &crate::streaming_evaluator::storage_id(
+                    "formal_evaluation_v2",
+                    &proposed.report_id,
+                )
+                .map_err(ApprovalFailure::Other)?,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        session
+            .audit(ctx, "release.approve", &proposed.id)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        session.commit().await.map_err(ApprovalFailure::Other)?;
+        Ok(proposed)
+    }
+
     pub async fn advance_canary(
         ctx: &Context,
         store: &Store,
@@ -4429,6 +4614,29 @@ impl<'de> Deserialize<'de> for ReadCandidate {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovalExpectations {
+    pub expected_bundle_digest: String,
+    pub expected_edit_manifest_digest: String,
+    pub expected_report_digest: String,
+    pub expected_active_release_id: Option<String>,
+    pub expected_pointer_epoch: u64,
+}
+
+#[derive(Debug)]
+pub(crate) enum ApprovalFailure {
+    MaterialMismatch,
+    IdempotencyConflict,
+    PointerMoved,
+    Other(Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagePrincipalMode {
+    BindWorkerPrincipal,
+    SkipForTerminalTx,
+}
+
 impl ReleaseStore {
     pub async fn stage_current_bundle(
         ctx: &Context,
@@ -4445,8 +4653,68 @@ impl ReleaseStore {
         session: &mut Session,
         request: CurrentStageBundleRequest,
     ) -> Result<CurrentReleaseCandidateRecord> {
+        crate::boxed(|| {
+            Self::stage_current_bundle_core_in_session(
+                ctx,
+                session,
+                request,
+                StagePrincipalMode::BindWorkerPrincipal,
+            )
+        })
+        .await
+    }
+    /// Internal staging helper for `optimization.step` terminal transactions on
+    /// formal instances: persists the candidate, authenticated bundle, compiler
+    /// binding, `job -> candidate` dependency edge, and `view_candidate_index`
+    /// `pending` row without binding a formal-socket Worker principal action
+    /// (plan2:RV-32, plan2:D-107).
+    #[allow(dead_code)]
+    pub(crate) async fn stage_current_bundle_for_terminal_tx_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        request: CurrentStageBundleRequest,
+        job_id: &str,
+        created_at_ms: i64,
+    ) -> Result<CurrentReleaseCandidateRecord> {
+        identifier(job_id)?;
+        let candidate = crate::boxed(|| {
+            Self::stage_current_bundle_core_in_session(
+                ctx,
+                session,
+                request,
+                StagePrincipalMode::SkipForTerminalTx,
+            )
+        })
+        .await?;
+        let read_cand = ReadCandidate::from_current(candidate.clone())?;
+        let edit_manifest_digest = read_cand.edit_manifest_digest()?;
+        session
+            .put_edge(ctx, "job", job_id, "artifact", &candidate.id)
+            .await?;
+        session
+            .insert_view_candidate_index_pending(
+                ctx,
+                &evo_storage::ViewCandidateIndexInsert {
+                    candidate_id: candidate.id.clone(),
+                    parent_digest: candidate.parent_digest.clone(),
+                    bundle_digest: candidate.bundle_digest.clone(),
+                    edit_manifest_digest,
+                    profile_id: candidate.profile_id.clone(),
+                    proposer_actor: candidate.proposer_actor.clone(),
+                    created_at_ms,
+                },
+            )
+            .await?;
+        Ok(candidate)
+    }
+    async fn stage_current_bundle_core_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        request: CurrentStageBundleRequest,
+        principal_mode: StagePrincipalMode,
+    ) -> Result<CurrentReleaseCandidateRecord> {
         ctx.require(&[Role::Worker, Role::Admin])?;
-        validate_current_stage_request(ctx, &request)?;
+        validate_current_stage_request_with_mode(ctx, &request, principal_mode)?;
         let candidate = CurrentReleaseCandidateRecord {
             id: request.candidate_id,
             schema_version: RELEASE_CANDIDATE_SCHEMA_V2.into(),
@@ -4487,13 +4755,15 @@ impl ReleaseStore {
         )
         .await?;
         validate_current_candidate_sources(session, ctx, &candidate).await?;
-        crate::formal_authority::preflight_current_candidate_principal(
-            session,
-            ctx,
-            binding.binding(),
-            &candidate,
-        )
-        .await?;
+        if principal_mode == StagePrincipalMode::BindWorkerPrincipal {
+            crate::formal_authority::preflight_current_candidate_principal(
+                session,
+                ctx,
+                binding.binding(),
+                &candidate,
+            )
+            .await?;
+        }
         crate::compiler::preflight_current_authenticated_bundle(
             session,
             ctx,
@@ -4536,13 +4806,15 @@ impl ReleaseStore {
         .await?;
         if let Some(existing) = existing {
             let existing = existing.current()?.clone();
-            crate::formal_authority::bind_current_candidate_principal_from_binding(
-                session,
-                ctx,
-                binding.binding(),
-                &existing,
-            )
-            .await?;
+            if principal_mode == StagePrincipalMode::BindWorkerPrincipal {
+                crate::formal_authority::bind_current_candidate_principal_from_binding(
+                    session,
+                    ctx,
+                    binding.binding(),
+                    &existing,
+                )
+                .await?;
+            }
             return Ok(existing);
         }
         session
@@ -4597,13 +4869,15 @@ impl ReleaseStore {
         session
             .put_edge(ctx, "artifact", &candidate.id, "artifact", &binding_id)
             .await?;
-        crate::formal_authority::bind_current_candidate_principal_from_binding(
-            session,
-            ctx,
-            binding.binding(),
-            &candidate,
-        )
-        .await?;
+        if principal_mode == StagePrincipalMode::BindWorkerPrincipal {
+            crate::formal_authority::bind_current_candidate_principal_from_binding(
+                session,
+                ctx,
+                binding.binding(),
+                &candidate,
+            )
+            .await?;
+        }
         let edit_manifest_digest = evo_storage::projection::candidate_edit_manifest_digest(
             &candidate.bundle.schema_version,
             &candidate.bundle.parent_digest,
@@ -4631,13 +4905,16 @@ impl ReleaseStore {
         Ok(candidate)
     }
 }
-fn validate_current_stage_request(
+fn validate_current_stage_request_with_mode(
     ctx: &Context,
     request: &CurrentStageBundleRequest,
+    principal_mode: StagePrincipalMode,
 ) -> Result<()> {
     identifier(&request.candidate_id)?;
     identifier(&request.proposer_actor)?;
-    if request.proposer_actor != ctx.actor() {
+    if principal_mode == StagePrincipalMode::BindWorkerPrincipal
+        && request.proposer_actor != ctx.actor()
+    {
         return Err(Error::Forbidden);
     }
     validate_digest(&request.environment_digest, "environment_digest")?;
