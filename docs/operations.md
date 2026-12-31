@@ -117,12 +117,16 @@ that source. **It does not mean that the text is gone from the disk.**
   (`narrative_summary`, `own_details`, `inherited_details_block`), the patches in
   `code_rounds.patch_blob`, and the rows of `memory_token_postings` for those records. If the
   source is a service run, also its `goal`, the stored response in `idempotency`, and the patches
-  of all its code rounds. Patches cannot be recovered.
+  of all its code rounds. Patches cannot be recovered. Revoking a single memory record directly
+  does not guarantee clearing code-round patches written in the same ingest; to clear every patch
+  of that run, revoke the service run itself.
 - **Kept, without text:** the digest columns (`content_sha256`, `signal_sha256`,
   `payload_sha256`, `original_patch_sha256`, `redacted_patch_sha256`, `worktree_state_sha256`,
   `request_payload_sha256`, `memory_context_sha256`, `request_digest`, `first_response_digest`,
   `acceptance_attestation_digest`, `ns_revoke_digest`, `policy_digest`); the first response of an
-  ingest in `memory_ingests.first_response_json`, which holds ids and counts; the ids, times and
+  ingest in `memory_ingests.first_response_json`, which holds ids and counts — replaying
+  `ingest_trace` with the same idempotency key returns that stored first response and does not
+  reflect subsequent revocations; the ids, times and
   owners in `memory_recall_receipts`, `memory_recall_receipt_items`, `memory_diff_events`,
   `memory_ingests`, `memory_promotions` and `memory_snapshots`; and `rsia.memory_acceptance.v1`
   records. Someone who can guess a short text can check the guess against its digest.

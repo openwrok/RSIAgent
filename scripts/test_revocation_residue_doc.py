@@ -54,7 +54,7 @@ KEPT_BESIDES_THE_LIST = {
 # Not a table or a column: a field of a stored body, a record format, a host's field.
 OTHER = {
     "Cleared": {"goal"},
-    "Kept, without text": {"rsia.memory_acceptance.v1"},
+    "Kept, without text": {"rsia.memory_acceptance.v1", "ingest_trace"},
     "Copies outside the engine": {"transcript_path"},
 }
 
@@ -133,6 +133,14 @@ class RevocationResidueDoc(unittest.TestCase):
     def test_complete_is_not_said_to_erase_the_disk(self):
         text = " ".join(self.section.split())
         self.assertIn("**It does not mean that the text is gone from the disk.**", text)
+        self.assertIn(
+            "replaying `ingest_trace` with the same idempotency key returns that stored first response and does not reflect subsequent revocations",
+            text,
+        )
+        self.assertIn(
+            "Revoking a single memory record directly does not guarantee clearing code-round patches written in the same ingest; to clear every patch of that run, revoke the service run itself.",
+            text,
+        )
 
     def test_a_lost_or_foreign_name_is_seen(self):
         for old, new in [

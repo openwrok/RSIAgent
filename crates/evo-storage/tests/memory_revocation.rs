@@ -12,6 +12,9 @@ use evo_storage::memory::banks::{
 use evo_storage::memory::error::MemoryError;
 use evo_storage::memory::ids::extracted_record_id;
 use evo_storage::memory::ingest::{CodeRoundInput, IngestCandidate, IngestInput, IngestResponse};
+use evo_storage::projection::{
+    CandidateProjectionInput, ReportKind, ReportProjectionInput, backfill_projections,
+};
 use evo_storage::revocation::{RevocationCause, RevocationFinding};
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
 use serde_json::{Value, json};
@@ -720,6 +723,10 @@ async fn a_revoked_run_leaves_no_content_of_its_records_and_rounds() {
     assert_eq!(rows(&f, BANK).await, rows(&f, RECOUNT).await);
     assert_eq!(rows(&f, KEPT).await, kept);
     assert_eq!(
+        rows(&f, "SELECT json_array(COUNT(*)) FROM skill_fts").await,
+        [json!([0])]
+    );
+    assert_eq!(
         rows(&f, IDEMPOTENCY).await,
         [
             json!(["run1", "null", 1]),
@@ -777,6 +784,10 @@ async fn a_revoked_record_takes_its_later_versions_and_no_other_content() {
     );
     assert_eq!(rows(&f, BANK).await, rows(&f, RECOUNT).await);
     assert_eq!(rows(&f, IDEMPOTENCY).await, idempotency);
+    assert_eq!(
+        rows(&f, "SELECT json_array(COUNT(*)) FROM skill_fts").await,
+        [json!([0])]
+    );
 }
 
 #[tokio::test]
@@ -1143,4 +1154,144 @@ async fn a_reader_of_unknown_content_keeps_its_patches_and_stops_the_job() {
             .starts_with("blocked_unknown_scope:artifact")
     );
     assert_eq!(all_rounds(&f, "n", "run4").await, before);
+}
+
+#[tokio::test]
+async fn revoking_a_memory_record_marks_closure_projections_revoked_and_keeps_skill_fts_empty() {
+    let mut f = fixture().await;
+    let rec = record(&f, "i1", "one").await;
+    let parent_digest = hash(b"parent");
+    let bundle_in = hash(b"bundle-in");
+    let bundle_out = hash(b"bundle-out");
+    let manifest_digest = hash(b"manifest");
+    let rep_in = "ticket-in";
+    let rep_out = "ticket-out";
+    let rep_in_phys = format!(
+        "e05-{}",
+        evo_core::fingerprint(&("formal_evaluation_v2", rep_in)).unwrap()
+    );
+    let rep_out_phys = format!(
+        "e05-{}",
+        evo_core::fingerprint(&("formal_evaluation_v2", rep_out)).unwrap()
+    );
+
+    {
+        let mut session = f.store.session().await.unwrap();
+        let ctx = admin("n");
+        for (cand_id, bundle, rep_id, rep_phys, link_record) in [
+            ("cand-in", &bundle_in, rep_in, &rep_in_phys, true),
+            ("cand-out", &bundle_out, rep_out, &rep_out_phys, false),
+        ] {
+            let cand_body = json!({
+                "id": cand_id,
+                "schema_version": "rsia.release_candidate.v2",
+                "bundle_digest": bundle,
+                "parent_digest": parent_digest,
+                "profile_id": "default",
+                "proposer_actor": "worker",
+                "edit_manifest": {"files": []},
+                "created_at": 1,
+            });
+            session
+                .put(&ctx, "artifact", cand_id, "admin", &cand_body)
+                .await
+                .unwrap();
+            if link_record {
+                session
+                    .put_edge(&ctx, "artifact", cand_id, "memory_record", &rec)
+                    .await
+                    .unwrap();
+            }
+            let rep_body = json!({
+                "schema_version": "rsia.typed_artifact_envelope.v1",
+                "id": rep_phys,
+                "record_kind": "formal_evaluation_v2",
+                "payload": {
+                    "variant": "invalid",
+                    "evidence_scope": "program_fixture",
+                    "ticket_id": rep_id,
+                    "ticket_digest": hash(rep_id.as_bytes()),
+                    "reasons": ["revocation_projection_test"],
+                }
+            });
+            session
+                .put(&ctx, "artifact", rep_phys, "admin", &rep_body)
+                .await
+                .unwrap();
+            session
+                .put_edge(&ctx, "artifact", rep_phys, "artifact", cand_id)
+                .await
+                .unwrap();
+            let rep_digest = evo_core::canonical_fingerprint(&rep_body).unwrap();
+            session
+                .project_candidate_staged(
+                    &ctx,
+                    &CandidateProjectionInput {
+                        candidate_id: cand_id,
+                        parent_digest: &parent_digest,
+                        bundle_digest: bundle,
+                        edit_manifest_digest: &manifest_digest,
+                        profile_id: "default",
+                        proposer_actor: "worker",
+                    },
+                )
+                .await
+                .unwrap();
+            session
+                .project_report_recorded(
+                    &ctx,
+                    &ReportProjectionInput {
+                        report_id: rep_id,
+                        report_digest: &rep_digest,
+                        record_kind: "formal_evaluation_v2",
+                        report_kind: ReportKind::Formal,
+                        verdict: "invalid",
+                        grader_isolation: None,
+                        applicable_config_json: "null",
+                        model_unverified: false,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+    }
+
+    let status = revoke(&f, "n", "memory_record", &rec).await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+
+    assert_eq!(
+        rows(
+            &f,
+            "SELECT json_array(candidate_id, state) FROM view_candidate_index ORDER BY candidate_id"
+        )
+        .await,
+        [
+            json!(["cand-in", "revoked"]),
+            json!(["cand-out", "pending"])
+        ]
+    );
+    assert_eq!(
+        rows(
+            &f,
+            "SELECT json_array(report_id, state) FROM view_report_index ORDER BY report_id"
+        )
+        .await,
+        [
+            json!(["ticket-in", "revoked"]),
+            json!(["ticket-out", "active"])
+        ]
+    );
+    assert_eq!(
+        rows(&f, "SELECT json_array(COUNT(*)) FROM skill_fts").await,
+        [json!([0])]
+    );
+
+    // Restart and re-run projection verification / backfill to confirm monotonicity passes.
+    f.store.close().await;
+    f.store = Store::open(&f.path).await.unwrap();
+    let report = backfill_projections(&f.store).await.unwrap();
+    assert_eq!(report.candidates.projected, 0);
+    assert_eq!(report.reports.projected, 0);
 }
