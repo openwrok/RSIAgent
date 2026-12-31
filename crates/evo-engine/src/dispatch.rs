@@ -4277,7 +4277,7 @@ async fn resolve_serve_optimization_runtime(
 
     let StageRoute::Service {
         service_id: reflection_service_id,
-    } = routed.policy.route(RoutingStage::Reflection)
+    } = evo_core::routing::RoutingPolicy::route(&routed.policy, RoutingStage::Reflection)
     else {
         return Ok(ServeRuntimeResolution::Blocked(
             "optimization_backend_unconfigured",
