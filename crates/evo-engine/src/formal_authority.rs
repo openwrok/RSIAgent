@@ -55510,6 +55510,700 @@ c.close()
             }
 
             // =================================================================
+            // SECTION 3g (PrepareExecution follow-up coverage, plan2:D-113):
+            //   (1) Stopped root and stopped dispatch group: pre-reserve AND
+            //       pre-dispatch refusals with full-DB zero writes.
+            //   (2) Sibling call in Uncertain + execution_closed == true ->
+            //       direct check_ticket_unfinishable_in_session returns
+            //       ticket_unfinishable (and end-to-end hits root_call_open
+            //       before reconciliation and ticket_unfinishable after).
+            //   (3) Executor actor mismatch vs ticket.executor_actor on BOTH
+            //       fresh call AND dispatched replay path -> Forbidden, zero writes.
+            //   (4) Defense-in-depth checks:
+            //       - verified_billing != control.billing_scope (structurally
+            //         intercepted earlier by same-tx control lookup & digest
+            //         verification);
+            //       - capability.validate_in_session direct tamper matrix (plus
+            //         first-line interceptors on the full preflight path);
+            //       - !decision.new_dispatch (intercepted first by preflight
+            //         ReplayDispatched and second by start_execution_in_session
+            //         call.state != Reserved, proven via before_dispatch hook).
+            // =================================================================
+            {
+                // (1a) Stopped root BEFORE reserve -> refused, zero writes.
+                let (scope_sr1, ticket_sr1) = make_ticket(
+                    "stopr1",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    1_000,
+                    1_000,
+                )
+                .await;
+                {
+                    let stop_req = evo_storage::budget::parse_root_budget_amend(&json!({
+                        "request_key": "stop-root-pre-reserve-peag",
+                        "billing_scope": scope_sr1,
+                        "reason": "stop_root_pre_reserve",
+                        "stop": true
+                    }))
+                    .unwrap();
+                    let mut s = store.session().await.unwrap();
+                    s.amend_root_budget(&admin_ctx, &stop_req, 1_500)
+                        .await
+                        .unwrap();
+                    s.commit().await.unwrap();
+                }
+                let db_before_sr1 = dump_sqlite_all_tables(&db_path);
+                let (res_sr1, raw_sr1) = send_pe_wire(
+                    host_peer.clone(),
+                    make_pe_input(
+                        &ticket_sr1.id,
+                        "r0",
+                        ExecutionSide::Candidate,
+                        mandatory_context,
+                        "task-input-stopr1-r0",
+                        50,
+                        3_600,
+                    ),
+                )
+                .await;
+                assert!(res_sr1.is_err(), "stopped root must refuse pre-reserve");
+                assert_eq!(decode_framed_wire(&raw_sr1), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_sr1);
+
+                // (1b) Stopped root AFTER reserve and BEFORE dispatch -> atomic rollback, zero writes.
+                let (scope_sr2, ticket_sr2) = make_ticket(
+                    "stopr2",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    1_000,
+                    1_000,
+                )
+                .await;
+                let db_before_sr2 = dump_sqlite_all_tables(&db_path);
+                let input_sr2 = make_pe_input(
+                    &ticket_sr2.id,
+                    "r0",
+                    ExecutionSide::Candidate,
+                    mandatory_context,
+                    "task-input-stopr2-r0",
+                    50,
+                    3_600,
+                );
+                let cap_sr2 = make_host_cap(host_peer.clone(), &input_sr2);
+                let admin_sr2 = admin_ctx.clone();
+                let scope_sr2_hook = scope_sr2.clone();
+                let out_sr2 = OPERATOR_CREDENTIAL
+                    .scope(
+                        cap_sr2,
+                        service.execute_prepare_execution_at_with_before_dispatch(
+                            &store,
+                            &host_ctx,
+                            input_sr2,
+                            2_000,
+                            Some(Box::new(move |s: &mut Session| {
+                                Box::pin(async move {
+                                    let stop_req =
+                                        evo_storage::budget::parse_root_budget_amend(&json!({
+                                            "request_key": "stop-root-pre-dispatch-peag",
+                                            "billing_scope": scope_sr2_hook,
+                                            "reason": "stop_root_pre_dispatch",
+                                            "stop": true
+                                        }))
+                                        .unwrap();
+                                    s.amend_root_budget(&admin_sr2, &stop_req, 2_000)
+                                        .await
+                                        .map(|_| ())
+                                })
+                            })),
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(out_sr2, OperatorOutcome::Error(_)),
+                    "root stopped before dispatch must fail atomically, got {out_sr2:?}"
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_sr2);
+
+                // (1c) Stopped dispatch group BEFORE reserve -> refused, zero writes.
+                let (scope_sg1, ticket_sg1) = make_ticket(
+                    "stopg1",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    1_000,
+                    1_000,
+                )
+                .await;
+                store
+                    .stop_dispatch_group(
+                        &admin_ctx,
+                        &scope_sg1,
+                        &ticket_sg1.id,
+                        "stop_group_pre_reserve",
+                        1_500,
+                    )
+                    .await
+                    .unwrap();
+                let db_before_sg1 = dump_sqlite_all_tables(&db_path);
+                let (res_sg1, raw_sg1) = send_pe_wire(
+                    host_peer.clone(),
+                    make_pe_input(
+                        &ticket_sg1.id,
+                        "r0",
+                        ExecutionSide::Candidate,
+                        mandatory_context,
+                        "task-input-stopg1-r0",
+                        50,
+                        3_600,
+                    ),
+                )
+                .await;
+                assert!(res_sg1.is_err(), "stopped group must refuse pre-reserve");
+                assert_eq!(decode_framed_wire(&raw_sg1), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_sg1);
+
+                // (1d) Stopped dispatch group AFTER reserve and BEFORE dispatch -> atomic rollback, zero writes.
+                let (scope_sg2, ticket_sg2) = make_ticket(
+                    "stopg2",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    1_000,
+                    1_000,
+                )
+                .await;
+                let db_before_sg2 = dump_sqlite_all_tables(&db_path);
+                let input_sg2 = make_pe_input(
+                    &ticket_sg2.id,
+                    "r0",
+                    ExecutionSide::Candidate,
+                    mandatory_context,
+                    "task-input-stopg2-r0",
+                    50,
+                    3_600,
+                );
+                let cap_sg2 = make_host_cap(host_peer.clone(), &input_sg2);
+                let admin_sg2 = admin_ctx.clone();
+                let scope_sg2_hook = scope_sg2.clone();
+                let tid_sg2_hook = ticket_sg2.id.clone();
+                let out_sg2 = OPERATOR_CREDENTIAL
+                    .scope(
+                        cap_sg2,
+                        service.execute_prepare_execution_at_with_before_dispatch(
+                            &store,
+                            &host_ctx,
+                            input_sg2,
+                            2_000,
+                            Some(Box::new(move |s: &mut Session| {
+                                Box::pin(async move {
+                                    s.stop_dispatch_group(
+                                        &admin_sg2,
+                                        &scope_sg2_hook,
+                                        &tid_sg2_hook,
+                                        "stop_group_pre_dispatch",
+                                        2_000,
+                                    )
+                                    .await
+                                    .map(|_| ())
+                                })
+                            })),
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(out_sg2, OperatorOutcome::Error(_)),
+                    "group stopped before dispatch must fail atomically, got {out_sg2:?}"
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_sg2);
+
+                // (2) Sibling call in Uncertain + execution_closed == true ->
+                //     direct check_ticket_unfinishable_in_session returns ticket_unfinishable
+                //     (whereas unclosed Uncertain is NOT dead_uncertain; end-to-end hits
+                //     root_call_open before reconciliation and ticket_unfinishable after).
+                let (scope_uc, ticket_uc) = make_ticket(
+                    "unfinuc",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    1_000,
+                    1_000,
+                )
+                .await;
+                let (res_uc0, _) = send_pe_wire(
+                    host_peer.clone(),
+                    make_pe_input(
+                        &ticket_uc.id,
+                        "r0",
+                        ExecutionSide::Candidate,
+                        mandatory_context,
+                        "task-input-unfinuc-r0",
+                        50,
+                        3_600,
+                    ),
+                )
+                .await;
+                let prep_uc0: PrepareExecutionResponse =
+                    serde_json::from_value(res_uc0.unwrap()).unwrap();
+                let call_uc0 = store
+                    .budget_call(&admin_ctx, &scope_uc, &prep_uc0.call_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                store
+                    .mark_budget_call_uncertain(
+                        &host_ctx,
+                        &BudgetCallFence {
+                            billing_scope: scope_uc.clone(),
+                            call_id: call_uc0.call_id.clone(),
+                            actual_input_digest: call_uc0.actual_input_digest.clone(),
+                            lease_token: call_uc0.lease_token.clone(),
+                            lease_epoch: call_uc0.lease_epoch,
+                            now: 2_100,
+                        },
+                        "uncertain_for_unfinishable_test",
+                    )
+                    .await
+                    .unwrap();
+                let ticket_uc_live: ReadEvaluationTicket = {
+                    let mut s = store.session().await.unwrap();
+                    let t = crate::streaming_evaluator::need_record(
+                        &mut s,
+                        &host_ctx,
+                        TICKET_KIND,
+                        &ticket_uc.id,
+                    )
+                    .await
+                    .unwrap();
+                    drop(s);
+                    t
+                };
+                let task_uc1 =
+                    broker_view_for_ticket(&ticket_uc_live, "r1", ExecutionSide::Candidate)
+                        .unwrap();
+                let call_uc1_id = formal_call_id(&task_uc1.request_digest).unwrap();
+                // Before execution_closed=true, check_ticket_unfinishable_in_session returns Ok(()).
+                {
+                    let mut s = store.session().await.unwrap();
+                    check_ticket_unfinishable_in_session(
+                        &mut s,
+                        &host_ctx,
+                        &scope_uc,
+                        &ticket_uc_live,
+                        &call_uc1_id,
+                    )
+                    .await
+                    .unwrap();
+                    drop(s);
+                }
+                // Close execution while still Uncertain -> dead_uncertain fires TicketUnfinishable!
+                store
+                    .close_budget_call_execution(
+                        &host_ctx,
+                        &scope_uc,
+                        &prep_uc0.call_id,
+                        &prep_uc0.dispatch_id,
+                        "uncertain_closed_for_test",
+                        2_110,
+                    )
+                    .await
+                    .unwrap();
+                let db_before_uc = dump_sqlite_all_tables(&db_path);
+                {
+                    let mut s = store.session().await.unwrap();
+                    let direct_uc = check_ticket_unfinishable_in_session(
+                        &mut s,
+                        &host_ctx,
+                        &scope_uc,
+                        &ticket_uc_live,
+                        &call_uc1_id,
+                    )
+                    .await;
+                    assert!(
+                        matches!(
+                            direct_uc,
+                            Err(OperatorOutcome::Coded(
+                                FormalOperatorRefusal::StateConflict(
+                                    FormalStateConflictState::TicketUnfinishable
+                                )
+                            ))
+                        ),
+                        "closed Uncertain sibling must yield TicketUnfinishable, got {direct_uc:?}"
+                    );
+                    drop(s);
+                }
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_uc);
+                // End-to-end before reconciliation hits root_call_open first; after Admin
+                // reconciliation to Finalized (response_usable=None) hits ticket_unfinishable.
+                let (res_uc_open, raw_uc_open) = send_pe_wire(
+                    host_peer.clone(),
+                    make_pe_input(
+                        &ticket_uc.id,
+                        "r1",
+                        ExecutionSide::Candidate,
+                        mandatory_context,
+                        "task-input-unfinuc-r1",
+                        50,
+                        3_600,
+                    ),
+                )
+                .await;
+                assert!(res_uc_open.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw_uc_open)["error"]["details"]["state"],
+                    "root_call_open"
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_uc);
+                store
+                    .reconcile_budget_call_cost(
+                        &admin_ctx,
+                        &scope_uc,
+                        &prep_uc0.call_id,
+                        &UsageCharge {
+                            amount_micros: 10,
+                            currency: "USD".into(),
+                            pricing_version: "pricing-v1".into(),
+                            provider_request_id: "rec-unfinuc-r0".into(),
+                            usage_record_id: "rec-unfinuc-usage-r0".into(),
+                            output_digest: None,
+                        },
+                        2_120,
+                    )
+                    .await
+                    .unwrap();
+                let db_after_rec_uc = dump_sqlite_all_tables(&db_path);
+                let (res_uc_fin, raw_uc_fin) = send_pe_wire(
+                    host_peer.clone(),
+                    make_pe_input(
+                        &ticket_uc.id,
+                        "r1",
+                        ExecutionSide::Candidate,
+                        mandatory_context,
+                        "task-input-unfinuc-r1",
+                        50,
+                        3_600,
+                    ),
+                )
+                .await;
+                assert!(res_uc_fin.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw_uc_fin)["error"]["details"]["state"],
+                    "ticket_unfinishable"
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_after_rec_uc);
+
+                // (3a) ticket.executor_actor != ctx.actor() on fresh call -> Forbidden, zero writes.
+                let (_scope_ea1, ticket_ea1) = make_ticket(
+                    "exactor1",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    1_000,
+                    1_000,
+                )
+                .await;
+                let ea1_sid =
+                    crate::streaming_evaluator::storage_id(TICKET_KIND, &ticket_ea1.id).unwrap();
+                exec_sqlite_expect_changed(
+                    &db_path,
+                    "UPDATE objects SET body = json_set(body, '$.payload.executor_actor', 'other-executor-actor') WHERE namespace='n' AND kind='artifact' AND id=?",
+                    &[&ea1_sid],
+                );
+                let db_before_ea1 = dump_sqlite_all_tables(&db_path);
+                let inp_ea1 = make_pe_input(
+                    &ticket_ea1.id,
+                    "r0",
+                    ExecutionSide::Candidate,
+                    mandatory_context,
+                    "task-input-exactor1-r0",
+                    50,
+                    3_600,
+                );
+                let out_ea1 = OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(host_peer.clone(), &inp_ea1),
+                        service.execute_prepare_execution_at(
+                            &store,
+                            &host_ctx,
+                            inp_ea1.clone(),
+                            2_200,
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(out_ea1, OperatorOutcome::Error(Error::Forbidden)),
+                    "fresh call with mismatched ticket.executor_actor must return Forbidden, got {out_ea1:?}"
+                );
+                let (res_ea1_w, raw_ea1_w) = send_pe_wire(host_peer.clone(), inp_ea1).await;
+                assert!(res_ea1_w.is_err());
+                assert_eq!(decode_framed_wire(&raw_ea1_w), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_ea1);
+
+                // (3b) ticket.executor_actor != ctx.actor() on DISPATCHED REPLAY path ->
+                //      Forbidden, zero writes! Removing `ticket.executor_actor != ctx.actor()`
+                //      allows ReplayDispatched to succeed and turns this single-layer RED.
+                let (_scope_ea2, ticket_ea2) = make_ticket(
+                    "exactor2",
+                    &cid_main,
+                    &bundle_main.digest,
+                    &sbr_main.baseline_bundle_digest,
+                    1_000,
+                    1_000,
+                )
+                .await;
+                let inp_ea2 = make_pe_input(
+                    &ticket_ea2.id,
+                    "r0",
+                    ExecutionSide::Candidate,
+                    mandatory_context,
+                    "task-input-exactor2-r0",
+                    50,
+                    3_600,
+                );
+                send_pe_wire(host_peer.clone(), inp_ea2.clone())
+                    .await
+                    .0
+                    .unwrap();
+                let ea2_sid =
+                    crate::streaming_evaluator::storage_id(TICKET_KIND, &ticket_ea2.id).unwrap();
+                exec_sqlite_expect_changed(
+                    &db_path,
+                    "UPDATE objects SET body = json_set(body, '$.payload.executor_actor', 'other-executor-actor') WHERE namespace='n' AND kind='artifact' AND id=?",
+                    &[&ea2_sid],
+                );
+                let db_before_ea2 = dump_sqlite_all_tables(&db_path);
+                let out_ea2 = OPERATOR_CREDENTIAL
+                    .scope(
+                        make_host_cap(host_peer.clone(), &inp_ea2),
+                        service.execute_prepare_execution_at(
+                            &store,
+                            &host_ctx,
+                            inp_ea2.clone(),
+                            2_300,
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(out_ea2, OperatorOutcome::Error(Error::Forbidden)),
+                    "dispatched replay with mismatched ticket.executor_actor must return Forbidden, got {out_ea2:?}"
+                );
+                let (res_ea2_w, raw_ea2_w) = send_pe_wire(host_peer.clone(), inp_ea2).await;
+                assert!(res_ea2_w.is_err());
+                assert_eq!(decode_framed_wire(&raw_ea2_w), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_ea2);
+
+                // (4) Defense-in-depth checks in PrepareExecution:
+                //     (4a) `verified_billing != control.billing_scope` is structurally
+                //          unreachable on single-layer mutation because both `control`
+                //          and `verify_formal_task_in_session -> live_task_candidate_in_session`
+                //          read the identical `registered_evaluation_control_v41` record by
+                //          `ticket.registration_id` within the same SQLite transaction `s`,
+                //          already guarded by `control_digest != ticket.registration_digest`.
+                //     (4b) Direct tests of `FormalTransportCapability::validate_in_session`
+                //          (on full preflight, peer/self-report/provider/host/model bindings
+                //          are first intercepted by `verify_v3_host_operator_peer`,
+                //          `check_v3_provider_sampling_in_session`, `prepare_formal_task_in_session`,
+                //          and `verify_host_application_snapshot`).
+                {
+                    let (scope_cap, ticket_cap) = make_ticket(
+                        "capval",
+                        &cid_main,
+                        &bundle_main.digest,
+                        &sbr_main.baseline_bundle_digest,
+                        1_000,
+                        1_000,
+                    )
+                    .await;
+                    let (_call_cap, sample_req) = seed_reserved(
+                        &scope_cap,
+                        &ticket_cap.id,
+                        "r0",
+                        ExecutionSide::Candidate,
+                        "task-input-capval-r0",
+                        50,
+                        "capval-tok-0",
+                        1_400,
+                        9_000_000_000,
+                    )
+                    .await;
+                    let cap_input = make_pe_input(
+                        &ticket_cap.id,
+                        "r0",
+                        ExecutionSide::Candidate,
+                        mandatory_context,
+                        "task-input-capval-r0",
+                        50,
+                        3_600,
+                    );
+                    let mut s = store.session().await.unwrap();
+                    let (_prov_v3, mut valid_cap) = check_v3_provider_sampling_in_session(
+                        &mut s,
+                        &host_ctx,
+                        &prov.id,
+                        &loaded,
+                        host_peer.uid(),
+                        host_peer.pid().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    // Positive control passes under matching OPERATOR_CREDENTIAL.
+                    OPERATOR_CREDENTIAL
+                        .scope(
+                            make_host_cap(host_peer.clone(), &cap_input),
+                            valid_cap.validate_in_session(&mut s, &host_ctx, &sample_req),
+                        )
+                        .await
+                        .unwrap();
+                    // Tampering each binding in FormalTransportCapability or request.model_digest fails!
+                    let orig_prov_digest = valid_cap.provider_digest.clone();
+                    valid_cap.provider_digest = hash(b"wrong-prov-digest");
+                    assert!(
+                        OPERATOR_CREDENTIAL
+                            .scope(
+                                make_host_cap(host_peer.clone(), &cap_input),
+                                valid_cap.validate_in_session(&mut s, &host_ctx, &sample_req),
+                            )
+                            .await
+                            .is_err()
+                    );
+                    valid_cap.provider_digest = orig_prov_digest;
+
+                    let orig_host_digest = valid_cap.host_digest.clone();
+                    valid_cap.host_digest = hash(b"wrong-host-digest");
+                    assert!(
+                        OPERATOR_CREDENTIAL
+                            .scope(
+                                make_host_cap(host_peer.clone(), &cap_input),
+                                valid_cap.validate_in_session(&mut s, &host_ctx, &sample_req),
+                            )
+                            .await
+                            .is_err()
+                    );
+                    valid_cap.host_digest = orig_host_digest;
+
+                    let orig_pid = valid_cap.pid;
+                    valid_cap.pid += 1;
+                    assert!(
+                        OPERATOR_CREDENTIAL
+                            .scope(
+                                make_host_cap(host_peer.clone(), &cap_input),
+                                valid_cap.validate_in_session(&mut s, &host_ctx, &sample_req),
+                            )
+                            .await
+                            .is_err()
+                    );
+                    valid_cap.pid = orig_pid;
+
+                    let orig_uid = valid_cap.uid;
+                    valid_cap.uid += 1;
+                    assert!(
+                        OPERATOR_CREDENTIAL
+                            .scope(
+                                make_host_cap(host_peer.clone(), &cap_input),
+                                valid_cap.validate_in_session(&mut s, &host_ctx, &sample_req),
+                            )
+                            .await
+                            .is_err()
+                    );
+                    valid_cap.uid = orig_uid;
+
+                    let mut bad_model_req = sample_req.clone();
+                    bad_model_req.model_digest = hash(b"wrong-model-digest");
+                    assert!(
+                        OPERATOR_CREDENTIAL
+                            .scope(
+                                make_host_cap(host_peer.clone(), &cap_input),
+                                valid_cap.validate_in_session(&mut s, &host_ctx, &bad_model_req),
+                            )
+                            .await
+                            .is_err()
+                    );
+                    drop(s);
+                }
+
+                // (4c) `!decision.new_dispatch` is intercepted FIRST by preflight
+                //      (`ReplayDispatched` for any call already outside `Reserved`), and
+                //      SECOND by `start_execution_in_session` (`call.state != Reserved`
+                //      refused BEFORE `begin_budget_dispatch`, which is the only place
+                //      that can return `new_dispatch: false`). Prove the 2nd-line guard
+                //      by transitioning the reserved call to Dispatched inside the
+                //      before_dispatch hook: start_execution_in_session refuses and rolls
+                //      back atomically with zero writes!
+                {
+                    let (scope_nd, ticket_nd) = make_ticket(
+                        "newdisp",
+                        &cid_main,
+                        &bundle_main.digest,
+                        &sbr_main.baseline_bundle_digest,
+                        1_000,
+                        1_000,
+                    )
+                    .await;
+                    let (res_nd, _) = seed_reserved(
+                        &scope_nd,
+                        &ticket_nd.id,
+                        "r0",
+                        ExecutionSide::Candidate,
+                        "task-input-newdisp-r0",
+                        50,
+                        "newdisp-tok-0",
+                        1_400,
+                        9_000_000_000,
+                    )
+                    .await;
+                    let db_before_nd = dump_sqlite_all_tables(&db_path);
+                    let inp_nd = make_pe_input(
+                        &ticket_nd.id,
+                        "r0",
+                        ExecutionSide::Candidate,
+                        mandatory_context,
+                        "task-input-newdisp-r0",
+                        50,
+                        3_600,
+                    );
+                    let cap_nd = make_host_cap(host_peer.clone(), &inp_nd);
+                    let host_ctx_nd = host_ctx.clone();
+                    let fence_nd = BudgetCallFence {
+                        billing_scope: scope_nd.clone(),
+                        call_id: res_nd.call_id.clone(),
+                        actual_input_digest: res_nd.actual_input_digest.clone(),
+                        lease_token: res_nd.lease_token.clone(),
+                        lease_epoch: res_nd.lease_epoch,
+                        now: 2_000,
+                    };
+                    let out_nd = OPERATOR_CREDENTIAL
+                        .scope(
+                            cap_nd,
+                            service.execute_prepare_execution_at_with_before_dispatch(
+                                &store,
+                                &host_ctx,
+                                inp_nd,
+                                2_000,
+                                Some(Box::new(move |s: &mut Session| {
+                                    Box::pin(async move {
+                                        s.begin_budget_dispatch(&host_ctx_nd, &fence_nd)
+                                            .await
+                                            .map(|_| ())
+                                    })
+                                })),
+                            ),
+                        )
+                        .await;
+                    assert!(
+                        matches!(
+                            out_nd,
+                            OperatorOutcome::Error(Error::Conflict(ref msg))
+                                if msg == "budget call is not a reserved member of this ticket"
+                        ),
+                        "2nd-line guard in start_execution_in_session must intercept non-Reserved call before begin_budget_dispatch, got {out_nd:?}"
+                    );
+                    assert_eq!(dump_sqlite_all_tables(&db_path), db_before_nd);
+                }
+            }
+
+            // =================================================================
             // SECTION 4 (Exact-one profile node fallback): 0 / 1 / 2 profile nodes in
             // ticket.candidate_dependency_binding.nodes when compiler-binding is unreadable
             // =================================================================
