@@ -33,6 +33,7 @@ HELPER = str(Path(sys.argv[3]).resolve())
 DDL = Path(sys.argv[4]).read_text() if len(sys.argv) > 4 else None
 ADMIN = "probe-admin-token-0123456789"
 AGENT = "probe-agent-token-0123456789"
+MANAGE_NS = f"rsia-spike-ns-{os.getpid()}-{time.time_ns()}"
 BASE = Path(tempfile.mkdtemp(prefix="retreat-")).resolve()
 os.umask(0o077)
 
@@ -48,7 +49,12 @@ def free_port():
 
 
 def env(**extra):
-    clean = {k: v for k, v in os.environ.items() if not k.startswith("RSIA_") and "proxy" not in k.lower()}
+    clean = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("RSIA_")
+        and "proxy" not in k.lower()
+        and k not in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+    }
     return {**clean, "PYTHONDONTWRITEBYTECODE": "1", **extra}
 
 
@@ -126,7 +132,7 @@ def backup_create(data, name, label):
         request.write_text(json.dumps({"schema_version": "rsia.management.backup_create.v1",
                                        "request_key": name, "relative_name": name}))
         def manage(*args):
-            r = subprocess.run([BINARY, "manage", *args, "--url", f"http://127.0.0.1:{port}"], capture_output=True,
+            r = subprocess.run([BINARY, "manage", *args, "--url", f"http://127.0.0.1:{port}", "--namespace", MANAGE_NS], capture_output=True,
                                text=True, timeout=60, env=env(RSIA_MANAGEMENT_TOKEN=ADMIN))
             return r.returncode, r.stdout.strip(), r.stderr.strip()
         code, out, err = manage("backup.create", "--request-file", str(request))
@@ -233,7 +239,7 @@ def direct_backup_arm():
         request.write_text(json.dumps({"schema_version": "rsia.management.source_revoke.v1", "request_key": "first",
                                        "source_kind": "run", "source_id": "probe-run"}))
         r = subprocess.run([BINARY, "manage", "source.revoke", "--request-file", str(request), "--url",
-                            f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=60,
+                            f"http://127.0.0.1:{port}", "--namespace", MANAGE_NS], capture_output=True, text=True, timeout=60,
                            env=env(RSIA_MANAGEMENT_TOKEN=ADMIN))
         show(f"[F] first revocation on the restored instance: manage source.revoke exit={r.returncode}")
         for _ in range(100):
@@ -260,7 +266,7 @@ def product_revocation_probe():
         request.write_text(json.dumps({"schema_version": "rsia.management.source_revoke.v1", "request_key": "after-backup",
                                        "source_kind": "run", "source_id": "probe-run"}))
         r = subprocess.run([BINARY, "manage", "source.revoke", "--request-file", str(request), "--url",
-                            f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=60,
+                            f"http://127.0.0.1:{port}", "--namespace", MANAGE_NS], capture_output=True, text=True, timeout=60,
                            env=env(RSIA_MANAGEMENT_TOKEN=ADMIN))
         show(f"[R] source.revoke on the live directory after the backup exit={r.returncode}")
         for _ in range(100):

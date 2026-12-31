@@ -12,18 +12,32 @@ use crate::service_registration::{
     check_endpoint_credential, loopback_endpoint, verify_stored_registration,
 };
 use async_trait::async_trait;
+use evo_core::contract::RunProjection;
 use evo_core::model_protocol::{
     ModelProtocolId, RoutedChatProjectionInput, project_routed_chat_v1, routed_model_name,
+    routed_sampling_digest_v1,
 };
 use evo_core::optimization::ModelRequest;
 use evo_core::routing::SamplingProfile;
-use evo_core::{Error, Result, fingerprint, identifier};
+use evo_core::{Error, Result, canonical_fingerprint, fingerprint, identifier, text};
 use evo_storage::routing::ServiceRegistration;
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const CURRENCY: &str = "USD";
+/// Upper bound on a single model-projection development execution call timeout
+/// (plan2:D-123).
+const DEVELOPMENT_EXECUTION_MAX_TIMEOUT_MS: u64 = 120_000;
+
+/// Projected ChatCompletions wire body for a model-projection development task
+/// evaluation (plan2:D-97, plan2:D-123).
+#[derive(Debug, Clone)]
+pub(crate) struct DevelopmentChatPayload {
+    pub(crate) wire_utf8: Vec<u8>,
+    pub(crate) payload_digest: String,
+    pub(crate) sampling_digest: String,
+}
 
 /// The stored fields that only sending needs.
 #[derive(Deserialize)]
@@ -137,6 +151,127 @@ impl RoutedServiceTransport {
 
     pub fn model_digest(&self) -> &str {
         &self.projection.model_digest
+    }
+
+    pub(crate) fn service_id(&self) -> &str {
+        &self.service_id
+    }
+
+    pub(crate) fn pricing_version(&self) -> &str {
+        &self.pricing_version
+    }
+
+    pub(crate) fn currency(&self) -> &'static str {
+        CURRENCY
+    }
+
+    /// Effective timeout for a single model-projection development execution
+    /// call, clamped to at most 120 s (plan2:D-123).
+    pub fn development_execution_timeout_ms(&self) -> u64 {
+        self.timeout_ms.min(DEVELOPMENT_EXECUTION_MAX_TIMEOUT_MS)
+    }
+
+    /// Projects a model-projection development task request onto this routed
+    /// service's ChatCompletions wire. Every field outside the evaluated
+    /// bundle's skill projection (`messages[1].content`) is identical for
+    /// parent and candidate (plan2:D-97, plan2:H2-14).
+    pub(crate) fn project_development_chat(
+        &self,
+        system_contract: &str,
+        projection: &RunProjection,
+        task_prompt_utf8: &str,
+    ) -> Result<DevelopmentChatPayload> {
+        text(system_contract, "development system contract", 128 * 1024)?;
+        text(task_prompt_utf8, "development task prompt", 128 * 1024)?;
+        let skill_projection_utf8 = serde_json::to_string(&json!({
+            "instructions": &projection.instructions,
+            "tools": &projection.tools,
+        }))
+        .map_err(|_| Error::Internal)?;
+        text(
+            &skill_projection_utf8,
+            "development skill projection",
+            128 * 1024,
+        )?;
+        if self.projection.max_output_tokens == 0 || self.projection.max_output_tokens > 32768 {
+            return Err(Error::Invalid("invalid chat projection bounds".into()));
+        }
+        let messages = vec![
+            json!({"role": "system", "content": system_contract}),
+            json!({"role": "system", "content": skill_projection_utf8}),
+            json!({"role": "user", "content": task_prompt_utf8}),
+        ];
+        let mut payload = json!({
+            "model": &self.provider_model,
+            "messages": messages,
+            "max_tokens": self.projection.max_output_tokens,
+        });
+        if self.projection.sampling_profile == SamplingProfile::TemperatureZeroV1 {
+            payload["temperature"] = json!(0);
+        }
+        let sampling_digest = routed_sampling_digest_v1(
+            self.projection.protocol_id,
+            self.projection.sampling_profile,
+        )?;
+        let payload_digest = canonical_fingerprint(&json!({
+            "algorithm_version": "rsia.chat_payload.sha256.cjson.v1",
+            "payload": &payload,
+            "protocol_id": self.projection.protocol_id,
+            "schema_version": "rsia.chat_payload_projection.v1",
+        }))?;
+        let wire_utf8 = serde_json::to_vec(&payload).map_err(|_| Error::Internal)?;
+        Ok(DevelopmentChatPayload {
+            wire_utf8,
+            payload_digest,
+            sampling_digest,
+        })
+    }
+
+    pub(crate) fn worst_case_micros_for_wire(&self, wire_utf8: &[u8]) -> Result<i64> {
+        worst_case(
+            wire_utf8.len(),
+            self.projection.max_output_tokens,
+            self.input_micros_per_mtok,
+            self.output_micros_per_mtok,
+        )
+    }
+
+    /// Sends one already-projected development execution wire payload over
+    /// `send_bounded_chat`, clamping timeout to `min(service.timeout_ms, 120_000)`
+    /// (plan2:D-123). Never retries and never falls back to another service.
+    pub(crate) async fn execute_development_wire(
+        &self,
+        wire_utf8: &[u8],
+    ) -> Result<TransportCompletion> {
+        let timeout_ms = self.development_execution_timeout_ms();
+        let response = send_bounded_chat(BoundedChatCall {
+            endpoint: &self.endpoint,
+            credential: &self.credential,
+            wire: wire_utf8,
+            timeout_ms,
+            expected_model: &self.provider_model,
+            input_micros_per_million_tokens: self.input_micros_per_mtok,
+            output_micros_per_million_tokens: self.output_micros_per_mtok,
+            allow_empty_output: false,
+        })
+        .await?;
+        let body: Value = serde_json::from_str(&response.body).map_err(|_| Error::Internal)?;
+        if body["choices"][0]["finish_reason"] == "content_filter" {
+            return Err(Error::Conflict(
+                "provider filtered the content; usage unresolved".into(),
+            ));
+        }
+        let usage = fingerprint(&(response.id.as_str(), &response.usage))?;
+        Ok(TransportCompletion {
+            response_id: response.id.clone(),
+            provider_request_id: response.id,
+            usage_record_id: format!("usage-{}", &usage[..32]),
+            actual_model_digest: self.projection.model_digest.clone(),
+            output: response.output,
+            actual_cost_micros: response.actual_cost_micros,
+            currency: CURRENCY.into(),
+            pricing_version: self.pricing_version.clone(),
+        })
     }
 }
 

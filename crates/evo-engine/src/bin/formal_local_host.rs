@@ -97,6 +97,17 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+enum HostFailure {
+    Engine(Error),
+    CodedOperatorRefusal(evo_engine::formal_authority::FormalOperatorRefusal),
+}
+
+impl From<Error> for HostFailure {
+    fn from(error: Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
 #[tokio::main]
 async fn async_main() -> std::process::ExitCode {
     match run().await {
@@ -104,7 +115,11 @@ async fn async_main() -> std::process::ExitCode {
             println!("{value}");
             std::process::ExitCode::SUCCESS
         }
-        Err(error) => {
+        Err(HostFailure::CodedOperatorRefusal(refusal)) => {
+            eprintln!("{}", refusal.to_client_refusal());
+            std::process::ExitCode::from(2)
+        }
+        Err(HostFailure::Engine(error)) => {
             // Error variants carry no credentials, protected inputs or oracle.
             let code = match &error {
                 Error::Forbidden => "forbidden",
@@ -129,14 +144,16 @@ async fn async_main() -> std::process::ExitCode {
         }
     }
 }
-async fn run() -> Result<serde_json::Value> {
+async fn run() -> std::result::Result<serde_json::Value, HostFailure> {
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Internal)?;
     if bytes.len() > 1024 * 1024 {
-        return Err(Error::Invalid("host command exceeds bound".into()));
+        return Err(HostFailure::Engine(Error::Invalid(
+            "host command exceeds bound".into(),
+        )));
     }
     let command: Command = serde_json::from_slice(&bytes)
         .map_err(|_| Error::Invalid("invalid host command".into()))?;
@@ -155,7 +172,9 @@ async fn run() -> Result<serde_json::Value> {
         connections,
     } = command
     {
-        return authority(database, *host, principals, socket, connections).await;
+        return authority(database, *host, principals, socket, connections)
+            .await
+            .map_err(HostFailure::from);
     }
     if let Command::Operator {
         socket,
@@ -204,7 +223,7 @@ async fn run() -> Result<serde_json::Value> {
             ..
         } => (database, namespace, actor, Role::Evaluator),
         Command::Fixture { .. } | Command::Authority { .. } | Command::Operator { .. } => {
-            return Err(Error::Internal);
+            return Err(HostFailure::Engine(Error::Internal));
         }
     };
     // These launch fields are trusted supervisor input. Skill and task text
@@ -234,7 +253,7 @@ async fn run() -> Result<serde_json::Value> {
     }
     .await;
     store.close().await;
-    result
+    result.map_err(HostFailure::from)
 }
 async fn execute(ctx: &Context, store: &Store, command: Command) -> Result<serde_json::Value> {
     match command {
@@ -368,25 +387,29 @@ async fn operator(
     expected_authority_uid: u32,
     credential_environment_key: String,
     command: evo_engine::formal_authority::FormalOperatorCommand,
-) -> Result<serde_json::Value> {
+) -> std::result::Result<serde_json::Value, HostFailure> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     evo_core::identifier(&credential_environment_key)?;
+    let is_approve = matches!(
+        command,
+        evo_engine::formal_authority::FormalOperatorCommand::Approve { .. }
+    );
     let mut stream = tokio::net::UnixStream::connect(socket)
         .await
         .map_err(|_| Error::Forbidden)?;
     let peer = stream.peer_cred().map_err(|_| Error::Forbidden)?;
     if peer.uid() != expected_authority_uid {
-        return Err(Error::Forbidden);
+        return Err(Error::Forbidden.into());
     }
     let credential = std::env::var(credential_environment_key).map_err(|_| Error::Forbidden)?;
     if credential.len() < 32 || credential.len() > 4096 {
-        return Err(Error::Forbidden);
+        return Err(Error::Forbidden.into());
     }
     let mut bytes =
         serde_json::to_vec(&serde_json::json!({"credential":credential,"command":command}))
             .map_err(|_| Error::Internal)?;
     if bytes.len() > 1024 * 1024 {
-        return Err(Error::Forbidden);
+        return Err(Error::Forbidden.into());
     }
     stream
         .write_u32(u32::try_from(bytes.len()).map_err(|_| Error::Internal)?)
@@ -402,12 +425,36 @@ async fn operator(
         .map_err(|_| Error::Cancelled)?
         .map_err(|_| Error::Internal)? as usize;
     if size == 0 || size > 1024 * 1024 {
-        return Err(Error::Forbidden);
+        return Err(Error::Forbidden.into());
     }
     let mut response = vec![0; size];
     stream
         .read_exact(&mut response)
         .await
         .map_err(|_| Error::Internal)?;
-    evo_engine::formal_authority::decode_formal_operator_response(&response)
+    match evo_engine::formal_authority::decode_formal_operator_response_typed(&response) {
+        Ok(value) => {
+            if is_approve
+                && let Some(inner) = value.get("value")
+                && let Some(notice) =
+                    evo_engine::formal_authority::approve_supersedes_non_parent_notice(inner)
+            {
+                eprintln!("{notice}");
+            }
+            Ok(value)
+        }
+        Err(evo_engine::formal_authority::DecodedOperatorError::ClockRegressed) => {
+            Err(Error::ClockRegressed.into())
+        }
+        Err(evo_engine::formal_authority::DecodedOperatorError::Capacity(details)) => {
+            Err(Error::Capacity(details).into())
+        }
+        Err(evo_engine::formal_authority::DecodedOperatorError::Coded(refusal)) => {
+            Err(HostFailure::CodedOperatorRefusal(refusal))
+        }
+        Err(
+            evo_engine::formal_authority::DecodedOperatorError::BareRefused
+            | evo_engine::formal_authority::DecodedOperatorError::Malformed,
+        ) => Err(Error::Forbidden.into()),
+    }
 }
