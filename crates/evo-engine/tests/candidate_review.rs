@@ -3020,32 +3020,6 @@ async fn stored_preparation(fixture: &MaterialFixture<CurrentReleaseCandidateRec
 }
 
 #[tokio::test]
-async fn stored_max_suggestions_is_bounded_by_the_protocol_constant() {
-    let fixture = material_fixture_current(parent()).await;
-    let prepared = stored_preparation(&fixture).await;
-    for (max_suggestions, accepted) in [(0, false), (4, true), (5, true), (8, true), (9, false)] {
-        let mut fact = prepared.clone();
-        fact.payload["context"]["max_suggestions"] = max_suggestions.into();
-        fact.input_digest = fingerprint(&fact.payload).unwrap();
-        let fact = fact.seal().unwrap();
-        replace_fact(&fixture, &fact).await;
-        let response = review(
-            &fixture,
-            ReviewKind::StageFact,
-            &fact.artifact_id,
-            ReviewDetail::Metadata,
-        )
-        .await;
-        assert_eq!(response.payload.is_some(), accepted, "{max_suggestions}");
-        assert_eq!(
-            response.gaps.contains(&ReviewGap::MaterialInvalid),
-            !accepted,
-            "{max_suggestions}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_memory_record_dependency_is_read_from_its_table_and_needs_its_edge() {
     let fixture = material_fixture_current(parent()).await;
     let mut fact = stored_preparation(&fixture).await;

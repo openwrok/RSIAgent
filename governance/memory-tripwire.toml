@@ -1,3 +1,4 @@
+# DRAFT / NOT FINAL: the sealed plan2:A1-07 check on 2026-12-30 did not pass; these tripwire rules may change while extraction remains disabled.
 # Tripwire rules (plan2:AM-11, plan2:D-64). Text that matches is replaced by
 # `[REDACTED:<rule_id>]` before anything is extracted from it. Any change here
 # means rerunning the plan2:A1-07 check.

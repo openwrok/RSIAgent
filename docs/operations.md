@@ -205,13 +205,11 @@ What an approval does not prove:
 
 ## Polling findings outside a session (`rsia findings`)
 
-> **Availability note:** `view.findings.list` is not yet wired on `rsia serve`. Until the server wires `view.findings.list`, running `rsia findings` against a live `rsia serve` receives `400 management_operation_not_wired` and exits with code `2`.
-
 `rsia findings` queries `view.findings.list` over the loopback management endpoint using an Observer token file, writes `items` as JSON to stdout, and returns one of four exit codes (plan2:H3-05, plan2:AM-56):
 
 - `0`: query succeeded and no matching unacknowledged `warn`/`critical` findings exist.
 - `1`: query succeeded and one or more matching unacknowledged `warn`/`critical` findings exist.
-- `2`: invalid arguments, token/state-file/handler configuration or I/O error (including `state_lock_failed` or `state_lock_timeout`), or non-200 / malformed server response (including `400 management_operation_not_wired` while the server view is unwired, or `401`/`403` authentication failures).
+- `2`: invalid arguments, token/state-file/handler configuration or I/O error (including `state_lock_failed` or `state_lock_timeout`), or non-200 / malformed server response (for example `401`/`403` authentication failures).
 - `3`: server endpoint is unreachable or timed out.
 
 File and concurrency requirements:

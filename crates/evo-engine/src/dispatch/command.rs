@@ -16,6 +16,7 @@
 //! `optimization.source_selection.grant`, which store no idempotency row.
 use super::*;
 use evo_core::management_registry::{ExecutionKind, Plane, RoleRequirement, lookup};
+use evo_storage::memory::banks::InstanceKind;
 use serde_json::Map;
 use std::future::Future;
 
@@ -73,16 +74,19 @@ pub struct CommandRefusal {
 }
 
 /// Read-only process configuration that commands are judged under.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandConfig {
     /// One identity per role and no host classes.
     pub single_identity: bool,
+    /// Instance kind governing allowed memory bank `data_use` (plan2:D-36).
+    pub instance_kind: InstanceKind,
 }
 
 impl Default for CommandConfig {
     fn default() -> Self {
         Self {
             single_identity: true,
+            instance_kind: InstanceKind::PersistentDev,
         }
     }
 }
@@ -90,6 +94,16 @@ impl Default for CommandConfig {
 /// The refusals that answer with their own code (plan2:D-107): operation, code,
 /// HTTP status. The status of an answer comes from here only.
 const ERROR_CODES: &[(&str, &str, u16)] = &[
+    ("memory.bank.create", "invalid_input", 400),
+    ("memory.bank.create", "data_use_instance_mismatch", 409),
+    ("memory.bank.create", "bank_exists", 409),
+    ("memory.bank.create", "memory_capacity_exceeded", 409),
+    ("memory.bank.create", "write_deadline_exceeded", 503),
+    ("memory.bank.configure", "invalid_input", 400),
+    ("memory.bank.configure", "bank_archived", 409),
+    ("memory.bank.configure", "write_deadline_exceeded", 503),
+    ("memory.bank.archive", "invalid_input", 400),
+    ("memory.bank.archive", "write_deadline_exceeded", 503),
     ("budget.root.amend", "invalid_input", 400),
     ("budget.root.amend", "invalid_budget_amend_payload", 400),
     ("budget.root.amend", "root_budget_stopped", 409),
@@ -106,7 +120,49 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("service.routing.bind", "routing_service_code_changed", 409),
     ("service.routing.bind", "routing_binding_conflict", 409),
     ("service.routing.bind", "routing_capacity_exceeded", 409),
+    ("development.edit_template.register", "invalid_input", 400),
+    ("development.edit_template.register", "already_exists", 409),
+    (
+        "development.edit_template.register",
+        "dev_channel_forbidden_formal_instance",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "dev_parent_revoked",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "zero_skill_bundle_missing",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "parent_ambiguous",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "parent_release_unusable",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "step_inputs_mismatch",
+        409,
+    ),
+    ("development.improver_patch.register", "invalid_input", 400),
+    ("development.improver_patch.register", "already_exists", 409),
+    ("findings.ack", "invalid_input", 400),
+    ("findings.ack", "finding_not_ackable", 409),
+    ("findings.ack", "finding_ack_capacity_exceeded", 409),
 ];
+
+/// Submit-time structured refusals for wired `AsyncJob` operations whose
+/// registered codes carry typed `details` (plan2:D-123).
+const ASYNC_SUBMIT_ERROR_CODES: &[(&str, &str, u16)] =
+    &[("development.control.register", "invalid_input", 400)];
 
 /// The refusal an error of `operation` answers with: a registered refusal, or
 /// an `Error::Invalid` (400) or `Error::Conflict` (409) whose text is exactly a
@@ -119,6 +175,7 @@ pub fn command_refusal(
     let row = |code: &str| {
         ERROR_CODES
             .iter()
+            .chain(ASYNC_SUBMIT_ERROR_CODES.iter())
             .find(|row| row.0 == operation && row.1 == code)
     };
     match error {
@@ -225,7 +282,9 @@ impl ManagementDispatcher {
         let Some(entry) =
             lookup(operation).filter(|entry| entry.execution == ExecutionKind::SyncCommand)
         else {
-            let view = self.submit_status_view(ctx, operation, payload).await?;
+            let view = self
+                .submit_status_view_detailed(ctx, operation, payload)
+                .await?;
             return Ok(ManagementOutcome::Job(Box::new(view)));
         };
         if entry.plane != Plane::Dispatch {
@@ -312,14 +371,11 @@ mod tests {
 
     /// The families whose `run` still refuses. Wiring one takes it out of this
     /// list, and the register check then asks for all of its codes.
-    const UNWIRED: [&[&str]; 7] = [
-        &memory_bank::OPERATIONS,
+    const UNWIRED: [&[&str]; 4] = [
         &memory_records_correct::OPERATIONS,
-        &budget_amend::OPERATIONS,
-        &optimization_sources::OPERATIONS,
+        &["optimization.source_selection.grant"],
         &memory_policy::OPERATIONS,
         &dev_channel::OPERATIONS,
-        &findings_ack::OPERATIONS,
     ];
 
     /// A missing family arm answers `Internal`, so it fails both branches.
@@ -346,11 +402,34 @@ mod tests {
         let (_dir, dispatcher, admin) = fixture().await;
         let outcome = dispatcher
             .execute_with(&admin, PROBE, Value::Null, async |_, _, config, _, _| {
-                Ok(json!(config.single_identity))
+                Ok(json!({
+                    "single_identity": config.single_identity,
+                    "ephemeral": config.instance_kind == InstanceKind::EphemeralEval,
+                }))
             })
             .await
             .unwrap();
-        assert_eq!(result_of(outcome), json!(true));
+        assert_eq!(
+            result_of(outcome),
+            json!({"single_identity": true, "ephemeral": false})
+        );
+        let configured = dispatcher.with_command_config(CommandConfig {
+            single_identity: false,
+            instance_kind: InstanceKind::EphemeralEval,
+        });
+        let outcome = configured
+            .execute_with(&admin, PROBE, Value::Null, async |_, _, config, _, _| {
+                Ok(json!({
+                    "single_identity": config.single_identity,
+                    "ephemeral": config.instance_kind == InstanceKind::EphemeralEval,
+                }))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result_of(outcome),
+            json!({"single_identity": false, "ephemeral": true})
+        );
     }
 
     #[test]
@@ -614,6 +693,19 @@ mod tests {
             "dev_channel_subject_not_pending",
             [("producer_job_state", json!("unknown"))],
         ));
+        for field in [
+            "task_selectors",
+            "task_pool",
+            "evaluator",
+            "proposer_actor",
+            "executor_actor",
+            "grader_actor",
+        ] {
+            register::assert_details(&CommandError::detailed(
+                "invalid_input",
+                [("field", json!(field))],
+            ));
+        }
     }
 }
 

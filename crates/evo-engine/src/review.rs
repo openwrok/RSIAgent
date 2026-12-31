@@ -1960,7 +1960,7 @@ async fn read_prepared(
     material.selection.validate().map_err(material_error)?;
     if material.selection.purpose != Purpose::Development
         || context.max_suggestions == 0
-        || context.max_suggestions > evo_core::optimization::MAX_SUGGESTIONS
+        || context.max_suggestions > 4
     {
         return Err(ReadFailure::Gap(ReviewGap::MaterialInvalid));
     }

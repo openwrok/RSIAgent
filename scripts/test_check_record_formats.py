@@ -357,6 +357,95 @@ class RecordFormatTests(unittest.TestCase):
                     self.assertEqual(crf.main(["--repo-root", temp, "--forbid-named-only"]), expected)
                 self.assertEqual(NAMED in err.getvalue(), expected == 1)
 
+    def test_missing_item_errors_name_the_list_and_entry(self) -> None:
+        register = "record-formats.toml"
+
+        problems, _ = self.run_check(**{register: ("n = 19\n", "n = 18\n")})
+        self.assertTrue(
+            any("serving_place (governance/record-formats.toml)" in p and "missing [19]" in p and "duplicate [18]" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{register: ("n = 19\n", "n = 20\n")})
+        self.assertTrue(
+            any("serving_place (governance/record-formats.toml)" in p and "missing [19]" in p and "unexpected [20]" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{register: ('owner = ["rsia.thing.v1"]', 'owner = ["rsia.gone.v1"]')})
+        self.assertTrue(
+            any("missing from [[format]] in governance/record-formats.toml: rsia.gone.v1" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{register: ('owner = ["rsia.thing.v1"]', "owner = []")})
+        self.assertTrue(
+            any("owner list is empty in governance/record-formats.toml" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{register: ('["rsia.kept.v1"]', '["rsia.kept.v1", "rsia.kept.v1"]')})
+        self.assertTrue(
+            any("in governance/record-formats.toml" in p and "got 2" in p and "duplicates ['rsia.kept.v1']" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{register: ('name = "rsia.part.v1"', 'name = "rsia.later.v1"')})
+        self.assertTrue(
+            any("rsia.later.v1: both a format and listed under not_a_format_added (governance/record-formats.toml)" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{"lib.rs": ("pub const", 'const N: &str = "rsia.new.v2";\npub const')})
+        self.assertTrue(
+            any("rsia.new.v2: named in crates/evo-core/src/lib.rs but missing from governance/record-formats.toml" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{"restore_backup.py": ("rsia.thing.v1", "rsia.kept.v1")})
+        self.assertTrue(
+            any("rsia.thing.v1: not in the restore list (scripts/restore_backup.py)" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{"occurrence.rs": ("$.made_at_ms", "$.other_ms")})
+        self.assertTrue(
+            any("OCCURRENCE_TIME_COLUMNS (crates/evo-storage/src/occurrence.rs)" in p and "rsia.thing.v1" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{"evo-core__src__capacity.rs": ('"things"', '"others"')})
+        self.assertTrue(
+            any("rsia.thing.v1: no capacity bound is named 'things'" in p and "crates/evo-core/src/capacity.rs" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(
+            **{"formal_authority.rs": ("fn principal_set", "fn other() {\n    host.grader_uid;\n}\nfn principal_set")}
+        )
+        self.assertTrue(
+            any("missing from inventory serving in governance/record-formats.toml" in p and "::other" in p for p in problems),
+            problems,
+        )
+
+        problems, _ = self.run_check(**{"formal_authority.rs": ("    host.grader_uid;\n}", "}")})
+        self.assertTrue(
+            any("listed in inventory serving (governance/record-formats.toml) but missing from source" in p and "::principal_set" in p for p in problems),
+            problems,
+        )
+
+        problems = self.named("governance/record-formats.toml", "|\\bNAMED_SCHEMA\\b", "")
+        self.assertTrue(any("missing NAMED_SCHEMA" in p for p in problems), problems)
+
+        problems = self.named(NAMED_FILE, "fn validate_content", "fn deserialize() {\n    Some(NAMED_SCHEMA);\n}\nfn validate_content")
+        self.assertTrue(
+            any("missing from [format.named_only.sites] in governance/record-formats.toml" in p and "::deserialize" in p for p in problems),
+            problems,
+        )
+
+        problems = self.named(NAMED_FILE, "    check(NAMED_SCHEMA);\n", "")
+        self.assertTrue(any("missing from source" in p and "::validate_content" in p for p in problems), problems)
+
     def test_this_repository_passes(self) -> None:
         self.assertEqual(crf.check(Path(__file__).resolve().parents[1])[0], [])
 

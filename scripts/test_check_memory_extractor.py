@@ -85,8 +85,34 @@ class MemoryExtractorTests(unittest.TestCase):
             self.assertTrue(extractor.check_admit_policy_scope(tmp))
             http_lib.write_text("/* block comment */ pub fn f() { let _ = extract_with_policy; }\n", encoding="utf-8")
             self.assertTrue(extractor.check_admit_policy_scope(tmp))
+            # Production code outside memory_extract calling or importing `extract` fails.
+            for bad_extract in (
+                "pub fn f() { let _ = extract(&[], None); }\n",
+                "use evo_engine::memory_extract::candidates::extract;\n",
+                "use evo_engine::memory_extract::candidates::{Candidate, extract};\n",
+                "pub fn f() { let _ = evo_engine::memory_extract::candidates::extract(&[], None); }\n",
+            ):
+                http_lib.write_text(bad_extract, encoding="utf-8")
+                self.assertTrue(extractor.check_admit_policy_scope(tmp), bad_extract)
+            # `#[cfg(test)]` calling `extract` outside memory_extract is allowed.
+            http_lib.write_text(
+                "#[cfg(test)] mod tests { fn t() { let _ = evo_engine::memory_extract::candidates::extract(&[], None); } }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
             http_lib.write_text("pub fn ok() {}\n", encoding="utf-8")
             self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
+
+            # Ungated `pub fn extract` inside memory_extract fails.
+            cand_rs = tmp / "crates/evo-engine/src/memory_extract/candidates.rs"
+            cand_rs.write_text("pub fn extract() {}\n", encoding="utf-8")
+            self.assertTrue(extractor.check_admit_policy_scope(tmp))
+            cand_rs.write_text(
+                '#[cfg(feature = "test-admit-policy")]\npub fn extract() {}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
+            cand_rs.unlink()
 
             # Enabling test-admit-policy in default features or dependencies fails.
             eng_toml = tmp / "crates/evo-engine/Cargo.toml"
@@ -167,6 +193,98 @@ class MemoryExtractorTests(unittest.TestCase):
             self.assertTrue(extractor.check_admit_policy_scope(tmp))
             bench_rs.unlink()
             self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
+
+    def test_extraction_permit_scope_guard(self):
+        self.assertEqual(extractor.check_extraction_permit_scope(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "Cargo.toml").write_text(
+                "[workspace]\nmembers = ['crates/evo-core', 'crates/evo-storage', 'apps/rsia']\n",
+                encoding="utf-8",
+            )
+            (tmp / "crates/evo-core/src").mkdir(parents=True)
+            (tmp / "crates/evo-storage/src").mkdir(parents=True)
+            (tmp / "crates/evo-storage/tests").mkdir(parents=True)
+            (tmp / "apps/rsia/src").mkdir(parents=True)
+            core_toml = tmp / "crates/evo-core/Cargo.toml"
+            core_toml.write_text(
+                "[package]\nname = 'evo-core'\nversion = '0.1.0'\n"
+                "[features]\ntest-extraction-permit = []\n",
+                encoding="utf-8",
+            )
+            storage_toml = tmp / "crates/evo-storage/Cargo.toml"
+            storage_toml.write_text(
+                "[package]\nname = 'evo-storage'\nversion = '0.1.0'\n"
+                "[dependencies]\nevo-core = { path = '../evo-core' }\n"
+                "[dev-dependencies]\nevo-core = { path = '../evo-core', features = ['test-extraction-permit'] }\n",
+                encoding="utf-8",
+            )
+            app_toml = tmp / "apps/rsia/Cargo.toml"
+            app_toml.write_text(
+                "[package]\nname = 'rsia'\nversion = '0.1.0'\n"
+                "[dependencies]\nevo-core = { path = '../../crates/evo-core' }\n",
+                encoding="utf-8",
+            )
+            (tmp / "crates/evo-core/src/extraction_permit.rs").write_text(
+                "pub fn test_only_bypass_kill_switch() {}\n",
+                encoding="utf-8",
+            )
+            (tmp / "crates/evo-storage/src/lib.rs").write_text(
+                "pub fn ok() {}\n",
+                encoding="utf-8",
+            )
+            (tmp / "crates/evo-storage/tests/memory_ingest.rs").write_text(
+                "fn ok() { let _ = test_only_bypass_kill_switch(); }\n",
+                encoding="utf-8",
+            )
+            (tmp / "apps/rsia/src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            # Positive for both rules: evo-core [features] + crate [dev-dependencies],
+            # and bypass name only in extraction_permit.rs under src/ (tests/ allowed).
+            self.assertEqual(extractor.check_extraction_permit_scope(tmp), [])
+
+            # Negative for rule (a): enabling test-extraction-permit in [dependencies]
+            # or in another feature fails.
+            storage_toml.write_text(
+                "[package]\nname = 'evo-storage'\nversion = '0.1.0'\n"
+                "[dependencies]\nevo-core = { path = '../evo-core', features = ['test-extraction-permit'] }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_extraction_permit_scope(tmp))
+            storage_toml.write_text(
+                "[package]\nname = 'evo-storage'\nversion = '0.1.0'\n"
+                "[features]\nleak = ['evo-core/test-extraction-permit']\n"
+                "[dependencies]\nevo-core = { path = '../evo-core' }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_extraction_permit_scope(tmp))
+            storage_toml.write_text(
+                "[package]\nname = 'evo-storage'\nversion = '0.1.0'\n"
+                "[dependencies]\nevo-core = { path = '../evo-core' }\n"
+                "[dev-dependencies]\nevo-core = { path = '../evo-core', features = ['test-extraction-permit'] }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_extraction_permit_scope(tmp), [])
+
+            # Negative for rule (b): bypass identifier anywhere else under crates/*/src
+            # or apps/*/src fails, even inside #[cfg(test)].
+            storage_src = tmp / "crates/evo-storage/src/lib.rs"
+            storage_src.write_text(
+                "#[cfg(test)] mod tests { fn bad() { let _ = test_only_bypass_kill_switch(); } }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_extraction_permit_scope(tmp))
+            storage_src.write_text("pub fn ok() {}\n", encoding="utf-8")
+
+            app_src = tmp / "apps/rsia/src/main.rs"
+            app_src.write_text(
+                "fn main() { let _ = test_only_bypass_kill_switch(); }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_extraction_permit_scope(tmp))
+            app_src.write_text("fn main() {}\n", encoding="utf-8")
+            self.assertEqual(extractor.check_extraction_permit_scope(tmp), [])
 
 
 if __name__ == "__main__":
