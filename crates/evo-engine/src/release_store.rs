@@ -1596,6 +1596,13 @@ impl ReleaseStore {
             let existing =
                 Self::validate_run_snapshot_live_in_session(ctx, &mut session, &request.run_id)
                     .await?;
+            if request.delivery_mode == crate::delivery_surface::DeliveryMode::StandaloneMcp
+                && existing.delivery_environment_differs()
+            {
+                return Err(Error::Conflict(
+                    crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+                ));
+            }
             require_current_run_source(&mut session, ctx, &existing).await?;
             if !matches!(&existing.wire, RunApplicationWire::Legacy(_)) {
                 Self::validate_run_capability_for_new_use_in_session(ctx, &mut session, &existing)
@@ -2537,6 +2544,7 @@ fn same_release_approval_identity(left: &PersistentRelease, right: &PersistentRe
         && left.proposer_actor == right.proposer_actor
         && left.evaluator_actor == right.evaluator_actor
         && left.approved_by == right.approved_by
+        && left.delivery_environment_digest == right.delivery_environment_digest
 }
 
 fn validate_stored_release_identity(
@@ -3254,6 +3262,21 @@ mod tests {
         assert!(validate_persisted_approval_binding(&release, &candidate).is_ok());
         assert!(validate_stored_release_identity(&release, &candidate, &view).is_ok());
         assert!(validate_verified_report_identity(&candidate, &view).is_err());
+        let mut with_delivery = release.clone();
+        with_delivery.delivery_environment_digest = Some(evo_core::hash(b"delivery-digest-a"));
+        assert!(same_release_approval_identity(&release, &release));
+        assert!(same_release_approval_identity(
+            &with_delivery,
+            &with_delivery
+        ));
+        assert!(!same_release_approval_identity(&release, &with_delivery));
+        let mut with_other_delivery = release.clone();
+        with_other_delivery.delivery_environment_digest =
+            Some(evo_core::hash(b"delivery-digest-b"));
+        assert!(!same_release_approval_identity(
+            &with_delivery,
+            &with_other_delivery
+        ));
     }
 
     // Activated releases against the source check that prepare runs.

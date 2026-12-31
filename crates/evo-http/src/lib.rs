@@ -721,7 +721,6 @@ struct HostSurfaceDeliverySync {
     http: HttpState,
     health: HealthControl,
     prepare_configs: Option<PrepareConfigTable>,
-    synced_jobs: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
 }
 
 impl HostSurfaceDeliverySync {
@@ -734,64 +733,55 @@ impl HostSurfaceDeliverySync {
             http,
             health,
             prepare_configs,
-            synced_jobs: Arc::new(tokio::sync::Mutex::new(BTreeSet::new())),
         }
     }
 
     /// Runs prepare-table refresh, delivery-surface persistence, `/v2/health`
-    /// mismatch update, and dispatcher live-digest sync exactly once per
-    /// committed `host_surface.register` job id (plan2:D-59, plan2:MT-10).
-    async fn sync_once_for_job(&self, caller: &Context, job_id: &str) {
+    /// mismatch update, and dispatcher live-digest sync when an in-process
+    /// `host_surface.register` job commits in `Succeeded` state (plan2:D-59,
+    /// plan2:MT-10). Errors are reported to stderr rather than swallowed.
+    async fn refresh_after_register(&self, caller: &Context, job_id: &str) {
         if caller.role() != Role::Admin {
             return;
         }
-        let mut synced = self.synced_jobs.lock().await;
-        if synced.contains(job_id) {
-            return;
-        }
-        let refreshed = if let Some(table) = &self.prepare_configs {
-            let pairs = self.http.auth.agent_host_ingress_pairs();
-            match table
-                .refresh_and_sync_delivery_surfaces(
+        let result: evo_core::Result<()> = async {
+            if let Some(table) = &self.prepare_configs {
+                let pairs = self.http.auth.agent_host_ingress_pairs();
+                let sync = table
+                    .refresh_and_sync_delivery_surfaces(
+                        caller,
+                        self.http.service.store(),
+                        &self.http.prepare_config.profile_id,
+                        &pairs,
+                        &self.health,
+                    )
+                    .await?;
+                self.http
+                    .management
+                    .set_live_delivery_digests(sync.current_digests);
+            } else {
+                let sync = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
                     caller,
                     self.http.service.store(),
-                    &self.http.prepare_config.profile_id,
-                    &pairs,
-                    &self.health,
+                    std::slice::from_ref(&self.http.prepare_config),
                 )
-                .await
-            {
-                Ok(sync) => {
-                    self.http
-                        .management
-                        .set_live_delivery_digests(sync.current_digests);
-                    true
-                }
-                Err(_) => false,
+                .await?;
+                let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
+                    caller,
+                    self.http.service.store(),
+                    &sync.current_digests,
+                )
+                .await?;
+                self.health.set_delivery_mismatches(mismatches);
+                self.http
+                    .management
+                    .set_live_delivery_digests(sync.current_digests);
             }
-        } else if let Ok(sync) = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
-            caller,
-            self.http.service.store(),
-            std::slice::from_ref(&self.http.prepare_config),
-        )
-        .await
-            && let Ok(mismatches) = evo_engine::delivery_surface::compute_delivery_mismatches(
-                caller,
-                self.http.service.store(),
-                &sync.current_digests,
-            )
-            .await
-        {
-            self.health.set_delivery_mismatches(mismatches);
-            self.http
-                .management
-                .set_live_delivery_digests(sync.current_digests);
-            true
-        } else {
-            false
-        };
-        if refreshed {
-            synced.insert(job_id.to_string());
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            eprintln!("delivery_surface_sync_error job_id={job_id} error={error}");
         }
     }
 }
@@ -800,7 +790,6 @@ impl HostSurfaceDeliverySync {
 struct AppState {
     http: HttpState,
     health: HealthControl,
-    host_surface_sync: HostSurfaceDeliverySync,
 }
 
 #[derive(Clone)]
@@ -862,20 +851,18 @@ pub fn router_with_health_and_prepare_configs(
     // Registered after the shared body limit: this group sets its own.
     let router = register_memory_ingest_routes(router);
     let host_surface_sync =
-        HostSurfaceDeliverySync::new(state.clone(), health.clone(), prepare_configs.clone());
-    let hook_sync = host_surface_sync.clone();
+        HostSurfaceDeliverySync::new(state.clone(), health.clone(), prepare_configs);
     state
         .management
         .set_on_host_surface_registered(move |ctx, job_id| {
-            let sync = hook_sync.clone();
+            let sync = host_surface_sync.clone();
             async move {
-                sync.sync_once_for_job(&ctx, &job_id).await;
+                sync.refresh_after_register(&ctx, &job_id).await;
             }
         });
     router.with_state(AppState {
         http: state,
         health,
-        host_surface_sync,
     })
 }
 
@@ -1413,19 +1400,18 @@ async fn record_application(
 }
 
 async fn management(
-    State(app): State<AppState>,
+    State(state): State<HttpState>,
     Path(operation): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let state = &app.http;
     let identity = state.auth.authenticate_identity(&headers)?;
     if let Some(entry) = evo_core::management_registry::lookup(&operation)
         && entry.plane == evo_core::management_registry::Plane::Dispatch
         && entry.execution == evo_core::management_registry::ExecutionKind::SyncReadonlyView
         && entry.role == evo_core::management_registry::RoleRequirement::ViewReader
     {
-        return management_view(state, identity, entry.name, body).await;
+        return management_view(&state, identity, entry.name, body).await;
     }
     let caller = identity.context()?;
     if matches!(
@@ -1442,25 +1428,7 @@ async fn management(
     let body = parse_unique_value(&body, "invalid_management_payload")?;
     reject_body_identity(&body)?;
     let outcome = state.management.execute(&caller, &operation, body).await;
-    let succeeded_host_surface_job = if operation == "host_surface.register" {
-        match &outcome {
-            Ok(ManagementOutcome::Job(job))
-                if job.state == evo_engine::dispatch::ManagementJobState::Succeeded =>
-            {
-                Some(job.id.clone())
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let response = management_response(&operation, outcome)?;
-    if let Some(job_id) = succeeded_host_surface_job {
-        app.host_surface_sync
-            .sync_once_for_job(&caller, &job_id)
-            .await;
-    }
-    Ok(response)
+    management_response(&operation, outcome)
 }
 
 async fn management_view(
@@ -1564,19 +1532,16 @@ fn management_response(
 }
 
 async fn management_status(
-    State(app): State<AppState>,
+    State(state): State<HttpState>,
     Path(job_id): Path<String>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let state = &app.http;
     let caller = state.auth.authenticate(&headers)?;
     let view = state.management.status_view(&caller, &job_id).await?;
     if view.operation == "host_surface.register"
         && view.state == evo_engine::dispatch::ManagementJobState::Succeeded
     {
-        app.host_surface_sync
-            .sync_once_for_job(&caller, &view.id)
-            .await;
+        state.management.wait_for_host_surface_sync(&view.id).await;
     }
     to_json(view)
 }

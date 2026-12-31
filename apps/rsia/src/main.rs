@@ -411,28 +411,18 @@ async fn async_main(command: Command) -> Result<()> {
                 // This reference Serve has no configured paid backends. The
                 // wired handler returns its fixed blocked state; bootstrap's
                 // model_id=disabled is not runtime authority.
+                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let approval_reachability = reachability.clone();
+                let approval_host_classes = auth.identity_host_classes();
                 let management =
                     evo_engine::dispatch::ManagementDispatcher::with_optimization_runtime(
                         service.store().clone(),
                         auth.management_contexts()?,
                         None,
-                    )?;
-                management.recover_pending().await?;
-                // Settled model calls whose execution close a crash lost and that carry
-                // their persisted response; those without one were closed above, through
-                // the lock's evidence, so none is left open here.
-                let budget = service
-                    .store()
-                    .recover_settled_open_executions(
-                        &Context::new(&namespace, "service-admin", Role::Admin)?,
-                        evo_core::now()?,
-                    )
-                    .await?;
-                eprintln!(
-                    "rsia startup budget recovery: closed={} open_without_artifact={}",
-                    budget.closed.len(),
-                    budget.open_without_artifact.len()
-                );
+                    )?
+                    .with_approval_presence_provider(move || {
+                        approval_reachability.evaluate_approval_presence(&approval_host_classes)
+                    });
                 if !auth.is_configured() {
                     eprintln!("authentication is not configured; sensitive routes will return 503");
                 }
@@ -476,33 +466,44 @@ async fn async_main(command: Command) -> Result<()> {
                         &delivery_sync.current_digests,
                     )
                     .await?;
-                let listener = tokio::net::TcpListener::bind(bind)
-                    .await
-                    .with_context(|| format!("failed to bind {bind}"))?;
-                eprintln!("rsia http listening on {}", listener.local_addr()?);
-                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
-                let approval_reachability = reachability.clone();
-                let approval_host_classes = auth.identity_host_classes();
-                let management = management.with_approval_presence_provider(move || {
-                    approval_reachability.evaluate_approval_presence(&approval_host_classes)
-                });
                 let health = evo_http::HealthControl::with_reachability_and_delivery_mismatches(
                     reachability,
                     delivery_mismatches,
                 );
+                let recovery_management = management.clone();
+                let recovery_store = service.store().clone();
+                // Wire router hooks (including post-commit host_surface.register
+                // refresh) before recovering pending workers so no recovered job
+                // can observe uninitialized digests or callbacks (plan2:MT-10).
+                let router = evo_http::router_with_health_and_prepare_configs(
+                    HttpState {
+                        service,
+                        prepare_config,
+                        auth,
+                        management,
+                    },
+                    health.clone(),
+                    prepare_configs,
+                );
+                recovery_management.recover_pending().await?;
+                // Settled model calls whose execution close a crash lost and that carry
+                // their persisted response; those without one were closed above, through
+                // the lock's evidence, so none is left open here.
+                let budget = recovery_store
+                    .recover_settled_open_executions(&admin, evo_core::now()?)
+                    .await?;
+                eprintln!(
+                    "rsia startup budget recovery: closed={} open_without_artifact={}",
+                    budget.closed.len(),
+                    budget.open_without_artifact.len()
+                );
+                let listener = tokio::net::TcpListener::bind(bind)
+                    .await
+                    .with_context(|| format!("failed to bind {bind}"))?;
+                eprintln!("rsia http listening on {}", listener.local_addr()?);
                 axum::serve(
                     listener,
-                    evo_http::router_with_health_and_prepare_configs(
-                        HttpState {
-                            service,
-                            prepare_config,
-                            auth,
-                            management,
-                        },
-                        health.clone(),
-                        prepare_configs,
-                    )
-                    .into_make_service_with_connect_info::<SocketAddr>(),
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(shutdown_signal(health))
                 .await?;

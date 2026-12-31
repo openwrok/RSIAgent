@@ -5973,14 +5973,6 @@ pub(crate) fn validate_content_envelope(id: &str, body: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn get_holdout_record_in_session(
-    session: &mut Session,
-    ctx: &Context,
-    holdout_id: &str,
-) -> Result<Option<ReadProtectedHoldoutRecord>> {
-    get_record(session, ctx, HOLDOUT_KIND, holdout_id).await
-}
-
 async fn get_record<T: DeserializeOwned>(
     session: &mut Session,
     ctx: &Context,

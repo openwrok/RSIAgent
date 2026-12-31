@@ -361,7 +361,7 @@ async fn v2_health_delivery_mismatch_role_visibility_live_refresh_and_200_cap() 
 /// automatically refresh `PrepareConfigTable`, persist the new delivery surface
 /// and selection, update `/v2/health` `delivery_mismatch`, refuse mismatched
 /// `hc-a` prepare with `409 conflict` (zero new runs), and leave `hc-b`
-/// unaffected — without any manual refresh helper call (plan2:MT-10, plan2:D-59).
+/// unaffected, without any manual refresh helper call (plan2:MT-10, plan2:D-59).
 #[tokio::test]
 async fn host_surface_register_async_job_live_refreshes_health_and_prepare() {
     use evo_http::{IDENTITIES_SCHEMA_V1, ServeAuthEnv, load_serve_auth_registry};
@@ -699,5 +699,68 @@ async fn host_surface_register_async_job_live_refreshes_health_and_prepare() {
         n
     };
     assert_eq!(count_after_repoll, count_before_repoll);
+
+    // Simulate a server restart with a fresh HealthControl & dispatcher: polling the
+    // historical pre-restart `host_surface.register` job via read-only `GET /v1/manage/jobs/{id}`
+    // must NOT mutate `/v2/health` or re-trigger delivery-surface writes.
+    let restarted_health = HealthControl::new();
+    restarted_health.set_delivery_mismatches(vec![]);
+    let restarted_auth = load_serve_auth_registry(
+        &ServeAuthEnv {
+            identities_file: Some(root.join("identities.json").into_os_string()),
+            admin_token: Some(ADMIN_TOKEN.into()),
+            ..ServeAuthEnv::default()
+        },
+        NS,
+        "agent",
+        "evaluator",
+    )
+    .unwrap();
+    let restarted_table =
+        PrepareConfigTable::build_from_store(&admin, &store, BASE_PROFILE, &pairs)
+            .await
+            .unwrap();
+    let mut restarted_base = restarted_table.get("hc-a", "http").unwrap();
+    restarted_base.profile_id = BASE_PROFILE.into();
+    let restarted_mgmt = ManagementDispatcher::with_optimization_runtime(
+        store.clone(),
+        restarted_auth.management_contexts().unwrap(),
+        None,
+    )
+    .unwrap();
+    let restarted_app = router_with_health_and_prepare_configs(
+        HttpState {
+            service: HostService::new(
+                store.clone(),
+                Context::new(NS, "reference-host-gateway", Role::Host).unwrap(),
+            )
+            .unwrap(),
+            prepare_config: restarted_base,
+            auth: restarted_auth,
+            management: restarted_mgmt,
+        },
+        restarted_health,
+        Some(restarted_table),
+    );
+    let hist_poll = restarted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/manage/jobs/{job_id}"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_poll.status(), StatusCode::OK);
+    let (rh_status, rh_body) = send_v2_health(&restarted_app, ADMIN_TOKEN).await;
+    assert_eq!(rh_status, StatusCode::OK);
+    assert_eq!(
+        rh_body["delivery_mismatch"],
+        json!([]),
+        "read-only GET on historical host_surface.register job must not mutate /v2/health cache"
+    );
     store.close().await;
 }

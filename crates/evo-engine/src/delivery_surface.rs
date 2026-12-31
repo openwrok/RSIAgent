@@ -4,7 +4,7 @@
 use crate::formal_authority::{
     LoadedFrozenCompilerProfile, TypedContentRef, attest_content, require_content_witness,
 };
-use crate::host_certification::{CapabilitySurface, capability_surface_digest};
+use crate::host_certification::{capability_surface_digest, capability_surface_from_manifest};
 use crate::release_store::{
     HostSurfaceRecordV2, PersistentProfilePointer, PersistentRelease, PersistentReleaseState,
     validate_host_surface_v2_live_in_session,
@@ -17,7 +17,7 @@ use evo_core::{
 };
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const DELIVERY_SURFACE_SCHEMA: &str = "rsia.delivery_surface.v1";
@@ -212,17 +212,8 @@ impl DeliverySurfaceSelectionV1 {
 /// `host_version` (and source digests that hash `host_version`) so patch
 /// version bumps preserve the digest while content changes alter it.
 pub fn host_surface_projection_digest(surface: &HostSurfaceRecordV2) -> Result<String> {
-    let capability_surface = CapabilitySurface {
-        protocol: json!({
-            "adapter_version": surface.manifest.adapter_version,
-            "source_kind": surface.manifest.source_kind,
-            "source_schema": surface.manifest.source_schema,
-            "extractor_version": surface.manifest.extractor_version,
-        }),
-        tools: serde_json::to_value(&surface.extracted_typed).map_err(|_| Error::Internal)?,
-        capabilities: serde_json::to_value(&surface.manifest.items).map_err(|_| Error::Internal)?,
-        hooks: serde_json::to_value(&surface.manifest.retired).map_err(|_| Error::Internal)?,
-    };
+    let capability_surface =
+        capability_surface_from_manifest(&surface.manifest, &surface.extracted_typed)?;
     capability_surface_digest(&surface.manifest, &capability_surface)
 }
 
@@ -608,43 +599,14 @@ pub(crate) async fn check_candidate_delivery_surface_current_in_session(
         return Ok(());
     };
     let profile_id = &original_bundle.original_baseline.profile_id;
-    let current_digest = match live_current_digests.and_then(|map| map.get(profile_id)) {
-        Some(live) => Some(live.clone()),
+    let current_digest = match live_current_digests {
+        Some(map) => map.get(profile_id).cloned(),
         None => load_selected_delivery_surface_digest_in_session(session, ctx, profile_id).await?,
     };
     if current_digest.as_deref() != Some(pinned_digest.as_str()) {
         return Err(Error::Conflict(DELIVERY_SURFACE_CHANGED_CODE.into()));
     }
     Ok(())
-}
-
-/// Pre-submission check run by `persist_management` for `evaluation.start`
-/// before consuming job capacity or persisting any job/ticket record
-/// (plan2:MT-10).
-pub(crate) async fn precheck_evaluation_start_delivery_surface_in_session(
-    session: &mut Session,
-    ctx: &Context,
-    holdout_id: &str,
-    live_current_digests: Option<&BTreeMap<String, String>>,
-) -> Result<()> {
-    let Some(holdout) =
-        crate::streaming_evaluator::get_holdout_record_in_session(session, ctx, holdout_id).await?
-    else {
-        return Ok(());
-    };
-    let Some(candidate) = session
-        .get::<crate::release_store::ReadCandidate>(ctx, "artifact", &holdout.pair.candidate_digest)
-        .await?
-    else {
-        return Ok(());
-    };
-    check_candidate_delivery_surface_current_in_session(
-        session,
-        ctx,
-        &candidate,
-        live_current_digests,
-    )
-    .await
 }
 
 /// Verifies that a release carrying `delivery_environment_digest` still matches
@@ -737,6 +699,7 @@ mod tests {
         BudgetStage, E05TicketWitness, ModelCallSettlementEvidence, RootBudgetAuthorization,
         RootStagePlanBindRequest, StagePlanAttribution, UsageCharge,
     };
+    use serde_json::json;
     use std::collections::BTreeSet;
     use std::io::{BufRead, BufReader, Write};
     #[cfg(unix)]
@@ -1405,6 +1368,7 @@ print(n)
         suffix: &str,
         existing_state: Option<PromotionState>,
         expected_pointer_epoch: u64,
+        provider_endpoint: Option<&str>,
     ) -> (PromotionState, PersistentRelease) {
         let (state, approved) = run_formal_approve_over_socket(
             db_path,
@@ -1419,6 +1383,7 @@ print(n)
             grader_code,
             suffix,
             existing_state,
+            provider_endpoint,
         )
         .await;
         let admin_peer =
@@ -1481,6 +1446,7 @@ print(n)
         grader_code: &str,
         suffix: &str,
         existing_state: Option<PromotionState>,
+        provider_endpoint: Option<&str>,
     ) -> (PromotionState, PersistentRelease) {
         let (state, prepared) = register_evaluation_candidate_over_socket(
             db_path,
@@ -1495,6 +1461,7 @@ print(n)
             grader_code,
             suffix,
             existing_state,
+            provider_endpoint,
         )
         .await;
         let admin_peer =
@@ -2022,6 +1989,7 @@ print(n)
         grader_code: &str,
         suffix: &str,
         existing_state: Option<PromotionState>,
+        provider_endpoint: Option<&str>,
     ) -> (PromotionState, PreparedEvalCandidate) {
         let admin_peer =
             crate::executor::ObservedPeerIdentity::for_test(admin_uid, 100, Some(9001));
@@ -2092,7 +2060,9 @@ print(n)
                     schema_version: PROVIDER_CURRENT_SCHEMA.into(),
                     namespace: NS.into(),
                     host_registration_id: host.id.clone(),
-                    endpoint: "https://provider.fixture.invalid/v1/chat/completions".into(),
+                    endpoint: provider_endpoint
+                        .unwrap_or("https://provider.fixture.invalid/v1/chat/completions")
+                        .into(),
                     provider_model: "eval-chat-model".into(),
                     model_digest: hash(b"eval-chat-model"),
                     transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
@@ -2804,6 +2774,7 @@ print(n)
             "hca1",
             None,
             0,
+            None,
         )
         .await;
         assert_eq!(
@@ -3320,6 +3291,7 @@ print(n)
             "leg1",
             None,
             0,
+            None,
         )
         .await;
         assert!(rel1.delivery_environment_digest.is_none());
@@ -3337,6 +3309,7 @@ print(n)
             "leg2",
             Some(legacy_state1),
             1,
+            None,
         )
         .await;
         assert!(rel2.delivery_environment_digest.is_none());
@@ -3487,25 +3460,54 @@ print(n)
             matches!(&err_mcp, Error::Conflict(m) if m == DELIVERY_ENVIRONMENT_MISMATCH_CODE),
             "expected conflict for StandaloneMcp, got {err_mcp:?}"
         );
+
+        // Direct `ReleaseStore::prepare_complete_run_with_mode` replay of an existing run_id
+        // under `DeliveryMode::StandaloneMcp` must also refuse when the active release carries
+        // `delivery_environment_digest`.
+        let host_c = ctx(Role::Host, HOST_ACTOR);
+        let baseline_run = crate::release_store::ReleaseStore::prepare_complete_run_with_mode(
+            &host_c,
+            &store,
+            crate::release_store::CompletePrepareRunRequest {
+                run_id: "fast-direct-replay-run".into(),
+                profile_id: profile_id.into(),
+                system_snapshot: cfg1.system_snapshot.clone(),
+                host_surface_id: cfg1.host_surface_id.clone(),
+                host_capabilities: cfg1.host_capabilities.clone(),
+                task_input_digest: d("fast-task-input"),
+                evolution_enabled: false,
+                capability_level: cfg1.capability_level,
+            },
+            DeliveryMode::Serve,
+        )
+        .await
+        .unwrap();
+        assert!(!baseline_run.delivery_environment_differs());
+        // Replaying the baseline (no release) run under StandaloneMcp is allowed.
+        let replay_ok = crate::release_store::ReleaseStore::prepare_complete_run_with_mode(
+            &host_c,
+            &store,
+            crate::release_store::CompletePrepareRunRequest {
+                run_id: "fast-direct-replay-run".into(),
+                profile_id: profile_id.into(),
+                system_snapshot: cfg1.system_snapshot.clone(),
+                host_surface_id: cfg1.host_surface_id.clone(),
+                host_capabilities: cfg1.host_capabilities.clone(),
+                task_input_digest: d("fast-task-input"),
+                evolution_enabled: false,
+                capability_level: cfg1.capability_level,
+            },
+            DeliveryMode::StandaloneMcp,
+        )
+        .await
+        .unwrap();
+        assert!(!replay_ok.delivery_environment_differs());
         store.close().await;
     }
 
     #[tokio::test]
     async fn delivery_surface_changed_command_refusal_and_release_guard_fast() {
-        // 1. `command_refusal` maps `evaluation.start` `Error::Conflict("delivery_surface_changed")`
-        //    to HTTP 409 `delivery_surface_changed`.
-        let refusal = crate::dispatch::command_refusal(
-            "evaluation.start",
-            crate::dispatch::CommandError::Engine(Error::Conflict(
-                DELIVERY_SURFACE_CHANGED_CODE.into(),
-            )),
-        )
-        .expect("evaluation.start delivery_surface_changed must be a registered refusal");
-        assert_eq!(refusal.status, 409);
-        assert_eq!(refusal.code, DELIVERY_SURFACE_CHANGED_CODE);
-        assert!(refusal.details.is_none());
-
-        // 2. `require_release_delivery_surface_current_in_session` accepts matching digest and
+        // 1. `require_release_delivery_surface_current_in_session` accepts matching digest and
         //    legacy releases without `delivery_environment_digest`, and refuses mismatched or
         //    missing selections with `delivery_surface_changed`.
         let dir = TempDir::new().unwrap();
@@ -3747,20 +3749,17 @@ con.close()
         std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let db_path = data_dir.join("rsia.sqlite3");
 
-        // Start a loopback fake model HTTP server to prove 0 model requests on refused evaluation.start.
+        // Start a real loopback TCP listener wired directly into the registered provider's
+        // endpoint (`https://127.0.0.1:<port>/v1/chat/completions`) to prove 0 model connections.
         let model_hits = Arc::new(AtomicUsize::new(0));
         let model_hits_c = Arc::clone(&model_hits);
-        let model_app = axum::Router::new().fallback(move || {
-            let c = Arc::clone(&model_hits_c);
-            async move {
-                c.fetch_add(1, Ordering::SeqCst);
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR
-            }
-        });
         let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _model_addr = model_listener.local_addr().unwrap();
+        let model_addr = model_listener.local_addr().unwrap();
+        let model_endpoint = format!("https://{model_addr}/v1/chat/completions");
         let model_srv = tokio::spawn(async move {
-            axum::serve(model_listener, model_app).await.unwrap();
+            while let Ok((_stream, _)) = model_listener.accept().await {
+                model_hits_c.fetch_add(1, Ordering::SeqCst);
+            }
         });
 
         let admin_tok = "mt10c-admin-http-token-012345678";
@@ -3853,6 +3852,7 @@ con.close()
             "c1",
             None,
             0,
+            Some(&model_endpoint),
         )
         .await;
         assert_eq!(
@@ -3873,6 +3873,7 @@ con.close()
             &grader_code,
             "c2",
             Some(state1),
+            None,
         )
         .await;
         assert_eq!(rel2.state, PersistentReleaseState::Approved);
@@ -3897,6 +3898,7 @@ con.close()
             &grader_code,
             "eval3",
             Some(state2),
+            None,
         )
         .await;
 
@@ -3917,11 +3919,11 @@ con.close()
             "artifact",
             Some("rsia.typed_artifact_envelope.v1"),
         );
-        let jobs_before = count_objects_by_kind_and_schema(&db_path, "job", None);
 
-        // 3. MT-10(5)(c): Start real `rsia serve` (syncs delivery-current to d2 != d1) and call
-        //    POST /v1/manage/evaluation.start for eval3 pinned to old d1 ->
-        //    MUST return HTTP 409 `delivery_surface_changed`, 0 model calls, 0 new tickets, 0 new jobs!
+        // 3. MT-10(5)(c) (plan2:MT-10): Start real `rsia serve` (syncs delivery-current to d2 != d1)
+        //    and submit `POST /v1/manage/evaluation.start` for eval3 pinned to old d1 ->
+        //    submission is accepted as an async job and terminates with `state = "failed"`,
+        //    `error_code = "delivery_surface_changed"`, 0 model connections, 0 new tickets!
         let bind2 = free_bind_addr();
         let stderr2 = root_dir.join("serve2.stderr");
         {
@@ -3954,12 +3956,39 @@ con.close()
             let status = resp.status().as_u16();
             let body: Value = resp.json().await.unwrap();
             assert_eq!(
-                status, 409,
-                "evaluation.start on stale delivery surface must return 409; body={body}"
+                status, 200,
+                "async evaluation.start submission must be accepted; body={body}"
+            );
+            let job_id = body["id"].as_str().unwrap().to_string();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let terminal = loop {
+                let st = client
+                    .get(format!("http://{bind2}/v1/manage/jobs/{job_id}"))
+                    .bearer_auth(eval_tok)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(st.status().as_u16(), 200);
+                let st_body: Value = st.json().await.unwrap();
+                if matches!(
+                    st_body["state"].as_str(),
+                    Some("failed" | "succeeded" | "blocked" | "cancelled")
+                ) {
+                    break st_body;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for evaluation.start job: {st_body}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            assert_eq!(
+                terminal["state"], "failed",
+                "evaluation.start on stale delivery surface must terminate failed; terminal={terminal}"
             );
             assert_eq!(
-                body["error"]["code"], DELIVERY_SURFACE_CHANGED_CODE,
-                "expected delivery_surface_changed; body={body}"
+                terminal["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
+                "expected delivery_surface_changed terminal error_code; terminal={terminal}"
             );
         }
         assert_eq!(
@@ -3975,11 +4004,6 @@ con.close()
             ),
             tickets_before,
             "refused evaluation.start must issue 0 new tickets"
-        );
-        assert_eq!(
-            count_objects_by_kind_and_schema(&db_path, "job", None),
-            jobs_before,
-            "refused evaluation.start must write 0 new jobs"
         );
 
         // 4. Direct `issue_ticket` check on the same unsealed control/holdout:
@@ -4138,6 +4162,27 @@ con.close()
             assert!(
                 matches!(&live_err, Error::Conflict(m) if m == DELIVERY_SURFACE_CHANGED_CODE),
                 "live in-memory delivery digest override must refuse with delivery_surface_changed, got {live_err:?}"
+            );
+            // If `rsia serve` reports a live map that no longer contains `profile_a` (e.g.
+            // pointer removed from identities.json), we must NOT fall back to stale SQLite.
+            let empty_live = std::collections::BTreeMap::new();
+            let missing_live_err =
+                IndependentEvaluationControl::issue_ticket_with_live_delivery_digests(
+                    &grader_c,
+                    &store,
+                    IssueTicketRequest {
+                        ticket_id: "ticket-live-missing-pointer-check".into(),
+                        registration_id: eval_candidate.control_id.clone(),
+                        holdout_id: eval_candidate.holdout_id.clone(),
+                        issued_at_unix_seconds: 1_000_003,
+                    },
+                    Some(&empty_live),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&missing_live_err, Error::Conflict(m) if m == DELIVERY_SURFACE_CHANGED_CODE),
+                "live map lacking profile_a must refuse with delivery_surface_changed instead of falling back to SQLite, got {missing_live_err:?}"
             );
             store.close().await;
         }
@@ -4418,6 +4463,7 @@ con.close()
             "d2",
             Some(state_v2_seed),
             3,
+            None,
         )
         .await;
         assert_eq!(rel_v2.state, PersistentReleaseState::Active);

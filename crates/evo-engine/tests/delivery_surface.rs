@@ -463,6 +463,84 @@ async fn delivery_surface_records_is_refused_at_the_limit() {
             200,
             "hc-b whose content already has a record must be unaffected at cap"
         );
+
+        // Real HTTP POST /v1/manage/host_surface.register at the 10,000 cap must still
+        // succeed (job reaches `succeeded`), write 0 new delivery_surface records, keep
+        // delivery-current-<base>:hc-a:http at v1, and emit `delivery_surface_capacity_exceeded`.
+        let hsr_original = json!({
+            "schema_version": "rsia.host_reviewed_declarations.v1",
+            "host": "hc-a",
+            "host_version": "1.0.0",
+            "declarations": [{
+                "name": "model",
+                "value_type": "string",
+                "enum_values": [],
+                "default": {"kind": "value", "value": "changed-via-http-at-cap"}
+            }]
+        });
+        let hsr_resp = client
+            .post(format!("http://{bind2}/v1/manage/host_surface.register"))
+            .bearer_auth(admin_tok)
+            .json(&json!({
+                "schema": "rsia.host_surface_register.v1",
+                "request_key": "cap-http-hsr-hca-v3",
+                "surface_id": "hc-a-cap-v3",
+                "source": ReviewedHostSourceEnvelopeV1 {
+                    schema_version: "rsia.host_source_envelope.v1".into(),
+                    source_kind: "reviewed_fixture".into(),
+                    source_schema: "rsia.host_reviewed_declarations.v1".into(),
+                    extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+                    original_utf8: serde_json::to_string(&hsr_original).unwrap(),
+                },
+                "registration": HostSurfaceRegistrationV2 {
+                    adapter_version: "1.0.0".into(),
+                    classifications: vec![HostSurfaceClassificationV2 {
+                        name: "model".into(),
+                        coverage: SurfaceCoverage::RuntimeOwned,
+                        mapped_field: None,
+                        consumer: None,
+                        reason: "runtime owned".into(),
+                        renamed_from: None,
+                        test_ref: None,
+                        capability: None,
+                    }],
+                    retired: vec![],
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            hsr_resp.status().as_u16(),
+            200,
+            "POST /v1/manage/host_surface.register must succeed at 10,000 delivery surface cap"
+        );
+        let hsr_body: Value = hsr_resp.json().await.unwrap();
+        let hsr_job_id = hsr_body["id"].as_str().unwrap().to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = client
+                .get(format!("http://{bind2}/v1/manage/jobs/{hsr_job_id}"))
+                .bearer_auth(admin_tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(st.status().as_u16(), 200);
+            let st_body: Value = st.json().await.unwrap();
+            if st_body["state"].as_str() == Some("succeeded") {
+                break;
+            }
+            assert_ne!(
+                st_body["state"].as_str(),
+                Some("failed"),
+                "host_surface.register job failed at cap: {st_body}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for host_surface.register job: {st_body}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     let stderr2_text = std::fs::read_to_string(&stderr2).unwrap();

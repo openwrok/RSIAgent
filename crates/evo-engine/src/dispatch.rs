@@ -903,6 +903,7 @@ pub struct ManagementDispatcher {
     command_config: CommandConfig,
     live_delivery_digests: Arc<std::sync::RwLock<Option<BTreeMap<String, String>>>>,
     on_host_surface_registered: Arc<std::sync::RwLock<Option<HostSurfaceRegisteredHook>>>,
+    host_surface_sync_barriers: Arc<Mutex<BTreeMap<String, tokio::sync::watch::Receiver<bool>>>>,
     smoke_transport: Arc<dyn crate::service_registration::SmokeTransport>,
     /// Single live evaluator for `approval_presence` shared with
     /// `GET /v2/health` (`self_approval_prevented`) and `host_surface.register`
@@ -981,6 +982,7 @@ impl ManagementDispatcher {
             command_config: CommandConfig::default(),
             live_delivery_digests: Arc::new(std::sync::RwLock::new(None)),
             on_host_surface_registered: Arc::new(std::sync::RwLock::new(None)),
+            host_surface_sync_barriers: Arc::new(Mutex::new(BTreeMap::new())),
             smoke_transport: Arc::new(crate::service_registration::BoundedChatSmokeTransport::new()),
             approval_presence_provider: Arc::new(|| {
                 crate::host_certification::ApprovalPresence::Unenforced
@@ -1019,6 +1021,23 @@ impl ManagementDispatcher {
             .on_host_surface_registered
             .write()
             .expect("host surface registered hook lock poisoned") = Some(wrapped);
+    }
+
+    /// Waits for any in-flight post-commit delivery-surface refresh triggered
+    /// by an in-process `host_surface.register` job transition. Pure no-op for
+    /// historical or already-synced jobs so read-only status polls never
+    /// perform DB writes or mutate caches after a restart (plan2:MT-10).
+    pub async fn wait_for_host_surface_sync(&self, job_id: &str) {
+        let rx = {
+            self.host_surface_sync_barriers
+                .lock()
+                .expect("host surface sync barriers lock poisoned")
+                .get(job_id)
+                .cloned()
+        };
+        if let Some(mut rx) = rx {
+            let _ = rx.wait_for(|done| *done).await;
+        }
     }
 
     /// Replaces the smoke transport used by non-loopback `service.register`
@@ -1184,14 +1203,12 @@ impl ManagementDispatcher {
         payload: Value,
     ) -> std::result::Result<VersionedManagementJob, CommandError> {
         self.require_trusted(ctx)?;
-        let live_delivery = self.live_delivery_digests_snapshot();
-        let job = persist_management_with_runtime(
+        let job = persist_management_with_approval_presence(
             ctx,
             &self.store,
             operation,
             payload,
             self.current_approval_presence(),
-            live_delivery.as_ref(),
         )
         .await?;
         if !is_terminal(job.identity().state) {
@@ -1623,6 +1640,37 @@ impl ManagementDispatcher {
             }
         };
         control.stop();
+        // Register the in-process completion barrier BEFORE committing the
+        // terminal `Succeeded` row so any status poller observing `Succeeded`
+        // waits for the post-commit delivery-surface refresh without a race
+        // window, while pre-restart historical jobs remain pure read-only polls.
+        struct SyncBarrierGuard {
+            barriers: Arc<Mutex<BTreeMap<String, tokio::sync::watch::Receiver<bool>>>>,
+            job_id: String,
+            tx: tokio::sync::watch::Sender<bool>,
+        }
+        impl Drop for SyncBarrierGuard {
+            fn drop(&mut self) {
+                let _ = self.tx.send(true);
+                if let Ok(mut guard) = self.barriers.lock() {
+                    guard.remove(&self.job_id);
+                }
+            }
+        }
+        let _barrier = if job.operation == "host_surface.register" {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            self.host_surface_sync_barriers
+                .lock()
+                .expect("host surface sync barriers lock poisoned")
+                .insert(job.id.clone(), rx);
+            Some(SyncBarrierGuard {
+                barriers: Arc::clone(&self.host_surface_sync_barriers),
+                job_id: job.id.clone(),
+                tx,
+            })
+        } else {
+            None
+        };
         let final_state = self.finish_until_terminal(&ctx, &job, &observed).await?;
         if final_state == ManagementJobState::Succeeded && job.operation == "host_surface.register"
         {
@@ -1635,6 +1683,7 @@ impl ManagementDispatcher {
                 hook(ctx.clone(), job.id.clone()).await;
             }
         }
+        drop(_barrier);
         Ok(())
     }
 
@@ -2034,25 +2083,23 @@ async fn persist_management(
     operation: &str,
     payload: Value,
 ) -> Result<VersionedManagementJob> {
-    persist_management_with_runtime(
+    persist_management_with_approval_presence(
         ctx,
         store,
         operation,
         payload,
         crate::host_certification::ApprovalPresence::Unenforced,
-        None,
     )
     .await
     .map_err(command_error_to_engine)
 }
 
-async fn persist_management_with_runtime(
+async fn persist_management_with_approval_presence(
     ctx: &Context,
     store: &Store,
     operation: &str,
     payload: Value,
     approval_presence: crate::host_certification::ApprovalPresence,
-    live_delivery_digests: Option<&BTreeMap<String, String>>,
 ) -> std::result::Result<VersionedManagementJob, CommandError> {
     let entry = evo_core::management_registry::lookup(operation)
         .ok_or_else(|| Error::Invalid("unknown_management_operation".into()))?;
@@ -2148,15 +2195,6 @@ async fn persist_management_with_runtime(
             &mut session,
             ctx,
             &enable.runner_contract_digest,
-        )
-        .await?;
-    }
-    if let ParsedRequest::EvaluationStart(eval_start) = &request {
-        crate::delivery_surface::precheck_evaluation_start_delivery_surface_in_session(
-            &mut session,
-            ctx,
-            &eval_start.ticket.holdout_id,
-            live_delivery_digests,
         )
         .await?;
     }
