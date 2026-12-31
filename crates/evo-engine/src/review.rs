@@ -29,7 +29,9 @@ use evo_core::contract::{
 };
 use evo_core::evaluation::{ProfileKind, Verdict};
 use evo_core::evidence::{EvidenceSet, LegacySourceCoverageV2, Purpose, SourceSelection};
-use evo_core::optimization::{MergeRecord, ModelRequestContext, OptimizationTrace};
+use evo_core::optimization::{
+    MAX_SUGGESTIONS, MergeRecord, ModelRequestContext, OptimizationTrace,
+};
 use evo_core::skill_edit::{
     EditApplyReport, EditApplyStatus, EvidenceClosure, MAX_CHANGED_BYTES, MAX_EDITS_PER_BATCH,
     SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_REPORT_SCHEMA, SKILL_EDIT_SCHEMA, SkillEditBatch,
@@ -1952,7 +1954,7 @@ async fn read_prepared(
     material.selection.validate().map_err(material_error)?;
     if material.selection.purpose != Purpose::Development
         || context.max_suggestions == 0
-        || context.max_suggestions > 4
+        || context.max_suggestions > MAX_SUGGESTIONS
     {
         return Err(ReadFailure::Gap(ReviewGap::MaterialInvalid));
     }

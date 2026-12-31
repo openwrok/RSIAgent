@@ -301,6 +301,7 @@ async fn load_formal_empty_root_in_session(
     Ok(Some(root))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_formal_empty_root_and_derive(
     session: &mut Session,
     ctx: &Context,
@@ -309,6 +310,7 @@ async fn check_formal_empty_root_and_derive(
     profile_digest: &str,
     root: &EmptyRootAuthorization,
     revoke_watermark: u64,
+    mode: ParentSelectionMode,
 ) -> std::result::Result<DerivedCompilerStep, CommandError> {
     let compiler = derive_formal_empty_root_compiler_pure(
         &profile.profile_id,
@@ -348,7 +350,58 @@ async fn check_formal_empty_root_and_derive(
     }
     // Verify the derived CompilerInputRequest once in the admission transaction
     // using the authoritative compiler resolver (plan2:D-122).
-    let current = crate::boxed(|| resolve_current_compiler_inputs(session, ctx, &compiler)).await?;
+    let current = match crate::boxed(|| resolve_current_compiler_inputs(session, ctx, &compiler))
+        .await
+    {
+        Ok(current) => current,
+        Err(Error::Conflict(msg))
+            if mode == ParentSelectionMode::OptimizationStep
+                && msg == "dependency missing typed schema" =>
+        {
+            // Before run-stop lands in formal typed closures, a service-fact
+            // source referenced via skill dependencies triggers an untyped
+            // service-run node in `read_typed_closure`. Evaluate stored
+            // `run -> service_run -> snapshot` edges on those skill-dependency
+            // runs so active in-use content still refuses cleanly with
+            // `409 trace_content_in_use` (or `409 conflict` on corrupt snapshots)
+            // with zero writes (plan2:3.5.2).
+            let mut dep_runs = Vec::new();
+            for dep in root
+                .skill
+                .dependencies
+                .iter()
+                .chain(profile.baseline_skill.dependencies.iter())
+            {
+                if identifier(dep).is_ok() && session.object_row(ctx, "run", dep).await?.is_some() {
+                    dep_runs.push(dep.clone());
+                }
+            }
+            for dep in &profile.dependencies {
+                if dep.kind == "run" && identifier(&dep.id).is_ok() {
+                    dep_runs.push(dep.id.clone());
+                }
+            }
+            if !dep_runs.is_empty()
+                && let Err(err) = crate::step_control::check_step_in_use_content_in_session(
+                    session, ctx, &dep_runs,
+                )
+                .await
+            {
+                return match err {
+                    Error::Conflict(code)
+                        if code == crate::step_control::TRACE_CONTENT_IN_USE_CODE =>
+                    {
+                        Err(CommandError::refusal(
+                            crate::step_control::TRACE_CONTENT_IN_USE_CODE,
+                        ))
+                    }
+                    other => Err(other.into()),
+                };
+            }
+            return Err(Error::Conflict(msg).into());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let zero = current.compile(&SkillPatch::default(), &ImproverPatch::default())?;
     let bundle_id = format!("formal-bundle-{}", zero.digest);
     let zero_valid = match session.object_row(ctx, "artifact", &bundle_id).await? {
@@ -448,7 +501,7 @@ pub async fn derive_compiler_for_step_in_session(
     ctx: &Context,
     profile_id: &str,
     explicit_parent: Option<&StepParentRef>,
-    _mode: ParentSelectionMode,
+    mode: ParentSelectionMode,
 ) -> std::result::Result<DerivedCompilerStep, CommandError> {
     identifier(profile_id)?;
 
@@ -529,6 +582,7 @@ pub async fn derive_compiler_for_step_in_session(
                         &profile_digest,
                         &root,
                         revoke_watermark,
+                        mode,
                     )
                 })
                 .await;
@@ -611,6 +665,7 @@ pub async fn derive_compiler_for_step_in_session(
                 &profile_digest,
                 root,
                 revoke_watermark,
+                mode,
             )
         })
         .await

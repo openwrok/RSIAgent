@@ -23,9 +23,15 @@ use crate::packages::validate_digest;
 
 pub const STEP_CONTROL_SCHEMA: &str = "rsia.development_step_control.v1";
 pub const SOURCE_REVOKED_CODE: &str = "source_revoked";
+pub const TRACE_CONTENT_IN_USE_CODE: &str = "trace_content_in_use";
+/// Compile-time policy for source runs whose linked service run applied
+/// non-empty content (an active release or dev candidate) (plan2:3.5.2).
+/// Under `true`, admission refuses with `409 trace_content_in_use` and zero writes.
+pub const REJECT_TRACE_CONTENT_IN_USE: bool = true;
 const ENVELOPE_SCHEMA: &str = "rsia.typed_artifact_envelope.v1";
 const REDACTED_SCHEMA: &str = "rsia.redacted.v1";
 const FORMAL_PARENT_SCHEMA: &str = "rsia.formal_parent_selection.v1";
+const SERVICE_RUN_KIND: &str = "artifact";
 
 pub const MAX_LINEAGE_DEPTH: u64 = 16;
 pub const MAX_STEP_CONTROL_SOURCES: usize = 256;
@@ -317,24 +323,27 @@ pub enum ResolvedBaseControl {
 }
 
 impl ResolvedBaseControl {
-    pub(crate) fn billing_and_actors(&self) -> Option<(&str, &str, &str, &[String])> {
+    pub(crate) fn billing_and_actors(&self) -> Option<(&str, &str, &str, &str, &[String])> {
         match self {
             Self::ConfigProjection(c) => Some((
                 c.executor_actor.as_str(),
                 c.grader_actor.as_str(),
                 c.billing_scope.as_str(),
+                c.root_budget_id.as_str(),
                 c.source_ids.as_slice(),
             )),
             Self::ModelProjection(c) => Some((
                 c.executor_actor.as_str(),
                 c.grader_actor.as_str(),
                 c.billing_scope.as_str(),
+                c.root_budget_id.as_str(),
                 c.source_ids.as_slice(),
             )),
             Self::IdentityOnly(c) => Some((
                 c.executor_actor.as_str(),
                 c.grader_actor.as_str(),
                 c.billing_scope.as_str(),
+                c.root_budget_id.as_str(),
                 c.source_ids.as_slice(),
             )),
             Self::OtherType(_) => None,
@@ -642,31 +651,6 @@ pub async fn load_required_step_control_in_session(
     Ok(resolved)
 }
 
-/// Inspects whether `control_id` names a stored `DevelopmentStepControlV1`.
-/// Returns `Ok(None)` when `control_id` is absent or names a base control;
-/// returns `Err(Conflict)` when a step control is corrupt or redacted.
-pub(crate) async fn try_load_step_control_in_session(
-    session: &mut Session,
-    ctx: &Context,
-    control_id: &str,
-    mode: ControlReadMode,
-) -> Result<Option<ResolvedDevelopmentControl>> {
-    let Some((_, payload)) = read_control_envelope_in_session(session, ctx, control_id).await?
-    else {
-        return Ok(None);
-    };
-    if payload
-        .get("schema_version")
-        .and_then(serde_json::Value::as_str)
-        != Some(STEP_CONTROL_SCHEMA)
-    {
-        return Ok(None);
-    }
-    load_required_step_control_in_session(session, ctx, control_id, mode)
-        .await
-        .map(Some)
-}
-
 /// Persists a `DevelopmentStepControlV1` in the caller's write transaction
 /// (plan2:D-123). Enforces Admin-only non-executor/non-grader authority, empty
 /// `source_ids` on the base control, matching `base_control_digest`, active
@@ -705,10 +689,16 @@ pub async fn register_step_control_in_session(
             "step control base cannot be another step control".into(),
         ));
     }
-    let (executor_actor, grader_actor, billing_scope, base_sources) =
+    let (executor_actor, grader_actor, billing_scope, _root_budget_id, base_sources) =
         match base_resolved.base.billing_and_actors() {
-            Some(tuple) => (Some(tuple.0), Some(tuple.1), Some(tuple.2), tuple.3),
-            None => (None, None, None, &[][..]),
+            Some(tuple) => (
+                Some(tuple.0),
+                Some(tuple.1),
+                Some(tuple.2),
+                Some(tuple.3),
+                tuple.4,
+            ),
+            None => (None, None, None, None, &[][..]),
         };
     if executor_actor == Some(ctx.actor()) || grader_actor == Some(ctx.actor()) {
         return Err(Error::Forbidden);
@@ -1080,4 +1070,208 @@ pub async fn verify_step_observation_gate_in_session(
     };
     step.require_same_sources(&parts)?;
     Ok(step)
+}
+
+/// Checks stored `run -> service_run -> application_snapshot -> release/candidate`
+/// edges for every run entering a step (`selection.run_ids ∪ binding_closure_runs`)
+/// without expanding sessions (plan2:3.5.2).
+///
+/// - A run with no outgoing `run -> service_run` edge contributes an empty set.
+/// - Any missing, unreadable, corrupt, redacted, or inconsistent service run,
+///   snapshot, witness, edge, or referenced release fails closed with `Error::Conflict`.
+/// - A valid zero-skill baseline snapshot (`release_id == None && bundle_digest == None`
+///   and no release/candidate edges) contributes an empty set.
+/// - Non-empty in-use content returns `Error::Conflict("trace_content_in_use")`
+///   under `REJECT_TRACE_CONTENT_IN_USE == true`.
+pub async fn check_step_in_use_content_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    run_ids: &[String],
+) -> Result<Vec<String>> {
+    let unique_runs = sorted_identifiers(run_ids.iter())?;
+    let mut visited_service_runs = BTreeSet::new();
+    for run_id in &unique_runs {
+        let outgoing = session.dependency_edges(ctx, "run", run_id).await?;
+        for (dep_kind, service_run_id) in outgoing {
+            if dep_kind != SERVICE_RUN_KIND {
+                return Err(Error::Conflict(
+                    "source run outgoing dependency is not a service run".into(),
+                ));
+            }
+            if !visited_service_runs.insert(service_run_id.clone()) {
+                continue;
+            }
+            identifier(&service_run_id)?;
+            let Some(run_row) = session
+                .object_row(ctx, SERVICE_RUN_KIND, &service_run_id)
+                .await?
+            else {
+                return Err(Error::Conflict(
+                    "linked service run record is missing".into(),
+                ));
+            };
+            let run_val = evo_storage::lifecycle::parse_strict_json(&run_row.body)
+                .map_err(|_| Error::Conflict("linked service run record is corrupt".into()))?;
+            if run_val
+                .get("schema_version")
+                .and_then(serde_json::Value::as_str)
+                == Some(REDACTED_SCHEMA)
+            {
+                return Err(Error::Conflict(
+                    "linked service run record is unreadable".into(),
+                ));
+            }
+            let service_run: evo_core::Run = serde_json::from_value(run_val)
+                .map_err(|_| Error::Conflict("linked service run record is corrupt".into()))?;
+            if service_run.id != service_run_id || service_run.snapshot_id.is_empty() {
+                return Err(Error::Conflict("linked service run binding differs".into()));
+            }
+            let service_edges = session
+                .dependency_edges(ctx, SERVICE_RUN_KIND, &service_run_id)
+                .await?;
+            if !service_edges
+                .iter()
+                .any(|(kind, id)| kind == "artifact" && id == &service_run.snapshot_id)
+            {
+                return Err(Error::Conflict(
+                    "linked service run snapshot edge is missing".into(),
+                ));
+            }
+            let Some(snapshot_row) = session
+                .object_row(ctx, "artifact", &service_run.snapshot_id)
+                .await?
+            else {
+                return Err(Error::Conflict(
+                    "linked service run application snapshot is missing".into(),
+                ));
+            };
+            let snapshot_val = evo_storage::lifecycle::parse_strict_json(&snapshot_row.body)
+                .map_err(|_| {
+                    Error::Conflict("linked service run application snapshot is corrupt".into())
+                })?;
+            if snapshot_val
+                .get("schema_version")
+                .and_then(serde_json::Value::as_str)
+                == Some(REDACTED_SCHEMA)
+            {
+                return Err(Error::Conflict(
+                    "linked service run application snapshot is unreadable".into(),
+                ));
+            }
+            let snapshot: crate::release_store::LoadedRunApplicationSnapshot =
+                serde_json::from_value(snapshot_val.clone()).map_err(|_| {
+                    Error::Conflict("linked service run application snapshot is corrupt".into())
+                })?;
+            let expected_snapshot_id = crate::release_store::run_snapshot_storage_id(
+                &service_run_id,
+                snapshot.current_v3().is_some(),
+            );
+            let computed_request_digest = snapshot
+                .applied_request_digest(&snapshot.request_material)
+                .map_err(|err| match err {
+                    Error::Internal | Error::ClockRegressed => err,
+                    _ => Error::Conflict(
+                        "linked service run application snapshot digest invalid".into(),
+                    ),
+                })?;
+            if snapshot.id != service_run.snapshot_id
+                || snapshot.id != expected_snapshot_id
+                || snapshot.run_id != service_run_id
+                || snapshot.system_snapshot.profile_id != snapshot.profile_id
+                || snapshot.request_digest != computed_request_digest
+                || snapshot.request_material.instructions != snapshot.projection.instructions
+                || snapshot.request_material.tools != snapshot.projection.tools
+                || snapshot.request_material.mandatory_context_digest
+                    != snapshot.system_snapshot.mandatory_context_digest
+            {
+                return Err(Error::Conflict(
+                    "linked service run application snapshot binding differs".into(),
+                ));
+            }
+            if let Err(err) = crate::formal_authority::require_content_witness(
+                session,
+                ctx,
+                "artifact",
+                &snapshot.id,
+                &snapshot_val,
+                Role::Host,
+            )
+            .await
+            {
+                return match err {
+                    Error::Internal | Error::ClockRegressed => Err(err),
+                    _ => Err(Error::Conflict(
+                        "linked service run application snapshot witness is invalid".into(),
+                    )),
+                };
+            }
+            let snapshot_edges = session
+                .dependency_edges(ctx, "artifact", &snapshot.id)
+                .await?;
+            let release_edges: Vec<&str> = snapshot_edges
+                .iter()
+                .filter(|(kind, _)| kind == "release")
+                .map(|(_, id)| id.as_str())
+                .collect();
+            let non_surface_artifact_edges: Vec<&str> = snapshot_edges
+                .iter()
+                .filter(|(kind, id)| kind == "artifact" && id != &snapshot.host_surface_id)
+                .map(|(_, id)| id.as_str())
+                .collect();
+            match (&snapshot.release_id, &snapshot.bundle_digest) {
+                (Some(release_id), Some(bundle_digest)) => {
+                    if !release_edges.contains(&release_id.as_str()) {
+                        return Err(Error::Conflict(
+                            "linked service run snapshot release edge is missing".into(),
+                        ));
+                    }
+                    let Some(release_row) = session.object_row(ctx, "release", release_id).await?
+                    else {
+                        return Err(Error::Conflict(
+                            "linked service run release record is missing".into(),
+                        ));
+                    };
+                    let release_val = evo_storage::lifecycle::parse_strict_json(&release_row.body)
+                        .map_err(|_| {
+                            Error::Conflict("linked service run release record is corrupt".into())
+                        })?;
+                    let release: crate::release_store::PersistentRelease =
+                        serde_json::from_value(release_val).map_err(|_| {
+                            Error::Conflict("linked service run release record is corrupt".into())
+                        })?;
+                    if release.id != *release_id || release.bundle_digest != *bundle_digest {
+                        return Err(Error::Conflict(
+                            "linked service run release binding differs".into(),
+                        ));
+                    }
+                    if REJECT_TRACE_CONTENT_IN_USE {
+                        return Err(Error::Conflict(TRACE_CONTENT_IN_USE_CODE.into()));
+                    }
+                }
+                (None, None) => {
+                    if !release_edges.is_empty() {
+                        return Err(Error::Conflict(
+                            "zero-skill service run snapshot has unexpected release edge".into(),
+                        ));
+                    }
+                    if !non_surface_artifact_edges.is_empty() {
+                        if REJECT_TRACE_CONTENT_IN_USE {
+                            return Err(Error::Conflict(TRACE_CONTENT_IN_USE_CODE.into()));
+                        }
+                        return Err(Error::Conflict(
+                            "service run snapshot has unsupported in-use artifact dependency"
+                                .into(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Error::Conflict(
+                        "linked service run application snapshot release/bundle fields disagree"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(Vec::new())
 }
