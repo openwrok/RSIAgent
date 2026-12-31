@@ -163,9 +163,10 @@ scripts/check_lc04_state.py	"migration 0010 cannot appear before migration 0009"
 scripts/check_lc04_state.py	# 1. Partial order: 0010 may never land before 0009.	0010
 scripts/check_lc04_state.py	# 2. Partial order: 0009 (or 0010) may never land before Phase-2 bind PR.	0009
 scripts/check_lc04_state.py	# 3. Partial order: H-1/H-3 views wiring may never land before 0009.	0009
-scripts/check_lc04_state.py	# 4. Partial order: Phase-2 object-body occurrence entries may never land before 0009.	0009
+scripts/check_lc04_state.py	# 4. Repository rule: Phase-2 object-body occurrence entries may never land before 0009.	0009
 scripts/check_lc04_state.py	# 5b. Once 0009/0010 exist, PLAN2_MIGRATIONS_FROZEN must be declared explicitly.	0009
 scripts/check_lc04_state.py	# Pure helper modules allowed under crates/evo-engine/src/dispatch/views/ before 0009.	0009
+scripts/check_lc04_state.py	# are only permitted once migration 0009 is present.	0009
 scripts/check_lc04_state.py	MIGRATION_0009 = "0009_memory_substrate.sql"	0009
 scripts/check_lc04_state.py	MIGRATION_0010 = "0010_model_routing.sql"	0010
 scripts/check_lc04_state.py	`PLAN2_MIGRATIONS_FROZEN` is `false` (or fails when `--require-frozen` is set).	PLAN2_MIGRATIONS_FROZEN
@@ -193,7 +194,6 @@ scripts/smoke_workspace.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b3252534
 scripts/smoke_workspace.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/smoke_workspace.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
 scripts/test_budget_report.py	self.assertEqual(list(sorted(expected)), [1, 2, 4, 5, 6, 7, 8, 9, 10])	1, 2, 4, 5, 6, 7
-scripts/test_check_lc04_state.py	# Current main has PLAN2_MIGRATIONS_FROZEN = false -> warning on stderr.	PLAN2_MIGRATIONS_FROZEN
 scripts/test_check_lc04_state.py	# Next 13 entries from migration 0009 (12 column_millis + 1 finished_at)	0009
 scripts/test_check_lc04_state.py	# Next 3 entries from migration 0010	0010
 scripts/test_check_lc04_state.py	# Pure candidate_diff helper is allowed before 0009 (pure function, not a wired view).	0009
@@ -201,6 +201,8 @@ scripts/test_check_lc04_state.py	M_0009 = "0009_memory_substrate.sql"	0009
 scripts/test_check_lc04_state.py	M_0010 = "0010_model_routing.sql"	0010
 scripts/test_check_lc04_state.py	lines.append(f"    const FROZEN_MIGRATIONS: [(&str, &[u8]); {len(migrations)}] = [")	FROZEN_MIGRATIONS: [(&str, &[u8]); {len(migrations)}] = [
 scripts/test_check_lc04_state.py	lines.append(f"pub const PLAN2_MIGRATIONS_FROZEN: bool = {val};")	PLAN2_MIGRATIONS_FROZEN
+scripts/test_check_lc04_state.py	r"pub\s+const\s+PLAN2_MIGRATIONS_FROZEN\s*:\s*bool\s*=\s*(true|false)\s*;",	PLAN2_MIGRATIONS_FROZEN
+scripts/test_check_lc04_state.py	self.assertIsNotNone(frozen_match, "PLAN2_MIGRATIONS_FROZEN constant missing")	PLAN2_MIGRATIONS_FROZEN
 scripts/test_gen_ledger.py	self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 9)	frozen_migration_count
 scripts/test_restore_backup.py	CURRENT = [1, 2, 4, 5, 6, 7, 8, 9, 10]	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	[1, 2, 4, 5, 6, 7, 999],	1, 2, 4, 5, 6, 7
