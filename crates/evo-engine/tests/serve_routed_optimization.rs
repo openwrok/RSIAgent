@@ -1874,10 +1874,7 @@ async fn revoking_only_formal_host_keeps_observation_intact_and_blocks_zero_requ
         world._dir.take_turn();
         let host_id = seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
         install_and_bind(&world.store, &world.admin, &table, None).await;
-        let env = world.request["compiler"]["environment_digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let env = world.compiler.environment_digest.clone();
         register_config_projection_control(
             &world.admin,
             &world.store,
@@ -1889,7 +1886,7 @@ async fn revoking_only_formal_host_keeps_observation_intact_and_blocks_zero_requ
                 FORMAL_WORKER,
                 FORMAL_EXECUTOR,
                 FORMAL_GRADER,
-                vec!["run-failure".into(), "run-success".into()],
+                vec![],
             ),
         )
         .await
@@ -1928,10 +1925,7 @@ async fn revoking_only_formal_host_keeps_observation_intact_and_blocks_zero_requ
         world._dir.take_turn();
         let host_id = seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
         install_and_bind(&world.store, &world.admin, &table, None).await;
-        let env = world.request["compiler"]["environment_digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let env = world.compiler.environment_digest.clone();
         register_config_projection_control(
             &world.admin,
             &world.store,
@@ -1943,7 +1937,7 @@ async fn revoking_only_formal_host_keeps_observation_intact_and_blocks_zero_requ
                 FORMAL_WORKER,
                 FORMAL_EXECUTOR,
                 FORMAL_GRADER,
-                vec!["run-failure".into(), "run-success".into()],
+                vec![],
             ),
         )
         .await

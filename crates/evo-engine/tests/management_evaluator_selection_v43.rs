@@ -286,7 +286,7 @@ async fn a_control_that_is_not_stored_is_a_conflict() {
 
 #[tokio::test]
 async fn a_control_of_another_billing_root_is_a_conflict() {
-    let (world, table) = world("scoring").await;
+    let (mut world, table) = world("scoring").await;
     let environment = world.compiler.environment_digest.clone();
     authorize(
         &world.store,
@@ -297,7 +297,99 @@ async fn a_control_of_another_billing_root_is_a_conflict() {
         &environment,
     )
     .await;
-    assert_runtime_differs(world, &table, "other-development").await;
+    world.request["development_control_id"] = json!("other-development");
+
+    // 1. Direct submission on a fixed-binding runtime refuses the mismatched billing
+    // scope at admission with 409 step_inputs_mismatch and zero spend.
+    let direct_runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let direct_dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(direct_runtime),
+    )
+    .unwrap();
+    let err = direct_dispatcher
+        .execute(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .expect_err("other billing root must be refused at admission on fixed-binding runtime");
+    let refusal = evo_engine::dispatch::command_refusal("optimization.step", err).unwrap();
+    assert_eq!(refusal.status, 409);
+    assert_eq!(refusal.code, "step_inputs_mismatch");
+    let details = refusal.details.expect("step_inputs_mismatch details");
+    assert_eq!(details.get("field"), Some(&json!("control_billing_scope")));
+    assert_eq!(count(&world, ROWS).await, 0);
+    assert_eq!(requests(&table), 0);
+
+    // 2. A job admitted via an unwired dispatcher and recovered onto the fixed-binding
+    // runtime fails at runtime pre-reservation check as a conflict with zero spend.
+    let operation = "optimization.step".to_owned();
+    let store = world.store.clone();
+    let admin = world.admin.clone();
+    let payload = world.request.clone();
+    let queued = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            ManagementDispatcher::new(store, vec![admin.clone()])
+                .unwrap()
+                .submit(&admin, &operation, payload)
+                .await
+                .unwrap()
+        });
+        drop(rt);
+        job
+    })
+    .await
+    .unwrap();
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    dispatcher.recover_pending().await.unwrap();
+    let id = queued.identity().id.to_owned();
+    let job = loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(&world.admin, &id).await.unwrap()
+        else {
+            panic!()
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        outcome(&job),
+        (ManagementJobState::Failed, "failed", Some("conflict"))
+    );
+    assert_unspent(&world, &table, &job).await;
 }
 
 #[tokio::test]
