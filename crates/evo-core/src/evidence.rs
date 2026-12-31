@@ -19,6 +19,7 @@ pub const MAX_TOTAL_EXCERPT_BYTES: usize = 128 * 1024;
 pub enum RevocableSourceKind {
     TrustedRun,
     ImportSource,
+    MemoryRecord,
 }
 
 impl RevocableSourceKind {
@@ -26,6 +27,7 @@ impl RevocableSourceKind {
         match self {
             Self::TrustedRun => "run",
             Self::ImportSource => "artifact",
+            Self::MemoryRecord => "memory_record",
         }
     }
 
@@ -33,6 +35,7 @@ impl RevocableSourceKind {
         match kind {
             "run" => Some(Self::TrustedRun),
             "artifact" => Some(Self::ImportSource),
+            "memory_record" => Some(Self::MemoryRecord),
             _ => None,
         }
     }
@@ -1077,7 +1080,11 @@ mod tests {
             RevocableSourceKind::ImportSource.physical_kind(),
             "artifact"
         );
-        for kind in ["run", "artifact"] {
+        assert_eq!(
+            RevocableSourceKind::MemoryRecord.physical_kind(),
+            "memory_record"
+        );
+        for kind in ["run", "artifact", "memory_record"] {
             assert_eq!(
                 RevocableSourceKind::from_physical_kind(kind)
                     .unwrap()

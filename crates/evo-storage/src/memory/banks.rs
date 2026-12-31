@@ -167,6 +167,11 @@ pub struct CountDelta {
     pub session_active: i64,
 }
 
+/// A resolved session scope reads `sess:…`.
+pub(super) fn is_session_scope(scope_id: &str) -> bool {
+    scope_id.starts_with("sess:")
+}
+
 /// The request schemas bound these strings in characters.
 fn bounded(value: &str, name: &str) -> Result<()> {
     if value.is_empty() || value.chars().count() > 128 || value.contains('\0') {

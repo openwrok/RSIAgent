@@ -250,7 +250,8 @@ REVIEWED_STEPS = {
         'ddf38305ea4a215feddb6646e136aec5f74e93ec761f71f90f6d5070508a430f',
         'e5679e214bef73a6e8e2b12c3aa65df15a365b5de1caadf0b68fde2562f31eab',
         'ec4df22d439ddaa8b5ec35ee753434bd5baa5a8a10df33865f8d507c93c63026',
-        '74e0d3e93939ce6222b63e1b573562d20956705d43527bea0618b9faf33c4873',
+        '57e658247c56ec0d0c6d6742ede4e062eff425bc779cb3b8d65d33ba51d028ca',
+        'cfc0311a1d213c1cd95f1b9c4ec1316f95ee75e0590a72d623ed7c7891ffd3eb',
         'fc5a7074a7f127d88a251e9c3821823eb8aa7b427e33c5ae59dcb4832a3d9d66',
         '2428e7faad389c1d14860cd899d9b95480ac8603f509431ef04fc1dd32914521',
         'fe9e90b15475f62728b9ded46643f6268cc88363cb07ec7933a5712ea38c6a07',
@@ -302,7 +303,8 @@ REQUIRED_CI_GATES = (
     ('README badge check', '130087fde4b31a01ab16603bc2382f1c734973dcd546bbdcc7e794a5eb1a696e'),
     ('Ancestry check', '5d5ce2682e76c26e9a992e2c0a2f79918a1d2215347e6e33ebb1af8410490ec6'),
     ('Budget history check', 'b087b32c01c05b97f951b987bbfd7ee09daeb1cab8b391f40da3ff30c0f971ee'),
-    ('Quality gate', '74e0d3e93939ce6222b63e1b573562d20956705d43527bea0618b9faf33c4873'),
+    ('LC-02a live bwrap real backend smoke', 'cfc0311a1d213c1cd95f1b9c4ec1316f95ee75e0590a72d623ed7c7891ffd3eb'),
+    ('Quality gate', '57e658247c56ec0d0c6d6742ede4e062eff425bc779cb3b8d65d33ba51d028ca'),
 )
 
 # Only ci.yml verifies git ancestry, so only its first step fetches full history,
