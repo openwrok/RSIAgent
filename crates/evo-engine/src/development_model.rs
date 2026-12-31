@@ -1594,9 +1594,10 @@ async fn check_active_routing_binding(
     let Some(binding) = s.current_routing_binding(ctx).await? else {
         return Ok(None);
     };
-    let StageRoute::Service { service_id } =
-        binding.policy.route(RoutingStage::DevelopmentExecution)
-    else {
+    let StageRoute::Service { service_id } = evo_core::routing::RoutingPolicy::route(
+        &binding.policy,
+        RoutingStage::DevelopmentExecution,
+    ) else {
         return Ok(Some("configuration_mismatch"));
     };
     if service_id != transport.service_id() {
