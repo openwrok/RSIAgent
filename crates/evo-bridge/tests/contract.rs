@@ -23,7 +23,8 @@ use support::schema_check::{
     ErrorCodeRegistry, KNOWN_UNENFORCED_X_KEYWORDS, SchemaStore, jcs_canonical,
     load_capture_cli_routes, load_routes_manifest, repo_root, sha256_hex,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -587,6 +588,141 @@ impl CaseSpec {
     }
 }
 
+async fn send_oversized_http1(
+    base_url: &str,
+    method: &Method,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> RawObserved {
+    // When a server immediately rejects an oversized (>2 MiB) Content-Length
+    // with 413 without buffering the request body (RFC 9112 §9.6), hyper closes
+    // the connection while unread body bytes are still in flight. Reading the
+    // response concurrently while streaming the body avoids HTTP/1.1 write-side
+    // EPIPE/ECONNRESET flakes in reqwest on loopback TCP.
+    let authority = base_url
+        .strip_prefix("http://")
+        .unwrap_or_else(|| panic!("expected http:// base_url, got {base_url}"));
+    let stream = TcpStream::connect(authority)
+        .await
+        .unwrap_or_else(|e| panic!("connect to {authority} failed: {e}"));
+    let (mut reader, mut writer) = stream.into_split();
+
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(tok) = token {
+        head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    writer
+        .write_all(head.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write request headers to {base_url}{path} failed: {e}"));
+    writer
+        .flush()
+        .await
+        .unwrap_or_else(|e| panic!("flush request headers to {base_url}{path} failed: {e}"));
+
+    let body_bytes = body.as_bytes().to_vec();
+    let write_task = tokio::spawn(async move {
+        // Yield briefly before streaming body chunks so an immediate server-side
+        // 413 response can be read without racing a write-triggered TCP RST.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for chunk in body_bytes.chunks(64 * 1024) {
+            if writer.write_all(chunk).await.is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Keep `OwnedWriteHalf` alive until the response is fully read:
+        // dropping `OwnedWriteHalf` triggers TCP FIN, which hyper's default
+        // `half_close(false)` treats as an aborted request.
+        std::future::pending::<()>().await;
+    });
+
+    let raw = timeout(Duration::from_secs(10), async {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+        loop {
+            match reader.read(&mut tmp).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head_str = std::str::from_utf8(&buf[..pos]).unwrap_or("");
+                        for line in head_str.lines().skip(1) {
+                            if let Some((name, val)) = line.split_once(':')
+                                && name.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = val.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let (Some(end), Some(len)) = (header_end, content_len)
+                        && buf.len() >= end + len
+                    {
+                        break;
+                    }
+                }
+                Err(e) if buf.is_empty() => {
+                    panic!("read response from {base_url}{path} failed: {e}")
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out reading response from {base_url}{path}"));
+
+    write_task.abort();
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| {
+            panic!(
+                "invalid HTTP response from {base_url}{path}: {:?}",
+                String::from_utf8_lossy(&raw)
+            )
+        });
+    let head_str = std::str::from_utf8(&raw[..split]).unwrap();
+    let status: u16 = head_str
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut content_type = None;
+    for line in head_str.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-type")
+        {
+            content_type = Some(val.trim().to_owned());
+        }
+    }
+    RawObserved {
+        status,
+        content_type,
+        bytes: raw[split + 4..].to_vec(),
+    }
+}
+
 async fn send_raw(
     client: &Client,
     base_url: &str,
@@ -596,6 +732,11 @@ async fn send_raw(
     extra_headers: &[(&str, &str)],
     raw_body: Option<&str>,
 ) -> RawObserved {
+    if let Some(body) = raw_body
+        && body.len() > MAX_INGEST_BODY_BYTES
+    {
+        return send_oversized_http1(base_url, &method, path, token, extra_headers, body).await;
+    }
     let mut headers = HeaderMap::new();
     if let Some(tok) = token {
         headers.insert(

@@ -487,7 +487,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
         # Positive: exact 2-arg form (live repo) and legacy 1-arg form both pass.
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._minimal_mt19_repo(Path(tmp))
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertEqual(res.errors, [], res.errors)
             self.assertEqual(res.bff_route_groups, 4)
 
@@ -510,7 +510,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
             )
             legacy = legacy.replace(", views: allowedViews };", " };", 1)
             bff.write_text(legacy, encoding="utf-8")
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertEqual(res.errors, [], res.errors)
             self.assertEqual(res.bff_route_groups, 4)
 
@@ -531,7 +531,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                     bff = repo / "frontend/hub/bff.mjs"
                     src = bff.read_text(encoding="utf-8")
                     bff.write_text(src.replace(exact_new, bad_sig, 1), encoding="utf-8")
-                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    res = checker.check_mt19_route_surface(repo, stage="A-1")
                     self.assertNotEqual(res.errors, [], f"{label} must fail MT-19")
                     self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
 
@@ -625,7 +625,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                     src = bff.read_text(encoding="utf-8")
                     self.assertIn(old, src, f"test fixture missing anchor for {label}")
                     bff.write_text(src.replace(old, new, 1), encoding="utf-8")
-                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    res = checker.check_mt19_route_surface(repo, stage="A-1")
                     self.assertNotEqual(res.errors, [], f"mutation {label} must fail MT-19")
                     self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
 
