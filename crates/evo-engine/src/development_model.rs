@@ -4281,4 +4281,232 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn pre_dispatch_serve_actor_policy_revoked_after_reservation_releases_cleanly() {
+        use crate::dispatch::{ServeActorPolicy, verify_serve_actor_policy_in_session};
+        use crate::formal_authority::{
+            HOST_SCHEMA_V2, PRINCIPALS_SCHEMA, RegisteredFormalHostV2, RegisteredPrincipal,
+            RegisteredPrincipalSet, content_digest,
+        };
+
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+
+        // Seed a live formal V2 host + principal set observation so the serve actor policy
+        // is valid before reservation.
+        let grader = Context::new("n", "unit-formal-grader", Role::Evaluator).unwrap();
+        let mut host_v2: RegisteredFormalHostV2 = serde_json::from_value(json!({
+            "id": "",
+            "schema_version": HOST_SCHEMA_V2,
+            "namespace": "n",
+            "host_id": "unit-formal-v2-host",
+            "host_version": "1.0.0",
+            "code_digest": "a".repeat(64),
+            "grader_code_digest": "b".repeat(64),
+            "host_uid": 20001,
+            "grader_uid": 20002,
+            "administrator_uid": 20003,
+            "host_workspace": "/unavailable/unit-host",
+            "grader_workspace": "/unavailable/unit-grader",
+            "grader_credential_environment_key": "RSIA_UNIT_UNAVAILABLE_GRADER_KEY",
+            "host_principal": hash(b"unit-v2-hp"),
+            "grader_principal": hash(b"unit-v2-gp"),
+            "administrator_principal": hash(b"unit-v2-ap"),
+            "worker_principal": hash(b"unit-v2-wp"),
+            "credential_binding_digest": "0".repeat(64),
+            "isolated_workspace_digest": hash(b"/unavailable/unit-host"),
+            "grader_workspace_digest": hash(b"/unavailable/unit-grader"),
+            "snapshot": {
+                "schema_version": "rsia.system_snapshot.v3",
+                "profile_id": "unit-profile",
+                "host_id": "unit-formal-v2-host",
+                "host_version": "1.0.0",
+                "model_id": "disabled",
+                "mandatory_context_digest": "c".repeat(64),
+                "tools": [],
+                "tool_source": evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+            },
+            "capabilities": {"available": [], "granted": []},
+            "host_surface_digest": "d".repeat(64),
+            "adapter_digest": "e".repeat(64),
+            "authorized_by": w.admin.actor(),
+        }))
+        .unwrap();
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: host_v2.host_uid,
+                actor: "unit-host-actor".into(),
+                principal: host_v2.host_principal.clone(),
+                credential_digest: hash(b"unit-host-secret-32-bytes-min!!!"),
+            },
+            grader: RegisteredPrincipal {
+                uid: host_v2.grader_uid,
+                actor: grader.actor().into(),
+                principal: host_v2.grader_principal.clone(),
+                credential_digest: hash(b"unit-grader-secret-32-bytes-min!"),
+            },
+            administrator: RegisteredPrincipal {
+                uid: host_v2.administrator_uid,
+                actor: w.admin.actor().into(),
+                principal: host_v2.administrator_principal.clone(),
+                credential_digest: hash(b"unit-admin-secret-32-bytes-min!!"),
+            },
+            worker: RegisteredPrincipal {
+                uid: 20004,
+                actor: "unit-formal-worker".into(),
+                principal: host_v2.worker_principal.clone(),
+                credential_digest: hash(b"unit-worker-secret-32-bytes-min!"),
+            },
+        };
+        host_v2.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        host_v2.id = host_v2.recompute_id().unwrap();
+        set.host_registration_id = host_v2.id.clone();
+        set.id = format!("formal-principals-{}", host_v2.id);
+        set.validate_complete_host(&host_v2).unwrap();
+        let obs = json!({
+            "id": set.id,
+            "schema_version": "rsia.formal_principal_set_observation.v1",
+            "namespace": "n",
+            "host_digest": fingerprint(&host_v2).unwrap(),
+            "principals": set,
+            "grader_pid": 42,
+            "grader_uid": host_v2.grader_uid,
+            "grader_executable_digest": host_v2.grader_code_digest,
+            "grader_workspace": host_v2.grader_workspace,
+        });
+        let policy = ServeActorPolicy {
+            dev_bootstrap_enabled: false,
+            proposer_actor: "unit-formal-worker".into(),
+            executor_actor: "rsia-engine-dev-executor".into(),
+            grader_actor: "rsia-engine-dev-grader".into(),
+        };
+        {
+            let mut s = w.store.session().await.unwrap();
+            s.put(&w.admin, "artifact", &host_v2.id, w.admin.actor(), &host_v2)
+                .await
+                .unwrap();
+            let host_op = format!(
+                "formal.admin.content.v1.{}",
+                fingerprint(&("n", "artifact", host_v2.id.as_str())).unwrap()
+            );
+            let host_ent = fingerprint(&(
+                "n",
+                "artifact",
+                host_v2.id.as_str(),
+                content_digest(&host_v2).unwrap(),
+            ))
+            .unwrap();
+            s.audit(&w.admin, &host_op, &host_ent).await.unwrap();
+            s.put(&w.admin, "artifact", &set.id, w.admin.actor(), &obs)
+                .await
+                .unwrap();
+            let obs_fp = fingerprint(&("n", "artifact", set.id.as_str())).unwrap();
+            let obs_ent = fingerprint(&(
+                "n",
+                "artifact",
+                set.id.as_str(),
+                content_digest(&obs).unwrap(),
+            ))
+            .unwrap();
+            s.audit(
+                &w.admin,
+                &format!("formal.admin.content.v1.{obs_fp}"),
+                &obs_ent,
+            )
+            .await
+            .unwrap();
+            s.audit(
+                &grader,
+                &format!("formal.evaluator.content.v1.{obs_fp}"),
+                &obs_ent,
+            )
+            .await
+            .unwrap();
+            assert!(
+                verify_serve_actor_policy_in_session(&mut s, &w.executor, &policy)
+                    .await
+                    .unwrap(),
+                "serve actor policy must be live before reservation"
+            );
+            s.commit().await.unwrap();
+        }
+
+        // Reserve parent call while execution identity is live, then revoke the principal
+        // observation AFTER reservation and BEFORE begin_model_dispatch.
+        let (_frozen, wire, call, fence) = w.reserve_parent().await;
+        assert_eq!(w.snapshot().await, (1, 0, 100_000));
+        {
+            let mut s = w.store.session().await.unwrap();
+            s.put(
+                &w.admin,
+                "tombstone",
+                &set.id,
+                w.admin.actor(),
+                &json!({
+                    "id": set.id,
+                    "schema_version": evo_storage::lifecycle::REVOKE_TOMBSTONE_SCHEMA,
+                    "source_kind": "artifact",
+                    "reason": "revoked after reservation before dispatch",
+                    "watermark_seq": 2,
+                    "watermark_digest": hash(b"revoked-after-reserve"),
+                    "created_at": 2,
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(
+                !verify_serve_actor_policy_in_session(&mut s, &w.executor, &policy)
+                    .await
+                    .unwrap(),
+                "serve actor policy must become invalid once principal observation is revoked"
+            );
+            s.commit().await.unwrap();
+        }
+
+        let err = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (
+                &w.control.record.tasks[0],
+                &w.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &call,
+            &fence,
+            &wire,
+            &w.transport,
+            DispatchAuthority {
+                claim: None,
+                clock: None,
+                serve_actor_policy: Some(&policy),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+            "expected configuration_mismatch when serve actor identity revoked pre-dispatch: {err:?}"
+        );
+        assert_eq!(srv.count(), 0, "revoked identity must send zero requests");
+        assert_eq!(
+            w.snapshot().await,
+            (1, 0, 0),
+            "pre-dispatch revocation must release the undispatched reservation"
+        );
+        assert_eq!(
+            w.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.configuration_mismatch".into())
+            )
+        );
+    }
 }

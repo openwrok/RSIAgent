@@ -3578,6 +3578,7 @@ async fn resolve_serve_optimization_runtime(
         .ok_or(Error::Internal)?;
     session.commit().await?;
 
+    // Stage table lookup via RoutingPolicy, not an HTTP route.
     let StageRoute::Service {
         service_id: reflection_service_id,
     } = evo_core::routing::RoutingPolicy::route(&routed.policy, RoutingStage::Reflection)
