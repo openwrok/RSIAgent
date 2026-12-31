@@ -166,6 +166,37 @@ impl StageBrokerRouter {
         registrations: &BTreeMap<String, ServiceRegistration>,
         account: StageBrokerAccount,
     ) -> Result<Self> {
+        Self::build(store, namespace, policy, registrations, account, None)
+    }
+
+    /// Builds a `rsia serve` router that re-verifies the live formal-host count
+    /// and formal Worker actor identity before every paid call (plan2:H2-09).
+    pub(crate) fn new_for_serve(
+        store: Store,
+        namespace: &str,
+        policy: &RoutingPolicy,
+        registrations: &BTreeMap<String, ServiceRegistration>,
+        account: StageBrokerAccount,
+        serve_actor_policy: crate::dispatch::ServeActorPolicy,
+    ) -> Result<Self> {
+        Self::build(
+            store,
+            namespace,
+            policy,
+            registrations,
+            account,
+            Some(serve_actor_policy),
+        )
+    }
+
+    fn build(
+        store: Store,
+        namespace: &str,
+        policy: &RoutingPolicy,
+        registrations: &BTreeMap<String, ServiceRegistration>,
+        account: StageBrokerAccount,
+        serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
+    ) -> Result<Self> {
         // The whole table, routed or not: no entry may stand under another id.
         for (id, registration) in registrations {
             let stored = verify_stored_registration(namespace, registration)?.0;
@@ -218,8 +249,12 @@ impl StageBrokerRouter {
                 pricing_version: pricing_version.clone(),
                 lease_seconds: account.lease_seconds,
             };
-            PersistentModelBroker::with_live_cap(store.clone(), transport, config)
-                .map(|broker| Slot::Ready(Arc::new(broker)))
+            let mut broker =
+                PersistentModelBroker::with_live_cap(store.clone(), transport, config)?;
+            if let Some(policy) = &serve_actor_policy {
+                broker = broker.with_serve_actor_policy(policy.clone());
+            }
+            Ok(Slot::Ready(Arc::new(broker)))
         };
         let reflection = slot(RoutingStage::Reflection)?;
         let merge = slot(RoutingStage::Merge)?;

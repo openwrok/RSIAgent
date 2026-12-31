@@ -319,7 +319,7 @@ async fn install_and_bind(
     session.commit().await.unwrap();
 }
 
-async fn seed_formal_host(store: &Store, admin: &Context, worker_actor: &str) {
+async fn seed_formal_host(store: &Store, admin: &Context, worker_actor: &str) -> String {
     let ns = admin.namespace();
     let grader = Context::new(ns, "formal-grader-actor", Role::Evaluator).unwrap();
     let mut host_json = json!({
@@ -448,6 +448,7 @@ async fn seed_formal_host(store: &Store, admin: &Context, worker_actor: &str) {
     .await
     .unwrap();
     s.commit().await.unwrap();
+    host.id
 }
 
 async fn run_job(
@@ -1156,4 +1157,662 @@ async fn formal_instance_preserves_identity_only_actor_mismatch_retired_and_code
         Some("routing_service_code_changed")
     );
     assert_eq!(stale_table.services["reflection"].count(), 0);
+}
+
+#[tokio::test]
+async fn formal_instance_refuses_unregistered_proposer_worker_with_zero_calls() {
+    let table = RoutingTable::named("n", "svcp", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+    let world = formal_world(&table).await;
+    install_and_bind(&world.store, &world.admin, &table, None).await;
+    let env = world.compiler.environment_digest.clone();
+
+    // Executor and grader match the formal built-ins, but proposer is NOT a
+    // registered formal Worker actor -> must Block with 0 requests and 0 budget rows.
+    register_config_projection_control(
+        &world.admin,
+        &world.store,
+        config_control(
+            "formal-unregistered-proposer",
+            "management-scope",
+            "management-root",
+            &env,
+            "unregistered-formal-proposer",
+            FORMAL_EXECUTOR,
+            FORMAL_GRADER,
+            vec![],
+        ),
+    )
+    .await
+    .unwrap();
+    register_config_projection_control(
+        &world.admin,
+        &world.store,
+        config_control(
+            "formal-registered-proposer",
+            "management-scope",
+            "management-root",
+            &env,
+            FORMAL_WORKER,
+            FORMAL_EXECUTOR,
+            FORMAL_GRADER,
+            vec![],
+        ),
+    )
+    .await
+    .unwrap();
+
+    let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        false,
+    )
+    .unwrap();
+
+    let mut req_bad = world.request.clone();
+    req_bad["request_key"] = json!("formal-unregistered-proposer-req");
+    req_bad["development_control_id"] = json!("formal-unregistered-proposer");
+    let job_bad = run_job(&dispatcher, &world.admin, req_bad).await;
+    assert_eq!(job_bad.state, ManagementJobState::Blocked, "{job_bad:?}");
+    assert_eq!(
+        job_bad.error_code.as_deref(),
+        Some("optimization_backend_unconfigured")
+    );
+    assert_eq!(table.services["reflection"].count(), 0);
+    assert_eq!(total_budget_rows_at(&world.path).await, 0);
+
+    // Positive contrast: registered formal Worker actor proceeds and succeeds.
+    let mut req_ok = world.request.clone();
+    req_ok["request_key"] = json!("formal-registered-proposer-req");
+    req_ok["development_control_id"] = json!("formal-registered-proposer");
+    let job_ok = run_job(&dispatcher, &world.admin, req_ok).await;
+    assert_eq!(job_ok.state, ManagementJobState::Succeeded, "{job_ok:?}");
+    assert!(table.services["reflection"].count() >= 1);
+}
+
+async fn wait_job_terminal(
+    dispatcher: &ManagementDispatcher,
+    admin: &Context,
+    id: &str,
+) -> ManagementJobV2 {
+    let start = Instant::now();
+    loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(admin, id).await.unwrap() else {
+            panic!("expected v2 job");
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            return job;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{job:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn revoke_formal_principals(store: &Store, admin: &Context, host_id: &str) {
+    let obs_id = format!("formal-principals-{host_id}");
+    let mut s = store.session().await.unwrap();
+    s.put(
+        admin,
+        "artifact",
+        &obs_id,
+        admin.actor(),
+        &json!({
+            "schema_version": "rsia.redacted.v1",
+            "id": obs_id,
+            "state": "source_revoked",
+        }),
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn mid_job_formal_worker_revocation_blocks_next_paid_call_with_zero_requests() {
+    // Part A: Pause Reflection call #1 via LoopbackService::hold_next(), revoke the formal
+    // host principal observation mid-job, and release call #1 -> the next broker-dispatched
+    // paid call (Reflection call #2) MUST be refused before reservation (0 new requests,
+    // 0 new budget rows, Blocked/model_rejected_configuration_mismatch).
+    {
+        let table = RoutingTable::named("n", "svmr", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = paid_world(
+            &table.price_version(),
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        world._dir.take_turn();
+        let host_id = seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.compiler.environment_digest.clone();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "mid-job-broker-ctl",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("mid-job-revoke-before-second-broker-call");
+        req["development_control_id"] = json!("mid-job-broker-ctl");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+
+        let (arrived, release) = table.services["reflection"].hold_next();
+        let accepted = dispatcher
+            .submit(&world.admin, "optimization.step", req)
+            .await
+            .unwrap();
+        let job_id = accepted.identity().id.to_owned();
+        if tokio::task::spawn_blocking(move || arrived.recv_timeout(Duration::from_secs(15)))
+            .await
+            .unwrap()
+            .is_err()
+        {
+            let st = dispatcher.status(&world.admin, &job_id).await.unwrap();
+            panic!("Part A timed out waiting for reflection #1: {st:?}");
+        }
+        revoke_formal_principals(&world.store, &world.admin, &host_id).await;
+        release.send(()).unwrap();
+
+        let job = wait_job_terminal(&dispatcher, &world.admin, &job_id).await;
+        assert_eq!(
+            table.services["reflection"].count(),
+            1,
+            "Only Reflection call #1 may be sent; call #2 must be refused with 0 requests"
+        );
+        assert_eq!(
+            total_budget_rows_at(&world.path).await,
+            1,
+            "Only Reflection call #1's budget row may exist; call #2 must refuse before reservation"
+        );
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("model_rejected_unauthorized"),
+            "{job:?}"
+        );
+    }
+
+    // Part B: With model="five", both Reflection calls produce 5 suggestions so Ranking runs
+    // next. Pause Ranking via hold_next(), revoke the formal host principal observation
+    // mid-job, and release Ranking -> ModelProjectionDevelopmentRunner MUST refuse
+    // development_execution before reservation (0 dev requests, 0 new budget rows,
+    // Failed/conflict).
+    {
+        let expected_json = expected_oracle_json();
+        let dev_server = DevAnswerServer::spawn(format!("ANSWER: {expected_json}"));
+        let mut table = RoutingTable::named(
+            "n",
+            "svmd",
+            "five",
+            &[
+                "reflection",
+                "merge",
+                "ranking",
+                "consolidation",
+                "development_execution",
+            ],
+            200,
+            1_500_000,
+        );
+        replace_dev_slot(&mut table, dev_server.endpoint.clone(), "five-dev");
+        let mut world = paid_world(
+            &table.price_version(),
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        world._dir.take_turn();
+        let host_id = seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.compiler.environment_digest.clone();
+        register_model_projection_control(
+            &world.admin,
+            &world.store,
+            model_control(
+                "mid-job-dev-ctl",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("mid-job-revoke-before-dev");
+        req["development_control_id"] = json!("mid-job-dev-ctl");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+
+        let (arrived, release) = table.services["ranking"].hold_next();
+        let accepted = dispatcher
+            .submit(&world.admin, "optimization.step", req)
+            .await
+            .unwrap();
+        let job_id = accepted.identity().id.to_owned();
+        if tokio::task::spawn_blocking(move || arrived.recv_timeout(Duration::from_secs(15)))
+            .await
+            .unwrap()
+            .is_err()
+        {
+            let st = dispatcher.status(&world.admin, &job_id).await.unwrap();
+            panic!("Part B timed out waiting for ranking: {st:?}");
+        }
+        revoke_formal_principals(&world.store, &world.admin, &host_id).await;
+        release.send(()).unwrap();
+
+        let job = wait_job_terminal(&dispatcher, &world.admin, &job_id).await;
+        assert_eq!(
+            table.services["reflection"].count(),
+            2,
+            "Both Reflection calls must complete before Ranking"
+        );
+        assert_eq!(
+            table.services["ranking"].count(),
+            1,
+            "Ranking must complete before entering development_execution"
+        );
+        assert_eq!(
+            dev_server.hits(),
+            0,
+            "ModelProjection development_execution must receive 0 requests after mid-job formal worker revocation"
+        );
+        assert_eq!(
+            total_budget_rows_at(&world.path).await,
+            3,
+            "Only 2 Reflection + 1 Ranking budget rows may exist; development_execution must refuse before reservation"
+        );
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("blocked_partial_commit"),
+            "{job:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_credential_unknown_price_and_unauthorized_non_loopback_refuse_zero_requests() {
+    // 1. Missing API key env var -> Failed/forbidden, 0 requests, 0 budget rows.
+    {
+        let mut table = RoutingTable::named("n", "svmk", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let refl_id = table
+            .registrations
+            .keys()
+            .find(|k| k.ends_with("reflection"))
+            .cloned()
+            .unwrap();
+        let missing_env_key = "TEST_W428_DEFINITELY_UNSET_CREDENTIAL_KEY";
+        assert!(std::env::var(missing_env_key).is_err());
+        let ServiceRegisterRequest::Register(desc) = parse_service_register_request(&json!({
+            "request_key": "register-missing-key-svc",
+            "service_id": refl_id,
+            "protocol": "chat_completions_nonstream_v1",
+            "endpoint": "https://api.example.test/v1/chat/completions",
+            "model": "scoring-reflection",
+            "credential_kind": "console_api_key",
+            "credential_environment_key": missing_env_key,
+            "credential_principal": "fixture-account",
+            "parent_billing_scope": "management-scope",
+            "max_output_tokens": 128,
+            "timeout_ms": 5_000,
+            "price": {
+                "currency": "USD",
+                "input_micros_per_mtok": 1_500_000,
+                "output_micros_per_mtok": 2_000_000,
+            },
+            "sampling_support": ["temperature_zero_v1"],
+            "declared_default_effort": null,
+        }))
+        .unwrap() else {
+            panic!("registration expected")
+        };
+        let rec = registration_record("n", &desc, &transport_code_digest()).unwrap();
+        table.registrations.insert(
+            refl_id,
+            ServiceRegistration {
+                registration_json: rec.registration_json,
+                registration_digest: rec.registration_digest,
+                model_digest: rec.model_digest,
+                retired: false,
+            },
+        );
+        let world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.compiler.environment_digest.clone();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-missing-key",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("req-missing-key");
+        req["development_control_id"] = json!("ctl-missing-key");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, req).await;
+        assert_eq!(job.state, ManagementJobState::Failed, "{job:?}");
+        assert_eq!(job.error_code.as_deref(), Some("forbidden"));
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // 2a. Unknown / malformed price in stored service row:
+    //     - direct submit after corruption refuses with zero writes/requests/rows;
+    //     - already-queued job whose stored row becomes malformed fails cleanly
+    //       at runtime construction with Failed, 0 requests, 0 budget rows.
+    {
+        let table = RoutingTable::named("n", "svup", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let refl_id = table
+            .registrations
+            .keys()
+            .find(|k| k.ends_with("reflection"))
+            .cloned()
+            .unwrap();
+        let env = world.compiler.environment_digest.clone();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-unknown-price",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req_queued = world.request.clone();
+        req_queued["request_key"] = json!("req-unknown-price-queued");
+        req_queued["development_control_id"] = json!("ctl-unknown-price");
+        let store_c = world.store.clone();
+        let admin_c = world.admin.clone();
+        let queued_id = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let job = rt.block_on(async {
+                ManagementDispatcher::new(store_c, vec![admin_c.clone()])
+                    .unwrap()
+                    .submit(&admin_c, "optimization.step", req_queued)
+                    .await
+                    .unwrap()
+            });
+            drop(rt);
+            job.identity().id.to_owned()
+        })
+        .await
+        .unwrap();
+
+        let mut bad_body: Value =
+            serde_json::from_str(&table.registrations[&refl_id].registration_json).unwrap();
+        bad_body["price"] = json!({});
+        let bad_json = serde_json::to_string(&bad_body).unwrap();
+        let bad_digest = hash(bad_json.as_bytes());
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", world.path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE model_service_registrations \
+             SET registration_json = ?, registration_digest = ? \
+             WHERE namespace = 'n' AND service_id = ? AND revision = 1",
+        )
+        .bind(&bad_json)
+        .bind(&bad_digest)
+        .bind(&refl_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let mut req_new = world.request.clone();
+        req_new["request_key"] = json!("req-unknown-price-new");
+        req_new["development_control_id"] = json!("ctl-unknown-price");
+        assert!(
+            dispatcher
+                .submit(&world.admin, "optimization.step", req_new)
+                .await
+                .is_err(),
+            "submitting with corrupt/unknown service price must fail closed"
+        );
+        dispatcher.recover_pending().await.unwrap();
+        let start = Instant::now();
+        let job = loop {
+            let VersionedManagementJob::V2(job) =
+                dispatcher.status(&world.admin, &queued_id).await.unwrap()
+            else {
+                panic!("expected v2 job");
+            };
+            if !matches!(
+                job.state,
+                ManagementJobState::Queued
+                    | ManagementJobState::Running
+                    | ManagementJobState::Draining
+            ) {
+                break job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{job:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(job.state, ManagementJobState::Failed, "{job:?}");
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // 2b. Root budget authorized for an unknown/different pricing_version ->
+    // pre-dispatch refusal (Blocked/model_rejected_unauthorized), 0 HTTP requests.
+    {
+        let table = RoutingTable::named("n", "svpm", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = paid_world(
+            "unknown-pricing-version-v999",
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        world._dir.take_turn();
+        seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.compiler.environment_digest.clone();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-unknown-pricing-ver",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("req-unknown-pricing-ver");
+        req["development_control_id"] = json!("ctl-unknown-pricing-ver");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, req).await;
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("model_rejected_unauthorized")
+        );
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // 3. Unauthorized non-loopback endpoint (stored row pairs non-loopback URL with
+    // local_loopback credential_kind):
+    //    - direct submit fails closed;
+    //    - already-queued job fails at runtime construction with Failed, 0 requests, 0 budget rows.
+    {
+        let table = RoutingTable::named("n", "svnl", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let refl_id = table
+            .registrations
+            .keys()
+            .find(|k| k.ends_with("reflection"))
+            .cloned()
+            .unwrap();
+        let env = world.compiler.environment_digest.clone();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-unauth-nonloopback",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req_queued = world.request.clone();
+        req_queued["request_key"] = json!("req-unauth-nonloopback-queued");
+        req_queued["development_control_id"] = json!("ctl-unauth-nonloopback");
+        let store_c = world.store.clone();
+        let admin_c = world.admin.clone();
+        let queued_id = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let job = rt.block_on(async {
+                ManagementDispatcher::new(store_c, vec![admin_c.clone()])
+                    .unwrap()
+                    .submit(&admin_c, "optimization.step", req_queued)
+                    .await
+                    .unwrap()
+            });
+            drop(rt);
+            job.identity().id.to_owned()
+        })
+        .await
+        .unwrap();
+
+        let mut bad_body: Value =
+            serde_json::from_str(&table.registrations[&refl_id].registration_json).unwrap();
+        bad_body["endpoint"] = json!("https://api.example.test/v1/chat/completions");
+        bad_body["credential_kind"] = json!("local_loopback");
+        bad_body["credential_environment_key"] = Value::Null;
+        let bad_json = serde_json::to_string(&bad_body).unwrap();
+        let bad_digest = hash(bad_json.as_bytes());
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", world.path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE model_service_registrations \
+             SET registration_json = ?, registration_digest = ? \
+             WHERE namespace = 'n' AND service_id = ? AND revision = 1",
+        )
+        .bind(&bad_json)
+        .bind(&bad_digest)
+        .bind(&refl_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let mut req_new = world.request.clone();
+        req_new["request_key"] = json!("req-unauth-nonloopback-new");
+        req_new["development_control_id"] = json!("ctl-unauth-nonloopback");
+        assert!(
+            dispatcher
+                .submit(&world.admin, "optimization.step", req_new)
+                .await
+                .is_err(),
+            "submitting with unauthorized non-loopback row must fail closed"
+        );
+        dispatcher.recover_pending().await.unwrap();
+        let start = Instant::now();
+        let job = loop {
+            let VersionedManagementJob::V2(job) =
+                dispatcher.status(&world.admin, &queued_id).await.unwrap()
+            else {
+                panic!("expected v2 job");
+            };
+            if !matches!(
+                job.state,
+                ManagementJobState::Queued
+                    | ManagementJobState::Running
+                    | ManagementJobState::Draining
+            ) {
+                break job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{job:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(job.state, ManagementJobState::Failed, "{job:?}");
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
 }
