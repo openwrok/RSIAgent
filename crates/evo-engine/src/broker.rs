@@ -319,6 +319,7 @@ pub enum StepSourceRegistration {
     ImproverWorld { world_id: String },
 }
 
+#[derive(Debug)]
 enum ReservationSourcesOutcome {
     Sources(Vec<String>),
     RevokedRefusal,
@@ -3059,6 +3060,7 @@ mod pre_dispatch_tests {
                             },
                             clock: Arc::new(|| Ok(10)),
                             step_registration: StepSourceRegistration::Legacy,
+                            serve_actor_policy: None,
                         };
                         let settled = sibling.dispatch(request).await.unwrap();
                         let amend =
@@ -3097,6 +3099,7 @@ mod pre_dispatch_tests {
             },
             clock,
             step_registration: StepSourceRegistration::Legacy,
+            serve_actor_policy: None,
         };
 
         let replayed = broker.dispatch(fixture.request.clone()).await.unwrap();
@@ -3303,6 +3306,7 @@ mod pre_dispatch_tests {
             config: fixture.broker.config.clone(),
             clock: Arc::new(|| Err(Error::ClockRegressed)),
             step_registration: StepSourceRegistration::Legacy,
+            serve_actor_policy: None,
         };
         let call = broker
             .store
@@ -3622,6 +3626,497 @@ mod pre_dispatch_tests {
                 .reserved_micros,
             20
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_reservation_sources_unions_parent_authorization_lineage_l_when_binding_closure_is_empty()
+     {
+        use crate::development::projection::{
+            ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+        };
+        use crate::formal_authority::{
+            CURRENT_BINDING_SCHEMA, CompilerInputRequest, CurrentFormalCompilerInputBinding,
+            TypedContentClosure,
+        };
+        use crate::model::{CurrentBoundModelRequest, CurrentCompilerInputUse};
+        use crate::release_store::{
+            CurrentReleaseCandidateRecord, PersistentRelease, PersistentReleaseState,
+            STORED_BINDING_SCHEMA_V2, TypedSourceRef,
+        };
+        use crate::step_control::{
+            DevelopmentStepControlV1, StepControlOwner, StepOwnerKind, StepSourceParts,
+            register_step_control,
+        };
+        use evo_core::Strategy;
+        use evo_core::contract::{HostCapabilities, Profile, ResolvedBundleV3, SkillSnapshot};
+        use evo_core::evaluation::config_precedence_generator::{
+            build_descriptive_catalog, generate_case, parse_case_selector,
+        };
+        use evo_core::optimization::{
+            ModelInputPart, ModelInputRole, ModelRequest, ModelRequestContext, ModelStage,
+        };
+        use evo_core::skill_edit::{EvidenceRef, skill_snapshot_digest};
+        use evo_storage::budget::RootBudgetAuthorization;
+        use evo_storage::lifecycle::{LifecycleStore, TypedObjectRef};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("lineage-unit.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("ns-lin", "admin", Role::Admin).unwrap();
+        let worker = Context::new("ns-lin", "optimizer", Role::Worker).unwrap();
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "root-lin".into(),
+                    billing_scope: "scope-lin".into(),
+                    allowed_namespaces: vec!["ns-lin".into()],
+                    currency: "USD".into(),
+                    pricing_version: "v1".into(),
+                    payment_subject: "unit-test".into(),
+                    authorization_receipt_digest: hash(b"rcpt"),
+                    per_call_cap_micros: 100_000,
+                    total_limit_micros: 1_000_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let root_id = hash(b"empty-root-lin");
+        let rel_parent_id = hash(b"rel-parent-lin");
+        let env = hash(b"env-lin");
+        let base_bundle = ResolvedBundleV3 {
+            schema_version: "rsia.resolved_bundle.v3".into(),
+            compiler_version: "rsia.bundle_compiler.v3".into(),
+            profile_id: "profile-lin".into(),
+            parent_digest: root_id.clone(),
+            baseline_digest: hash(b"baseline-lin"),
+            skill: SkillSnapshot::empty(),
+            improver: Strategy::default(),
+            origins: vec![],
+            digest: rel_parent_id.clone(),
+        };
+        let cand = CurrentReleaseCandidateRecord {
+            id: "cand-lin-1".into(),
+            schema_version: "rsia.release_candidate.v2".into(),
+            bundle: base_bundle.clone(),
+            bundle_digest: rel_parent_id.clone(),
+            environment_digest: env.clone(),
+            profile_id: "profile-lin".into(),
+            parent_digest: root_id.clone(),
+            proposer_actor: "optimizer".into(),
+            sources: vec![TypedSourceRef {
+                kind: "run".into(),
+                id: "run-lineage-only".into(),
+                content_digest: hash(b"run-lineage-only"),
+            }],
+            revoke_watermark: 1,
+        };
+        let rel = PersistentRelease {
+            id: "rel-lin-1".into(),
+            schema_version: "rsia.persistent_release.v1".into(),
+            candidate_id: cand.id.clone(),
+            bundle_digest: cand.bundle_digest.clone(),
+            environment_digest: env.clone(),
+            profile_id: "profile-lin".into(),
+            parent_digest: root_id.clone(),
+            baseline_bundle_digest: hash(b"baseline-lin"),
+            report_id: "rep-lin-1".into(),
+            report_digest: hash(b"rep-lin-1"),
+            proposer_actor: "optimizer".into(),
+            evaluator_actor: "grader".into(),
+            approved_by: "admin".into(),
+            expected_parent_release_id: None,
+            expected_pointer_epoch: 0,
+            state: PersistentReleaseState::Active,
+        };
+        let persisted_binding_id = format!(
+            "compiler-binding-{}",
+            fingerprint(&(&cand.id, &cand.bundle_digest)).unwrap()
+        );
+        let persisted_binding = CurrentFormalCompilerInputBinding {
+            schema_version: CURRENT_BINDING_SCHEMA.into(),
+            namespace: "ns-lin".into(),
+            profile_registration_id: "prof-lin".into(),
+            profile_digest: hash(b"prof-lin"),
+            parent_digest: root_id.clone(),
+            baseline_digest: hash(b"baseline-lin"),
+            parent_skill_digest: hash(b"ps"),
+            parent_strategy_digest: hash(b"pst"),
+            search_parent_skill_digest: hash(b"sps"),
+            search_parent_strategy_digest: hash(b"spst"),
+            baseline_skill_digest: hash(b"bs"),
+            baseline_strategy_digest: hash(b"bst"),
+            environment_digest: env.clone(),
+            capabilities_digest: hash(b"caps"),
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            watermark: None,
+            live_profile_pointer_digest: Some(hash(b"ptr")),
+            closure: TypedContentClosure {
+                nodes: vec![crate::formal_authority::TypedContentRef {
+                    kind: "run".into(),
+                    id: "run-lineage-bind-only".into(),
+                    schema_version: "rsia.optimization.source.v1".into(),
+                    content_digest: hash(b"run-lineage-bind-only"),
+                }],
+                edges: vec![],
+                digest: hash(b"persisted-closure"),
+            },
+            binding_digest: hash(b"persisted-bind"),
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            for run_id in [
+                "run-direct-only",
+                "run-lineage-only",
+                "run-lineage-bind-only",
+            ] {
+                s.put(
+                    &admin,
+                    "run",
+                    run_id,
+                    "host",
+                    &serde_json::json!({"id": run_id}),
+                )
+                .await
+                .unwrap();
+            }
+            s.put(
+                &admin,
+                "formal_parent",
+                &root_id,
+                admin.actor(),
+                &serde_json::json!({
+                    "id": root_id,
+                    "schema_version": "rsia.formal_parent_selection.v1",
+                    "authority": { "EmptyRoot": { "id": "empty-root-1" } }
+                }),
+            )
+            .await
+            .unwrap();
+            s.put(
+                &admin,
+                "formal_parent",
+                &rel_parent_id,
+                admin.actor(),
+                &serde_json::json!({
+                    "id": rel_parent_id,
+                    "schema_version": "rsia.formal_parent_selection.v1",
+                    "authority": { "ApprovedRelease": { "release_id": rel.id } }
+                }),
+            )
+            .await
+            .unwrap();
+            s.put(&admin, "release", &rel.id, admin.actor(), &rel)
+                .await
+                .unwrap();
+            s.put(&admin, "artifact", &cand.id, admin.actor(), &cand)
+                .await
+                .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &persisted_binding_id,
+                admin.actor(),
+                &serde_json::json!({
+                    "id": persisted_binding_id,
+                    "schema_version": STORED_BINDING_SCHEMA_V2,
+                    "candidate_id": cand.id,
+                    "binding": persisted_binding,
+                }),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        let selector_val = serde_json::json!({
+            "template": "F",
+            "layer_count": 2,
+            "key_type": "B",
+            "placement": "E",
+            "seed": 1,
+        });
+        let (profile_cat, materials) = build_descriptive_catalog().unwrap();
+        let case = generate_case(parse_case_selector(&selector_val).unwrap()).unwrap();
+        let cluster_id = profile_cat
+            .registered_cluster_id_against(&materials, case.task_id())
+            .unwrap();
+        let base = ConfigProjectionControlV1::registered(
+            "base-lin",
+            "ns-lin",
+            "scope-lin",
+            "root-lin",
+            "dev-executor",
+            "dev-grader",
+            "optimizer",
+            "manifest-base-lin",
+            vec![ConfigProjectionTaskV1::registered(cluster_id, selector_val).unwrap()],
+            env.clone(),
+            hash(b"rules"),
+            hash(b"tools"),
+            vec![],
+            1,
+        )
+        .unwrap();
+        let base_digest = register_config_projection_control(&admin, &store, base.clone())
+            .await
+            .unwrap();
+        let step_missing_l = DevelopmentStepControlV1::build(
+            "ns-lin",
+            &base.id,
+            &base_digest,
+            StepControlOwner {
+                kind: StepOwnerKind::Job,
+                id: "job-lin-miss".into(),
+            },
+            &StepSourceParts {
+                run_ids: vec!["run-direct-only".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        register_step_control(&store, &admin, &step_missing_l)
+            .await
+            .unwrap();
+        let step_with_l = DevelopmentStepControlV1::build(
+            "ns-lin",
+            &base.id,
+            &base_digest,
+            StepControlOwner {
+                kind: StepOwnerKind::Job,
+                id: "job-lin-ok".into(),
+            },
+            &StepSourceParts {
+                run_ids: vec!["run-direct-only".into()],
+                parent_sources: vec!["run-lineage-only".into(), "run-lineage-bind-only".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        register_step_control(&store, &admin, &step_with_l)
+            .await
+            .unwrap();
+
+        // Bound request has EMPTY binding.closure.nodes so ONLY broker's
+        // parent_source_set_l_in_session union supplies L = [run-lineage-bind-only, run-lineage-only].
+        let req = ModelRequest::build(
+            ModelRequestContext {
+                request_id: "call-lin-unit".into(),
+                namespace: "ns-lin".into(),
+                purpose: Purpose::Development,
+                stage: ModelStage::ReflectSuccess,
+                episode_id: "ep-lin-unit".into(),
+                step: 1,
+                attempt: 1,
+                parent_skill_digest: skill_snapshot_digest(&SkillSnapshot::empty()).unwrap(),
+                bundle_digest: rel_parent_id.clone(),
+                source_closure: vec![EvidenceRef {
+                    id: "run-direct-only".into(),
+                    digest: hash(b"run-direct-only"),
+                }],
+                model_digest: hash(b"model"),
+                tools_digest: hash(b"tools"),
+                rules_digest: hash(b"rules"),
+                sampling_digest: hash(b"sampling"),
+                revoke_watermark: 1,
+                max_suggestions: 4,
+            },
+            vec![ModelInputPart {
+                role: ModelInputRole::User,
+                label: "trace".into(),
+                content: "lineage unit".into(),
+            }],
+        )
+        .unwrap();
+        let empty_closure_binding = CurrentFormalCompilerInputBinding {
+            schema_version: CURRENT_BINDING_SCHEMA.into(),
+            namespace: "ns-lin".into(),
+            profile_registration_id: "prof-lin".into(),
+            profile_digest: hash(b"prof-lin"),
+            parent_digest: rel_parent_id.clone(),
+            baseline_digest: hash(b"baseline-lin"),
+            parent_skill_digest: hash(b"ps"),
+            parent_strategy_digest: hash(b"pst"),
+            search_parent_skill_digest: hash(b"sps"),
+            search_parent_strategy_digest: hash(b"spst"),
+            baseline_skill_digest: hash(b"bs"),
+            baseline_strategy_digest: hash(b"bst"),
+            environment_digest: env.clone(),
+            capabilities_digest: hash(b"caps"),
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            watermark: None,
+            live_profile_pointer_digest: Some(hash(b"ptr")),
+            closure: TypedContentClosure {
+                nodes: vec![],
+                edges: vec![],
+                digest: hash(b"empty-closure"),
+            },
+            binding_digest: hash(b"empty-closure-bind"),
+        };
+        let compiler_req = CompilerInputRequest {
+            profile: Profile {
+                id: "profile-lin".into(),
+                evolution_enabled: true,
+                parent_digest: rel_parent_id.clone(),
+                baseline_digest: hash(b"baseline-lin"),
+            },
+            search_parent: SkillSnapshot::empty(),
+            baseline: SkillSnapshot::empty(),
+            search_parent_strategy: Strategy::default(),
+            expected_parent_strategy_digest: None,
+            baseline_strategy: Strategy::default(),
+            capabilities: HostCapabilities {
+                available: std::collections::BTreeSet::new(),
+                granted: std::collections::BTreeSet::new(),
+            },
+            environment_digest: env,
+            purpose: Purpose::Development,
+            revoke_watermark: 1,
+        };
+        let bound = crate::model::ReadBoundModelRequest::from_current(
+            CurrentBoundModelRequest::new(
+                req.clone(),
+                CurrentCompilerInputUse::new(compiler_req, empty_closure_binding),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(bound.binding_closure_run_ids().is_empty());
+
+        let mut s = store.session().await.unwrap();
+        // RequiredStepControl with empty required_parent_sources MUST fail on step_missing_l.
+        let err_req = resolve_reservation_sources_in_session(
+            &mut s,
+            &worker,
+            &StepSourceRegistration::RequiredStepControl {
+                step_control_id: step_missing_l.id.clone(),
+                required_parent_sources: vec![],
+            },
+            &req,
+            Some(&bound),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_req, Error::Conflict(m) if m != crate::step_control::SOURCE_REVOKED_CODE),
+            "RequiredStepControl must refuse step omitting parent lineage L: {err_req:?}"
+        );
+
+        // Legacy + step selector MUST also fail on step_missing_l.
+        let sel_missing = DevelopmentControlSelector {
+            kind: crate::development::CONTROL_KIND.into(),
+            namespace: "ns-lin".into(),
+            id: step_missing_l.id.clone(),
+        };
+        let err_leg = resolve_reservation_sources_in_session(
+            &mut s,
+            &worker,
+            &StepSourceRegistration::Legacy,
+            &req,
+            Some(&bound),
+            Some(&sel_missing),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_leg, Error::Conflict(m) if m != crate::step_control::SOURCE_REVOKED_CODE),
+            "Legacy+step selector must refuse step omitting parent lineage L: {err_leg:?}"
+        );
+
+        // With step_with_l, both RequiredStepControl and Legacy+selector succeed and return all 3 sources.
+        let expected = vec![
+            "run-direct-only".to_owned(),
+            "run-lineage-bind-only".to_owned(),
+            "run-lineage-only".to_owned(),
+        ];
+        match resolve_reservation_sources_in_session(
+            &mut s,
+            &worker,
+            &StepSourceRegistration::RequiredStepControl {
+                step_control_id: step_with_l.id.clone(),
+                required_parent_sources: vec![],
+            },
+            &req,
+            Some(&bound),
+            None,
+        )
+        .await
+        .unwrap()
+        {
+            ReservationSourcesOutcome::Sources(got) => assert_eq!(got, expected),
+            ReservationSourcesOutcome::RevokedRefusal => panic!("expected live sources"),
+        }
+        let sel_ok = DevelopmentControlSelector {
+            kind: crate::development::CONTROL_KIND.into(),
+            namespace: "ns-lin".into(),
+            id: step_with_l.id.clone(),
+        };
+        match resolve_reservation_sources_in_session(
+            &mut s,
+            &worker,
+            &StepSourceRegistration::Legacy,
+            &req,
+            Some(&bound),
+            Some(&sel_ok),
+        )
+        .await
+        .unwrap()
+        {
+            ReservationSourcesOutcome::Sources(got) => assert_eq!(got, expected),
+            ReservationSourcesOutcome::RevokedRefusal => panic!("expected live sources"),
+        }
+        s.commit().await.unwrap();
+
+        // Revoking run-lineage-only turns both into RevokedRefusal.
+        LifecycleStore::begin_revoke(
+            &admin,
+            &store,
+            TypedObjectRef {
+                kind: "run".into(),
+                id: "run-lineage-only".into(),
+            },
+            "revoke-lin-unit",
+            20,
+        )
+        .await
+        .unwrap();
+        let mut s = store.session().await.unwrap();
+        assert!(matches!(
+            resolve_reservation_sources_in_session(
+                &mut s,
+                &worker,
+                &StepSourceRegistration::RequiredStepControl {
+                    step_control_id: step_with_l.id.clone(),
+                    required_parent_sources: vec![],
+                },
+                &req,
+                Some(&bound),
+                None,
+            )
+            .await
+            .unwrap(),
+            ReservationSourcesOutcome::RevokedRefusal
+        ));
+        assert!(matches!(
+            resolve_reservation_sources_in_session(
+                &mut s,
+                &worker,
+                &StepSourceRegistration::Legacy,
+                &req,
+                Some(&bound),
+                Some(&sel_ok),
+            )
+            .await
+            .unwrap(),
+            ReservationSourcesOutcome::RevokedRefusal
+        ));
+        s.commit().await.unwrap();
     }
 }
 

@@ -8,7 +8,9 @@ mod routed_world;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
-use evo_core::contract::{ImproverPatch, PatchOp, ResolvedBundleV3, SkillPatch, SkillSnapshot};
+use evo_core::contract::{
+    ImproverPatch, PatchOp, Profile, ResolvedBundleV3, SkillPatch, SkillSnapshot,
+};
 use evo_core::evaluation::config_precedence_generator::{
     build_descriptive_catalog, generate_case, parse_case_selector,
 };
@@ -56,10 +58,12 @@ use evo_engine::exploration::{
 };
 use evo_engine::formal_authority::{
     CURRENT_BINDING_SCHEMA, CompilerInputRequest, CurrentFormalCompilerInputBinding,
-    TypedContentClosure, TypedContentRef,
+    FrozenCompilerProfileV2, LoadedFrozenCompilerProfile, TypedContentClosure, TypedContentRef,
+    resolve_current_compiler_inputs,
 };
 use evo_engine::model::{
-    ModelExecutionProvenance, ModelPort, ModelRejectionKind, ModelResponse, RejectedDispatch,
+    CurrentBoundModelRequest, CurrentCompilerInputUse, ModelExecutionProvenance, ModelPort,
+    ModelRejectionKind, ModelResponse, ReadBoundModelRequest, RejectedDispatch,
 };
 use evo_engine::optimization::{
     DevRunner, DevelopmentRunReport, DevelopmentRunRequest, ManagementOptimizationRuntime,
@@ -94,7 +98,7 @@ use routed_world::{PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runne
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -3382,4 +3386,814 @@ async fn same_world_second_step_reuses_parent_model_receipt_without_new_reservat
     )
     .await
     .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 11. Broker parent-authorization lineage L union on ApprovedRelease:
+//     empty required_parent_sources still requires L, registers L in
+//     budget_ref.source_ids, and refuses after lineage-only source revocation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn broker_unions_parent_authorization_lineage_l_registers_and_revokes_lineage_only_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activated.sqlite3");
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/provider_other_build/activated.sqlite3"),
+        &path,
+    )
+    .unwrap();
+    let store = Store::open(&path).await.unwrap();
+    let admin = Context::new("n", "fixture-admin", Role::Admin).unwrap();
+    let host = Context::new("n", "broker", Role::Host).unwrap();
+
+    // Load the real ApprovedRelease parent and its candidate from the fixture.
+    let (frozen, release, candidate, watermark) = {
+        let mut s = store.session().await.unwrap();
+        let mut profiles: Vec<Value> = s
+            .list::<Value>(&admin, "artifact")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|v| v["schema_version"] == "rsia.frozen_compiler_profile.v2")
+            .collect();
+        assert_eq!(profiles.len(), 1);
+        let frozen: FrozenCompilerProfileV2 =
+            serde_json::from_value(profiles.pop().unwrap()).unwrap();
+        let mut releases: Vec<PersistentRelease> = s.list(&admin, "release").await.unwrap();
+        assert_eq!(releases.len(), 1);
+        let release = releases.pop().unwrap();
+        let candidate: CurrentReleaseCandidateRecord = s
+            .need(&admin, "artifact", &release.candidate_id)
+            .await
+            .unwrap();
+        let watermark = s.watermark(&host).await.unwrap().unwrap().0 as u64;
+        // Confirm the fixture release's lineage L is ["S1", "S2"] while skill.dependencies is empty.
+        assert!(candidate.bundle.skill.dependencies.is_empty());
+        let lineage_l = parent_source_set_l_in_session(&mut s, &admin, &release.bundle_digest)
+            .await
+            .unwrap();
+        assert_eq!(lineage_l, vec!["S1", "S2"]);
+        s.commit().await.unwrap();
+        (frozen, release, candidate, watermark)
+    };
+
+    authorize_root(&store, &admin, "scope-lineage-l", "root-lineage-l", "v1").await;
+    seed_run(&store, &admin, "run-direct-only").await;
+
+    // Resolve Current compiler inputs against the real ApprovedRelease parent.
+    let compiler_req = CompilerInputRequest {
+        profile: Profile {
+            id: frozen.profile_id.clone(),
+            evolution_enabled: true,
+            parent_digest: release.bundle_digest.clone(),
+            baseline_digest: LoadedFrozenCompilerProfile::from(frozen.clone())
+                .baseline_digest()
+                .unwrap(),
+        },
+        search_parent: candidate.bundle.skill.clone(),
+        baseline: frozen.baseline_skill.clone(),
+        search_parent_strategy: candidate.bundle.improver.clone(),
+        expected_parent_strategy_digest: None,
+        baseline_strategy: frozen.baseline_strategy.clone(),
+        capabilities: frozen.capabilities.clone(),
+        environment_digest: frozen.environment_digest.clone(),
+        purpose: Purpose::Development,
+        revoke_watermark: watermark,
+    };
+    let compiler_use = {
+        let mut s = store.session().await.unwrap();
+        let inputs = Box::pin(resolve_current_compiler_inputs(
+            &mut s,
+            &host,
+            &compiler_req,
+        ))
+        .await
+        .unwrap();
+        let used = CurrentCompilerInputUse::new(compiler_req.clone(), inputs.binding().clone());
+        s.commit().await.unwrap();
+        used
+    };
+
+    let build_bound = |request_id: &str| {
+        let req = ModelRequest::build(
+            ModelRequestContext {
+                request_id: request_id.into(),
+                namespace: "n".into(),
+                purpose: Purpose::Development,
+                stage: ModelStage::ReflectSuccess,
+                episode_id: "ep-lineage-l".into(),
+                step: 1,
+                attempt: 1,
+                parent_skill_digest: skill_snapshot_digest(&candidate.bundle.skill).unwrap(),
+                bundle_digest: release.bundle_digest.clone(),
+                source_closure: vec![EvidenceRef {
+                    id: "run-direct-only".into(),
+                    digest: hash(b"run-direct-only"),
+                }],
+                model_digest: hash(b"model"),
+                tools_digest: hash(b"tools"),
+                rules_digest: hash(b"rules"),
+                sampling_digest: hash(b"sampling"),
+                revoke_watermark: watermark,
+                max_suggestions: 4,
+            },
+            vec![ModelInputPart {
+                role: ModelInputRole::User,
+                label: "trace".into(),
+                content: "lineage L test".into(),
+            }],
+        )
+        .unwrap();
+        let current = CurrentBoundModelRequest::new(req, compiler_use.clone()).unwrap();
+        serde_json::from_value::<ReadBoundModelRequest>(json!(&current)).unwrap()
+    };
+
+    let base = make_config_control(
+        "base-lineage-l",
+        "n",
+        "scope-lineage-l",
+        "root-lineage-l",
+        &frozen.environment_digest,
+        vec![],
+    );
+    let base_digest = register_config_projection_control(&admin, &store, base.clone())
+        .await
+        .unwrap();
+
+    // Step A omits S1/S2 (only has run-direct-only); Step B includes S1/S2 as parent_sources.
+    let step_missing_l = DevelopmentStepControlV1::build(
+        "n",
+        &base.id,
+        &base_digest,
+        StepControlOwner {
+            kind: StepOwnerKind::Job,
+            id: "job-missing-lineage-l".into(),
+        },
+        &StepSourceParts {
+            run_ids: vec!["run-direct-only".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_step_control(&store, &admin, &step_missing_l)
+        .await
+        .unwrap();
+
+    let step_with_l = DevelopmentStepControlV1::build(
+        "n",
+        &base.id,
+        &base_digest,
+        StepControlOwner {
+            kind: StepOwnerKind::Job,
+            id: "job-with-lineage-l".into(),
+        },
+        &StepSourceParts {
+            run_ids: vec!["run-direct-only".into()],
+            parent_sources: vec!["S1".into(), "S2".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_step_control(&store, &admin, &step_with_l)
+        .await
+        .unwrap();
+
+    let cfg = BrokerConfig {
+        billing_scope: "scope-lineage-l".into(),
+        actor: "broker".into(),
+        currency: "USD".into(),
+        pricing_version: "v1".into(),
+        max_cost_micros: 1_000,
+        lease_seconds: 60,
+    };
+    let calls_before = count_budget_calls(&path).await;
+
+    // 1. Refuse: required_parent_sources is EMPTY, so ONLY broker's parent_source_set_l union
+    //    forces step_missing_l to fail containment with Conflict, 0 transport hits, 0 new rows.
+    let transport_refuse = RecordingTransport::new();
+    let captured_refuse = transport_refuse.requests.clone();
+    let broker_refuse = PersistentModelBroker::new(store.clone(), transport_refuse, cfg.clone())
+        .unwrap()
+        .with_step_source_registration(StepSourceRegistration::RequiredStepControl {
+            step_control_id: step_missing_l.id.clone(),
+            required_parent_sources: vec![],
+        });
+    let err = broker_refuse
+        .dispatch_compiler_bound(build_bound("call-lineage-missing"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(msg) if msg != SOURCE_REVOKED_CODE),
+        "broker must refuse step missing ApprovedRelease lineage L even when required_parent_sources is empty: {err:?}"
+    );
+    assert!(captured_refuse.lock().unwrap().is_empty());
+    assert_eq!(count_budget_calls(&path).await, calls_before);
+
+    // 2. Allow: step_with_l covers L, succeeds, and registers S1 & S2 in budget_ref.source_ids.
+    let transport_ok = RecordingTransport::new();
+    let captured_ok = transport_ok.requests.clone();
+    let broker_ok = PersistentModelBroker::new(store.clone(), transport_ok, cfg.clone())
+        .unwrap()
+        .with_step_source_registration(StepSourceRegistration::RequiredStepControl {
+            step_control_id: step_with_l.id.clone(),
+            required_parent_sources: vec![],
+        });
+    let resp = broker_ok
+        .dispatch_compiler_bound(build_bound("call-lineage-ok"))
+        .await
+        .unwrap();
+    assert!(matches!(resp, ModelResponse::Completed { .. }));
+    assert_eq!(captured_ok.lock().unwrap().len(), 1);
+    assert_eq!(count_budget_calls(&path).await, calls_before + 1);
+    let budget_ref = read_budget_ref(&store, &admin, "scope-lineage-l", "call-lineage-ok").await;
+    assert_eq!(budget_ref.source_ids, vec!["S1", "S2", "run-direct-only"]);
+
+    // 3. Revoke S2 (present ONLY in parent lineage L, NOT in request.source_closure):
+    //    new dispatch fails closed with 0 transport hits & 0 new rows, and evaluator/observation gates refuse.
+    LifecycleStore::begin_revoke(
+        &admin,
+        &store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "S2".into(),
+        },
+        "revoke-lineage-only-s2",
+        20,
+    )
+    .await
+    .unwrap();
+    let transport_after = RecordingTransport::new();
+    let captured_after = transport_after.requests.clone();
+    let broker_after = PersistentModelBroker::new(store.clone(), transport_after, cfg.clone())
+        .unwrap()
+        .with_step_source_registration(StepSourceRegistration::RequiredStepControl {
+            step_control_id: step_with_l.id.clone(),
+            required_parent_sources: vec![],
+        });
+    // Bound dispatch with stale watermark fails closed before reservation.
+    let after_bound = broker_after
+        .dispatch_compiler_bound(build_bound("call-lineage-after-revoke"))
+        .await;
+    assert!(
+        after_bound.is_err(),
+        "stale bound dispatch after S2 revocation must fail closed: {after_bound:?}"
+    );
+    // Re-resolving Current compiler inputs at the new watermark also fails closed because S2 is revoked.
+    {
+        let mut s = store.session().await.unwrap();
+        let new_wm = s.watermark(&host).await.unwrap().unwrap().0 as u64;
+        let mut fresh_req = compiler_req.clone();
+        fresh_req.revoke_watermark = new_wm;
+        assert!(
+            Box::pin(resolve_current_compiler_inputs(&mut s, &host, &fresh_req))
+                .await
+                .is_err(),
+            "re-resolving ApprovedRelease compiler inputs after S2 revocation must fail closed"
+        );
+        s.commit().await.unwrap();
+    }
+    // Even an unbound dispatch carrying only live run-direct-only is refused with SourceRevoked
+    // because step_with_l registered S2 from lineage L.
+    let transport_unbound = RecordingTransport::new();
+    let captured_unbound = transport_unbound.requests.clone();
+    let broker_unbound = PersistentModelBroker::new(store.clone(), transport_unbound, cfg)
+        .unwrap()
+        .with_step_source_registration(StepSourceRegistration::RequiredStepControl {
+            step_control_id: step_with_l.id.clone(),
+            required_parent_sources: vec![],
+        });
+    let after_unbound = broker_unbound
+        .dispatch(sample_model_request(
+            "n",
+            "call-lineage-unbound-after-revoke",
+            &["run-direct-only"],
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &after_unbound,
+            ModelResponse::Rejected {
+                kind: ModelRejectionKind::Unauthorized,
+                reason,
+                dispatch: RejectedDispatch::NotDispatched,
+                ..
+            } if reason.contains("source_revoked")
+        ),
+        "revoking lineage-only source S2 must refuse step dispatch with SourceRevoked: {after_unbound:?}"
+    );
+    assert!(captured_after.lock().unwrap().is_empty());
+    assert!(captured_unbound.lock().unwrap().is_empty());
+    assert_eq!(count_budget_calls(&path).await, calls_before + 1);
+
+    assert!(matches!(
+        select_evaluator(&store, &admin, &step_with_l.id).await,
+        Err(Error::Conflict(ref code)) if code == SOURCE_REVOKED_CODE
+    ));
+    let mut s = store.session().await.unwrap();
+    assert!(matches!(
+        verify_step_observation_gate_in_session(
+            &mut s,
+            &admin,
+            &step_with_l.id,
+            &[
+                "S1".into(),
+                "S2".into(),
+                "run-direct-only".into()
+            ],
+            &[],
+            &["S1".into(), "S2".into()],
+        )
+        .await,
+        Err(Error::Conflict(ref code)) if code == SOURCE_REVOKED_CODE
+    ));
+    s.commit().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 12. ModelProjection observation gate negative cases:
+//     missing observed source, empty observed sources, extra observed source,
+//     and revoked in_use source (outside candidate closure)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn model_projection_observation_gate_rejects_missing_extra_and_revoked_sources() {
+    let server = DevAnswerServer::spawn(expected_oracle_json());
+    let ServiceRegisterRequest::Register(dev_desc) = parse_service_register_request(&json!({
+        "request_key": "register-svc-obs-gate",
+        "service_id": "svc-obs-gate",
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": server.endpoint,
+        "model": "obs-gate-model",
+        "credential_kind": "local_loopback",
+        "credential_environment_key": null,
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 64,
+        "timeout_ms": 5_000,
+        "price": {"currency": "USD", "input_micros_per_mtok": 1_500_000,
+                  "output_micros_per_mtok": 2_000_000},
+        "sampling_support": ["temperature_zero_v1"],
+        "declared_default_effort": null,
+    }))
+    .unwrap() else {
+        panic!("expected register")
+    };
+    let dev_reg = registration_record("n", &dev_desc, &transport_code_digest()).unwrap();
+    let policy_val = dev_only_routing_policy("n", "svc-obs-gate");
+    let parsed_policy = RoutingPolicy::parse(&policy_val, "n").unwrap();
+    let mut prices = std::collections::BTreeMap::new();
+    prices.insert(
+        "svc-obs-gate".to_owned(),
+        ServicePrice {
+            input_micros_per_mtok: 1_500_000,
+            output_micros_per_mtok: 2_000_000,
+        },
+    );
+    let price_version = price_set_version(&parsed_policy, &prices).unwrap();
+    let world = paid_world(&price_version, ROUTED_CAP, &["run-failure", "run-success"]).await;
+    seed_run(&world.store, &world.admin, "run-in-use-only").await;
+    seed_run(&world.store, &world.admin, "run-extra-obs").await;
+    {
+        let mut s = world.store.session().await.unwrap();
+        s.insert_service_registration(
+            &world.admin,
+            "svc-obs-gate",
+            &dev_reg.registration_json,
+            &dev_reg.registration_digest,
+            "svc-obs-gate",
+            &hash(b"svc-obs-gate"),
+            1,
+        )
+        .await
+        .unwrap();
+        let bind = parse_routing_bind_request(&json!({
+            "request_key": "bind-obs-gate",
+            "expected_current_binding_seq": 0,
+            "policy": policy_val,
+        }))
+        .unwrap();
+        s.bind_routing_policy(&world.admin, &bind, &transport_code_digest(), 1)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    let compiler: CompilerInputRequest =
+        serde_json::from_value(world.request["compiler"].clone()).unwrap();
+    let env_digest = compiler.environment_digest.clone();
+    let base_mdl = make_model_control(
+        "base-obs-gate",
+        "n",
+        "management-scope",
+        "management-root",
+        &env_digest,
+        vec![],
+    );
+    let base_digest =
+        register_model_projection_control(&world.admin, &world.store, base_mdl.clone())
+            .await
+            .unwrap();
+    let step = DevelopmentStepControlV1::build(
+        "n",
+        &base_mdl.id,
+        &base_digest,
+        StepControlOwner {
+            kind: StepOwnerKind::Job,
+            id: "job-obs-gate".into(),
+        },
+        &StepSourceParts {
+            run_ids: vec!["run-failure".into(), "run-success".into()],
+            in_use_sources: vec!["run-in-use-only".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_step_control(&world.store, &world.admin, &step)
+        .await
+        .unwrap();
+
+    let (parent_digest, cand_digest) = {
+        let mut s = world.store.session().await.unwrap();
+        let parent = compile_current_in_session(
+            &mut s,
+            &world.admin,
+            &compiler,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &world.admin, &compiler, &parent)
+            .await
+            .unwrap();
+        let cand = compile_current_in_session(
+            &mut s,
+            &world.admin,
+            &compiler,
+            &SkillPatch {
+                content: PatchOp::Set {
+                    value: "config_precedence.v1: highest_layer_first obs-gate".into(),
+                },
+                dependencies: PatchOp::Set {
+                    value: vec!["run-failure".into()],
+                },
+                ..Default::default()
+            },
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &world.admin, &compiler, &cand)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        (parent.digest, cand.digest)
+    };
+
+    let dev_svc_reg = ServiceRegistration {
+        registration_json: dev_reg.registration_json.clone(),
+        registration_digest: dev_reg.registration_digest.clone(),
+        model_digest: dev_reg.model_digest.clone(),
+        retired: false,
+    };
+    let transport = Arc::new(
+        RoutedServiceTransport::new(
+            "n",
+            &dev_svc_reg,
+            SamplingProfile::TemperatureZeroV1,
+            &price_version,
+        )
+        .unwrap(),
+    );
+    let executor = Context::new("n", "dev-executor", Role::Worker).unwrap();
+    let grader = Context::new("n", "dev-grader", Role::Evaluator).unwrap();
+    let runner = ModelProjectionDevelopmentRunner::new(
+        world.store.clone(),
+        executor,
+        grader,
+        &step.id,
+        180,
+        transport,
+    )
+    .unwrap();
+    let req = DevelopmentRunRequest {
+        request_id: "obs-gate-step-1".into(),
+        namespace: "n".into(),
+        purpose: Purpose::Development,
+        episode_id: "ep-obs-gate".into(),
+        step: 1,
+        attempt: 1,
+        manifest: base_mdl.manifest().unwrap(),
+        parent_bundle_digest: parent_digest,
+        candidate_bundle_digest: cand_digest,
+        environment_digest: env_digest,
+        grader_digest: model_projection_grader_digest().unwrap(),
+        rules_digest: hash(b"rules"),
+        tools_digest: hash(b"tools"),
+        revoke_watermark: 1,
+        idempotency_key: "obs-gate-step-1".into(),
+    };
+    seed_prepared_dev_fact(&world, &req).await;
+    let report = runner.run(req.clone()).await.unwrap();
+    assert_eq!(server.hits(), 2);
+
+    // 1. Valid observed set passes both with explicit run-in-use-only and with only run_ids
+    //    (because the 4-part observation gate unions stored step.in_use_source_ids).
+    seed_observed_dev_fact(
+        &world,
+        &req,
+        &report,
+        &["run-failure", "run-in-use-only", "run-success"],
+    )
+    .await;
+    verify_model_projection_run(&world.store, &world.admin, &report.execution_receipt_id)
+        .await
+        .unwrap();
+    seed_observed_dev_fact(&world, &req, &report, &["run-failure", "run-success"]).await;
+    verify_model_projection_run(&world.store, &world.admin, &report.execution_receipt_id)
+        .await
+        .unwrap();
+
+    // 2. Missing an observed run (omitting run-success) fails with Conflict.
+    seed_observed_dev_fact(&world, &req, &report, &["run-failure", "run-in-use-only"]).await;
+    let err_missing =
+        verify_model_projection_run(&world.store, &world.admin, &report.execution_receipt_id)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&err_missing, Error::Conflict(m) if m != SOURCE_REVOKED_CODE),
+        "missing observed source must fail with Conflict: {err_missing:?}"
+    );
+
+    // 3. Empty observed runs (matching base control's empty source_ids) MUST fail with Conflict.
+    seed_observed_dev_fact(&world, &req, &report, &[]).await;
+    let err_empty =
+        verify_model_projection_run(&world.store, &world.admin, &report.execution_receipt_id)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&err_empty, Error::Conflict(m) if m != SOURCE_REVOKED_CODE),
+        "empty observed sources must fail with Conflict: {err_empty:?}"
+    );
+
+    // 4. Extra observed run fails with Conflict.
+    seed_observed_dev_fact(
+        &world,
+        &req,
+        &report,
+        &[
+            "run-failure",
+            "run-in-use-only",
+            "run-success",
+            "run-extra-obs",
+        ],
+    )
+    .await;
+    let err_extra =
+        verify_model_projection_run(&world.store, &world.admin, &report.execution_receipt_id)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&err_extra, Error::Conflict(m) if m != SOURCE_REVOKED_CODE),
+        "extra observed source must fail with Conflict: {err_extra:?}"
+    );
+
+    // 5. Restore valid observed set, verify pass, then revoke run-in-use-only (outside candidate closure):
+    //    observation gate MUST refuse with source_revoked.
+    seed_observed_dev_fact(
+        &world,
+        &req,
+        &report,
+        &["run-failure", "run-in-use-only", "run-success"],
+    )
+    .await;
+    verify_model_projection_run(&world.store, &world.admin, &report.execution_receipt_id)
+        .await
+        .unwrap();
+    LifecycleStore::begin_revoke(
+        &world.admin,
+        &world.store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-in-use-only".into(),
+        },
+        "revoke-in-use-obs",
+        25,
+    )
+    .await
+    .unwrap();
+    let err_revoked =
+        verify_model_projection_run(&world.store, &world.admin, &report.execution_receipt_id)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&err_revoked, Error::Conflict(code) if code == SOURCE_REVOKED_CODE),
+        "revoking in_use source must fail model-projection observation gate with source_revoked: {err_revoked:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. Indirect / upstream source revocation:
+//     edge (run-in-use-indirect -> run-upstream), revoke run-upstream only ->
+//     refuses new step registration, select_evaluator, broker dispatch
+//     (even with clean request.source_closure), and observation gate
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn indirect_upstream_source_revocation_refuses_registration_dispatch_and_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indirect.sqlite3");
+    let store = Store::open(&path).await.unwrap();
+    let admin = admin_ctx("ns-ind");
+    let env = hash(b"env");
+    authorize_root(&store, &admin, "scope-ind", "root-ind", "v1").await;
+    for run in ["run-clean", "run-in-use-indirect", "run-upstream"] {
+        seed_run(&store, &admin, run).await;
+    }
+    // Dependency edge: run-in-use-indirect depends on run-upstream.
+    {
+        let mut s = store.session().await.unwrap();
+        s.put_edge(&admin, "run", "run-in-use-indirect", "run", "run-upstream")
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    let base = make_config_control("base-ind", "ns-ind", "scope-ind", "root-ind", &env, vec![]);
+    let base_digest = register_config_projection_control(&admin, &store, base.clone())
+        .await
+        .unwrap();
+    let step = DevelopmentStepControlV1::build(
+        "ns-ind",
+        &base.id,
+        &base_digest,
+        StepControlOwner {
+            kind: StepOwnerKind::Job,
+            id: "job-ind-before".into(),
+        },
+        &StepSourceParts {
+            run_ids: vec!["run-clean".into()],
+            in_use_sources: vec!["run-in-use-indirect".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_step_control(&store, &admin, &step).await.unwrap();
+
+    let cfg = BrokerConfig {
+        billing_scope: "scope-ind".into(),
+        actor: "optimizer".into(),
+        currency: "USD".into(),
+        pricing_version: "v1".into(),
+        max_cost_micros: 1_000,
+        lease_seconds: 60,
+    };
+
+    // Before revocation: select_evaluator, broker dispatch, and observation gate all pass.
+    assert!(matches!(
+        select_evaluator(&store, &admin, &step.id).await.unwrap(),
+        SelectedEvaluator::ConfigProjection(_)
+    ));
+    {
+        let transport = RecordingTransport::new();
+        let broker = PersistentModelBroker::new(store.clone(), transport, cfg.clone())
+            .unwrap()
+            .with_step_source_registration(StepSourceRegistration::RequiredStepControl {
+                step_control_id: step.id.clone(),
+                required_parent_sources: vec![],
+            });
+        let resp = broker
+            .dispatch(sample_model_request(
+                "ns-ind",
+                "call-ind-before",
+                &["run-clean"],
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(resp, ModelResponse::Completed { .. }));
+        assert_eq!(count_budget_calls(&path).await, 1);
+    }
+    {
+        let mut s = store.session().await.unwrap();
+        verify_step_observation_gate_in_session(
+            &mut s,
+            &admin,
+            &step.id,
+            &["run-clean".into(), "run-in-use-indirect".into()],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    // Revoke ONLY run-upstream (NOT run-clean and NOT run-in-use-indirect directly).
+    LifecycleStore::begin_revoke(
+        &admin,
+        &store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: "run-upstream".into(),
+        },
+        "revoke-upstream-only",
+        50,
+    )
+    .await
+    .unwrap();
+
+    // 1. Registering a new step control naming run-in-use-indirect refuses with source_revoked and 0 writes.
+    let step_after = DevelopmentStepControlV1::build(
+        "ns-ind",
+        &base.id,
+        &base_digest,
+        StepControlOwner {
+            kind: StepOwnerKind::Job,
+            id: "job-ind-after".into(),
+        },
+        &StepSourceParts {
+            run_ids: vec!["run-clean".into()],
+            in_use_sources: vec!["run-in-use-indirect".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reg_err = register_step_control(&store, &admin, &step_after)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&reg_err, Error::Conflict(code) if code == SOURCE_REVOKED_CODE),
+        "step registration must refuse indirectly revoked upstream source: {reg_err:?}"
+    );
+    assert!(
+        read_object_raw(
+            &store,
+            &admin,
+            "artifact",
+            &storage_id(CONTROL_KIND, &step_after.id).unwrap()
+        )
+        .await
+        .is_none()
+    );
+
+    // 2. select_evaluator refuses existing step with source_revoked.
+    let sel_err = select_evaluator(&store, &admin, &step.id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&sel_err, Error::Conflict(code) if code == SOURCE_REVOKED_CODE),
+        "select_evaluator must refuse indirectly revoked upstream source: {sel_err:?}"
+    );
+
+    // 3. Broker dispatch refuses with SourceRevoked even though request.source_closure is ONLY run-clean!
+    let transport_after = RecordingTransport::new();
+    let captured_after = transport_after.requests.clone();
+    let broker_after = PersistentModelBroker::new(store.clone(), transport_after, cfg)
+        .unwrap()
+        .with_step_source_registration(StepSourceRegistration::RequiredStepControl {
+            step_control_id: step.id.clone(),
+            required_parent_sources: vec![],
+        });
+    let resp_after = broker_after
+        .dispatch(sample_model_request(
+            "ns-ind",
+            "call-ind-after",
+            &["run-clean"],
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &resp_after,
+            ModelResponse::Rejected {
+                kind: ModelRejectionKind::Unauthorized,
+                reason,
+                dispatch: RejectedDispatch::NotDispatched,
+                ..
+            } if reason.contains("source_revoked")
+        ),
+        "broker must refuse indirectly revoked step source with SourceRevoked: {resp_after:?}"
+    );
+    assert!(captured_after.lock().unwrap().is_empty());
+    assert_eq!(count_budget_calls(&path).await, 1);
+
+    // 4. Observation gate refuses existing step with source_revoked.
+    let mut s = store.session().await.unwrap();
+    let obs_err = verify_step_observation_gate_in_session(
+        &mut s,
+        &admin,
+        &step.id,
+        &["run-clean".into(), "run-in-use-indirect".into()],
+        &[],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&obs_err, Error::Conflict(code) if code == SOURCE_REVOKED_CODE),
+        "observation gate must refuse indirectly revoked upstream source: {obs_err:?}"
+    );
+    s.commit().await.unwrap();
 }
