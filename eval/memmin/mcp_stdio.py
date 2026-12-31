@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -19,6 +20,9 @@ import urllib.error
 import urllib.request
 
 _NO_ENV_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_ALLOWED_MCP_SUBPROCESS_ENV_KEYS = frozenset(
+    {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"}
+)
 
 INITIALIZE_RESULT = {
     "protocolVersion": "2025-06-18",
@@ -94,10 +98,20 @@ def verify_surrogate_tools_list_sha256(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         )
     ) + "\n"
+    safe_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in _ALLOWED_MCP_SUBPROCESS_ENV_KEYS and isinstance(v, str)
+    }
+    if not safe_env.get("PATH"):
+        safe_env["PATH"] = "/usr/bin:/bin"
+    safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    safe_env["PYTHONNOUSERSITE"] = "1"
     proc = subprocess.run(
         [py, "-I", "-B", script, "--endpoint", endpoint, "--token-file", str(token_file)],
         input=requests_lines.encode("utf-8"),
         capture_output=True,
+        env=safe_env,
         timeout=30,
         check=False,
     )

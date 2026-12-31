@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import Counter
 import hashlib
+import html
 import json
 import math
 import os
@@ -28,6 +29,18 @@ WATERMARK_PREFIX = "rsia-derived:"
 ALLOWED_WATERMARK_TAGS = frozenset(
     {"rsia_memory_context", "rsia_skill_context", "rsia_notice"}
 )
+_ECHO_LEAK_MARKERS = (
+    "<rsia_memory_context",
+    "</rsia_memory_context",
+    "<rsia_skill_context",
+    "</rsia_skill_context",
+    "<rsia_notice",
+    "</rsia_notice",
+    WATERMARK_PREFIX,
+    "<item>",
+    "</item>",
+)
+_SUBTASK_PREFIX_RE = re.compile(r"\[s\d+\]", re.ASCII)
 _LOWER_HEX_CHARS = frozenset("0123456789abcdef")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 _MAX_RECORD_TEXT_BYTES = 1_536
@@ -226,6 +239,50 @@ def extract_deterministic_facts(transcript: str, *, subtask_id: str) -> list[str
         seen.add(key)
         facts.append(f"[{subtask_id}] {_sanitize_xml_text(line)}")
     return facts
+
+
+def count_jsonl_echo_leaks(jsonl_path: Path) -> int:
+    """Count echoed watermark/wrapper or cross-subtask record leaks in an external Mem-Min JSONL file.
+
+    Unescapes XML entities (`&lt;`, `&gt;`, `&amp;`) before scanning so records
+    sanitized by `_sanitize_xml_text` cannot hide leaked `<rsia_memory_context>`,
+    `<rsia_skill_context>`, `<rsia_notice>`, `rsia-derived:`, `<item>` tags, or
+    re-ingested earlier-subtask `[sN]` prefixes inside a later subtask's rows.
+    """
+    path = Path(jsonl_path)
+    if not path.is_file():
+        return 0
+    leaks = 0
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if not isinstance(obj, dict):
+            continue
+        text = obj.get("text")
+        if not isinstance(text, str):
+            continue
+        subtask_id = str(obj.get("subtask_id") or "")
+        unescaped = html.unescape(text)
+        raw_folded = unicodedata.normalize("NFKC", text).lower()
+        unesc_folded = unicodedata.normalize("NFKC", unescaped).lower()
+        row_leaks = 0
+        for marker in _ECHO_LEAK_MARKERS:
+            hits = max(raw_folded.count(marker), unesc_folded.count(marker))
+            row_leaks += hits
+        expected_prefix = f"[{subtask_id}] " if subtask_id else ""
+        for candidate in (text, unescaped):
+            remainder = (
+                candidate[len(expected_prefix) :]
+                if expected_prefix and candidate.startswith(expected_prefix)
+                else candidate
+            )
+            if _SUBTASK_PREFIX_RE.search(remainder):
+                row_leaks += 1
+                break
+        leaks += row_leaks
+    return leaks
 
 
 class MemMinStore:
