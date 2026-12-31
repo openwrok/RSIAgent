@@ -8,9 +8,10 @@ use serde_json::Map;
 
 mod candidate_diff;
 mod candidates;
-mod findings;
+pub(super) mod findings;
 mod jobs_budget;
 mod releases;
+mod reports;
 mod skills;
 
 pub(super) const OPERATIONS: [&str; 13] = [
@@ -148,6 +149,7 @@ pub fn is_view_wired(operation: &str) -> bool {
             | "view.candidates.pending"
             | "view.candidate.diff"
             | "view.releases.chain"
+            | "view.reports.list"
     )
 }
 
@@ -188,6 +190,9 @@ pub(super) async fn execute_view(
         }
         "view.releases.chain" => {
             releases::releases_chain(ctx, store, request, request_bytes, as_of_ms).await
+        }
+        "view.reports.list" => {
+            reports::reports_list(ctx, store, request, request_bytes, as_of_ms).await
         }
         op if OPERATIONS.contains(&op) => {
             Err(Error::Invalid("management_operation_not_wired".into()))
