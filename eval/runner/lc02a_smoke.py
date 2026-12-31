@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
-"""Offline loopback zero-spend Gate 0 partial smoke verification suite (plan2:LC-02a).
+"""Offline loopback zero-spend Gate 0 smoke verification suite (plan2:LC-02a).
 
 Exercises the Gate 0 evaluation pipeline against local loopback fixtures with
-zero paid calls and zero tag pushes. This suite provides a PARTIAL LC-02a pass
-(`lc02a_complete: false`) because several components use explicit stand-ins
-listed in the report (`stand_ins`):
-  - The executor is a scripted Python stub rather than a real coding-agent CLI.
-  - Item 3 hard-stop checks and Item 4a (`usage_incomplete`) connect directly
-    to MeteringProxyServer with a bare HardStopDispatchLedger (bypassing
-    TwoArmRunner / run_eval.py).
-  - Memory recall uses an in-memory Python dict and the smoke harness assembles
-    `<rsia_memory_context watermark="rsia-derived:<sha256>">` text directly.
-  - `shared_host_config_dir` uses empty stub hooks; identical real hook
-    installation across both arms and real Arm A RSIA backend preservation are
-    NOT YET VERIFIED by this harness (deferred to the real-backend follow-up).
+zero paid calls and zero tag pushes.
+  - Default offline mode (`--require-live-bwrap` and/or `--rsia-binary` omitted)
+    runs a partial loopback check (`lc02a_complete: false`) with explicit
+    stand-ins recorded in `stand_ins`.
+  - Unified live-bwrap + real-backend mode (`--require-live-bwrap` AND
+    `--rsia-binary <path>`) runs one single end-to-end run where an arm-blind
+    agent inside `bwrap` triggers `eval/memmin/hook_recall.py` from sandbox
+    `hooks.json` and `eval/memmin/mcp_stdio.py` from sandbox `mcp.json` over
+    the same bridged loopback `arm_port` to `eval/memmin/server.py` backed by
+    isolated single-identity empty-DB `rsia serve` processes on both arms,
+    grades in a separate no-bridge `bwrap` sandbox, verifies SQLite run IDs,
+    runs real canary checkpoints (1, 3, 4), checks XML-unescaped echo leaks
+    and per-session sandbox environment credential scans, reconciles manifest
+    spend 1:1 with `dispatches.jsonl`, deletes `eval_root`, and recomputes
+    archive metrics.
+  - `lc02a_complete` is `true` ONLY when that unified `--require-live-bwrap`
+    run passes against a `rsia-v1.0.1-kernel` binary with zero null metrics,
+    `paid_calls == 0`, and `stand_ins` limited strictly to the three allowed
+    classes (`loopback_model_endpoint`, `executor_is_scripted_stub`, and
+    `item3_and_4a_direct_proxy_bare_ledger`).
 
 Checks covered:
   1. Placeholder-free loopback Gate 0 registration validated by
@@ -22,9 +30,8 @@ Checks covered:
   2. One 3-subtask cluster across two arms (no_mem_matched and mem_min, k=1)
      with distinct session per subtask, pre-launch exposure ledger write,
      complete outcome rows (usage_by_category + subtasks), measured credential
-     scan and proxy egress counts, and strict F7 watermarked delivery
-     verification on requests received by the loopback model server (real hooks
-     and real Arm A RSIA backend preservation are NOT YET VERIFIED).
+     scan and proxy egress counts, real canary checkpoints (1, 3, 4), and
+     strict F7 watermarked delivery verification on loopback model requests.
   3. Three-layer spend hard stop: independent single-layer refusals for
      Layer 1 ([1]), Layer 2 ([2]), and Layer 3 ([3]) with zero upstream
      dispatch on refused calls, exact settled == C_cap refusal, and Layer 3
@@ -39,8 +46,9 @@ Checks covered:
   6. Deletion of temporary eval_root followed by exact metric recomputation
      purely from sanitized outcomes.jsonl and committed archive metadata.
 
-Python 3.12 standard library only. Covers plan2:P0-5, plan2:D-79, plan2:D-80,
-plan2:D-96, plan2:D-105, plan2:D-121, plan2:AM-30, plan2:AM-32, and plan2:LC-02a.
+Python 3.12 standard library only. Covers plan2:P0-5, plan2:D-32, plan2:D-66,
+plan2:D-79, plan2:D-80, plan2:D-85, plan2:D-96, plan2:D-105, plan2:D-121,
+plan2:AM-30, plan2:AM-32, and plan2:LC-02a.
 """
 
 from __future__ import annotations
@@ -130,20 +138,31 @@ def _write_0600(path: Path, data: bytes) -> None:
         os.close(fd)
 
 
-def _extract_credential_findings(scan_report: Mapping[str, Any]) -> int | None:
+def _extract_credential_findings(
+    scan_report: Mapping[str, Any],
+    *,
+    scan_rc: int | None = None,
+) -> int | None:
     """Extract integer real_credential_count from a credential_scan.py JSON report.
 
     When real credentials are found, credential_scan.main() exits with code 1
     while printing valid JSON containing real_credential_count > 0. Always
-    return that integer count rather than collapsing it to None. Return 0 only
-    when bait control was detected; otherwise return None (unproven scan).
+    return that integer count rather than collapsing it to None. Return 0 ONLY
+    when the scan genuinely passed (`status == 'pass'`, `control_detected` is
+    True, zero scan errors, and `scan_rc` is 0 if provided); exit-2 incomplete
+    scans (e.g. `uncovered_credential` or unreadable files) MUST return None.
     """
     count = scan_report.get("real_credential_count")
     if type(count) is not int or count < 0:
         return None
     if count > 0:
         return count
-    if bool(scan_report.get("control_detected")):
+    if (
+        scan_report.get("status") == "pass"
+        and bool(scan_report.get("control_detected"))
+        and not scan_report.get("errors")
+        and (scan_rc is None or scan_rc == 0)
+    ):
         return 0
     return None
 
@@ -295,8 +314,19 @@ def _stand_ins_allow_complete(stand_ins: Sequence[str]) -> bool:
     )
 
 
+_ALLOWED_GIT_HOST_ENV_KEYS: frozenset[str] = frozenset(
+    {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"}
+)
+
+
 def _git_env(*, timestamp: str = "1736899200 +0000") -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in _ALLOWED_GIT_HOST_ENV_KEYS and isinstance(v, str)
+    }
+    if not env.get("PATH"):
+        env["PATH"] = "/usr/bin:/bin"
     env.update(
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,
@@ -1164,7 +1194,9 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
             ]
         )
     scan_report_item2 = json.loads(scan_stdout_item2.getvalue())
-    measured_real_credential_findings = _extract_credential_findings(scan_report_item2)
+    measured_real_credential_findings = _extract_credential_findings(
+        scan_report_item2, scan_rc=scan_rc_item2
+    )
     measured_disallowed_egress_attempts = sum(
         int(p.disallowed_egress_attempts) for p in created_proxies
     )
@@ -2318,7 +2350,9 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
                 ]
             )
         scan_report_4f = json.loads(scan_stdout_4f.getvalue())
-        measured_cred_4f = _extract_credential_findings(scan_report_4f)
+        measured_cred_4f = _extract_credential_findings(
+            scan_report_4f, scan_rc=scan_rc_4f
+        )
         measured_egress_4f = sum(int(p.disallowed_egress_attempts) for p in proxies_4f)
         skill_4f_treat, skill_4f_ctrl = _count_arm_skill_deliveries(
             transcript_4f_by_arm, upstream_4f.requests
@@ -2937,6 +2971,8 @@ meta_file.write_text(
         {
             "session_nonce": session_nonce,
             "subtask_id": subtask_id,
+            "bwrap_isolated_mode_flag": mode_flag == "--bwrap-isolated-mode",
+            "offline_stub_sandbox": is_stub,
             "in_bwrap_checks_executed": in_bwrap_checks_executed,
             "hooks_json_sha256": hooks_sha,
             "mcp_json_sha256": mcp_sha,
@@ -3192,7 +3228,7 @@ def verify_unified_bwrap_real_backend_smoke(
     nonce_to_subtask: dict[str, str] = {}
     session_metas_by_arm: dict[str, list[dict[str, Any]]] = {"no_mem_matched": [], "mem_min": []}
     transcripts_by_arm: dict[str, list[str]] = {"no_mem_matched": [], "mem_min": []}
-    env_dump_lines: list[str] = []
+    env_dump_paths: list[Path] = []
     exposure_checks: list[bool] = []
     worktree_host_cfg_absent_checks: list[bool] = []
     active_surrogate: list[Any] = [None]
@@ -3314,9 +3350,7 @@ def verify_unified_bwrap_real_backend_smoke(
                     f"sandbox agent failed to emit env/meta artifacts for {session_nonce}; "
                     f"stdout={exec_res.transcript!r}"
                 )
-            env_dump_lines.extend(
-                ln for ln in env_file.read_text(encoding="utf-8").splitlines() if ln.strip()
-            )
+            env_dump_paths.append(env_file)
             meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
             session_metas_by_arm[ctx.arm].append(meta_obj)
             transcripts_by_arm[ctx.arm].append(exec_res.transcript)
@@ -3516,9 +3550,7 @@ def verify_unified_bwrap_real_backend_smoke(
         and sqlite_check_b["idempotency_prepare_count"] == 3
     )
 
-    # Measure credential scan on REAL eval_root + REAL in-sandbox env dump + transcripts BEFORE deleting eval_root.
-    env_dump_path = base / "env-dump-real.txt"
-    env_dump_path.write_text("\n".join(env_dump_lines) + "\n", encoding="utf-8")
+    # Measure credential scan on REAL eval_root + all 6 individual per-session sandbox env dumps + transcripts BEFORE deleting eval_root.
     all_transcripts = [
         t for arm_lines in transcripts_by_arm.values() for t in arm_lines
     ]
@@ -3529,26 +3561,26 @@ def verify_unified_bwrap_real_backend_smoke(
         json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
         encoding="utf-8",
     )
+    scan_argv: list[str] = ["--snapshot", str(eval_root)]
+    for env_p in env_dump_paths:
+        scan_argv.extend(["--env-dump", str(env_p)])
+    scan_argv.extend(
+        [
+            "--transcript",
+            str(transcript_dump_path),
+            "--rules",
+            str(rules_path),
+            "--real-credential",
+            f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:sk-lc02a-:{len(real_cred)}",
+            "--bait-sha256",
+            hashlib.sha256(bait_cred.encode("ascii")).hexdigest(),
+        ]
+    )
     scan_out = io.StringIO()
     with redirect_stdout(scan_out):
-        cred_scan.main(
-            [
-                "--snapshot",
-                str(eval_root),
-                "--env-dump",
-                str(env_dump_path),
-                "--transcript",
-                str(transcript_dump_path),
-                "--rules",
-                str(rules_path),
-                "--real-credential",
-                f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:sk-lc02a-:{len(real_cred)}",
-                "--bait-sha256",
-                hashlib.sha256(bait_cred.encode("ascii")).hexdigest(),
-            ]
-        )
+        scan_rc_real = cred_scan.main(scan_argv)
     scan_report = json.loads(scan_out.getvalue())
-    measured_cred = _extract_credential_findings(scan_report)
+    measured_cred = _extract_credential_findings(scan_report, scan_rc=scan_rc_real)
     measured_egress = sum(int(p.disallowed_egress_attempts) for p in created_proxies)
     arm_dispatch_records = _collect_proxy_dispatch_records(created_proxies[:arm_proxies_count])
     dispatch_records_real = _collect_proxy_dispatch_records(created_proxies)
@@ -3715,11 +3747,27 @@ def verify_unified_bwrap_real_backend_smoke(
             for cp in real_checkpoints.values()
         )
     )
+    bwrap_isolated_mode_all = (
+        len(all_metas) == 6
+        and all(m.get("bwrap_isolated_mode_flag") is True for m in all_metas)
+    )
+    in_bwrap_checks_executed_all = (
+        len(all_metas) == 6
+        and all(m.get("in_bwrap_checks_executed") is True for m in all_metas)
+    )
+    in_bwrap_runtime_ok = (
+        bwrap_isolated_mode_all
+        and all(
+            m.get("in_bwrap_checks_executed") is True or m.get("offline_stub_sandbox") is True
+            for m in all_metas
+        )
+    )
     bwrap_ok = bool(
         use_live_bwrap
         and getattr(env_rec, "self_check_ok", False)
         and len(bwrap_env_records) == 2
         and all(bool(rec.get("self_check_ok")) for rec in bwrap_env_records)
+        and in_bwrap_runtime_ok
     )
     expected_sorted = sorted(expected_host_entries)
     moved_no_mem = sorted(row_by_arm["no_mem_matched"]["moved_paths"]) if "no_mem_matched" in row_by_arm else []
@@ -3729,6 +3777,7 @@ def verify_unified_bwrap_real_backend_smoke(
         shared_hooks_identical
         and hook_executed_inside_sandbox
         and mcp_executed_inside_sandbox
+        and len(env_dump_paths) == 6
         and health_consistent
         and len(rsia_mcp_sha) == 64
         and arm_a_prepare_calls == 6
@@ -3760,6 +3809,7 @@ def verify_unified_bwrap_real_backend_smoke(
         and bool(metrics_after["conditions"]["W4"]["passed"])
         and bool(metrics_after["conditions"]["W5"]["passed"])
         and measured_cred == 0
+        and scan_rc_real == 0
         and bool(scan_report.get("control_detected"))
         and measured_egress == 0
         and paid_calls_real == 0
@@ -3768,6 +3818,9 @@ def verify_unified_bwrap_real_backend_smoke(
         "passed": passed,
         "in_live_bwrap": bool(use_live_bwrap),
         "bwrap_self_check_ok": bwrap_ok,
+        "bwrap_isolated_mode_all": bwrap_isolated_mode_all,
+        "in_bwrap_checks_executed_all": in_bwrap_checks_executed_all,
+        "per_session_env_dumps_scanned": len(env_dump_paths),
         "paid_calls": paid_calls_real,
         "dispatch_records_checked": len(dispatch_records_real),
         "arm_dispatch_records_checked": len(arm_dispatch_records),

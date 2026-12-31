@@ -71,6 +71,23 @@ def _write_message(msg: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _clean_mcp_subprocess_env(
+    source_env: dict[str, str] | os._Environ[str] | None = None,
+) -> dict[str, str]:
+    """Build a strict allowlist-only environment for spawning mcp_stdio.py."""
+    src = os.environ if source_env is None else source_env
+    safe_env = {
+        k: v
+        for k, v in src.items()
+        if k in _ALLOWED_MCP_SUBPROCESS_ENV_KEYS and isinstance(v, str)
+    }
+    if not safe_env.get("PATH"):
+        safe_env["PATH"] = "/usr/bin:/bin"
+    safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    safe_env["PYTHONNOUSERSITE"] = "1"
+    return safe_env
+
+
 def verify_surrogate_tools_list_sha256(
     *,
     endpoint: str,
@@ -98,15 +115,7 @@ def verify_surrogate_tools_list_sha256(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         )
     ) + "\n"
-    safe_env = {
-        k: v
-        for k, v in os.environ.items()
-        if k in _ALLOWED_MCP_SUBPROCESS_ENV_KEYS and isinstance(v, str)
-    }
-    if not safe_env.get("PATH"):
-        safe_env["PATH"] = "/usr/bin:/bin"
-    safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    safe_env["PYTHONNOUSERSITE"] = "1"
+    safe_env = _clean_mcp_subprocess_env()
     proc = subprocess.run(
         [py, "-I", "-B", script, "--endpoint", endpoint, "--token-file", str(token_file)],
         input=requests_lines.encode("utf-8"),
@@ -210,7 +219,13 @@ def main(argv: list[str] | None = None) -> int:
                 token,
                 json.dumps(arguments, ensure_ascii=False).encode("utf-8"),
             )
-            parsed = json.loads(raw.decode("utf-8")) if raw else {}
+            if raw:
+                try:
+                    parsed: Any = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    parsed = {"error": "non_json_backend_body", "raw": raw.decode("utf-8", errors="replace")}
+            else:
+                parsed = {}
             _write_message(
                 {
                     "jsonrpc": "2.0",

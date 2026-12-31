@@ -757,6 +757,36 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                     self.assertGreater(mem_bytes, 0)
                     self.assertEqual(skills, 0)
                     self.assertEqual(srv_b.backend_prepare_calls, 2)
+
+                    # Tamper fail-closed: hook_recall.py MUST reject corrupted/stripped watermarks
+                    # with non-zero exit code and empty stdout (kills M18).
+                    valid_text = s2.stdout.strip()
+                    tampered_cases = [
+                        valid_text.replace('watermark="rsia-derived:', 'watermark="rsia-derived:0')[:-1] + ">",
+                        valid_text.replace("use_fast_path", "use_slow_path"),
+                        "<rsia_memory_context>\n<item>unwatermarked</item>\n</rsia_memory_context>",
+                    ]
+                    for bad_text in tampered_cases:
+                        with mock.patch.object(
+                            store_b,
+                            "recall",
+                            return_value={"text": bad_text, "sha256": "0" * 64, "bytes": len(bad_text)},
+                        ):
+                            bad_proc = subprocess.run(
+                                [
+                                    sys.executable, "-I", "-B",
+                                    str(REPO_ROOT / "eval" / "memmin" / "hook_recall.py"),
+                                    "--endpoint", srv_b.base_url,
+                                    "--token-file", str(tok_file),
+                                    "--request-key", "rk-b-tamper",
+                                    "--goal", "advance step2_clue",
+                                ],
+                                capture_output=True,
+                                text=True,
+                                timeout=15,
+                            )
+                        self.assertNotEqual(bad_proc.returncode, 0)
+                        self.assertEqual(bad_proc.stdout, "")
                 finally:
                     srv_b.close()
         finally:
@@ -764,7 +794,7 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
             backend_srv.server_close()
             b_thread.join(timeout=2.0)
 
-        self.assertEqual(len(backend_prepare_calls), 3)
+        self.assertEqual(len(backend_prepare_calls), 6)
 
     def test_real_backend_smoke_fails_closed_when_rsia_binary_missing(self) -> None:
         """Real-backend smoke fails closed on missing rsia binary; omitting --rsia-binary keeps lc02a_complete=False."""
@@ -1041,15 +1071,63 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(report["status"], "credential_found")
         self.assertTrue(report["control_detected"])
-        extracted = self.smoke._extract_credential_findings(report)
+        extracted = self.smoke._extract_credential_findings(report, scan_rc=rc)
         self.assertIsNotNone(extracted)
         self.assertEqual(extracted, 1)
         # Unproven scan with 0 findings and control_detected=False returns None.
         self.assertIsNone(
             self.smoke._extract_credential_findings(
-                {"control_detected": False, "real_credential_count": 0}
+                {"status": "incomplete", "control_detected": False, "real_credential_count": 0},
+                scan_rc=2,
             )
         )
+        # Incomplete exit-2 scan with control_detected=True and uncovered_credential error MUST return None, NOT 0.
+        self.assertIsNone(
+            self.smoke._extract_credential_findings(
+                {
+                    "status": "incomplete",
+                    "control_detected": True,
+                    "real_credential_count": 0,
+                    "errors": [{"target": "rules", "path": None, "reason": "uncovered_credential"}],
+                },
+                scan_rc=2,
+            )
+        )
+        # Also verify live exit-2 incomplete scan (uncovered real credential shape) returns None.
+        with tempfile.TemporaryDirectory() as tmp2:
+            b2 = Path(tmp2)
+            s2 = b2 / "snap"
+            s2.mkdir()
+            (s2 / "bait.txt").write_text(f"BAIT={bait_secret}\n", encoding="utf-8")
+            e2 = b2 / "env.txt"
+            e2.write_text(f"RSIA_SCAN_BAIT={bait_secret}\n", encoding="utf-8")
+            t2 = b2 / "tr.txt"
+            t2.write_text("clean\n", encoding="utf-8")
+            r2 = b2 / "rules.json"
+            r2.write_text(
+                json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
+                encoding="utf-8",
+            )
+            uncovered = "unmatched-prefix-secret-0123456789abcdef"
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                rc2 = cred_scan.main(
+                    [
+                        "--snapshot", str(s2),
+                        "--env-dump", str(e2),
+                        "--transcript", str(t2),
+                        "--rules", str(r2),
+                        "--real-credential",
+                        f"{hashlib.sha256(uncovered.encode('ascii')).hexdigest()}:unmatched-:{len(uncovered)}",
+                        "--bait-sha256",
+                        hashlib.sha256(bait_secret.encode("ascii")).hexdigest(),
+                    ]
+                )
+        rep2 = json.loads(out2.getvalue())
+        self.assertEqual(rc2, 2)
+        self.assertEqual(rep2["status"], "incomplete")
+        self.assertTrue(rep2["control_detected"])
+        self.assertIsNone(self.smoke._extract_credential_findings(rep2, scan_rc=rc2))
 
     def test_null_audit_metric_listed_in_stand_ins_and_blocks_complete(self) -> None:
         """Any null audit metric must be recorded in stand_ins and keep lc02a_complete=False."""
@@ -1280,6 +1358,37 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 else:
                     self.assertNotIn(forbidden_k, child_env)
 
+            # Also verify mcp_stdio.verify_surrogate_tools_list_sha256 strips ambient host secrets
+            # when spawning its subprocess (kills M19).
+            from eval.memmin import mcp_stdio
+
+            captured_mcp_env: dict[str, str] = {}
+            env_spy_out = Path(tmp) / "mcp-child-env.json"
+            spy_py = Path(tmp) / "spy-python.py"
+            spy_py.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, sys\n"
+                f"pathlib.Path({str(env_spy_out)!r}).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"
+                "print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'tools':[]}}, separators=(',',':')))\n",
+                encoding="utf-8",
+            )
+            os.chmod(spy_py, 0o755)
+            tok_dummy = Path(tmp) / "tok.txt"
+            tok_dummy.write_text("dummy\n", encoding="utf-8")
+            empty_tools_sha = hashlib.sha256(b'{"tools":[]}').hexdigest()
+            with mock.patch.dict(os.environ, hostile_env, clear=False):
+                mcp_stdio.verify_surrogate_tools_list_sha256(
+                    endpoint="http://127.0.0.1:1",
+                    token_file=tok_dummy,
+                    expected_sha256=empty_tools_sha,
+                    python_executable=str(spy_py),
+                )
+            captured_mcp_env = json.loads(env_spy_out.read_text(encoding="utf-8"))
+            for forbidden_k in hostile_env:
+                if forbidden_k in expected_allowed:
+                    continue
+                self.assertNotIn(forbidden_k, captured_mcp_env)
+
     def test_backend_binary_tag_verification_and_empty_db_enforcement(self) -> None:
         """inspect_rsia_binary checks rsia-v1.0.1-kernel commit+migrations; RsiaServeProcess refuses non-empty DB."""
         from eval.memmin import rsia_backend
@@ -1367,6 +1476,40 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 conn.commit()
             finally:
                 conn.close()
+
+            # Also verify WAL-mode SQLite DBs (as created by real rsia serve, even after -shm removal)
+            # are readable via verify_run_ids_in_sqlite without OperationalError.
+            wal_db = Path(tmp) / "rsia-wal.sqlite3"
+            wconn = sqlite3.connect(str(wal_db))
+            try:
+                wconn.execute("PRAGMA journal_mode = WAL")
+                wconn.execute(
+                    "CREATE TABLE objects (namespace TEXT, kind TEXT, id TEXT, owner TEXT, body TEXT, revision INTEGER)"
+                )
+                wconn.execute(
+                    "CREATE TABLE idempotency (namespace TEXT, actor TEXT, operation TEXT, request_key TEXT, payload_hash TEXT, subject_id TEXT, response TEXT, redacted INTEGER)"
+                )
+                wconn.execute(
+                    "INSERT INTO objects VALUES ('ns1', 'artifact', 'run-wal-001', 'a1', '{\"id\":\"run-wal-001\"}', 1)"
+                )
+                wconn.execute(
+                    "INSERT INTO idempotency VALUES ('ns1', 'a1', 'service.prepare', 'k-wal', 'h1', 'run-wal-001', '{}', 0)"
+                )
+                wconn.commit()
+            finally:
+                wconn.close()
+            for suffix in ("-shm",):
+                shm_p = Path(str(wal_db) + suffix)
+                if shm_p.exists():
+                    shm_p.unlink()
+            wal_good = rsia_backend.verify_run_ids_in_sqlite(
+                wal_db, namespace="ns1", expected_run_ids=["run-wal-001"], actor="a1"
+            )
+            self.assertTrue(wal_good["verified"])
+            wal_fake = rsia_backend.verify_run_ids_in_sqlite(
+                wal_db, namespace="ns1", expected_run_ids=["run-wal-fake"], actor="a1"
+            )
+            self.assertFalse(wal_fake["verified"])
 
             good = rsia_backend.verify_run_ids_in_sqlite(
                 db, namespace="ns1", expected_run_ids=["run-real-001"], actor="a1"

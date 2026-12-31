@@ -196,8 +196,12 @@ def verify_run_ids_in_sqlite(
             "missing_in_objects": unique_expected,
             "missing_in_idempotency": unique_expected,
         }
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    # Open with PRAGMA query_only = ON rather than URI `?mode=ro` so WAL-mode
+    # databases created by `rsia serve` remain readable even after `-shm` cleanup
+    # while preserving strict read-only semantics.
+    conn = sqlite3.connect(str(db))
     try:
+        conn.execute("PRAGMA query_only = ON")
         cur = conn.cursor()
         obj_rows = cur.execute(
             "SELECT id FROM objects WHERE namespace = ? AND kind IN ('artifact', 'run') AND id LIKE 'run-%'",
@@ -321,7 +325,7 @@ class RsiaServeProcess:
             raise ValueError("RSIA_HTTP_TOKEN must be at least 16 characters")
         self.binary = binary.resolve()
         self.db_path = Path(db_path).resolve()
-        if require_empty_db and self.db_path.exists():
+        if require_empty_db and os.path.lexists(self.db_path):
             raise ValueError(f"rsia serve requires an empty initial DB path: {self.db_path}")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.db_path.parent, 0o700)
