@@ -4793,9 +4793,8 @@ impl ReleaseStore {
         ctx.require(&[Role::Worker, Role::Admin])?;
         let principal_mode = match mode {
             StageCurrentMode::Direct => StagePrincipalMode::BindWorkerPrincipal,
-            StageCurrentMode::StepTerminal { .. } | StageCurrentMode::SkipPrincipalForTerminalTx => {
-                StagePrincipalMode::SkipForTerminalTx
-            }
+            StageCurrentMode::StepTerminal { .. }
+            | StageCurrentMode::SkipPrincipalForTerminalTx => StagePrincipalMode::SkipForTerminalTx,
         };
         validate_current_stage_request_with_mode(ctx, &request, principal_mode)?;
         if matches!(mode, StageCurrentMode::StepTerminal { .. })
