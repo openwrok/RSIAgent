@@ -8,6 +8,9 @@ mod small_stack;
 mod trusted_compiler_inputs;
 
 use evo_core::contract::{HostCapabilities, SkillSnapshot};
+use evo_core::evaluation::{
+    Money, OptimizationBudgetPlan, OptimizationStage, RootStageBudgetPlanV1,
+};
 use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
 use evo_core::model_protocol::{ModelProtocolId, routed_sampling_digest_v1};
 use evo_core::optimization::{
@@ -26,7 +29,8 @@ use evo_engine::formal_authority::{
 };
 use evo_engine::model::{
     BoundModelRequest, CompilerInputUse, CurrentBoundModelRequest, CurrentCompilerInputUse,
-    ModelPort, ModelRejectionKind, ModelResponse, ReadBoundModelRequest, RejectedDispatch,
+    DevelopmentControlSelector, ModelPort, ModelRejectionKind, ModelResponse,
+    ReadBoundModelRequest, RejectedDispatch,
 };
 use evo_engine::optimization::StepTerminalClass;
 use evo_engine::routed_transport::RoutedServiceTransport;
@@ -37,10 +41,13 @@ use evo_engine::service_registration::{
 use evo_engine::stage_router::{StageBrokerAccount, StageBrokerRouter};
 use evo_storage::budget::{
     BudgetArtifact, BudgetCallRecord, BudgetCallReservation, BudgetCallState, BudgetStage,
-    RootBudgetAuthorization,
+    RootBudgetAuthorization, RootStagePlanBindRequest, parse_root_budget_amend,
 };
 use evo_storage::routing::{ServiceRegistration, ServiceState, model_identity_digest};
-use evo_storage::{Store, sqlx};
+use evo_storage::{
+    Store,
+    sqlx::{self, Connection},
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -290,7 +297,6 @@ fn account() -> StageBrokerAccount {
     StageBrokerAccount {
         billing_scope: SCOPE.into(),
         actor: "trusted-broker".into(),
-        max_cost_micros: CAP,
         lease_seconds: 60,
     }
 }
@@ -1045,6 +1051,44 @@ async fn a_root_priced_for_another_set_releases_the_reservation() {
 }
 
 #[tokio::test]
+async fn a_scope_without_a_root_refuses_the_unbound_call_by_name() {
+    let services = Services::new(None);
+    let (_dir, path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    let request = model_request(
+        "rootless",
+        ModelStage::Merge,
+        &services.model_digest("merge"),
+    );
+    let response = router.dispatch(request.clone()).await.unwrap();
+    assert!(
+        matches!(
+            &response,
+            ModelResponse::Rejected {
+                request_id,
+                kind: ModelRejectionKind::BudgetUnavailable,
+                reason,
+                dispatch: RejectedDispatch::NotDispatched,
+            } if *request_id == request.request_id
+                && reason == "broker_pre_dispatch_v1.root_authorization_missing"
+        ),
+        "{response:?}"
+    );
+    assert_eq!(services.counts(), services.expected(&[]));
+    // The group reader wants a root, so the call rows are counted directly.
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+    )
+    .await
+    .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+        .fetch_one(&mut sql)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
 async fn the_development_transport_is_the_bound_service_and_stays_apart() {
     let services = Services::new(None);
     let (_dir, _path, store) = seeded_store().await;
@@ -1188,7 +1232,7 @@ async fn one_service_that_must_not_send_refuses_the_whole_router() {
                 id,
                 "model",
                 "https://provider.invalid/v1/chat/completions",
-                Some("RSIA_TEST_ROUTER_ABSENT_KEY"),
+                Some("TEST_ROUTER_ABSENT_KEY"),
                 &transport_code_digest(),
             );
             all.insert(id.into(), keyed);
@@ -1918,4 +1962,630 @@ async fn a_stored_remote_row_within_both_rules_builds_the_router() {
     );
     let (_dir, _path, store) = seeded_store().await;
     router(&store, &services, &SLOTS).await;
+}
+
+/// Tightens one limit of the root through the real amendment.
+async fn tighten(store: &Store, limit: &str, micros: i64) {
+    let mut payload = json!({
+        "request_key": format!("tighten-{micros}"),
+        "billing_scope": SCOPE,
+        "reason": "shrink",
+    });
+    payload[limit] = json!(micros);
+    let request = parse_root_budget_amend(&payload).unwrap();
+    let mut session = store.session().await.unwrap();
+    session
+        .amend_root_budget(&admin(), &request, 10)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+}
+
+async fn tighten_cap(store: &Store, cap: i64) {
+    tighten(store, "new_per_call_cap_micros", cap).await;
+}
+
+async fn held(store: &Store, call_id: &str) -> BudgetCallRecord {
+    store
+        .budget_call(&admin(), SCOPE, call_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The two ways into a broker: the unbound request and the bound one.
+#[derive(Debug, Clone, Copy)]
+enum Entry {
+    Plain,
+    Bound,
+}
+
+const ENTRIES: [Entry; 2] = [Entry::Plain, Entry::Bound];
+
+struct Merge {
+    request: ModelRequest,
+    bound: Option<ReadBoundModelRequest>,
+}
+
+impl Merge {
+    async fn new(store: &Store, services: &Services, entry: Entry, tag: &str) -> Self {
+        let request = model_request(tag, ModelStage::Merge, &services.model_digest("merge"));
+        let bound = match entry {
+            Entry::Plain => None,
+            Entry::Bound => Some(read_bound(
+                &CurrentBoundModelRequest::new(
+                    request.clone(),
+                    current_compiler_use(store, 1).await,
+                )
+                .unwrap(),
+            )),
+        };
+        Self { request, bound }
+    }
+
+    async fn send(&self, router: &StageBrokerRouter) -> ModelResponse {
+        match &self.bound {
+            None => router.dispatch(self.request.clone()).await,
+            Some(bound) => {
+                router
+                    .dispatch_compiler_bound(read_bound(&serde_json::to_value(bound).unwrap()))
+                    .await
+            }
+        }
+        .unwrap()
+    }
+
+    /// The reservation this entry leaves when it stops before the dispatch gate.
+    async fn reserve(&self, store: &Store, micros: i64) {
+        let artifact = match &self.bound {
+            None => {
+                BudgetArtifact::from_serializable("rsia.model_request.artifact.v1", &self.request)
+            }
+            Some(bound) => BudgetArtifact::from_serializable(bound.schema_version.clone(), bound),
+        }
+        .unwrap();
+        let reservation = BudgetCallReservation {
+            billing_scope: SCOPE.into(),
+            call_id: self.request.request_id.clone(),
+            dispatch_group_id: self.request.episode_id.clone(),
+            stage: BudgetStage::Merge,
+            actual_input_digest: self.request.cache_key_digest.clone(),
+            request_artifact: Some(artifact),
+            max_cost_micros: micros,
+            lease_token: hash(b"interrupted-owner"),
+            lease_until: 2,
+            now: 1,
+        };
+        let sources: Vec<_> = RUNS.iter().map(|run| (*run).to_string()).collect();
+        let mut session = store.session().await.unwrap();
+        session
+            .reserve_budget_call_with_sources_typed(&worker(), &reservation, &sources)
+            .await
+            .unwrap()
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+}
+
+fn assert_refused(response: &ModelResponse, code: &str) {
+    let ModelResponse::Rejected {
+        reason,
+        dispatch: RejectedDispatch::NotDispatched,
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_eq!(reason, &format!("broker_pre_dispatch_v1.{code}"));
+}
+
+async fn routed_world() -> (
+    Services,
+    tempfile::TempDir,
+    PathBuf,
+    Store,
+    StageBrokerRouter,
+) {
+    let services = Services::new(None);
+    let (dir, path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    (services, dir, path, store, router)
+}
+
+#[tokio::test]
+async fn a_new_reservation_takes_the_cap_in_force() {
+    for entry in ENTRIES {
+        let (services, _dir, _path, store, router) = routed_world().await;
+        let before = Merge::new(&store, &services, entry, "before").await;
+        assert_completed(&before.send(&router).await, "optimizer-before");
+        tighten_cap(&store, CAP / 2).await;
+        let after = Merge::new(&store, &services, entry, "after").await;
+        assert_completed(&after.send(&router).await, "optimizer-after");
+        assert_eq!(held(&store, "optimizer-before").await.reserved_micros, CAP);
+        assert_eq!(
+            held(&store, "optimizer-after").await.reserved_micros,
+            CAP / 2,
+            "{entry:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reserved_call_is_resumed_while_the_cap_still_covers_it() {
+    for entry in ENTRIES {
+        let (services, _dir, _path, store, router) = routed_world().await;
+        let call = Merge::new(&store, &services, entry, "resumed").await;
+        call.reserve(&store, CAP - 300).await;
+        tighten_cap(&store, CAP - 300).await;
+        assert_completed(&call.send(&router).await, "optimizer-resumed");
+        assert_eq!(
+            held(&store, "optimizer-resumed").await.reserved_micros,
+            CAP - 300
+        );
+        assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
+    }
+}
+
+#[tokio::test]
+async fn a_reserved_call_above_the_cap_is_released_unsent() {
+    for entry in ENTRIES {
+        let (services, _dir, path, store, router) = routed_world().await;
+        let call = Merge::new(&store, &services, entry, "over").await;
+        call.reserve(&store, CAP - 300).await;
+        tighten_cap(&store, CAP - 301).await;
+        assert_refused(&call.send(&router).await, "configuration_mismatch");
+        assert_eq!(services.counts(), services.expected(&[]));
+        let released = held(&store, "optimizer-over").await;
+        assert_eq!(released.state, BudgetCallState::Released, "{entry:?}");
+        let root = store.root_budget(&admin(), SCOPE).await.unwrap().unwrap();
+        assert_eq!((root.reserved_micros, root.spent_micros), (0, 0));
+        let mut sql = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+        )
+        .await
+        .unwrap();
+        let events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM root_budget_events
+             WHERE call_id='optimizer-over' AND event_kind='released'",
+        )
+        .fetch_one(&mut sql)
+        .await
+        .unwrap();
+        assert_eq!(events, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_left_reserved_is_replayed_after_the_cap_shrank() {
+    for entry in ENTRIES {
+        let (services, _dir, _path, store, router) = routed_world().await;
+        let paid = Merge::new(&store, &services, entry, "paid").await;
+        let first = paid.send(&router).await;
+        assert_completed(&first, "optimizer-paid");
+        tighten_cap(&store, 1).await;
+        let before = untouched(&store).await;
+        let again = paid.send(&router).await;
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&first).unwrap()
+        );
+        assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
+        assert_eq!(untouched(&store).await, before);
+    }
+    let services = Services::new(Some("ranking"));
+    let (_dir, _path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    let request = model_request("down", ModelStage::Rank, &services.model_digest("ranking"));
+    for response_count in 0..2 {
+        let response = router.dispatch(request.clone()).await.unwrap();
+        assert!(
+            matches!(response, ModelResponse::Uncertain { .. }),
+            "{response:?}"
+        );
+        if response_count == 0 {
+            tighten_cap(&store, 1).await;
+        }
+    }
+    assert_eq!(services.counts(), services.expected(&[("ranking", 1)]));
+}
+
+#[tokio::test]
+async fn a_balance_below_the_cap_reserves_nothing() {
+    let (services, _dir, _path, store, router) = routed_world().await;
+    let first = Merge::new(&store, &services, Entry::Plain, "first").await;
+    first.reserve(&store, CAP).await;
+    // One micro short of holding a second call at the cap.
+    tighten(&store, "new_total_limit_micros", 2 * CAP - 1).await;
+    let call = Merge::new(&store, &services, Entry::Plain, "short").await;
+    assert_refused(&call.send(&router).await, "root_budget_exhausted");
+    assert_eq!(services.counts(), services.expected(&[]));
+    assert!(
+        store
+            .budget_call(&admin(), SCOPE, "optimizer-short")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A plan on the root that gives merge `merge_per_call` a call out of a total
+/// above zero and consolidation nothing, and the control that attributes calls
+/// to it.
+async fn bind_stage_plan(
+    store: &Store,
+    pricing_version: &str,
+    merge_per_call: &str,
+) -> DevelopmentControlSelector {
+    let money = |amount: &str| Money {
+        currency: "USD".into(),
+        pricing_version: pricing_version.into(),
+        amount: amount.into(),
+    };
+    let mut budget = OptimizationBudgetPlan::unfunded(SCOPE, "software-fixture", "USD").unwrap();
+    budget.root_total = money("0.1");
+    budget.admin_authorization_receipt_digest = Some(hash(b"fixture-authorization"));
+    for stage in &mut budget.stages {
+        let (per_call, total) = match stage.stage {
+            OptimizationStage::Merge => (merge_per_call, "0.01"),
+            _ => ("0", "0"),
+        };
+        stage.per_call_limit = money(per_call);
+        stage.experiment_total = money(total);
+    }
+    budget.validate().unwrap();
+    store
+        .bind_root_stage_plan(
+            &admin(),
+            &RootStagePlanBindRequest {
+                billing_scope: SCOPE.into(),
+                expected_seq: 0,
+                plan: RootStageBudgetPlanV1::from_optimization_budget(budget),
+            },
+        )
+        .await
+        .unwrap();
+    let mut session = store.session().await.unwrap();
+    session
+        .record_root_stage_plan_control(
+            &admin(),
+            SCOPE,
+            "development_control",
+            "control-1",
+            &hash(b"stage-control"),
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    DevelopmentControlSelector {
+        kind: "development_control".into(),
+        namespace: NAMESPACE.into(),
+        id: "control-1".into(),
+    }
+}
+
+async fn send_planned(
+    router: &StageBrokerRouter,
+    store: &Store,
+    request: ModelRequest,
+    selector: &DevelopmentControlSelector,
+) -> ModelResponse {
+    let bound =
+        CurrentBoundModelRequest::new(request, current_compiler_use(store, 1).await).unwrap();
+    router
+        .dispatch_compiler_bound_with_development_control(
+            read_bound(&bound),
+            Some(selector.clone()),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn under_a_plan_the_smaller_of_the_stage_limit_and_the_cap_is_reserved() {
+    let (services, _dir, _path, store, router) = routed_world().await;
+    let selector = bind_stage_plan(&store, router.pricing_version(), "0.0006").await;
+    let digest = services.model_digest("merge");
+    for (tag, cap, reserved) in [("under-plan", CAP, 600), ("under-cap", 400, 400)] {
+        if cap != CAP {
+            tighten_cap(&store, cap).await;
+        }
+        let request = model_request(tag, ModelStage::Merge, &digest);
+        let id = request.request_id.clone();
+        assert_completed(
+            &send_planned(&router, &store, request, &selector).await,
+            &id,
+        );
+        assert_eq!(held(&store, &id).await.reserved_micros, reserved);
+    }
+}
+
+#[tokio::test]
+async fn a_stage_the_plan_leaves_out_is_refused_by_the_reservation() {
+    let (services, _dir, _path, store, router) = routed_world().await;
+    let selector = bind_stage_plan(&store, router.pricing_version(), "0.0006").await;
+    let request = model_request(
+        "left-out",
+        ModelStage::Consolidate,
+        &services.model_digest("consolidation"),
+    );
+    let response = send_planned(&router, &store, request, &selector).await;
+    assert_refused(&response, "stage_plan_unallocated");
+    assert_eq!(services.counts(), services.expected(&[]));
+    assert!(calls(&store).await.is_empty());
+}
+
+/// The stage and reason of each stage-plan refusal the ledger holds.
+async fn stage_refusals(path: &PathBuf) -> Vec<(String, String)> {
+    let mut sql = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
+    )
+    .await
+    .unwrap();
+    sqlx::query_as(
+        "SELECT json_extract(details, '$.stage'), json_extract(details, '$.reason')
+         FROM root_budget_events WHERE event_kind='stage_plan_refused'",
+    )
+    .fetch_all(&mut sql)
+    .await
+    .unwrap()
+}
+
+/// A plan may give a stage a total and no amount for a single call. The cap in
+/// force does not stand in for it: nothing is reserved or sent, and the refusal
+/// is recorded once from either entry.
+#[tokio::test]
+async fn a_stage_with_no_amount_per_call_reserves_and_sends_nothing() {
+    for entry in ENTRIES {
+        let (services, _dir, path, store, router) = routed_world().await;
+        let selector = bind_stage_plan(&store, router.pricing_version(), "0").await;
+        let request = model_request("zero", ModelStage::Merge, &services.model_digest("merge"));
+        let (response, code) = match entry {
+            // The unbound request cannot name the control of a plan.
+            Entry::Plain => (
+                router.dispatch(request).await.unwrap(),
+                "stage_plan_unknown",
+            ),
+            Entry::Bound => (
+                send_planned(&router, &store, request, &selector).await,
+                "stage_plan_per_call_exceeded",
+            ),
+        };
+        assert_refused(&response, code);
+        assert_eq!(services.counts(), services.expected(&[]));
+        assert!(calls(&store).await.is_empty(), "{entry:?}");
+        assert_eq!(
+            stage_refusals(&path).await,
+            [("merge".to_string(), code.to_string())],
+            "{entry:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A reservation covers the most its request can cost at the service
+// ---------------------------------------------------------------------------
+
+/// What the fixtures' price makes of a body of `bytes` and a full answer of 64
+/// tokens, rounded up to a whole micro.
+fn worst_case(bytes: usize) -> i64 {
+    i64::try_from((bytes as u64 * 1_500_000 + 64 * 2_000_000).div_ceil(1_000_000)).unwrap()
+}
+
+/// The merge request of `tag` with `content`, whose characters take more bytes
+/// than one each.
+fn worded(services: &Services, tag: &str, content: &str) -> ModelRequest {
+    let plain = model_request(tag, ModelStage::Merge, &services.model_digest("merge"));
+    let mut input = plain.input.clone();
+    input[0].content = content.into();
+    ModelRequest::build(
+        ModelRequestContext {
+            request_id: plain.request_id,
+            namespace: plain.namespace,
+            purpose: plain.purpose,
+            stage: plain.stage,
+            episode_id: plain.episode_id,
+            step: plain.step,
+            attempt: plain.attempt,
+            parent_skill_digest: plain.parent_skill_digest,
+            bundle_digest: plain.bundle_digest,
+            source_closure: plain.source_closure,
+            model_digest: plain.model_digest,
+            tools_digest: plain.tools_digest,
+            rules_digest: plain.rules_digest,
+            sampling_digest: plain.sampling_digest,
+            revoke_watermark: plain.revoke_watermark,
+            max_suggestions: plain.max_suggestions,
+        },
+        input,
+    )
+    .unwrap()
+}
+
+async fn send_worded(
+    router: &StageBrokerRouter,
+    store: &Store,
+    entry: Entry,
+    request: ModelRequest,
+) -> ModelResponse {
+    match entry {
+        Entry::Plain => router.dispatch(request).await,
+        Entry::Bound => {
+            let use_ = current_compiler_use(store, 1).await;
+            let bound = CurrentBoundModelRequest::new(request, use_).unwrap();
+            router.dispatch_compiler_bound(read_bound(&bound)).await
+        }
+    }
+    .unwrap()
+}
+
+/// The body length the merge fixture read in the last request it received.
+fn last_body(services: &Services) -> (usize, usize) {
+    let requests = services.fixtures["merge"].requests.lock().unwrap();
+    let body = requests.last().unwrap().split_once("\r\n\r\n").unwrap().1;
+    (body.len(), body.chars().count())
+}
+
+/// Sends `content` once under the whole cap and returns the bound of its body,
+/// which every later request with the same content shares.
+async fn probed_bound(
+    services: &Services,
+    store: &Store,
+    router: &StageBrokerRouter,
+    entry: Entry,
+    content: &str,
+) -> i64 {
+    let probe = worded(services, "probe", content);
+    let response = send_worded(router, store, entry, probe).await;
+    assert_completed(&response, "optimizer-probe");
+    let (bytes, chars) = last_body(services);
+    // An odd length leaves a fraction to round up, and characters of several
+    // bytes keep the two lengths apart.
+    assert!(bytes % 2 == 1 && chars < bytes, "{bytes} {chars}");
+    let bound = worst_case(bytes);
+    assert!(bound < CAP, "{bound}");
+    bound
+}
+
+const WORDS: &str = "分析开发证据";
+
+/// The refusal in full: it names neither the body nor the price.
+fn assert_uncovered(response: &ModelResponse, call_id: &str) {
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        serde_json::to_value(ModelResponse::Rejected {
+            request_id: call_id.into(),
+            kind: ModelRejectionKind::Unauthorized,
+            reason: "broker_pre_dispatch_v1.configuration_mismatch".into(),
+            dispatch: RejectedDispatch::NotDispatched,
+        })
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_cap_at_the_worst_case_sends_and_one_micro_under_it_reserves_nothing() {
+    for entry in ENTRIES {
+        let (services, _dir, _path, store, router) = routed_world().await;
+        let bound = probed_bound(&services, &store, &router, entry, WORDS).await;
+
+        tighten_cap(&store, bound).await;
+        let exact = worded(&services, "exact", WORDS);
+        let response = send_worded(&router, &store, entry, exact).await;
+        assert_completed(&response, "optimizer-exact");
+        assert_eq!(held(&store, "optimizer-exact").await.reserved_micros, bound);
+
+        tighten_cap(&store, bound - 1).await;
+        let before = untouched(&store).await;
+        let rows = calls(&store).await.len();
+        let under = worded(&services, "under", WORDS);
+        let response = send_worded(&router, &store, entry, under).await;
+        assert_uncovered(&response, "optimizer-under");
+        assert_eq!(services.counts(), services.expected(&[("merge", 2)]));
+        assert_eq!(calls(&store).await.len(), rows, "{entry:?}");
+        assert_eq!(untouched(&store).await, before);
+    }
+}
+
+#[tokio::test]
+async fn a_reserved_call_is_sent_only_if_it_holds_the_worst_case() {
+    for entry in [Entry::Plain, Entry::Bound] {
+        for short in [0, 1] {
+            let (services, _dir, _path, store, router) = routed_world().await;
+            let bound = probed_bound(&services, &store, &router, entry, WORDS).await;
+            let request = worded(&services, "kept", WORDS);
+            let call = Merge {
+                bound: match entry {
+                    Entry::Plain => None,
+                    Entry::Bound => Some(read_bound(
+                        &CurrentBoundModelRequest::new(
+                            request.clone(),
+                            current_compiler_use(&store, 1).await,
+                        )
+                        .unwrap(),
+                    )),
+                },
+                request,
+            };
+            call.reserve(&store, bound - short).await;
+            let response = call.send(&router).await;
+            let row = held(&store, "optimizer-kept").await;
+            assert_eq!(row.reserved_micros, bound - short);
+            if short == 0 {
+                assert_completed(&response, "optimizer-kept");
+                assert_eq!(services.counts(), services.expected(&[("merge", 2)]));
+            } else {
+                assert_refused(&response, "configuration_mismatch");
+                assert_eq!(row.state, BudgetCallState::Released, "{entry:?}");
+                assert_eq!(services.counts(), services.expected(&[("merge", 1)]));
+            }
+        }
+    }
+}
+
+/// The ledger's own refusals keep their names when the amount is also below the
+/// worst case.
+#[tokio::test]
+async fn the_worst_case_does_not_rename_a_refusal_of_the_ledger() {
+    let (services, _dir, _path, store, router) = routed_world().await;
+    let first = Merge::new(&store, &services, Entry::Plain, "first").await;
+    first.reserve(&store, CAP).await;
+    tighten(&store, "new_total_limit_micros", CAP).await;
+    tighten_cap(&store, 1).await;
+    let short = Merge::new(&store, &services, Entry::Plain, "short").await;
+    assert_refused(&short.send(&router).await, "root_budget_exhausted");
+
+    let (services, _dir, _path, store, router) = routed_world().await;
+    let selector = bind_stage_plan(&store, router.pricing_version(), "0.0006").await;
+    tighten_cap(&store, 1).await;
+    let request = model_request(
+        "left-out",
+        ModelStage::Consolidate,
+        &services.model_digest("consolidation"),
+    );
+    let response = send_planned(&router, &store, request, &selector).await;
+    assert_refused(&response, "stage_plan_unallocated");
+    assert_eq!(services.counts(), services.expected(&[]));
+}
+
+#[tokio::test]
+async fn a_service_priced_at_nothing_is_covered_by_the_smallest_cap() {
+    let mut services = Services::new(None);
+    let id = service_id("merge");
+    let mut row = services.registrations[&id].clone();
+    let mut body: Value = serde_json::from_str(&row.registration_json).unwrap();
+    let mut payload = body.as_object().unwrap().clone();
+    for key in [
+        "schema",
+        "model_digest",
+        "pricing_version",
+        "transport_code_digest",
+    ] {
+        payload.remove(key);
+    }
+    payload.insert("request_key".into(), json!("register-free"));
+    payload.insert(
+        "price".into(),
+        json!({"currency": "USD", "input_micros_per_mtok": 0, "output_micros_per_mtok": 0}),
+    );
+    let ServiceRegisterRequest::Register(description) =
+        parse_service_register_request(&Value::Object(payload)).unwrap()
+    else {
+        panic!("registration expected")
+    };
+    let record = registration_record(NAMESPACE, &description, &transport_code_digest()).unwrap();
+    body = serde_json::from_str(&record.registration_json).unwrap();
+    assert_eq!(body["price"]["input_micros_per_mtok"], json!(0));
+    row.registration_json = record.registration_json;
+    row.registration_digest = record.registration_digest;
+    row.model_digest = record.model_digest;
+    services.registrations.insert(id, row);
+    let (_dir, _path, store) = seeded_store().await;
+    let router = router(&store, &services, &SLOTS).await;
+    authorize_root(&store, router.pricing_version()).await;
+    tighten_cap(&store, 1).await;
+    let free = Merge::new(&store, &services, Entry::Plain, "free").await;
+    assert_completed(&free.send(&router).await, "optimizer-free");
+    assert_eq!(held(&store, "optimizer-free").await.reserved_micros, 1);
 }
