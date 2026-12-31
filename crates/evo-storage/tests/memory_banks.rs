@@ -381,15 +381,70 @@ async fn malformed_requests_and_other_roles_write_nothing() {
             .unwrap_err();
         assert!(matches!(store_error(error), Error::Invalid(_)));
     }
-    for who in [(&agent, "k", "b"), (&ctx("n"), "k", "")] {
-        let request = archive_request(who.1, who.2);
-        assert!(session.archive_memory_bank(who.0, &request).await.is_err());
-    }
+    let error = session
+        .archive_memory_bank(&ctx("n"), &archive_request("k", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(store_error(error), Error::Invalid(_)));
     session.commit().await.unwrap();
     assert_eq!(state(&f).await, before);
     // 128 characters is the bound, however many bytes they take.
     let wide = create_request("wide", &"é".repeat(128), DataUse::Development);
     try_create(&f, &ctx("n"), PERSISTENT, &wide).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_an_admin_configures_or_archives_a_bank() {
+    let f = fixture().await;
+    let bank = new_bank(&f, "main").await;
+    let before = state(&f).await;
+    for role in [Role::Agent, Role::Host, Role::Evaluator, Role::Worker] {
+        let who = Context::new("n", "other", role).unwrap();
+        let mut session = f.store.session().await.unwrap();
+        let request = configure_request("c", &bank, Some(true), Some(true));
+        let error = session
+            .configure_memory_bank(&who, &request)
+            .await
+            .unwrap_err();
+        assert!(matches!(store_error(error), Error::Forbidden));
+        let error = session
+            .archive_memory_bank(&who, &archive_request("a", &bank))
+            .await
+            .unwrap_err();
+        assert!(matches!(store_error(error), Error::Forbidden));
+        session.commit().await.unwrap();
+        assert_eq!(state(&f).await, before);
+    }
+}
+
+#[tokio::test]
+async fn configure_and_archive_never_move_the_update_time_backwards() {
+    let f = fixture().await;
+    let bank = new_bank(&f, "main").await;
+    // A stored time ahead of the clock is what a clock that went back leaves.
+    execute(
+        &f,
+        "UPDATE memory_banks SET updated_at_ms = 9000000000000000",
+    )
+    .await;
+    let updated = async || {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .memory_bank(&ctx("n"), &bank)
+            .await
+            .unwrap()
+            .updated_at_ms
+    };
+    let mut session = f.store.session().await.unwrap();
+    let request = configure_request("c", &bank, Some(true), None);
+    session
+        .configure_memory_bank(&ctx("n"), &request)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    assert_eq!(updated().await, 9_000_000_000_000_000);
+    archive(&f, "a", &bank).await;
+    assert_eq!(updated().await, 9_000_000_000_000_000);
 }
 
 #[test]
@@ -597,6 +652,68 @@ async fn advance_hands_out_contiguous_sequence_numbers() {
 }
 
 #[tokio::test]
+async fn an_archived_bank_never_grows() {
+    let f = fixture().await;
+    let bank = new_bank(&f, "main").await;
+    advance(&f, &bank, DiffOp::Add, 1, (5, 3, 1)).await.unwrap();
+    archive(&f, "a1", &bank).await;
+    let before = state(&f).await;
+    for op in [DiffOp::Cleanup, DiffOp::Revoke] {
+        for delta in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let error = advance(&f, &bank, op, 1, delta).await.unwrap_err();
+            refused(error, "bank_archived");
+            assert_eq!(state(&f).await, before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_event_sequence_never_overflows() {
+    let f = fixture().await;
+    let bank = new_bank(&f, "main").await;
+    advance(&f, &bank, DiffOp::Add, 1, (0, 0, 0)).await.unwrap();
+    let before = state(&f).await;
+    for op in [DiffOp::Cleanup, DiffOp::Archive, DiffOp::Revoke] {
+        let error = advance(&f, &bank, op, i64::MAX as u64, (0, 0, 0))
+            .await
+            .unwrap_err();
+        assert!(matches!(store_error(error), Error::Invalid(_)));
+        assert_eq!(state(&f).await, before);
+    }
+    let fits = i64::MAX as u64 - 1;
+    assert_eq!(
+        advance(&f, &bank, DiffOp::Cleanup, fits, (0, 0, 0))
+            .await
+            .unwrap(),
+        2..=i64::MAX as u64
+    );
+    let before = state(&f).await;
+    let error = advance(&f, &bank, DiffOp::Cleanup, 1, (0, 0, 0))
+        .await
+        .unwrap_err();
+    assert!(matches!(store_error(error), Error::Invalid(_)));
+    assert_eq!(state(&f).await, before);
+}
+
+#[tokio::test]
+async fn the_largest_counter_deltas_are_over_capacity() {
+    let f = fixture().await;
+    let bank = new_bank(&f, "main").await;
+    advance(&f, &bank, DiffOp::Add, 1, (1, 1, 1)).await.unwrap();
+    let before = state(&f).await;
+    let max = i64::MAX;
+    for (delta, name, used, limit) in [
+        ((max, 0, 0), "records_total", 1, MAX_MEMORY_RECORDS),
+        ((0, max, 0), "active_records_shared", 0, 2_000),
+        ((0, max, max), "active_records_session", 1, 1_000),
+    ] {
+        let error = advance(&f, &bank, DiffOp::Add, 1, delta).await.unwrap_err();
+        over_capacity(error, name, used, limit, max as u64);
+        assert_eq!(state(&f).await, before);
+    }
+}
+
+#[tokio::test]
 async fn advance_never_moves_the_update_time_backwards() {
     let f = fixture().await;
     let bank = new_bank(&f, "main").await;
@@ -720,6 +837,7 @@ async fn the_event_limit_spares_maintenance() {
 }
 
 /// The write lock must not be held while memory tables are counted.
+/// `memory_banks` is exempt: the instance holds at most 100 banks.
 #[test]
 fn bank_storage_counts_no_memory_table_but_banks() {
     let source = include_str!("../src/memory/banks.rs").to_uppercase();

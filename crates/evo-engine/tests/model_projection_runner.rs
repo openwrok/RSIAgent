@@ -7,22 +7,29 @@ mod routed_world;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
+use evo_core::contract::{ImproverPatch, PatchOp, SkillPatch};
 use evo_core::evaluation::config_precedence_generator::{
     build_descriptive_catalog, generate_case, parse_case_selector,
 };
 use evo_core::evaluation::config_precedence_oracle::oracle_answer;
+use evo_core::evidence::Purpose;
+use evo_core::routing::SamplingProfile;
 use evo_core::{Context, Error, Role, fingerprint, hash};
+use evo_engine::compiler::{compile_current_in_session, persist_current_authenticated_bundle};
 use evo_engine::development::model_projection::{
     MODEL_PROJECTION_CONTROL_SCHEMA, MODEL_PROJECTION_TARGET, ModelProjectionControlV1,
-    ModelProjectionDevelopmentRunner, ModelProjectionTaskV1, grade_final_line_exact_v1,
-    load_model_projection_control, model_projection_runner_digest,
-    register_model_projection_control, validate_answer_file_v1, verify_model_projection_run,
+    ModelProjectionDevelopmentRunner, ModelProjectionExecutionRequestV1, ModelProjectionTaskV1,
+    grade_final_line_exact_v1, load_model_projection_control, model_projection_budget_call_id,
+    model_projection_execution_receipt_id, model_projection_grader_digest,
+    model_projection_runner_digest, register_model_projection_control, validate_answer_file_v1,
+    verify_model_projection_run,
 };
 use evo_engine::development::projection::{
     CONFIG_PROJECTION_CONTROL_SCHEMA, ConfigProjectionControlV1, ConfigProjectionTaskV1,
 };
 use evo_engine::development::{
-    CONTROL_KIND, CandidateConsumption, DevelopmentControlV1, storage_id,
+    CONTROL_KIND, CandidateConsumption, DevelopmentControlV1, DevelopmentSide,
+    EXECUTION_RECEIPT_KIND, REGISTERED_EXECUTION_REQUEST_SCHEMA, storage_id,
 };
 use evo_engine::development_evaluator::{
     SelectedEvaluator, evaluator_by_digest, evaluator_by_name, select_evaluator,
@@ -31,17 +38,23 @@ use evo_engine::dispatch::{
     ManagementDispatcher, ManagementJobState, ManagementJobV2, ManagementResultV2,
     VersionedManagementJob,
 };
+use evo_engine::formal_authority::CompilerInputRequest;
 use evo_engine::optimization::{
-    DevRunner, DevelopmentRunRequest, ManagementOptimizationRuntime, RoutedOptimizationSettings,
-    StageFact, StepTerminalClass,
+    DevRunner, DevelopmentRunRequest, ManagementOptimizationRuntime,
+    OPTIMIZATION_STAGE_FACT_SCHEMA, OptimizationJournalStage, RoutedOptimizationSettings,
+    StageDependency, StageFact, StageFactKind, StepTerminalClass,
 };
+use evo_engine::routed_transport::RoutedServiceTransport;
 use evo_engine::service_registration::{
     ServiceRegisterRequest, parse_service_register_request, registration_record,
     transport_code_digest,
 };
 use evo_storage::ManagementPendingTerminalState;
-use evo_storage::budget::UsageCharge;
-use evo_storage::routing::ServiceRegistration;
+use evo_storage::budget::{
+    BudgetArtifact, BudgetCallRef, BudgetCallReservation, BudgetStage, RootBudgetAuthorization,
+    StagePlanAttribution, StagePlanControlSelector, UsageCharge, parse_root_budget_amend,
+};
+use evo_storage::routing::{ServiceRegistration, parse_routing_bind_request};
 use evo_storage::{Store, sqlx};
 use routed_world::{PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runner, paid_world};
 use serde_json::{Value, json};
@@ -1119,4 +1132,1840 @@ async fn receipt_reuse_within_same_scope_and_no_cross_job_reuse() {
     assert_eq!(dev_server.count(), before_calls + 1);
     assert_eq!(sql_count(&world, DEVELOPMENT_ROWS).await, before_rows + 1);
     assert_eq!(fingerprint(&first).unwrap(), fingerprint(&second).unwrap());
+}
+
+struct DirectModelConfig {
+    selectors: Vec<Value>,
+    source_ids: Vec<String>,
+    currency: &'static str,
+    per_call_cap_micros: i64,
+    total_limit_micros: i64,
+    timeout_ms: u64,
+    same_bundle: bool,
+    bind_routing: bool,
+    register_dev_service: bool,
+    pricing_version_override: Option<String>,
+}
+
+impl Default for DirectModelConfig {
+    fn default() -> Self {
+        Self {
+            selectors: vec![dev_selector()],
+            source_ids: vec!["run-failure".into(), "run-success".into()],
+            currency: "USD",
+            per_call_cap_micros: ROUTED_CAP,
+            total_limit_micros: 50 * ROUTED_CAP,
+            timeout_ms: 5_000,
+            same_bundle: false,
+            bind_routing: false,
+            register_dev_service: true,
+            pricing_version_override: None,
+        }
+    }
+}
+
+struct DirectModelFixture {
+    world: PaidWorld,
+    table: RoutingTable,
+    control: ModelProjectionControlV1,
+    request: DevelopmentRunRequest,
+    transport: Arc<RoutedServiceTransport>,
+    executor: Context,
+    grader: Context,
+}
+
+impl DirectModelFixture {
+    async fn build(dev_endpoint: String, cfg: DirectModelConfig) -> Self {
+        let slots = [
+            "reflection",
+            "merge",
+            "ranking",
+            "consolidation",
+            "development_execution",
+        ];
+        let mut table = RoutingTable::named("n", "svc", "direct", &slots, 200, 1_500_000);
+        let service_id = "svc-development-execution".to_owned();
+        let ServiceRegisterRequest::Register(description) =
+            parse_service_register_request(&json!({
+                "request_key": "register-svc-dev-direct",
+                "service_id": service_id,
+                "protocol": "chat_completions_nonstream_v1",
+                "endpoint": dev_endpoint,
+                "model": "direct-development_execution",
+                "credential_kind": "local_loopback",
+                "credential_environment_key": null,
+                "credential_principal": "fixture-account",
+                "max_output_tokens": 128,
+                "timeout_ms": cfg.timeout_ms,
+                "price": {
+                    "currency": "USD",
+                    "input_micros_per_mtok": 1_500_000,
+                    "output_micros_per_mtok": 2_000_000,
+                },
+                "sampling_support": ["temperature_zero_v1"],
+                "declared_default_effort": null,
+            }))
+            .unwrap()
+        else {
+            panic!("registration expected")
+        };
+        let record = registration_record("n", &description, &transport_code_digest()).unwrap();
+        let dev_reg = ServiceRegistration {
+            registration_json: record.registration_json,
+            registration_digest: record.registration_digest,
+            model_digest: record.model_digest,
+            retired: false,
+        };
+        table
+            .registrations
+            .insert(service_id.clone(), dev_reg.clone());
+        let pricing_version = table.price_version();
+
+        let world = paid_world(
+            &pricing_version,
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+
+        // Authorize a dedicated root budget for the direct model fixture so currency,
+        // per_call_cap_micros, and total_limit_micros can be configured cleanly.
+        let scope = "direct-model-scope";
+        let root_id = "direct-model-root";
+        world
+            .store
+            .authorize_root_budget(
+                &world.admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: root_id.into(),
+                    billing_scope: scope.into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: cfg.currency.into(),
+                    pricing_version: pricing_version.clone(),
+                    payment_subject: "fixture-only".into(),
+                    authorization_receipt_digest: hash(b"direct-model-auth"),
+                    per_call_cap_micros: cfg.per_call_cap_micros,
+                    total_limit_micros: cfg.total_limit_micros,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut session = world.store.session().await.unwrap();
+        for (id, registration) in &table.registrations {
+            if !cfg.register_dev_service && id == &service_id {
+                continue;
+            }
+            session
+                .insert_service_registration(
+                    &world.admin,
+                    id,
+                    &registration.registration_json,
+                    &registration.registration_digest,
+                    id,
+                    &hash(id.as_bytes()),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        if cfg.bind_routing {
+            let bind_req = parse_routing_bind_request(&json!({
+                "request_key": "direct-bind-1",
+                "expected_current_binding_seq": 0,
+                "policy": serde_json::to_value(&table.policy).unwrap(),
+            }))
+            .unwrap();
+            session
+                .bind_routing_policy(&world.admin, &bind_req, &transport_code_digest(), 1)
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+
+        let compiler: CompilerInputRequest =
+            serde_json::from_value(world.request["compiler"].clone()).unwrap();
+        let environment = compiler.environment_digest.clone();
+        let (profile, materials) = build_descriptive_catalog().unwrap();
+        let tasks: Vec<ModelProjectionTaskV1> = cfg
+            .selectors
+            .iter()
+            .map(|selector| {
+                let case = generate_case(parse_case_selector(selector).unwrap()).unwrap();
+                let cluster_id = profile
+                    .registered_cluster_id_against(&materials, case.task_id())
+                    .unwrap();
+                ModelProjectionTaskV1::registered(cluster_id, selector.clone()).unwrap()
+            })
+            .collect();
+        let control = ModelProjectionControlV1::registered(
+            "direct-model-control",
+            "n",
+            scope,
+            root_id,
+            "dev-executor",
+            "dev-grader",
+            "optimizer",
+            "direct-model-manifest",
+            tasks,
+            environment.clone(),
+            hash(b"rules"),
+            hash(b"tools"),
+            cfg.source_ids,
+            1,
+        )
+        .unwrap();
+        register_model_projection_control(&world.admin, &world.store, control.clone())
+            .await
+            .unwrap();
+
+        // Compile and persist real authenticated parent and candidate bundles.
+        let mut s = world.store.session().await.unwrap();
+        let parent_bundle = compile_current_in_session(
+            &mut s,
+            &world.admin,
+            &compiler,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &world.admin, &compiler, &parent_bundle)
+            .await
+            .unwrap();
+        let candidate_bundle = compile_current_in_session(
+            &mut s,
+            &world.admin,
+            &compiler,
+            &SkillPatch {
+                content: PatchOp::Set {
+                    value: "config_precedence.v1: highest_layer_first".into(),
+                },
+                dependencies: PatchOp::Set {
+                    value: vec!["run-failure".into()],
+                },
+                ..Default::default()
+            },
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &world.admin, &compiler, &candidate_bundle)
+            .await
+            .unwrap();
+
+        let parent_digest = if cfg.same_bundle {
+            candidate_bundle.digest.clone()
+        } else {
+            parent_bundle.digest.clone()
+        };
+        let request = DevelopmentRunRequest {
+            request_id: "direct-req-1".into(),
+            namespace: "n".into(),
+            purpose: Purpose::Development,
+            episode_id: "direct-episode-1".into(),
+            step: 1,
+            attempt: 1,
+            manifest: control.manifest().unwrap(),
+            parent_bundle_digest: parent_digest.clone(),
+            candidate_bundle_digest: candidate_bundle.digest.clone(),
+            environment_digest: environment.clone(),
+            grader_digest: model_projection_grader_digest().unwrap(),
+            rules_digest: hash(b"rules"),
+            tools_digest: hash(b"tools"),
+            revoke_watermark: 1,
+            idempotency_key: "direct-req-1".into(),
+        };
+        let prepared = StageFact {
+            schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+            artifact_id: String::new(),
+            namespace: request.namespace.clone(),
+            episode_id: request.episode_id.clone(),
+            step: request.step,
+            attempt: request.attempt,
+            stage: OptimizationJournalStage::Development,
+            kind: StageFactKind::DevelopmentRequestPrepared,
+            request_id: request.request_id.clone(),
+            input_digest: request.manifest.digest.clone(),
+            output_digest: None,
+            dependencies: vec![
+                StageDependency {
+                    kind: "bundle".into(),
+                    id: request.parent_bundle_digest.clone(),
+                },
+                StageDependency {
+                    kind: "bundle".into(),
+                    id: request.candidate_bundle_digest.clone(),
+                },
+                StageDependency {
+                    kind: "environment".into(),
+                    id: request.environment_digest.clone(),
+                },
+                StageDependency {
+                    kind: "grader".into(),
+                    id: request.grader_digest.clone(),
+                },
+            ],
+            payload: serde_json::to_value(&request).unwrap(),
+        }
+        .seal()
+        .unwrap();
+        s.put(
+            &world.admin,
+            "artifact",
+            &prepared.artifact_id,
+            world.admin.actor(),
+            &prepared,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+
+        let effective_price = cfg.pricing_version_override.unwrap_or(pricing_version);
+        let transport = Arc::new(
+            RoutedServiceTransport::new(
+                "n",
+                &dev_reg,
+                SamplingProfile::TemperatureZeroV1,
+                &effective_price,
+            )
+            .unwrap(),
+        );
+        Self {
+            world,
+            table,
+            control,
+            request,
+            transport,
+            executor: Context::new("n", "dev-executor", Role::Worker).unwrap(),
+            grader: Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
+        }
+    }
+
+    fn runner(&self) -> ModelProjectionDevelopmentRunner {
+        self.runner_with_transport(self.transport.clone())
+    }
+
+    fn runner_with_transport(
+        &self,
+        transport: Arc<RoutedServiceTransport>,
+    ) -> ModelProjectionDevelopmentRunner {
+        ModelProjectionDevelopmentRunner::new(
+            self.world.store.clone(),
+            self.executor.clone(),
+            self.grader.clone(),
+            &self.control.id,
+            180,
+            transport,
+        )
+        .unwrap()
+    }
+
+    async fn budget_snapshot(&self) -> (i64, i64, i64) {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.world.path.display()))
+            .await
+            .unwrap();
+        let calls: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls WHERE billing_scope = ?")
+                .bind(&self.control.billing_scope)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let (spent, reserved): (i64, i64) = sqlx::query_as(
+            "SELECT spent_micros, reserved_micros FROM root_budgets WHERE billing_scope = ?",
+        )
+        .bind(&self.control.billing_scope)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        (calls, spent, reserved)
+    }
+
+    async fn call_state_and_reason(&self, call_id: &str) -> (String, Option<String>) {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.world.path.display()))
+            .await
+            .unwrap();
+        let row: (String, Option<String>) = sqlx::query_as(
+            "SELECT state, terminal_reason FROM root_budget_calls \
+             WHERE billing_scope = ? AND call_id = ?",
+        )
+        .bind(&self.control.billing_scope)
+        .bind(call_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        row
+    }
+
+    async fn pre_reserve_parent_call(
+        &self,
+        max_cost_micros: i64,
+        actual_input_digest: String,
+    ) -> String {
+        let task = &self.control.tasks[0];
+        let call_id = model_projection_budget_call_id(
+            &self.request.request_id,
+            &self.request.episode_id,
+            &task.task_id,
+            DevelopmentSide::Parent,
+        )
+        .unwrap();
+        let reservation = BudgetCallReservation {
+            billing_scope: self.control.billing_scope.clone(),
+            call_id: call_id.clone(),
+            dispatch_group_id: self.request.episode_id.clone(),
+            stage: BudgetStage::DevelopmentExecution,
+            actual_input_digest,
+            request_artifact: Some(
+                BudgetArtifact::from_serializable(
+                    REGISTERED_EXECUTION_REQUEST_SCHEMA,
+                    &json!({"pre_reserved": true, "source_ids": &self.control.source_ids}),
+                )
+                .unwrap(),
+            ),
+            max_cost_micros,
+            lease_token: format!(
+                "lease-{}",
+                &fingerprint(&(&call_id, "model-projection-execution")).unwrap()[..32]
+            ),
+            lease_until: evo_core::now().unwrap() + 180,
+            now: evo_core::now().unwrap(),
+        };
+        let attribution = StagePlanAttribution::Control(StagePlanControlSelector {
+            control_kind: CONTROL_KIND.into(),
+            namespace: self.executor.namespace().into(),
+            control_id: self.control.id.clone(),
+        });
+        let mut s = self.world.store.session().await.unwrap();
+        s.reserve_budget_call_with_stage_plan_typed(
+            &self.executor,
+            &reservation,
+            &self.control.source_ids,
+            &attribution,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if self.control.source_ids.is_empty() {
+            let ref_id = format!(
+                "budget-call-ref-{}",
+                fingerprint(&(
+                    self.executor.namespace(),
+                    &self.control.billing_scope,
+                    &call_id
+                ))
+                .unwrap()
+            );
+            s.put(
+                &self.executor,
+                "artifact",
+                &ref_id,
+                self.executor.actor(),
+                &BudgetCallRef {
+                    id: ref_id.clone(),
+                    schema_version: "rsia.budget_call_ref.v1".into(),
+                    namespace: self.executor.namespace().into(),
+                    billing_scope: self.control.billing_scope.clone(),
+                    call_id: call_id.clone(),
+                    source_ids: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        }
+        s.commit().await.unwrap();
+        call_id
+    }
+}
+
+/// Request-only solver: inspects ONLY `messages[0]["content"]` and
+/// `messages[2]["content"]` (never any oracle or expected answer map). Returns a
+/// non-conformant naive answer if the prompt omits any required format rule.
+fn solve_purely_from_request_prompt(system_contract: &str, user_prompt: &str) -> String {
+    let required_fragments = [
+        "`key`, `present`, `value`, `source_layer`, `source_path`, `json_pointer`",
+        "RFC 6901",
+        "~0",
+        "~1",
+        "no whitespace after `:` or `,`",
+        "`null` when `present` is `false`",
+        "lexicographical",
+        "preserve element order",
+        "text_null_inherits",
+        "nullable_text",
+    ];
+    let has_all_format_rules = system_contract.contains("ANSWER:")
+        && required_fragments
+            .iter()
+            .all(|fragment| user_prompt.contains(fragment));
+
+    let material_start = user_prompt
+        .find("Task material JSON:\n")
+        .expect("prompt must contain task material header")
+        + "Task material JSON:\n".len();
+    let material_line = user_prompt[material_start..]
+        .lines()
+        .next()
+        .expect("prompt must contain material JSON line");
+    let material: Value = serde_json::from_str(material_line).unwrap();
+
+    let segments: Vec<&str> = material["query_segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    let key_type = material["key_type"].as_str().unwrap();
+    let files = material["files"].as_array().unwrap();
+
+    // RFC 6901 JSON Pointer assembled strictly from `query_segments`.
+    let mut pointer = String::new();
+    for seg in &segments {
+        pointer.push('/');
+        for ch in seg.chars() {
+            match ch {
+                '~' => pointer.push_str("~0"),
+                '/' => pointer.push_str("~1"),
+                _ => pointer.push(ch),
+            }
+        }
+    }
+
+    // Resolve highest-precedence layer first (index 0 is highest precedence).
+    let mut found: Option<(Value, &str, &str)> = None;
+    for file in files {
+        let doc: Value = serde_json::from_str(file["utf8"].as_str().unwrap()).unwrap();
+        let mut node = &doc;
+        let mut ok = true;
+        for seg in &segments {
+            match node.as_object().and_then(|o| o.get(*seg)) {
+                Some(next) => node = next,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if key_type == "text_null_inherits" && node.is_null() {
+            continue;
+        }
+        found = Some((
+            node.clone(),
+            file["logical_id"].as_str().unwrap(),
+            file["source_path"].as_str().unwrap(),
+        ));
+        break;
+    }
+
+    if !has_all_format_rules {
+        // Without explicit format rules in the prompt, a model cannot guess the exact
+        // six-field byte layout (key order, compact spacing, null-field schema).
+        let naive = match found {
+            Some((v, layer, _)) => format!("{{ \"value\": {v}, \"layer\": \"{layer}\" }}"),
+            None => "{ \"found\": false }".to_owned(),
+        };
+        return format!("ANSWER: {naive}");
+    }
+
+    fn compact_canonical_json(value: &Value) -> String {
+        match value {
+            Value::Null => "null".into(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => serde_json::to_string(s).unwrap(),
+            Value::Array(items) => {
+                let inner: Vec<String> = items.iter().map(compact_canonical_json).collect();
+                format!("[{}]", inner.join(","))
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let inner: Vec<String> = keys
+                    .into_iter()
+                    .map(|k| {
+                        format!(
+                            "{}:{}",
+                            serde_json::to_string(k).unwrap(),
+                            compact_canonical_json(&map[k])
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", inner.join(","))
+            }
+        }
+    }
+
+    let (present, value_json, layer_json, path_json, ptr_json) = match found {
+        Some((v, layer, path)) => (
+            "true",
+            compact_canonical_json(&v),
+            serde_json::to_string(layer).unwrap(),
+            serde_json::to_string(path).unwrap(),
+            serde_json::to_string(&pointer).unwrap(),
+        ),
+        None => (
+            "false",
+            "null".into(),
+            "null".into(),
+            "null".into(),
+            "null".into(),
+        ),
+    };
+    let key_json = serde_json::to_string(&pointer).unwrap();
+    format!(
+        "ANSWER: {{\"key\":{key_json},\"present\":{present},\"value\":{value_json},\
+         \"source_layer\":{layer_json},\"source_path\":{path_json},\"json_pointer\":{ptr_json}}}"
+    )
+}
+
+#[tokio::test]
+async fn prompt_format_rules_enable_request_only_loopback_full_score_and_omission_fails() {
+    let selectors = vec![
+        json!({"template": "F", "layer_count": 2, "key_type": "B", "placement": "E", "seed": 1}),
+        json!({"template": "F", "layer_count": 2, "key_type": "B", "placement": "Z", "seed": 1}),
+        json!({"template": "F", "layer_count": 3, "key_type": "N0", "placement": "E", "seed": 1}),
+        json!({"template": "F", "layer_count": 2, "key_type": "H", "placement": "E", "seed": 1}),
+        json!({"template": "X", "layer_count": 2, "key_type": "S", "placement": "E", "seed": 1}),
+    ];
+    let dev_server = DevEvalLoopback::spawn(|req, count| {
+        let model = req["model"].as_str().unwrap();
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        let user = req["messages"][2]["content"].as_str().unwrap();
+        let reply = solve_purely_from_request_prompt(system, user);
+        chat_ok(model, &format!("req-only-{count}"), &reply)
+    });
+    let fixture = DirectModelFixture::build(
+        dev_server.endpoint.clone(),
+        DirectModelConfig {
+            selectors: selectors.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let report = fixture.runner().run(fixture.request.clone()).await.unwrap();
+    assert_eq!(dev_server.count(), selectors.len() * 2);
+    assert_eq!(report.results.len(), selectors.len());
+    for res in &report.results {
+        assert_eq!(
+            res.parent_score_micros, 1_000_000,
+            "task {} parent must earn full score solely from prompt format rules",
+            res.task_id
+        );
+        assert_eq!(
+            res.candidate_score_micros, 1_000_000,
+            "task {} candidate must earn full score solely from prompt format rules",
+            res.task_id
+        );
+    }
+
+    // Verify zero answer leakage in prompts, byte-identical parent vs candidate outside
+    // messages[1].content, AND that omitting format rules fails exact grading.
+    let parsed = dev_server.parsed_bodies.lock().unwrap();
+    assert_eq!(parsed.len(), selectors.len() * 2);
+    for (idx, selector) in selectors.iter().enumerate() {
+        let parent_req = &parsed[idx * 2];
+        let candidate_req = &parsed[idx * 2 + 1];
+        assert_ne!(
+            parent_req["messages"][1]["content"],
+            candidate_req["messages"][1]["content"]
+        );
+        let mut normalized_candidate = candidate_req.clone();
+        normalized_candidate["messages"][1]["content"] =
+            parent_req["messages"][1]["content"].clone();
+        assert_eq!(
+            serde_json::to_vec(parent_req).unwrap(),
+            serde_json::to_vec(&normalized_candidate).unwrap()
+        );
+
+        let system = parent_req["messages"][0]["content"].as_str().unwrap();
+        let user = parent_req["messages"][2]["content"].as_str().unwrap();
+        let expected = expected_oracle_json(selector);
+        assert!(
+            !user.contains(&expected) && !system.contains(&expected),
+            "prompt must describe format rules only and never include the task answer"
+        );
+
+        // Strip format rules (leaving only the old terse prompt) and prove the exact same
+        // request-only solver scores 0.
+        let material_start =
+            user.find("Task material JSON:\n").unwrap() + "Task material JSON:\n".len();
+        let material_line = user[material_start..].lines().next().unwrap();
+        let stripped_prompt = format!(
+            "Resolve the configuration precedence task below.\n\
+             Task material JSON:\n{material_line}\n\
+             End your response with a final line of the exact form:\n\
+             ANSWER: <compact six-field JSON answer>"
+        );
+        let stripped_reply = solve_purely_from_request_prompt(system, &stripped_prompt);
+        assert_eq!(
+            grade_final_line_exact_v1(&[stripped_reply.as_str()], &[expected.as_str()]),
+            0,
+            "omitting format instructions from prompt must fail exact-byte grading"
+        );
+    }
+
+    // Verify independent receipt id (`step_scope, task_id, bundle_digest`) vs budget call id
+    // (`step_scope, job_id, task_id, side`).
+    let bundle_digest = &fixture.request.candidate_bundle_digest;
+    let task_id = &fixture.control.tasks[0].task_id;
+    let receipt_a =
+        model_projection_execution_receipt_id("scope-1", task_id, bundle_digest).unwrap();
+    let receipt_b =
+        model_projection_execution_receipt_id("scope-1", task_id, bundle_digest).unwrap();
+    let receipt_other_scope =
+        model_projection_execution_receipt_id("scope-2", task_id, bundle_digest).unwrap();
+    assert_eq!(receipt_a, receipt_b);
+    assert_ne!(receipt_a, receipt_other_scope);
+
+    let call_p_job1 =
+        model_projection_budget_call_id("scope-1", "job-1", task_id, DevelopmentSide::Parent)
+            .unwrap();
+    let call_c_job1 =
+        model_projection_budget_call_id("scope-1", "job-1", task_id, DevelopmentSide::Candidate)
+            .unwrap();
+    let call_p_job2 =
+        model_projection_budget_call_id("scope-1", "job-2", task_id, DevelopmentSide::Parent)
+            .unwrap();
+    assert_ne!(call_p_job1, call_c_job1);
+    assert_ne!(call_p_job1, call_p_job2);
+    assert_ne!(call_p_job1, receipt_a);
+}
+
+#[tokio::test]
+async fn pre_spend_guard_worst_case_exceeds_cap_refuses_zero_dispatch_zero_reserve() {
+    let dev_server = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture = DirectModelFixture::build(
+        dev_server.endpoint.clone(),
+        DirectModelConfig {
+            per_call_cap_micros: 500,
+            total_limit_micros: 50_000,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let err = fixture
+        .runner()
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when worst-case exceeds cap: {err:?}"
+    );
+    assert_eq!(dev_server.count(), 0);
+    assert_eq!(fixture.budget_snapshot().await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn pre_spend_guard_pricing_version_mismatch_refuses_zero_dispatch_zero_reserve() {
+    let dev_server = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture = DirectModelFixture::build(
+        dev_server.endpoint.clone(),
+        DirectModelConfig {
+            pricing_version_override: Some("mismatched-price-v99".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let err = fixture
+        .runner()
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch on pricing_version mismatch: {err:?}"
+    );
+    assert_eq!(dev_server.count(), 0);
+    assert_eq!(fixture.budget_snapshot().await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn pre_spend_guard_currency_mismatch_refuses_zero_dispatch_zero_reserve() {
+    let dev_server = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture = DirectModelFixture::build(
+        dev_server.endpoint.clone(),
+        DirectModelConfig {
+            currency: "EUR",
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let err = fixture
+        .runner()
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch on currency mismatch: {err:?}"
+    );
+    assert_eq!(dev_server.count(), 0);
+    assert_eq!(fixture.budget_snapshot().await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn pre_spend_guard_service_state_at_reservation_retired_and_unregistered() {
+    // 1. Retired before reservation -> routing_service_retired, 0 sends, 0 reservations.
+    let dev_ret = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture_ret =
+        DirectModelFixture::build(dev_ret.endpoint.clone(), DirectModelConfig::default()).await;
+    let mut s = fixture_ret.world.store.session().await.unwrap();
+    s.retire_service_registration(
+        &fixture_ret.world.admin,
+        "svc-development-execution",
+        "retire-before-reserve",
+        &hash(b"retire-before-reserve"),
+        2,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+
+    let err_ret = fixture_ret
+        .runner()
+        .run(fixture_ret.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_ret, Error::Conflict(ref code) if code == "routing_service_retired"),
+        "expected routing_service_retired: {err_ret:?}"
+    );
+    assert_eq!(dev_ret.count(), 0);
+    assert_eq!(fixture_ret.budget_snapshot().await, (0, 0, 0));
+
+    // 2. Unregistered at reservation -> configuration_mismatch, 0 sends, 0 reservations.
+    let dev_unreg = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture_unreg = DirectModelFixture::build(
+        dev_unreg.endpoint.clone(),
+        DirectModelConfig {
+            register_dev_service: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let err_unreg = fixture_unreg
+        .runner()
+        .run(fixture_unreg.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_unreg, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch for unregistered service: {err_unreg:?}"
+    );
+    assert_eq!(dev_unreg.count(), 0);
+    assert_eq!(fixture_unreg.budget_snapshot().await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn pre_spend_guard_source_revoked_empty_source_ids_root_mismatch_and_call_digest_conflict() {
+    // 1. Source revoked before reserve -> 0 sends, 0 reservations, budget unchanged.
+    let dev_rev = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture_rev =
+        DirectModelFixture::build(dev_rev.endpoint.clone(), DirectModelConfig::default()).await;
+    let mut s = fixture_rev.world.store.session().await.unwrap();
+    s.put(
+        &fixture_rev.world.admin,
+        "tombstone",
+        "run-failure",
+        fixture_rev.world.admin.actor(),
+        &json!({"revoked": true}),
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+    let err_rev = fixture_rev
+        .runner()
+        .run(fixture_rev.request.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err_rev, Error::Forbidden), "{err_rev:?}");
+    assert_eq!(dev_rev.count(), 0);
+    assert_eq!(fixture_rev.budget_snapshot().await, (0, 0, 0));
+
+    // 2. Empty source_ids while candidate bundle closure carries a `run` node ->
+    // development_projection_mismatch, 0 sends, 0 reservations, budget unchanged.
+    let dev_empty = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture_empty = DirectModelFixture::build(
+        dev_empty.endpoint.clone(),
+        DirectModelConfig {
+            source_ids: vec![],
+            ..Default::default()
+        },
+    )
+    .await;
+    let err_empty = fixture_empty
+        .runner()
+        .run(fixture_empty.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_empty, Error::Conflict(ref code) if code == "development_projection_mismatch"),
+        "expected development_projection_mismatch when control source_ids is empty: {err_empty:?}"
+    );
+    assert_eq!(dev_empty.count(), 0);
+    assert_eq!(fixture_empty.budget_snapshot().await, (0, 0, 0));
+
+    // 3. Root budget id mismatch -> Error::Budget, 0 sends, 0 reservations, budget unchanged.
+    let dev_root = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture_root =
+        DirectModelFixture::build(dev_root.endpoint.clone(), DirectModelConfig::default()).await;
+    let pool =
+        sqlx::SqlitePool::connect(&format!("sqlite://{}", fixture_root.world.path.display()))
+            .await
+            .unwrap();
+    sqlx::query("UPDATE root_budgets SET root_budget_id = 'other-root' WHERE billing_scope = ?")
+        .bind(&fixture_root.control.billing_scope)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let err_root = fixture_root
+        .runner()
+        .run(fixture_root.request.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err_root, Error::Budget), "{err_root:?}");
+    assert_eq!(dev_root.count(), 0);
+    assert_eq!(fixture_root.budget_snapshot().await, (0, 0, 0));
+
+    // 4. Frozen request digest differs from existing reserved call -> refused before dispatch.
+    let dev_dig = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture_dig =
+        DirectModelFixture::build(dev_dig.endpoint.clone(), DirectModelConfig::default()).await;
+    let call_id = fixture_dig
+        .pre_reserve_parent_call(ROUTED_CAP, hash(b"different-frozen-digest"))
+        .await;
+    let err_dig = fixture_dig
+        .runner()
+        .run(fixture_dig.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_dig, Error::Conflict(ref code) if code == "call_id_reused_with_different_content"),
+        "expected call_id_reused_with_different_content: {err_dig:?}"
+    );
+    assert_eq!(dev_dig.count(), 0);
+    let (calls, spent, reserved) = fixture_dig.budget_snapshot().await;
+    assert_eq!(calls, 1);
+    assert_eq!(spent, 0);
+    assert_eq!(reserved, ROUTED_CAP);
+    assert_eq!(
+        fixture_dig.call_state_and_reason(&call_id).await.0,
+        "reserved"
+    );
+}
+
+#[tokio::test]
+async fn pre_spend_guard_control_digest_and_model_digest_mismatch() {
+    let answer = format!("ANSWER: {}", expected_oracle_json(&dev_selector()));
+    // 1. control_digest mismatch in stored call request_artifact (with digests kept
+    // self-consistent so only stored.control_digest != c.digest rejects it).
+    let ans1 = answer.clone();
+    let dev1 = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("ctl-{count}"),
+            &ans1,
+        )
+    });
+    let f1 = DirectModelFixture::build(
+        dev1.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let first_report = f1.runner().run(f1.request.clone()).await.unwrap();
+    assert_eq!(dev1.count(), 1);
+
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", f1.world.path.display()))
+        .await
+        .unwrap();
+    let (call_id, req_body): (String, String) = sqlx::query_as(
+        "SELECT call_id, request_artifact_body FROM root_budget_calls WHERE billing_scope = ?",
+    )
+    .bind(&f1.control.billing_scope)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut stored_req: ModelProjectionExecutionRequestV1 =
+        serde_json::from_str(&req_body).unwrap();
+    stored_req.control_digest = hash(b"tampered-control-digest");
+    let new_body = serde_json::to_string(&stored_req).unwrap();
+    let new_art_digest = hash(new_body.as_bytes());
+    let new_req_digest = fingerprint(&stored_req).unwrap();
+    sqlx::query(
+        "UPDATE root_budget_calls \
+         SET request_artifact_body = ?, request_artifact_digest = ?, actual_input_digest = ? \
+         WHERE billing_scope = ? AND call_id = ?",
+    )
+    .bind(&new_body)
+    .bind(&new_art_digest)
+    .bind(&new_req_digest)
+    .bind(&f1.control.billing_scope)
+    .bind(&call_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let receipt_storage_id = storage_id(
+        EXECUTION_RECEIPT_KIND,
+        &first_report.results[0].parent_execution_id,
+    )
+    .unwrap();
+    let receipt_row: String =
+        sqlx::query_scalar("SELECT body FROM objects WHERE kind = 'artifact' AND id = ?")
+            .bind(&receipt_storage_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut receipt_env: Value = serde_json::from_str(&receipt_row).unwrap();
+    receipt_env["payload"]["request_digest"] = json!(new_req_digest);
+    sqlx::query("UPDATE objects SET body = ? WHERE kind = 'artifact' AND id = ?")
+        .bind(serde_json::to_string(&receipt_env).unwrap())
+        .bind(&receipt_storage_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let err_ctl = f1.runner().run(f1.request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err_ctl, Error::Conflict(ref code) if code == "development_projection_mismatch"),
+        "expected development_projection_mismatch on control_digest mismatch: {err_ctl:?}"
+    );
+    assert_eq!(
+        dev1.count(),
+        1,
+        "must not dispatch or reuse on control_digest mismatch"
+    );
+
+    // 2. model_digest mismatch on settled budget call.
+    let ans2 = answer;
+    let dev2 = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("mdl-{count}"),
+            &ans2,
+        )
+    });
+    let f2 = DirectModelFixture::build(
+        dev2.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    f2.runner().run(f2.request.clone()).await.unwrap();
+    assert_eq!(dev2.count(), 1);
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", f2.world.path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE root_budget_calls SET actual_model_digest = ? WHERE billing_scope = ?")
+        .bind(hash(b"different-model-digest"))
+        .bind(&f2.control.billing_scope)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let err_mdl = f2.runner().run(f2.request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err_mdl, Error::Conflict(ref code) if code == "development_projection_mismatch"),
+        "expected development_projection_mismatch on model_digest mismatch: {err_mdl:?}"
+    );
+    assert_eq!(
+        dev2.count(),
+        1,
+        "must not dispatch or reuse on model_digest mismatch"
+    );
+}
+
+#[tokio::test]
+async fn finalized_call_recovery_never_sends_second_time() {
+    let answer = format!("ANSWER: {}", expected_oracle_json(&dev_selector()));
+    let dev = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("rec-{count}"),
+            &answer,
+        )
+    });
+    let fixture = DirectModelFixture::build(
+        dev.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let first = fixture.runner().run(fixture.request.clone()).await.unwrap();
+    assert_eq!(dev.count(), 1);
+    let before = fixture.budget_snapshot().await;
+
+    // Delete only the execution receipt artifact (simulating crash between settlement
+    // and receipt write). Re-running must recover settled output without re-sending.
+    let receipt_storage_id = storage_id(
+        EXECUTION_RECEIPT_KIND,
+        &first.results[0].parent_execution_id,
+    )
+    .unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fixture.world.path.display()))
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM objects WHERE kind = 'artifact' AND id = ?")
+        .bind(&receipt_storage_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let recovered = fixture.runner().run(fixture.request.clone()).await.unwrap();
+    assert_eq!(dev.count(), 1, "must send exactly once across recovery");
+    assert_eq!(fixture.budget_snapshot().await, before);
+    assert_eq!(recovered.results[0].parent_score_micros, 1_000_000);
+}
+
+#[tokio::test]
+async fn development_execution_timeout_clamped_to_120s_and_live_timeout_uncertain_no_retry() {
+    // 1. Verify timeout clamping: 300_000 -> 120_000, 120_000 -> 120_000, 5_000 -> 5_000.
+    for (configured_ms, expected_ms) in [
+        (300_000_u64, 120_000_u64),
+        (120_000, 120_000),
+        (5_000, 5_000),
+    ] {
+        let ServiceRegisterRequest::Register(description) =
+            parse_service_register_request(&json!({
+                "request_key": format!("reg-timeout-{configured_ms}"),
+                "service_id": format!("svc-timeout-{configured_ms}"),
+                "protocol": "chat_completions_nonstream_v1",
+                "endpoint": "http://127.0.0.1:9/v1/chat/completions",
+                "model": "timeout-model",
+                "credential_kind": "local_loopback",
+                "credential_environment_key": null,
+                "credential_principal": "fixture-account",
+                "max_output_tokens": 64,
+                "timeout_ms": configured_ms,
+                "price": {
+                    "currency": "USD",
+                    "input_micros_per_mtok": 1_500_000,
+                    "output_micros_per_mtok": 2_000_000,
+                },
+                "sampling_support": ["temperature_zero_v1"],
+                "declared_default_effort": null,
+            }))
+            .unwrap()
+        else {
+            panic!("registration expected")
+        };
+        let record = registration_record("n", &description, &transport_code_digest()).unwrap();
+        let transport = RoutedServiceTransport::new(
+            "n",
+            &ServiceRegistration {
+                registration_json: record.registration_json,
+                registration_digest: record.registration_digest,
+                model_digest: record.model_digest,
+                retired: false,
+            },
+            SamplingProfile::TemperatureZeroV1,
+            "price-v1",
+        )
+        .unwrap();
+        assert_eq!(
+            transport.development_execution_timeout_ms(),
+            expected_ms,
+            "configured timeout {configured_ms} ms"
+        );
+    }
+
+    // 2. Live 1s timeout against a hanging loopback server -> uncertain & closed, 0 receipts,
+    // 0 grader receipts, 1 attempt (no retry).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits_srv = hits.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            *hits_srv.lock().unwrap() += 1;
+            held.push(stream);
+        }
+    });
+    let fixture = DirectModelFixture::build(
+        endpoint,
+        DirectModelConfig {
+            timeout_ms: 1_000,
+            ..Default::default()
+        },
+    )
+    .await;
+    let err = fixture
+        .runner()
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref code) if code == "development_execution_transport_failed"),
+        "expected transport failure on timeout: {err:?}"
+    );
+    assert_eq!(
+        *hits.lock().unwrap(),
+        1,
+        "timed out call must never be retried"
+    );
+
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fixture.world.path.display()))
+        .await
+        .unwrap();
+    let uncertain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM root_budget_calls \
+         WHERE billing_scope = ? AND state = 'uncertain' AND execution_closed = 1",
+    )
+    .bind(&fixture.control.billing_scope)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM objects WHERE kind = 'artifact' \
+         AND json_extract(body, '$.record_kind') IN \
+             ('development_execution_receipt_v1', 'development_grader_receipt_v1')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(uncertain, 1);
+    assert_eq!(receipts, 0);
+}
+
+#[tokio::test]
+async fn content_filter_finish_reason_refused_uncertain_no_receipt_never_scored_zero() {
+    let answer = format!("ANSWER: {}", expected_oracle_json(&dev_selector()));
+    let dev = DevEvalLoopback::spawn(move |req, count| {
+        let model = req["model"].as_str().unwrap();
+        (
+            200,
+            json!({
+                "id": format!("filtered-{count}"),
+                "model": model,
+                "choices": [{"message": {"content": &answer}, "finish_reason": "content_filter"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            })
+            .to_string(),
+        )
+    });
+    let fixture =
+        DirectModelFixture::build(dev.endpoint.clone(), DirectModelConfig::default()).await;
+    let err = fixture
+        .runner()
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref code) if code == "development_execution_transport_failed"),
+        "expected content_filter to fail transport: {err:?}"
+    );
+    assert_eq!(dev.count(), 1, "content_filter must never be retried");
+
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fixture.world.path.display()))
+        .await
+        .unwrap();
+    let uncertain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM root_budget_calls \
+         WHERE billing_scope = ? AND state = 'uncertain' AND execution_closed = 1",
+    )
+    .bind(&fixture.control.billing_scope)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM objects WHERE kind = 'artifact' \
+         AND json_extract(body, '$.record_kind') IN \
+             ('development_execution_receipt_v1', 'development_grader_receipt_v1')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(uncertain, 1);
+    assert_eq!(receipts, 0);
+}
+
+#[tokio::test]
+async fn adopt_side_refuses_when_service_retired_or_unregistered() {
+    let answer = format!("ANSWER: {}", expected_oracle_json(&dev_selector()));
+    // 1. Service retired after receipt issued -> adopt_side refuses, never reuses old score.
+    let ans1 = answer.clone();
+    let dev1 = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("adopt-ret-{count}"),
+            &ans1,
+        )
+    });
+    let f1 = DirectModelFixture::build(
+        dev1.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let ok = f1.runner().run(f1.request.clone()).await.unwrap();
+    assert_eq!(ok.results[0].parent_score_micros, 1_000_000);
+    assert_eq!(dev1.count(), 1);
+    let before1 = f1.budget_snapshot().await;
+
+    let mut s = f1.world.store.session().await.unwrap();
+    s.retire_service_registration(
+        &f1.world.admin,
+        "svc-development-execution",
+        "retire-before-reuse",
+        &hash(b"retire-before-reuse"),
+        2,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+
+    let err1 = f1.runner().run(f1.request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err1, Error::Conflict(ref code) if code == "routing_service_retired"),
+        "expected routing_service_retired on adopt_side: {err1:?}"
+    );
+    assert_eq!(dev1.count(), 1);
+    assert_eq!(f1.budget_snapshot().await, before1);
+
+    // 2. Service unregistered before reuse -> configuration_mismatch, no dispatch, no reuse.
+    let ans2 = answer;
+    let dev2 = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("adopt-unreg-{count}"),
+            &ans2,
+        )
+    });
+    let f2 = DirectModelFixture::build(
+        dev2.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    f2.runner().run(f2.request.clone()).await.unwrap();
+    assert_eq!(dev2.count(), 1);
+    let before2 = f2.budget_snapshot().await;
+
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", f2.world.path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM model_service_registrations WHERE namespace = 'n' AND service_id = 'svc-development-execution'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let err2 = f2.runner().run(f2.request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err2, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when service unregistered before reuse: {err2:?}"
+    );
+    assert_eq!(dev2.count(), 1);
+    assert_eq!(f2.budget_snapshot().await, before2);
+}
+
+#[tokio::test]
+async fn adopt_side_refuses_when_active_routing_binding_or_model_changed() {
+    let answer = format!("ANSWER: {}", expected_oracle_json(&dev_selector()));
+    let dev = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("adopt-bind-{count}"),
+            &answer,
+        )
+    });
+    let fixture = DirectModelFixture::build(
+        dev.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            bind_routing: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let first = fixture.runner().run(fixture.request.clone()).await.unwrap();
+    assert_eq!(first.results[0].parent_score_micros, 1_000_000);
+    assert_eq!(dev.count(), 1);
+    let before = fixture.budget_snapshot().await;
+
+    // 1. Active DB routing binding changes development_execution to none -> adopt_side refuses.
+    let mut policy_none = serde_json::to_value(&fixture.table.policy).unwrap();
+    policy_none["stages"]["development_execution"] = json!({"mode": "none"});
+    let bind_none = parse_routing_bind_request(&json!({
+        "request_key": "direct-bind-none",
+        "expected_current_binding_seq": 1,
+        "policy": policy_none,
+    }))
+    .unwrap();
+    let mut s = fixture.world.store.session().await.unwrap();
+    s.bind_routing_policy(
+        &fixture.world.admin,
+        &bind_none,
+        &transport_code_digest(),
+        2,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+
+    let err_bind = fixture
+        .runner()
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_bind, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when active binding changed: {err_bind:?}"
+    );
+    assert_eq!(dev.count(), 1);
+    assert_eq!(fixture.budget_snapshot().await, before);
+
+    // 2. Active DB routing binding switches to a different active service/model, and
+    // runner uses that new transport -> old receipt's service/model differs -> adopt_side refuses.
+    let dev_alt = DevEvalLoopback::spawn(|_, _| panic!("must not dispatch on refused reuse"));
+    let ServiceRegisterRequest::Register(alt_desc) = parse_service_register_request(&json!({
+        "request_key": "register-svc-dev-alt",
+        "service_id": "svc-dev-alt",
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": dev_alt.endpoint,
+        "model": "alt-development-model",
+        "credential_kind": "local_loopback",
+        "credential_environment_key": null,
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 128,
+        "timeout_ms": 5_000,
+        "price": {
+            "currency": "USD",
+            "input_micros_per_mtok": 1_500_000,
+            "output_micros_per_mtok": 2_000_000,
+        },
+        "sampling_support": ["temperature_zero_v1"],
+        "declared_default_effort": null,
+    }))
+    .unwrap() else {
+        panic!("registration expected")
+    };
+    let alt_rec = registration_record("n", &alt_desc, &transport_code_digest()).unwrap();
+    let alt_reg = ServiceRegistration {
+        registration_json: alt_rec.registration_json.clone(),
+        registration_digest: alt_rec.registration_digest.clone(),
+        model_digest: alt_rec.model_digest.clone(),
+        retired: false,
+    };
+    let mut policy_alt = serde_json::to_value(&fixture.table.policy).unwrap();
+    policy_alt["stages"]["development_execution"] =
+        json!({"mode": "service", "service_id": "svc-dev-alt"});
+    let bind_alt = parse_routing_bind_request(&json!({
+        "request_key": "direct-bind-alt",
+        "expected_current_binding_seq": 2,
+        "policy": policy_alt,
+    }))
+    .unwrap();
+    let mut s = fixture.world.store.session().await.unwrap();
+    s.insert_service_registration(
+        &fixture.world.admin,
+        "svc-dev-alt",
+        &alt_rec.registration_json,
+        &alt_rec.registration_digest,
+        "register-svc-dev-alt",
+        &hash(b"register-svc-dev-alt"),
+        3,
+    )
+    .await
+    .unwrap();
+    let alt_resp = s
+        .bind_routing_policy(&fixture.world.admin, &bind_alt, &transport_code_digest(), 3)
+        .await
+        .unwrap();
+    s.commit().await.unwrap();
+    // Align root budget pricing_version with the new binding so only the receipt's stored
+    // service/model mismatch rejects reuse.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fixture.world.path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE root_budgets SET pricing_version = ? WHERE billing_scope = ?")
+        .bind(&alt_resp.pricing_version)
+        .bind(&fixture.control.billing_scope)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let alt_transport = Arc::new(
+        RoutedServiceTransport::new(
+            "n",
+            &alt_reg,
+            SamplingProfile::TemperatureZeroV1,
+            &alt_resp.pricing_version,
+        )
+        .unwrap(),
+    );
+    let err_model = fixture
+        .runner_with_transport(alt_transport)
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_model, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when model/service differs from receipt: {err_model:?}"
+    );
+    assert_eq!(dev.count(), 1);
+    assert_eq!(dev_alt.count(), 0);
+    assert_eq!(fixture.budget_snapshot().await, before);
+
+    // 3. Same service_id and same pricing_version (no routing binding), but a transport serving
+    // a different model_digest -> only the stored receipt model/service comparison rejects reuse.
+    let ans3 = format!("ANSWER: {}", expected_oracle_json(&dev_selector()));
+    let dev3 = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("adopt-mdl-{count}"),
+            &ans3,
+        )
+    });
+    let f3 = DirectModelFixture::build(
+        dev3.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            bind_routing: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    f3.runner().run(f3.request.clone()).await.unwrap();
+    assert_eq!(dev3.count(), 1);
+    let before3 = f3.budget_snapshot().await;
+    let ServiceRegisterRequest::Register(other_model_desc) =
+        parse_service_register_request(&json!({
+            "request_key": "register-same-id-other-model",
+            "service_id": "svc-development-execution",
+            "protocol": "chat_completions_nonstream_v1",
+            "endpoint": dev3.endpoint,
+            "model": "different-model-same-service-id",
+            "credential_kind": "local_loopback",
+            "credential_environment_key": null,
+            "credential_principal": "fixture-account",
+            "max_output_tokens": 128,
+            "timeout_ms": 5_000,
+            "price": {
+                "currency": "USD",
+                "input_micros_per_mtok": 1_500_000,
+                "output_micros_per_mtok": 2_000_000,
+            },
+            "sampling_support": ["temperature_zero_v1"],
+            "declared_default_effort": null,
+        }))
+        .unwrap()
+    else {
+        panic!("registration expected")
+    };
+    let other_model_rec =
+        registration_record("n", &other_model_desc, &transport_code_digest()).unwrap();
+    let other_model_transport = Arc::new(
+        RoutedServiceTransport::new(
+            "n",
+            &ServiceRegistration {
+                registration_json: other_model_rec.registration_json,
+                registration_digest: other_model_rec.registration_digest,
+                model_digest: other_model_rec.model_digest,
+                retired: false,
+            },
+            SamplingProfile::TemperatureZeroV1,
+            &f3.table.price_version(),
+        )
+        .unwrap(),
+    );
+    let err_same_price_other_model = f3
+        .runner_with_transport(other_model_transport)
+        .run(f3.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_same_price_other_model, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when model_digest differs under same pricing: {err_same_price_other_model:?}"
+    );
+    assert_eq!(dev3.count(), 1);
+    assert_eq!(f3.budget_snapshot().await, before3);
+}
+
+#[tokio::test]
+async fn adopt_side_refuses_when_pricing_changed() {
+    let answer = format!("ANSWER: {}", expected_oracle_json(&dev_selector()));
+    let dev = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("adopt-price-{count}"),
+            &answer,
+        )
+    });
+    let fixture = DirectModelFixture::build(
+        dev.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    fixture.runner().run(fixture.request.clone()).await.unwrap();
+    assert_eq!(dev.count(), 1);
+    let before = fixture.budget_snapshot().await;
+
+    // 1. Live root budget pricing_version changed -> adopt_side refuses.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fixture.world.path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE root_budgets SET pricing_version = 'price-v2' WHERE billing_scope = ?")
+        .bind(&fixture.control.billing_scope)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let err_live = fixture
+        .runner()
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_live, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when root pricing_version changed: {err_live:?}"
+    );
+    assert_eq!(dev.count(), 1);
+    assert_eq!(fixture.budget_snapshot().await, before);
+
+    // 2. Even with a transport rebuilt for 'price-v2' matching live root, the stored
+    // receipt's settled cost_state pricing_version still mismatches -> adopt_side refuses.
+    let dev_reg = fixture
+        .table
+        .registrations
+        .get("svc-development-execution")
+        .unwrap();
+    let v2_transport = Arc::new(
+        RoutedServiceTransport::new("n", dev_reg, SamplingProfile::TemperatureZeroV1, "price-v2")
+            .unwrap(),
+    );
+    let err_receipt = fixture
+        .runner_with_transport(v2_transport)
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_receipt, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when receipt pricing_version differs: {err_receipt:?}"
+    );
+    assert_eq!(dev.count(), 1);
+    assert_eq!(fixture.budget_snapshot().await, before);
+}
+
+#[tokio::test]
+async fn adopt_side_refuses_when_limits_violated() {
+    let answer = format!("ANSWER: {}", expected_oracle_json(&dev_selector()));
+    // 1. per_call_cap_micros amended below wire worst-case -> adopt_side refuses.
+    let ans1 = answer.clone();
+    let dev1 = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("adopt-cap-{count}"),
+            &ans1,
+        )
+    });
+    let f1 = DirectModelFixture::build(
+        dev1.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    f1.runner().run(f1.request.clone()).await.unwrap();
+    assert_eq!(dev1.count(), 1);
+    let before1 = f1.budget_snapshot().await;
+
+    let shrink_cap = parse_root_budget_amend(&json!({
+        "request_key": "shrink-cap-adopt",
+        "billing_scope": &f1.control.billing_scope,
+        "reason": "tighten-cap",
+        "new_per_call_cap_micros": 500,
+    }))
+    .unwrap();
+    let mut s = f1.world.store.session().await.unwrap();
+    s.amend_root_budget(&f1.world.admin, &shrink_cap, 2)
+        .await
+        .unwrap();
+    s.commit().await.unwrap();
+
+    let err1 = f1.runner().run(f1.request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err1, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when per_call_cap shrunk below worst-case: {err1:?}"
+    );
+    assert_eq!(dev1.count(), 1);
+    assert_eq!(f1.budget_snapshot().await, before1);
+
+    // 2. total_limit_micros amended so remaining balance < live per_call_cap -> adopt_side refuses.
+    let ans2 = answer.clone();
+    let dev2 = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("adopt-tot-{count}"),
+            &ans2,
+        )
+    });
+    let f2 = DirectModelFixture::build(
+        dev2.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    f2.runner().run(f2.request.clone()).await.unwrap();
+    assert_eq!(dev2.count(), 1);
+    let before2 = f2.budget_snapshot().await;
+
+    let shrink_total = parse_root_budget_amend(&json!({
+        "request_key": "shrink-total-adopt",
+        "billing_scope": &f2.control.billing_scope,
+        "reason": "tighten-total",
+        "new_total_limit_micros": ROUTED_CAP,
+    }))
+    .unwrap();
+    let mut s = f2.world.store.session().await.unwrap();
+    s.amend_root_budget(&f2.world.admin, &shrink_total, 2)
+        .await
+        .unwrap();
+    s.commit().await.unwrap();
+
+    let err2 = f2.runner().run(f2.request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err2, Error::Budget),
+        "expected Error::Budget when remaining balance below live cap on adopt_side: {err2:?}"
+    );
+    assert_eq!(dev2.count(), 1);
+    assert_eq!(f2.budget_snapshot().await, before2);
+
+    // 3. Root budget stopped -> adopt_side refuses with Error::Cancelled.
+    let dev3 = DevEvalLoopback::spawn(move |req, count| {
+        chat_ok(
+            req["model"].as_str().unwrap(),
+            &format!("adopt-stop-{count}"),
+            &answer,
+        )
+    });
+    let f3 = DirectModelFixture::build(
+        dev3.endpoint.clone(),
+        DirectModelConfig {
+            same_bundle: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    f3.runner().run(f3.request.clone()).await.unwrap();
+    assert_eq!(dev3.count(), 1);
+    let before3 = f3.budget_snapshot().await;
+
+    let mut s = f3.world.store.session().await.unwrap();
+    s.stop_root_budget(&f3.world.admin, &f3.control.billing_scope, "stopped", 2)
+        .await
+        .unwrap();
+    s.commit().await.unwrap();
+
+    let err3 = f3.runner().run(f3.request.clone()).await.unwrap_err();
+    assert!(
+        matches!(err3, Error::Cancelled),
+        "expected Error::Cancelled when root stopped on adopt_side: {err3:?}"
+    );
+    assert_eq!(dev3.count(), 1);
+    assert_eq!(f3.budget_snapshot().await, before3);
+}
+
+#[tokio::test]
+async fn upfront_balance_check_refuses_before_first_dispatch_when_below_two_times_tasks_times_reserve()
+ {
+    let selectors = vec![
+        json!({"template": "F", "layer_count": 2, "key_type": "B", "placement": "E", "seed": 1}),
+        json!({"template": "F", "layer_count": 2, "key_type": "H", "placement": "E", "seed": 1}),
+    ];
+    // 2 tasks * 2 sides * 100_000 = 400_000 required. With 399_999, zero calls must fire.
+    let dev_short = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch when balance short"));
+    let f_short = DirectModelFixture::build(
+        dev_short.endpoint.clone(),
+        DirectModelConfig {
+            selectors: selectors.clone(),
+            per_call_cap_micros: ROUTED_CAP,
+            total_limit_micros: 4 * ROUTED_CAP - 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let err = f_short
+        .runner()
+        .run(f_short.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Budget),
+        "expected Error::Budget: {err:?}"
+    );
+    assert_eq!(dev_short.count(), 0);
+    assert_eq!(f_short.budget_snapshot().await, (0, 0, 0));
+
+    // Exact minimum balance (4 * ROUTED_CAP) succeeds and dispatches all 4 calls.
+    let dev_exact = DevEvalLoopback::spawn(|req, count| {
+        let model = req["model"].as_str().unwrap();
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        let user = req["messages"][2]["content"].as_str().unwrap();
+        let reply = solve_purely_from_request_prompt(system, user);
+        chat_ok(model, &format!("exact-{count}"), &reply)
+    });
+    let f_exact = DirectModelFixture::build(
+        dev_exact.endpoint.clone(),
+        DirectModelConfig {
+            selectors,
+            per_call_cap_micros: ROUTED_CAP,
+            total_limit_micros: 4 * ROUTED_CAP,
+            ..Default::default()
+        },
+    )
+    .await;
+    let report = f_exact.runner().run(f_exact.request.clone()).await.unwrap();
+    assert_eq!(dev_exact.count(), 4);
+    assert_eq!(report.results.len(), 2);
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|r| r.candidate_score_micros == 1_000_000)
+    );
 }
