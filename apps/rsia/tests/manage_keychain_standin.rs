@@ -15,7 +15,8 @@ mod unix_standin_tests {
     use super::manage_cli::{
         EXIT_CREDENTIAL_ACCESS_DENIED, EXIT_OK, EnvTokenBackend, HttpRequest, HttpResponse,
         KeychainBackend, KeychainOutcome, KeychainWithEnvProvider, ManageArgs, ManageTransport,
-        SecretToken, read_linux_keychain_entry, read_macos_keychain_entry, run_with_deps,
+        OsKeychainBackend, SecretToken, read_linux_keychain_entry, read_macos_keychain_entry,
+        run_with_deps,
     };
     use std::{
         ffi::OsString,
@@ -62,17 +63,23 @@ mod unix_standin_tests {
 
     struct CountingTransport {
         count: Mutex<usize>,
+        tokens: Mutex<Vec<String>>,
     }
 
     impl CountingTransport {
         fn new() -> Self {
             Self {
                 count: Mutex::new(0),
+                tokens: Mutex::new(Vec::new()),
             }
         }
 
         fn count(&self) -> usize {
             *self.count.lock().unwrap()
+        }
+
+        fn tokens(&self) -> Vec<String> {
+            self.tokens.lock().unwrap().clone()
         }
     }
 
@@ -80,9 +87,10 @@ mod unix_standin_tests {
         async fn send(
             &self,
             _request: HttpRequest,
-            _token: &SecretToken,
+            token: &SecretToken,
         ) -> Result<HttpResponse, String> {
             *self.count.lock().unwrap() += 1;
+            self.tokens.lock().unwrap().push(token.as_str().to_owned());
             Ok(HttpResponse {
                 status: 200,
                 body: r#"{"acked":true}"#.to_owned(),
@@ -517,17 +525,17 @@ mod unix_standin_tests {
     fn linux_lookup_and_search_share_single_timeout_budget() {
         let dir = unique_temp_dir("shared-deadline");
         let trace_file = dir.join("calls.log");
-        // `lookup` takes ~700ms (< 1200ms budget) and exits 1 with empty output so
-        // `read_linux_keychain_entry` must invoke `search`. `search` takes ~800ms
-        // (< 1200ms individually, but 700ms + 800ms = 1500ms > 1200ms shared budget).
-        // With a shared deadline across lookup and search, `search` MUST run and time
-        // out (AccessDenied); if `search` got a fresh timeout budget, it would finish
+        // `lookup` takes ~1000ms (< 2200ms budget, leaving >1s spawn headroom under load)
+        // and exits 1 with empty output so `read_linux_keychain_entry` must invoke `search`.
+        // `search` takes ~1600ms (< 2200ms individually, but 1000ms + 1600ms = 2600ms > 2200ms
+        // shared budget). With a shared deadline across lookup and search, `search` MUST run
+        // and time out (AccessDenied); if `search` got a fresh timeout budget, it would finish
         // with exit 0 and return NotFound.
         let shared_script = write_executable_script(
             &dir,
             "shared-budget.sh",
             &format!(
-                "#!/bin/sh\necho \"$1\" >> '{}'\nif [ -x /bin/sleep ]; then SLEEP=/bin/sleep; else SLEEP=/usr/bin/sleep; fi\nif [ \"$1\" = \"lookup\" ]; then\n  \"$SLEEP\" 0.7\n  exit 1\nfi\nexec \"$SLEEP\" 0.8\n",
+                "#!/bin/sh\necho \"$1\" >> '{}'\nif [ -x /bin/sleep ]; then SLEEP=/bin/sleep; else SLEEP=/usr/bin/sleep; fi\nif [ \"$1\" = \"lookup\" ]; then\n  \"$SLEEP\" 1.0\n  exit 1\nfi\nexec \"$SLEEP\" 1.6\n",
                 trace_file.display()
             ),
         );
@@ -536,7 +544,7 @@ mod unix_standin_tests {
             &shared_script,
             "rsia-admin:ns_a",
             true,
-            Duration::from_millis(1200),
+            Duration::from_millis(2200),
             None,
         );
         let elapsed = started.elapsed();
@@ -553,7 +561,7 @@ mod unix_standin_tests {
             "search must share the lookup deadline and time out instead of returning NotFound"
         );
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(5),
             "shared-deadline timeout took too long: {elapsed:?}"
         );
 
@@ -626,5 +634,225 @@ mod unix_standin_tests {
         assert!(!String::from_utf8_lossy(&stderr).contains("AAAAAAAAAAAA"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn os_keychain_backend_production_impl_reads_token_via_standin_helper_without_real_keychain()
+     {
+        const CHILD: &str = "RSIA_STANDIN_OS_BACKEND_CHILD";
+        const STANDIN_PATH_ENV: &str = "RSIA_STANDIN_OS_BACKEND_SCRIPT";
+        const ARGV_LOG_ENV: &str = "RSIA_STANDIN_OS_BACKEND_ARGV";
+        const DONE: &str = "OS-BACKEND-STANDIN-OK";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let dir = unique_temp_dir("os-backend-wiring");
+            let argv_log = dir.join("argv.log");
+            let script = write_executable_script(
+                &dir,
+                "os-keychain-standin.sh",
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{KEYCHAIN_TOKEN}'\n",
+                    argv_log.display()
+                ),
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "unix_standin_tests::os_keychain_backend_production_impl_reads_token_via_standin_helper_without_real_keychain",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(STANDIN_PATH_ENV, &script)
+                .env(ARGV_LOG_ENV, &argv_log)
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "unix:path=/nonexistent-rsia-standin-bus",
+                )
+                .env_remove("XDG_RUNTIME_DIR")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                output.status.success() && stdout.contains(DONE),
+                "child failed: status={:?} stdout={stdout} stderr={stderr}",
+                output.status.code()
+            );
+            return;
+        }
+
+        let standin = PathBuf::from(std::env::var_os(STANDIN_PATH_ENV).unwrap());
+        let argv_log = PathBuf::from(std::env::var_os(ARGV_LOG_ENV).unwrap());
+        let backend =
+            OsKeychainBackend::with_programs(standin.clone(), standin, Duration::from_secs(5));
+        let provider = KeychainWithEnvProvider::new(backend, StubEnv::some(ENV_TOKEN));
+        let transport = CountingTransport::new();
+        let args = ManageArgs {
+            operation: "findings.ack".to_owned(),
+            url: "http://127.0.0.1:7788".to_owned(),
+            request_file: Some(PathBuf::from("-")),
+            expect_digest: Some(ACK_DIGEST.to_owned()),
+            namespace: "ns_prod".to_owned(),
+            job_id: None,
+        };
+        let mut stdin = io::Cursor::new(ACK_BODY);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with_deps(
+            args,
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        let err_text = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, EXIT_OK, "stderr={err_text}");
+        assert_eq!(
+            provider.env.reads(),
+            0,
+            "must use OsKeychainBackend, not env"
+        );
+        assert!(!err_text.contains("credential_source=env"));
+        assert_eq!(transport.count(), 1);
+        assert_eq!(transport.tokens(), vec![KEYCHAIN_TOKEN]);
+
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            logged.trim(),
+            "find-generic-password -s rsia-admin:ns_prod -w"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(logged.trim(), "lookup service rsia-admin:ns_prod");
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn os_keychain_backend_linux_path_passes_xdg_runtime_dir_into_dbus_detection() {
+        const CHILD: &str = "RSIA_STANDIN_LINUX_XDG_CHILD";
+        const SCRIPT_ENV: &str = "RSIA_STANDIN_LINUX_XDG_SCRIPT";
+        const MODE_ENV: &str = "RSIA_STANDIN_LINUX_XDG_MODE";
+        const DONE: &str = "LINUX-XDG-WIRING-OK";
+
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let dir = unique_temp_dir("linux-xdg-wiring");
+            let xdg_with_bus = dir.join("xdg-with-bus");
+            let xdg_no_bus = dir.join("xdg-no-bus");
+            std::fs::create_dir(&xdg_with_bus).unwrap();
+            std::fs::create_dir(&xdg_no_bus).unwrap();
+            std::fs::write(xdg_with_bus.join("bus"), b"").unwrap();
+
+            let marker = dir.join("invoked.log");
+            let script = write_executable_script(
+                &dir,
+                "secret-tool-xdg.sh",
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{KEYCHAIN_TOKEN}'\n",
+                    marker.display()
+                ),
+            );
+
+            // 1. DBUS_SESSION_BUS_ADDRESS unset, XDG_RUNTIME_DIR contains `bus` -> Found.
+            let out_hit = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "unix_standin_tests::os_keychain_backend_linux_path_passes_xdg_runtime_dir_into_dbus_detection",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(SCRIPT_ENV, &script)
+                .env(MODE_ENV, "expect_found")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env("XDG_RUNTIME_DIR", &xdg_with_bus)
+                .output()
+                .unwrap();
+            assert!(
+                out_hit.status.success() && String::from_utf8_lossy(&out_hit.stdout).contains(DONE),
+                "expect_found child failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out_hit.stdout),
+                String::from_utf8_lossy(&out_hit.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap().trim(),
+                "lookup service rsia-admin:ns_xdg"
+            );
+
+            // 2. DBUS_SESSION_BUS_ADDRESS unset, XDG_RUNTIME_DIR lacks `bus` -> BackendUnavailable.
+            let _ = std::fs::remove_file(&marker);
+            let out_no_bus = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "unix_standin_tests::os_keychain_backend_linux_path_passes_xdg_runtime_dir_into_dbus_detection",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(SCRIPT_ENV, &script)
+                .env(MODE_ENV, "expect_unavailable")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env("XDG_RUNTIME_DIR", &xdg_no_bus)
+                .output()
+                .unwrap();
+            assert!(
+                out_no_bus.status.success()
+                    && String::from_utf8_lossy(&out_no_bus.stdout).contains(DONE),
+                "expect_unavailable (no bus) child failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out_no_bus.stdout),
+                String::from_utf8_lossy(&out_no_bus.stderr)
+            );
+            assert!(
+                !marker.exists(),
+                "stand-in helper must not run when XDG_RUNTIME_DIR/bus is absent"
+            );
+
+            // 3. Both DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR unset -> BackendUnavailable.
+            let out_unset = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "unix_standin_tests::os_keychain_backend_linux_path_passes_xdg_runtime_dir_into_dbus_detection",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(SCRIPT_ENV, &script)
+                .env(MODE_ENV, "expect_unavailable")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env_remove("XDG_RUNTIME_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out_unset.status.success()
+                    && String::from_utf8_lossy(&out_unset.stdout).contains(DONE),
+                "expect_unavailable (unset) child failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out_unset.stdout),
+                String::from_utf8_lossy(&out_unset.stderr)
+            );
+            assert!(
+                !marker.exists(),
+                "stand-in helper must not run when both D-Bus and XDG_RUNTIME_DIR are unset"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let standin = PathBuf::from(std::env::var_os(SCRIPT_ENV).unwrap());
+        let mode = std::env::var(MODE_ENV).unwrap();
+        let backend = OsKeychainBackend::with_programs(
+            PathBuf::from("/nonexistent-rsia-macos-helper"),
+            standin,
+            Duration::from_secs(5),
+        );
+        let outcome = backend.read_linux_with_process_env("rsia-admin:ns_xdg");
+        match mode.as_str() {
+            "expect_found" => {
+                assert_eq!(outcome, KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned()))
+            }
+            "expect_unavailable" => assert_eq!(outcome, KeychainOutcome::BackendUnavailable),
+            other => panic!("unexpected mode: {other}"),
+        }
+        println!("{DONE}");
     }
 }

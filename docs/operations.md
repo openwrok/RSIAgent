@@ -304,6 +304,6 @@ WantedBy=timers.target
 
 `rsia manage` loads the admin bearer token from the OS keychain under entry `rsia-admin:<namespace>` first (macOS `/usr/bin/security`, Linux `/usr/bin/secret-tool`), falling back to `RSIA_MANAGEMENT_TOKEN` (logging `credential_source=env` on stderr) only when the entry or backend is unavailable, and exiting with code `6` (`credential_access_denied`) when keychain access is denied (plan2:D-49, plan2:H2-08, plan2:RV-116, plan2:RV-128).
 
-- **Transport safety for OS keychain credentials:** when `--url` uses plaintext `http://` with a non-loopback host, `rsia manage` refuses to read the OS keychain before invoking any keychain helper and exits `2` (`use https:// or a loopback address`). Legacy `RSIA_MANAGEMENT_TOKEN` environment usage is unchanged.
+- **Transport safety for OS keychain credentials:** for non-loopback `http://` URLs, `rsia manage` does not read the OS keychain and only uses the token from `RSIA_MANAGEMENT_TOKEN` (exiting `2` with `use https:// or a loopback address` before invoking any keychain helper when `RSIA_MANAGEMENT_TOKEN` is unset).
 - **Request digest canonicalization:** `--expect-digest` verifies `SHA-256(JCS(body))` per RFC 8785 before reading credentials or opening network connections (exiting `5` on mismatch); integer literals outside the RFC 8785 safe integer range (`-(2^53 - 1)` to `2^53 - 1`) are rejected.
 
