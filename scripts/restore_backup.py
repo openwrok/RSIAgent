@@ -634,6 +634,8 @@ NOT_PROTECTED_SCHEMAS = (
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
     "rsia.formal_principal_set_observation.v2",
+    "rsia.formal_registration_version.v1",
+    "rsia.host_certification.v1",
 )
 
 def database_namespaces(con):
@@ -772,19 +774,23 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
                 raise IsolationError("namespace without a watermark in the backup was revoked later; make a fresh backup")
         # Phase-2 Store::open refuses any namespace with persisted state and no
         # revoke_watermark row; reject before writing any target files even if
-        # the trusted database already backfilled level 0.
+        # the trusted database already backfilled level 0. Distinguish whether
+        # the trusted database already holds watermark rows absent from the
+        # backup (an already-upgraded instance whose older startup gate rejects
+        # extra watermarks) from an un-backfilled pre-upgrade trusted database.
         unwatermarked_state=sorted(backup_state-base.keys())
         if unwatermarked_state:
             names=", ".join(unwatermarked_state)
-            already_backfilled=[
-                ns for ns in unwatermarked_state
-                if trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone() == (0,"0"*64)
-            ]
-            if already_backfilled:
+            extra_trusted_watermarks=sorted(
+                r[0] for r in trusted.execute("SELECT namespace FROM revoke_watermark")
+                if r[0] not in base
+            )
+            if extra_trusted_watermarks:
                 raise IsolationError(
                     f"backup has namespace(s) with state and no revoke watermark ({names}); "
-                    "this older backup cannot be restored because the trusted database already "
-                    "backfilled level-0 watermarks; use the snapshot produced by `rsia upgrade-snapshot` instead"
+                    "an older unwatermarked backup cannot be restored on an already-upgraded "
+                    "instance because the older startup gate rejects extra watermark rows; "
+                    "restore from the snapshot produced by `rsia upgrade-snapshot` or a fresh post-upgrade backup"
                 )
             raise IsolationError(
                 f"backup has namespace(s) with state and no revoke watermark ({names}); "

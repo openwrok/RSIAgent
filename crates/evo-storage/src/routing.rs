@@ -510,6 +510,40 @@ impl Session {
         })
     }
 
+    /// Looks up the exact registration row written by this caller's
+    /// `(service_id, revision, request_key, request_sha256)` and verifies its
+    /// stored digests without checking the current build (plan2:AM-38).
+    pub async fn registration_by_request_key(
+        &mut self,
+        ctx: &Context,
+        service_id: &str,
+        revision: i64,
+        request_key: &str,
+        request_sha256: &str,
+    ) -> Result<Option<ServiceRegistration>> {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM model_service_registrations
+              WHERE namespace=? AND service_id=? AND revision=?
+                AND registered_by=? AND request_key=? AND request_sha256=?)",
+        )
+        .bind(ctx.namespace())
+        .bind(service_id)
+        .bind(revision)
+        .bind(ctx.actor())
+        .bind(request_key)
+        .bind(request_sha256)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        if !found {
+            return Ok(None);
+        }
+        let loaded = load_service(&mut self.tx, ctx.namespace(), service_id)
+            .await?
+            .ok_or(Error::Internal)?;
+        Ok(Some(loaded.record))
+    }
+
     /// Writes revision 1 of a service. The caller has validated the request
     /// and built `registration_json`; an id is never reused, even once retired.
     #[allow(clippy::too_many_arguments)] // one argument per stored column

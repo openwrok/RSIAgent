@@ -198,10 +198,27 @@ async fn build_multi_identity_fixture() -> Fixture {
             &json!({
                 "id": "run-claude-session",
                 "owner": "agent-a",
+                "goal": "g",
+                "snapshot_id": "snapshot",
+                "improver_version": "unavailable",
+                "capabilities": [],
+                "status": "prepared",
+                "source": "trusted_host_snapshot",
+                "created_at": 1,
                 "host_class": "claude-code",
                 "ingress": "mcp_bridge",
                 "session_id": "00000000000000000000000000000000"
             }),
+        )
+        .await
+        .unwrap();
+    session
+        .put_edge(
+            &admin_ctx,
+            "artifact",
+            "run-claude-session",
+            "artifact",
+            "snapshot",
         )
         .await
         .unwrap();
@@ -214,9 +231,26 @@ async fn build_multi_identity_fixture() -> Fixture {
             &json!({
                 "id": "run-claude-nosess",
                 "owner": "agent-a",
+                "goal": "g",
+                "snapshot_id": "snapshot",
+                "improver_version": "unavailable",
+                "capabilities": [],
+                "status": "prepared",
+                "source": "trusted_host_snapshot",
+                "created_at": 1,
                 "host_class": "claude-code",
                 "ingress": "http"
             }),
+        )
+        .await
+        .unwrap();
+    session
+        .put_edge(
+            &admin_ctx,
+            "artifact",
+            "run-claude-nosess",
+            "artifact",
+            "snapshot",
         )
         .await
         .unwrap();
@@ -228,8 +262,25 @@ async fn build_multi_identity_fixture() -> Fixture {
             "agent-a",
             &json!({
                 "id": "run-single-legacy",
-                "owner": "agent-a"
+                "owner": "agent-a",
+                "goal": "g",
+                "snapshot_id": "snapshot",
+                "improver_version": "unavailable",
+                "capabilities": [],
+                "status": "prepared",
+                "source": "trusted_host_snapshot",
+                "created_at": 1
             }),
+        )
+        .await
+        .unwrap();
+    session
+        .put_edge(
+            &admin_ctx,
+            "artifact",
+            "run-single-legacy",
+            "artifact",
+            "snapshot",
         )
         .await
         .unwrap();
@@ -741,36 +792,45 @@ async fn ingest_trace_domain_codes_replay_session_archive_revocation_and_capacit
     //    and payload-mismatch (409 ingest_payload_mismatch) still hold without running extraction.
     let parsed_first = evo_engine::memory_ingest::parse_ingest_request(&first).unwrap();
     let want_scope = session_scope_id(NS, "agent-a", "00000000000000000000000000000000").unwrap();
-    let host_ctx = Context::new(NS, "reference-host-gateway", Role::Host).unwrap();
-    let seeded = {
-        let mut session = f.store.write_session().await.unwrap();
-        let resp = session
-            .ingest_memory_trace(
-                &host_ctx,
-                &evo_storage::memory::ingest::IngestInput {
-                    bank_id: f.bank_id.clone(),
-                    bank_epoch_id: f.bank_epoch_id.clone(),
-                    ingest_id: "ing-sess-1".into(),
-                    run_id: "run-claude-session".into(),
-                    scope_id: want_scope.clone(),
-                    role_tag: "main".into(),
-                    payload_sha256: parsed_first.payload_sha256,
-                    actor_host: "claude-code-host".into(),
-                    actor_host_class: "claude-code".into(),
-                    echo_spans_json: "[]".into(),
-                    echo_spans_truncated: false,
-                    redactions: Default::default(),
-                    gap_reasons: Vec::new(),
-                    candidates: Vec::new(),
-                    code_round: None,
-                },
-            )
+    let seeded_response = serde_json::to_string(&evo_storage::memory::ingest::IngestResponse {
+        status: evo_storage::memory::ingest::IngestStatus::NoCandidates,
+        ingest_id: "ing-sess-1".into(),
+        bank_epoch_id: f.bank_epoch_id.clone(),
+        commit_seq_range: None,
+        records: Vec::new(),
+        thread_id: None,
+        round_seq: None,
+        redactions: Default::default(),
+        echo_spans_truncated: false,
+        gap_reasons: Vec::new(),
+        replayed: false,
+    })
+    .unwrap();
+    {
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
             .await
             .unwrap();
-        session.commit().await.unwrap();
-        resp
-    };
-    assert!(!seeded.replayed);
+        sqlx::query(
+            "INSERT INTO memory_ingests(\
+             bank_id,bank_epoch_id,ingest_id,actor_host,actor_host_class,source_ingress,\
+             run_id,scope_id,role_tag,payload_sha256,candidate_ids_json,echo_spans_json,\
+             echo_spans_truncated,status,first_response_json,recorded_at_ms\
+             ) VALUES(?,?,?,?,?,'mcp_bridge',?,?,?,?,'[]','[]',0,'no_candidates',?,1)",
+        )
+        .bind(&f.bank_id)
+        .bind(&f.bank_epoch_id)
+        .bind("ing-sess-1")
+        .bind("claude-code-host")
+        .bind("claude-code")
+        .bind("run-claude-session")
+        .bind(&want_scope)
+        .bind("main")
+        .bind(&parsed_first.payload_sha256)
+        .bind(&seeded_response)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
 
     let (s, _, b_rep) = send_raw(
         &f.app,

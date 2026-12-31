@@ -50,12 +50,9 @@ POLICY_FIELD_MUTATION = re.compile(
 PUB_POLICY_DECL = re.compile(
     r"\bpub\s+(?:struct\s+AdmitPolicy\b|fn\s+(?:extract|extract_with_policy|admit_[a-z_]+_with_policy)\b)"
 )
-INGEST_WRITE_DEF_FILE = "crates/evo-storage/src/memory/ingest.rs"
-INGEST_WRITE_SINGLE_ENTRY = "crates/evo-engine/src/memory_ingest.rs"
-INGEST_WRITE_CALL = re.compile(r"\bingest_memory_trace\b")
-INGEST_WRITE_GATE = re.compile(
-    r"\bextract_if_enabled\s*\(|\bif\s+!\s*(?:[A-Za-z0-9_:]+::)?EXTRACTION_RULES_FINAL\b"
-)
+TEST_EXTRACTION_PERMIT_FEATURE = "test-extraction-permit"
+EXTRACTION_PERMIT_FILE = "crates/evo-core/src/extraction_permit.rs"
+EXTRACTION_PERMIT_BYPASS = "test_only_bypass_kill_switch"
 
 # The syntax Rust `regex` and Python `re` read alike; anything else is refused.
 _PUNCTUATION = "".join("\\" + c for c in string.punctuation if c not in "<>")
@@ -299,36 +296,101 @@ def _production_rs_files(root: Path) -> list[Path]:
     return rs_files
 
 
-def check_ingest_write_scope(root: Path) -> list[str]:
-    """Ensure `Session::ingest_memory_trace` has at most one gated production caller."""
+def _walk_extraction_permit_toml(
+    rel: str,
+    is_workspace_crate: bool,
+    value: object,
+    path: tuple[str, ...],
+    failures: list[str],
+) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            next_path = path + (str(key),)
+            if isinstance(key, str) and TEST_EXTRACTION_PERMIT_FEATURE in key:
+                allowed_feature_def = (
+                    rel == "crates/evo-core/Cargo.toml"
+                    and next_path == ("features", TEST_EXTRACTION_PERMIT_FEATURE)
+                )
+                if not allowed_feature_def:
+                    failures.append(
+                        f"{rel}: {'.'.join(next_path)} must not reference {TEST_EXTRACTION_PERMIT_FEATURE!r}"
+                    )
+            _walk_extraction_permit_toml(rel, is_workspace_crate, item, next_path, failures)
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _walk_extraction_permit_toml(
+                rel, is_workspace_crate, item, path + (str(idx),), failures
+            )
+    elif isinstance(value, str) and TEST_EXTRACTION_PERMIT_FEATURE in value:
+        allowed_dev_dep = (
+            is_workspace_crate
+            and len(path) == 4
+            and path[0] == "dev-dependencies"
+            and path[2] == "features"
+            and value == TEST_EXTRACTION_PERMIT_FEATURE
+        )
+        if not allowed_dev_dep:
+            failures.append(
+                f"{rel}: {'.'.join(path)} must not enable {TEST_EXTRACTION_PERMIT_FEATURE!r}"
+            )
+
+
+def check_extraction_permit_scope(root: Path) -> list[str]:
+    """Ensure `test-extraction-permit` and `test_only_bypass_kill_switch` stay strictly test-only."""
     failures: list[str] = []
     root_resolved = root.resolve()
-    for rs_file in _production_rs_files(root_resolved):
-        rel = rs_file.relative_to(root_resolved).as_posix()
-        code = _strip_rust_comments(rs_file.read_text(encoding="utf-8"))
-        prod_code = _strip_cfg_test_items(code)
-        matches = list(INGEST_WRITE_CALL.finditer(prod_code))
-        if not matches:
+
+    evo_core_manifest = root_resolved / "crates/evo-core/Cargo.toml"
+    manifests: list[Path] = []
+    for manifest in sorted(root_resolved.rglob("Cargo.toml")):
+        rel_parts = manifest.relative_to(root_resolved).parts
+        if any(p in ("target", ".git") for p in rel_parts):
             continue
-        if rel == INGEST_WRITE_DEF_FILE:
-            if len(matches) > 1:
+        manifests.append(manifest)
+
+    saw_evo_core = False
+    for manifest in manifests:
+        rel = manifest.relative_to(root_resolved).as_posix()
+        rel_parts = manifest.relative_to(root_resolved).parts
+        is_workspace_crate = len(rel_parts) == 3 and rel_parts[0] in ("crates", "apps")
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        if manifest == evo_core_manifest:
+            saw_evo_core = True
+            features = data.get("features")
+            if not isinstance(features, dict) or TEST_EXTRACTION_PERMIT_FEATURE not in features:
                 failures.append(
-                    f"{rel}: expected only the definition of ingest_memory_trace in production code, found {len(matches)} references"
+                    f"{rel}: missing empty [features].{TEST_EXTRACTION_PERMIT_FEATURE}"
                 )
-        elif rel == INGEST_WRITE_SINGLE_ENTRY:
-            if len(matches) > 1:
+            elif features[TEST_EXTRACTION_PERMIT_FEATURE] != []:
                 failures.append(
-                    f"{rel}: expected at most one production call to ingest_memory_trace, found {len(matches)}"
+                    f"{rel}: [features].{TEST_EXTRACTION_PERMIT_FEATURE} must be []"
                 )
-            gate_match = INGEST_WRITE_GATE.search(prod_code)
-            if gate_match is None:
-                failures.append(
-                    f"{rel}: production call to ingest_memory_trace must be gated by extract_if_enabled or EXTRACTION_RULES_FINAL"
-                )
-        else:
-            failures.append(
-                f"{rel}: production code references ingest_memory_trace outside the single gated entry {INGEST_WRITE_SINGLE_ENTRY}"
-            )
+        _walk_extraction_permit_toml(rel, is_workspace_crate, data, (), failures)
+    if not saw_evo_core:
+        failures.append("crates/evo-core/Cargo.toml: missing manifest")
+
+    permit_file = root_resolved / EXTRACTION_PERMIT_FILE
+    if not permit_file.is_file():
+        failures.append(f"{EXTRACTION_PERMIT_FILE}: missing extraction permit module")
+
+    for parent in ("crates", "apps"):
+        base = root_resolved / parent
+        if not base.is_dir():
+            continue
+        for src_dir in sorted(base.glob("*/src")):
+            if not src_dir.is_dir():
+                continue
+            for path in sorted(src_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root_resolved).as_posix()
+                if rel == EXTRACTION_PERMIT_FILE:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                if EXTRACTION_PERMIT_BYPASS in text:
+                    failures.append(
+                        f"{rel}: {EXTRACTION_PERMIT_BYPASS} is allowed under crates/*/src and apps/*/src only in {EXTRACTION_PERMIT_FILE}"
+                    )
     return failures
 
 
@@ -475,7 +537,7 @@ def check(root: Path) -> list[str]:
             if got != case["normalized"]:
                 failures.append(f"{path}: {case['name']}: {got!r}")
     failures.extend(check_admit_policy_scope(root))
-    failures.extend(check_ingest_write_scope(root))
+    failures.extend(check_extraction_permit_scope(root))
     return failures
 
 

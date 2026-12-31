@@ -1232,7 +1232,7 @@ async fn one_service_that_must_not_send_refuses_the_whole_router() {
                 id,
                 "model",
                 "https://provider.invalid/v1/chat/completions",
-                Some("RSIA_TEST_ROUTER_ABSENT_KEY"),
+                Some("TEST_ROUTER_ABSENT_KEY"),
                 &transport_code_digest(),
             );
             all.insert(id.into(), keyed);

@@ -8,10 +8,14 @@ use super::banks::{CountDelta, DiffOp, MemoryBank, admit};
 use super::error::MemoryError;
 use super::ids::{content_sha256, extracted_record_id, lineage_id, session_scope_id, thread_id};
 use super::tokens::memory_tokens_v1;
-use crate::revocation::{MAX_UPSTREAM_CLOSURE_NODES, registered_source_in_tx};
+use crate::revocation::{
+    MAX_UPSTREAM_CLOSURE_NODES, ServiceRunIngress, registered_source_in_tx, service_run_body,
+    valid_service_run_source,
+};
 use crate::{CLOSURE_FROM_ROOTS, Session, Store, internal};
 use evo_core::capacity::{MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MemoryLimit};
 use evo_core::evidence::RevocableSourceKind;
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Result, Role, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +27,8 @@ type MemoryResult<T> = std::result::Result<T, MemoryError>;
 const OPERATION: &str = "memory.ingest_trace";
 const TOKENIZER_VERSION: &str = "memory_tokens_v1";
 const MAX_CANDIDATES: usize = 16;
+const MAX_GAP_REASONS: usize = 64;
+const MAX_LABEL_BYTES: usize = 128;
 const MAX_INHERITED_BYTES: usize = 1_200;
 const MAX_RESPONSE_BYTES: usize = 65_536;
 const MAX_STEP_KEY_CHARS: usize = 128;
@@ -134,6 +140,53 @@ struct Planned<'a> {
     inherited: Option<String>,
 }
 
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+fn valid_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_LABEL_BYTES && value.bytes().all(is_token_byte)
+}
+
+fn valid_ingest_gap_reason(reason: &str) -> bool {
+    if reason.is_empty() || reason.len() > MAX_LABEL_BYTES {
+        return false;
+    }
+    if let Some(rest) = reason.strip_prefix("echo_") {
+        return match rest.split_once(':') {
+            Some((kind, detail)) => {
+                !kind.is_empty()
+                    && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && valid_token(detail)
+            }
+            None => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+        };
+    }
+    if let Some(rest) = reason
+        .strip_prefix("orphan_tool_result:")
+        .or_else(|| reason.strip_prefix("candidates_truncated:"))
+    {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = reason
+        .strip_prefix("output_tripwire:")
+        .or_else(|| reason.strip_prefix("fragment_budget_skipped:"))
+    {
+        return valid_token(rest);
+    }
+    false
+}
+
+fn valid_code_round_gap_reason(reason: &str) -> bool {
+    if reason.is_empty() || reason.len() > MAX_LABEL_BYTES {
+        return false;
+    }
+    match reason.split_once(':') {
+        Some((head, tail)) => valid_token(head) && valid_token(tail),
+        None => valid_token(reason),
+    }
+}
+
 fn check_code_round(round: &CodeRoundInput) -> Result<()> {
     let digest =
         |d: &str| d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -147,7 +200,12 @@ fn check_code_round(round: &CodeRoundInput) -> Result<()> {
         && matches!(side, "pre" | "post" | "none")
         && (side == "none") == round.worktree_state_sha256.is_none()
         && digests.into_iter().flatten().all(|d| digest(d))
-        && !(round.exact_replayable && round.redacted_patch_sha256.is_some());
+        && !(round.exact_replayable && round.redacted_patch_sha256.is_some())
+        && round.gap_reasons.len() <= MAX_GAP_REASONS
+        && round
+            .gap_reasons
+            .iter()
+            .all(|reason| valid_code_round_gap_reason(reason));
     if valid {
         Ok(())
     } else {
@@ -220,8 +278,12 @@ async fn preflight_memory_ingest_in_tx(
     let Some(run_body) = run_body else {
         return Err(Error::NotFound.into());
     };
-    let run: Value = serde_json::from_str(&run_body).map_err(internal)?;
-    if run["host_class"].as_str() != Some(request.actor_host_class.as_str()) {
+    let run_value: Value = serde_json::from_str(&run_body).map_err(internal)?;
+    if !valid_service_run_source(tx, ctx.namespace(), &request.run_id, &run_value).await? {
+        return Err(Error::NotFound.into());
+    }
+    let run = service_run_body(&run_value).ok_or(Error::NotFound)?;
+    if run.host_class.as_deref() != Some(request.actor_host_class.as_str()) {
         return Err(Error::NotFound.into());
     }
     let bank_row = sqlx::query(
@@ -258,7 +320,7 @@ async fn preflight_memory_ingest_in_tx(
         first.replayed = true;
         return Ok(IngestPreflight::Replayed(first));
     }
-    if run_is_archived(&run) {
+    if run_is_archived(&run_value) {
         return Err(MemoryError::refused("run_archived"));
     }
     if bank_state == "archived" {
@@ -268,10 +330,10 @@ async fn preflight_memory_ingest_in_tx(
         return Err(MemoryError::refused("extraction_disabled"));
     }
     let resolved_scope_id = if request.scope_id == "@session" {
-        let Some(owner) = run["owner"].as_str().filter(|s| !s.is_empty()) else {
+        let Some(owner) = run_value["owner"].as_str().filter(|s| !s.is_empty()) else {
             return Err(MemoryError::refused("session_scope_unavailable"));
         };
-        let Some(session_id) = run["session_id"].as_str().filter(|s| !s.is_empty()) else {
+        let Some(session_id) = run_value["session_id"].as_str().filter(|s| !s.is_empty()) else {
             return Err(MemoryError::refused("session_scope_unavailable"));
         };
         session_scope_id(ctx.namespace(), owner, session_id)?
@@ -293,20 +355,23 @@ fn inherited_block(previous_summary: &str) -> String {
 
 impl Session {
     /// Persist extracted memory records in one short write transaction
-    /// (`plan2:D-36`, `plan2:D-37`, `plan2:D-40`, `plan2:A1-08`).
+    /// (`plan2:D-36`, `plan2:D-37`, `plan2:D-38`, `plan2:D-40`, `plan2:A1-08`).
     ///
-    /// This storage method checks only the bank's `extraction_enabled` flag and
-    /// does not see the engine-level master kill-switch
-    /// (`EXTRACTION_RULES_FINAL`). Every production caller must gate on
-    /// `extract_if_enabled` (or the same master kill-switch, returning `409
-    /// extraction_disabled` with zero writes when `false`) inside the single
-    /// engine entry point (`crates/evo-engine/src/memory_ingest.rs`), as
-    /// enforced statically by `scripts/check_memory_extractor.py`.
+    /// Consumes one [`ExtractionPermit`] by value so production callers can
+    /// reach storage writes only when `EXTRACTION_RULES_FINAL` is `true`
+    /// (`plan2:D-39`, `plan2:A1-07`).
+    ///
+    /// Calling contract (`plan2:D-38`): `Store::session` (`begin`),
+    /// `ingest_memory_trace`, and `Session::commit` must run inside the same
+    /// timeout future so a timeout drops the `Session` (rolling back the
+    /// transaction) and never commits after the deadline expires.
     pub async fn ingest_memory_trace(
         &mut self,
+        permit: ExtractionPermit,
         ctx: &Context,
         input: &IngestInput,
     ) -> MemoryResult<IngestResponse> {
+        let _ = permit;
         self.savepoint("SAVEPOINT memory_ingest").await?;
         let outcome = self.ingest_steps(ctx, input).await;
         if outcome.is_err() {
@@ -342,13 +407,31 @@ impl Session {
             );
         }
 
+        if input.gap_reasons.len() > MAX_GAP_REASONS
+            || !input
+                .gap_reasons
+                .iter()
+                .all(|reason| valid_ingest_gap_reason(reason))
+        {
+            return Err(Error::Invalid("invalid gap_reasons".into()).into());
+        }
+        if !input.redactions.keys().all(|key| valid_token(key)) {
+            return Err(Error::Invalid("invalid redactions".into()).into());
+        }
         if let Some(round) = &input.code_round {
             check_code_round(round)?;
         }
 
-        // A run without a host class belongs to no host.
-        let run: Value = self.need(ctx, "artifact", &input.run_id).await?;
-        if run["host_class"].as_str() != Some(input.actor_host_class.as_str()) {
+        // Single-identity mode (runs without host_class) cannot write memory
+        // until the actor_host_class contract is settled; keep returning 404.
+        let run_value: Value = self.need(ctx, "artifact", &input.run_id).await?;
+        if !valid_service_run_source(&mut self.tx, ctx.namespace(), &input.run_id, &run_value)
+            .await?
+        {
+            return Err(Error::NotFound.into());
+        }
+        let run = service_run_body(&run_value).ok_or(Error::NotFound)?;
+        if run.host_class.as_deref() != Some(input.actor_host_class.as_str()) {
             return Err(Error::NotFound.into());
         }
         let bank = self.memory_bank(ctx, &input.bank_id).await?;
@@ -358,7 +441,7 @@ impl Session {
         if let Some(first) = self.first_ingest_response(input).await? {
             return Ok(first);
         }
-        if run_is_archived(&run) {
+        if run_is_archived(&run_value) {
             return Err(MemoryError::refused("run_archived"));
         }
         if bank.archived {
@@ -367,10 +450,7 @@ impl Session {
         if !bank.extraction_enabled {
             return Err(MemoryError::refused("extraction_disabled"));
         }
-        let source_ingress = match &run["ingress"] {
-            Value::Null => None,
-            value => Some(value.as_str().ok_or(Error::Internal)?),
-        };
+        let source_ingress = run.ingress.map(ServiceRunIngress::as_str);
         let run_root = ("artifact", input.run_id.as_str());
         // A closure too large to walk cannot be shown to be free of revocation.
         if !self
@@ -537,14 +617,19 @@ impl Session {
         Ok((rows.len() as u64) < limit)
     }
 
-    async fn require_unrevoked(&mut self, ctx: &Context, root: (&str, &str)) -> MemoryResult<()> {
+    async fn is_revoked(&mut self, ctx: &Context, root: (&str, &str)) -> Result<bool> {
         let roots = [(root.0.to_string(), root.1.to_string())];
-        match self
+        Ok(self
             .revocation_upstream(ctx, &roots, MAX_UPSTREAM_CLOSURE_NODES)
             .await?
-        {
-            Some(_) => Err(MemoryError::refused("source_revoked")),
-            None => Ok(()),
+            .is_some())
+    }
+
+    async fn require_unrevoked(&mut self, ctx: &Context, root: (&str, &str)) -> MemoryResult<()> {
+        if self.is_revoked(ctx, root).await? {
+            Err(MemoryError::refused("source_revoked"))
+        } else {
+            Ok(())
         }
     }
 
@@ -659,8 +744,8 @@ impl Session {
                 if self
                     .closure_below(ctx, &[run_root, old_root], limits.record_upstream_nodes)
                     .await?
+                    && !self.is_revoked(ctx, old_root).await?
                 {
-                    self.require_unrevoked(ctx, old_root).await?;
                     inherited = old.narrative_summary.as_deref().map(inherited_block);
                 } else {
                     gap_reasons.push(format!("lineage_restarted:{lineage}"));

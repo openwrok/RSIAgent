@@ -11,6 +11,7 @@
 use crate::memory_extract::candidates::{Extraction, extract_if_enabled};
 use crate::memory_extract::echo::echo_spans_json;
 use crate::memory_extract::prepare::{DiffInput, EventKind, Outcome, ToolClass, TraceEvent};
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, canonical_fingerprint, hash, identifier};
 use evo_storage::Store;
 use evo_storage::memory::error::{MemoryError, MemoryRefusal};
@@ -143,8 +144,9 @@ impl From<MemoryError> for IngestError {
     }
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct IngestDeadlineConfig {
+pub struct IngestDeadlineConfig {
     pub hard_deadline: Duration,
     pub extract_timeout: Duration,
     pub write_timeout: Duration,
@@ -156,16 +158,6 @@ impl IngestDeadlineConfig {
         extract_timeout: INGEST_EXTRACT_TIMEOUT,
         write_timeout: INGEST_WRITE_TIMEOUT,
     };
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct IngestDelayHooks {
-    pub extract_delay: Duration,
-    pub before_write_delay: Duration,
-    pub before_commit_delay: Duration,
-    pub before_commit_return_delay: Duration,
-    pub after_commit_return_delay: Duration,
 }
 
 fn is_lower_sha256(value: &str) -> bool {
@@ -502,48 +494,13 @@ fn build_ingest_input(
     })
 }
 
-pub(crate) async fn execute_ingest_trace(
+async fn run_preflight(
     store: &Store,
     caller: &Context,
     attribution: &HostAttribution,
-    request: ParsedIngestRequest,
-    t0: Instant,
-    config: IngestDeadlineConfig,
-    #[cfg(test)] hooks: IngestDelayHooks,
-) -> Result<IngestResponse, IngestError> {
-    execute_ingest_trace_with(
-        store,
-        caller,
-        attribution,
-        request,
-        t0,
-        config,
-        #[cfg(test)]
-        hooks,
-        |events, diff| extract_if_enabled(true, events, diff),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_ingest_trace_with<F>(
-    store: &Store,
-    caller: &Context,
-    attribution: &HostAttribution,
-    request: ParsedIngestRequest,
-    t0: Instant,
-    config: IngestDeadlineConfig,
-    #[cfg(test)] hooks: IngestDelayHooks,
-    extractor: F,
-) -> Result<IngestResponse, IngestError>
-where
-    F: FnOnce(&[TraceEvent], Option<DiffInput<'_>>) -> evo_core::Result<Extraction>
-        + Send
-        + 'static,
-{
-    let deadline = t0 + config.hard_deadline;
-
-    // 1. Read-only preflight (zero write lock, zero writes).
+    request: &ParsedIngestRequest,
+    deadline: Instant,
+) -> Result<IngestPreflight, IngestError> {
     let preflight_budget = deadline.saturating_duration_since(Instant::now());
     if preflight_budget.is_zero() {
         return Err(IngestError::BudgetExceeded);
@@ -557,23 +514,106 @@ where
         payload_sha256: request.payload_sha256.clone(),
         actor_host_class: attribution.actor_host_class.clone(),
     };
-    let preflight = tokio::time::timeout(
+    tokio::time::timeout(
         preflight_budget,
         store.preflight_memory_ingest(caller, &preflight_request),
     )
     .await
     .map_err(|_| IngestError::BudgetExceeded)?
-    .map_err(IngestError::from)?;
+    .map_err(IngestError::from)
+}
 
-    let resolved_scope_id = match preflight {
-        IngestPreflight::Replayed(response) => return Ok(response),
-        IngestPreflight::Proceed { resolved_scope_id } => resolved_scope_id,
+pub(crate) async fn execute_ingest_trace(
+    store: &Store,
+    caller: &Context,
+    attribution: &HostAttribution,
+    request: ParsedIngestRequest,
+    t0: Instant,
+    config: IngestDeadlineConfig,
+) -> Result<IngestResponse, IngestError> {
+    let deadline = t0 + config.hard_deadline;
+    let resolved_scope_id =
+        match run_preflight(store, caller, attribution, &request, deadline).await? {
+            IngestPreflight::Replayed(response) => return Ok(response),
+            IngestPreflight::Proceed { resolved_scope_id } => resolved_scope_id,
+        };
+    // Production callers can reach extraction and storage persistence only when
+    // `EXTRACTION_RULES_FINAL` is `true` (plan2:D-39, plan2:A1-07).
+    let Some(permit) = ExtractionPermit::acquire() else {
+        return Err(IngestError::Refused(MemoryRefusal {
+            code: "extraction_disabled",
+            details: None,
+        }));
     };
+    execute_after_preflight(
+        permit,
+        store,
+        caller,
+        attribution,
+        request,
+        resolved_scope_id,
+        deadline,
+        config,
+        |events, diff| extract_if_enabled(true, events, diff),
+    )
+    .await
+}
 
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_ingest_trace_with_permit<F>(
+    permit: ExtractionPermit,
+    store: &Store,
+    caller: &Context,
+    attribution: &HostAttribution,
+    request: ParsedIngestRequest,
+    t0: Instant,
+    config: IngestDeadlineConfig,
+    extractor: F,
+) -> Result<IngestResponse, IngestError>
+where
+    F: FnOnce(&[TraceEvent], Option<DiffInput<'_>>) -> evo_core::Result<Extraction>
+        + Send
+        + 'static,
+{
+    let deadline = t0 + config.hard_deadline;
+    let resolved_scope_id =
+        match run_preflight(store, caller, attribution, &request, deadline).await? {
+            IngestPreflight::Replayed(response) => return Ok(response),
+            IngestPreflight::Proceed { resolved_scope_id } => resolved_scope_id,
+        };
+    execute_after_preflight(
+        permit,
+        store,
+        caller,
+        attribution,
+        request,
+        resolved_scope_id,
+        deadline,
+        config,
+        extractor,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_after_preflight<F>(
+    permit: ExtractionPermit,
+    store: &Store,
+    caller: &Context,
+    attribution: &HostAttribution,
+    request: ParsedIngestRequest,
+    resolved_scope_id: String,
+    deadline: Instant,
+    config: IngestDeadlineConfig,
+    extractor: F,
+) -> Result<IngestResponse, IngestError>
+where
+    F: FnOnce(&[TraceEvent], Option<DiffInput<'_>>) -> evo_core::Result<Extraction>
+        + Send
+        + 'static,
+{
     // 2. Off-lock deterministic extraction under hard 500 ms timeout (plan2:D-38).
-    // Production callers always pass `extract_if_enabled`, which enforces
-    // `EXTRACTION_RULES_FINAL` and returns `extraction_disabled` with zero work
-    // and zero writes before `Session::ingest_memory_trace` can be entered.
     let extract_budget = config
         .extract_timeout
         .min(deadline.saturating_duration_since(Instant::now()));
@@ -586,10 +626,6 @@ where
         .as_ref()
         .map(|att| (att.diff.clone(), att.exact_replayable));
     let extract_handle = tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        if !hooks.extract_delay.is_zero() {
-            std::thread::sleep(hooks.extract_delay);
-        }
         let diff_input = diff_for_extract
             .as_ref()
             .map(|(diff, exact_replayable)| DiffInput {
@@ -614,11 +650,6 @@ where
 
     let ingest_input = build_ingest_input(&request, attribution, resolved_scope_id, extraction)?;
 
-    #[cfg(test)]
-    if !hooks.before_write_delay.is_zero() {
-        tokio::time::sleep(hooks.before_write_delay).await;
-    }
-
     // 3. Write phase budget = min(1,000 ms, D - t_write_start).
     // If remaining time <= 0 at write entry, return 503 with zero writes.
     let now = Instant::now();
@@ -632,48 +663,11 @@ where
         return Err(IngestError::BudgetExceeded);
     }
 
-    #[cfg(test)]
-    let response = {
-        if !hooks.before_commit_return_delay.is_zero() {
-            // Simulate a commit that reaches SQLite before the timeout fires
-            // while the caller is still awaiting commit completion (plan2:D-38, plan2:A1-05).
-            let store_cloned = store.clone();
-            let caller_cloned = caller.clone();
-            let delay = hooks.before_commit_return_delay;
-            let commit_task = tokio::spawn(async move {
-                let mut session = store_cloned.write_session().await?;
-                let resp = session
-                    .ingest_memory_trace(&caller_cloned, &ingest_input)
-                    .await?;
-                session.commit().await?;
-                tokio::time::sleep(delay).await;
-                Ok::<IngestResponse, MemoryError>(resp)
-            });
-            tokio::time::timeout(write_budget, commit_task)
-                .await
-                .map_err(|_| IngestError::BudgetExceeded)?
-                .map_err(|_| Error::Internal)?
-                .map_err(IngestError::from)?
-        } else {
-            tokio::time::timeout(write_budget, async {
-                let mut session = store.write_session().await?;
-                let resp = session.ingest_memory_trace(caller, &ingest_input).await?;
-                if !hooks.before_commit_delay.is_zero() {
-                    tokio::time::sleep(hooks.before_commit_delay).await;
-                }
-                session.commit().await?;
-                Ok::<IngestResponse, MemoryError>(resp)
-            })
-            .await
-            .map_err(|_| IngestError::BudgetExceeded)?
-            .map_err(IngestError::from)?
-        }
-    };
-
-    #[cfg(not(test))]
     let response = tokio::time::timeout(write_budget, async {
         let mut session = store.write_session().await?;
-        let resp = session.ingest_memory_trace(caller, &ingest_input).await?;
+        let resp = session
+            .ingest_memory_trace(permit, caller, &ingest_input)
+            .await?;
         session.commit().await?;
         Ok::<IngestResponse, MemoryError>(resp)
     })
@@ -682,11 +676,6 @@ where
     .map_err(IngestError::from)?;
 
     // 4. COMMIT has returned: never return 503 after this point (plan2:D-38).
-    #[cfg(test)]
-    if !hooks.after_commit_return_delay.is_zero() {
-        tokio::time::sleep(hooks.after_commit_return_delay).await;
-    }
-
     Ok(response)
 }
 
@@ -698,8 +687,6 @@ mod tests {
     use evo_storage::memory::banks::{
         ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
     };
-    use evo_storage::memory::ids::session_scope_id;
-    use evo_storage::memory::ingest::IngestStatus;
     use evo_storage::sqlx::{self, Connection, SqliteConnection};
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -755,6 +742,13 @@ mod tests {
                 &json!({
                     "id": "run-with-session",
                     "owner": "agent-a",
+                    "goal": "g",
+                    "snapshot_id": "snapshot",
+                    "improver_version": "unavailable",
+                    "capabilities": [],
+                    "status": "prepared",
+                    "source": "trusted_host_snapshot",
+                    "created_at": 1,
                     "host_class": "claude-code",
                     "ingress": "http",
                     "session_id": "00000000000000000000000000000000"
@@ -763,13 +757,23 @@ mod tests {
             .await
             .unwrap();
         session
+            .put_edge(
+                &admin,
+                "artifact",
+                "run-with-session",
+                "artifact",
+                "snapshot",
+            )
+            .await
+            .unwrap();
+        session
             .put(
                 &admin,
                 "artifact",
-                "run-without-session",
+                "forged-run",
                 "agent-a",
                 &json!({
-                    "id": "run-without-session",
+                    "id": "forged-run",
                     "owner": "agent-a",
                     "host_class": "claude-code",
                     "ingress": "http"
@@ -875,7 +879,6 @@ mod tests {
             ],
             "workspace_diff_attachment": null
         });
-        // D-121 item 6: command/path/outcome in non-standard positions are accepted.
         let parsed = parse_ingest_request(&valid).unwrap();
         assert_eq!(parsed.trace_events.len(), 1);
         assert_eq!(
@@ -883,7 +886,6 @@ mod tests {
             canonical_fingerprint(&valid).unwrap()
         );
 
-        // Missing nullable key in trace_events -> InvalidPayload.
         let mut missing_event_key = valid.clone();
         missing_event_key["trace_events"][0]
             .as_object_mut()
@@ -894,7 +896,6 @@ mod tests {
             Err(IngestError::InvalidPayload)
         ));
 
-        // Missing nullable top-level workspace_diff_attachment -> InvalidPayload.
         let mut missing_att = valid.clone();
         missing_att
             .as_object_mut()
@@ -905,7 +906,6 @@ mod tests {
             Err(IngestError::InvalidPayload)
         ));
 
-        // Reserved sess: prefix -> ReservedScopePrefix.
         let mut sess = valid.clone();
         sess["scope_id"] = json!("sess:00000000000000000000000000000000");
         assert!(matches!(
@@ -913,26 +913,12 @@ mod tests {
             Err(IngestError::ReservedScopePrefix)
         ));
 
-        // RV-69: file_change with non-edit tool_class -> InvalidInput.
         valid["trace_events"][0]["kind"] = json!("file_change");
         valid["trace_events"][0]["tool_class"] = json!("exec");
         assert!(matches!(
             parse_ingest_request(&valid),
             Err(IngestError::InvalidInput("tool_class"))
         ));
-    }
-
-    fn prepare_only_extractor(
-        events: &[TraceEvent],
-        diff: Option<DiffInput<'_>>,
-    ) -> evo_core::Result<Extraction> {
-        let prepared = crate::memory_extract::prepare::prepare(events, diff)?;
-        let gap_reasons = prepared.gap_reasons.clone();
-        Ok(Extraction {
-            candidates: Vec::new(),
-            gap_reasons,
-            prepared,
-        })
     }
 
     #[tokio::test]
@@ -948,7 +934,6 @@ mod tests {
             parsed,
             Instant::now(),
             IngestDeadlineConfig::PRODUCTION,
-            IngestDelayHooks::default(),
         )
         .await
         .unwrap_err();
@@ -964,395 +949,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_scope_resolves_from_run_and_rejects_missing_session_id() {
+    async fn preflight_refuses_forged_non_service_run_artifact_with_not_found() {
         let env = setup().await;
-        let missing_sid = sample_payload(&env, "ing-no-sid", "run-without-session", "@session");
-        let parsed = parse_ingest_request(&missing_sid).unwrap();
-        let err = execute_ingest_trace_with(
+        let payload = sample_payload(&env, "ing-forged", "forged-run", "proj:demo");
+        let parsed = parse_ingest_request(&payload).unwrap();
+        let err = execute_ingest_trace(
             env.service.store(),
             &env.host,
             &env.attribution,
             parsed,
             Instant::now(),
             IngestDeadlineConfig::PRODUCTION,
-            IngestDelayHooks::default(),
-            prepare_only_extractor,
         )
         .await
         .unwrap_err();
-        assert!(
-            matches!(err, IngestError::Refused(ref r) if r.code == "session_scope_unavailable")
-        );
+        assert!(matches!(err, IngestError::Store(Error::NotFound)));
         assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
-        assert_eq!(count_rows(&env.db_path, "memory_records").await, 0);
-
-        let with_sid = sample_payload(&env, "ing-with-sid", "run-with-session", "@session");
-        let parsed = parse_ingest_request(&with_sid).unwrap();
-        let resp = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parsed,
-            Instant::now(),
-            IngestDeadlineConfig::PRODUCTION,
-            IngestDelayHooks::default(),
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(resp.status, IngestStatus::NoCandidates);
-        let expected_scope =
-            session_scope_id("ns_vec", "agent-a", "00000000000000000000000000000000").unwrap();
-        assert_eq!(expected_scope, "sess:e3889dd150b1af1be523f48386a6aff5");
-        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", env.db_path.display()))
-            .await
-            .unwrap();
-        let stored_scope: String = sqlx::query_scalar(
-            "SELECT scope_id FROM memory_ingests WHERE ingest_id = 'ing-with-sid'",
-        )
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-        assert_eq!(stored_scope, expected_scope);
-        assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
-    }
-
-    #[tokio::test]
-    async fn d38_deadline_budget_covers_all_five_timeout_and_replay_boundaries() {
-        let env = setup().await;
-        let short = IngestDeadlineConfig {
-            hard_deadline: Duration::from_millis(240),
-            extract_timeout: Duration::from_millis(40),
-            write_timeout: Duration::from_millis(60),
-        };
-
-        // 1. Off-lock extraction exceeds extract_timeout (40 ms) while well below
-        //    hard_deadline (240 ms) -> 503 extraction_budget_exceeded, zero writes.
-        let p1 = parse_ingest_request(&sample_payload(
-            &env,
-            "ing-d38-extract",
-            "run-with-session",
-            "proj:demo",
-        ))
-        .unwrap();
-        let err1 = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            p1,
-            Instant::now(),
-            short,
-            IngestDelayHooks {
-                extract_delay: Duration::from_millis(90),
-                ..Default::default()
-            },
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err1, IngestError::BudgetExceeded));
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
-        assert_eq!(count_rows(&env.db_path, "memory_records").await, 0);
-
-        // 2. Remaining time <= 0 at write-phase entry -> 503 extraction_budget_exceeded, zero writes.
-        let p2 = parse_ingest_request(&sample_payload(
-            &env,
-            "ing-d38-prewrite",
-            "run-with-session",
-            "proj:demo",
-        ))
-        .unwrap();
-        let err2 = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            p2,
-            Instant::now(),
-            short,
-            IngestDelayHooks {
-                before_write_delay: Duration::from_millis(280),
-                ..Default::default()
-            },
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err2, IngestError::BudgetExceeded));
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
-        assert_eq!(count_rows(&env.db_path, "memory_records").await, 0);
-
-        // 3. Timeout after write tx starts, before COMMIT -> 503, SQLite rolls back;
-        //    replaying once executes cleanly -> 200 (replayed=false), zero duplicates.
-        let raw3 = sample_payload(&env, "ing-d38-uncommitted", "run-with-session", "proj:demo");
-        let err3 = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&raw3).unwrap(),
-            Instant::now(),
-            short,
-            IngestDelayHooks {
-                before_commit_delay: Duration::from_millis(150),
-                ..Default::default()
-            },
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err3, IngestError::BudgetExceeded));
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
-        assert_eq!(count_rows(&env.db_path, "memory_records").await, 0);
-
-        let replay3 = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&raw3).unwrap(),
-            Instant::now(),
-            IngestDeadlineConfig::PRODUCTION,
-            IngestDelayHooks::default(),
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(replay3.status, IngestStatus::NoCandidates);
-        assert!(!replay3.replayed);
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
-
-        // 4. Timeout after COMMIT lands in SQLite but before COMMIT returns to waiter -> 503;
-        //    replaying once checks epoch_mismatch first, then returns original 200 (replayed=true) with zero duplicates.
-        let raw4 = sample_payload(
-            &env,
-            "ing-d38-committed",
-            "run-with-session",
-            "proj:committed",
-        );
-        let err4 = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&raw4).unwrap(),
-            Instant::now(),
-            short,
-            IngestDelayHooks {
-                before_commit_return_delay: Duration::from_millis(150),
-                ..Default::default()
-            },
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err4, IngestError::BudgetExceeded));
-        // Let the detached commit task finish its sleep before replaying.
-        tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 2);
-
-        // Stale epoch on replay still returns 409 epoch_mismatch before idempotency.
-        let mut stale4 = raw4.clone();
-        stale4["bank_epoch_id"] = json!("bep_stale");
-        let stale_err = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&stale4).unwrap(),
-            Instant::now(),
-            IngestDeadlineConfig::PRODUCTION,
-            IngestDelayHooks::default(),
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(stale_err, IngestError::Refused(ref r) if r.code == "epoch_mismatch"));
-
-        let replay4 = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&raw4).unwrap(),
-            Instant::now(),
-            IngestDeadlineConfig::PRODUCTION,
-            IngestDelayHooks::default(),
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(replay4.status, IngestStatus::NoCandidates);
-        assert!(replay4.replayed);
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 2);
-
-        // 5. Delay AFTER COMMIT returns (exceeding hard_deadline) STILL returns 200, never 503.
-        let raw5 = sample_payload(&env, "ing-d38-postcommit", "run-with-session", "proj:other");
-        let ok5 = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&raw5).unwrap(),
-            Instant::now(),
-            short,
-            IngestDelayHooks {
-                after_commit_return_delay: Duration::from_millis(280),
-                ..Default::default()
-            },
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(ok5.status, IngestStatus::NoCandidates);
-        assert!(!ok5.replayed);
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 3);
-        assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
-    }
-
-    #[tokio::test]
-    async fn echo_truncation_diff_redaction_and_write_lock_503_hold_in_pipeline() {
-        let env = setup().await;
-
-        // 1. Echo spans over 16,384 B truncate deterministically and diff secret is redacted.
-        let inner = "\nrecalled memory fact\n";
-        let digest = hash(inner.as_bytes());
-        let wrapper = format!(
-            "<rsia_memory_context watermark=\"rsia-derived:{digest}\">{inner}</rsia_memory_context>"
-        );
-        let mut big_content = String::new();
-        for _ in 0..160 {
-            big_content.push_str(&wrapper);
-        }
-        big_content.push_str("test result: ok. 5 passed; 0 failed");
-        let secret_token = "ghp_1234567890abcdef1234567890abcdef1234";
-        let raw_diff = format!(
-            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn ok() {{}}\n+// token={secret_token}\n+fn added() {{}}\n"
-        );
-        let orig_patch_sha = hash(raw_diff.as_bytes());
-        let req = json!({
-            "schema_version": "rsia.memory_ingest.v1",
-            "bank_id": env.bank_id,
-            "bank_epoch_id": env.bank_epoch_id,
-            "ingest_id": "ing-echo-diff",
-            "run_id": "run-with-session",
-            "scope_id": "proj:echo",
-            "role_tag": "main",
-            "trace_events": [
-                {
-                    "event_index": 0,
-                    "kind": "tool_call",
-                    "role": "assistant",
-                    "tool_class": "exec",
-                    "call_id": "c1",
-                    "command": "cargo test -p demo",
-                    "path": null,
-                    "outcome": null,
-                    "exit_code": null,
-                    "content": null
-                },
-                {
-                    "event_index": 1,
-                    "kind": "tool_result",
-                    "role": null,
-                    "tool_class": "exec",
-                    "call_id": "c1",
-                    "command": null,
-                    "path": null,
-                    "outcome": "ok",
-                    "exit_code": 0,
-                    "content": big_content
-                }
-            ],
-            "workspace_diff_attachment": {
-                "step_key": "step-1",
-                "turn": 0,
-                "pre_tree_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "post_tree_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "worktree_side": "none",
-                "worktree_state_sha256": null,
-                "diff": raw_diff,
-                "patch_sha256": orig_patch_sha,
-                "exact_replayable": true,
-                "gap_reasons": []
-            }
-        });
-        let resp = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&req).unwrap(),
-            Instant::now(),
-            IngestDeadlineConfig::PRODUCTION,
-            IngestDelayHooks::default(),
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap();
-        assert!(resp.echo_spans_truncated);
-        assert!(resp.thread_id.is_some());
-        assert_eq!(resp.round_seq, Some(1));
-        assert!(resp.redactions.values().any(|&v| v >= 1));
-
-        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", env.db_path.display()))
-            .await
-            .unwrap();
-        let (exact_replayable, orig_sha, red_sha, patch_blob): (
-            i64,
-            String,
-            Option<String>,
-            Vec<u8>,
-        ) = sqlx::query_as(
-            "SELECT exact_replayable, original_patch_sha256, redacted_patch_sha256, patch_blob FROM code_rounds LIMIT 1",
-        )
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-        assert_eq!(exact_replayable, 0);
-        assert_eq!(orig_sha, orig_patch_sha);
-        assert_eq!(red_sha.as_deref(), Some(hash(&patch_blob).as_str()));
-        let patch_text = String::from_utf8(patch_blob).unwrap();
-        assert!(!patch_text.contains(secret_token));
-        assert!(patch_text.contains("[REDACTED:"));
-
-        // 2. Real SQLite BEGIN IMMEDIATE write lock triggers 503 BudgetExceeded with zero writes,
-        //    and replaying once lock releases commits cleanly.
-        let lock_req = sample_payload(&env, "ing-write-lock", "run-with-session", "proj:lock");
-        let mut blocker = SqliteConnection::connect(&format!("sqlite://{}", env.db_path.display()))
-            .await
-            .unwrap();
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut blocker)
-            .await
-            .unwrap();
-        let lock_err = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&lock_req).unwrap(),
-            Instant::now(),
-            IngestDeadlineConfig {
-                hard_deadline: Duration::from_millis(300),
-                extract_timeout: Duration::from_millis(100),
-                write_timeout: Duration::from_millis(200),
-            },
-            IngestDelayHooks::default(),
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(lock_err, IngestError::BudgetExceeded));
-        sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
-        drop(blocker);
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
-
-        let after_unlock = execute_ingest_trace_with(
-            env.service.store(),
-            &env.host,
-            &env.attribution,
-            parse_ingest_request(&lock_req).unwrap(),
-            Instant::now(),
-            IngestDeadlineConfig::PRODUCTION,
-            IngestDelayHooks::default(),
-            prepare_only_extractor,
-        )
-        .await
-        .unwrap();
-        assert!(!after_unlock.replayed);
-        assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 2);
-        assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
     }
 }

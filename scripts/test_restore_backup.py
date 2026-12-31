@@ -2109,12 +2109,13 @@ class NewNamespaceRestoreTests(unittest.TestCase):
             "and make a fresh backup"
         )
 
-    def _unwatermarked_backup_already_backfilled_reason(self, *namespaces):
+    def _upgraded_unwatermarked_backup_reason(self, *namespaces):
         names = ", ".join(namespaces)
         return (
             f"backup has namespace(s) with state and no revoke watermark ({names}); "
-            "this older backup cannot be restored because the trusted database already "
-            "backfilled level-0 watermarks; use the snapshot produced by `rsia upgrade-snapshot` instead"
+            "an older unwatermarked backup cannot be restored on an already-upgraded "
+            "instance because the older startup gate rejects extra watermark rows; "
+            "restore from the snapshot produced by `rsia upgrade-snapshot` or a fresh post-upgrade backup"
         )
 
     def test_a_later_revocation_of_a_namespace_the_manifest_does_not_know_is_refused(self):
@@ -2122,8 +2123,10 @@ class NewNamespaceRestoreTests(unittest.TestCase):
         self.backup = self.scenario.backup("with-ns-old")
         self.add(self.anchor, "ns-old")
         # Even at level 0 in the trusted anchor, the backup copy itself still
-        # lacks a watermark row for ns-old and cannot boot on Phase 2.
-        self.assert_refused(self._unwatermarked_backup_already_backfilled_reason("ns-old"))
+        # lacks a watermark row for ns-old and cannot boot on Phase 2; because
+        # the trusted anchor already carries that extra watermark row, the
+        # older startup gate cannot restore this backup either.
+        self.assert_refused(self._upgraded_unwatermarked_backup_reason("ns-old"))
         con = connect(self.anchor)
         con.execute("UPDATE revoke_watermark SET seq=1,digest=? WHERE namespace='ns-old'", (sha256_text("1"),))
         con.close()
@@ -2225,7 +2228,30 @@ class NewNamespaceRestoreTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(
             stderr.getvalue(),
-            f"ISOLATE {self._unwatermarked_backup_already_backfilled_reason('ns-old')}; not mounting\n",
+            f"ISOLATE {self._upgraded_unwatermarked_backup_reason('ns-old')}; not mounting\n",
+        )
+        self.assertFalse(dest.exists())
+        self.assertEqual(list(dest.parent.glob(f".{dest.name}.restore-*")), [])
+
+    def test_an_unwatermarked_backup_is_refused_as_upgraded_when_anchor_has_another_level_0_namespace(self):
+        self.add(self.scenario.history, "ns-old", mark=None)
+        self.backup = self.scenario.backup("with-ns-old-other-l0")
+        self.add(self.anchor, "ns-old", mark=None)
+        self.add(self.anchor, "ns-new", mark=self.LEVEL_0)
+        dest = self.scenario.base / "refused-anchor-other-l0"
+        delta = self.scenario.delta(self.backup)
+        argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
+                "--revoke-delta", str(delta), "--trusted-revocations-db", str(self.anchor)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            code = restore.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue(),
+            f"ISOLATE {self._upgraded_unwatermarked_backup_reason('ns-old')}; not mounting\n",
         )
         self.assertFalse(dest.exists())
         self.assertEqual(list(dest.parent.glob(f".{dest.name}.restore-*")), [])
@@ -2265,15 +2291,18 @@ class UncomparedStoredSchemasTests(unittest.TestCase):
             {
                 "rsia.registered_formal_host.v3",
                 "rsia.formal_principal_set_observation.v2",
+                "rsia.formal_registration_version.v1",
+                "rsia.host_certification.v1",
             },
         )
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.execute("CREATE TABLE objects(namespace,kind,id,body)")
         for index, schema in enumerate(restore.UNCOMPARED_STORED_SCHEMAS):
+            key = "schema" if schema == "rsia.host_certification.v1" else "schema_version"
             con.execute(
                 "INSERT INTO objects VALUES('n','artifact',?,?)",
-                (f"uncompared-{index}", json.dumps({"id": f"uncompared-{index}", "schema_version": schema})),
+                (f"uncompared-{index}", json.dumps({"id": f"uncompared-{index}", key: schema})),
             )
         self.assertEqual(restore.protected_facts(con, {"n"}), [])
         rust = (ROOT / "crates/evo-storage/src/lifecycle.rs").read_text(encoding="utf-8")
