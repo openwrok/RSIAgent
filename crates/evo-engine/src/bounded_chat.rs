@@ -16,6 +16,7 @@ pub(crate) struct BoundedChatCall<'a> {
     pub expected_model: &'a str,
     pub input_micros_per_million_tokens: u64,
     pub output_micros_per_million_tokens: u64,
+    pub allow_empty_output: bool,
 }
 
 pub(crate) struct BoundedChatResponse {
@@ -106,11 +107,6 @@ pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<Bound
             "provider actual model differs; retain unknown usage".into(),
         ));
     }
-    let output = value["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or(Error::Internal)?
-        .to_string();
-    evo_core::text(&output, "actual provider output", 256 * 1024)?;
     let input = value["usage"]["prompt_tokens"]
         .as_u64()
         .ok_or(Error::Internal)?;
@@ -126,6 +122,34 @@ pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<Bound
         .ok_or(Error::Budget)?
         / 1_000_000;
     let actual_cost_micros = i64::try_from(micros).map_err(|_| Error::Budget)?;
+    let output = if call.allow_empty_output {
+        let message = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(Value::as_object)
+            .ok_or(Error::Internal)?;
+        match message.get("content") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => {
+                if text.len() > 256 * 1024 || text.contains('\0') {
+                    return Err(Error::Invalid(
+                        "actual provider output: expected text <= 262144 bytes".into(),
+                    ));
+                }
+                text.clone()
+            }
+            Some(_) => return Err(Error::Internal),
+        }
+    } else {
+        let output = value["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or(Error::Internal)?
+            .to_string();
+        evo_core::text(&output, "actual provider output", 256 * 1024)?;
+        output
+    };
     Ok(BoundedChatResponse {
         id,
         output,
