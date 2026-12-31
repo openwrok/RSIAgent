@@ -46,6 +46,28 @@ jobs:
           /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap 2>&1 | tee "$RUNNER_TEMP/sandbox.txt"
           grep -q '^Ran 12 tests in ' "$RUNNER_TEMP/sandbox.txt"
           test "$(tail -n 1 "$RUNNER_TEMP/sandbox.txt")" = OK
+      - name: Runner bwrap isolation wrapper verified inside the sandbox
+        run: |
+          /usr/bin/python3 -B -m unittest -v eval.tests.test_bwrap_isolation_linux 2>&1 | tee "$RUNNER_TEMP/sandbox-runner.txt"
+          grep -q '^Ran 8 tests in ' "$RUNNER_TEMP/sandbox-runner.txt"
+          test "$(tail -n 1 "$RUNNER_TEMP/sandbox-runner.txt")" = OK
+          for name in \
+            test_inside_sandbox_filesystem_hides_forbidden_paths_keyring_fds_and_mounts_only_three_writable_dirs \
+            test_inside_sandbox_network_blocks_external_dns_metadata_and_other_loopback_while_allowing_two_ports \
+            test_inside_sandbox_resolves_symlinked_executable_through_unmounted_etc_like_path \
+            test_inside_sandbox_seccomp_blocks_io_uring_and_clone3_enosys_while_threads_work \
+            test_inside_sandbox_seccomp_blocks_x32_and_32bit_kernel_entries \
+            test_inside_sandbox_setsid_double_fork_orphan_dead_immediately_on_exit_and_timeout \
+            test_self_check_cli_outputs_valid_environment_record \
+            test_unconfirmed_cleanup_raises_bwrap_cleanup_error_and_cleans_bridge_sockets; do
+            test "$(grep -c -E "^${name} \(eval\.tests\.test_bwrap_isolation_linux\.LiveBwrapIsolationRunnerTests\.${name}\) \.\.\. ok$" "$RUNNER_TEMP/sandbox-runner.txt")" = 1
+          done
+      - name: Grader bwrap isolation verified inside the sandbox
+        run: |
+          /usr/bin/python3 -B -m unittest -v eval.tests.test_grader_bwrap_linux 2>&1 | tee "$RUNNER_TEMP/sandbox-grader.txt"
+          grep -q '^Ran 1 test in ' "$RUNNER_TEMP/sandbox-grader.txt"
+          test "$(tail -n 1 "$RUNNER_TEMP/sandbox-grader.txt")" = OK
+          test "$(grep -c -E '^test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans \(eval\.tests\.test_grader_bwrap_linux\.LiveGraderBwrapIsolationTests\.test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans\) \.\.\. ok$' "$RUNNER_TEMP/sandbox-grader.txt")" = 1
   zsh-round-trip:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
