@@ -43,7 +43,11 @@ impl Drop for Scratch {
 
 fn command(scratch: &Scratch) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rsia"));
-    command.current_dir(&scratch.0).stdin(Stdio::null());
+    command
+        .current_dir(&scratch.0)
+        .stdin(Stdio::null())
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR");
     for key in TOKEN_KEYS {
         command.env_remove(key);
     }
@@ -196,8 +200,23 @@ async fn environment_credentials_keep_http_roles_and_stay_out_of_argv_and_output
             .status
             .success()
     );
+    let manage_ns = format!(
+        "test-cred-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
     for prefix in [
-        vec!["manage", "job.status"],
+        vec![
+            "manage",
+            "job.status",
+            "--job-id",
+            "missing",
+            "--namespace",
+            &manage_ns,
+        ],
         vec!["review", "--kind", "typed_candidate", "--id", "missing"],
     ] {
         let output = command(&scratch).args(&prefix).output().unwrap();
@@ -338,6 +357,8 @@ async fn environment_credentials_keep_http_roles_and_stay_out_of_argv_and_output
             "job.status",
             "--job-id",
             "missing",
+            "--namespace",
+            &manage_ns,
             "--url",
             &base,
         ])
