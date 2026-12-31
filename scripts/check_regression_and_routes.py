@@ -5,7 +5,10 @@ Honest boundary (plan2:ER-16, plan2:MT-17):
 This scan checks only that RSIA source code contains zero references to host
 configuration paths listed in governance/host-config-paths.txt and zero
 training/weight-tuning substrings listed in governance/vendor-path-denylist.txt.
-It makes no claim about provider-side data retention or processing.
+Host-config path scanning matches literal entries from
+governance/host-config-paths.txt (case-sensitive, including trailing slashes);
+mixed-case variants and slashless path-join constructs are outside the literal
+scan. It makes no claim about provider-side data retention or processing.
 """
 from __future__ import annotations
 
@@ -17,8 +20,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SCANNED_EXTENSIONS = frozenset({".rs", ".py", ".mjs", ".js", ".sh", ".toml"})
-EXCLUDED_TOP_DIRS = frozenset({"target", "eval", ".git", "out"})
+EXCLUDED_TOP_DIRS = frozenset({"target", "eval", ".git"})
 HOST_PATH_EXCEPTION_PATH_RE = re.compile(r"^scripts/test_[A-Za-z0-9_]+\.py$")
+ROUTER_MOUNT_METHODS = (
+    "route_service",
+    "nest",
+    "nest_service",
+    "merge",
+    "fallback",
+    "fallback_service",
+    "method_not_allowed_fallback",
+)
+ROUTER_MOUNT_METHOD_RE = re.compile(
+    r"\.(" + "|".join(ROUTER_MOUNT_METHODS) + r")\s*\("
+)
+# Explicit allowlist of non-HTTP `.route(stage)` lookup calls (1 argument, non-path).
+ALLOWED_NON_HTTP_ROUTE_CALL_FILES = frozenset(
+    {
+        "crates/evo-engine/src/optimization.rs",
+        "crates/evo-engine/src/stage_router.rs",
+        "crates/evo-storage/src/views.rs",
+    }
+)
+# Explicit allowlist of recognized non-HTTP calls matching ROUTER_MOUNT_METHODS.
+ALLOWED_NON_HTTP_ROUTER_MOUNTS: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -205,35 +230,92 @@ def check_mt17_regression_scan(
     return res
 
 
-def _strip_rust_comments_and_tests(source: str) -> str:
-    """Strip Rust line/block comments and drop the trailing #[cfg(test)] module."""
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _skip_rust_literal(source: str, i: int) -> int | None:
+    """If `source[i]` starts a Rust string, raw string, or char literal, return its end index."""
+    n = len(source)
+    ch = source[i]
+    prev_ident = i > 0 and _is_ident_char(source[i - 1])
+
+    # Raw string literals: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+    if not prev_ident and ch in ("r", "b", "c"):
+        j = i
+        if ch in ("b", "c") and j + 1 < n and source[j + 1] == "r":
+            j += 1
+        if source[j] == "r":
+            k = j + 1
+            hashes = 0
+            while k < n and source[k] == "#":
+                hashes += 1
+                k += 1
+            if k < n and source[k] == '"':
+                k += 1
+                end_seq = '"' + ("#" * hashes)
+                end_pos = source.find(end_seq, k)
+                return n if end_pos == -1 else end_pos + len(end_seq)
+
+    # Byte/C/normal string literals: "...", b"...", c"..."
+    if not prev_ident and ch in ("b", "c") and i + 1 < n and source[i + 1] == '"':
+        k = i + 2
+        while k < n:
+            if source[k] == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if source[k] == '"':
+                return k + 1
+            k += 1
+        return n
+    if ch == '"':
+        k = i + 1
+        while k < n:
+            if source[k] == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if source[k] == '"':
+                return k + 1
+            k += 1
+        return n
+
+    # Char/byte-char literals: 'x', '\n', '\'', '\x7f', '\u{...}', b'x'
+    if not prev_ident and ch == "b" and i + 1 < n and source[i + 1] == "'":
+        ch_start = i + 1
+    elif ch == "'":
+        ch_start = i
+    else:
+        return None
+
+    if ch_start + 1 < n and source[ch_start + 1] == "\\":
+        k = ch_start + 2
+        while k < n and source[k] != "\n":
+            if source[k] == "'":
+                return k + 1
+            k += 1
+        return None
+    if ch_start + 2 < n and source[ch_start + 2] == "'" and source[ch_start + 1] != "\n":
+        return ch_start + 3
+    return None
+
+
+def _strip_rust_comments(source: str) -> str:
+    """Strip Rust line and nested block comments while preserving string/raw-string literals."""
     out: list[str] = []
     i = 0
     n = len(source)
-    in_str = False
     while i < n:
-        ch = source[i]
-        if in_str:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(source[i + 1])
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-            i += 1
+        lit_end = _skip_rust_literal(source, i)
+        if lit_end is not None:
+            out.append(source[i:lit_end])
+            i = lit_end
             continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+        if source[i] == "/" and i + 1 < n and source[i + 1] == "/":
             i += 2
             while i < n and source[i] != "\n":
                 i += 1
             continue
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+        if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
             depth = 1
             i += 2
             while i < n and depth > 0:
@@ -244,13 +326,175 @@ def _strip_rust_comments_and_tests(source: str) -> str:
                     depth -= 1
                     i += 2
                 else:
+                    if source[i] == "\n":
+                        out.append("\n")
                     i += 1
+            out.append(" ")
             continue
-        out.append(ch)
+        out.append(source[i])
         i += 1
-    cleaned = "".join(out)
-    test_marker = re.search(r"#\[cfg\(test\)\]", cleaned)
-    return cleaned[: test_marker.start()] if test_marker else cleaned
+    return "".join(out)
+
+
+_INNER_CFG_TEST_RE = re.compile(r"#!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+_OUTER_CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def _skip_balanced_bracket(code: str, open_idx: int) -> int | None:
+    """Return index right after the matching `]` for `code[open_idx] == '['`, or None."""
+    n = len(code)
+    depth = 0
+    i = open_idx
+    while i < n:
+        lit_end = _skip_rust_literal(code, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        if code[i] == "[":
+            depth += 1
+        elif code[i] == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _skip_annotated_rust_item(code: str, start: int) -> int | None:
+    """Skip one Rust item/field/statement following a `#[cfg(test)]` attribute.
+
+    Returns the end index after the single annotated item, or None if unbalanced/unparseable.
+    """
+    n = len(code)
+    i = start
+    # Skip any stacked outer attributes `#[...]` and whitespace.
+    while i < n:
+        while i < n and code[i].isspace():
+            i += 1
+        if i + 1 < n and code[i] == "#" and code[i + 1] == "[":
+            nxt = _skip_balanced_bracket(code, i + 1)
+            if nxt is None:
+                return None
+            i = nxt
+            continue
+        break
+
+    if i >= n:
+        return None
+
+    # Detect whether this looks like a standard item (fn/mod/impl/struct/enum/trait/use/const/static/type/extern/pub)
+    # versus a comma-separated struct field / enum variant / statement inside an outer block.
+    item_head_m = re.match(
+        r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:unsafe\s+)?(?:async\s+)?(?:const\s+)?"
+        r"(?:mod|fn|struct|enum|trait|impl|use|static|type|extern|macro_rules!|let)\b",
+        code[i:],
+    )
+    is_block_or_semi_item = item_head_m is not None
+    # Distinguish `const X: T = ...;` from `const fn ...`
+    if re.match(r"(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(?!fn\b)", code[i:]):
+        is_block_or_semi_item = True
+
+    paren = 0
+    bracket = 0
+    brace = 0
+    angle = 0
+    while i < n:
+        lit_end = _skip_rust_literal(code, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        ch = code[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0:
+                return None
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            if bracket == 0:
+                return None
+            bracket -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if brace == 0:
+                # Reached enclosing block's closing brace (e.g., last field/variant without trailing comma).
+                if not is_block_or_semi_item and paren == 0 and bracket == 0:
+                    return i
+                return None
+            brace -= 1
+            if brace == 0 and paren == 0 and bracket == 0:
+                # Check for optional immediate `;` (e.g., `const X = Foo { .. };` or `let x = { .. };`).
+                j = i + 1
+                while j < n and code[j].isspace():
+                    j += 1
+                if j < n and code[j] == ";":
+                    return j + 1
+                return i + 1
+        elif ch == "<" and brace == 0 and paren == 0 and bracket == 0:
+            angle += 1
+        elif ch == ">" and brace == 0 and paren == 0 and bracket == 0 and angle > 0:
+            angle -= 1
+        elif ch == ";" and brace == 0 and paren == 0 and bracket == 0:
+            return i + 1
+        elif (
+            ch == ","
+            and not is_block_or_semi_item
+            and brace == 0
+            and paren == 0
+            and bracket == 0
+            and angle == 0
+        ):
+            return i + 1
+        i += 1
+    return None
+
+
+def _strip_rust_comments_and_tests(
+    source: str,
+    rel_path: str = "<rust>",
+    errors: list[str] | None = None,
+) -> str:
+    """Strip Rust comments and ONLY individual `#[cfg(test)]`-annotated items.
+
+    Never truncates production code appearing after an earlier `#[cfg(test)]` item.
+    Fails closed by recording an error if a `#[cfg(test)]` item cannot be delimited.
+    """
+    code = _strip_rust_comments(source)
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        lit_end = _skip_rust_literal(code, i)
+        if lit_end is not None:
+            out.append(code[i:lit_end])
+            i = lit_end
+            continue
+        if code[i] == "#":
+            m_inner = _INNER_CFG_TEST_RE.match(code, i)
+            if m_inner:
+                return ""
+            m_outer = _OUTER_CFG_TEST_RE.match(code, i)
+            if m_outer:
+                item_end = _skip_annotated_rust_item(code, m_outer.end())
+                if item_end is None:
+                    if errors is not None:
+                        errors.append(
+                            f"unable to safely delimit #[cfg(test)] item in {rel_path}"
+                        )
+                    # Fail closed: keep remaining code scanned rather than truncating.
+                    out.append(code[i:m_outer.end()])
+                    i = m_outer.end()
+                    continue
+                # Preserve newlines for readability; drop test-only tokens.
+                out.append("\n" * code[i:item_end].count("\n") or " ")
+                i = item_end
+                continue
+        out.append(code[i])
+        i += 1
+    return "".join(out)
 
 
 def _split_top_level_args(arg_text: str) -> list[str]:
@@ -323,7 +567,11 @@ def _extract_review_route(repo_root: Path, errors: list[str]) -> str | None:
     if not reg_path.is_file():
         errors.append("missing crates/evo-core/src/management_registry.rs")
         return None
-    text = _strip_rust_comments_and_tests(reg_path.read_text(encoding="utf-8"))
+    text = _strip_rust_comments_and_tests(
+        reg_path.read_text(encoding="utf-8"),
+        "crates/evo-core/src/management_registry.rs",
+        errors,
+    )
     m = re.search(r"pub\s+const\s+REVIEW_ROUTE\s*:\s*&str\s*=\s*concat!\(([^)]+)\)", text)
     if not m:
         errors.append("unable to resolve REVIEW_ROUTE in management_registry.rs")
@@ -335,12 +583,107 @@ def _extract_review_route(repo_root: Path, errors: list[str]) -> str | None:
     return "".join(lits)
 
 
+def _iter_production_rust_files(repo_root: Path) -> list[tuple[str, Path]]:
+    """Return all production `.rs` files under `crates/` and `apps/`."""
+    files: list[tuple[str, Path]] = []
+    for top in ("crates", "apps"):
+        base = repo_root / top
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(repo_root)
+            if any(part in ("tests", "benches", "examples") for part in rel.parts):
+                continue
+            files.append((rel.as_posix(), path))
+    return files
+
+
+def _strip_rust_string_literals_for_call_scan(code: str) -> str:
+    """Replace contents of Rust string/raw-string/char literals with spaces for call-site search."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        lit_end = _skip_rust_literal(code, i)
+        if lit_end is not None:
+            out.append('"' + (" " * max(0, lit_end - i - 2)) + '"')
+            i = lit_end
+            continue
+        out.append(code[i])
+        i += 1
+    return "".join(out)
+
+
+def _scan_production_rust_router_mounts(repo_root: Path, res: Mt19Result) -> None:
+    """Fail closed on unrecognized router mount calls across all production Rust files."""
+    for rel_posix, path in _iter_production_rust_files(repo_root):
+        code = _strip_rust_comments_and_tests(
+            path.read_text(encoding="utf-8", errors="replace"),
+            rel_posix,
+            res.errors,
+        )
+        masked = _strip_rust_string_literals_for_call_scan(code)
+
+        for match in ROUTER_MOUNT_METHOD_RE.finditer(masked):
+            method = match.group(1)
+            open_idx = match.end() - 1
+            try:
+                arg_text, _ = _extract_balanced_call_args(code, open_idx)
+            except ValueError as exc:
+                res.errors.append(f"{rel_posix}: .{method}(...): {exc}")
+                continue
+            if (rel_posix, method) in ALLOWED_NON_HTTP_ROUTER_MOUNTS:
+                continue
+            for pat in MODEL_PROXY_PATTERNS:
+                if pat in arg_text:
+                    res.model_proxy_hits.append(f"{rel_posix}:.{method}({pat})")
+            res.errors.append(
+                f"unrecognized router mount call in {rel_posix}: .{method}({arg_text[:80].strip()})"
+            )
+
+        if rel_posix == "crates/evo-http/src/lib.rs":
+            continue
+
+        pos = 0
+        for match in re.finditer(r"\.route\s*\(", masked):
+            if match.start() < pos:
+                continue
+            open_idx = match.end() - 1
+            try:
+                arg_text, next_pos = _extract_balanced_call_args(code, open_idx)
+            except ValueError as exc:
+                res.errors.append(f"{rel_posix}: .route(...): {exc}")
+                continue
+            pos = next_pos
+            args = _split_top_level_args(arg_text)
+            if (
+                rel_posix in ALLOWED_NON_HTTP_ROUTE_CALL_FILES
+                and len(args) == 1
+                and not args[0].lstrip().startswith('"/')
+            ):
+                continue
+            for pat in MODEL_PROXY_PATTERNS:
+                if pat in arg_text:
+                    res.model_proxy_hits.append(f"{rel_posix}:.route({pat})")
+            res.errors.append(
+                f"unexpected .route(...) call outside crates/evo-http/src/lib.rs in {rel_posix}: "
+                f".route({arg_text[:80].strip()})"
+            )
+
+
 def _extract_serve_routes(repo_root: Path, errors: list[str]) -> set[tuple[str, str]]:
     http_path = repo_root / "crates/evo-http/src/lib.rs"
     if not http_path.is_file():
         errors.append("missing crates/evo-http/src/lib.rs")
         return set()
-    code = _strip_rust_comments_and_tests(http_path.read_text(encoding="utf-8"))
+    code = _strip_rust_comments_and_tests(
+        http_path.read_text(encoding="utf-8"),
+        "crates/evo-http/src/lib.rs",
+        errors,
+    )
+    masked = _strip_rust_string_literals_for_call_scan(code)
     review_route = _extract_review_route(repo_root, errors)
 
     tool_paths: list[str] = []
@@ -350,7 +693,7 @@ def _extract_serve_routes(repo_root: Path, errors: list[str]) -> set[tuple[str, 
 
     routes: set[tuple[str, str]] = set()
     pos = 0
-    for match in re.finditer(r"\.route\s*\(", code):
+    for match in re.finditer(r"\.route\s*\(", masked):
         if match.start() < pos:
             continue
         open_idx = match.end() - 1
@@ -398,7 +741,11 @@ def _check_bridge_tools(repo_root: Path, res: Mt19Result) -> None:
     if not schema_path.is_file():
         res.errors.append("missing crates/evo-mcp-schema/src/lib.rs")
         return
-    code = _strip_rust_comments_and_tests(schema_path.read_text(encoding="utf-8"))
+    code = _strip_rust_comments_and_tests(
+        schema_path.read_text(encoding="utf-8"),
+        "crates/evo-mcp-schema/src/lib.rs",
+        res.errors,
+    )
     m_count = re.search(r"pub\s+const\s+TOOL_COUNT\s*:\s*usize\s*=\s*(\d+)\s*;", code)
     if not m_count or int(m_count.group(1)) != 4:
         res.errors.append("evo-mcp-schema TOOL_COUNT must equal 4")
@@ -413,7 +760,11 @@ def _check_bridge_tools(repo_root: Path, res: Mt19Result) -> None:
     if not bridge_server.is_file():
         res.errors.append("missing crates/evo-bridge/src/bridge/server.rs")
         return
-    bcode = _strip_rust_comments_and_tests(bridge_server.read_text(encoding="utf-8"))
+    bcode = _strip_rust_comments_and_tests(
+        bridge_server.read_text(encoding="utf-8"),
+        "crates/evo-bridge/src/bridge/server.rs",
+        res.errors,
+    )
     if "v1_model_tools" not in bcode:
         res.errors.append("evo-bridge server.rs must consume evo_mcp_schema::v1_model_tools")
     for pat in MODEL_PROXY_PATTERNS:
@@ -516,6 +867,7 @@ def check_mt19_route_surface(repo_root: Path, stage: str = "A-0a-Bind") -> Mt19R
             "unexpected serve routes: " + ", ".join(f"{m} {p}" for m, p in sorted(extra))
         )
 
+    _scan_production_rust_router_mounts(repo_root, res)
     _check_bridge_tools(repo_root, res)
     _check_bff_routes(repo_root, res)
 
