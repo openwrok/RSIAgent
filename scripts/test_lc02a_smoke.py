@@ -1422,16 +1422,30 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                     "matches_v1_0_1_kernel_tag"
                 ]
             )
-            # Extra migration 0009 must NOT match rsia-v1.0.1-kernel.
+            # Any extra schema migration beyond the kernel set must NOT match rsia-v1.0.1-kernel.
             extra_mig = dict(
                 v101_health,
                 schema_digests={
                     **v101_health["schema_digests"],
-                    "0009_memory_substrate.sql": "1" * 64,
+                    "9999_extra_schema.sql": "1" * 64,
                 },
             )
             self.assertFalse(
                 rsia_backend.inspect_rsia_binary(fake_bin, health_v1=extra_mig)[
+                    "matches_v1_0_1_kernel_tag"
+                ]
+            )
+            # Missing a required kernel migration must also NOT match rsia-v1.0.1-kernel.
+            missing_mig = dict(
+                v101_health,
+                schema_digests={
+                    k: v
+                    for k, v in v101_health["schema_digests"].items()
+                    if k != "0008_root_stage_plan.sql"
+                },
+            )
+            self.assertFalse(
+                rsia_backend.inspect_rsia_binary(fake_bin, health_v1=missing_mig)[
                     "matches_v1_0_1_kernel_tag"
                 ]
             )
