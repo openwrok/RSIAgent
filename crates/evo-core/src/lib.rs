@@ -12,6 +12,7 @@ pub mod curriculum;
 pub mod direction_hint;
 pub mod evaluation;
 pub mod evidence;
+pub mod extraction_permit;
 pub mod features;
 pub mod holdout;
 pub mod import_fixture;
@@ -318,6 +319,58 @@ pub enum CandidateState {
     Rejected,
     Revoked,
 }
+/// Ingress surface through which a multi-identity service run was prepared
+/// (plan2:ER-12, plan2:D-59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRunIngress {
+    Http,
+    McpBridge,
+}
+
+/// Validates a `host_class` label against `[a-z0-9-]{1,32}` (plan2:D-51).
+pub fn validate_host_class(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 32
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(Error::Invalid("invalid host_class".into()));
+    }
+    Ok(())
+}
+
+/// Authenticated external Host identity metadata attached to kernel writes
+/// executed under the `reference-host-gateway` context (plan2:AM-42,
+/// plan2:MT-14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostAttribution {
+    pub actor_host: String,
+    pub actor_host_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ingress: Option<ServiceRunIngress>,
+}
+
+impl HostAttribution {
+    pub fn validate(&self) -> Result<()> {
+        identifier(&self.actor_host)?;
+        validate_host_class(&self.actor_host_class)?;
+        Ok(())
+    }
+}
+
+/// Whether the host surface selected for a multi-identity service run was a
+/// registered host surface or an unregistered structural gateway (plan2:ER-12,
+/// plan2:D-59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRegistration {
+    Registered,
+    Unregistered,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
@@ -329,6 +382,18 @@ pub struct Run {
     pub status: String,
     pub source: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<ServiceRunIngress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_registration: Option<HostRegistration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_arm_sha256: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedbackRecord {
@@ -358,6 +423,8 @@ pub struct Release {
     pub candidate_id: String,
     pub members: Vec<String>,
     pub state: String,
+    /// Deprecated (plan2:ER-06): carries no runtime semantics.
+    #[serde(default)]
     pub canary_actors: Vec<String>,
     pub created_at: i64,
 }
