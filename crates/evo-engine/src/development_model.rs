@@ -1439,6 +1439,7 @@ type Clock = dyn Fn() -> Result<i64> + Send + Sync;
 struct DispatchAuthority<'a> {
     claim: Option<&'a crate::dispatch::ManagementOptimizationClaim>,
     clock: Option<&'a Clock>,
+    serve_actor_policy: Option<&'a crate::dispatch::ServeActorPolicy>,
 }
 
 /// Model-backed development evaluator bound to the routed `development_execution`
@@ -1453,6 +1454,7 @@ pub struct ModelProjectionDevelopmentRunner {
     transport: Arc<RoutedServiceTransport>,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
     management: Option<Arc<crate::dispatch::ManagementOptimizationClaim>>,
+    serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
 }
 
 impl ModelProjectionDevelopmentRunner {
@@ -1503,7 +1505,16 @@ impl ModelProjectionDevelopmentRunner {
             transport,
             clock,
             management: None,
+            serve_actor_policy: None,
         })
+    }
+
+    pub(crate) fn with_serve_actor_policy(
+        mut self,
+        policy: crate::dispatch::ServeActorPolicy,
+    ) -> Self {
+        self.serve_actor_policy = Some(policy);
+        self
     }
 
     pub(crate) fn for_management(
@@ -1519,6 +1530,7 @@ impl ModelProjectionDevelopmentRunner {
             transport: self.transport.clone(),
             clock: self.clock.clone(),
             management: Some(claim),
+            serve_actor_policy: self.serve_actor_policy.clone(),
         }
     }
 
@@ -1641,7 +1653,13 @@ async fn verify_live_execution_preconditions(
     wire: &DevelopmentChatPayload,
     transport: &RoutedServiceTransport,
     mode: PreconditionMode,
+    serve_actor_policy: Option<&crate::dispatch::ServeActorPolicy>,
 ) -> Result<i64> {
+    if let Some(policy) = serve_actor_policy
+        && !crate::dispatch::verify_serve_actor_policy_in_session(s, ctx, policy).await?
+    {
+        return Err(Error::Conflict("configuration_mismatch".into()));
+    }
     match s.service_state(ctx, transport.service_id()).await? {
         ServiceState::Active => {}
         ServiceState::Retired => return Err(Error::Conflict("routing_service_retired".into())),
@@ -1994,6 +2012,7 @@ async fn adopt_side(
                 &wire,
                 transport,
                 PreconditionMode::Reuse,
+                authority.serve_actor_policy,
             )
         })
         .await?;
@@ -2082,6 +2101,7 @@ async fn reserve_side(
                 wire,
                 transport,
                 PreconditionMode::Reserve,
+                authority.serve_actor_policy,
             )
         })
         .await?
@@ -2230,6 +2250,23 @@ async fn begin_model_dispatch(
         return Err(error);
     }
     if call.state == BudgetCallState::Reserved {
+        if let Some(policy) = authority.serve_actor_policy
+            && !crate::boxed(|| {
+                crate::dispatch::verify_serve_actor_policy_in_session(&mut s, ctx, policy)
+            })
+            .await?
+        {
+            crate::boxed(|| {
+                s.release_undispatched_budget_call(
+                    ctx,
+                    fence,
+                    "development_pre_dispatch_v1.configuration_mismatch",
+                )
+            })
+            .await?;
+            s.commit().await?;
+            return Err(Error::Conflict("configuration_mismatch".into()));
+        }
         let live_root = s
             .root_budget(ctx, &c.record.billing_scope)
             .await?
@@ -2774,6 +2811,7 @@ impl DevRunner for ModelProjectionDevelopmentRunner {
                         DispatchAuthority {
                             claim: self.management.as_deref(),
                             clock: Some(self.clock.as_ref()),
+                            serve_actor_policy: self.serve_actor_policy.as_ref(),
                         },
                     )
                 })

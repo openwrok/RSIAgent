@@ -318,7 +318,7 @@ async fn install_and_bind(
     session.commit().await.unwrap();
 }
 
-async fn seed_formal_host(store: &Store, admin: &Context, worker_actor: &str) {
+async fn seed_formal_host(store: &Store, admin: &Context, worker_actor: &str) -> String {
     let ns = admin.namespace();
     let grader = Context::new(ns, "formal-grader-actor", Role::Evaluator).unwrap();
     let mut host_json = json!({
@@ -447,6 +447,7 @@ async fn seed_formal_host(store: &Store, admin: &Context, worker_actor: &str) {
     .await
     .unwrap();
     s.commit().await.unwrap();
+    host.id
 }
 
 async fn run_job(
@@ -1107,4 +1108,788 @@ async fn formal_instance_preserves_identity_only_actor_mismatch_retired_and_code
         Some("routing_service_code_changed")
     );
     assert_eq!(stale_table.services["reflection"].count(), 0);
+}
+
+#[tokio::test]
+async fn formal_instance_refuses_unregistered_proposer_worker_with_zero_calls() {
+    let table = RoutingTable::named("n", "svcp", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+    let world = formal_world(&table).await;
+    install_and_bind(&world.store, &world.admin, &table, None).await;
+    let env = world.request["compiler"]["environment_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Executor and grader match the formal built-ins, but proposer is NOT a
+    // registered formal Worker actor -> must Block with 0 requests and 0 budget rows.
+    register_config_projection_control(
+        &world.admin,
+        &world.store,
+        config_control(
+            "formal-unregistered-proposer",
+            "management-scope",
+            "management-root",
+            &env,
+            "unregistered-formal-proposer",
+            FORMAL_EXECUTOR,
+            FORMAL_GRADER,
+            vec!["run-failure".into(), "run-success".into()],
+        ),
+    )
+    .await
+    .unwrap();
+    register_config_projection_control(
+        &world.admin,
+        &world.store,
+        config_control(
+            "formal-registered-proposer",
+            "management-scope",
+            "management-root",
+            &env,
+            FORMAL_WORKER,
+            FORMAL_EXECUTOR,
+            FORMAL_GRADER,
+            vec!["run-failure".into(), "run-success".into()],
+        ),
+    )
+    .await
+    .unwrap();
+
+    let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        false,
+    )
+    .unwrap();
+
+    let mut req_bad = world.request.clone();
+    req_bad["request_key"] = json!("formal-unregistered-proposer-req");
+    req_bad["development_control_id"] = json!("formal-unregistered-proposer");
+    let job_bad = run_job(&dispatcher, &world.admin, req_bad).await;
+    assert_eq!(job_bad.state, ManagementJobState::Blocked, "{job_bad:?}");
+    assert_eq!(
+        job_bad.error_code.as_deref(),
+        Some("optimization_backend_unconfigured")
+    );
+    assert_eq!(table.services["reflection"].count(), 0);
+    assert_eq!(total_budget_rows_at(&world.path).await, 0);
+
+    // Positive contrast: registered formal Worker actor proceeds and succeeds.
+    let mut req_ok = world.request.clone();
+    req_ok["request_key"] = json!("formal-registered-proposer-req");
+    req_ok["development_control_id"] = json!("formal-registered-proposer");
+    let job_ok = run_job(&dispatcher, &world.admin, req_ok).await;
+    assert_eq!(job_ok.state, ManagementJobState::Succeeded, "{job_ok:?}");
+    assert!(table.services["reflection"].count() >= 1);
+}
+
+struct MidJobHookReflectionServer {
+    endpoint: String,
+    hits: Arc<Mutex<usize>>,
+}
+
+impl MidJobHookReflectionServer {
+    fn spawn<F>(reply_content: String, on_first_hit: F) -> Self
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let hits = Arc::new(Mutex::new(0));
+        let hits_c = hits.clone();
+        let mut hook = Some(on_first_hit);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let req: Value = loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..pos]);
+                        let len = head
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if bytes.len() >= pos + 4 + len {
+                            break serde_json::from_slice(&bytes[pos + 4..pos + 4 + len]).unwrap();
+                        }
+                    }
+                };
+                let n = {
+                    let mut c = hits_c.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                if n == 1
+                    && let Some(cb) = hook.take()
+                {
+                    cb();
+                }
+                let model = req["model"].as_str().unwrap_or("m");
+                let body = json!({
+                    "id": format!("chatcmpl-hook-{n}"),
+                    "model": model,
+                    "choices": [{"message": {"content": reply_content}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { endpoint, hits }
+    }
+
+    fn hits(&self) -> usize {
+        *self.hits.lock().unwrap()
+    }
+}
+
+fn replace_named_slot(
+    table: &mut RoutingTable,
+    slot_suffix: &str,
+    endpoint: String,
+    model_name: &str,
+) {
+    let service_id = table
+        .registrations
+        .keys()
+        .find(|k| k.ends_with(slot_suffix))
+        .cloned()
+        .expect("slot service id");
+    let ServiceRegisterRequest::Register(description) = parse_service_register_request(&json!({
+        "request_key": format!("register-{service_id}-hook"),
+        "service_id": service_id,
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": endpoint,
+        "model": model_name,
+        "credential_kind": "local_loopback",
+        "credential_environment_key": null,
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 256,
+        "timeout_ms": 5_000,
+        "price": {
+            "currency": "USD",
+            "input_micros_per_mtok": 1_500_000,
+            "output_micros_per_mtok": 2_000_000,
+        },
+        "sampling_support": ["temperature_zero_v1"],
+        "declared_default_effort": null,
+    }))
+    .unwrap() else {
+        panic!("registration expected")
+    };
+    let record = registration_record("n", &description, &transport_code_digest()).unwrap();
+    table.registrations.insert(
+        service_id,
+        ServiceRegistration {
+            registration_json: record.registration_json,
+            registration_digest: record.registration_digest,
+            model_digest: record.model_digest,
+            retired: false,
+        },
+    );
+}
+
+#[tokio::test]
+async fn mid_job_formal_worker_revocation_blocks_next_paid_call_with_zero_requests() {
+    // Part A: Reflection returns 5 suggestions (requiring Ranking) and revokes the formal
+    // host mid-job before returning -> Ranking MUST be refused before dispatch with 0 requests!
+    {
+        let mut table = RoutingTable::named("n", "svmr", "five", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = paid_world(
+            &table.price_version(),
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        world._dir.take_turn();
+        let host_id = seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+
+        let handle = tokio::runtime::Handle::current();
+        let store_c = world.store.clone();
+        let admin_c = world.admin.clone();
+        let five_suggestions = json!([
+            {"id": "sug-1", "hypothesis": "h1", "edit": {"field": "content", "operation": {"op": "insert", "at": "end", "text": "a\n"}}, "support": [{"run_id": "run-failure", "source_digest": hash(b"run-failure")}]},
+            {"id": "sug-2", "hypothesis": "h2", "edit": {"field": "content", "operation": {"op": "insert", "at": "end", "text": "b\n"}}, "support": [{"run_id": "run-failure", "source_digest": hash(b"run-failure")}]},
+            {"id": "sug-3", "hypothesis": "h3", "edit": {"field": "content", "operation": {"op": "insert", "at": "end", "text": "c\n"}}, "support": [{"run_id": "run-failure", "source_digest": hash(b"run-failure")}]},
+            {"id": "sug-4", "hypothesis": "h4", "edit": {"field": "content", "operation": {"op": "insert", "at": "end", "text": "d\n"}}, "support": [{"run_id": "run-failure", "source_digest": hash(b"run-failure")}]},
+            {"id": "sug-5", "hypothesis": "h5", "edit": {"field": "content", "operation": {"op": "insert", "at": "end", "text": "e\n"}}, "support": [{"run_id": "run-failure", "source_digest": hash(b"run-failure")}]},
+        ])
+        .to_string();
+        let refl_server = MidJobHookReflectionServer::spawn(five_suggestions, move || {
+            handle.block_on(async {
+                let obs_id = format!("formal-principals-{host_id}");
+                let mut s = store_c.session().await.unwrap();
+                s.put(
+                    &admin_c,
+                    "artifact",
+                    &obs_id,
+                    admin_c.actor(),
+                    &json!({
+                        "schema_version": "rsia.redacted.v1",
+                        "id": obs_id,
+                        "state": "source_revoked",
+                    }),
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            });
+        });
+        replace_named_slot(
+            &mut table,
+            "reflection",
+            refl_server.endpoint.clone(),
+            "five-reflection",
+        );
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "mid-job-rank-ctl",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("mid-job-revoke-before-ranking");
+        req["development_control_id"] = json!("mid-job-rank-ctl");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, req).await;
+        assert_eq!(refl_server.hits(), 1, "Reflection ran once before revoke");
+        assert_eq!(
+            table.services["ranking"].count(),
+            0,
+            "Ranking must receive 0 requests after mid-job formal worker revocation"
+        );
+        assert_ne!(
+            job.state,
+            ManagementJobState::Succeeded,
+            "Job must not succeed after mid-job formal worker revocation: {job:?}"
+        );
+    }
+
+    // Part B: Reflection returns 1 valid suggestion (proceeding directly to
+    // ModelProjectionDevelopmentRunner) and revokes the formal host mid-job before returning
+    // -> DevelopmentExecution MUST be refused before dispatch with 0 requests!
+    {
+        let expected_json = expected_oracle_json();
+        let dev_server = DevAnswerServer::spawn(format!("ANSWER: {expected_json}"));
+        let mut table = RoutingTable::named(
+            "n",
+            "svmd",
+            "scoring",
+            &[
+                "reflection",
+                "merge",
+                "ranking",
+                "consolidation",
+                "development_execution",
+            ],
+            200,
+            1_500_000,
+        );
+        let mut world = paid_world(
+            &table.price_version(),
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        world._dir.take_turn();
+        let host_id = seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+
+        let handle = tokio::runtime::Handle::current();
+        let store_c = world.store.clone();
+        let admin_c = world.admin.clone();
+        let one_suggestion = json!([
+            {
+                "id": "sug-dev-1",
+                "hypothesis": "prefer highest layer",
+                "edit": {
+                    "field": "content",
+                    "operation": {
+                        "op": "insert",
+                        "at": "end",
+                        "text": "config_precedence.v1: highest_layer_first\n"
+                    }
+                },
+                "support": [{"run_id": "run-failure", "source_digest": hash(b"run-failure")}]
+            }
+        ])
+        .to_string();
+        let refl_server = MidJobHookReflectionServer::spawn(one_suggestion, move || {
+            handle.block_on(async {
+                let obs_id = format!("formal-principals-{host_id}");
+                let mut s = store_c.session().await.unwrap();
+                s.put(
+                    &admin_c,
+                    "artifact",
+                    &obs_id,
+                    admin_c.actor(),
+                    &json!({
+                        "schema_version": "rsia.redacted.v1",
+                        "id": obs_id,
+                        "state": "source_revoked",
+                    }),
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            });
+        });
+        replace_named_slot(
+            &mut table,
+            "reflection",
+            refl_server.endpoint.clone(),
+            "scoring-reflection",
+        );
+        replace_dev_slot(&mut table, dev_server.endpoint.clone(), "scoring-dev");
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_model_projection_control(
+            &world.admin,
+            &world.store,
+            model_control(
+                "mid-job-dev-ctl",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("mid-job-revoke-before-dev");
+        req["development_control_id"] = json!("mid-job-dev-ctl");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, req).await;
+        assert_eq!(refl_server.hits(), 1, "Reflection ran once before revoke");
+        assert_eq!(
+            dev_server.hits(),
+            0,
+            "ModelProjection development_execution must receive 0 requests after mid-job formal worker revocation"
+        );
+        assert_ne!(
+            job.state,
+            ManagementJobState::Succeeded,
+            "Job must not succeed after mid-job formal worker revocation: {job:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_credential_unknown_price_and_unauthorized_non_loopback_refuse_zero_requests() {
+    // 1. Missing API key env var -> Failed/forbidden, 0 requests, 0 budget rows.
+    {
+        let mut table = RoutingTable::named("n", "svmk", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let refl_id = table
+            .registrations
+            .keys()
+            .find(|k| k.ends_with("reflection"))
+            .cloned()
+            .unwrap();
+        let missing_env_key = "TEST_W428_DEFINITELY_UNSET_CREDENTIAL_KEY";
+        assert!(std::env::var(missing_env_key).is_err());
+        let ServiceRegisterRequest::Register(desc) = parse_service_register_request(&json!({
+            "request_key": "register-missing-key-svc",
+            "service_id": refl_id,
+            "protocol": "chat_completions_nonstream_v1",
+            "endpoint": "https://api.example.test/v1/chat/completions",
+            "model": "scoring-reflection",
+            "credential_kind": "console_api_key",
+            "credential_environment_key": missing_env_key,
+            "credential_principal": "fixture-account",
+            "parent_billing_scope": "management-scope",
+            "max_output_tokens": 128,
+            "timeout_ms": 5_000,
+            "price": {
+                "currency": "USD",
+                "input_micros_per_mtok": 1_500_000,
+                "output_micros_per_mtok": 2_000_000,
+            },
+            "sampling_support": ["temperature_zero_v1"],
+            "declared_default_effort": null,
+        }))
+        .unwrap() else {
+            panic!("registration expected")
+        };
+        let rec = registration_record("n", &desc, &transport_code_digest()).unwrap();
+        table.registrations.insert(
+            refl_id,
+            ServiceRegistration {
+                registration_json: rec.registration_json,
+                registration_digest: rec.registration_digest,
+                model_digest: rec.model_digest,
+                retired: false,
+            },
+        );
+        let world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-missing-key",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("req-missing-key");
+        req["development_control_id"] = json!("ctl-missing-key");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, req).await;
+        assert_eq!(job.state, ManagementJobState::Failed, "{job:?}");
+        assert_eq!(job.error_code.as_deref(), Some("forbidden"));
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // 2a. Unknown / malformed price in stored service row:
+    //     - direct submit after corruption refuses with zero writes/requests/rows;
+    //     - already-queued job whose stored row becomes malformed fails cleanly
+    //       at runtime construction with Failed, 0 requests, 0 budget rows.
+    {
+        let table = RoutingTable::named("n", "svup", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let refl_id = table
+            .registrations
+            .keys()
+            .find(|k| k.ends_with("reflection"))
+            .cloned()
+            .unwrap();
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-unknown-price",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req_queued = world.request.clone();
+        req_queued["request_key"] = json!("req-unknown-price-queued");
+        req_queued["development_control_id"] = json!("ctl-unknown-price");
+        let store_c = world.store.clone();
+        let admin_c = world.admin.clone();
+        let queued_id = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let job = rt.block_on(async {
+                ManagementDispatcher::new(store_c, vec![admin_c.clone()])
+                    .unwrap()
+                    .submit(&admin_c, "optimization.step", req_queued)
+                    .await
+                    .unwrap()
+            });
+            drop(rt);
+            job.identity().id.to_owned()
+        })
+        .await
+        .unwrap();
+
+        let mut bad_body: Value =
+            serde_json::from_str(&table.registrations[&refl_id].registration_json).unwrap();
+        bad_body["price"] = json!({});
+        let bad_json = serde_json::to_string(&bad_body).unwrap();
+        let bad_digest = hash(bad_json.as_bytes());
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", world.path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE model_service_registrations \
+             SET registration_json = ?, registration_digest = ? \
+             WHERE namespace = 'n' AND service_id = ? AND revision = 1",
+        )
+        .bind(&bad_json)
+        .bind(&bad_digest)
+        .bind(&refl_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let mut req_new = world.request.clone();
+        req_new["request_key"] = json!("req-unknown-price-new");
+        req_new["development_control_id"] = json!("ctl-unknown-price");
+        assert!(
+            dispatcher
+                .submit(&world.admin, "optimization.step", req_new)
+                .await
+                .is_err(),
+            "submitting with corrupt/unknown service price must fail closed"
+        );
+        dispatcher.recover_pending().await.unwrap();
+        let start = Instant::now();
+        let job = loop {
+            let VersionedManagementJob::V2(job) =
+                dispatcher.status(&world.admin, &queued_id).await.unwrap()
+            else {
+                panic!("expected v2 job");
+            };
+            if !matches!(
+                job.state,
+                ManagementJobState::Queued
+                    | ManagementJobState::Running
+                    | ManagementJobState::Draining
+            ) {
+                break job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{job:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(job.state, ManagementJobState::Failed, "{job:?}");
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // 2b. Root budget authorized for an unknown/different pricing_version ->
+    // pre-dispatch refusal (Blocked/model_rejected_unauthorized), 0 HTTP requests.
+    {
+        let table = RoutingTable::named("n", "svpm", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = paid_world(
+            "unknown-pricing-version-v999",
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        world._dir.take_turn();
+        seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-unknown-pricing-ver",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("req-unknown-pricing-ver");
+        req["development_control_id"] = json!("ctl-unknown-pricing-ver");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, req).await;
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("model_rejected_unauthorized")
+        );
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
+
+    // 3. Unauthorized non-loopback endpoint (stored row pairs non-loopback URL with
+    // local_loopback credential_kind):
+    //    - direct submit fails closed;
+    //    - already-queued job fails at runtime construction with Failed, 0 requests, 0 budget rows.
+    {
+        let table = RoutingTable::named("n", "svnl", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let world = formal_world(&table).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let refl_id = table
+            .registrations
+            .keys()
+            .find(|k| k.ends_with("reflection"))
+            .cloned()
+            .unwrap();
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "ctl-unauth-nonloopback",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req_queued = world.request.clone();
+        req_queued["request_key"] = json!("req-unauth-nonloopback-queued");
+        req_queued["development_control_id"] = json!("ctl-unauth-nonloopback");
+        let store_c = world.store.clone();
+        let admin_c = world.admin.clone();
+        let queued_id = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let job = rt.block_on(async {
+                ManagementDispatcher::new(store_c, vec![admin_c.clone()])
+                    .unwrap()
+                    .submit(&admin_c, "optimization.step", req_queued)
+                    .await
+                    .unwrap()
+            });
+            drop(rt);
+            job.identity().id.to_owned()
+        })
+        .await
+        .unwrap();
+
+        let mut bad_body: Value =
+            serde_json::from_str(&table.registrations[&refl_id].registration_json).unwrap();
+        bad_body["endpoint"] = json!("https://api.example.test/v1/chat/completions");
+        bad_body["credential_kind"] = json!("local_loopback");
+        bad_body["credential_environment_key"] = Value::Null;
+        let bad_json = serde_json::to_string(&bad_body).unwrap();
+        let bad_digest = hash(bad_json.as_bytes());
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", world.path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE model_service_registrations \
+             SET registration_json = ?, registration_digest = ? \
+             WHERE namespace = 'n' AND service_id = ? AND revision = 1",
+        )
+        .bind(&bad_json)
+        .bind(&bad_digest)
+        .bind(&refl_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let mut req_new = world.request.clone();
+        req_new["request_key"] = json!("req-unauth-nonloopback-new");
+        req_new["development_control_id"] = json!("ctl-unauth-nonloopback");
+        assert!(
+            dispatcher
+                .submit(&world.admin, "optimization.step", req_new)
+                .await
+                .is_err(),
+            "submitting with unauthorized non-loopback row must fail closed"
+        );
+        dispatcher.recover_pending().await.unwrap();
+        let start = Instant::now();
+        let job = loop {
+            let VersionedManagementJob::V2(job) =
+                dispatcher.status(&world.admin, &queued_id).await.unwrap()
+            else {
+                panic!("expected v2 job");
+            };
+            if !matches!(
+                job.state,
+                ManagementJobState::Queued
+                    | ManagementJobState::Running
+                    | ManagementJobState::Draining
+            ) {
+                break job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{job:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(job.state, ManagementJobState::Failed, "{job:?}");
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+        assert_eq!(table.services["reflection"].count(), 0);
+    }
 }

@@ -496,6 +496,7 @@ pub struct PersistentModelBroker<T> {
     config: BrokerSettings,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
     step_registration: StepSourceRegistration,
+    serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
 }
 
 impl PersistentModelBroker<DisabledModelTransport> {
@@ -513,6 +514,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             config: config.into(),
             clock: Arc::new(evo_core::now),
             step_registration: StepSourceRegistration::Legacy,
+            serve_actor_policy: None,
         })
     }
 
@@ -542,7 +544,16 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             config,
             clock: Arc::new(evo_core::now),
             step_registration: StepSourceRegistration::Legacy,
+            serve_actor_policy: None,
         })
+    }
+
+    pub(crate) fn with_serve_actor_policy(
+        mut self,
+        policy: crate::dispatch::ServeActorPolicy,
+    ) -> Self {
+        self.serve_actor_policy = Some(policy);
+        self
     }
 
     pub fn with_clock(
@@ -558,6 +569,7 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             config: config.into(),
             clock: Arc::new(move || Ok(clock())),
             step_registration: StepSourceRegistration::Legacy,
+            serve_actor_policy: None,
         })
     }
 
@@ -1199,6 +1211,13 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
         ctx: &Context,
         request: &ModelRequest,
     ) -> Result<Option<ModelResponse>> {
+        if let Some(policy) = &self.serve_actor_policy
+            && !crate::dispatch::verify_serve_actor_policy_in_session(session, ctx, policy).await?
+        {
+            return Ok(Some(configuration_mismatch_refusal(
+                request.request_id.clone(),
+            )));
+        }
         let Some(service_id) = self.transport.service_id() else {
             return Ok(None);
         };
@@ -1223,6 +1242,11 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
     ) -> Result<Option<&'static str>> {
         if call.state != BudgetCallState::Reserved || call.dispatch_id.is_some() {
             return Ok(None);
+        }
+        if let Some(policy) = &self.serve_actor_policy
+            && !crate::dispatch::verify_serve_actor_policy_in_session(session, ctx, policy).await?
+        {
+            return Ok(Some("configuration_mismatch"));
         }
         if self.unserved_model_refusal(request).is_some() {
             return Ok(Some("configuration_mismatch"));
