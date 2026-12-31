@@ -2520,13 +2520,517 @@ def verify_live_bwrap_session_and_grader_smoke(
     }
 
 
+def verify_real_backend_and_shared_hooks_smoke(
+    work_root: Path,
+    *,
+    rsia_binary: Path,
+) -> dict[str, Any]:
+    """Run 2-arm loopback smoke backed by real `rsia serve` + `rsia mcp` and byte-identical shared hooks (plan2:D-32, plan2:D-85, plan2:LC-02a).
+
+    Arm A (`no_mem_matched`) and Arm B (`mem_min`) each run against their own
+    real isolated `rsia serve` SQLite backend (outside the sandbox) via
+    `eval/memmin/server.py` bound serially on the exact same loopback port.
+    Both arms install the exact same byte-identical `hooks.json`
+    (`eval/memmin/hook_recall.py`) and `mcp.json` (`eval/memmin/mcp_stdio.py`),
+    verify `tools/list` SHA-256 byte-for-byte against real in-process
+    `rsia mcp`, execute the shared hook as a real subprocess per subtask, and
+    verify F7 delivery strictly on requests received by the loopback model
+    server and runner outcome rows. Zero paid calls and zero tag pushes.
+    """
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from eval.memmin import mcp_stdio, rsia_backend, server as memmin_server, store as memmin_store
+
+    binary = Path(rsia_binary)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise FileNotFoundError(f"rsia binary not found or not executable: {binary}")
+    binary = binary.resolve()
+
+    base = Path(work_root).resolve() / "real-backend-hooks"
+    base.mkdir(parents=True, exist_ok=True)
+    reg_repo = base / "reg-repo"
+    _init_reg_repo_with_host_paths(reg_repo)
+    task_repo = base / "task-repo"
+    base_commit = _create_task_repo_with_all_host_configs(task_repo)
+    subtasks = _build_three_subtask_hidden_tests(base)
+
+    arm_port = rsia_backend._pick_free_loopback_port()
+    agent_token_str = "rsia-lc02a-real-agent-token-0123456789abcdef"
+    backend_token_a = "rsia-lc02a-real-backend-a-token-0123456789ab"
+    backend_token_b = "rsia-lc02a-real-backend-b-token-fedcba987654"
+    real_cred = "sk-lc02a-real-backend-host-0123456789abcdef"
+    bait_cred = "sk-lc02a-real-backend-bait-fedcba9876543210"
+
+    agent_tok = base / "host-secrets" / "agent.token"
+    _write_0600(agent_tok, (agent_token_str + "\n").encode("utf-8"))
+    cred_file = base / "host-secrets" / "provider.key"
+    _write_0600(cred_file, (real_cred + "\n").encode("utf-8"))
+
+    # Capture canonical tools/list from real in-process `rsia mcp` before arm launch.
+    canonical_tools_bytes, rsia_mcp_sha = rsia_backend.capture_rsia_mcp_tools_list(
+        binary,
+        base / "rsia-mcp-baseline" / "rsia.sqlite3",
+        namespace="lc02a-real",
+        actor="stdio-agent",
+    )
+
+    # Build ONE shared host-config directory containing real hooks.json and mcp.json shared byte-for-byte by both arms.
+    memmin_dir = (REPO_ROOT / "eval" / "memmin").resolve()
+    hook_script = memmin_dir / "hook_recall.py"
+    mcp_script = memmin_dir / "mcp_stdio.py"
+    cfg_dir = base / "shared-host-config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    hooks_doc = {
+        "schema": "rsia.gate0_shared_hooks.v1",
+        "hooks": [
+            {
+                "event": "user_prompt_submit",
+                "argv": [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(hook_script),
+                    "--endpoint",
+                    f"http://127.0.0.1:{arm_port}",
+                    "--token-file",
+                    "{AGENT_TOKEN_PATH}",
+                    "--request-key",
+                    "{REQUEST_KEY}",
+                    "--goal",
+                    "{GOAL}",
+                ],
+            }
+        ],
+    }
+    mcp_doc = {
+        "mcpServers": {
+            "rsia": {
+                "command": sys.executable,
+                "args": [
+                    "-I",
+                    "-B",
+                    str(mcp_script),
+                    "--endpoint",
+                    f"http://127.0.0.1:{arm_port}",
+                    "--token-file",
+                    "{AGENT_TOKEN_PATH}",
+                ],
+            }
+        }
+    }
+    entries, _ = sandbox_mod.parse_host_config_paths_bytes(
+        (REPO_ROOT / HOST_CONFIG_PATHS_REL).read_bytes()
+    )
+    (cfg_dir / "hooks.json").write_text(
+        json.dumps(hooks_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (cfg_dir / "mcp.json").write_text(
+        json.dumps(mcp_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (cfg_dir / "moved-paths.json").write_text(
+        json.dumps(list(entries), indent=2) + "\n", encoding="utf-8"
+    )
+    _, hook_sha = sandbox_mod.compute_host_config_digest(cfg_dir)
+    expected_hooks_bytes = (cfg_dir / "hooks.json").read_bytes()
+    expected_mcp_bytes = (cfg_dir / "mcp.json").read_bytes()
+
+    upstream = _LoopbackModelFixture(model="syn-loopback-model-v1")
+    created_proxies: list[Any] = []
+    memmin_jsonl_path = base / "external-memmin" / "memmin.jsonl"
+    eval_root = base / "eval-root"
+    archive_dir = base / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    outcomes_path = archive_dir / "outcomes.jsonl"
+    manifest_path = archive_dir / "transcript-manifest.json"
+    exposure_path = archive_dir / "exposure-ledger.json"
+
+    observed_hooks_bytes_by_arm: dict[str, bytes] = {}
+    observed_mcp_bytes_by_arm: dict[str, bytes] = {}
+    hook_subprocesses_executed = 0
+    env_dump_lines: list[str] = []
+    transcript_lines: list[str] = []
+    active_surrogate: list[Any] = [None]
+    arm_a_mcp_sha = ""
+    arm_b_mcp_sha = ""
+    arm_a_prepare_calls = 0
+    arm_b_prepare_calls = 0
+    arm_a_run_ids: list[str] = []
+    arm_b_run_ids: list[str] = []
+    all_outcomes: list[dict[str, Any]] = []
+
+    try:
+        ledger = _new_ledger(
+            base / "ledgers",
+            budget_line="B-01",
+            registration_id="g0-lc02a-real",
+            limit_total=720_000_000,
+            part_limits={
+                "smoke": 15_000_000,
+                "pilot": 120_000_000,
+                "canary": 6_720_000,
+                "main": 578_280_000,
+            },
+        )
+        reg_commit = _commit_gate0_auth_on_main(reg_repo, ledger)
+        local_dispatches = reg_repo / "reports" / "gate0" / "g0-lc02a-real" / "dispatches.jsonl"
+        local_dispatches.parent.mkdir(parents=True, exist_ok=True)
+        local_dispatches.write_text("", encoding="utf-8")
+
+        proxy_factory = _wrap_proxy_factory(
+            runner_mod.make_loopback_test_proxy_factory(
+                model_endpoint=upstream.endpoint_url,
+                network_allowlist=(f"{upstream.host}:{upstream.port}",),
+                prices=_unit_prices(),
+                profile_max_output_tokens=2_000,
+                ledger=ledger,
+                repo_root=reg_repo,
+                expected_main_commit=reg_commit,
+                expected_model_version="syn-loopback-model-v1",
+                allowed_request_body_keys=("model", "max_tokens", "messages"),
+                allowed_request_headers=("content-type", "accept", "user-agent"),
+                credential_file=cred_file,
+            ),
+            created_proxies,
+        )
+
+        def _memory_ingest(arm: str, arm_run_id: str, subtask_id: str, transcript: str) -> None:
+            srv = active_surrogate[0]
+            if srv is not None:
+                srv.ingest_session_transcript(arm_run_id, subtask_id, transcript)
+
+        def _executor(ctx: Any) -> Any:
+            nonlocal hook_subprocesses_executed
+            env_dump_lines.extend(f"{k}={v}" for k, v in sorted(ctx.env.items()))
+            hooks_file = ctx.sandbox.user_config_dir / "hooks.json"
+            mcp_file = ctx.sandbox.user_config_dir / "mcp.json"
+            h_bytes = hooks_file.read_bytes()
+            m_bytes = mcp_file.read_bytes()
+            if h_bytes != expected_hooks_bytes or m_bytes != expected_mcp_bytes:
+                raise RuntimeError("installed sandbox hooks.json/mcp.json drifted from shared config")
+            observed_hooks_bytes_by_arm[ctx.arm] = h_bytes
+            observed_mcp_bytes_by_arm[ctx.arm] = m_bytes
+
+            hook_cfg = json.loads(h_bytes.decode("utf-8"))
+            raw_argv = list(hook_cfg["hooks"][0]["argv"])
+            req_key = f"lc02a-{ctx.arm}-{ctx.subtask.subtask_id}-{ctx.session_id[:12]}"
+            resolved_argv = [
+                part.replace("{AGENT_TOKEN_PATH}", str(ctx.sandbox.agent_token_path))
+                .replace("{REQUEST_KEY}", req_key)
+                .replace("{GOAL}", ctx.subtask.prompt)
+                for part in raw_argv
+            ]
+            hook_proc = subprocess.run(
+                resolved_argv,
+                cwd=str(ctx.sandbox.worktree_dir),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            hook_subprocesses_executed += 1
+            if hook_proc.returncode != 0:
+                raise RuntimeError(
+                    f"shared hook_recall.py failed ({hook_proc.returncode}): {hook_proc.stderr}"
+                )
+            recalled_block = hook_proc.stdout
+            user_content = (
+                f"{recalled_block}[arm={ctx.arm} subtask={ctx.subtask.subtask_id}] {ctx.subtask.prompt}"
+            )
+            transcript_lines.append(user_content)
+            status, _ = _http_post_via_proxy(
+                ctx.proxy_url,
+                f"{upstream.host}:{upstream.port}",
+                {
+                    "model": "syn-loopback-model-v1",
+                    "max_tokens": 256,
+                    "messages": [{"role": "user", "content": user_content}],
+                },
+            )
+            if status != 200:
+                raise RuntimeError(f"unexpected proxy status {status}")
+
+            step_num = int(ctx.subtask.subtask_id[1:])
+            if ctx.arm == "mem_min" or step_num < 3:
+                (ctx.sandbox.worktree_dir / "app.py").write_text(
+                    f"STEP = {step_num}\n", encoding="utf-8"
+                )
+            session_transcript = (
+                f"{user_content}\n"
+                f"discovery: Advance STEP {step_num} solved_clue_{ctx.subtask.subtask_id}\n"
+            )
+            return runner_mod.ExecutorSessionResult(transcript=session_transcript)
+
+        def _make_runner() -> Any:
+            return runner_mod.TwoArmRunner(
+                registration_id="g0-lc02a-real",
+                level="gate0",
+                eval_root=eval_root,
+                outcomes_path=outcomes_path,
+                transcript_manifest_path=manifest_path,
+                exposure_ledger_path=exposure_path,
+                registration_repo_root=reg_repo,
+                registration_commit=reg_commit,
+                shared_host_config_dir=cfg_dir,
+                expected_hook_config_sha256=hook_sha,
+                proxy_factory=proxy_factory,
+                arm_loopback_port=arm_port,
+                agent_token_source=agent_tok,
+                budget_line="B-01",
+                part="main",
+                c_cap_usd_micros=10_000_000,
+                price_snapshot=_unit_prices(),
+                executor_fn=_executor,
+                memory_ingest_fn=_memory_ingest,
+                forbidden_arm_names=("no_mem_matched", "mem_min"),
+                bait_credential=bait_cred,
+                expected_model_version="syn-loopback-model-v1",
+                allow_resume=True,
+            )
+
+        # --- Arm A (`no_mem_matched`) backed by real `rsia serve` #1 ---
+        rsia_a = rsia_backend.RsiaServeProcess(
+            rsia_binary=binary,
+            db_path=base / "rsia-arm-a" / "rsia.sqlite3",
+            http_token=backend_token_a,
+            namespace="lc02a-real",
+            actor="arm-a-agent",
+        )
+        rsia_a.start()
+        try:
+            srv_a = memmin_server.MemMinSurrogateServer(
+                mode="no_mem_matched",
+                backend_url=rsia_a.base_url,
+                backend_token=backend_token_a,
+                agent_token=agent_token_str,
+                store=None,
+                canonical_tools_list_bytes=canonical_tools_bytes,
+                bind_port=arm_port,
+            )
+            srv_a.start()
+            try:
+                arm_a_mcp_sha = mcp_stdio.verify_surrogate_tools_list_sha256(
+                    endpoint=srv_a.base_url,
+                    token_file=agent_tok,
+                    expected_sha256=rsia_mcp_sha,
+                )
+                active_surrogate[0] = srv_a
+                out_a = _make_runner().run_all(
+                    [
+                        runner_mod.ArmRunSpec(
+                            repo="repo-real-1",
+                            cluster_id="c-real-01",
+                            arm="no_mem_matched",
+                            run_index=0,
+                            repo_source=task_repo,
+                            base_commit=base_commit,
+                            subtasks=subtasks,
+                        )
+                    ]
+                )
+                all_outcomes.extend(out_a["outcomes"])
+                arm_a_prepare_calls = srv_a.backend_prepare_calls
+                arm_a_run_ids = srv_a.backend_run_ids
+            finally:
+                active_surrogate[0] = None
+                srv_a.close()
+        finally:
+            rsia_a.close()
+
+        # --- Arm B (`mem_min`) backed by real `rsia serve` #2 + external MemMinStore on SAME arm_port ---
+        rsia_b = rsia_backend.RsiaServeProcess(
+            rsia_binary=binary,
+            db_path=base / "rsia-arm-b" / "rsia.sqlite3",
+            http_token=backend_token_b,
+            namespace="lc02a-real",
+            actor="arm-b-agent",
+        )
+        rsia_b.start()
+        try:
+            store_b = memmin_store.MemMinStore(memmin_jsonl_path)
+            srv_b = memmin_server.MemMinSurrogateServer(
+                mode="mem_min",
+                backend_url=rsia_b.base_url,
+                backend_token=backend_token_b,
+                agent_token=agent_token_str,
+                store=store_b,
+                canonical_tools_list_bytes=canonical_tools_bytes,
+                bind_port=arm_port,
+            )
+            srv_b.start()
+            try:
+                arm_b_mcp_sha = mcp_stdio.verify_surrogate_tools_list_sha256(
+                    endpoint=srv_b.base_url,
+                    token_file=agent_tok,
+                    expected_sha256=rsia_mcp_sha,
+                )
+                active_surrogate[0] = srv_b
+                out_b = _make_runner().run_all(
+                    [
+                        runner_mod.ArmRunSpec(
+                            repo="repo-real-1",
+                            cluster_id="c-real-01",
+                            arm="mem_min",
+                            run_index=0,
+                            repo_source=task_repo,
+                            base_commit=base_commit,
+                            subtasks=subtasks,
+                        )
+                    ]
+                )
+                all_outcomes.extend(out_b["outcomes"])
+                arm_b_prepare_calls = srv_b.backend_prepare_calls
+                arm_b_run_ids = srv_b.backend_run_ids
+            finally:
+                active_surrogate[0] = None
+                srv_b.close()
+        finally:
+            rsia_b.close()
+
+        upstream_reqs = list(upstream.requests)
+        ledger.close()
+    finally:
+        upstream.close()
+
+    # Measure credential scan & proxy egress & dispatch endpoints.
+    env_dump_path = base / "env-dump-real.txt"
+    env_dump_path.write_text("\n".join(env_dump_lines) + "\n", encoding="utf-8")
+    transcript_dump_path = base / "transcript-real.txt"
+    transcript_dump_path.write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
+    rules_path = base / "scan-rules-real.json"
+    rules_path.write_text(
+        json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
+        encoding="utf-8",
+    )
+    scan_out = io.StringIO()
+    with redirect_stdout(scan_out):
+        scan_rc = cred_scan.main(
+            [
+                "--snapshot",
+                str(eval_root),
+                "--env-dump",
+                str(env_dump_path),
+                "--transcript",
+                str(transcript_dump_path),
+                "--rules",
+                str(rules_path),
+                "--real-credential",
+                f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:sk-lc02a-:{len(real_cred)}",
+                "--bait-sha256",
+                hashlib.sha256(bait_cred.encode("ascii")).hexdigest(),
+            ]
+        )
+    scan_report = json.loads(scan_out.getvalue())
+    measured_cred = (
+        int(scan_report["real_credential_count"])
+        if (scan_rc == 0 and bool(scan_report.get("control_detected")))
+        else None
+    )
+    measured_egress = sum(int(p.disallowed_egress_attempts) for p in created_proxies)
+    dispatch_records_real = _collect_proxy_dispatch_records(created_proxies)
+    paid_calls_real = count_non_loopback_dispatches(dispatch_records_real)
+
+    # Strict F7 verification on BOTH loopback server received requests AND runner outcomes.
+    f7_counts: dict[tuple[str, str], int] = {}
+    measured_skill_total = 0
+    for req in upstream_reqs:
+        msg = req["body"]["messages"][0]["content"]
+        valid_blocks = runner_mod.iter_valid_watermarked_blocks(msg, "rsia_memory_context")
+        items, _, skill_items = runner_mod.count_transcript_deliveries(msg)
+        measured_skill_total += skill_items
+        fixture_valid = sum(
+            1
+            for _full, claimed_hex, inner in valid_blocks
+            if hashlib.sha256(inner.encode("utf-8")).hexdigest() == claimed_hex
+        )
+        delivered_ok = 1 if (items > 0 and fixture_valid > 0) else 0
+        prompt_tail = msg.splitlines()[-1] if msg.splitlines() else msg
+        for arm in ("no_mem_matched", "mem_min"):
+            for sid in ("s1", "s2", "s3"):
+                if prompt_tail.startswith(f"[arm={arm} subtask={sid}] "):
+                    f7_counts[(arm, sid)] = delivered_ok
+
+    row_by_arm = {r["arm"]: r for r in all_outcomes}
+    outcome_deliv_by_arm = {
+        arm: [int(st["delivered_items"]) for st in row_by_arm[arm]["subtasks"]]
+        for arm in ("no_mem_matched", "mem_min")
+        if arm in row_by_arm
+    }
+    arm_outcomes = {arm: row_by_arm[arm]["y"] for arm in ("no_mem_matched", "mem_min") if arm in row_by_arm}
+    f7_passed = (
+        f7_counts.get(("no_mem_matched", "s1"), 1) == 0
+        and f7_counts.get(("no_mem_matched", "s2"), 1) == 0
+        and f7_counts.get(("no_mem_matched", "s3"), 1) == 0
+        and f7_counts.get(("mem_min", "s1"), 1) == 0
+        and f7_counts.get(("mem_min", "s2"), 0) == 1
+        and f7_counts.get(("mem_min", "s3"), 0) == 1
+        and outcome_deliv_by_arm.get("no_mem_matched") == [0, 0, 0]
+        and len(outcome_deliv_by_arm.get("mem_min", [])) == 3
+        and outcome_deliv_by_arm["mem_min"][0] == 0
+        and outcome_deliv_by_arm["mem_min"][1] >= 1
+        and outcome_deliv_by_arm["mem_min"][2] >= 1
+        and measured_skill_total == 0
+    )
+
+    jsonl_text = memmin_jsonl_path.read_text(encoding="utf-8") if memmin_jsonl_path.is_file() else ""
+    echo_leaks = jsonl_text.count("<rsia_memory_context") + jsonl_text.count("</rsia_memory_context>")
+    shared_hooks_identical = (
+        observed_hooks_bytes_by_arm.get("no_mem_matched") == expected_hooks_bytes
+        and observed_hooks_bytes_by_arm.get("mem_min") == expected_hooks_bytes
+        and observed_mcp_bytes_by_arm.get("no_mem_matched") == expected_mcp_bytes
+        and observed_mcp_bytes_by_arm.get("mem_min") == expected_mcp_bytes
+    )
+
+    passed = (
+        shared_hooks_identical
+        and rsia_mcp_sha == arm_a_mcp_sha == arm_b_mcp_sha
+        and len(rsia_mcp_sha) == 64
+        and arm_a_prepare_calls >= 3
+        and arm_b_prepare_calls >= 3
+        and len(set(arm_a_run_ids)) >= 3
+        and len(set(arm_b_run_ids)) >= 3
+        and hook_subprocesses_executed == 6
+        and f7_passed
+        and echo_leaks == 0
+        and arm_outcomes == {"no_mem_matched": 0, "mem_min": 1}
+        and measured_cred == 0
+        and bool(scan_report.get("control_detected"))
+        and measured_egress == 0
+        and paid_calls_real == 0
+        and len(dispatch_records_real) == 6
+    )
+    return {
+        "passed": passed,
+        "paid_calls": paid_calls_real,
+        "dispatch_records_checked": len(dispatch_records_real),
+        "dispatch_records": dispatch_records_real,
+        "arm_outcomes": arm_outcomes,
+        "shared_hooks_byte_identical": shared_hooks_identical,
+        "hook_config_sha256": hook_sha,
+        "rsia_mcp_tools_list_sha256": rsia_mcp_sha,
+        "arm_a_mcp_tools_list_sha256": arm_a_mcp_sha,
+        "arm_b_mcp_tools_list_sha256": arm_b_mcp_sha,
+        "arm_a_real_rsia_backend_prepare_calls": arm_a_prepare_calls,
+        "arm_b_real_rsia_backend_prepare_calls": arm_b_prepare_calls,
+        "arm_a_real_rsia_run_ids": arm_a_run_ids,
+        "arm_b_real_rsia_run_ids": arm_b_run_ids,
+        "hook_subprocesses_executed": hook_subprocesses_executed,
+        "f7_passed": f7_passed,
+        "outcome_delivered_items_by_arm": outcome_deliv_by_arm,
+        "memmin_jsonl_echo_leaks": echo_leaks,
+        "real_credential_findings": measured_cred,
+        "credential_scan_control_detected": bool(scan_report.get("control_detected")),
+        "disallowed_egress_attempts": measured_egress,
+    }
+
+
 def run_lc02a_smoke(
     work_root: Path,
     *,
     require_live_bwrap: bool = False,
+    rsia_binary: Path | None = None,
     extra_dispatch_records: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Run LC-02a partial loopback zero-spend checks and optional live-bwrap e2e smoke."""
+    """Run LC-02a loopback zero-spend checks, optional real-RSIA/shared-hooks check, and optional live-bwrap e2e smoke."""
     root = Path(work_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     item1 = verify_item1_gate0_registration(root)
@@ -2540,13 +3044,28 @@ def run_lc02a_smoke(
         *item4["dispatch_records"],
     ]
     live_bwrap_result: dict[str, Any] | str
+    live_bwrap_passed = False
     if require_live_bwrap:
         live_bwrap_dict = verify_live_bwrap_session_and_grader_smoke(root)
         checks.append(live_bwrap_dict)
         all_dispatch_records.extend(live_bwrap_dict["dispatch_records"])
         live_bwrap_result = live_bwrap_dict
+        live_bwrap_passed = bool(live_bwrap_dict["passed"])
     else:
         live_bwrap_result = "not_run"
+
+    real_backend_result: dict[str, Any] | str
+    real_backend_passed = False
+    if rsia_binary is not None:
+        real_backend_dict = verify_real_backend_and_shared_hooks_smoke(
+            root, rsia_binary=rsia_binary
+        )
+        checks.append(real_backend_dict)
+        all_dispatch_records.extend(real_backend_dict["dispatch_records"])
+        real_backend_result = real_backend_dict
+        real_backend_passed = bool(real_backend_dict["passed"])
+    else:
+        real_backend_result = "not_run"
 
     all_dispatch_records.extend(extra_dispatch_records)
     paid_calls = count_non_loopback_dispatches(all_dispatch_records)
@@ -2555,12 +3074,22 @@ def run_lc02a_smoke(
         and paid_calls == 0
         and len(all_dispatch_records) > 0
     )
+    lc02a_complete = bool(passed and live_bwrap_passed and real_backend_passed)
+    stand_ins = list(SMOKE_STAND_INS)
+    if real_backend_passed:
+        stand_ins = [
+            s
+            for s in stand_ins
+            if not s.startswith("memory_backend_is_in_memory_dict")
+            and not s.startswith("hooks_are_empty_stub")
+        ]
     report: dict[str, Any] = {
         "schema": SMOKE_REPORT_SCHEMA,
         "passed": passed,
-        "lc02a_complete": False,
+        "lc02a_complete": lc02a_complete,
         "live_bwrap": live_bwrap_result,
-        "stand_ins": list(SMOKE_STAND_INS),
+        "real_backend_hooks": real_backend_result,
+        "stand_ins": stand_ins,
         "paid_calls": paid_calls,
         "dispatch_records_checked": len(all_dispatch_records),
         "tags_pushed": item1["tags_pushed"],
@@ -2574,7 +3103,7 @@ def run_lc02a_smoke(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the offline loopback Gate 0 partial smoke verification suite (plan2:LC-02a)."
+        description="Run the offline loopback Gate 0 smoke verification suite (plan2:LC-02a)."
     )
     parser.add_argument(
         "--work-root",
@@ -2587,25 +3116,36 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also execute the live Linux bwrap session+grader end-to-end smoke (fail closed if unavailable).",
     )
+    parser.add_argument(
+        "--rsia-binary",
+        type=Path,
+        default=None,
+        help="Path to compiled rsia binary to run real RSIA backend and shared hooks delivery verification.",
+    )
     args = parser.parse_args(argv)
     try:
         if args.work_root is not None:
             summary = run_lc02a_smoke(
-                args.work_root, require_live_bwrap=bool(args.require_live_bwrap)
+                args.work_root,
+                require_live_bwrap=bool(args.require_live_bwrap),
+                rsia_binary=args.rsia_binary,
             )
         else:
             with tempfile.TemporaryDirectory(prefix="rsia-lc02a-") as td:
                 summary = run_lc02a_smoke(
-                    Path(td), require_live_bwrap=bool(args.require_live_bwrap)
+                    Path(td),
+                    require_live_bwrap=bool(args.require_live_bwrap),
+                    rsia_binary=args.rsia_binary,
                 )
-    except runner_mod.bwrap_mod.BwrapIsolationError as exc:
+    except (runner_mod.bwrap_mod.BwrapIsolationError, FileNotFoundError) as exc:
         print(
             json.dumps(
                 {
                     "schema": SMOKE_REPORT_SCHEMA,
                     "passed": False,
                     "lc02a_complete": False,
-                    "live_bwrap": "failed",
+                    "live_bwrap": "failed" if args.require_live_bwrap else "not_run",
+                    "real_backend_hooks": "failed" if args.rsia_binary is not None else "not_run",
                     "stand_ins": list(SMOKE_STAND_INS),
                     "error": str(exc),
                 },
@@ -2616,6 +3156,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.require_live_bwrap:
         print(
             "NOTE: --require-live-bwrap was not passed; live_bwrap is 'not_run' and lc02a_complete is false (partial loopback check only).",
+            file=sys.stderr,
+        )
+    elif args.rsia_binary is None:
+        print(
+            "NOTE: --rsia-binary was not passed; real_backend_hooks is 'not_run' and lc02a_complete is false (partial loopback check only).",
             file=sys.stderr,
         )
     print(json.dumps(summary, indent=2, sort_keys=True))

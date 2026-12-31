@@ -496,6 +496,366 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
         self.assertNotIn("run_live_lc02a_bwrap_e2e_assertions", src)
         self.assertNotIn("test_lc02a_bwrap_e2e_linux", src)
 
+    def test_memmin_store_bm25_top5_4kib_watermark_and_echo_stripping(self) -> None:
+        """Mem-Min JSONL store enforces empty->None, deterministic extraction, BM25Plus Top-5 recency tie-break, <=4KiB cap, valid watermark, and echo stripping."""
+        from eval.memmin import store as memmin_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl_path = Path(tmp) / "memmin.jsonl"
+            store = memmin_store.MemMinStore(jsonl_path)
+            self.assertIsNone(store.recall("fix router timeout"))
+
+            # Ingest 7 distinct records plus a valid watermarked echo that MUST be stripped.
+            valid_echo = self.smoke.runner_mod.format_watermarked_block(
+                "rsia_memory_context",
+                "<item>ECHO_POISON_TOKEN_MUST_NOT_BE_STORED</item>",
+            )
+            added1 = store.ingest_transcript(
+                "arm-1",
+                "s1",
+                f"{valid_echo}\ndiscovery: router timeout happens in auth_cache retry loop\n",
+            )
+            self.assertGreaterEqual(added1, 1)
+            self.assertEqual(os.stat(jsonl_path).st_mode & 0o777, 0o600)
+            raw_jsonl = jsonl_path.read_text(encoding="utf-8")
+            self.assertNotIn("ECHO_POISON_TOKEN_MUST_NOT_BE_STORED", raw_jsonl)
+            self.assertNotIn("<rsia_memory_context", raw_jsonl)
+
+            for i in range(6):
+                store.ingest_transcript(
+                    "arm-1",
+                    f"s{i + 2}",
+                    f"discovery: note_{i} shared_keyword_alpha detail_{i}\n",
+                )
+
+            recalled = store.recall("shared_keyword_alpha", max_items=5, max_bytes=4096)
+            self.assertIsNotNone(recalled)
+            assert recalled is not None
+            self.assertLessEqual(recalled["bytes"], 4096)
+            self.assertLessEqual(len(recalled["delivered_ids"]), 5)
+            # Recency tie-break: most recent note_5 must appear before note_0.
+            self.assertIn("note_5", recalled["text"])
+            self.assertNotIn("note_0", recalled["text"])
+            items, mem_bytes, skills = self.smoke.runner_mod.count_transcript_deliveries(
+                recalled["text"]
+            )
+            self.assertEqual(items, len(recalled["delivered_ids"]))
+            self.assertEqual(mem_bytes, recalled["bytes"])
+            self.assertEqual(skills, 0)
+
+            # Oversize cap: <= 4096 inner bytes strictly enforced.
+            store_big = memmin_store.MemMinStore(Path(tmp) / "big.jsonl")
+            for i in range(10):
+                store_big.ingest_transcript(
+                    "arm-big",
+                    f"s{i}",
+                    f"discovery: cap_probe_{i} " + ("x" * 1200) + "\n",
+                )
+            big_rec = store_big.recall("cap_probe_0", max_items=5, max_bytes=4096)
+            self.assertIsNotNone(big_rec)
+            assert big_rec is not None
+            self.assertLessEqual(big_rec["bytes"], 4096)
+            self.assertGreaterEqual(
+                self.smoke.runner_mod.count_transcript_deliveries(big_rec["text"])[0], 1
+            )
+
+    def test_memmin_surrogate_hook_recall_and_mcp_stdio_contract_offline(self) -> None:
+        """MemMinSurrogateServer, hook_recall.py, and mcp_stdio.py enforce auth, Arm A null recall, Mem-Min watermarked recall, tamper fail-closed, and tools/list SHA-256 matching."""
+        import hashlib
+        import subprocess
+        from eval.memmin import mcp_stdio, server as memmin_server, store as memmin_store
+
+        backend_prepare_calls: list[dict[str, Any]] = []
+        backend_lock = threading.Lock()
+        backend_token = "backend-secret-token-0123456789"
+        agent_token = "sandbox-agent-token-0123456789"
+
+        class _StubRsiaHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send(self, code: int, obj: Any) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path == "/healthz":
+                    self._send(200, {"status": "ok"})
+                    return
+                if self.headers.get("Authorization") != f"Bearer {backend_token}":
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                if self.path == "/v2/health":
+                    self._send(200, {"schema_version": "rsia.health.v2", "memory_banks": []})
+                    return
+                self._send(200, {"status": "ok"})
+
+            def do_POST(self) -> None:
+                if self.headers.get("Authorization") != f"Bearer {backend_token}":
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/v1/tools/prepare":
+                    with backend_lock:
+                        idx = len(backend_prepare_calls) + 1
+                        backend_prepare_calls.append(body)
+                    self._send(
+                        200,
+                        {
+                            "run": {"id": f"run-stub-{idx:04d}", "snapshot_digest": "a" * 64},
+                            "skills": [],
+                            "limitations": ["memory_benefit_unverified"],
+                        },
+                    )
+                    return
+                self._send(200, {"ok": True, "path": self.path, "echo": body})
+
+        class _Threaded(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        backend_srv = _Threaded(("127.0.0.1", 0), _StubRsiaHandler)
+        b_host, b_port = backend_srv.server_address
+        b_thread = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        b_thread.start()
+        canonical_tools = json.dumps(
+            {"tools": [{"name": "evo_prepare"}, {"name": "evo_feedback"}, {"name": "evo_propose"}, {"name": "evo_inspect"}]},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                tok_file = tmp_p / "agent.token"
+                tok_file.write_text(agent_token + "\n", encoding="utf-8")
+                os.chmod(tok_file, 0o600)
+                bad_tok_file = tmp_p / "bad.token"
+                bad_tok_file.write_text("wrong-token-0000000000000000\n", encoding="utf-8")
+                os.chmod(bad_tok_file, 0o600)
+
+                # Arm A (no_mem_matched): forwards prepare to backend, always returns memory_context=None, discards ingest.
+                srv_a = memmin_server.MemMinSurrogateServer(
+                    mode="no_mem_matched",
+                    backend_url=f"http://{b_host}:{b_port}",
+                    backend_token=backend_token,
+                    agent_token=agent_token,
+                    store=None,
+                    canonical_tools_list_bytes=canonical_tools,
+                )
+                srv_a.start()
+                try:
+                    # Wrong token rejected by hook_recall.py (fail closed).
+                    bad_hook = subprocess.run(
+                        [
+                            sys.executable, "-I", "-B",
+                            str(REPO_ROOT / "eval" / "memmin" / "hook_recall.py"),
+                            "--endpoint", srv_a.base_url,
+                            "--token-file", str(bad_tok_file),
+                            "--request-key", "rk-bad",
+                            "--goal", "solve step 1",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertNotEqual(bad_hook.returncode, 0)
+                    self.assertEqual(bad_hook.stdout, "")
+
+                    # Arm A ingest must be discarded; hook_recall.py prints empty stdout.
+                    srv_a.ingest_session_transcript("arm-a", "s1", "discovery: secret step3 key\n")
+                    ok_a = subprocess.run(
+                        [
+                            sys.executable, "-I", "-B",
+                            str(REPO_ROOT / "eval" / "memmin" / "hook_recall.py"),
+                            "--endpoint", srv_a.base_url,
+                            "--token-file", str(tok_file),
+                            "--request-key", "rk-a-1",
+                            "--goal", "solve step3 key",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(ok_a.returncode, 0, ok_a.stderr)
+                    self.assertEqual(ok_a.stdout, "")
+                    self.assertEqual(srv_a.backend_prepare_calls, 1)
+
+                    # mcp_stdio.py tools/list SHA-256 matches canonical bytes; mismatch fails closed.
+                    expected_sha = hashlib.sha256(canonical_tools).hexdigest()
+                    got_sha = mcp_stdio.verify_surrogate_tools_list_sha256(
+                        endpoint=srv_a.base_url,
+                        token_file=tok_file,
+                        expected_sha256=expected_sha,
+                    )
+                    self.assertEqual(got_sha, expected_sha)
+                    with self.assertRaises(RuntimeError):
+                        mcp_stdio.verify_surrogate_tools_list_sha256(
+                            endpoint=srv_a.base_url,
+                            token_file=tok_file,
+                            expected_sha256="0" * 64,
+                        )
+                finally:
+                    srv_a.close()
+
+                # Arm B (mem_min): preserves backend prepare + recalls valid watermarked memory via hook_recall.py.
+                store_b = memmin_store.MemMinStore(tmp_p / "memmin-b.jsonl")
+                srv_b = memmin_server.MemMinSurrogateServer(
+                    mode="mem_min",
+                    backend_url=f"http://{b_host}:{b_port}",
+                    backend_token=backend_token,
+                    agent_token=agent_token,
+                    store=store_b,
+                    canonical_tools_list_bytes=canonical_tools,
+                )
+                srv_b.start()
+                try:
+                    # Subtask 1 (empty store) -> empty stdout.
+                    s1 = subprocess.run(
+                        [
+                            sys.executable, "-I", "-B",
+                            str(REPO_ROOT / "eval" / "memmin" / "hook_recall.py"),
+                            "--endpoint", srv_b.base_url,
+                            "--token-file", str(tok_file),
+                            "--request-key", "rk-b-1",
+                            "--goal", "advance step 1",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(s1.returncode, 0, s1.stderr)
+                    self.assertEqual(s1.stdout, "")
+
+                    # Ingest discovery after subtask 1, then subtask 2 hook MUST emit valid watermarked block.
+                    srv_b.ingest_session_transcript(
+                        "arm-b", "s1", "discovery: step2_clue use_fast_path\n"
+                    )
+                    s2 = subprocess.run(
+                        [
+                            sys.executable, "-I", "-B",
+                            str(REPO_ROOT / "eval" / "memmin" / "hook_recall.py"),
+                            "--endpoint", srv_b.base_url,
+                            "--token-file", str(tok_file),
+                            "--request-key", "rk-b-2",
+                            "--goal", "advance step2_clue",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(s2.returncode, 0, s2.stderr)
+                    items, mem_bytes, skills = self.smoke.runner_mod.count_transcript_deliveries(
+                        s2.stdout
+                    )
+                    self.assertEqual(items, 1)
+                    self.assertGreater(mem_bytes, 0)
+                    self.assertEqual(skills, 0)
+                    self.assertEqual(srv_b.backend_prepare_calls, 2)
+                finally:
+                    srv_b.close()
+        finally:
+            backend_srv.shutdown()
+            backend_srv.server_close()
+            b_thread.join(timeout=2.0)
+
+        self.assertEqual(len(backend_prepare_calls), 3)
+
+    def test_real_backend_smoke_fails_closed_when_rsia_binary_missing(self) -> None:
+        """Real-backend smoke fails closed on missing rsia binary; omitting --rsia-binary keeps lc02a_complete=False."""
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "no-such-rsia"
+            with self.assertRaises(FileNotFoundError):
+                self.smoke.verify_real_backend_and_shared_hooks_smoke(
+                    Path(tmp), rsia_binary=missing
+                )
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = self.smoke.main(["--work-root", tmp, "--rsia-binary", str(missing)])
+            self.assertNotEqual(rc, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["passed"])
+            self.assertFalse(payload["lc02a_complete"])
+
+    def test_real_rsia_backend_and_shared_hooks_end_to_end_smoke(self) -> None:
+        """Real rsia serve + rsia mcp backend on BOTH arms with byte-identical shared hooks and verified F7 delivery."""
+        env_bin = os.environ.get("RSIA_BINARY")
+        if env_bin:
+            rsia_bin = Path(env_bin).resolve(strict=True)
+        else:
+            candidate = REPO_ROOT / "target" / "debug" / "rsia"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                rsia_bin = candidate.resolve()
+            else:
+                raise unittest.SkipTest(
+                    "rsia binary not built; set RSIA_BINARY or build target/debug/rsia to run real-backend LC-02a smoke"
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self.smoke.verify_real_backend_and_shared_hooks_smoke(
+                Path(tmp), rsia_binary=rsia_bin
+            )
+        self.assertTrue(res["passed"], f"real backend smoke failed: {res!r}")
+        self.assertEqual(res["paid_calls"], 0)
+        self.assertEqual(res["arm_outcomes"], {"no_mem_matched": 0, "mem_min": 1})
+        self.assertTrue(res["shared_hooks_byte_identical"])
+        self.assertEqual(len(res["hook_config_sha256"]), 64)
+        self.assertEqual(res["rsia_mcp_tools_list_sha256"], res["arm_a_mcp_tools_list_sha256"])
+        self.assertEqual(res["rsia_mcp_tools_list_sha256"], res["arm_b_mcp_tools_list_sha256"])
+        self.assertGreaterEqual(res["arm_a_real_rsia_backend_prepare_calls"], 3)
+        self.assertGreaterEqual(res["arm_b_real_rsia_backend_prepare_calls"], 3)
+        self.assertGreaterEqual(len(res["arm_a_real_rsia_run_ids"]), 3)
+        self.assertGreaterEqual(len(res["arm_b_real_rsia_run_ids"]), 3)
+        self.assertEqual(res["hook_subprocesses_executed"], 6)
+        self.assertTrue(res["f7_passed"])
+        self.assertEqual(res["outcome_delivered_items_by_arm"]["no_mem_matched"], [0, 0, 0])
+        self.assertEqual(res["outcome_delivered_items_by_arm"]["mem_min"][0], 0)
+        self.assertGreaterEqual(res["outcome_delivered_items_by_arm"]["mem_min"][1], 1)
+        self.assertGreaterEqual(res["outcome_delivered_items_by_arm"]["mem_min"][2], 1)
+        self.assertEqual(res["memmin_jsonl_echo_leaks"], 0)
+        self.assertEqual(res["real_credential_findings"], 0)
+        self.assertTrue(res["credential_scan_control_detected"])
+        self.assertEqual(res["disallowed_egress_attempts"], 0)
+
+        # Verify lc02a_complete stays False without --require-live-bwrap and turns True ONLY when BOTH
+        # real_backend_hooks AND live_bwrap pass alongside all items.
+        bwrap_mod = self.smoke.runner_mod.bwrap_mod
+        with tempfile.TemporaryDirectory() as tmp2:
+            partial = self.smoke.run_lc02a_smoke(
+                Path(tmp2), require_live_bwrap=False, rsia_binary=rsia_bin
+            )
+            self.assertTrue(partial["passed"])
+            self.assertFalse(partial["lc02a_complete"])
+            self.assertEqual(partial["live_bwrap"], "not_run")
+            self.assertTrue(partial["real_backend_hooks"]["passed"])
+
+        with tempfile.TemporaryDirectory() as tmp3:
+            with mock.patch.object(
+                self.smoke,
+                "verify_live_bwrap_session_and_grader_smoke",
+                return_value={
+                    "passed": True,
+                    "paid_calls": 0,
+                    "dispatch_records_checked": 6,
+                    "dispatch_records": [
+                        {"endpoint": "http://127.0.0.1:18080/v1/messages", "host": "127.0.0.1", "port": 18080, "allowed": True, "is_model_endpoint": True}
+                    ] * 6,
+                    "bwrap_self_check_ok": True,
+                },
+            ):
+                full = self.smoke.run_lc02a_smoke(
+                    Path(tmp3), require_live_bwrap=True, rsia_binary=rsia_bin
+                )
+            self.assertTrue(full["passed"])
+            self.assertTrue(full["lc02a_complete"])
+            self.assertEqual(full["paid_calls"], 0)
+            self.assertTrue(full["real_backend_hooks"]["passed"])
+            self.assertTrue(full["live_bwrap"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()
