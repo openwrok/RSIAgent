@@ -1558,32 +1558,73 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     request_queue_size = 128
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._serve_lock = threading.Lock()
+        self._serve_lock = threading.RLock()
         self._stop_requested = False
         self._serving = False
         super().__init__(*args, **kwargs)
 
+    @staticmethod
+    def _serve_lock_rc(lock: threading.RLock) -> int:
+        is_owned_fn = getattr(lock, "_is_owned", None)
+        if callable(is_owned_fn) and not is_owned_fn():
+            return 0
+        rc_fn = getattr(lock, "_recursion_count", None)
+        if callable(rc_fn):
+            return int(rc_fn())
+        raw_count = getattr(lock, "_count", None)
+        return raw_count if type(raw_count) is int else 0
+
     def serve_forever(self, poll_interval: float = 0.5) -> None:
-        with self._serve_lock:
-            if self._stop_requested:
-                return
-            self._serving = True
+        should_serve = False
+        before_rc = self._serve_lock_rc(self._serve_lock)
+        try:
+            with self._serve_lock:
+                if not self._stop_requested:
+                    self._serving = True
+                    should_serve = True
+        except BaseException:
+            while self._serve_lock_rc(self._serve_lock) > before_rc:
+                self._serve_lock.release()
+            raise
+        if not should_serve:
+            return
         try:
             super().serve_forever(poll_interval=poll_interval)
         finally:
-            with self._serve_lock:
-                self._serving = False
+            fin_rc = self._serve_lock_rc(self._serve_lock)
+            try:
+                with self._serve_lock:
+                    self._serving = False
+            except BaseException:
+                while self._serve_lock_rc(self._serve_lock) > fin_rc:
+                    self._serve_lock.release()
+                raise
 
     def mark_stop_requested(self) -> bool:
         """Atomically request stop; return True iff serve_forever is currently active."""
-        with self._serve_lock:
-            self._stop_requested = True
-            return self._serving
+        was_serving = False
+        before_rc = self._serve_lock_rc(self._serve_lock)
+        try:
+            with self._serve_lock:
+                self._stop_requested = True
+                was_serving = self._serving
+        except BaseException:
+            while self._serve_lock_rc(self._serve_lock) > before_rc:
+                self._serve_lock.release()
+            raise
+        return was_serving
 
     def shutdown(self) -> None:
-        with self._serve_lock:
-            self._stop_requested = True
-            need_super = self._serving
+        need_super = False
+        before_rc = self._serve_lock_rc(self._serve_lock)
+        try:
+            with self._serve_lock:
+                self._stop_requested = True
+                need_super = self._serving
+        except BaseException:
+            while self._serve_lock_rc(self._serve_lock) > before_rc:
+                self._serve_lock.release()
+            raise
         if need_super:
             super().shutdown()
 
@@ -2122,55 +2163,65 @@ class MeteringProxyServer:
             raise RuntimeError(
                 "metering proxy is closing or closed; complete close() and construct a new instance"
             )
-        with self._close_lock:
+        before_rc = self._lock_recursion_count(self._close_lock)
+        try:
+            with self._close_lock:
+                self._start_locked()
+        except BaseException:
+            if before_rc is not None:
+                while (self._lock_recursion_count(self._close_lock) or 0) > before_rc:
+                    self._close_lock.release()
+            raise
+
+    def _start_locked(self) -> None:
+        if self._closing:
+            raise RuntimeError(
+                "metering proxy is closing or closed; complete close() and construct a new instance"
+            )
+        if (
+            self._started_cleanly
+            and self._server is not None
+            and self._thread is not None
+            and self._thread.is_alive()
+        ):
+            return
+        if (
+            self._start_attempted
+            or self._server is not None
+            or self._thread is not None
+            or self._registered_with_gate
+            or self._gate_has_proxy_registered(self.config.dispatch_gate, self._proxy_id)
+        ):
+            raise RuntimeError(
+                "metering proxy has incomplete or interrupted lifecycle state; "
+                "complete close() and construct a new instance"
+            )
+        handler_cls = self._make_handler_class()
+        self._start_attempted = True
+        try:
+            self._server = _QuietThreadingHTTPServer(
+                (self.bind_host, self.config.bind_port), handler_cls
+            )
+            self.port = int(self._server.server_address[1])
             if self._closing:
-                raise RuntimeError(
-                    "metering proxy is closing or closed; complete close() and construct a new instance"
-                )
-            if (
-                self._started_cleanly
-                and self._server is not None
-                and self._thread is not None
-                and self._thread.is_alive()
-            ):
-                return
-            if (
-                self._start_attempted
-                or self._server is not None
-                or self._thread is not None
-                or self._registered_with_gate
-                or self._gate_has_proxy_registered(self.config.dispatch_gate, self._proxy_id)
-            ):
-                raise RuntimeError(
-                    "metering proxy has incomplete or interrupted lifecycle state; "
-                    "complete close() and construct a new instance"
-                )
-            handler_cls = self._make_handler_class()
-            self._start_attempted = True
-            try:
-                self._server = _QuietThreadingHTTPServer(
-                    (self.bind_host, self.config.bind_port), handler_cls
-                )
-                self.port = int(self._server.server_address[1])
-                if self._closing:
-                    raise RuntimeError("metering proxy was closed during start()")
-                reg_fn = getattr(self.config.dispatch_gate, "register_proxy", None)
-                if callable(reg_fn):
-                    self._registered_with_gate = True
-                    reg_fn(self._proxy_id)
-                if self._closing:
-                    raise RuntimeError("metering proxy was closed during start()")
-                self._thread = threading.Thread(
-                    target=self._server.serve_forever,
-                    kwargs={"poll_interval": 0.05},
-                    daemon=True,
-                )
-                self._thread.start()
-                self._started_cleanly = True
-            except BaseException:
-                self._closing = True
-                self._run_cleanup_locked()
-                raise
+                raise RuntimeError("metering proxy was closed during start()")
+            reg_fn = getattr(self.config.dispatch_gate, "register_proxy", None)
+            if callable(reg_fn):
+                self._registered_with_gate = True
+                reg_fn(self._proxy_id)
+            if self._closing:
+                raise RuntimeError("metering proxy was closed during start()")
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+            )
+            self._thread.start()
+            self._started_cleanly = True
+        except BaseException:
+            self._closing = True
+            self._run_cleanup_locked()
+            raise
 
     @staticmethod
     def _gate_ledger_closed(gate: Any) -> bool:
@@ -2184,10 +2235,19 @@ class MeteringProxyServer:
         if not isinstance(active, (set, frozenset)):
             return False
         lock = getattr(inner, "_lock", None)
-        if lock is not None:
-            with lock:
-                return str(proxy_id) in active
-        return str(proxy_id) in active
+        if lock is None:
+            return str(proxy_id) in active
+        acquired = False
+        found = False
+        try:
+            acquired = bool(lock.acquire())
+            found = str(proxy_id) in active
+            acquired = lock.release() is not None
+        except BaseException:
+            if acquired:
+                acquired = lock.release() is not None
+            raise
+        return found
 
     @staticmethod
     def _lock_recursion_count(lock: Any) -> int | None:
@@ -2202,65 +2262,85 @@ class MeteringProxyServer:
             return raw_count
         return None
 
+    def _drain_dispatch_serial_lock(self) -> None:
+        # Drain any in-flight serialized model dispatch before signaling gate unregister,
+        # preserving any outer recursion depth if close() was re-entered on a dispatch thread.
+        before_serial_rc = self._lock_recursion_count(self._dispatch_serial_lock)
+        try:
+            with self._dispatch_serial_lock:
+                _drained = True
+        except BaseException:
+            if before_serial_rc is not None:
+                while (
+                    self._lock_recursion_count(self._dispatch_serial_lock) or 0
+                ) > before_serial_rc:
+                    self._dispatch_serial_lock.release()
+            raise
+
+    def _unregister_from_gate(self) -> None:
+        if self._registered_with_gate or self._gate_has_proxy_registered(
+            self.config.dispatch_gate, self._proxy_id
+        ):
+            unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
+            if callable(unreg_fn):
+                try:
+                    unreg_fn(self._proxy_id)
+                except Exception:
+                    if not self._gate_ledger_closed(self.config.dispatch_gate):
+                        raise
+            if not self._gate_ledger_closed(
+                self.config.dispatch_gate
+            ) and self._gate_has_proxy_registered(
+                self.config.dispatch_gate, self._proxy_id
+            ):
+                raise RuntimeError(
+                    "metering proxy remained registered with dispatch gate after unregister"
+                )
+            self._registered_with_gate = False
+
     def _run_cleanup_locked(self) -> None:
         if self._lock_recursion_count(self._close_lock) == 1:
             self._close_depth = 0
-        if self._close_depth > 0:
-            return
-        self._close_depth += 1
-        try:
-            if self._server is not None:
-                if self._thread is not None and (
-                    self._thread.is_alive() or self._server.mark_stop_requested()
-                ):
-                    self._server.shutdown()
-                else:
-                    self._server.mark_stop_requested()
-            if self._thread is not None:
-                if self._thread.ident is not None or self._thread.is_alive():
-                    self._thread.join(timeout=5)
-                    if self._thread.is_alive():
-                        raise RuntimeError(
-                            "metering proxy server thread did not exit before close timeout"
-                        )
-                self._thread = None
-            if self._server is not None:
-                self._server.server_close()
-                self._server = None
-            self.port = 0
-            # Drain any in-flight serialized model dispatch before signaling gate unregister.
-            with self._dispatch_serial_lock:
-                pass
-            while (self._lock_recursion_count(self._dispatch_serial_lock) or 0) > 0:
-                self._dispatch_serial_lock.release()
-            if self._registered_with_gate or self._gate_has_proxy_registered(
-                self.config.dispatch_gate, self._proxy_id
-            ):
-                unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
-                if callable(unreg_fn):
-                    try:
-                        unreg_fn(self._proxy_id)
-                    except Exception:
-                        if not self._gate_ledger_closed(self.config.dispatch_gate):
-                            raise
-                if not self._gate_ledger_closed(
-                    self.config.dispatch_gate
-                ) and self._gate_has_proxy_registered(
-                    self.config.dispatch_gate, self._proxy_id
-                ):
-                    raise RuntimeError(
-                        "metering proxy remained registered with dispatch gate after unregister"
-                    )
-                self._registered_with_gate = False
-        finally:
-            self._close_depth -= 1
+        if self._close_depth == 0:
+            try:
+                self._close_depth = 1
+                if self._server is not None:
+                    if self._thread is not None and (
+                        self._thread.is_alive() or self._server.mark_stop_requested()
+                    ):
+                        self._server.shutdown()
+                    else:
+                        self._server.mark_stop_requested()
+                if self._thread is not None:
+                    if self._thread.ident is not None or self._thread.is_alive():
+                        self._thread.join(timeout=5)
+                        if self._thread.is_alive():
+                            raise RuntimeError(
+                                "metering proxy server thread did not exit before close timeout"
+                            )
+                    self._thread = None
+                if self._server is not None:
+                    self._server.server_close()
+                    self._server = None
+                self.port = 0
+                self._drain_dispatch_serial_lock()
+                self._unregister_from_gate()
+            finally:
+                self._close_depth = 0
 
     def close(self) -> None:
         # Mark closing FIRST so any handler acquiring _dispatch_serial_lock after this point
         # refuses immediately (503, zero outbound, zero gate calls) and start() refuses to run.
         self._closing = True
-        with self._close_lock:
-            self._run_cleanup_locked()
+        before_rc = self._lock_recursion_count(self._close_lock)
+        try:
+            with self._close_lock:
+                self._run_cleanup_locked()
+        except BaseException:
+            if before_rc is not None:
+                while (self._lock_recursion_count(self._close_lock) or 0) > before_rc:
+                    self._close_lock.release()
+            raise
 
     @staticmethod
     def _write_json(

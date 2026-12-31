@@ -4311,6 +4311,100 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 kill_calls[0], 1, "bounded streaming reader must kill oversized git cat-file process"
             )
 
+    def test_streaming_cat_file_enforces_wall_clock_timeout(self) -> None:
+        """Streaming git cat-file enforces cumulative 30s timeout across stall, slow-drip, and post-EOF hang."""
+        import sys
+        import time
+
+        self.assertEqual(getattr(self.mod, "_GIT_COMMAND_TIMEOUT_SECS", None), 30.0)
+        orig_popen = self.mod.subprocess.Popen
+        scripts = (
+            ("silent_stall", "import time; time.sleep(10)"),
+            (
+                "slow_drip",
+                "import sys, time\n"
+                "for _ in range(200):\n"
+                "    sys.stdout.buffer.write(b'x')\n"
+                "    sys.stdout.buffer.flush()\n"
+                "    time.sleep(0.05)\n",
+            ),
+            (
+                "post_eof_hang",
+                "import os, time\n"
+                "os.close(1)\n"
+                "os.close(2)\n"
+                "time.sleep(10)\n",
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td).resolve()
+            for label, py_code in scripts:
+                kill_calls = [0]
+
+                class _StallingPopen(orig_popen):
+                    def __init__(self, _cmd: Any, **kwargs: Any) -> None:
+                        super().__init__(
+                            [sys.executable, "-c", py_code],
+                            stdout=kwargs.get("stdout"),
+                            stderr=kwargs.get("stderr"),
+                        )
+
+                    def kill(self) -> None:
+                        kill_calls[0] += 1
+                        super().kill()
+
+                t0 = time.monotonic()
+                with mock.patch.object(self.mod, "_GIT_COMMAND_TIMEOUT_SECS", 0.25):
+                    with mock.patch.object(self.mod.subprocess, "Popen", _StallingPopen):
+                        with self.assertRaisesRegex(
+                            self.mod.MainDispatchUnreadableError,
+                            "timed out",
+                            msg=f"{label}: expected timeout error",
+                        ):
+                            self.mod._run_git_readonly(
+                                repo, ("cat-file", "blob", "a" * 40), text=False
+                            )
+                elapsed = time.monotonic() - t0
+                self.assertLess(
+                    elapsed,
+                    3.0,
+                    f"{label}: streaming cat-file did not enforce timeout ({elapsed:.2f}s)",
+                )
+                self.assertGreaterEqual(
+                    kill_calls[0],
+                    1,
+                    f"{label}: timed-out git cat-file subprocess must be killed",
+                )
+
+            # Continuous-ready pipe past cumulative deadline (select(timeout=0) stays ready on EOF/data).
+            class _ReadyPipePopen(orig_popen):
+                def __init__(self, _cmd: Any, **kwargs: Any) -> None:
+                    super().__init__(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import sys; sys.stdout.buffer.write(b'a' * 16384); sys.stdout.buffer.flush()",
+                        ],
+                        stdout=kwargs.get("stdout"),
+                        stderr=kwargs.get("stderr"),
+                    )
+                    # Wait for child to finish writing so kernel pipe buffer is 100% readable before select.
+                    self.wait(timeout=5.0)
+
+            ticks = iter([100.0, 101.0, 102.0, 103.0])
+            with mock.patch.object(self.mod, "_GIT_COMMAND_TIMEOUT_SECS", 0.5):
+                with mock.patch.object(self.mod.time, "monotonic", side_effect=lambda: next(ticks, 200.0)):
+                    with mock.patch.object(self.mod.subprocess, "Popen", _ReadyPipePopen):
+                        with self.assertRaisesRegex(
+                            self.mod.MainDispatchUnreadableError,
+                            "timed out",
+                            msg="continuous_ready_past_deadline: expected cumulative timeout",
+                        ):
+                            self.mod._run_git_readonly(
+                                repo, ("cat-file", "blob", "a" * 40), text=False
+                            )
+
 
 if __name__ == "__main__":
     unittest.main()

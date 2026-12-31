@@ -55,15 +55,18 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path, PurePosixPath
+import selectors
 import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Mapping, Sequence
 import zlib
 
 MAIN_REF = "refs/remotes/origin/main"
 MAX_GIT_OBJECT_BYTES = 64 * 1024 * 1024
+_GIT_COMMAND_TIMEOUT_SECS = 30.0
 _HEX_LOWER = frozenset("0123456789abcdef")
 _TREE_MODE_NORMALIZE: Mapping[str, str] = {
     "40000": "040000",
@@ -293,33 +296,75 @@ def _run_git_readonly(
             raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
         assert proc.stdout is not None and proc.stderr is not None
         chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        err_total = 0
         total = 0
+        deadline = time.monotonic() + float(_GIT_COMMAND_TIMEOUT_SECS)
+        sel = selectors.DefaultSelector()
         try:
-            while True:
-                buf = proc.stdout.read(65536)
-                if not buf:
-                    break
-                total += len(buf)
-                if total > MAX_GIT_OBJECT_BYTES:
+            stdout_fd = proc.stdout.fileno()
+            stderr_fd = proc.stderr.fileno()
+            os.set_blocking(stdout_fd, False)
+            os.set_blocking(stderr_fd, False)
+            sel.register(stdout_fd, selectors.EVENT_READ, "stdout")
+            sel.register(stderr_fd, selectors.EVENT_READ, "stderr")
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     proc.kill()
                     raise MainDispatchUnreadableError(
-                        f"git {args[1]} object {args[2]} exceeds size limit"
+                        f"git {args[1]} object {args[2]} read timed out"
                     )
-                chunks.append(buf)
-            err_bytes = proc.stderr.read(65536)
-            rc = proc.wait(timeout=30)
+                ready = sel.select(timeout=remaining)
+                if not ready:
+                    proc.kill()
+                    raise MainDispatchUnreadableError(
+                        f"git {args[1]} object {args[2]} read timed out"
+                    )
+                for key, _events in ready:
+                    try:
+                        buf = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not buf:
+                        sel.unregister(key.fd)
+                        continue
+                    if key.data == "stdout":
+                        total += len(buf)
+                        if total > MAX_GIT_OBJECT_BYTES:
+                            proc.kill()
+                            raise MainDispatchUnreadableError(
+                                f"git {args[1]} object {args[2]} exceeds size limit"
+                            )
+                        chunks.append(buf)
+                    else:
+                        if err_total < 65536:
+                            take = buf[: 65536 - err_total]
+                            err_chunks.append(take)
+                            err_total += len(take)
+            wait_remaining = max(0.01, deadline - time.monotonic())
+            rc = proc.wait(timeout=wait_remaining)
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=rc,
                 stdout=b"".join(chunks),
-                stderr=err_bytes,
+                stderr=b"".join(err_chunks),
             )
         except MainDispatchUnreadableError:
             raise
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            raise MainDispatchUnreadableError(
+                f"git {args[1]} object {args[2]} read timed out"
+            ) from exc
+        except OSError as exc:
             proc.kill()
             raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
         finally:
+            try:
+                sel.close()
+            except OSError:
+                pass
             try:
                 proc.stdout.close()
             except OSError:
@@ -341,7 +386,7 @@ def _run_git_readonly(
             capture_output=True,
             text=text,
             check=False,
-            timeout=30,
+            timeout=float(_GIT_COMMAND_TIMEOUT_SECS),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
