@@ -3872,13 +3872,13 @@ impl ApproveResponse {
             approval_presence: None,
             canary_presence: None,
             activate_presence: None,
-            delivery_environment_digest: None,
+            delivery_environment_digest: release.delivery_environment_digest,
             lineage_parent,
         }
     }
 
     #[cfg(test)]
-    fn into_release(self) -> crate::release_store::PersistentRelease {
+    pub(crate) fn into_release(self) -> crate::release_store::PersistentRelease {
         crate::release_store::PersistentRelease {
             id: self.id,
             schema_version: self.schema_version,
@@ -3896,6 +3896,7 @@ impl ApproveResponse {
             expected_parent_release_id: self.expected_parent_release_id,
             expected_pointer_epoch: self.expected_pointer_epoch,
             state: self.state,
+            delivery_environment_digest: self.delivery_environment_digest,
         }
     }
 }
@@ -49708,6 +49709,7 @@ mod prepare_execution_preflight_tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: crate::release_store::PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
         };
         {
             let serving_ctx =

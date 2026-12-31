@@ -765,22 +765,26 @@ impl ReleaseStore {
                 &edit_manifest_digest,
             )
             .await?;
-        let original_bundle = crate::compiler::read_current_parent_bundle_in_session(
-            &mut session,
-            ctx,
-            &current_candidate.bundle.digest,
-            &current_candidate.environment_digest,
-            current_candidate.revoke_watermark,
-            &mut BTreeSet::new(),
-        )
+        let mut visited = BTreeSet::new();
+        let original_bundle = crate::boxed(|| {
+            crate::compiler::read_current_parent_bundle_in_session(
+                &mut session,
+                ctx,
+                &current_candidate.bundle.digest,
+                &current_candidate.environment_digest,
+                current_candidate.revoke_watermark,
+                &mut visited,
+            )
+        })
         .await?;
-        let delivery_environment_digest =
+        let delivery_environment_digest = crate::boxed(|| {
             crate::delivery_surface::extract_profile_delivery_surface_digest_in_session(
                 &mut session,
                 ctx,
                 &original_bundle.original_baseline,
             )
-            .await?;
+        })
+        .await?;
         let view = read.current_view()?.clone();
         validate_derived_report_storage_binding(&mut session, ctx, &view).await?;
         let pointer = load_pointer(&mut session, ctx, &candidate.profile_id).await?;
@@ -873,7 +877,7 @@ impl ReleaseStore {
                 "source_legacy: formal report is not Current input".into(),
             )));
         }
-        candidate.current().map_err(ApprovalFailure::Other)?;
+        let current_candidate = candidate.current().map_err(ApprovalFailure::Other)?;
         let view = read.current_view().map_err(ApprovalFailure::Other)?.clone();
         validate_derived_report_storage_binding(&mut session, ctx, &view)
             .await
@@ -902,6 +906,29 @@ impl ReleaseStore {
             return Err(ApprovalFailure::MaterialMismatch);
         }
 
+        let mut visited = BTreeSet::new();
+        let original_bundle = crate::boxed(|| {
+            crate::compiler::read_current_parent_bundle_in_session(
+                &mut session,
+                ctx,
+                &current_candidate.bundle.digest,
+                &current_candidate.environment_digest,
+                current_candidate.revoke_watermark,
+                &mut visited,
+            )
+        })
+        .await
+        .map_err(ApprovalFailure::Other)?;
+        let delivery_environment_digest = crate::boxed(|| {
+            crate::delivery_surface::extract_profile_delivery_surface_digest_in_session(
+                &mut session,
+                ctx,
+                &original_bundle.original_baseline,
+            )
+        })
+        .await
+        .map_err(ApprovalFailure::Other)?;
+
         let release_id = format!(
             "release-{}",
             &fingerprint(&(candidate_id, report_id, &view.report_digest))
@@ -924,6 +951,7 @@ impl ReleaseStore {
             expected_parent_release_id: expectations.expected_active_release_id.clone(),
             expected_pointer_epoch: expectations.expected_pointer_epoch,
             state: PersistentReleaseState::Approved,
+            delivery_environment_digest,
         };
 
         // Step (3): existing release idempotency replay vs conflict; never re-compare
@@ -1030,11 +1058,13 @@ impl ReleaseStore {
             return Err(Error::Forbidden);
         }
         revalidate_current_release(&mut session, ctx, &release).await?;
-        crate::delivery_surface::require_release_delivery_surface_current_in_session(
-            &mut session,
-            ctx,
-            &release,
-        )
+        crate::boxed(|| {
+            crate::delivery_surface::require_release_delivery_surface_current_in_session(
+                &mut session,
+                ctx,
+                &release,
+            )
+        })
         .await?;
         release.state = PersistentReleaseState::Canary;
         write_release_state(&mut session, ctx, &release).await?;
@@ -1056,11 +1086,13 @@ impl ReleaseStore {
             return Err(Error::Forbidden);
         }
         revalidate_current_release(&mut session, ctx, &release).await?;
-        crate::delivery_surface::require_release_delivery_surface_current_in_session(
-            &mut session,
-            ctx,
-            &release,
-        )
+        crate::boxed(|| {
+            crate::delivery_surface::require_release_delivery_surface_current_in_session(
+                &mut session,
+                ctx,
+                &release,
+            )
+        })
         .await?;
         cas_pointer_in_session(
             &mut session,
@@ -1701,12 +1733,14 @@ impl ReleaseStore {
         store: &Store,
         request: CompletePrepareRunRequest,
     ) -> Result<LoadedRunApplicationSnapshot> {
-        Self::prepare_complete_run_with_mode(
-            ctx,
-            store,
-            request,
-            crate::delivery_surface::DeliveryMode::Serve,
-        )
+        crate::boxed(|| {
+            Self::prepare_complete_run_with_mode(
+                ctx,
+                store,
+                request,
+                crate::delivery_surface::DeliveryMode::Serve,
+            )
+        })
         .await
     }
     /// Prepares a run using a complete host configuration under an explicit
@@ -1730,21 +1764,23 @@ impl ReleaseStore {
             capability_level: request.capability_level,
         }
         .validate()?;
-        Self::prepare_run_material(
-            ctx,
-            store,
-            PreparedRunMaterial {
-                run_id: request.run_id,
-                profile_id: request.profile_id,
-                system_snapshot: request.system_snapshot.into(),
-                host_surface_id: request.host_surface_id,
-                host_capabilities: request.host_capabilities,
-                task_input_digest: request.task_input_digest,
-                evolution_enabled: request.evolution_enabled,
-                capability_level: request.capability_level,
-                delivery_mode,
-            },
-        )
+        crate::boxed(|| {
+            Self::prepare_run_material(
+                ctx,
+                store,
+                PreparedRunMaterial {
+                    run_id: request.run_id,
+                    profile_id: request.profile_id,
+                    system_snapshot: request.system_snapshot.into(),
+                    host_surface_id: request.host_surface_id,
+                    host_capabilities: request.host_capabilities,
+                    task_input_digest: request.task_input_digest,
+                    evolution_enabled: request.evolution_enabled,
+                    capability_level: request.capability_level,
+                    delivery_mode,
+                },
+            )
+        })
         .await
     }
     async fn prepare_run_material(
@@ -2493,11 +2529,13 @@ impl ReleaseStore {
             ));
         }
         revalidate_current_release(&mut session, ctx, &target).await?;
-        crate::delivery_surface::require_release_delivery_surface_current_in_session(
-            &mut session,
-            ctx,
-            &target,
-        )
+        crate::boxed(|| {
+            crate::delivery_surface::require_release_delivery_surface_current_in_session(
+                &mut session,
+                ctx,
+                &target,
+            )
+        })
         .await?;
         cas_pointer_in_session(
             &mut session,

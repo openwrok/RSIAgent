@@ -716,11 +716,20 @@ pub struct HealthCaller {
     pub ingress: Option<String>,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshFailurePoint {
+    BeforeDbWrite,
+    AfterDbWrite,
+}
+
 #[derive(Clone)]
 struct HostSurfaceDeliverySync {
     http: HttpState,
     health: HealthControl,
     prepare_configs: Option<PrepareConfigTable>,
+    #[cfg(test)]
+    inject_failure: Arc<std::sync::Mutex<Option<RefreshFailurePoint>>>,
 }
 
 impl HostSurfaceDeliverySync {
@@ -733,54 +742,101 @@ impl HostSurfaceDeliverySync {
             http,
             health,
             prepare_configs,
+            #[cfg(test)]
+            inject_failure: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
-    /// Runs prepare-table refresh, delivery-surface persistence, `/v2/health`
-    /// mismatch update, and dispatcher live-digest sync when an in-process
-    /// `host_surface.register` job commits in `Succeeded` state (plan2:D-59,
-    /// plan2:MT-10). Errors are reported to stderr rather than swallowed.
+    #[cfg(test)]
+    fn with_failure_hook(
+        http: HttpState,
+        health: HealthControl,
+        prepare_configs: Option<PrepareConfigTable>,
+        inject_failure: Arc<std::sync::Mutex<Option<RefreshFailurePoint>>>,
+    ) -> Self {
+        Self {
+            http,
+            health,
+            prepare_configs,
+            inject_failure,
+        }
+    }
+
+    #[cfg(test)]
+    fn maybe_inject_failure(&self, point: RefreshFailurePoint) -> evo_core::Result<()> {
+        let mut guard = self
+            .inject_failure
+            .lock()
+            .expect("refresh failure hook lock poisoned");
+        if *guard == Some(point) {
+            *guard = None;
+            return Err(Error::Conflict(format!(
+                "injected refresh failure {point:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Runs prepare-table refresh, delivery-surface persistence, immediate
+    /// dispatcher live-digest sync (before mismatch computation), and
+    /// `/v2/health` mismatch update when an in-process `host_surface.register`
+    /// job commits in `Succeeded` state (plan2:D-59, plan2:MT-10). On any
+    /// failure at any step, marks the dispatcher's live delivery digest table
+    /// unavailable (closing the `evaluation.start` gate until a subsequent
+    /// refresh succeeds or the process restarts) and reports the error to
+    /// stderr.
     async fn refresh_after_register(&self, caller: &Context, job_id: &str) {
         if caller.role() != Role::Admin {
             return;
         }
         let result: evo_core::Result<()> = async {
-            if let Some(table) = &self.prepare_configs {
+            let configs = if let Some(table) = &self.prepare_configs {
                 let pairs = self.http.auth.agent_host_ingress_pairs();
-                let sync = table
-                    .refresh_and_sync_delivery_surfaces(
+                table
+                    .refresh_from_store(
                         caller,
                         self.http.service.store(),
                         &self.http.prepare_config.profile_id,
                         &pairs,
-                        &self.health,
                     )
                     .await?;
-                self.http
-                    .management
-                    .set_live_delivery_digests(sync.current_digests);
+                table
+                    .entries_snapshot()
+                    .into_values()
+                    .collect::<Vec<CompleteHostPrepareConfig>>()
             } else {
-                let sync = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
-                    caller,
-                    self.http.service.store(),
-                    std::slice::from_ref(&self.http.prepare_config),
-                )
-                .await?;
-                let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
-                    caller,
-                    self.http.service.store(),
-                    &sync.current_digests,
-                )
-                .await?;
-                self.health.set_delivery_mismatches(mismatches);
-                self.http
-                    .management
-                    .set_live_delivery_digests(sync.current_digests);
-            }
+                vec![self.http.prepare_config.clone()]
+            };
+            #[cfg(test)]
+            self.maybe_inject_failure(RefreshFailurePoint::BeforeDbWrite)?;
+            let sync = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+                caller,
+                self.http.service.store(),
+                &configs,
+            )
+            .await?;
+            // Update the live in-memory table immediately after DB sync
+            // succeeds and BEFORE computing `/v2/health` mismatches so
+            // `evaluation.start` observes the new surface as early as possible.
+            self.http
+                .management
+                .set_live_delivery_digests(sync.current_digests.clone());
+            #[cfg(test)]
+            self.maybe_inject_failure(RefreshFailurePoint::AfterDbWrite)?;
+            let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
+                caller,
+                self.http.service.store(),
+                &sync.current_digests,
+            )
+            .await?;
+            self.health.set_delivery_mismatches(mismatches);
             Ok(())
         }
         .await;
         if let Err(error) = result {
+            self.http
+                .management
+                .mark_live_delivery_digests_unavailable();
             eprintln!("delivery_surface_sync_error job_id={job_id} error={error}");
         }
     }
@@ -827,6 +883,17 @@ pub fn router_with_health_and_prepare_configs(
     health: HealthControl,
     prepare_configs: Option<PrepareConfigTable>,
 ) -> Router {
+    let host_surface_sync =
+        HostSurfaceDeliverySync::new(state.clone(), health.clone(), prepare_configs.clone());
+    build_router_with_sync(state, health, prepare_configs, host_surface_sync)
+}
+
+fn build_router_with_sync(
+    state: HttpState,
+    health: HealthControl,
+    prepare_configs: Option<PrepareConfigTable>,
+    host_surface_sync: HostSurfaceDeliverySync,
+) -> Router {
     // The typed routes and this state's configuration are fixed once the
     // server is built, so their complete sources are compared once here.
     let http_tool_source = typed_route_tool_source().ok();
@@ -838,7 +905,7 @@ pub fn router_with_health_and_prepare_configs(
         typed_routes_match,
         http_tool_source,
         mcp_tool_source,
-        prepare_configs: prepare_configs.clone(),
+        prepare_configs,
     });
     let router = Router::new();
     let router = register_health_routes(router);
@@ -850,8 +917,6 @@ pub fn router_with_health_and_prepare_configs(
     let router = router.layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES));
     // Registered after the shared body limit: this group sets its own.
     let router = register_memory_ingest_routes(router);
-    let host_surface_sync =
-        HostSurfaceDeliverySync::new(state.clone(), health.clone(), prepare_configs);
     state
         .management
         .set_on_host_surface_registered(move |ctx, job_id| {
@@ -1787,6 +1852,9 @@ impl IntoResponse for HttpError {
         (self.status, Json(body)).into_response()
     }
 }
+
+#[cfg(test)]
+mod delivery_refresh_tests;
 
 #[cfg(test)]
 mod tests {

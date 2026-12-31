@@ -901,7 +901,7 @@ pub struct ManagementDispatcher {
     /// The largest job record a ledger closing may write: the store's bound.
     record_limit: usize,
     command_config: CommandConfig,
-    live_delivery_digests: Arc<std::sync::RwLock<Option<BTreeMap<String, String>>>>,
+    live_delivery_digests: Arc<std::sync::RwLock<crate::delivery_surface::LiveDeliveryDigests>>,
     on_host_surface_registered: Arc<std::sync::RwLock<Option<HostSurfaceRegisteredHook>>>,
     host_surface_sync_barriers: Arc<Mutex<BTreeMap<String, tokio::sync::watch::Receiver<bool>>>>,
     smoke_transport: Arc<dyn crate::service_registration::SmokeTransport>,
@@ -980,7 +980,9 @@ impl ManagementDispatcher {
                 .map(|runtime| Arc::new(OptimizationSource::Fixed(Box::new(runtime)))),
             record_limit: JOB_RECORD_LIMIT,
             command_config: CommandConfig::default(),
-            live_delivery_digests: Arc::new(std::sync::RwLock::new(None)),
+            live_delivery_digests: Arc::new(std::sync::RwLock::new(
+                crate::delivery_surface::LiveDeliveryDigests::Unconfigured,
+            )),
             on_host_surface_registered: Arc::new(std::sync::RwLock::new(None)),
             host_surface_sync_barriers: Arc::new(Mutex::new(BTreeMap::new())),
             smoke_transport: Arc::new(crate::service_registration::BoundedChatSmokeTransport::new()),
@@ -997,10 +999,25 @@ impl ManagementDispatcher {
         *self
             .live_delivery_digests
             .write()
-            .expect("live delivery digests lock poisoned") = Some(digests);
+            .expect("live delivery digests lock poisoned") =
+            crate::delivery_surface::LiveDeliveryDigests::Available(digests);
     }
 
-    fn live_delivery_digests_snapshot(&self) -> Option<BTreeMap<String, String>> {
+    /// Marks the in-memory delivery digest table unavailable after a failed
+    /// post-`host_surface.register` refresh so every subsequent
+    /// `evaluation.start` refuses with `delivery_surface_changed` until a later
+    /// refresh succeeds or the process restarts (plan2:MT-10).
+    pub fn mark_live_delivery_digests_unavailable(&self) {
+        *self
+            .live_delivery_digests
+            .write()
+            .expect("live delivery digests lock poisoned") =
+            crate::delivery_surface::LiveDeliveryDigests::Unavailable;
+    }
+
+    /// Returns a cloned snapshot of the current live delivery digest gate state.
+    #[must_use]
+    pub fn live_delivery_digests_snapshot(&self) -> crate::delivery_surface::LiveDeliveryDigests {
         self.live_delivery_digests
             .read()
             .expect("live delivery digests lock poisoned")
@@ -1605,7 +1622,7 @@ impl ManagementDispatcher {
                         optimization_runtime: optimization_runtime.as_deref(),
                         smoke_transport: smoke_transport.as_ref(),
                         approval_presence_provider: &approval_presence_provider,
-                        live_delivery_digests: live_delivery_digests.as_ref(),
+                        live_delivery_digests: &live_delivery_digests,
                     },
                 )
             })
@@ -3350,7 +3367,7 @@ struct WorkerRuntimeDeps<'a> {
     optimization_runtime: Option<&'a OptimizationSource>,
     smoke_transport: &'a dyn crate::service_registration::SmokeTransport,
     approval_presence_provider: &'a ApprovalPresenceProvider,
-    live_delivery_digests: Option<&'a BTreeMap<String, String>>,
+    live_delivery_digests: &'a crate::delivery_surface::LiveDeliveryDigests,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3375,7 +3392,7 @@ async fn execute_request(
             optimization_runtime,
             smoke_transport: &transport,
             approval_presence_provider: &default_provider,
-            live_delivery_digests: None,
+            live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigests::Unconfigured,
         },
     )
     .await
@@ -4014,7 +4031,7 @@ async fn run_evaluation_start(
     mut job: ManagementJobV2,
     request: EvaluationStartRequest,
     control: &WorkerControl,
-    live_delivery_digests: Option<&BTreeMap<String, String>>,
+    live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigests,
 ) -> Result<ObservedWorkerExit> {
     checkpoint_claim(ctx, store, &job, "before_ticket_issue", control).await?;
     let issued = match IndependentEvaluationControl::issue_ticket_with_live_delivery_digests(

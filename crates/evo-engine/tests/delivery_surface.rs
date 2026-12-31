@@ -45,11 +45,38 @@ fn ctx(role: Role, actor: &str) -> Context {
 }
 
 fn rsia_bin() -> PathBuf {
+    if let Some(exe) = std::env::var_os("CARGO_BIN_EXE_rsia") {
+        let p = PathBuf::from(exe);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(current) = std::env::current_exe()
+        && let Some(profile_dir) = current.parent().and_then(|p| p.parent())
+    {
+        let sibling = profile_dir.join(format!("rsia{}", std::env::consts::EXE_SUFFIX));
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let bin = manifest_dir.join("../../target/debug/rsia");
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let p = PathBuf::from(dir);
+            if p.is_relative() {
+                manifest_dir.join("../..").join(p)
+            } else {
+                p
+            }
+        }
+        _ => manifest_dir.join("../../target"),
+    };
+    let bin = target_dir
+        .join("debug")
+        .join(format!("rsia{}", std::env::consts::EXE_SUFFIX));
     assert!(
         bin.is_file(),
-        "rsia binary missing at {}; run `cargo build --locked -p rsia --bin rsia` first",
+        "rsia binary missing at {}; set CARGO_BIN_EXE_rsia or run `cargo build --locked -p rsia --bin rsia` first",
         bin.display()
     );
     bin

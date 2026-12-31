@@ -2814,14 +2814,20 @@ impl IndependentEvaluationControl {
         store: &Store,
         request: IssueTicketRequest,
     ) -> Result<ReadEvaluationTicket> {
-        Self::issue_ticket_with_live_delivery_digests(ctx, store, request, None).await
+        Self::issue_ticket_with_live_delivery_digests(
+            ctx,
+            store,
+            request,
+            &crate::delivery_surface::LiveDeliveryDigests::Unconfigured,
+        )
+        .await
     }
 
     pub(crate) async fn issue_ticket_with_live_delivery_digests(
         ctx: &Context,
         store: &Store,
         request: IssueTicketRequest,
-        live_delivery_digests: Option<&BTreeMap<String, String>>,
+        live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigests,
     ) -> Result<ReadEvaluationTicket> {
         ctx.require(&[Role::Evaluator])?;
         identifier(&request.ticket_id)?;
