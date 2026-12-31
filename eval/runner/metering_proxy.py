@@ -1729,6 +1729,9 @@ class MeteringProxyServer:
         self._proxy_id = uuid.uuid4().hex
         self._registered_with_gate = False
         self._closing = False
+        self._server_started = False
+        self._server_shutdown_done = False
+        self._start_interrupted = False
         self.bind_host = _validate_loopback_bind(config.bind_host)
         if not _is_nonneg_int(config.profile_max_output_tokens):
             raise ValueError("profile_max_output_tokens must be a non-negative integer")
@@ -2049,71 +2052,148 @@ class MeteringProxyServer:
         return bool(summary["truncated_wall_clock"])
 
     def start(self) -> None:
-        if self._server is not None:
-            return
-        proxy = self
-
-        class _ProxyHandler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            timeout = proxy.config.client_socket_timeout_secs
-
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
-
-            def do_CONNECT(self) -> None:  # noqa: N802
-                host_port = self.path
-                host, _, port_str = host_port.rpartition(":")
-                host_clean = host.strip("[]").lower()
-                port = int(port_str) if port_str.isdigit() else 443
-                with proxy._lock:
-                    if not proxy._is_allowlisted(host_clean, port):
-                        proxy._disallowed_egress_attempts += 1
-                    proxy._egress_log.append(
-                        EgressEvent(host_clean, port, False, False, False)
-                    )
-                proxy._write_json(
-                    self, 403, {"error": "connect_tunnel_forbidden"}, close_conn=True
+        if self._closing:
+            raise RuntimeError(
+                "metering proxy is closing or closed; complete close() and construct a new instance"
+            )
+        with self._close_lock:
+            if self._closing:
+                raise RuntimeError(
+                    "metering proxy is closing or closed; complete close() and construct a new instance"
                 )
+            if self._start_interrupted:
+                raise RuntimeError(
+                    "metering proxy startup was interrupted; complete close() and construct a new instance"
+                )
+            if self._server is not None:
+                if (
+                    self._server_started
+                    and self._thread is not None
+                    and self._thread.is_alive()
+                ):
+                    return
+                raise RuntimeError(
+                    "metering proxy is not cleanly running; complete close() and construct a new instance"
+                )
+            if self._registered_with_gate or self._thread is not None:
+                raise RuntimeError(
+                    "metering proxy has incomplete prior lifecycle state; complete close() and construct a new instance"
+                )
+            proxy = self
 
-            def _handle_any(self) -> None:
-                proxy._handle_request(self)
+            class _ProxyHandler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                timeout = proxy.config.client_socket_timeout_secs
 
-            do_GET = _handle_any
-            do_POST = _handle_any
-            do_PUT = _handle_any
-            do_DELETE = _handle_any
-            do_PATCH = _handle_any
-            do_HEAD = _handle_any
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    return
 
-        server = _QuietThreadingHTTPServer((self.bind_host, self.config.bind_port), _ProxyHandler)
-        self._closing = False
-        self._server = server
-        self.port = int(server.server_address[1])
-        reg_fn = getattr(self.config.dispatch_gate, "register_proxy", None)
-        if callable(reg_fn):
-            reg_fn(self._proxy_id)
-            self._registered_with_gate = True
-        self._thread = threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
-        )
-        self._thread.start()
+                def do_CONNECT(self) -> None:  # noqa: N802
+                    host_port = self.path
+                    host, _, port_str = host_port.rpartition(":")
+                    host_clean = host.strip("[]").lower()
+                    port = int(port_str) if port_str.isdigit() else 443
+                    with proxy._lock:
+                        if not proxy._is_allowlisted(host_clean, port):
+                            proxy._disallowed_egress_attempts += 1
+                        proxy._egress_log.append(
+                            EgressEvent(host_clean, port, False, False, False)
+                        )
+                    proxy._write_json(
+                        self, 403, {"error": "connect_tunnel_forbidden"}, close_conn=True
+                    )
+
+                def _handle_any(self) -> None:
+                    proxy._handle_request(self)
+
+                do_GET = _handle_any
+                do_POST = _handle_any
+                do_PUT = _handle_any
+                do_DELETE = _handle_any
+                do_PATCH = _handle_any
+                do_HEAD = _handle_any
+
+            self._start_interrupted = True
+            try:
+                server = _QuietThreadingHTTPServer(
+                    (self.bind_host, self.config.bind_port), _ProxyHandler
+                )
+                self._server = server
+                self._server_started = False
+                self._server_shutdown_done = False
+                self.port = int(server.server_address[1])
+                if self._closing:
+                    raise RuntimeError("metering proxy was closed during start()")
+                reg_fn = getattr(self.config.dispatch_gate, "register_proxy", None)
+                if callable(reg_fn):
+                    reg_fn(self._proxy_id)
+                    self._registered_with_gate = True
+                if self._closing:
+                    raise RuntimeError("metering proxy was closed during start()")
+                thread = threading.Thread(
+                    target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+                )
+                self._thread = thread
+                thread.start()
+                self._server_started = True
+                self._start_interrupted = False
+            except BaseException:
+                self._closing = True
+                if self._server is not None:
+                    if self._server_started and not self._server_shutdown_done:
+                        self._server.shutdown()
+                        self._server_shutdown_done = True
+                    self._server.server_close()
+                    self._server = None
+                    self.port = 0
+                if self._thread is not None:
+                    if self._server_started:
+                        self._thread.join(timeout=5)
+                        if not self._thread.is_alive():
+                            self._thread = None
+                    else:
+                        self._thread = None
+                if self._registered_with_gate:
+                    unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
+                    if callable(unreg_fn):
+                        try:
+                            unreg_fn(self._proxy_id)
+                        except Exception:
+                            if not self._gate_ledger_closed(self.config.dispatch_gate):
+                                raise
+                    self._registered_with_gate = False
+                raise
+
+    @staticmethod
+    def _gate_ledger_closed(gate: Any) -> bool:
+        inner = getattr(gate, "_inner_gate", gate)
+        return getattr(inner, "_dir_lock_pid", None) == -1
 
     def close(self) -> None:
         # Mark closing FIRST so any handler acquiring _dispatch_serial_lock after this point
-        # refuses immediately (503, zero outbound, zero gate calls).
+        # refuses immediately (503, zero outbound, zero gate calls) and start() refuses to run.
         self._closing = True
         tid = threading.get_ident()
         with self._close_lock:
             if self._close_owner_tid == tid:
                 return
-            self._close_owner_tid = tid
+            acquired_owner = False
             try:
+                self._close_owner_tid = tid
+                acquired_owner = True
                 if self._server is not None:
-                    self._server.shutdown()
+                    if self._server_started and not self._server_shutdown_done:
+                        self._server.shutdown()
+                        self._server_shutdown_done = True
                     self._server.server_close()
                     self._server = None
                 if self._thread is not None:
-                    self._thread.join(timeout=5)
+                    if self._server_started:
+                        self._thread.join(timeout=5)
+                        if self._thread.is_alive():
+                            raise RuntimeError(
+                                "metering proxy server thread did not exit before close timeout"
+                            )
                     self._thread = None
                 # Drain any in-flight serialized model dispatch before signaling gate unregister.
                 with self._dispatch_serial_lock:
@@ -2124,10 +2204,12 @@ class MeteringProxyServer:
                         try:
                             unreg_fn(self._proxy_id)
                         except Exception:
-                            pass
+                            if not self._gate_ledger_closed(self.config.dispatch_gate):
+                                raise
                     self._registered_with_gate = False
             finally:
-                self._close_owner_tid = None
+                if acquired_owner:
+                    self._close_owner_tid = None
 
     @staticmethod
     def _write_json(

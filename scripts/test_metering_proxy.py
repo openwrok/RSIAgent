@@ -3479,6 +3479,543 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
         self.assertEqual(len(gate.before_calls), 1)
         self.assertEqual(len(up.requests), 1)
 
+    def test_close_interrupted_at_every_stage_preserves_spend_allows_retry_and_blocks_silent_start(
+        self,
+    ) -> None:
+        """Interrupting close() at any step preserves spend, allows retry close(), and forbids silent start()."""
+        import socket
+
+        dl = sys.modules.get("rsia_dispatch_ledger")
+        if dl is None:
+            dl_path = (
+                Path(__file__).resolve().parent.parent / "eval" / "runner" / "dispatch_ledger.py"
+            )
+            spec = importlib.util.spec_from_file_location("rsia_dispatch_ledger", dl_path)
+            assert spec is not None and spec.loader is not None
+            dl = importlib.util.module_from_spec(spec)
+            prev_bc, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+            try:
+                sys.modules["rsia_dispatch_ledger"] = dl
+                spec.loader.exec_module(dl)
+            finally:
+                sys.dont_write_bytecode = prev_bc
+
+        def _make_ledger_and_proxy(
+            root_dir: Path,
+            upstream: _FakeUpstream,
+            *,
+            reg_id: str,
+            gate_wrapper: Any = None,
+        ) -> tuple[Any, Any, Any]:
+            ledger_dir = root_dir / "reports" / "gate0" / reg_id
+            cfg_l = dl.HardStopConfig(
+                ledger_root=root_dir,
+                budget_line="B-01",
+                authorization_seq=1,
+                registration_id=reg_id,
+                dispatches_path=ledger_dir / "dispatches.jsonl",
+                inflight_log_path=ledger_dir / "inflight.jsonl",
+                limit_total_usd_micros=5_000_000,
+                part_limits_usd_micros={
+                    "smoke": 500_000,
+                    "pilot": 1_500_000,
+                    "canary": 500_000,
+                    "main": 2_500_000,
+                },
+            )
+            ledger = dl.HardStopDispatchLedger.initialize_new(cfg_l)
+            self.addCleanup(ledger.close)
+            gate = gate_wrapper(ledger) if gate_wrapper is not None else ledger
+            bound = self.mp.BoundDispatchContext(
+                budget_line="B-01",
+                registration_id=reg_id,
+                preimage=self.mp.ArmRunPreimage(
+                    registration_id=reg_id,
+                    cluster_id="c-01",
+                    arm="mem_min",
+                    candidate_id=None,
+                    run_index=0,
+                    attempt_no=0,
+                ),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=1_000_000,
+            )
+            pcfg = self.mp.MeteringProxyConfig(
+                model_endpoint=f"{upstream.base_url}/v1/messages",
+                network_allowlist=(f"127.0.0.1:{upstream.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=2_000,
+                bound_context=bound,
+                dispatch_gate=gate,
+                expected_model_version=self.reg_model,
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
+            )
+            proxy = self.mp.MeteringProxyServer(pcfg)
+            proxy.start()
+            self.addCleanup(proxy.close)
+            return ledger, proxy, bound
+
+        def _do_one_paid_call(proxy: Any, upstream: _FakeUpstream) -> int:
+            body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+            conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/messages",
+                    body=body,
+                    headers={"Host": f"127.0.0.1:{upstream.port}", "Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read()
+                self.assertEqual(resp.status, 200, raw.decode("utf-8", errors="replace"))
+            finally:
+                conn.close()
+            return proxy.arm_state().cost_usd_micros
+
+        up_fast = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 1000, "output_tokens": 500}}
+            )
+        )
+        self.addCleanup(up_fast.close)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+
+            # Stage 1: interrupt inside server.shutdown() -> start() must raise (not silent no-op),
+            # spend is preserved, retry close() completes cleanly, start() after close() still raises.
+            l1, p1, b1 = _make_ledger_and_proxy(tmp / "s1", up_fast, reg_id="reg-s1")
+            spend1 = _do_one_paid_call(p1, up_fast)
+            self.assertGreater(spend1, 0)
+            assert p1._server is not None
+            orig_sh1 = p1._server.shutdown
+            sh1_calls = 0
+
+            def _ki_sh1() -> None:
+                nonlocal sh1_calls
+                sh1_calls += 1
+                if sh1_calls == 1:
+                    raise KeyboardInterrupt("interrupt in shutdown")
+                orig_sh1()
+
+            p1._server.shutdown = _ki_sh1  # type: ignore[method-assign]
+            with self.assertRaises(KeyboardInterrupt):
+                p1.close()
+            self.assertEqual(p1.arm_state().cost_usd_micros, spend1)
+            self.assertEqual(p1.arm_spend_summary([b1.unit_id])["cost_usd_micros"], spend1)
+            self.assertEqual(l1.settled_total_current, spend1)
+            with self.assertRaises(RuntimeError):
+                p1.start()
+            port1 = p1.port
+            p1.close()
+            self.assertEqual(sh1_calls, 2)
+            self.assertEqual(p1.arm_state().cost_usd_micros, spend1)
+            self.assertEqual(l1.settled_total_current, spend1)
+            l1.stop_dispatch(reason="stage1_check")
+            self.assertEqual(l1.prior_sum()["prior_settled_usd_micros"], spend1)
+            with self.assertRaises(OSError):
+                socket.create_connection(("127.0.0.1", port1), timeout=1.0).close()
+            with self.assertRaises(RuntimeError):
+                p1.start()
+
+            # Stage 2: shutdown() succeeds, then server_close() raises KeyboardInterrupt ->
+            # retry close() MUST NOT call shutdown() a second time, closes socket, preserves spend,
+            # and start() during interrupt raises RuntimeError (never silent no-op).
+            l2, p2, b2 = _make_ledger_and_proxy(tmp / "s2", up_fast, reg_id="reg-s2")
+            spend2 = _do_one_paid_call(p2, up_fast)
+            assert p2._server is not None
+            orig_sh2 = p2._server.shutdown
+            orig_sc2 = p2._server.server_close
+            sh2_calls = 0
+            sc2_calls = 0
+
+            def _count_sh2() -> None:
+                nonlocal sh2_calls
+                sh2_calls += 1
+                orig_sh2()
+
+            def _ki_sc2() -> None:
+                nonlocal sc2_calls
+                sc2_calls += 1
+                if sc2_calls == 1:
+                    raise KeyboardInterrupt("interrupt in server_close")
+                orig_sc2()
+
+            p2._server.shutdown = _count_sh2  # type: ignore[method-assign]
+            p2._server.server_close = _ki_sc2  # type: ignore[method-assign]
+            port2 = p2.port
+            with self.assertRaises(KeyboardInterrupt):
+                p2.close()
+            self.assertEqual(sh2_calls, 1)
+            self.assertEqual(sc2_calls, 1)
+            self.assertEqual(p2.arm_state().cost_usd_micros, spend2)
+            with self.assertRaises(RuntimeError):
+                p2.start()
+            p2.close()
+            self.assertEqual(sh2_calls, 1)
+            self.assertEqual(sc2_calls, 2)
+            self.assertIsNone(p2._server)
+            self.assertEqual(p2.arm_state().cost_usd_micros, spend2)
+            l2.stop_dispatch(reason="stage2_check")
+            self.assertEqual(l2.prior_sum()["prior_settled_usd_micros"], spend2)
+            with self.assertRaises(OSError):
+                socket.create_connection(("127.0.0.1", port2), timeout=1.0).close()
+
+            # Stage 3: thread.join() interrupted (KeyboardInterrupt) AND timed-out alive thread ->
+            # start() raises RuntimeError, thread is NOT cleared while alive, retry close() succeeds.
+            l3, p3, b3 = _make_ledger_and_proxy(tmp / "s3", up_fast, reg_id="reg-s3")
+            spend3 = _do_one_paid_call(p3, up_fast)
+            assert p3._thread is not None
+            orig_join3 = p3._thread.join
+            orig_alive3 = p3._thread.is_alive
+            join3_calls = 0
+
+            def _flaky_join3(timeout: float | None = None) -> None:
+                nonlocal join3_calls
+                join3_calls += 1
+                if join3_calls == 1:
+                    raise KeyboardInterrupt("interrupt in thread.join")
+                if join3_calls == 2:
+                    return None
+                orig_join3(timeout=timeout)
+
+            def _flaky_alive3() -> bool:
+                if join3_calls == 2:
+                    return True
+                return orig_alive3()
+
+            p3._thread.join = _flaky_join3  # type: ignore[method-assign]
+            p3._thread.is_alive = _flaky_alive3  # type: ignore[method-assign]
+            with self.assertRaises(KeyboardInterrupt):
+                p3.close()
+            with self.assertRaises(RuntimeError):
+                p3.start()
+            with self.assertRaises(RuntimeError):
+                p3.close()
+            self.assertIsNotNone(p3._thread)
+            self.assertTrue(p3._registered_with_gate)
+            p3.close()
+            self.assertEqual(join3_calls, 3)
+            self.assertIsNone(p3._thread)
+            self.assertEqual(p3.arm_state().cost_usd_micros, spend3)
+            l3.stop_dispatch(reason="stage3_check")
+            self.assertEqual(l3.prior_sum()["prior_settled_usd_micros"], spend3)
+
+            # Stage 4: interrupt while draining _dispatch_serial_lock with an in-flight model call ->
+            # BOTH pre-close spend AND in-flight spend are preserved; start() raises; retry close() drains & unregisters.
+            in_up4 = threading.Event()
+            rel_up4 = threading.Event()
+            call_idx4 = 0
+
+            def _slow_second_handler(h: BaseHTTPRequestHandler, _rec: dict[str, Any]) -> None:
+                nonlocal call_idx4
+                call_idx4 += 1
+                if call_idx4 == 2:
+                    in_up4.set()
+                    rel_up4.wait(timeout=5)
+                _send_json_response(
+                    h, 200, {"model": self.reg_model, "usage": {"input_tokens": 1000, "output_tokens": 500}}
+                )
+
+            up4 = _FakeUpstream(_slow_second_handler)
+            self.addCleanup(up4.close)
+            l4, p4, b4 = _make_ledger_and_proxy(tmp / "s4", up4, reg_id="reg-s4")
+            first_spend4 = _do_one_paid_call(p4, up4)
+
+            class _InterruptDrainLock:
+                def __init__(self) -> None:
+                    self._inner = threading.Lock()
+                    self.drain_interrupted = False
+
+                def __enter__(self) -> _InterruptDrainLock:
+                    if p4._closing and not self.drain_interrupted:
+                        self.drain_interrupted = True
+                        raise KeyboardInterrupt("interrupt while draining serial lock")
+                    self._inner.acquire()
+                    return self
+
+                def __exit__(self, *_exc: Any) -> None:
+                    self._inner.release()
+
+            p4._dispatch_serial_lock = _InterruptDrainLock()  # type: ignore[assignment]
+            inflight_done = threading.Event()
+            inflight_err: list[BaseException] = []
+
+            def _call2() -> None:
+                try:
+                    _do_one_paid_call(p4, up4)
+                except BaseException as exc:  # pragma: no cover
+                    inflight_err.append(exc)
+                finally:
+                    inflight_done.set()
+
+            t4 = threading.Thread(target=_call2, daemon=True)
+            t4.start()
+            self.assertTrue(in_up4.wait(timeout=5))
+            with self.assertRaises(KeyboardInterrupt):
+                p4.close()
+            # Proxy is half-closed; start() must raise, never silently restart!
+            with self.assertRaises(RuntimeError):
+                p4.start()
+            self.assertTrue(p4._registered_with_gate)
+            rel_up4.set()
+            self.assertTrue(inflight_done.wait(timeout=5))
+            t4.join(timeout=5)
+            self.assertEqual(inflight_err, [])
+
+            expected_total4 = first_spend4 * 2
+            self.assertEqual(p4.arm_state().cost_usd_micros, expected_total4)
+            self.assertEqual(p4.arm_spend_summary([b4.unit_id])["cost_usd_micros"], expected_total4)
+            p4.close()
+            self.assertFalse(p4._registered_with_gate)
+            l4.stop_dispatch(reason="stage4_check")
+            self.assertEqual(l4.prior_sum()["prior_settled_usd_micros"], expected_total4)
+
+            # Stage 5: unregister_proxy() raises regular RuntimeError on first close() ->
+            # MUST NOT swallow and clear _registered_with_gate; retry close() retries and unregisters cleanly!
+            unreg5_calls = 0
+
+            class _FlakyUnregWrapper:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+                    self.budget_line = inner.budget_line
+
+                def register_proxy(self, pid: str) -> None:
+                    self._inner.register_proxy(pid)
+
+                def unregister_proxy(self, pid: str) -> None:
+                    nonlocal unreg5_calls
+                    unreg5_calls += 1
+                    if unreg5_calls == 1:
+                        raise RuntimeError("transient unregister failure")
+                    self._inner.unregister_proxy(pid)
+
+                def before_forward(self, ctx: Any) -> Any:
+                    return self._inner.before_forward(ctx)
+
+                def after_settle(self, ctx: Any, token: Any, **kwargs: Any) -> None:
+                    return self._inner.after_settle(ctx, token, **kwargs)
+
+            l5, p5, b5 = _make_ledger_and_proxy(
+                tmp / "s5", up_fast, reg_id="reg-s5", gate_wrapper=_FlakyUnregWrapper
+            )
+            spend5 = _do_one_paid_call(p5, up_fast)
+            with self.assertRaisesRegex(RuntimeError, "transient unregister failure"):
+                p5.close()
+            self.assertEqual(unreg5_calls, 1)
+            self.assertTrue(p5._registered_with_gate)
+            self.assertEqual(p5.arm_state().cost_usd_micros, spend5)
+            with self.assertRaises(RuntimeError):
+                p5.start()
+            l5.stop_dispatch(reason="stage5_check")
+            with self.assertRaisesRegex(dl.LedgerStateError, "proxy_still_running"):
+                l5.prior_sum()
+            p5.close()
+            self.assertEqual(unreg5_calls, 2)
+            self.assertFalse(p5._registered_with_gate)
+            self.assertEqual(l5.prior_sum()["prior_settled_usd_micros"], spend5)
+
+            # Stage 6: interrupt right after self._closing = True before entering _close_lock ->
+            # start() raises RuntimeError, new request returns 503 proxy_closing, retry close() succeeds.
+            l6, p6, b6 = _make_ledger_and_proxy(tmp / "s6", up_fast, reg_id="reg-s6")
+            spend6 = _do_one_paid_call(p6, up_fast)
+            real_close_lock6 = p6._close_lock
+
+            class _PreLockInterrupt:
+                def __init__(self) -> None:
+                    self.tripped = False
+
+                def __enter__(self) -> _PreLockInterrupt:
+                    if not self.tripped:
+                        self.tripped = True
+                        raise KeyboardInterrupt("interrupt before acquiring _close_lock")
+                    real_close_lock6.acquire()
+                    return self
+
+                def __exit__(self, *_exc: Any) -> None:
+                    real_close_lock6.release()
+
+            p6._close_lock = _PreLockInterrupt()  # type: ignore[assignment]
+            with self.assertRaises(KeyboardInterrupt):
+                p6.close()
+            self.assertTrue(p6._closing)
+            self.assertIsNotNone(p6._server)
+            with self.assertRaises(RuntimeError):
+                p6.start()
+            body6 = json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8")
+            conn6 = http.client.HTTPConnection(p6.bind_host, p6.port, timeout=5)
+            try:
+                conn6.request(
+                    "POST",
+                    "/v1/messages",
+                    body=body6,
+                    headers={"Host": f"127.0.0.1:{up_fast.port}", "Content-Type": "application/json"},
+                )
+                resp6 = conn6.getresponse()
+                raw6 = resp6.read()
+                self.assertEqual(resp6.status, 503)
+                self.assertIn(b"proxy_closing", raw6)
+            finally:
+                conn6.close()
+            p6.close()
+            self.assertEqual(p6.arm_state().cost_usd_micros, spend6)
+            l6.stop_dispatch(reason="stage6_check")
+            self.assertEqual(l6.prior_sum()["prior_settled_usd_micros"], spend6)
+
+    def test_start_interrupted_rolls_back_and_never_deadlocks_close_or_silently_restarts(
+        self,
+    ) -> None:
+        """Interrupted start() cleans up socket/gate, blocks silent restart, and never deadlocks close()."""
+        import socket
+
+        up = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            )
+        )
+        self.addCleanup(up.close)
+
+        # 1) register_proxy raises KeyboardInterrupt -> socket closed, start() raises RuntimeError, close() completes fast.
+        class _FailRegGate:
+            budget_line = "B-01"
+
+            def __init__(self) -> None:
+                self.reg_calls = 0
+                self.unreg_calls = 0
+
+            def register_proxy(self, _pid: str) -> None:
+                self.reg_calls += 1
+                raise KeyboardInterrupt("interrupt in register_proxy")
+
+            def unregister_proxy(self, _pid: str) -> None:
+                self.unreg_calls += 1
+
+            def before_forward(self, ctx: Any) -> Any:
+                return self.mp_ref.PreForwardDecision(allowed=True, token="tok")
+
+            def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                return None
+
+        g1 = _FailRegGate()
+        g1.mp_ref = self.mp  # type: ignore[attr-defined]
+        p1 = self.mp.MeteringProxyServer(
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"{up.base_url}/v1/messages",
+                network_allowlist=(f"127.0.0.1:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=2_000,
+                bound_context=_arm_context(self.mp),
+                dispatch_gate=g1,
+                expected_model_version=self.reg_model,
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
+            )
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            p1.start()
+        self.assertIsNone(p1._server)
+        with self.assertRaises(RuntimeError):
+            p1.start()
+        done1 = threading.Event()
+        err1: list[BaseException] = []
+
+        def _c1() -> None:
+            try:
+                p1.close()
+            except BaseException as exc:  # pragma: no cover
+                err1.append(exc)
+            finally:
+                done1.set()
+
+        t1 = threading.Thread(target=_c1, daemon=True)
+        t1.start()
+        self.assertTrue(done1.wait(timeout=2.0), "close() deadlocked after interrupted start()")
+        t1.join(timeout=1.0)
+        self.assertEqual(err1, [])
+
+        # 2) thread.start() raises RuntimeError -> socket closed, gate unregistered, start() raises, close() completes fast.
+        class _TrackGate:
+            budget_line = "B-01"
+
+            def __init__(self) -> None:
+                self.reg = 0
+                self.unreg = 0
+
+            def register_proxy(self, _pid: str) -> None:
+                self.reg += 1
+
+            def unregister_proxy(self, _pid: str) -> None:
+                self.unreg += 1
+
+            def before_forward(self, ctx: Any) -> Any:
+                return self.mp_ref.PreForwardDecision(allowed=True, token="tok")
+
+            def after_settle(self, ctx: Any, token: str, **kwargs: Any) -> None:
+                return None
+
+        g2 = _TrackGate()
+        g2.mp_ref = self.mp  # type: ignore[attr-defined]
+        p2 = self.mp.MeteringProxyServer(
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"{up.base_url}/v1/messages",
+                network_allowlist=(f"127.0.0.1:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=2_000,
+                bound_context=_arm_context(self.mp),
+                dispatch_gate=g2,
+                expected_model_version=self.reg_model,
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
+            )
+        )
+        orig_thread_cls = self.mp.threading.Thread
+
+        class _BoomThread(orig_thread_cls):
+            def start(self) -> None:
+                raise RuntimeError("thread start failed")
+
+        with mock.patch.object(self.mp.threading, "Thread", _BoomThread):
+            with self.assertRaisesRegex(RuntimeError, "thread start failed"):
+                p2.start()
+        self.assertEqual(g2.reg, 1)
+        self.assertEqual(g2.unreg, 1)
+        self.assertIsNone(p2._server)
+        with self.assertRaises(RuntimeError):
+            p2.start()
+        done2 = threading.Event()
+        t2 = threading.Thread(target=lambda: (p2.close(), done2.set()), daemon=True)
+        t2.start()
+        self.assertTrue(done2.wait(timeout=2.0), "close() deadlocked after thread.start failure")
+        t2.join(timeout=1.0)
+        self.assertEqual(g2.unreg, 1)
+
+        # 3) Double start() on a healthy running proxy remains idempotent and serves requests normally.
+        g3 = _TrackGate()
+        g3.mp_ref = self.mp  # type: ignore[attr-defined]
+        p3 = self._start_h_proxy(up, gate=g3)
+        port3 = p3.port
+        p3.start()
+        self.assertEqual(p3.port, port3)
+        self.assertEqual(g3.reg, 1)
+        conn3 = http.client.HTTPConnection(p3.bind_host, p3.port, timeout=5)
+        try:
+            conn3.request(
+                "POST",
+                "/v1/messages",
+                body=json.dumps({"model": self.reg_model, "max_tokens": 50}).encode("utf-8"),
+                headers={"Host": f"127.0.0.1:{up.port}", "Content-Type": "application/json"},
+            )
+            r3 = conn3.getresponse()
+            _ = r3.read()
+            self.assertEqual(r3.status, 200)
+        finally:
+            conn3.close()
+        p3.close()
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port3), timeout=1.0).close()
+
 
 if __name__ == "__main__":
     unittest.main()
