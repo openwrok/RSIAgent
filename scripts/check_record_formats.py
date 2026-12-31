@@ -140,7 +140,7 @@ def names(text: str, schema: str, constants: dict[str, set[str]]) -> bool:
 def check_shape(formats: list[dict]) -> list[str]:
     problems = []
     seen = Counter(f.get("schema") for f in formats)
-    problems += [f"{schema}: listed {count} times" for schema, count in seen.items() if count > 1]
+    problems += [f"[[format]] ({REGISTER}) {schema}: listed {count} times" for schema, count in seen.items() if count > 1]
     for f in formats:
         schema = f.get("schema", "<no schema>")
         if set(f) - KEYS:
@@ -149,12 +149,19 @@ def check_shape(formats: list[dict]) -> list[str]:
             problems.append(f"{schema}: class must be one of {', '.join(CLASSES)}")
         elif f["class"] == "nested":
             owners = f.get("owner")
-            if not owners or any(o not in seen for o in owners):
-                problems.append(f"{schema}: a nested format names registered owners")
+            if not owners:
+                problems.append(f"{schema}: a nested format names registered owners (owner list is empty in {REGISTER})")
+            else:
+                missing_owners = [o for o in owners if o not in seen]
+                if missing_owners:
+                    problems.append(
+                        f"{schema}: a nested format names registered owners"
+                        f" (missing from [[format]] in {REGISTER}: {', '.join(str(o) for o in missing_owners)})"
+                    )
         elif f["class"] == "stored":
             missing = [k for k in ("kind", "capacity", "cleanup", "occurrence_time") if k not in f]
             if missing:
-                problems.append(f"{schema}: missing {', '.join(missing)}")
+                problems.append(f"{schema}: [[format]] ({REGISTER}) missing {', '.join(missing)}")
             if f.get("cleanup") not in CLEANUPS:
                 problems.append(f"{schema}: cleanup must be one of {', '.join(CLEANUPS)}")
             if (f.get("cleanup") == "redact_fields") != bool(f.get("fields")):
@@ -169,8 +176,10 @@ def check_not_a_format(register: dict) -> tuple[list[str], set[str]]:
     problems = []
     digest = hashlib.sha256("\n".join(sorted(baseline)).encode()).hexdigest()
     if len(baseline) != BASELINE_COUNT or digest != BASELINE_SHA256:
+        dups = sorted(n for n, c in Counter(baseline).items() if c > 1)
+        detail = f"got {len(baseline)}" + (f", duplicates {dups}" if dups else "")
         problems.append(
-            f"not_a_format is frozen at {BASELINE_COUNT} names and now differs;"
+            f"not_a_format is frozen at {BASELINE_COUNT} names in {REGISTER} and now differs ({detail});"
             " add a later name as [[not_a_format_added]] with a reason and a plan2 anchor"
         )
     names_added: Counter[str] = Counter()
@@ -232,25 +241,33 @@ def check_stored(tree: Tree, f: dict, constants, times) -> list[str]:
     elif capacity != "none":
         bounds = tree.paths(("crates/*/src/**/*capacity*.rs", "crates/*/src/**/memory/**/*.rs"))
         if not any(f'"{capacity}"' in tree.text(p) for p in bounds):
-            problems.append(f"{schema}: no capacity bound is named {capacity!r}")
+            problems.append(
+                f"{schema}: no capacity bound is named {capacity!r}"
+                f" (checked capacity bound lists: {', '.join(bounds) or 'none'})"
+            )
     counted = f.get("counted_as")
     if counted and not names(tree.text(CAPACITY_COUNT), counted, constants):
         problems.append(f"{schema}: the count of {capacity} does not count {counted} ({CAPACITY_COUNT})")
 
     if not names(tree.text(RESTORE), schema, constants):
-        problems.append(f"{schema}: not in {RESTORE}")
+        problems.append(f"{schema}: not in the restore list ({RESTORE})")
 
     declared = f["occurrence_time"]
     held = sorted((field, unit) for name, field, unit in times if name == schema)
     if declared == "none":
         if held:
-            problems.append(f"{schema}: occurrence_time is none but {OCCURRENCE} registers {held}")
+            problems.append(
+                f"{schema}: occurrence_time is none but OCCURRENCE_TIME_COLUMNS ({OCCURRENCE}) registers {held}"
+            )
     else:
         field, _, unit = declared.partition(":")
         if not field or unit not in UNITS:
             problems.append(f"{schema}: occurrence_time must be none, <field>:ms or <field>:s")
         elif held != [(field, UNITS[unit])]:
-            problems.append(f"{schema}: occurrence_time {declared} but {OCCURRENCE} registers {held}")
+            problems.append(
+                f"{schema}: occurrence_time {declared} missing from or mismatched in"
+                f" OCCURRENCE_TIME_COLUMNS ({OCCURRENCE}); registers {held}"
+            )
     return problems
 
 
@@ -268,10 +285,15 @@ def check_named_only(tree: Tree, f: dict, literals, constants) -> list[str]:
         problems.append(f"{schema}: named_only needs an anchor such as plan2:D-81")
     if schema not in literals:
         return problems + [f"{schema}: named_only, but nothing in the source names it; it is pending, remove named_only"]
-    pattern = re.compile(str(entry.get("pattern", "")))
+    pattern_text = str(entry.get("pattern", ""))
+    pattern = re.compile(pattern_text)
     needles = [f'"{schema}"'] + [n for n, values in constants.items() if values == {schema}]
-    if not entry.get("pattern") or any(not pattern.search(n) for n in needles):
-        return problems + [f"{schema}: the named_only pattern must match the name and each constant that holds it"]
+    unmatched = [n for n in needles if not pattern_text or not pattern.search(n)]
+    if unmatched:
+        return problems + [
+            f"{schema}: the named_only pattern must match the name and each constant that holds it"
+            f" (missing {', '.join(unmatched)})"
+        ]
     found = sites(tree, {"id": schema, "pattern": entry["pattern"], "files": SOURCES})
     listed = entry.get("sites", {})
     places = {CLEANUP, OCCURRENCE, RESTORE, CAPACITY_COUNT}
@@ -280,9 +302,16 @@ def check_named_only(tree: Tree, f: dict, literals, constants) -> list[str]:
         if site.partition("::")[0] in places or site == f"{DEPENDENCY}::supported_node_schema":
             problems.append(f"{schema}: named only, yet named in the registration place {site};" + landed)
         elif found.get(site, 0) != listed.get(site, 0):
+            actual, expected_count = found.get(site, 0), listed.get(site, 0)
+            if expected_count == 0:
+                detail = f"missing from [format.named_only.sites] in {REGISTER}"
+            elif actual == 0:
+                detail = f"listed in [format.named_only.sites] ({REGISTER}) but missing from source"
+            else:
+                detail = f"count mismatch with [format.named_only.sites] in {REGISTER}"
             problems.append(
-                f"{schema}: named only, yet {site} has {found.get(site, 0)} matching lines, {listed.get(site, 0)} listed;"
-                " if this change writes or reads the format," + landed
+                f"{schema}: named only, yet {site} has {actual} matching lines, {expected_count} listed"
+                f" ({detail}); if this change writes or reads the format," + landed
             )
     return problems
 
@@ -311,18 +340,46 @@ def check_inventories(tree: Tree, register: dict) -> list[str]:
         found = sites(tree, inventory)
         listed = inventory.get("sites", {})
         for site in sorted(set(found) | set(listed)):
-            if found.get(site, 0) != listed.get(site, 0):
+            actual, expected_count = found.get(site, 0), listed.get(site, 0)
+            if actual != expected_count:
+                if expected_count == 0:
+                    detail = f"missing from inventory {inventory['id']} in {REGISTER}"
+                elif actual == 0:
+                    detail = f"listed in inventory {inventory['id']} ({REGISTER}) but missing from source"
+                else:
+                    detail = f"count mismatch in inventory {inventory['id']} ({REGISTER})"
                 problems.append(
-                    f"inventory {inventory['id']}: {site} has {found.get(site, 0)} matching lines,"
-                    f" {listed.get(site, 0)} listed"
+                    f"inventory {inventory['id']}: {site} has {actual} matching lines,"
+                    f" {expected_count} listed ({detail})"
                 )
     return problems
 
 
 def check_serving_places(tree: Tree, register: dict) -> list[str]:
     places = register.get("serving_place", [])
-    if sorted(p.get("n", 0) for p in places) != list(range(1, SERVING_PLACES + 1)):
-        return [f"serving_place: the {SERVING_PLACES} places must be listed once each, numbered from 1"]
+    expected = set(range(1, SERVING_PLACES + 1))
+    counts: Counter[int] = Counter()
+    unexpected: list[object] = []
+    for p in places:
+        n = p.get("n")
+        if type(n) is int and n in expected:
+            counts[n] += 1
+        else:
+            unexpected.append(n)
+    missing = sorted(expected - set(counts))
+    duplicate = sorted(n for n, c in counts.items() if c > 1)
+    if missing or duplicate or unexpected:
+        details = []
+        if missing:
+            details.append(f"missing {missing}")
+        if duplicate:
+            details.append(f"duplicate {duplicate}")
+        if unexpected:
+            details.append(f"unexpected {unexpected}")
+        return [
+            f"serving_place ({REGISTER}): the {SERVING_PLACES} places must be listed once each,"
+            f" numbered from 1 ({'; '.join(details)})"
+        ]
     text = tree.text(DEPENDENCY)
     return [
         f"serving_place {p['n']}: {DEPENDENCY} has no function {p.get('fn')!r}"
@@ -351,10 +408,14 @@ def check(root: Path) -> tuple[list[str], dict[str, list[str]]]:
     registered = {f["schema"] for f in formats}
     found, others = check_not_a_format(register)
     problems += found
-    problems += [f"{s}: both a format and listed under not_a_format" for s in sorted(registered & others)]
+    baseline_set = set(register.get("not_a_format", []))
+    for s in sorted(registered & others):
+        where = "not_a_format" if s in baseline_set else "not_a_format_added"
+        problems.append(f"{s}: both a format and listed under {where} ({REGISTER})")
     for schema in sorted(set(literals) - registered - others):
         problems.append(
-            f"{schema}: named in {sorted(literals[schema])[0]} but not registered;"
+            f"{schema}: named in {sorted(literals[schema])[0]} but missing from {REGISTER}"
+            f" ([[format]], not_a_format, or [[not_a_format_added]]);"
             f" add a [[format]] to {REGISTER}, or if nothing stores it,"
             " a [[not_a_format_added]] with a reason and a plan2 anchor"
         )

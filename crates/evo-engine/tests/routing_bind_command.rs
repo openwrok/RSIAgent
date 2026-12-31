@@ -354,3 +354,52 @@ async fn a_replay_outlives_the_build_that_registered_its_service() {
     );
     assert_eq!(rows(&world).await, after);
 }
+
+#[tokio::test]
+async fn a_bind_persists_created_at_ms_and_bound_at_ms_from_the_store_clock() {
+    let world = world().await;
+    let before_ms = world.store.now_millis().unwrap();
+    let answer = bind(&world, payload("k-clock-1", 0, &good()))
+        .await
+        .unwrap();
+    let after_ms = world.store.now_millis().unwrap();
+    assert!(before_ms > 1_000_000_000_000, "store clock must be in ms");
+    assert!(after_ms >= before_ms);
+
+    let policy_digest = answer["policy_digest"].as_str().unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&world.path)
+        .read_only(true);
+    let mut conn = sqlx::ConnectOptions::connect(&options).await.unwrap();
+    let policy_created_at_ms: i64 = sqlx::query_scalar(
+        "SELECT created_at_ms FROM model_routing_policies WHERE namespace = ? AND policy_digest = ?",
+    )
+    .bind(NS)
+    .bind(policy_digest)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let binding_bound_at_ms: i64 = sqlx::query_scalar(
+        "SELECT bound_at_ms FROM model_routing_bindings WHERE namespace = ? AND binding_seq = 1",
+    )
+    .bind(NS)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    sqlx::Connection::close(conn).await.unwrap();
+
+    let mut session = world.store.session().await.unwrap();
+    let current = session
+        .current_routing_binding(&world.admin)
+        .await
+        .unwrap()
+        .unwrap();
+    session.commit().await.unwrap();
+
+    assert!(
+        (before_ms..=after_ms).contains(&policy_created_at_ms),
+        "policy created_at_ms {policy_created_at_ms} outside [{before_ms}, {after_ms}]"
+    );
+    assert_eq!(binding_bound_at_ms, policy_created_at_ms);
+    assert_eq!(current.bound_at_ms, policy_created_at_ms);
+}

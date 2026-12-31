@@ -7,6 +7,8 @@ license-file.workspace = true
 [features]
 # Injectable time source for tests; no shipped build enables it.
 test-seams = []
+# Test-only permit constructor bypassing EXTRACTION_RULES_FINAL; no shipped build enables it.
+test-extraction-permit = []
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
