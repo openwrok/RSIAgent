@@ -2752,7 +2752,7 @@ async fn admit_optimization_step_v2(
 
     // 5.5. Check stored `run -> service_run -> snapshot -> release/candidate`
     //      edges on ALL runs entering this step (`selection.run_ids ∪ binding_closure_runs`)
-    //      before lineage bounds and before any writes or reservations (plan2:3.5.2).
+    //      before lineage bounds and before any writes or reservations (plan2:D-123).
     let mut in_use_check_runs = selection.run_ids.clone();
     in_use_check_runs.extend(derived.binding_closure_runs.iter().cloned());
     let in_use_sources = match crate::boxed(|| {

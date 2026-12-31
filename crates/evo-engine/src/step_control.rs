@@ -25,7 +25,7 @@ pub const STEP_CONTROL_SCHEMA: &str = "rsia.development_step_control.v1";
 pub const SOURCE_REVOKED_CODE: &str = "source_revoked";
 pub const TRACE_CONTENT_IN_USE_CODE: &str = "trace_content_in_use";
 /// Compile-time policy for source runs whose linked service run applied
-/// non-empty content (an active release or dev candidate) (plan2:3.5.2).
+/// non-empty content (an active release or dev candidate) (plan2:D-123).
 /// Under `true`, admission refuses with `409 trace_content_in_use` and zero writes.
 pub const REJECT_TRACE_CONTENT_IN_USE: bool = true;
 const ENVELOPE_SCHEMA: &str = "rsia.typed_artifact_envelope.v1";
@@ -1074,7 +1074,7 @@ pub async fn verify_step_observation_gate_in_session(
 
 /// Checks stored `run -> service_run -> application_snapshot -> release/candidate`
 /// edges for every run entering a step (`selection.run_ids ∪ binding_closure_runs`)
-/// without expanding sessions (plan2:3.5.2).
+/// without expanding sessions (plan2:D-123).
 ///
 /// - A run with no outgoing `run -> service_run` edge contributes an empty set.
 /// - Any missing, unreadable, corrupt, redacted, or inconsistent service run,

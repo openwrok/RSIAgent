@@ -364,7 +364,7 @@ async fn check_formal_empty_root_and_derive(
             // `run -> service_run -> snapshot` edges on those skill-dependency
             // runs so active in-use content still refuses cleanly with
             // `409 trace_content_in_use` (or `409 conflict` on corrupt snapshots)
-            // with zero writes (plan2:3.5.2).
+            // with zero writes (plan2:D-123).
             let mut dep_runs = Vec::new();
             for dep in root
                 .skill
