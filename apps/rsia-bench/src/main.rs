@@ -1,11 +1,11 @@
 //! Benchmark runner for RSIAgent workloads (`plan2:A1-20`, `plan2:D-45`,
 //! `plan2:H1-07`, `plan2:H3-03`).
 //!
-//! `views` and `mixed` communicate strictly over loopback HTTP against running
-//! `rsia serve` instances and never open a SQLite data directory
-//! (`plan2:AM-43`). They report raw measurements and whether this run satisfied
-//! configured measurement thresholds (`thresholds_met`), while always marking
-//! `"contract_verdict": "not_evaluated"` because authoritative contract
+//! `views` communicates strictly over loopback HTTP against a running
+//! `rsia serve` instance and never opens a SQLite data directory
+//! (`plan2:AM-43`). It reports raw view measurements and whether this run
+//! satisfied configured measurement thresholds (`thresholds_met`), while always
+//! marking `"contract_verdict": "not_evaluated"` because authoritative contract
 //! verdicts belong to the full `plan2:D-45` benchmark suite. `capacity`
 //! benchmarks exact capacity counts on ephemeral temporary stores.
 
@@ -14,25 +14,19 @@
 mod capacity;
 
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
 const RESPONSE_MAX_BYTES: usize = 448 * 1024;
 const RESPONSE_READ_CAP: usize = 512 * 1024;
 const DEFAULT_PAGE_SIZE: usize = 25;
 const MIN_VIEW_REQUESTS: usize = 1_000;
-const MIN_MIXED_REQUESTS: usize = 2_000;
 const DEFAULT_VIEW_REQUESTS: usize = MIN_VIEW_REQUESTS;
-const DEFAULT_MIXED_REQUESTS: usize = MIN_MIXED_REQUESTS;
 const DEFAULT_P99_LIMIT_MS: f64 = 200.0;
-const DEFAULT_PREPARE_P95_LIMIT_MS: f64 = 500.0;
-const DEFAULT_MAX_DEGRADATION_PCT: f64 = 10.0;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,8 +433,9 @@ fn is_stub_item(obj: &serde_json::Map<String, Value>, allow_unreadable: bool) ->
 }
 
 /// Validate that a `200 OK` view response body parses as JSON matching the
-/// target view's envelope and item shape (`plan2:H1-04`, `plan2:H3-01`).
-fn validate_view_response_shape(view_name: &str, raw_body: &[u8]) -> Result<(), &'static str> {
+/// target view's envelope and item shape (`plan2:H1-04`, `plan2:H3-01`),
+/// returning the number of items present in `items`.
+fn validate_view_response_shape(view_name: &str, raw_body: &[u8]) -> Result<usize, &'static str> {
     let val: Value = serde_json::from_slice(raw_body).map_err(|_| "invalid_json")?;
     let obj = val.as_object().ok_or("non_object_root")?;
     if !obj.get("as_of_ms").is_some_and(Value::is_i64) {
@@ -616,38 +611,7 @@ fn validate_view_response_shape(view_name: &str, raw_body: &[u8]) -> Result<(), 
         }
         _ => return Err("unknown_view"),
     }
-    Ok(())
-}
-
-/// Validate a Phase-1 `/v1/tools/prepare` response and extract `(run_id, snapshot_id)`.
-fn parse_prepare_response(raw_body: &[u8]) -> Result<(String, String), &'static str> {
-    let val: Value = serde_json::from_slice(raw_body).map_err(|_| "invalid_json")?;
-    let run = val
-        .as_object()
-        .and_then(|obj| obj.get("run"))
-        .and_then(Value::as_object)
-        .ok_or("missing_run_object")?;
-    let run_id = run
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or("missing_run_id")?
-        .to_owned();
-    let snapshot_id = run
-        .get("snapshot_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or("missing_snapshot_id")?
-        .to_owned();
-    Ok((run_id, snapshot_id))
-}
-
-fn validate_json_object(raw_body: &[u8]) -> Result<(), &'static str> {
-    let val: Value = serde_json::from_slice(raw_body).map_err(|_| "invalid_json")?;
-    if !val.is_object() {
-        return Err("non_object_root");
-    }
-    Ok(())
+    Ok(items.len())
 }
 
 fn view_request_body(
@@ -728,6 +692,8 @@ struct ViewsStats {
     failures: usize,
     shape_violations: usize,
     response_size_violations: usize,
+    empty_views: Vec<&'static str>,
+    empty_view_responses: usize,
     retries: usize,
     page_size_mix_balanced: bool,
     max_response_bytes: usize,
@@ -737,62 +703,7 @@ struct ViewsStats {
     max_ms: f64,
 }
 
-struct MixedViewSync {
-    ready_lock: Mutex<bool>,
-    ready_cv: Condvar,
-    mixed_done: AtomicBool,
-    views_exited: AtomicBool,
-    started: AtomicUsize,
-    completed: AtomicUsize,
-}
-
-impl MixedViewSync {
-    fn new() -> Self {
-        Self {
-            ready_lock: Mutex::new(false),
-            ready_cv: Condvar::new(),
-            mixed_done: AtomicBool::new(false),
-            views_exited: AtomicBool::new(false),
-            started: AtomicUsize::new(0),
-            completed: AtomicUsize::new(0),
-        }
-    }
-
-    fn mark_ready(&self) {
-        if let Ok(mut ready) = self.ready_lock.lock()
-            && !*ready
-        {
-            *ready = true;
-            self.ready_cv.notify_all();
-        }
-    }
-
-    fn mark_exited(&self) {
-        self.views_exited.store(true, Ordering::Release);
-        if let Ok(_guard) = self.ready_lock.lock() {
-            self.ready_cv.notify_all();
-        }
-    }
-}
-
-struct FlagOnDrop<'a>(&'a AtomicBool);
-
-impl Drop for FlagOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-struct ExitOnDrop<'a>(&'a MixedViewSync);
-
-impl Drop for ExitOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.mark_exited();
-    }
-}
-
-fn run_views_workload(args: &ViewsArgs, sync: Option<&MixedViewSync>) -> ViewsStats {
-    let _exit_guard = sync.map(ExitOnDrop);
+fn run_views_workload(args: &ViewsArgs) -> ViewsStats {
     let views: &[ViewSpec] = match args.stage {
         Stage::H1 => &H1_VIEWS,
         Stage::H3 => &H3_VIEWS,
@@ -802,22 +713,13 @@ fn run_views_workload(args: &ViewsArgs, sync: Option<&MixedViewSync>) -> ViewsSt
     let mut failures = 0usize;
     let mut shape_violations = 0usize;
     let mut response_size_violations = 0usize;
+    let mut empty_views: BTreeSet<&'static str> = BTreeSet::new();
+    let mut empty_view_responses = 0usize;
     let mut retries = 0usize;
     let mut max_response_bytes = 0usize;
     let mut page_counts: Vec<(usize, usize)> = vec![(0, 0); views.len()];
 
-    let mut i = 0usize;
-    loop {
-        let should_stop = match sync {
-            None => i >= args.requests,
-            Some(s) => i >= args.requests && s.mixed_done.load(Ordering::Acquire),
-        };
-        if should_stop {
-            break;
-        }
-        if let Some(s) = sync {
-            s.started.fetch_add(1, Ordering::Release);
-        }
+    for i in 0..args.requests {
         let view_idx = i % views.len();
         let round = i / views.len();
         let spec = views[view_idx];
@@ -850,23 +752,25 @@ fn run_views_workload(args: &ViewsArgs, sync: Option<&MixedViewSync>) -> ViewsSt
                 }
                 if resp.status != 200 || size_bad {
                     failures += 1;
-                } else if validate_view_response_shape(spec.name, &resp.body).is_err() {
-                    shape_violations += 1;
-                    failures += 1;
                 } else {
-                    latencies_ms.push(elapsed_ms);
+                    match validate_view_response_shape(spec.name, &resp.body) {
+                        Ok(item_count) => {
+                            if item_count == 0 {
+                                empty_views.insert(spec.name);
+                                empty_view_responses += 1;
+                            }
+                            latencies_ms.push(elapsed_ms);
+                        }
+                        Err(_) => {
+                            shape_violations += 1;
+                            failures += 1;
+                        }
+                    }
                 }
             }
             Err((_, req_retries)) => {
                 retries = retries.saturating_add(req_retries);
                 failures += 1;
-            }
-        }
-        i += 1;
-        if let Some(s) = sync {
-            s.completed.fetch_add(1, Ordering::Release);
-            if i == 1 {
-                s.mark_ready();
             }
         }
     }
@@ -894,11 +798,13 @@ fn run_views_workload(args: &ViewsArgs, sync: Option<&MixedViewSync>) -> ViewsSt
     ViewsStats {
         stage: args.stage,
         views_count: views.len(),
-        requests: i,
+        requests: args.requests,
         successes: latencies_ms.len(),
         failures,
         shape_violations,
         response_size_violations,
+        empty_views: empty_views.into_iter().collect(),
+        empty_view_responses,
         retries,
         page_size_mix_balanced,
         max_response_bytes,
@@ -909,248 +815,39 @@ fn run_views_workload(args: &ViewsArgs, sync: Option<&MixedViewSync>) -> ViewsSt
     }
 }
 
-#[derive(Debug, Clone)]
-struct MixedPassStats {
-    requests: usize,
-    prepare_samples: usize,
-    failures: usize,
-    shape_violations: usize,
-    retries: usize,
-    prepare_p95_ms: f64,
-}
-
-fn run_mixed_pass(
-    endpoint: &LoopbackEndpoint,
-    agent_token: &str,
-    requests: usize,
-    pass_tag: &str,
-) -> MixedPassStats {
-    let mut client = HttpClient::new(endpoint.clone(), agent_token.to_owned());
-    let mut prepare_latencies = Vec::new();
-    let mut prepare_failures = 0usize;
-    let mut total_failures = 0usize;
-    let mut shape_violations = 0usize;
-    let mut retries = 0usize;
-    let mut last_run_id = format!("bench-m-{pass_tag}-0");
-    let mut last_snapshot_id = "none".to_owned();
-
-    // Phase-1 mixed workload ratio prepare:feedback:propose:inspect = 4:2:1:1 (`plan2:D-45`).
-    // Distinct `pass_tag` values prevent the concurrent pass from replaying baseline keys.
-    for i in 0..requests {
-        let slot = i % 8;
-        let key_idx = i % 300;
-        let req_key = format!("bench-m-{pass_tag}-{key_idx}");
-        let (path, body, is_prepare) = match slot {
-            0..=3 => (
-                "/v1/tools/prepare",
-                format!(
-                    r#"{{"request_key":{},"goal":"bench mixed prepare","capabilities":[]}}"#,
-                    json_escape(&req_key)
-                ),
-                true,
-            ),
-            4 | 5 => (
-                "/v1/tools/feedback",
-                format!(
-                    r#"{{"request_key":{},"run_id":{},"outcome":"success","details":"bench mixed"}}"#,
-                    json_escape(&format!("fb-{pass_tag}-{i}")),
-                    json_escape(&last_run_id)
-                ),
-                false,
-            ),
-            6 => (
-                "/v1/tools/propose",
-                format!(
-                    r#"{{"request_key":{},"run_id":{},"kind":"skill","parent_snapshot":{},"hypothesis":"bench","applicability":"bench","counterexample":"none","content":"bench"}}"#,
-                    json_escape(&format!("pr-{pass_tag}-{i}")),
-                    json_escape(&last_run_id),
-                    json_escape(&last_snapshot_id)
-                ),
-                false,
-            ),
-            _ => (
-                "/v1/tools/inspect",
-                format!(r#"{{"kind":"run","id":{}}}"#, json_escape(&last_run_id)),
-                false,
-            ),
-        };
-        let start = Instant::now();
-        match client.post_json(path, &body) {
-            Ok((resp, req_retries)) => {
-                retries = retries.saturating_add(req_retries);
-                let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
-                if !(200..300).contains(&resp.status) || resp.exceeded_read_cap {
-                    total_failures += 1;
-                    if is_prepare {
-                        prepare_failures += 1;
-                    }
-                } else if is_prepare {
-                    match parse_prepare_response(&resp.body) {
-                        Ok((id, snap)) => {
-                            last_run_id = id;
-                            last_snapshot_id = snap;
-                            prepare_latencies.push(elapsed_ms);
-                        }
-                        Err(_) => {
-                            shape_violations += 1;
-                            total_failures += 1;
-                            prepare_failures += 1;
-                        }
-                    }
-                } else if validate_json_object(&resp.body).is_err() {
-                    shape_violations += 1;
-                    total_failures += 1;
-                }
-            }
-            Err((_, req_retries)) => {
-                retries = retries.saturating_add(req_retries);
-                total_failures += 1;
-                if is_prepare {
-                    prepare_failures += 1;
-                }
-            }
-        }
-    }
-
-    let prepare_samples = prepare_latencies.len().saturating_add(prepare_failures);
-    let prepare_p95_ms = nearest_rank_ms(&prepare_latencies, prepare_failures, 95);
-    MixedPassStats {
-        requests,
-        prepare_samples,
-        failures: total_failures,
-        shape_violations,
-        retries,
-        prepare_p95_ms,
-    }
-}
-
 #[derive(Debug, PartialEq)]
 struct ViewsEvaluation {
     insufficient_samples: bool,
     thresholds_met: bool,
-    failure_reasons: Vec<&'static str>,
+    failure_reasons: Vec<String>,
 }
 
 fn evaluate_views_thresholds(stats: &ViewsStats, p99_limit_ms: f64) -> ViewsEvaluation {
     let insufficient_samples = stats.requests < MIN_VIEW_REQUESTS;
     let mut reasons = Vec::new();
     if insufficient_samples {
-        reasons.push("insufficient_samples");
+        reasons.push("insufficient_samples".to_owned());
     }
     if !stats.page_size_mix_balanced {
-        reasons.push("page_size_mix_unbalanced");
+        reasons.push("page_size_mix_unbalanced".to_owned());
     }
     if stats.failures > 0 {
-        reasons.push("view_failures");
+        reasons.push("view_failures".to_owned());
     }
     if stats.shape_violations > 0 {
-        reasons.push("shape_violations");
+        reasons.push("shape_violations".to_owned());
     }
     if stats.response_size_violations > 0 || stats.max_response_bytes > RESPONSE_MAX_BYTES {
-        reasons.push("response_size_violations");
+        reasons.push("response_size_violations".to_owned());
+    }
+    for view_name in &stats.empty_views {
+        reasons.push(format!("empty_view:{view_name}"));
     }
     if !stats.p99_ms.is_finite() || stats.p99_ms > p99_limit_ms {
-        reasons.push("p99_exceeded");
+        reasons.push("p99_exceeded".to_owned());
     }
     ViewsEvaluation {
         insufficient_samples,
-        thresholds_met: reasons.is_empty(),
-        failure_reasons: reasons,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct MixedEvaluation {
-    insufficient_samples: bool,
-    degradation_pct: Option<f64>,
-    degradation_status: &'static str,
-    thresholds_met: bool,
-    failure_reasons: Vec<&'static str>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_mixed_thresholds(
-    view_stats: &ViewsStats,
-    baseline: &MixedPassStats,
-    concurrent: &MixedPassStats,
-    baseline_isolated: bool,
-    views_covered_mixed: bool,
-    p99_limit_ms: f64,
-    prepare_p95_limit_ms: f64,
-    max_degradation_pct: f64,
-) -> MixedEvaluation {
-    let insufficient_samples = view_stats.requests < MIN_VIEW_REQUESTS
-        || baseline.requests < MIN_MIXED_REQUESTS
-        || concurrent.requests < MIN_MIXED_REQUESTS
-        || baseline.prepare_samples == 0
-        || concurrent.prepare_samples == 0;
-
-    let mut reasons = Vec::new();
-    if insufficient_samples {
-        reasons.push("insufficient_samples");
-    }
-    if !view_stats.page_size_mix_balanced {
-        reasons.push("page_size_mix_unbalanced");
-    }
-    if !baseline_isolated {
-        reasons.push("baseline_not_isolated");
-    }
-    if !views_covered_mixed {
-        reasons.push("views_did_not_cover_mixed");
-    }
-    if view_stats.failures > 0 {
-        reasons.push("view_failures");
-    }
-    if view_stats.shape_violations > 0 {
-        reasons.push("view_shape_violations");
-    }
-    if view_stats.response_size_violations > 0 || view_stats.max_response_bytes > RESPONSE_MAX_BYTES
-    {
-        reasons.push("response_size_violations");
-    }
-    if baseline.failures + concurrent.failures > 0 {
-        reasons.push("mixed_failures");
-    }
-    if baseline.shape_violations + concurrent.shape_violations > 0 {
-        reasons.push("mixed_shape_violations");
-    }
-    if !view_stats.p99_ms.is_finite() || view_stats.p99_ms > p99_limit_ms {
-        reasons.push("p99_exceeded");
-    }
-    if !concurrent.prepare_p95_ms.is_finite() || concurrent.prepare_p95_ms > prepare_p95_limit_ms {
-        reasons.push("prepare_p95_exceeded");
-    }
-
-    let can_measure_degradation = !insufficient_samples
-        && baseline_isolated
-        && views_covered_mixed
-        && baseline.failures == 0
-        && concurrent.failures == 0
-        && baseline.prepare_p95_ms.is_finite()
-        && baseline.prepare_p95_ms > 0.0
-        && concurrent.prepare_p95_ms.is_finite();
-
-    let (degradation_pct, degradation_status) = if can_measure_degradation {
-        let pct = ((concurrent.prepare_p95_ms - baseline.prepare_p95_ms) / baseline.prepare_p95_ms)
-            * 100.0;
-        if !pct.is_finite() {
-            reasons.push("degradation_not_measured");
-            (None, "not_measured")
-        } else if pct > max_degradation_pct {
-            reasons.push("degradation_exceeded");
-            (Some(pct), "exceeded")
-        } else {
-            (Some(pct), "within_limit")
-        }
-    } else {
-        reasons.push("degradation_not_measured");
-        (None, "not_measured")
-    };
-
-    MixedEvaluation {
-        insufficient_samples,
-        degradation_pct,
-        degradation_status,
         thresholds_met: reasons.is_empty(),
         failure_reasons: reasons,
     }
@@ -1229,7 +926,7 @@ fn run_views_cmd(args: &[String]) -> Result<ExitCode, String> {
         query,
         p99_limit_ms,
     };
-    let stats = run_views_workload(&parsed, None);
+    let stats = run_views_workload(&parsed);
     let eval = evaluate_views_thresholds(&stats, parsed.p99_limit_ms);
 
     let report = json!({
@@ -1247,6 +944,8 @@ fn run_views_cmd(args: &[String]) -> Result<ExitCode, String> {
         "failures": stats.failures,
         "shape_violations": stats.shape_violations,
         "response_size_violations": stats.response_size_violations,
+        "empty_views": stats.empty_views,
+        "empty_view_responses": stats.empty_view_responses,
         "retries": stats.retries,
         "max_response_bytes": stats.max_response_bytes,
         "p50_ms": finite_json_ms(stats.p50_ms),
@@ -1273,224 +972,6 @@ fn run_views_cmd(args: &[String]) -> Result<ExitCode, String> {
     })
 }
 
-fn run_mixed_cmd(args: &[String]) -> Result<ExitCode, String> {
-    let mut endpoint_raw: Option<String> = None;
-    let mut baseline_endpoint_raw: Option<String> = None;
-    let mut obs_file: Option<PathBuf> = None;
-    let mut agent_file: Option<PathBuf> = None;
-    let mut baseline_agent_file: Option<PathBuf> = None;
-    let mut stage = Stage::H3;
-    let mut view_requests = DEFAULT_VIEW_REQUESTS;
-    let mut mixed_requests = DEFAULT_MIXED_REQUESTS;
-    let mut profile_id = "default".to_owned();
-    let mut candidate_id = "cand-1".to_owned();
-    let mut query = "skill".to_owned();
-    let mut p99_limit_ms = DEFAULT_P99_LIMIT_MS;
-    let mut prepare_p95_limit_ms = DEFAULT_PREPARE_P95_LIMIT_MS;
-    let mut max_degradation_pct = DEFAULT_MAX_DEGRADATION_PCT;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--endpoint" => endpoint_raw = Some(next_flag_value(args, &mut i, "--endpoint")?),
-            "--baseline-endpoint" => {
-                baseline_endpoint_raw = Some(next_flag_value(args, &mut i, "--baseline-endpoint")?)
-            }
-            "--observer-token-file" => {
-                obs_file = Some(PathBuf::from(next_flag_value(
-                    args,
-                    &mut i,
-                    "--observer-token-file",
-                )?))
-            }
-            "--agent-token-file" => {
-                agent_file = Some(PathBuf::from(next_flag_value(
-                    args,
-                    &mut i,
-                    "--agent-token-file",
-                )?))
-            }
-            "--baseline-agent-token-file" => {
-                baseline_agent_file = Some(PathBuf::from(next_flag_value(
-                    args,
-                    &mut i,
-                    "--baseline-agent-token-file",
-                )?))
-            }
-            "--stage" => stage = parse_stage(&next_flag_value(args, &mut i, "--stage")?)?,
-            "--view-requests" => {
-                let raw = next_flag_value(args, &mut i, "--view-requests")?;
-                view_requests = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --view-requests: {raw}"))?;
-                if view_requests == 0 {
-                    return Err("--view-requests must be >= 1".to_owned());
-                }
-            }
-            "--mixed-requests" => {
-                let raw = next_flag_value(args, &mut i, "--mixed-requests")?;
-                mixed_requests = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --mixed-requests: {raw}"))?;
-                if mixed_requests == 0 {
-                    return Err("--mixed-requests must be >= 1".to_owned());
-                }
-            }
-            "--profile-id" => profile_id = next_flag_value(args, &mut i, "--profile-id")?,
-            "--candidate-id" => candidate_id = next_flag_value(args, &mut i, "--candidate-id")?,
-            "--query" => query = next_flag_value(args, &mut i, "--query")?,
-            "--p99-limit-ms" => {
-                let raw = next_flag_value(args, &mut i, "--p99-limit-ms")?;
-                p99_limit_ms = parse_positive_finite_f64("--p99-limit-ms", &raw)?;
-            }
-            "--prepare-p95-limit-ms" => {
-                let raw = next_flag_value(args, &mut i, "--prepare-p95-limit-ms")?;
-                prepare_p95_limit_ms = parse_positive_finite_f64("--prepare-p95-limit-ms", &raw)?;
-            }
-            "--max-degradation-pct" => {
-                let raw = next_flag_value(args, &mut i, "--max-degradation-pct")?;
-                max_degradation_pct = parse_positive_finite_f64("--max-degradation-pct", &raw)?;
-            }
-            other => return Err(format!("unknown flag: {other}")),
-        }
-        i += 1;
-    }
-
-    let endpoint =
-        parse_loopback_endpoint(&endpoint_raw.ok_or_else(|| "missing --endpoint".to_owned())?)?;
-    let baseline_endpoint = match baseline_endpoint_raw {
-        Some(raw) => parse_loopback_endpoint(&raw)?,
-        None => endpoint.clone(),
-    };
-    let baseline_isolated = baseline_endpoint.addr != endpoint.addr;
-    let observer_token =
-        read_token_file(&obs_file.ok_or_else(|| "missing --observer-token-file".to_owned())?)?;
-    let agent_token =
-        read_token_file(&agent_file.ok_or_else(|| "missing --agent-token-file".to_owned())?)?;
-    let baseline_agent_token = match baseline_agent_file {
-        Some(path) => read_token_file(&path)?,
-        None => agent_token.clone(),
-    };
-
-    // 1. Baseline mixed workload without concurrent views (distinct request keys).
-    let baseline = run_mixed_pass(
-        &baseline_endpoint,
-        &baseline_agent_token,
-        mixed_requests,
-        "base",
-    );
-
-    // 2. Concurrent mixed workload + Observer views covering the full mixed pass.
-    let sync = Arc::new(MixedViewSync::new());
-    let views_args = ViewsArgs {
-        endpoint: endpoint.clone(),
-        observer_token,
-        stage,
-        requests: view_requests,
-        profile_id,
-        candidate_id,
-        query,
-        p99_limit_ms,
-    };
-    let sync_bg = Arc::clone(&sync);
-    let view_handle = thread::spawn(move || run_views_workload(&views_args, Some(&sync_bg)));
-
-    let views_started_before_mixed = {
-        let guard = sync.ready_lock.lock().unwrap();
-        let (ready, _) = sync
-            .ready_cv
-            .wait_timeout_while(guard, IO_TIMEOUT, |r| {
-                !*r && !sync.views_exited.load(Ordering::Acquire)
-            })
-            .unwrap();
-        *ready && !sync.views_exited.load(Ordering::Acquire)
-    };
-    let views_before_mixed = sync.completed.load(Ordering::Acquire);
-    let concurrent = {
-        let _done_guard = FlagOnDrop(&sync.mixed_done);
-        run_mixed_pass(&endpoint, &agent_token, mixed_requests, "conc")
-    };
-    let views_alive_at_mixed_end = !sync.views_exited.load(Ordering::Acquire);
-    let views_after_mixed = sync.completed.load(Ordering::Acquire);
-    let views_started_after_mixed = sync.started.load(Ordering::Acquire);
-    let views_completed_during_mixed = views_after_mixed.saturating_sub(views_before_mixed);
-    let views_active_during_mixed =
-        views_completed_during_mixed > 0 || views_started_after_mixed > views_before_mixed;
-
-    let view_stats = view_handle
-        .join()
-        .map_err(|_| "views worker thread panicked".to_owned())?;
-    let views_covered_mixed = views_started_before_mixed
-        && views_alive_at_mixed_end
-        && views_active_during_mixed
-        && view_stats.successes > 0;
-
-    let eval = evaluate_mixed_thresholds(
-        &view_stats,
-        &baseline,
-        &concurrent,
-        baseline_isolated,
-        views_covered_mixed,
-        p99_limit_ms,
-        prepare_p95_limit_ms,
-        max_degradation_pct,
-    );
-
-    let report = json!({
-        "report_kind": "mixed_benchmark",
-        "contract_verdict": "not_evaluated",
-        "thresholds_met": eval.thresholds_met,
-        "failure_reasons": eval.failure_reasons,
-        "stage": view_stats.stage.as_str(),
-        "views_count": view_stats.views_count,
-        "view_requests_target": view_requests,
-        "view_requests_completed": view_stats.requests,
-        "mixed_requests": concurrent.requests,
-        "baseline_prepare_samples": baseline.prepare_samples,
-        "concurrent_prepare_samples": concurrent.prepare_samples,
-        "insufficient_samples": eval.insufficient_samples,
-        "page_size_mix_balanced": view_stats.page_size_mix_balanced,
-        "baseline_isolated": baseline_isolated,
-        "views_covered_mixed": views_covered_mixed,
-        "views_completed_during_mixed": views_completed_during_mixed,
-        "view_failures": view_stats.failures,
-        "view_shape_violations": view_stats.shape_violations,
-        "view_retries": view_stats.retries,
-        "mixed_failures": baseline.failures + concurrent.failures,
-        "mixed_shape_violations": baseline.shape_violations + concurrent.shape_violations,
-        "mixed_retries": baseline.retries + concurrent.retries,
-        "response_size_violations": view_stats.response_size_violations,
-        "max_view_response_bytes": view_stats.max_response_bytes,
-        "views_p50_ms": finite_json_ms(view_stats.p50_ms),
-        "views_p95_ms": finite_json_ms(view_stats.p95_ms),
-        "views_p99_ms": finite_json_ms(view_stats.p99_ms),
-        "baseline_prepare_p95_ms": finite_json_ms(baseline.prepare_p95_ms),
-        "concurrent_prepare_p95_ms": finite_json_ms(concurrent.prepare_p95_ms),
-        "degradation_pct": eval.degradation_pct.map_or(Value::Null, finite_json_ms),
-        "degradation_status": eval.degradation_status,
-        "thresholds": {
-            "p99_limit_ms": finite_json_ms(p99_limit_ms),
-            "response_max_bytes_limit": RESPONSE_MAX_BYTES,
-            "prepare_p95_limit_ms": finite_json_ms(prepare_p95_limit_ms),
-            "max_degradation_pct": finite_json_ms(max_degradation_pct),
-            "min_view_requests": MIN_VIEW_REQUESTS,
-            "min_mixed_requests": MIN_MIXED_REQUESTS,
-        },
-        "environment": {
-            "debug_build": cfg!(debug_assertions),
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-        },
-    });
-    println!("{report}");
-
-    Ok(if eval.thresholds_met {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    })
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1499,8 +980,7 @@ async fn main() -> ExitCode {
     }
     let result = match args.first().map(String::as_str) {
         Some("views") => run_views_cmd(&args[1..]),
-        Some("mixed") => run_mixed_cmd(&args[1..]),
-        _ => Err("usage: rsia-bench <capacity|views|mixed> [flags]".to_owned()),
+        _ => Err("usage: rsia-bench <capacity|views> [flags]".to_owned()),
     };
     match result {
         Ok(code) => code,
@@ -1524,6 +1004,8 @@ mod tests {
             failures: 0,
             shape_violations: 0,
             response_size_violations: 0,
+            empty_views: Vec::new(),
+            empty_view_responses: 0,
             retries: 0,
             page_size_mix_balanced: true,
             max_response_bytes: 512,
@@ -1531,17 +1013,6 @@ mod tests {
             p95_ms: p99_ms * 0.9,
             p99_ms,
             max_ms: p99_ms,
-        }
-    }
-
-    fn sample_mixed_stats(requests: usize, prepare_p95_ms: f64) -> MixedPassStats {
-        MixedPassStats {
-            requests,
-            prepare_samples: requests / 2,
-            failures: 0,
-            shape_violations: 0,
-            retries: 0,
-            prepare_p95_ms,
         }
     }
 
@@ -1593,81 +1064,58 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_mixed_thresholds_gates_degradation_zero_baseline_coverage_and_samples() {
-        let views = sample_views_stats(1_000, 50.0);
-        let base = sample_mixed_stats(2_000, 100.0);
-        let conc_ok = sample_mixed_stats(2_000, 110.0);
-        let ok = evaluate_mixed_thresholds(&views, &base, &conc_ok, true, true, 200.0, 500.0, 10.0);
+    fn evaluate_views_thresholds_rejects_empty_views_samples_p99_and_size_violations() {
+        let ok = evaluate_views_thresholds(&sample_views_stats(1_000, 50.0), 200.0);
         assert!(ok.thresholds_met);
-        assert_eq!(ok.degradation_status, "within_limit");
-        assert_eq!(ok.degradation_pct, Some(10.0));
+        assert!(ok.failure_reasons.is_empty());
 
-        // 1. Degradation > 10% MUST fail even when prepare_p95 <= 500ms.
-        let conc_slow = sample_mixed_stats(2_000, 110.5);
-        let deg =
-            evaluate_mixed_thresholds(&views, &base, &conc_slow, true, true, 200.0, 500.0, 10.0);
-        assert!(!deg.thresholds_met);
-        assert_eq!(deg.degradation_status, "exceeded");
-        assert!(deg.failure_reasons.contains(&"degradation_exceeded"));
-
-        // 2. Baseline 0.0 / NaN / Inf / 0 samples -> degradation not measured, NEVER 0%, NEVER met.
-        for bad_base in [
-            sample_mixed_stats(2_000, 0.0),
-            sample_mixed_stats(2_000, f64::NAN),
-            sample_mixed_stats(2_000, f64::INFINITY),
-            MixedPassStats {
-                prepare_samples: 0,
-                ..sample_mixed_stats(2_000, 100.0)
-            },
-        ] {
-            let res = evaluate_mixed_thresholds(
-                &views, &bad_base, &conc_ok, true, true, 200.0, 500.0, 10.0,
-            );
-            assert!(!res.thresholds_met);
-            assert_eq!(res.degradation_pct, None);
-            assert_eq!(res.degradation_status, "not_measured");
-            assert!(res.failure_reasons.contains(&"degradation_not_measured"));
-        }
-
-        // 3. Views did not cover mixed pass -> fails and degradation not measured.
-        let uncovered =
-            evaluate_mixed_thresholds(&views, &base, &conc_ok, true, false, 200.0, 500.0, 10.0);
-        assert!(!uncovered.thresholds_met);
-        assert_eq!(uncovered.degradation_pct, None);
-        assert_eq!(uncovered.degradation_status, "not_measured");
-        assert!(
-            uncovered
-                .failure_reasons
-                .contains(&"views_did_not_cover_mixed")
+        // Any empty view MUST fail thresholds_met and name each empty view in failure_reasons.
+        let with_empty = ViewsStats {
+            empty_views: vec!["view.findings.list", "view.jobs.list"],
+            empty_view_responses: 4,
+            ..sample_views_stats(1_000, 50.0)
+        };
+        let empty_eval = evaluate_views_thresholds(&with_empty, 200.0);
+        assert!(!empty_eval.thresholds_met);
+        assert_eq!(
+            empty_eval.failure_reasons,
+            vec![
+                "empty_view:view.findings.list".to_owned(),
+                "empty_view:view.jobs.list".to_owned(),
+            ]
         );
 
-        // 4. Shared endpoint (not isolated) -> fails and degradation not measured.
-        let shared =
-            evaluate_mixed_thresholds(&views, &base, &conc_ok, false, true, 200.0, 500.0, 10.0);
-        assert!(!shared.thresholds_met);
-        assert_eq!(shared.degradation_pct, None);
-        assert!(shared.failure_reasons.contains(&"baseline_not_isolated"));
-
-        // 5. Insufficient samples -> fails and marks insufficient_samples.
-        let small_views = sample_views_stats(999, 50.0);
-        let small = evaluate_mixed_thresholds(
-            &small_views,
-            &base,
-            &conc_ok,
-            true,
-            true,
-            200.0,
-            500.0,
-            10.0,
-        );
+        let small = evaluate_views_thresholds(&sample_views_stats(999, 50.0), 200.0);
         assert!(!small.thresholds_met);
         assert!(small.insufficient_samples);
-        assert_eq!(small.degradation_pct, None);
-        assert!(small.failure_reasons.contains(&"insufficient_samples"));
+        assert!(
+            small
+                .failure_reasons
+                .iter()
+                .any(|r| r == "insufficient_samples")
+        );
+
+        let slow = evaluate_views_thresholds(&sample_views_stats(1_000, 200.1), 200.0);
+        assert!(!slow.thresholds_met);
+        assert!(slow.failure_reasons.iter().any(|r| r == "p99_exceeded"));
+
+        let big = evaluate_views_thresholds(
+            &ViewsStats {
+                max_response_bytes: RESPONSE_MAX_BYTES + 1,
+                ..sample_views_stats(1_000, 50.0)
+            },
+            200.0,
+        );
+        assert!(!big.thresholds_met);
+        assert!(
+            big.failure_reasons
+                .iter()
+                .any(|r| r == "response_size_violations")
+        );
     }
 
     #[test]
-    fn validate_view_response_shape_checks_all_ten_views_and_rejects_malformed_payloads() {
+    fn validate_view_response_shape_checks_all_ten_views_and_returns_item_counts() {
         let paged_empty = br#"{"as_of_ms":1700000000000,"items":[],"next_cursor":null}"#;
         for name in [
             "view.candidates.list",
@@ -1677,34 +1125,46 @@ mod tests {
             "view.skills.search",
             "view.jobs.list",
         ] {
-            assert!(
-                validate_view_response_shape(name, paged_empty).is_ok(),
+            assert_eq!(
+                validate_view_response_shape(name, paged_empty),
+                Ok(0),
                 "{name}"
             );
         }
-        assert!(validate_view_response_shape(
-            "view.candidate.diff",
-            br#"{"as_of_ms":1,"candidate_id":"c1","bundle_digest":null,"parent_digest":null,"edit_manifest_digest":null,"items":[],"next_cursor":null,"truncated":false}"#
-        )
-        .is_ok());
-        assert!(validate_view_response_shape(
-            "view.releases.chain",
-            br#"{"as_of_ms":1,"items":[],"next_cursor":null,"pointer":{"active_release_id":null,"epoch":null},"truncated":false}"#
-        )
-        .is_ok());
-        assert!(
+        assert_eq!(
+            validate_view_response_shape(
+                "view.candidate.diff",
+                br#"{"as_of_ms":1,"candidate_id":"c1","bundle_digest":null,"parent_digest":null,"edit_manifest_digest":null,"items":[],"next_cursor":null,"truncated":false}"#
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            validate_view_response_shape(
+                "view.releases.chain",
+                br#"{"as_of_ms":1,"items":[],"next_cursor":null,"pointer":{"active_release_id":null,"epoch":null},"truncated":false}"#
+            ),
+            Ok(0)
+        );
+        assert_eq!(
             validate_view_response_shape(
                 "view.budget.summary",
                 br#"{"as_of_ms":1,"items":[],"next_cursor":null,"routing_binding":null}"#
-            )
-            .is_ok()
+            ),
+            Ok(0)
         );
-        assert!(
+        assert_eq!(
             validate_view_response_shape(
                 "view.findings.list",
                 br#"{"as_of_ms":1,"items":[],"next_cursor":null,"truncated_kinds":[]}"#
-            )
-            .is_ok()
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            validate_view_response_shape(
+                "view.jobs.list",
+                br#"{"as_of_ms":1,"items":[{"job_id":"j1","operation":"cleanup.continue","state":"succeeded"}],"next_cursor":null}"#
+            ),
+            Ok(1)
         );
 
         // Reject malformed JSON, missing view-specific fields, and wrong item types.
@@ -1746,16 +1206,5 @@ mod tests {
             json_escape("a\"b\\c\n\t\x01"),
             "\"a\\\"b\\\\c\\n\\t\\u0001\""
         );
-    }
-
-    #[test]
-    fn parse_prepare_response_extracts_run_and_snapshot_ids() {
-        let sample = br#"{"run":{"id":"run-abc123","snapshot_id":"snap-def456","goal":"g"}}"#;
-        assert_eq!(
-            parse_prepare_response(sample).unwrap(),
-            ("run-abc123".to_owned(), "snap-def456".to_owned())
-        );
-        assert!(parse_prepare_response(br#"{"run_id":"only-flat"}"#).is_err());
-        assert!(parse_prepare_response(b"not-json").is_err());
     }
 }

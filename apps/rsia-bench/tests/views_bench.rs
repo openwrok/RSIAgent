@@ -1,8 +1,8 @@
-//! Integration tests for `rsia-bench` `views` and `mixed` workloads
+//! Integration tests for `rsia-bench views` workload
 //! (`plan2:D-45`, `plan2:H1-07`, `plan2:H3-03`).
 
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
@@ -18,10 +18,10 @@ struct MockConfig {
     oversize_view: Option<String>,
     fail_view: Option<String>,
     bad_shape_view: Option<String>,
+    /// Views configured to return a valid envelope with empty `items: []`.
+    empty_views: Vec<String>,
     /// Delay applied to every Nth view request (e.g. `(50, 8ms)` delays 2% of view calls by 8ms).
     view_slow_every_n: Option<(usize, Duration)>,
-    /// Delay applied to every Nth `/v1/tools/prepare` request.
-    prepare_slow_every_n: Option<(usize, Duration)>,
     /// Drop the TCP connection right after replying on every Nth request (simulates idle keep-alive close).
     drop_after_reply_every_n: Option<usize>,
     /// Drop the TCP connection cleanly BEFORE replying on the Nth request once (forces keep-alive retry).
@@ -34,7 +34,6 @@ struct MockConfig {
 struct Recorded {
     paths: BTreeMap<String, usize>,
     page_sizes: Vec<(String, Option<u64>)>,
-    prepare_request_keys: Vec<String>,
     auth_headers: usize,
 }
 
@@ -45,7 +44,6 @@ fn spawn_mock_server(config: MockConfig) -> (String, Arc<Mutex<Recorded>>, Arc<A
     let recorded = Arc::new(Mutex::new(Recorded::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let view_seq = Arc::new(AtomicUsize::new(0));
-    let prepare_seq = Arc::new(AtomicUsize::new(0));
     let req_seq = Arc::new(AtomicUsize::new(0));
     let idle_drop_fired = Arc::new(AtomicBool::new(false));
 
@@ -59,12 +57,9 @@ fn spawn_mock_server(config: MockConfig) -> (String, Arc<Mutex<Recorded>>, Arc<A
                     let rec_c = Arc::clone(&rec_bg);
                     let cfg_c = config.clone();
                     let vseq = Arc::clone(&view_seq);
-                    let pseq = Arc::clone(&prepare_seq);
                     let rseq = Arc::clone(&req_seq);
                     let dfired = Arc::clone(&idle_drop_fired);
-                    thread::spawn(move || {
-                        handle_conn(stream, rec_c, cfg_c, vseq, pseq, rseq, dfired)
-                    });
+                    thread::spawn(move || handle_conn(stream, rec_c, cfg_c, vseq, rseq, dfired));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(2));
@@ -77,34 +72,64 @@ fn spawn_mock_server(config: MockConfig) -> (String, Arc<Mutex<Recorded>>, Arc<A
     (format!("http://{addr}"), recorded, stop)
 }
 
-fn view_ok_body(view_name: &str) -> String {
-    match view_name {
-        "view.candidate.diff" => {
+fn view_ok_body(view_name: &str, empty: bool) -> String {
+    match (view_name, empty) {
+        ("view.candidate.diff", true) => {
             r#"{"as_of_ms":1700000000000,"candidate_id":"cand-1","bundle_digest":null,"parent_digest":null,"edit_manifest_digest":null,"items":[],"next_cursor":null,"truncated":false}"#.to_owned()
         }
-        "view.releases.chain" => {
+        ("view.candidate.diff", false) => {
+            r#"{"as_of_ms":1700000000000,"candidate_id":"cand-1","bundle_digest":"sha256:0001","parent_digest":null,"edit_manifest_digest":null,"items":[{"path":"skills/a.md","unified_diff":"@@ -1 +1 @@\n-old\n+new\n"}],"next_cursor":null,"truncated":false}"#.to_owned()
+        }
+        ("view.releases.chain", true) => {
             r#"{"as_of_ms":1700000000000,"items":[],"next_cursor":null,"pointer":{"active_release_id":null,"epoch":null},"truncated":false,"uncertified":null}"#.to_owned()
         }
-        "view.budget.summary" => {
+        ("view.releases.chain", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"id":"rel-1","candidate_id":"cand-1","bundle_digest":"sha256:0001"}],"next_cursor":null,"pointer":{"active_release_id":"rel-1","epoch":1},"truncated":false,"uncertified":null}"#.to_owned()
+        }
+        ("view.budget.summary", true) => {
             r#"{"as_of_ms":1700000000000,"items":[],"next_cursor":null,"routing_binding":null}"#.to_owned()
         }
-        "view.findings.list" => {
+        ("view.budget.summary", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"billing_scope":"ns:default","root_budget_id":"rb-1"}],"next_cursor":null,"routing_binding":null}"#.to_owned()
+        }
+        ("view.findings.list", true) => {
             r#"{"as_of_ms":1700000000000,"items":[],"next_cursor":null,"truncated_kinds":[]}"#.to_owned()
         }
-        _ => r#"{"as_of_ms":1700000000000,"items":[],"next_cursor":null}"#.to_owned(),
+        ("view.findings.list", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"finding_key":"fk-1","kind":"budget_low","severity":"warn","acked":false}],"next_cursor":null,"truncated_kinds":[]}"#.to_owned()
+        }
+        (_, true) => r#"{"as_of_ms":1700000000000,"items":[],"next_cursor":null}"#.to_owned(),
+        ("view.candidates.list", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"candidate_id":"cand-1","state":"staged"}],"next_cursor":null}"#.to_owned()
+        }
+        ("view.candidates.pending", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"candidate_id":"cand-1"}],"next_cursor":null}"#.to_owned()
+        }
+        ("view.reports.list", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"report_id":"rep-1","record_kind":"evaluation_report","report_kind":"formal"}],"next_cursor":null}"#.to_owned()
+        }
+        ("view.skills.list", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"skill_id":"skill-1","digest":"sha256:0002","content_bytes":128}],"next_cursor":null}"#.to_owned()
+        }
+        ("view.skills.search", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"skill_id":"skill-1","score":100}],"next_cursor":null}"#.to_owned()
+        }
+        ("view.jobs.list", false) => {
+            r#"{"as_of_ms":1700000000000,"items":[{"job_id":"job-1","operation":"cleanup.continue","state":"succeeded"}],"next_cursor":null}"#.to_owned()
+        }
+        (_, false) => r#"{"as_of_ms":1700000000000,"items":[],"next_cursor":null}"#.to_owned(),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     mut stream: std::net::TcpStream,
     recorded: Arc<Mutex<Recorded>>,
     config: MockConfig,
     view_seq: Arc<AtomicUsize>,
-    prepare_seq: Arc<AtomicUsize>,
     req_seq: Arc<AtomicUsize>,
     idle_drop_fired: Arc<AtomicBool>,
 ) {
+    let _ = stream.set_nodelay(true);
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -168,10 +193,6 @@ fn handle_conn(
             if path.starts_with("/v1/manage/view.") {
                 let ps = parsed_req.get("page_size").and_then(Value::as_u64);
                 rec.page_sizes.push((path.clone(), ps));
-            } else if path == "/v1/tools/prepare"
-                && let Some(rk) = parsed_req.get("request_key").and_then(Value::as_str)
-            {
-                rec.prepare_request_keys.push(rk.to_owned());
             }
             if has_auth {
                 rec.auth_headers += 1;
@@ -184,14 +205,6 @@ fn handle_conn(
             if let Some((every, delay)) = config.view_slow_every_n
                 && every > 0
                 && vn.is_multiple_of(every)
-            {
-                thread::sleep(delay);
-            }
-        } else if path == "/v1/tools/prepare" {
-            let pn = prepare_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Some((every, delay)) = config.prepare_slow_every_n
-                && every > 0
-                && pn.is_multiple_of(every)
             {
                 thread::sleep(delay);
             }
@@ -216,15 +229,9 @@ fn handle_conn(
         } else if config.bad_shape_view.as_deref() == Some(view_name) {
             // 200 OK, small, valid JSON, but missing required view envelope keys.
             ("200 OK", r#"{"unexpected":true}"#.to_owned())
-        } else if path == "/v1/tools/prepare" {
-            (
-                "200 OK",
-                r#"{"run":{"id":"bench-run-1","snapshot_id":"snap-1"}}"#.to_owned(),
-            )
-        } else if path.starts_with("/v1/tools/") {
-            ("200 OK", r#"{"ok":true}"#.to_owned())
         } else {
-            ("200 OK", view_ok_body(view_name))
+            let empty = config.empty_views.iter().any(|v| v == view_name);
+            ("200 OK", view_ok_body(view_name, empty))
         };
 
         if let Some(every) = config.drop_after_reply_every_n
@@ -329,6 +336,8 @@ fn views_bench_round_robins_h1_and_h3_with_metadata_and_no_passed_field() {
     assert_eq!(rep_h1["page_size_mix_balanced"], true);
     assert_eq!(rep_h1["failures"], 0);
     assert_eq!(rep_h1["shape_violations"], 0);
+    assert_eq!(rep_h1["empty_views"], json!([]));
+    assert_eq!(rep_h1["empty_view_responses"], 0);
     assert_eq!(rep_h1["retries"], 0);
     assert_eq!(rep_h1["thresholds"]["p99_limit_ms"], 200.0);
     assert_eq!(rep_h1["thresholds"]["min_view_requests"], 1000);
@@ -391,6 +400,8 @@ fn views_bench_round_robins_h1_and_h3_with_metadata_and_no_passed_field() {
     assert_eq!(rep_h3["views_count"], 10);
     assert_eq!(rep_h3["requests"], 1000);
     assert_eq!(rep_h3["thresholds_met"], true);
+    assert_eq!(rep_h3["empty_views"], json!([]));
+    assert_eq!(rep_h3["empty_view_responses"], 0);
     assert_eq!(rep_h3["contract_verdict"], "not_evaluated");
     {
         let rec = recorded.lock().unwrap();
@@ -403,10 +414,9 @@ fn views_bench_round_robins_h1_and_h3_with_metadata_and_no_passed_field() {
 }
 
 #[test]
-fn views_bench_rejects_insufficient_samples_and_non_finite_or_non_positive_thresholds() {
+fn views_bench_rejects_insufficient_samples_non_finite_thresholds_and_unknown_subcommand() {
     let dir = temp_dir("bounds");
     let tok = write_token_file(&dir, "obs.tok", "obs-token-0123456789");
-    let agent_tok = write_token_file(&dir, "agent.tok", "agent-token-0123456789");
     let (url, _rec, stop) = spawn_mock_server(MockConfig::default());
 
     // 1. Views < 1,000 requests -> exit 1, thresholds_met=false, insufficient_samples=true.
@@ -430,7 +440,7 @@ fn views_bench_rejects_insufficient_samples_and_non_finite_or_non_positive_thres
     assert_eq!(rep_small["insufficient_samples"], true);
     assert!(has_reason(&rep_small, "insufficient_samples"));
 
-    // 2. Non-finite / non-positive threshold flags rejected with exit code 2 across views & mixed.
+    // 2. Non-finite / non-positive threshold flags rejected with exit code 2.
     for bad in ["inf", "-inf", "nan", "NaN", "0", "-5"] {
         let out_v = Command::new(BIN)
             .args([
@@ -445,31 +455,103 @@ fn views_bench_rejects_insufficient_samples_and_non_finite_or_non_positive_thres
             .output()
             .unwrap();
         assert_eq!(out_v.status.code(), Some(2), "views --p99-limit-ms {bad}");
-
-        for flag in [
-            "--p99-limit-ms",
-            "--prepare-p95-limit-ms",
-            "--max-degradation-pct",
-        ] {
-            let out_m = Command::new(BIN)
-                .args([
-                    "mixed",
-                    "--endpoint",
-                    &url,
-                    "--observer-token-file",
-                    tok.to_str().unwrap(),
-                    "--agent-token-file",
-                    agent_tok.to_str().unwrap(),
-                    flag,
-                    bad,
-                ])
-                .output()
-                .unwrap();
-            assert_eq!(out_m.status.code(), Some(2), "mixed {flag} {bad}");
-        }
     }
 
+    // 3. Unsupported subcommands (including removed `mixed`) rejected with exit code 2.
+    let out_mixed = Command::new(BIN)
+        .args([
+            "mixed",
+            "--endpoint",
+            &url,
+            "--observer-token-file",
+            tok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_mixed.status.code(), Some(2));
+
     stop.store(true, Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn views_bench_fails_when_any_view_returns_empty_items_and_names_each_empty_view() {
+    let dir = temp_dir("empty-items");
+    let tok = write_token_file(&dir, "obs.tok", "obs-token-0123456789");
+
+    // 1. Single empty view on a full 1,000-request fast H-3 run MUST fail thresholds_met.
+    let (url_one, _r1, stop1) = spawn_mock_server(MockConfig {
+        empty_views: vec!["view.jobs.list".into()],
+        ..Default::default()
+    });
+    let out_one = Command::new(BIN)
+        .args([
+            "views",
+            "--endpoint",
+            &url_one,
+            "--observer-token-file",
+            tok.to_str().unwrap(),
+            "--stage",
+            "h3",
+            "--requests",
+            "1000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_one.status.code(),
+        Some(1),
+        "empty view items must fail even on a fast 1000-request run"
+    );
+    let rep_one = parse_stdout_json(&out_one);
+    assert_eq!(rep_one["thresholds_met"], false);
+    assert_eq!(rep_one["insufficient_samples"], false);
+    assert_eq!(rep_one["failures"], 0);
+    assert_eq!(rep_one["empty_views"], json!(["view.jobs.list"]));
+    assert_eq!(rep_one["empty_view_responses"], 100);
+    assert!(
+        has_reason(&rep_one, "empty_view:view.jobs.list"),
+        "{rep_one}"
+    );
+    stop1.store(true, Ordering::Relaxed);
+
+    // 2. Multiple empty views MUST all be named deterministically in failure_reasons.
+    let (url_two, _r2, stop2) = spawn_mock_server(MockConfig {
+        empty_views: vec!["view.findings.list".into(), "view.candidates.list".into()],
+        ..Default::default()
+    });
+    let out_two = Command::new(BIN)
+        .args([
+            "views",
+            "--endpoint",
+            &url_two,
+            "--observer-token-file",
+            tok.to_str().unwrap(),
+            "--stage",
+            "h3",
+            "--requests",
+            "1000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_two.status.code(), Some(1));
+    let rep_two = parse_stdout_json(&out_two);
+    assert_eq!(rep_two["thresholds_met"], false);
+    assert_eq!(
+        rep_two["empty_views"],
+        json!(["view.candidates.list", "view.findings.list"])
+    );
+    assert_eq!(rep_two["empty_view_responses"], 200);
+    assert!(
+        has_reason(&rep_two, "empty_view:view.candidates.list"),
+        "{rep_two}"
+    );
+    assert!(
+        has_reason(&rep_two, "empty_view:view.findings.list"),
+        "{rep_two}"
+    );
+    stop2.store(true, Ordering::Relaxed);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -653,215 +735,6 @@ fn views_bench_fails_on_p99_exceeded_oversize_non_200_bad_shape_cutoff_and_repor
         .output()
         .unwrap();
     assert_eq!(out_remote.status.code(), Some(2));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn mixed_bench_uses_distinct_keys_isolated_instances_and_fails_on_p95_or_degradation() {
-    let dir = temp_dir("mixed");
-    let obs_tok = write_token_file(&dir, "obs.tok", "obs-token-0123456789");
-    let agent_tok = write_token_file(&dir, "agent.tok", "agent-token-0123456789");
-
-    // 1. Valid isolated baseline + concurrent endpoints, 1,000 view & 2,000 mixed requests.
-    let (base_url, base_rec, base_stop) = spawn_mock_server(MockConfig::default());
-    let (conc_url, conc_rec, conc_stop) = spawn_mock_server(MockConfig::default());
-
-    let out_ok = Command::new(BIN)
-        .args([
-            "mixed",
-            "--baseline-endpoint",
-            &base_url,
-            "--endpoint",
-            &conc_url,
-            "--observer-token-file",
-            obs_tok.to_str().unwrap(),
-            "--agent-token-file",
-            agent_tok.to_str().unwrap(),
-            "--stage",
-            "h3",
-            "--view-requests",
-            "1000",
-            "--mixed-requests",
-            "2000",
-            "--max-degradation-pct",
-            "1000.0",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out_ok.status.success(),
-        "mixed bench failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out_ok.stdout),
-        String::from_utf8_lossy(&out_ok.stderr)
-    );
-    let rep_ok = parse_stdout_json(&out_ok);
-    assert!(
-        rep_ok.get("passed").is_none(),
-        "must not emit `passed`: {rep_ok}"
-    );
-    assert_eq!(rep_ok["report_kind"], "mixed_benchmark");
-    assert_eq!(rep_ok["contract_verdict"], "not_evaluated");
-    assert_eq!(rep_ok["thresholds_met"], true);
-    assert_eq!(rep_ok["baseline_isolated"], true);
-    assert_eq!(rep_ok["views_covered_mixed"], true);
-    assert_eq!(rep_ok["insufficient_samples"], false);
-    assert_eq!(rep_ok["degradation_status"], "within_limit");
-    assert!(rep_ok["degradation_pct"].is_number());
-    assert_eq!(rep_ok["baseline_prepare_samples"], 1000);
-    assert_eq!(rep_ok["concurrent_prepare_samples"], 1000);
-    assert_eq!(rep_ok["view_failures"], 0);
-    assert_eq!(rep_ok["mixed_failures"], 0);
-
-    // Verify 4:2:1:1 ratio on both endpoints and strictly disjoint request_key sets!
-    {
-        let br = base_rec.lock().unwrap();
-        let cr = conc_rec.lock().unwrap();
-        assert_eq!(br.paths.get("/v1/tools/prepare"), Some(&1000));
-        assert_eq!(br.paths.get("/v1/tools/feedback"), Some(&500));
-        assert_eq!(br.paths.get("/v1/tools/propose"), Some(&250));
-        assert_eq!(br.paths.get("/v1/tools/inspect"), Some(&250));
-        assert_eq!(cr.paths.get("/v1/tools/prepare"), Some(&1000));
-        assert_eq!(cr.paths.get("/v1/tools/feedback"), Some(&500));
-        assert_eq!(cr.paths.get("/v1/tools/propose"), Some(&250));
-        assert_eq!(cr.paths.get("/v1/tools/inspect"), Some(&250));
-        let base_keys: BTreeSet<&str> =
-            br.prepare_request_keys.iter().map(String::as_str).collect();
-        let conc_keys: BTreeSet<&str> =
-            cr.prepare_request_keys.iter().map(String::as_str).collect();
-        assert_eq!(base_keys.len(), 300);
-        assert_eq!(conc_keys.len(), 300);
-        assert!(
-            base_keys.is_disjoint(&conc_keys),
-            "baseline and concurrent prepare request_keys must be disjoint"
-        );
-    }
-    base_stop.store(true, Ordering::Relaxed);
-    conc_stop.store(true, Ordering::Relaxed);
-
-    // 2. Mixed prepare P95 over `--prepare-p95-limit-ms` -> exit 1, reason includes prepare_p95_exceeded.
-    let (b2_url, _, b2_stop) = spawn_mock_server(MockConfig {
-        prepare_slow_every_n: Some((15, Duration::from_millis(6))),
-        ..Default::default()
-    });
-    let (c2_url, _, c2_stop) = spawn_mock_server(MockConfig {
-        prepare_slow_every_n: Some((15, Duration::from_millis(6))),
-        ..Default::default()
-    });
-    let out_p95 = Command::new(BIN)
-        .args([
-            "mixed",
-            "--baseline-endpoint",
-            &b2_url,
-            "--endpoint",
-            &c2_url,
-            "--observer-token-file",
-            obs_tok.to_str().unwrap(),
-            "--agent-token-file",
-            agent_tok.to_str().unwrap(),
-            "--stage",
-            "h3",
-            "--view-requests",
-            "1000",
-            "--mixed-requests",
-            "2000",
-            "--prepare-p95-limit-ms",
-            "2.0",
-            "--max-degradation-pct",
-            "1000.0",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out_p95.status.code(),
-        Some(1),
-        "prepare p95 over limit must fail"
-    );
-    let rep_p95 = parse_stdout_json(&out_p95);
-    assert_eq!(rep_p95["thresholds_met"], false);
-    assert_eq!(rep_p95["insufficient_samples"], false);
-    assert!(has_reason(&rep_p95, "prepare_p95_exceeded"), "{rep_p95}");
-    b2_stop.store(true, Ordering::Relaxed);
-    c2_stop.store(true, Ordering::Relaxed);
-
-    // 3. Degradation > 10% (fast baseline vs delayed concurrent prepares) -> exit 1, degradation_exceeded.
-    let (b3_url, _, b3_stop) = spawn_mock_server(MockConfig::default());
-    let (c3_url, _, c3_stop) = spawn_mock_server(MockConfig {
-        prepare_slow_every_n: Some((15, Duration::from_millis(5))),
-        ..Default::default()
-    });
-    let out_deg = Command::new(BIN)
-        .args([
-            "mixed",
-            "--baseline-endpoint",
-            &b3_url,
-            "--endpoint",
-            &c3_url,
-            "--observer-token-file",
-            obs_tok.to_str().unwrap(),
-            "--agent-token-file",
-            agent_tok.to_str().unwrap(),
-            "--stage",
-            "h3",
-            "--view-requests",
-            "1000",
-            "--mixed-requests",
-            "2000",
-            "--prepare-p95-limit-ms",
-            "500.0",
-            "--max-degradation-pct",
-            "10.0",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out_deg.status.code(),
-        Some(1),
-        "degradation > 10% must fail"
-    );
-    let rep_deg = parse_stdout_json(&out_deg);
-    assert_eq!(rep_deg["thresholds_met"], false);
-    assert_eq!(rep_deg["insufficient_samples"], false);
-    assert_eq!(rep_deg["degradation_status"], "exceeded");
-    assert!(
-        rep_deg["degradation_pct"].as_f64().unwrap() > 10.0,
-        "{rep_deg}"
-    );
-    assert!(has_reason(&rep_deg, "degradation_exceeded"), "{rep_deg}");
-    b3_stop.store(true, Ordering::Relaxed);
-    c3_stop.store(true, Ordering::Relaxed);
-
-    // 4. Shared endpoint (no --baseline-endpoint) -> baseline_isolated=false, degradation_pct=null, exit 1.
-    let (s4_url, _, s4_stop) = spawn_mock_server(MockConfig::default());
-    let out_shared = Command::new(BIN)
-        .args([
-            "mixed",
-            "--endpoint",
-            &s4_url,
-            "--observer-token-file",
-            obs_tok.to_str().unwrap(),
-            "--agent-token-file",
-            agent_tok.to_str().unwrap(),
-            "--stage",
-            "h3",
-            "--view-requests",
-            "40",
-            "--mixed-requests",
-            "32",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(out_shared.status.code(), Some(1));
-    let rep_shared = parse_stdout_json(&out_shared);
-    assert_eq!(rep_shared["thresholds_met"], false);
-    assert_eq!(rep_shared["baseline_isolated"], false);
-    assert_eq!(rep_shared["insufficient_samples"], true);
-    assert!(rep_shared["degradation_pct"].is_null(), "{rep_shared}");
-    assert_eq!(rep_shared["degradation_status"], "not_measured");
-    assert_eq!(rep_shared["thresholds"]["max_degradation_pct"], 10.0);
-    assert!(has_reason(&rep_shared, "baseline_not_isolated"));
-    assert!(has_reason(&rep_shared, "insufficient_samples"));
-    s4_stop.store(true, Ordering::Relaxed);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
