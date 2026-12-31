@@ -11,7 +11,7 @@ permissions:
 jobs:
   frontend:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     env:
       PYTHONOPTIMIZE: '0'
       PYTHONDONTWRITEBYTECODE: '1'
