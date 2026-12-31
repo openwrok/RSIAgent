@@ -4280,6 +4280,7 @@ async fn cleanup_node_content(
             | "execution_receipt_v2"
             | "independent_grader_receipt_v2"
             | "formal_evaluation_v2"
+            // Covers "rsia.model_projection_control.v1" stored inside typed envelopes.
             | "development_control_v1"
             | "development_execution_receipt_v1"
             | "development_grader_receipt_v1"

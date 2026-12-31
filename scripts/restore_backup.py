@@ -683,6 +683,7 @@ def protected_facts(con,namespaces):
                     or len(value["original_digest"]) != 64
                     or any(char not in "0123456789abcdef" for char in value["original_digest"])):
                 raise IsolationError("trace export redaction shape differs")
+        # rsia.typed_artifact_envelope.v1 wraps "rsia.model_projection_control.v1" under development_control_v1.
         if kind in ("budget","reservation","evaluation","receipt") or schema in (
             "rsia.typed_artifact_envelope.v1","rsia.exploration_artifact_envelope.v1",
             "rsia.optimization.stage_fact.v1","rsia.budget_call_ref.v1",
