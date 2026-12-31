@@ -4,7 +4,7 @@
 //!
 //! It runs in the caller's session inside its own savepoint, so a refusal or a
 //! failure of any step leaves every table as it was.
-use super::banks::{CountDelta, DiffOp, MemoryBank, admit};
+use super::banks::{CountDelta, DiffOp, MemoryBank, admit, is_session_scope};
 use super::error::MemoryError;
 use super::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
 use super::tokens::memory_tokens_v1;
@@ -573,7 +573,7 @@ impl Session {
         gap_reasons: &mut Vec<String>,
     ) -> MemoryResult<Vec<Planned<'a>>> {
         let limits = self.limits();
-        let (layer, active, bound) = if input.scope_id.starts_with("sess:") {
+        let (layer, active, bound) = if is_session_scope(&input.scope_id) {
             (
                 MemoryLimit::ActiveRecordsSession,
                 bank.session_active_count,
@@ -677,7 +677,7 @@ impl Session {
             let delta = CountDelta {
                 records: i64::try_from(written).map_err(internal)?,
                 active: new_lineages,
-                session_active: if input.scope_id.starts_with("sess:") {
+                session_active: if is_session_scope(&input.scope_id) {
                     new_lineages
                 } else {
                     0

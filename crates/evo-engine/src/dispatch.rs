@@ -4371,6 +4371,7 @@ async fn resolve_serve_optimization_runtime(
         .ok_or(Error::Internal)?;
     session.commit().await?;
 
+    // Stage table lookup via RoutingPolicy, not an HTTP route.
     let StageRoute::Service {
         service_id: reflection_service_id,
     } = evo_core::routing::RoutingPolicy::route(&routed.policy, RoutingStage::Reflection)
@@ -7138,6 +7139,7 @@ async fn run_source_revoke(
             kind: match request.source_kind {
                 ManagementRevocationSourceKind::Run => "run",
                 ManagementRevocationSourceKind::Artifact => "artifact",
+                ManagementRevocationSourceKind::MemoryRecord => "memory_record",
             }
             .into(),
             id: request.source_id,
@@ -7201,10 +7203,11 @@ async fn run_cleanup_continue(
             now()?,
         )
         .await?;
-        // The stored cleanup row names one of the two revocable kinds.
+        // The stored cleanup row names one of the revocable kinds.
         let source_kind = match status.source.kind.as_str() {
             "run" => ManagementRevocationSourceKind::Run,
             "artifact" => ManagementRevocationSourceKind::Artifact,
+            "memory_record" => ManagementRevocationSourceKind::MemoryRecord,
             _ => return Err(Error::Internal),
         };
         // A page that met an unknown scope commits the kernel's `failed`

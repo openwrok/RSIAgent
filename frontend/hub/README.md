@@ -48,8 +48,9 @@ entry for it on a pull request is not a test result.
 
 ## Pages (`static/`)
 
-`app.mjs` shows the nine views of the first phase, pages through them with the
-returned cursor, and offers approval, canary, activation and rollback commands.
+`app.mjs` shows the nine views of the first phase plus the Findings view
+(`view.findings.list`), pages through them with the returned cursor, and offers
+approval, canary, activation, rollback and `findings.ack` commands.
 A rollback takes the target row's `environment_digest`; without it no command is
 offered. Rules for changes:
 

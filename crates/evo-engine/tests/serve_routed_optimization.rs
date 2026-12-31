@@ -1816,3 +1816,172 @@ async fn missing_credential_unknown_price_and_unauthorized_non_loopback_refuse_z
         assert_eq!(table.services["reflection"].count(), 0);
     }
 }
+
+#[tokio::test]
+async fn revoking_only_formal_host_keeps_observation_intact_and_blocks_zero_requests() {
+    async fn tombstone_only_formal_host(store: &Store, admin: &Context, host_id: &str) {
+        let mut s = store.session().await.unwrap();
+        s.put(
+            admin,
+            "tombstone",
+            host_id,
+            admin.actor(),
+            &json!({
+                "id": host_id,
+                "schema_version": evo_storage::lifecycle::REVOKE_TOMBSTONE_SCHEMA,
+                "source_kind": "artifact",
+                "reason": "formal host registration revoked",
+                "watermark_seq": 2,
+                "watermark_digest": hash(b"formal-host-revoked"),
+                "created_at": 2,
+            }),
+        )
+        .await
+        .unwrap();
+        // Verify both the host artifact body and principal observation record stay intact.
+        let obs_id = format!("formal-principals-{host_id}");
+        assert!(
+            s.get::<Value>(admin, "artifact", host_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            s.get::<Value>(admin, "artifact", &obs_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            s.get::<Value>(admin, "tombstone", &obs_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        s.commit().await.unwrap();
+    }
+
+    // Part A: Tombstone ONLY the formal host registration before job execution (leaving
+    // the principal observation intact and unrevoked) -> Blocked with 0 requests, 0 budget rows.
+    {
+        let table = RoutingTable::named("n", "hostrev1", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = paid_world(
+            &table.price_version(),
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        world._dir.take_turn();
+        let host_id = seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "host-only-revoke-ctl-a",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        tombstone_only_formal_host(&world.store, &world.admin, &host_id).await;
+
+        let mut req = world.request.clone();
+        req["request_key"] = json!("host-only-revoke-before-start");
+        req["development_control_id"] = json!("host-only-revoke-ctl-a");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+        let job = run_job(&dispatcher, &world.admin, req).await;
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("optimization_backend_unconfigured")
+        );
+        assert_eq!(table.services["reflection"].count(), 0);
+        assert_eq!(total_budget_rows_at(&world.path).await, 0);
+    }
+
+    // Part B: Mid-job revocation of ONLY the formal host registration (while observation
+    // remains untouched) blocks the next paid call with 0 additional requests and 0 new rows.
+    {
+        let table = RoutingTable::named("n", "hostrev2", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+        let mut world = paid_world(
+            &table.price_version(),
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        world._dir.take_turn();
+        let host_id = seed_formal_host(&world.store, &world.admin, FORMAL_WORKER).await;
+        install_and_bind(&world.store, &world.admin, &table, None).await;
+        let env = world.request["compiler"]["environment_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        register_config_projection_control(
+            &world.admin,
+            &world.store,
+            config_control(
+                "host-only-revoke-ctl-b",
+                "management-scope",
+                "management-root",
+                &env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                FORMAL_GRADER,
+                vec!["run-failure".into(), "run-success".into()],
+            ),
+        )
+        .await
+        .unwrap();
+        let mut req = world.request.clone();
+        req["request_key"] = json!("host-only-revoke-mid-job");
+        req["development_control_id"] = json!("host-only-revoke-ctl-b");
+        let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+            world.store.clone(),
+            vec![world.admin.clone()],
+            false,
+        )
+        .unwrap();
+
+        let (arrived, release) = table.services["reflection"].hold_next();
+        let accepted = dispatcher
+            .submit(&world.admin, "optimization.step", req)
+            .await
+            .unwrap();
+        let job_id = accepted.identity().id.to_owned();
+        if tokio::task::spawn_blocking(move || arrived.recv_timeout(Duration::from_secs(15)))
+            .await
+            .unwrap()
+            .is_err()
+        {
+            let st = dispatcher.status(&world.admin, &job_id).await.unwrap();
+            panic!("host-only mid-job test timed out waiting for reflection #1: {st:?}");
+        }
+        tombstone_only_formal_host(&world.store, &world.admin, &host_id).await;
+        release.send(()).unwrap();
+
+        let job = wait_job_terminal(&dispatcher, &world.admin, &job_id).await;
+        assert_eq!(table.services["reflection"].count(), 1);
+        assert_eq!(total_budget_rows_at(&world.path).await, 1);
+        assert_eq!(job.state, ManagementJobState::Blocked, "{job:?}");
+        assert_eq!(
+            job.error_code.as_deref(),
+            Some("model_rejected_unauthorized")
+        );
+    }
+}

@@ -2014,7 +2014,7 @@ n={}
 for k,j in rows: n[schema(j)]=n.get(schema(j),0)+1
 print(json.dumps({'integrity':[x[0] for x in c.execute('pragma integrity_check')],
  'foreign_keys':c.execute('pragma foreign_key_check').fetchall(),'schemas':n,
- 'releases':[[j['candidate_id'],j['id'],j['state']] for k,j in rows if k=='release'],
+ 'releases':[[j['candidate_id'],j['id'],j['state'],j['parent_digest']] for k,j in rows if k=='release'],
  'calls':c.execute('select state,execution_closed,count(*) from root_budget_calls group by 1,2').fetchall(),
  'uncertain':c.execute("select billing_scope,call_id,state,execution_closed from root_budget_calls where state!='finalized'").fetchall(),
  'open_jobs':sum(schema(j).startswith('rsia.management_job.') and j['state'] not in ('succeeded','failed','cancelled','blocked') for k,j in rows),
@@ -2027,6 +2027,7 @@ print(json.dumps({'integrity':[x[0] for x in c.execute('pragma integrity_check')
         assert_eq!(stored(schema), *count as u64, "stored {schema}");
     }
     // Release n is the one whose candidate the n-th cycle made.
+    let expected_root_digest = fixed.fixture.root.digest().unwrap();
     let stored_releases = summary["releases"].as_array().unwrap();
     let release_states: Vec<Value> = (1..=candidates)
         .flat_map(|n| {
@@ -2034,7 +2035,15 @@ print(json.dumps({'integrity':[x[0] for x in c.execute('pragma integrity_check')
             stored_releases
                 .iter()
                 .filter(move |r| r[0] == candidate.as_str())
-                .map(move |r| json!({"release": n, "id": r[1], "state": r[2]}))
+                .map(move |r| {
+                    assert_eq!(
+                        r[3].as_str(),
+                        Some(expected_root_digest.as_str()),
+                        "release {n} ({}) parent_digest did not equal empty root",
+                        r[1]
+                    );
+                    json!({"release": n, "id": r[1], "state": r[2]})
+                })
         })
         .collect();
     assert_eq!(release_states.len(), stored_releases.len());
