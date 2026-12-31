@@ -1054,7 +1054,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.run_application.v1"
                 | "rsia.run_application.v2"
                 | "rsia.run_application.v3"
-                // Wraps "rsia.model_projection_control.v1" under development_control_v1.
+                // Wraps "rsia.model_projection_control.v1" and "rsia.development_step_control.v1" under development_control_v1.
                 | "rsia.typed_artifact_envelope.v1"
                 | "rsia.exploration_artifact_envelope.v1"
                 | "rsia.optimization.stage_fact.v1"

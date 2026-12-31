@@ -675,6 +675,26 @@ async fn an_answer_that_fails_by_itself_is_one_call_and_shape_invalid() {
                 json!(["content", {"op": "delete", "find": "记金额"}])
             )]),
         ),
+        (
+            "operation written as an array",
+            json!([patched(
+                good(),
+                "/edit/operation",
+                json!(["insert", "end", "x"])
+            )]),
+        ),
+        (
+            "support written as an array",
+            json!([patched(good(), "/support", json!([["r", "0".repeat(64)]]))]),
+        ),
+        (
+            "in-closure support written as an array",
+            json!([patched(
+                good(),
+                "/support",
+                json!([["run-failure", hash(b"run-failure")]])
+            )]),
+        ),
         ("five over a limit of four", {
             let five: Vec<_> = (0..5)
                 .map(|i| patched(good(), "/id", json!(format!("edit-{i}"))))
