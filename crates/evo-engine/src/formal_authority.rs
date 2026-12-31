@@ -5968,7 +5968,9 @@ impl PrincipalAuthorityService {
                 FormalStateConflictState::CandidateAbsent,
             ));
         }
-        // Projection row must be in `pending` state.
+        // Projection row must exist and be in `pending` state; checked before
+        // witness verification so non-pending or missing rows always return
+        // `candidate_not_pending` even when a Worker witness exists (plan2:D-107).
         match s.view_candidate_index_state(ctx, &candidate.id).await {
             Ok(Some(state)) if state == "pending" => {}
             Ok(_) => {
@@ -10927,6 +10929,32 @@ pub(crate) async fn record_parent_approval(
         &release.id,
     )
     .await
+}
+
+pub(crate) async fn verify_parent_approval_exists_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    release: &crate::release_store::PersistentRelease,
+) -> Result<()> {
+    ctx.require(&[Role::Admin])?;
+    if s.get::<Value>(ctx, "formal_parent", &release.bundle_digest)
+        .await?
+        .is_none()
+    {
+        return Err(Error::Conflict(
+            "approved release parent selection is missing".into(),
+        ));
+    }
+    match parent_selection(s, ctx, &release.bundle_digest).await {
+        Ok(ParentAuthority::ApprovedRelease { release_id }) if release_id == release.id => Ok(()),
+        Ok(_) => Err(Error::Conflict(
+            "approved release parent selection does not match release".into(),
+        )),
+        Err(Error::NotFound) => Err(Error::Conflict(
+            "approved release parent selection is missing".into(),
+        )),
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34821,7 +34849,7 @@ mod registration_version_new_facts_rollback_read_tests {
                     let mut s = store.session().await.unwrap();
                     let cand: crate::release_store::ReadCandidate =
                         s.need(&admin_ctx, "artifact", &cid).await.unwrap();
-                    let edit = crate::release_store::candidate_edit_manifest_digest(&cand).unwrap();
+                    let edit = cand.edit_manifest_digest().unwrap();
                     let rep_d = crate::boxed(|| {
                         crate::streaming_evaluator::read_verified_formal_report_in_session(
                             &admin_ctx, &mut s, &rid,
@@ -43947,6 +43975,61 @@ mod stage_by_reference_approve_pricing_tests {
         s.audit(&serving_ctx, &op, &ent).await.unwrap();
     }
 
+    fn dump_sqlite_all_tables(db_path: &std::path::Path) -> Value {
+        let script = r#"
+import hashlib, json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+tables = [r[0] for r in c.execute(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+).fetchall()]
+out = {}
+for t in tables:
+    rows = [
+        [v.hex() if isinstance(v, (bytes, bytearray)) else v for v in row]
+        for row in c.execute(f'SELECT * FROM "{t}"').fetchall()
+    ]
+    rows_json = sorted(json.dumps(r, sort_keys=True, separators=(',', ':')) for r in rows)
+    h = hashlib.sha256("\n".join(rows_json).encode("utf-8")).hexdigest()
+    out[t] = {"rows": len(rows), "digest": h}
+c.close()
+print(json.dumps(out, sort_keys=True))
+"#;
+        let out = std::process::Command::new("python3")
+            .args(["-B", "-c", script])
+            .arg(db_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite dump failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn exec_sqlite_expect_changed(db_path: &std::path::Path, sql: &str, params: &[&str]) {
+        let script = r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+cur = c.execute(sys.argv[2], sys.argv[3:])
+assert cur.rowcount >= 1, f"expected >= 1 changed row, got {cur.rowcount}"
+c.commit()
+c.close()
+"#;
+        let out = std::process::Command::new("python3")
+            .args(["-B", "-c", script])
+            .arg(db_path)
+            .arg(sql)
+            .args(params)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite update failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn stage_by_reference_and_seven_field_approve_wire_conformance() {
         // 1. Fixed command digest vector from fixed-digests.json (plan2:D-107).
@@ -44260,6 +44343,7 @@ mod stage_by_reference_approve_pricing_tests {
             assert!(String::from_utf8_lossy(&out.stdout).contains(DONE));
             return;
         }
+        Box::pin(async {
 
         let (left, _right) = tokio::net::UnixStream::pair().unwrap();
         let self_uid = crate::executor::observe_kernel_peer(&left).unwrap().uid();
@@ -44399,7 +44483,8 @@ mod stage_by_reference_approve_pricing_tests {
             authorized_by: set.administrator.actor.clone(),
         };
 
-        let store = Store::open(&cwd.join("sbr.sqlite3")).await.unwrap();
+        let db_path = cwd.join("sbr.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
         let admin_ctx = Context::new("n", &set.administrator.actor, Role::Admin).unwrap();
         let worker_ctx = Context::new("n", &set.worker.actor, Role::Worker).unwrap();
         let grader_ctx = Context::new("n", &set.grader.actor, Role::Evaluator).unwrap();
@@ -44413,7 +44498,7 @@ mod stage_by_reference_approve_pricing_tests {
         let grader_peer = peer_for(set.grader.uid, 81003);
         let host_peer = peer_for(set.host.uid, 81004);
 
-        // Seed trusted source trace & initial watermark.
+        // Seed trusted source traces & initial watermark.
         let src_id = "run-sbr-src-1";
         let src_body = "trusted development body for stage-by-reference test".to_string();
         let src_auth = crate::evidence::StoredTraceAuthority {
@@ -44440,6 +44525,34 @@ mod stage_by_reference_approve_pricing_tests {
             excerpt_end: src_body.len(),
         };
         crate::evidence::store_trace_authority(&store, &host_ctx, &src_auth)
+            .await
+            .unwrap();
+        let src_id_rev = "run-sbr-src-revoked";
+        let src_rev_body = "second trusted development body to revoke later".to_string();
+        let src_rev_auth = crate::evidence::StoredTraceAuthority {
+            schema_version: "rsia.optimization.source.v1".into(),
+            record: crate::evidence::StoredRunRecord {
+                id: src_id_rev.into(),
+                body: src_rev_body.as_bytes().to_vec(),
+                parent_family: "family-sbr".into(),
+                task_origin: TaskOrigin::TrustedRun,
+                execution_attestation: ExecutionAttestation::TrustedHost,
+                purpose: Purpose::Development,
+            },
+            trace: OptimizationTrace {
+                run_id: src_id_rev.into(),
+                parent_family: "family-sbr".into(),
+                source_digest: hash(src_rev_body.as_bytes()),
+                purpose: Purpose::Development,
+                outcome: TraceOutcome::Success,
+                diagnosis: None,
+                excerpt: src_rev_body.clone(),
+                seed: 2,
+            },
+            excerpt_start: 0,
+            excerpt_end: src_rev_body.len(),
+        };
+        crate::evidence::store_trace_authority(&store, &host_ctx, &src_rev_auth)
             .await
             .unwrap();
         let watermark_seq = {
@@ -44787,7 +44900,7 @@ mod stage_by_reference_approve_pricing_tests {
                 .await
                 .unwrap();
             let ctrl = make_control(ctrl_id, attempt, scope, family);
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": grader_secret,
                 "command": FormalOperatorCommand::RegisterControlCurrent {
@@ -44809,7 +44922,7 @@ mod stage_by_reference_approve_pricing_tests {
                     }
                 })
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
 
             // Legacy RegisterControl wire on V3 also returns root_pricing_mismatch with zero writes.
             let legacy_ctrl = crate::streaming_evaluator::RegisteredEvaluationControl {
@@ -44850,14 +44963,15 @@ mod stage_by_reference_approve_pricing_tests {
                 decode_framed_wire(&raw)["error"]["details"]["state"],
                 "root_pricing_mismatch"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         // --- PART 2: V3 Stage full-content refusal & StageByReference matrix ---
-        let compile_bundle = |parent_digest: String,
-                              search_parent: SkillSnapshot,
-                              search_parent_strategy: Strategy,
-                              skill_text: &str| {
+        let compile_bundle_at = |parent_digest: String,
+                                 search_parent: SkillSnapshot,
+                                 search_parent_strategy: Strategy,
+                                 skill_text: &str,
+                                 wm: u64| {
             let store = store.clone();
             let worker_ctx = worker_ctx.clone();
             let req = CompilerInputRequest {
@@ -44877,10 +44991,10 @@ mod stage_by_reference_approve_pricing_tests {
                 capabilities: prof.capabilities.clone(),
                 environment_digest: prof.environment_digest.clone(),
                 purpose: Purpose::Development,
-                revoke_watermark: watermark_seq,
+                revoke_watermark: wm,
             };
             let skill_text = skill_text.to_string();
-            async move {
+            Box::pin(async move {
                 let mut s = store.session().await.unwrap();
                 let verified = resolve_current_compiler_inputs(&mut s, &worker_ctx, &req)
                     .await
@@ -44912,7 +45026,19 @@ mod stage_by_reference_approve_pricing_tests {
                     .unwrap();
                 s.commit().await.unwrap();
                 (bundle, base)
-            }
+            })
+        };
+        let compile_bundle = |parent_digest: String,
+                              search_parent: SkillSnapshot,
+                              search_parent_strategy: Strategy,
+                              skill_text: &str| {
+            compile_bundle_at(
+                parent_digest,
+                search_parent,
+                search_parent_strategy,
+                skill_text,
+                watermark_seq,
+            )
         };
 
         let (bundle_1, base_1) = compile_bundle(
@@ -44928,6 +45054,11 @@ mod stage_by_reference_approve_pricing_tests {
             id: src_id.into(),
             content_digest: src_auth.trace.source_digest.clone(),
         };
+        let src_rev_ref = crate::release_store::TypedSourceRef {
+            kind: "run".into(),
+            id: src_id_rev.into(),
+            content_digest: src_rev_auth.trace.source_digest.clone(),
+        };
         let make_req = |cid: &str, bundle: evo_core::contract::ResolvedBundleV3, proposer: &str| {
             crate::release_store::CurrentStageBundleRequest {
                 candidate_id: cid.into(),
@@ -44941,7 +45072,7 @@ mod stage_by_reference_approve_pricing_tests {
 
         // V3 full-content StageCurrent & legacy Stage -> stage_content_not_accepted, zero writes.
         {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let env_bytes = serde_json::to_vec(&json!({
                 "credential": worker_secret,
                 "command": FormalOperatorCommand::StageCurrent {
@@ -44963,7 +45094,7 @@ mod stage_by_reference_approve_pricing_tests {
                     }
                 })
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
 
             let legacy_bundle = evo_core::contract::ResolvedBundle {
                 schema_version: "rsia.resolved_bundle.v1".into(),
@@ -44997,7 +45128,7 @@ mod stage_by_reference_approve_pricing_tests {
                 decode_framed_wire(&raw)["error"]["details"]["state"],
                 "stage_content_not_accepted"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         let send_stage_ref = |cid: &str, bundle_digest: &str| {
@@ -45006,7 +45137,7 @@ mod stage_by_reference_approve_pricing_tests {
             let worker_peer = worker_peer.clone();
             let cid = cid.to_string();
             let bundle_digest = bundle_digest.to_string();
-            async move {
+            Box::pin(async move {
                 let env_bytes = serde_json::to_vec(&json!({
                     "credential": worker_secret,
                     "command": FormalOperatorCommand::StageByReference {
@@ -45019,19 +45150,19 @@ mod stage_by_reference_approve_pricing_tests {
                 }))
                 .unwrap();
                 exchange_frame(&service, &store, worker_peer, &env_bytes).await
-            }
+            })
         };
 
         // 2a. candidate_absent: nonexistent id.
         {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_stage_ref("cand-does-not-exist", &bundle_1.digest).await;
             assert!(res.is_err());
             assert_eq!(
                 decode_framed_wire(&raw)["error"]["details"]["state"],
                 "candidate_absent"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         // 2b. candidate_absent: candidate exists WITHOUT `job -> candidate` edge.
@@ -45045,17 +45176,17 @@ mod stage_by_reference_approve_pricing_tests {
                 .unwrap();
             s.commit().await.unwrap();
 
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_stage_ref(&cid_no_edge, &bundle_1.digest).await;
             assert!(res.is_err());
             assert_eq!(
                 decode_framed_wire(&raw)["error"]["details"]["state"],
                 "candidate_absent"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
-        // 2c. candidate_not_pending: view_candidate_index.state = 'rejected'.
+        // 2c. candidate_not_pending: view_candidate_index.state = 'rejected' AND missing projection row.
         let cid_not_pending = hash(b"cand-sbr-not-pending");
         {
             let mut s = store.session().await.unwrap();
@@ -45073,14 +45204,49 @@ mod stage_by_reference_approve_pricing_tests {
                 .unwrap();
             s.commit().await.unwrap();
 
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_stage_ref(&cid_not_pending, &bundle_1.digest).await;
             assert!(res.is_err());
             assert_eq!(
                 decode_framed_wire(&raw)["error"]["details"]["state"],
                 "candidate_not_pending"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        }
+        let cid_no_proj = hash(b"cand-sbr-missing-projection-row");
+        {
+            let mut s = store.session().await.unwrap();
+            crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                &admin_ctx,
+                &mut s,
+                make_req(&cid_no_proj, bundle_1.clone(), &set.worker.actor),
+                "job-sbr-no-proj",
+                1_000,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+            exec_sqlite_expect_changed(
+                &db_path,
+                "DELETE FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+                &["n", &cid_no_proj],
+            );
+
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_stage_ref(&cid_no_proj, &bundle_1.digest).await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "candidate_not_pending"}
+                    }
+                })
+            );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         // 2d. candidate_foreign_proposer: proposer_actor != principals.worker.actor.
@@ -45098,14 +45264,171 @@ mod stage_by_reference_approve_pricing_tests {
             .unwrap();
             s.commit().await.unwrap();
 
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_stage_ref(&cid_foreign, &bundle_1.digest).await;
             assert!(res.is_err());
             assert_eq!(
                 decode_framed_wire(&raw)["error"]["details"]["state"],
                 "candidate_foreign_proposer"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        }
+
+        // 2d-2. StageByReference security guards:
+        // (i) tampered Worker OperatorCredential (wrong request_digest) on fresh candidate,
+        // (ii) tampered stored compiler-binding digest mismatch,
+        // (iii) tampered stored Worker PrincipalAction on pending replay.
+        let cid_cred = hash(b"cand-sbr-bad-cred");
+        {
+            let mut s = store.session().await.unwrap();
+            crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                &admin_ctx,
+                &mut s,
+                make_req(&cid_cred, bundle_1.clone(), &set.worker.actor),
+                "job-sbr-bad-cred",
+                1_000,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+
+            let bad_worker_cap = OperatorCredential {
+                namespace: "n".into(),
+                actor: set.worker.actor.clone(),
+                role: Role::Worker,
+                host_digest: fingerprint(&loaded).unwrap(),
+                principals: set.clone(),
+                peer: worker_peer.clone(),
+                authority: crate::executor::ObservedProcessIdentity {
+                    pid: std::process::id(),
+                    uid: self_uid,
+                    executable_digest: exe_digest.clone(),
+                    workspace: cwd_str.clone(),
+                },
+                operation: "stage".into(),
+                request_digest: "0".repeat(64),
+                client_self_report: None,
+            };
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let outcome = OPERATOR_CREDENTIAL
+                .scope(
+                    bad_worker_cap,
+                    service.execute_stage_by_reference(
+                        &store,
+                        &worker_ctx,
+                        StageByReferenceRequest {
+                            schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                            candidate_id: cid_cred.clone(),
+                            bundle_digest: bundle_1.digest.clone(),
+                        },
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(outcome, OperatorOutcome::Error(Error::Forbidden)),
+                "tampered Worker credential digest must be refused with Forbidden"
+            );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        }
+
+        let cid_bad_binding = hash(b"cand-sbr-bad-compiler-binding");
+        {
+            let mut s = store.session().await.unwrap();
+            crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                &admin_ctx,
+                &mut s,
+                make_req(&cid_bad_binding, bundle_1.clone(), &set.worker.actor),
+                "job-sbr-bad-binding",
+                1_000,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+
+            let bad_binding_id = format!(
+                "compiler-binding-{}",
+                fingerprint(&(&cid_bad_binding, &bundle_1.digest)).unwrap()
+            );
+            {
+                let mut s = store.session().await.unwrap();
+                let mut rec: crate::release_store::CurrentPersistedCompilerBinding = s
+                    .need(&admin_ctx, "artifact", &bad_binding_id)
+                    .await
+                    .unwrap();
+                // Change a binding field and reseal binding_digest so
+                // load_candidate_pinned_profile_registration_id passes seal_is_valid()
+                // and only the stored-vs-resolved compiler-binding comparison catches it.
+                rec.binding.environment_digest = "e".repeat(64);
+                rec.binding.binding_digest.clear();
+                rec.binding.binding_digest = fingerprint(&rec.binding).unwrap();
+                let resealed_json = serde_json::to_string(&rec).unwrap();
+                drop(s);
+                exec_sqlite_expect_changed(
+                    &db_path,
+                    "UPDATE objects SET body = ? WHERE namespace=? AND kind='artifact' AND id=?",
+                    &[&resealed_json, "n", &bad_binding_id],
+                );
+            }
+
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_stage_ref(&cid_bad_binding, &bundle_1.digest).await;
+            assert!(
+                matches!(res, Err(Error::Conflict(ref msg)) if msg.contains("compiler binding differs")),
+                "tampered compiler-binding must fail at compiler-binding comparison, got: {res:?}"
+            );
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        }
+
+        let cid_bad_replay_wit = hash(b"cand-sbr-bad-replay-witness");
+        {
+            let mut s = store.session().await.unwrap();
+            crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                &admin_ctx,
+                &mut s,
+                make_req(&cid_bad_replay_wit, bundle_1.clone(), &set.worker.actor),
+                "job-sbr-bad-replay-wit",
+                1_000,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+
+            let (first_res, _) = send_stage_ref(&cid_bad_replay_wit, &bundle_1.digest).await;
+            let first_sbr: StageByReferenceResponse =
+                serde_json::from_value(first_res.unwrap()).unwrap();
+            exec_sqlite_expect_changed(
+                &db_path,
+                "UPDATE objects SET body = json_set(body, '$.authenticated_request_digest', ?) WHERE namespace=? AND kind='artifact' AND id=?",
+                &[&"0".repeat(64), "n", &first_sbr.principal_action_id],
+            );
+
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_stage_ref(&cid_bad_replay_wit, &bundle_1.digest).await;
+            assert!(
+                matches!(res, Err(Error::Conflict(_))),
+                "pending replay with tampered Worker witness must fail witness verification, got: {res:?}"
+            );
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        }
+
+        // Pre-stage a candidate bound to src_id_rev (revoked after normal eval/approval checks finish).
+        let cid_rev_src = hash(b"cand-sbr-revoked-source");
+        {
+            let mut s = store.session().await.unwrap();
+            let mut rev_req = make_req(&cid_rev_src, bundle_1.clone(), &set.worker.actor);
+            rev_req.sources = vec![src_rev_ref.clone()];
+            crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                &admin_ctx,
+                &mut s,
+                rev_req,
+                "job-sbr-rev-src",
+                1_000,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
         }
 
         // 2e. Terminal-tx stage cid_1 -> missing Worker witness refused -> candidate_digest_mismatch
@@ -45142,14 +45465,14 @@ mod stage_by_reference_approve_pricing_tests {
             drop(s);
         }
         {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_stage_ref(&cid_1, &"f".repeat(64)).await;
             assert!(res.is_err());
             assert_eq!(
                 decode_framed_wire(&raw)["error"]["details"]["state"],
                 "candidate_digest_mismatch"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
         let (res, _) = send_stage_ref(&cid_1, &bundle_1.digest).await;
         let stage_resp: StageByReferenceResponse = serde_json::from_value(res.unwrap()).unwrap();
@@ -45164,6 +45487,24 @@ mod stage_by_reference_approve_pricing_tests {
             principal_action_id("artifact", &cid_1, Role::Worker).unwrap()
         );
         assert_eq!(stage_resp.baseline_bundle_digest, base_1.digest);
+
+        // Pending replay without valid Worker OperatorCredential must also be refused.
+        {
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let outcome = service
+                .execute_stage_by_reference(
+                    &store,
+                    &worker_ctx,
+                    StageByReferenceRequest {
+                        schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                        candidate_id: cid_1.clone(),
+                        bundle_digest: bundle_1.digest.clone(),
+                    },
+                )
+                .await;
+            assert!(matches!(outcome, OperatorOutcome::Error(Error::Forbidden)));
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        }
 
         // Verify stored PrincipalAction carries StageByReference canonical digest, and
         // tampering it to fingerprint(&cand_1) fails V3 require_principal_action!
@@ -45238,12 +45579,12 @@ mod stage_by_reference_approve_pricing_tests {
 
         // Replay StageByReference -> identical response with ZERO writes!
         {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, _) = send_stage_ref(&cid_1, &bundle_1.digest).await;
             let replay_resp: StageByReferenceResponse =
                 serde_json::from_value(res.unwrap()).unwrap();
             assert_eq!(replay_resp, stage_resp);
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         // --- PART 3: Full evaluation -> Approve 7-field ordering, replay, idempotency conflict,
@@ -45279,7 +45620,7 @@ mod stage_by_reference_approve_pricing_tests {
                 &format!("billing-{tag}"),
                 &family_id,
             );
-            async move {
+            Box::pin(async move {
                 store
                     .authorize_root_budget(
                         &admin_ctx,
@@ -45905,14 +46246,14 @@ mod stage_by_reference_approve_pricing_tests {
                     read.current_view().unwrap().report_digest.clone()
                 };
                 (ticket.id, report_digest)
-            }
+            })
         };
 
         let (rep_1, rep_1_digest) = run_eval("sbr1", &cid_1, &bundle_1, &base_1).await;
-        let cand_1_edit = crate::release_store::candidate_edit_manifest_digest(
-            &crate::release_store::ReadCandidate::from_current(cand_1.clone()).unwrap(),
-        )
-        .unwrap();
+        let cand_1_edit = crate::release_store::ReadCandidate::from_current(cand_1.clone())
+            .unwrap()
+            .edit_manifest_digest()
+            .unwrap();
 
         let send_approve = |cid: &str,
                             rid: &str,
@@ -45933,12 +46274,12 @@ mod stage_by_reference_approve_pricing_tests {
                 expected_active_release_id: active.map(str::to_string),
                 expected_pointer_epoch: epoch,
             };
-            async move {
+            Box::pin(async move {
                 let env_bytes =
                     serde_json::to_vec(&json!({"credential": admin_secret, "command": cmd}))
                         .unwrap();
                 exchange_frame(&service, &store, admin_peer, &env_bytes).await
-            }
+            })
         };
 
         // 3a. Approve 3-digest mismatches -> approval_material_mismatch, zero writes.
@@ -45963,7 +46304,7 @@ mod stage_by_reference_approve_pricing_tests {
                 wrong_hex.as_str(),
             ),
         ] {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_approve(&cid_1, &rep_1, bd, ed, rd, None, 0).await;
             assert!(res.is_err(), "{label} mismatch must refuse");
             assert_eq!(
@@ -45977,7 +46318,39 @@ mod stage_by_reference_approve_pricing_tests {
                 }),
                 "{label}"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        }
+
+        // 3a-2. Tampered view_candidate_index.edit_manifest_digest (64 x 'f') with
+        // valid request 3-digests -> uncoded refusal (NOT approval_material_mismatch) & zero writes.
+        {
+            exec_sqlite_expect_changed(
+                &db_path,
+                "UPDATE view_candidate_index SET edit_manifest_digest=? WHERE namespace=? AND candidate_id=?",
+                &[&"f".repeat(64), "n", &cid_1],
+            );
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_approve(
+                &cid_1,
+                &rep_1,
+                &bundle_1.digest,
+                &cand_1_edit,
+                &rep_1_digest,
+                None,
+                0,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(Error::Conflict(ref msg)) if msg.contains("projection manifest mismatch")),
+                "corrupt projection manifest must fail verify_candidate_projection_manifest, got: {res:?}"
+            );
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            exec_sqlite_expect_changed(
+                &db_path,
+                "UPDATE view_candidate_index SET edit_manifest_digest=? WHERE namespace=? AND candidate_id=?",
+                &[&cand_1_edit, "n", &cid_1],
+            );
         }
 
         // 3b. New release pointer_moved -> zero writes.
@@ -45985,7 +46358,7 @@ mod stage_by_reference_approve_pricing_tests {
             ("wrong active on empty pointer", Some("release-ghost"), 0),
             ("wrong epoch on empty pointer", None, 1),
         ] {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_approve(
                 &cid_1,
                 &rep_1,
@@ -46009,7 +46382,7 @@ mod stage_by_reference_approve_pricing_tests {
                 }),
                 "{label}"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         // 3c. Valid Approve (None, 0) -> ApproveResponse with EmptyRoot lineage_parent.
@@ -46040,9 +46413,32 @@ mod stage_by_reference_approve_pricing_tests {
         assert!(approve_supersedes_non_parent_notice(&rel_1_val).is_none());
         let rel_1 = rel_1_resp.clone().into_release();
 
+        // 3c-2. Post-Approve StageByReference replay -> candidate_not_pending (pending
+        // checked strictly before witness verification) with zero writes!
+        {
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_stage_ref(&cid_1, &bundle_1.digest).await;
+            assert!(
+                res.is_err(),
+                "post-Approve StageByReference replay must be refused as candidate_not_pending"
+            );
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "candidate_not_pending"}
+                    }
+                })
+            );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        }
+
         // 3d. Replay while Approved -> identical response, ZERO writes!
         {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, _) = send_approve(
                 &cid_1,
                 &rep_1,
@@ -46055,7 +46451,7 @@ mod stage_by_reference_approve_pricing_tests {
             .await;
             let replay: ApproveResponse = serde_json::from_value(res.unwrap()).unwrap();
             assert_eq!(replay, rel_1_resp);
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         // 3e. Idempotency conflict while Approved -> formal_idempotency_conflict, zero writes.
@@ -46063,7 +46459,7 @@ mod stage_by_reference_approve_pricing_tests {
             ("different active", Some("release-other"), 0),
             ("different epoch", None, 2),
         ] {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_approve(
                 &cid_1,
                 &rep_1,
@@ -46086,7 +46482,7 @@ mod stage_by_reference_approve_pricing_tests {
                 }),
                 "{label}"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         // 3f. Canary -> Activate rel_1 (pointer moves to (Some(rel_1.id), epoch=1)):
@@ -46107,7 +46503,7 @@ mod stage_by_reference_approve_pricing_tests {
             res.unwrap();
         }
         {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, _) = send_approve(
                 &cid_1,
                 &rep_1,
@@ -46131,7 +46527,7 @@ mod stage_by_reference_approve_pricing_tests {
                     id: root.id.clone(),
                 }
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
 
             let (res, raw) = send_approve(
                 &cid_1,
@@ -46148,7 +46544,7 @@ mod stage_by_reference_approve_pricing_tests {
                 decode_framed_wire(&raw)["error"]["code"],
                 "formal_idempotency_conflict"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
 
         // 3g. Second candidate with EmptyRoot parent superseding rel_1 (non-parent!), plus
@@ -46177,14 +46573,14 @@ mod stage_by_reference_approve_pricing_tests {
         };
         send_stage_ref(&cid_2, &bundle_2.digest).await.0.unwrap();
         let (rep_2, rep_2_digest) = run_eval("sbr2", &cid_2, &bundle_2, &base_2).await;
-        let cand_2_edit = crate::release_store::candidate_edit_manifest_digest(
-            &crate::release_store::ReadCandidate::from_current(cand_2).unwrap(),
-        )
-        .unwrap();
+        let cand_2_edit = crate::release_store::ReadCandidate::from_current(cand_2)
+            .unwrap()
+            .edit_manifest_digest()
+            .unwrap();
 
         // Stale pointer (None, 0) -> pointer_moved, zero writes.
         {
-            let audit_before = store.verify_audit(&admin_ctx).await.unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
             let (res, raw) = send_approve(
                 &cid_2,
                 &rep_2,
@@ -46200,7 +46596,7 @@ mod stage_by_reference_approve_pricing_tests {
                 decode_framed_wire(&raw)["error"]["details"]["state"],
                 "pointer_moved"
             );
-            assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_before);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
         }
         // Current pointer (Some(rel_1.id), 1) -> succeeds with EmptyRoot lineage_parent + notice!
         {
@@ -46233,6 +46629,294 @@ mod stage_by_reference_approve_pricing_tests {
             assert!(notice.contains(&rel_1.id));
             assert!(notice.contains(&root.id));
         }
+        // 3g-2. Approve replay fails with uncoded refusal & zero writes if formal_parent/<bundle_digest>
+        // was removed from storage!
+        {
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (ok_replay, _) = send_approve(
+                &cid_2,
+                &rep_2,
+                &bundle_2.digest,
+                &cand_2_edit,
+                &rep_2_digest,
+                Some(&rel_1.id),
+                1,
+            )
+            .await;
+            ok_replay.unwrap();
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+
+            exec_sqlite_expect_changed(
+                &db_path,
+                "DELETE FROM objects WHERE namespace=? AND kind='formal_parent' AND id=?",
+                &["n", &bundle_2.digest],
+            );
+            let db_after_delete = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_approve(
+                &cid_2,
+                &rep_2,
+                &bundle_2.digest,
+                &cand_2_edit,
+                &rep_2_digest,
+                Some(&rel_1.id),
+                1,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(Error::Conflict(ref msg)) if msg.contains("parent selection is missing")),
+                "Approve replay must fail parent selection check when formal_parent is missing, got: {res:?}"
+            );
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_after_delete);
+        }
+
+        // 3g-3. V3 host refuses Approve on a candidate carrying a legacy full-content
+        // Worker witness (even when closure nodes and report digest match that legacy action).
+        Box::pin(async {
+            let (bundle_lw, base_lw) = compile_bundle(
+                root.digest().unwrap(),
+                root.skill.clone(),
+                root.strategy.clone(),
+                "skill sbr legacy worker witness",
+            )
+            .await;
+            let cid_lw = hash(b"cand-sbr-legacy-worker-witness");
+            let cand_lw = {
+                let mut s = store.session().await.unwrap();
+                let c = crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                    &admin_ctx,
+                    &mut s,
+                    make_req(&cid_lw, bundle_lw.clone(), &set.worker.actor),
+                    "job-sbr-legacy-wit",
+                    2_500,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+                c
+            };
+            let sbr_lw: StageByReferenceResponse =
+                serde_json::from_value(send_stage_ref(&cid_lw, &bundle_lw.digest).await.0.unwrap())
+                    .unwrap();
+            let (rep_lw, _) = run_eval("sbrlw", &cid_lw, &bundle_lw, &base_lw).await;
+            let cand_lw_edit = crate::release_store::ReadCandidate::from_current(cand_lw.clone())
+                .unwrap()
+                .edit_manifest_digest()
+                .unwrap();
+
+            // Rewrite Worker PrincipalAction to legacy full-content fingerprint(&cand_lw),
+            // re-witness with serving principal, and update matching closure node + authority
+            // + ticket + report so only the V3 StageByReference Worker-witness rule rejects Approve.
+            let updated_rep_lw_digest = {
+                #[derive(Serialize)]
+                struct TestTypedEnv<'a, T: Serialize> {
+                    schema_version: &'a str,
+                    id: &'a str,
+                    record_kind: &'a str,
+                    payload: &'a T,
+                }
+                let mut s = store.session().await.unwrap();
+                let mut forged_act: PrincipalAction = s
+                    .need(&admin_ctx, "artifact", &sbr_lw.principal_action_id)
+                    .await
+                    .unwrap();
+                forged_act.authenticated_request_digest = fingerprint(&cand_lw).unwrap();
+                let forged_act_val = serde_json::to_value(&forged_act).unwrap();
+                let forged_act_fp = fingerprint(&forged_act_val).unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    &forged_act.id,
+                    &host.serving_principal.actor,
+                    &forged_act,
+                )
+                .await
+                .unwrap();
+                put_serving_audit(
+                    &mut s,
+                    "n",
+                    &host.serving_principal.actor,
+                    "artifact",
+                    &forged_act.id,
+                    &forged_act_val,
+                )
+                .await;
+
+                let ticket_storage_id = crate::streaming_evaluator::storage_id(
+                    crate::streaming_evaluator::TICKET_KIND,
+                    &rep_lw,
+                )
+                .unwrap();
+                let mut ticket_env: Value = s
+                    .need(&admin_ctx, "artifact", &ticket_storage_id)
+                    .await
+                    .unwrap();
+                if let Some(nodes) = ticket_env["payload"]["candidate_dependency_binding"]["nodes"]
+                    .as_array_mut()
+                {
+                    for node in nodes {
+                        if node["id"].as_str() == Some(forged_act.id.as_str()) {
+                            node["content_digest"] = json!(forged_act_fp);
+                        }
+                    }
+                }
+                let updated_cand_binding: crate::streaming_evaluator::FormalCandidateDependencyBinding =
+                    serde_json::from_value(
+                        ticket_env["payload"]["candidate_dependency_binding"].clone(),
+                    )
+                    .unwrap();
+                let updated_cand_binding_digest = fingerprint(&updated_cand_binding).unwrap();
+                let updated_ticket: crate::streaming_evaluator::ReadEvaluationTicket =
+                    serde_json::from_value(ticket_env["payload"].clone()).unwrap();
+                let updated_ticket_digest = fingerprint(&updated_ticket).unwrap();
+                let ticket_typed_env = TestTypedEnv {
+                    schema_version: "rsia.typed_artifact_envelope.v1",
+                    id: &ticket_storage_id,
+                    record_kind: crate::streaming_evaluator::TICKET_KIND,
+                    payload: &updated_ticket,
+                };
+                s.put(
+                    &grader_ctx,
+                    "artifact",
+                    &ticket_storage_id,
+                    grader_ctx.actor(),
+                    &ticket_typed_env,
+                )
+                .await
+                .unwrap();
+                let ticket_node_fp = fingerprint(&ticket_typed_env).unwrap();
+
+                let report_storage_id = crate::streaming_evaluator::storage_id(
+                    "formal_evaluation_v2",
+                    &rep_lw,
+                )
+                .unwrap();
+                let formal_env: Value = s
+                    .need(&admin_ctx, "artifact", &report_storage_id)
+                    .await
+                    .unwrap();
+                let mut updated_formal: crate::streaming_evaluator::ReadFormalEvaluation =
+                    serde_json::from_value(formal_env["payload"].clone()).unwrap();
+                let crate::streaming_evaluator::ReadFormalEvaluation::Current(ref mut v3_eval) =
+                    updated_formal
+                else {
+                    panic!("expected Current FormalEvaluationV3");
+                };
+                let crate::streaming_evaluator::FormalEvaluationV2::CompleteBatch {
+                    ref mut ticket_digest,
+                    stored_dependency_binding: Some(ref mut stored_binding),
+                    ..
+                } = v3_eval.result
+                else {
+                    panic!("expected CompleteBatch with stored_dependency_binding");
+                };
+                *ticket_digest = updated_ticket_digest.clone();
+                stored_binding.candidate_binding_digest = updated_cand_binding_digest;
+                stored_binding.ticket_digest = updated_ticket_digest.clone();
+                for node in &mut stored_binding.nodes {
+                    if node.id == forged_act.id {
+                        node.content_digest = forged_act_fp.clone();
+                    } else if node.id == ticket_storage_id {
+                        node.content_digest = ticket_node_fp.clone();
+                    }
+                }
+                let formal_typed_env = TestTypedEnv {
+                    schema_version: "rsia.typed_artifact_envelope.v1",
+                    id: &report_storage_id,
+                    record_kind: "formal_evaluation_v2",
+                    payload: &updated_formal,
+                };
+                s.put(
+                    &grader_ctx,
+                    "artifact",
+                    &report_storage_id,
+                    grader_ctx.actor(),
+                    &formal_typed_env,
+                )
+                .await
+                .unwrap();
+                let updated_formal_digest = fingerprint(&updated_formal).unwrap();
+
+                let report_act_id =
+                    principal_action_id("artifact", &report_storage_id, Role::Evaluator).unwrap();
+                let mut report_act: PrincipalAction = s
+                    .need(&admin_ctx, "artifact", &report_act_id)
+                    .await
+                    .unwrap();
+                let updated_formal_content = content_digest(&updated_formal).unwrap();
+                report_act.subject_content_digest = updated_formal_content.clone();
+                report_act.authenticated_request_digest = updated_formal_content;
+                let report_act_val = serde_json::to_value(&report_act).unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    &report_act.id,
+                    &host.serving_principal.actor,
+                    &report_act,
+                )
+                .await
+                .unwrap();
+                put_serving_audit(
+                    &mut s,
+                    "n",
+                    &host.serving_principal.actor,
+                    "artifact",
+                    &report_act.id,
+                    &report_act_val,
+                )
+                .await;
+
+                let auth_id = format!("formal-authority-{rep_lw}");
+                let mut auth_val: Value = s.need(&admin_ctx, "artifact", &auth_id).await.unwrap();
+                let closure_roots: Vec<(String, String)> =
+                    serde_json::from_value(auth_val["closure_roots"].clone()).unwrap();
+                let rebuilt_closure = read_typed_closure(&mut s, &admin_ctx, &closure_roots)
+                    .await
+                    .unwrap();
+                auth_val["ticket_digest"] = json!(updated_ticket_digest);
+                auth_val["raw_report_digest"] = json!(updated_formal_digest);
+                auth_val["closure"] = serde_json::to_value(&rebuilt_closure).unwrap();
+                s.put(
+                    &grader_ctx,
+                    "artifact",
+                    &auth_id,
+                    grader_ctx.actor(),
+                    &auth_val,
+                )
+                .await
+                .unwrap();
+                write_content_witness(&mut s, &grader_ctx, "artifact", &auth_id, &auth_val)
+                    .await
+                    .unwrap();
+
+                let auth_rec: ReadIssuedAuthority = serde_json::from_value(auth_val).unwrap();
+                s.commit().await.unwrap();
+                fingerprint(&(&updated_formal, &auth_rec)).unwrap()
+            };
+
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_approve(
+                &cid_lw,
+                &rep_lw,
+                &bundle_lw.digest,
+                &cand_lw_edit,
+                &updated_rep_lw_digest,
+                Some(&rel_1.id),
+                1,
+            )
+            .await;
+            assert!(
+                matches!(
+                    res,
+                    Err(Error::Conflict(ref msg))
+                        if msg.contains("candidate stage authorization differs from the authenticated reference request")
+                ),
+                "V3 host must refuse Approve solely at V3 StageByReference Worker-witness check, got: {res:?}"
+            );
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        })
+        .await;
 
         // Candidate 3 with ApprovedRelease(rel_1) parent: by-reference staging succeeds
         // and parent_selection resolves ApprovedRelease(rel_1). Full second-generation
@@ -46315,8 +46999,91 @@ mod stage_by_reference_approve_pricing_tests {
             assert!(notice_none.contains("none"));
         }
 
+        // 3h. Source & watermark re-verification in StageByReference:
+        // (i) genuine LifecycleStore::begin_revoke on cid_rev_src's source -> refused, zero writes;
+        // (ii) candidate compiled at the post-revoke watermark referencing the revoked source
+        //      (so resolve_current_bundle_in_session passes watermark check) -> refused solely by
+        //      validate_current_candidate_read_in_session with zero writes.
+        Box::pin(async {
+            evo_storage::lifecycle::LifecycleStore::begin_revoke(
+                &admin_ctx,
+                &store,
+                evo_storage::lifecycle::TypedObjectRef {
+                    kind: "run".into(),
+                    id: src_id_rev.into(),
+                },
+                "sbr source revoked",
+                5_000,
+            )
+            .await
+            .unwrap();
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_stage_ref(&cid_rev_src, &bundle_1.digest).await;
+            assert!(
+                res.is_err(),
+                "StageByReference must refuse candidate whose source was revoked"
+            );
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+
+            let new_wm = {
+                let mut s = store.session().await.unwrap();
+                let wm = s.watermark(&admin_ctx).await.unwrap().unwrap().0;
+                u64::try_from(wm).unwrap()
+            };
+            assert!(new_wm > watermark_seq);
+            let (bundle_post_rev, _) = compile_bundle_at(
+                root.digest().unwrap(),
+                root.skill.clone(),
+                root.strategy.clone(),
+                "skill sbr post revoke watermark",
+                new_wm,
+            )
+            .await;
+            let cid_post_rev = hash(b"cand-sbr-post-revoke-watermark-revoked-src");
+            {
+                let mut s = store.session().await.unwrap();
+                let req = crate::release_store::CurrentStageBundleRequest {
+                    candidate_id: cid_post_rev.clone(),
+                    bundle: bundle_post_rev.clone(),
+                    environment_digest: prof.environment_digest.clone(),
+                    proposer_actor: set.worker.actor.clone(),
+                    sources: vec![src_ref.clone()],
+                    revoke_watermark: new_wm,
+                };
+                crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                    &admin_ctx,
+                    &mut s,
+                    req,
+                    "job-sbr-post-rev",
+                    4_000,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            let two_sources_json =
+                serde_json::to_string(&vec![src_ref.clone(), src_rev_ref.clone()]).unwrap();
+            exec_sqlite_expect_changed(
+                &db_path,
+                "UPDATE objects SET body = json_set(body, '$.sources', json(?)) WHERE namespace=? AND kind='artifact' AND id=?",
+                &[&two_sources_json, "n", &cid_post_rev],
+            );
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res, raw) = send_stage_ref(&cid_post_rev, &bundle_post_rev.digest).await;
+            assert!(
+                matches!(res, Err(Error::Forbidden)),
+                "StageByReference must refuse current-watermark candidate referencing revoked source with Forbidden, got: {res:?}"
+            );
+            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+        })
+        .await;
+
         // --- PART 4: V2 host invariance: StageByReference refused, V2 pricing/refusal unchanged ---
-        let v2_store = Store::open(&cwd.join("sbr-v2.sqlite3")).await.unwrap();
+        Box::pin(async {
+        let v2_db_path = cwd.join("sbr-v2.sqlite3");
+        let v2_store = Store::open(&v2_db_path).await.unwrap();
         let mut v2_set = RegisteredPrincipalSet {
             id: String::new(),
             schema_version: PRINCIPALS_SCHEMA.into(),
@@ -46407,7 +47174,7 @@ mod stage_by_reference_approve_pricing_tests {
         }
 
         // V2 refuses StageByReference with bare refusal & zero writes.
-        let audit_v2_before = v2_store.verify_audit(&v2_admin_ctx).await.unwrap();
+        let v2_db_before = dump_sqlite_all_tables(&v2_db_path);
         let sbr_v2_bytes = serde_json::to_vec(&json!({
             "credential": worker_secret,
             "command": FormalOperatorCommand::StageByReference {
@@ -46423,10 +47190,7 @@ mod stage_by_reference_approve_pricing_tests {
             exchange_frame(&v2_service, &v2_store, v2_worker_peer, &sbr_v2_bytes).await;
         assert!(res.is_err());
         assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
-        assert_eq!(
-            v2_store.verify_audit(&v2_admin_ctx).await.unwrap(),
-            audit_v2_before
-        );
+        assert_eq!(dump_sqlite_all_tables(&v2_db_path), v2_db_before);
 
         // V2 RegisterControlCurrent keeps V2 bare refusal unchanged (no V3 root_pricing_mismatch).
         let mut v2_ctrl = make_control("ctrl-v2-check", "att-v2", "billing-v2", "fam-v2");
@@ -46448,8 +47212,12 @@ mod stage_by_reference_approve_pricing_tests {
         assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
 
         v2_store.close().await;
+        })
+        .await;
         store.close().await;
         println!("{DONE}");
+        })
+        .await;
     }
 }
 

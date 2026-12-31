@@ -120,6 +120,40 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("service.routing.bind", "routing_service_code_changed", 409),
     ("service.routing.bind", "routing_binding_conflict", 409),
     ("service.routing.bind", "routing_capacity_exceeded", 409),
+    ("development.edit_template.register", "invalid_input", 400),
+    ("development.edit_template.register", "already_exists", 409),
+    (
+        "development.edit_template.register",
+        "dev_channel_forbidden_formal_instance",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "dev_parent_revoked",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "zero_skill_bundle_missing",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "parent_ambiguous",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "parent_release_unusable",
+        409,
+    ),
+    (
+        "development.edit_template.register",
+        "step_inputs_mismatch",
+        409,
+    ),
+    ("development.improver_patch.register", "invalid_input", 400),
+    ("development.improver_patch.register", "already_exists", 409),
     ("findings.ack", "invalid_input", 400),
     ("findings.ack", "finding_not_ackable", 409),
     ("findings.ack", "finding_ack_capacity_exceeded", 409),
@@ -339,7 +373,7 @@ mod tests {
     /// list, and the register check then asks for all of its codes.
     const UNWIRED: [&[&str]; 4] = [
         &memory_records_correct::OPERATIONS,
-        &optimization_sources::OPERATIONS,
+        &["optimization.source_selection.grant"],
         &memory_policy::OPERATIONS,
         &dev_channel::OPERATIONS,
     ];

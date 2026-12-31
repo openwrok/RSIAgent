@@ -17,9 +17,7 @@ use evo_core::contract::{
     validate_host_capability_level, validate_host_surface_v2_new_use,
 };
 use evo_core::evaluation::Verdict;
-use evo_core::{
-    Context, Error, Result, Role, Validate, canonical_fingerprint, fingerprint, identifier,
-};
+use evo_core::{Context, Error, Result, Role, Validate, fingerprint, identifier};
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -850,9 +848,21 @@ impl ReleaseStore {
             .map_err(ApprovalFailure::Other)?;
 
         // Step (2): recompute edit_manifest_digest from stored candidate bundle
-        // inside the approval transaction and verify all three digests (plan2:AM-05, plan2:D-75).
-        let edit_manifest_digest =
-            candidate_edit_manifest_digest(&candidate).map_err(ApprovalFailure::Other)?;
+        // inside the approval transaction, cross-check any projected candidate
+        // row, and verify all three digests (plan2:AM-05, plan2:D-75, plan2:AM-40, plan2:D-74).
+        let edit_manifest_digest = candidate
+            .edit_manifest_digest()
+            .map_err(ApprovalFailure::Other)?;
+        session
+            .verify_candidate_projection_manifest(
+                ctx,
+                &candidate.id,
+                &candidate.parent_digest,
+                &candidate.bundle_digest,
+                &edit_manifest_digest,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
         if expectations.expected_bundle_digest != candidate.bundle_digest
             || expectations.expected_edit_manifest_digest != edit_manifest_digest
             || expectations.expected_report_digest != view.report_digest
@@ -915,6 +925,15 @@ impl ReleaseStore {
                 &existing,
                 Role::Admin,
             )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+            crate::boxed(|| {
+                crate::formal_authority::verify_parent_approval_exists_in_session(
+                    &mut session,
+                    ctx,
+                    &existing,
+                )
+            })
             .await
             .map_err(ApprovalFailure::Other)?;
             return Ok(existing);
@@ -1033,6 +1052,28 @@ impl ReleaseStore {
         session.audit(ctx, "release.activate", release_id).await?;
         session.commit().await?;
         Ok(release)
+    }
+
+    /// Verifies the stored Admin content witness and registered principal
+    /// authority for a persisted release record without mutating store state
+    /// (plan2:MT-22).
+    pub async fn verify_release_content_witness(
+        ctx: &Context,
+        store: &Store,
+        release: &PersistentRelease,
+    ) -> Result<()> {
+        let mut session = store.session().await?;
+        require_body_witness(
+            &mut session,
+            ctx,
+            "release",
+            &release.id,
+            release,
+            Role::Admin,
+        )
+        .await?;
+        session.commit().await?;
+        Ok(())
     }
 
     pub async fn register_host_surface(
@@ -4590,32 +4631,6 @@ pub(crate) enum ApprovalFailure {
     Other(Error),
 }
 
-/// Computes `edit_manifest_digest` from a stored candidate bundle
-/// (plan2:AM-05, plan2:D-75).
-pub(crate) fn candidate_edit_manifest_digest(candidate: &ReadCandidate) -> Result<String> {
-    let memory_policy: Option<evo_core::memory_policy::MemoryPolicyV1> = None;
-    match candidate.wire.as_ref() {
-        ReadCandidateWire::Current(record) => canonical_fingerprint(&(
-            "rsia.candidate_edit_manifest.v1",
-            &record.bundle.schema_version,
-            &record.bundle.parent_digest,
-            &record.bundle.origins,
-            &record.bundle.skill,
-            &record.bundle.improver,
-            &memory_policy,
-        )),
-        ReadCandidateWire::Legacy(record) => canonical_fingerprint(&(
-            "rsia.candidate_edit_manifest.v1",
-            &record.bundle.schema_version,
-            &record.bundle.parent_digest,
-            &record.bundle.origins,
-            &record.bundle.skill,
-            &record.bundle.improver,
-            &memory_policy,
-        )),
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StagePrincipalMode {
     BindWorkerPrincipal,
@@ -4672,7 +4687,7 @@ impl ReleaseStore {
         })
         .await?;
         let read_cand = ReadCandidate::from_current(candidate.clone())?;
-        let edit_manifest_digest = candidate_edit_manifest_digest(&read_cand)?;
+        let edit_manifest_digest = read_cand.edit_manifest_digest()?;
         session
             .put_edge(ctx, "job", job_id, "artifact", &candidate.id)
             .await?;

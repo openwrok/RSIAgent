@@ -194,6 +194,98 @@ class MemoryExtractorTests(unittest.TestCase):
             bench_rs.unlink()
             self.assertEqual(extractor.check_admit_policy_scope(tmp), [])
 
+    def test_extraction_permit_scope_guard(self):
+        self.assertEqual(extractor.check_extraction_permit_scope(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "Cargo.toml").write_text(
+                "[workspace]\nmembers = ['crates/evo-core', 'crates/evo-storage', 'apps/rsia']\n",
+                encoding="utf-8",
+            )
+            (tmp / "crates/evo-core/src").mkdir(parents=True)
+            (tmp / "crates/evo-storage/src").mkdir(parents=True)
+            (tmp / "crates/evo-storage/tests").mkdir(parents=True)
+            (tmp / "apps/rsia/src").mkdir(parents=True)
+            core_toml = tmp / "crates/evo-core/Cargo.toml"
+            core_toml.write_text(
+                "[package]\nname = 'evo-core'\nversion = '0.1.0'\n"
+                "[features]\ntest-extraction-permit = []\n",
+                encoding="utf-8",
+            )
+            storage_toml = tmp / "crates/evo-storage/Cargo.toml"
+            storage_toml.write_text(
+                "[package]\nname = 'evo-storage'\nversion = '0.1.0'\n"
+                "[dependencies]\nevo-core = { path = '../evo-core' }\n"
+                "[dev-dependencies]\nevo-core = { path = '../evo-core', features = ['test-extraction-permit'] }\n",
+                encoding="utf-8",
+            )
+            app_toml = tmp / "apps/rsia/Cargo.toml"
+            app_toml.write_text(
+                "[package]\nname = 'rsia'\nversion = '0.1.0'\n"
+                "[dependencies]\nevo-core = { path = '../../crates/evo-core' }\n",
+                encoding="utf-8",
+            )
+            (tmp / "crates/evo-core/src/extraction_permit.rs").write_text(
+                "pub fn test_only_bypass_kill_switch() {}\n",
+                encoding="utf-8",
+            )
+            (tmp / "crates/evo-storage/src/lib.rs").write_text(
+                "pub fn ok() {}\n",
+                encoding="utf-8",
+            )
+            (tmp / "crates/evo-storage/tests/memory_ingest.rs").write_text(
+                "fn ok() { let _ = test_only_bypass_kill_switch(); }\n",
+                encoding="utf-8",
+            )
+            (tmp / "apps/rsia/src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            # Positive for both rules: evo-core [features] + crate [dev-dependencies],
+            # and bypass name only in extraction_permit.rs under src/ (tests/ allowed).
+            self.assertEqual(extractor.check_extraction_permit_scope(tmp), [])
+
+            # Negative for rule (a): enabling test-extraction-permit in [dependencies]
+            # or in another feature fails.
+            storage_toml.write_text(
+                "[package]\nname = 'evo-storage'\nversion = '0.1.0'\n"
+                "[dependencies]\nevo-core = { path = '../evo-core', features = ['test-extraction-permit'] }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_extraction_permit_scope(tmp))
+            storage_toml.write_text(
+                "[package]\nname = 'evo-storage'\nversion = '0.1.0'\n"
+                "[features]\nleak = ['evo-core/test-extraction-permit']\n"
+                "[dependencies]\nevo-core = { path = '../evo-core' }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_extraction_permit_scope(tmp))
+            storage_toml.write_text(
+                "[package]\nname = 'evo-storage'\nversion = '0.1.0'\n"
+                "[dependencies]\nevo-core = { path = '../evo-core' }\n"
+                "[dev-dependencies]\nevo-core = { path = '../evo-core', features = ['test-extraction-permit'] }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extractor.check_extraction_permit_scope(tmp), [])
+
+            # Negative for rule (b): bypass identifier anywhere else under crates/*/src
+            # or apps/*/src fails, even inside #[cfg(test)].
+            storage_src = tmp / "crates/evo-storage/src/lib.rs"
+            storage_src.write_text(
+                "#[cfg(test)] mod tests { fn bad() { let _ = test_only_bypass_kill_switch(); } }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_extraction_permit_scope(tmp))
+            storage_src.write_text("pub fn ok() {}\n", encoding="utf-8")
+
+            app_src = tmp / "apps/rsia/src/main.rs"
+            app_src.write_text(
+                "fn main() { let _ = test_only_bypass_kill_switch(); }\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(extractor.check_extraction_permit_scope(tmp))
+            app_src.write_text("fn main() {}\n", encoding="utf-8")
+            self.assertEqual(extractor.check_extraction_permit_scope(tmp), [])
+
 
 if __name__ == "__main__":
     unittest.main()
