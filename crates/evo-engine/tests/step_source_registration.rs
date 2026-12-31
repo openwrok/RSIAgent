@@ -8,7 +8,7 @@ mod routed_world;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
-use evo_core::contract::{ResolvedBundleV3, SkillSnapshot};
+use evo_core::contract::{ImproverPatch, PatchOp, ResolvedBundleV3, SkillPatch, SkillSnapshot};
 use evo_core::evaluation::config_precedence_generator::{
     build_descriptive_catalog, generate_case, parse_case_selector,
 };
@@ -21,6 +21,7 @@ use evo_core::optimization::{
     ModelInputPart, ModelInputRole, ModelRequest, ModelRequestContext, ModelStage,
     OptimizationTrace, TraceOutcome,
 };
+use evo_core::routing::{RoutingPolicy, SamplingProfile, ServicePrice, price_set_version};
 use evo_core::skill_edit::{EvidenceRef, skill_snapshot_digest};
 use evo_core::strategy::{ElasticPolicyV1, ExplorationCapsV1, SimulationContext};
 use evo_core::{Context, Error, Role, Strategy, fingerprint, hash};
@@ -28,18 +29,21 @@ use evo_engine::broker::{
     BrokerConfig, ModelTransport, PersistentModelBroker, StepSourceRegistration,
     TransportCompletion,
 };
+use evo_engine::compiler::{compile_current_in_session, persist_current_authenticated_bundle};
 use evo_engine::curriculum_profiles::RegisteredPureFunctionProfileV1;
 use evo_engine::development::model_projection::{
-    ModelProjectionControlV1, ModelProjectionTaskV1, model_projection_execution_receipt_id,
-    register_model_projection_control,
+    ModelProjectionControlV1, ModelProjectionDevelopmentRunner, ModelProjectionTaskV1,
+    model_projection_budget_call_id, model_projection_execution_receipt_id,
+    model_projection_grader_digest, register_model_projection_control, verify_model_projection_run,
 };
 use evo_engine::development::projection::{
     ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
     register_config_projection_control_with_stage_plan,
 };
 use evo_engine::development::{
-    CONTROL_KIND, DevelopmentControlV1, DevelopmentEvidenceScope, DevelopmentTaskSpecV1,
-    RegisteredTargetInputV1, register_development_control, registered_runner_digest, storage_id,
+    CONTROL_KIND, DevelopmentControlV1, DevelopmentEvidenceScope, DevelopmentSide,
+    DevelopmentTaskSpecV1, RegisteredTargetInputV1, register_development_control,
+    registered_runner_digest, storage_id, typed_receipt_closure,
 };
 use evo_engine::development_evaluator::{SelectedEvaluator, select_evaluator};
 use evo_engine::dispatch::{
@@ -51,16 +55,22 @@ use evo_engine::exploration::{
     exploration_world_storage_id,
 };
 use evo_engine::formal_authority::{
-    CURRENT_BINDING_SCHEMA, CurrentFormalCompilerInputBinding, TypedContentClosure, TypedContentRef,
+    CURRENT_BINDING_SCHEMA, CompilerInputRequest, CurrentFormalCompilerInputBinding,
+    TypedContentClosure, TypedContentRef,
 };
 use evo_engine::model::{
     ModelExecutionProvenance, ModelPort, ModelRejectionKind, ModelResponse, RejectedDispatch,
 };
-use evo_engine::optimization::{ManagementOptimizationRuntime, RoutedOptimizationSettings};
+use evo_engine::optimization::{
+    DevRunner, DevelopmentRunReport, DevelopmentRunRequest, ManagementOptimizationRuntime,
+    OPTIMIZATION_STAGE_FACT_SCHEMA, OptimizationJournalStage, RoutedOptimizationSettings,
+    StageDependency, StageFact, StageFactKind,
+};
 use evo_engine::release_store::{
     CurrentReleaseCandidateRecord, PersistentRelease, PersistentReleaseState,
     STORED_BINDING_SCHEMA_V2, TypedSourceRef,
 };
+use evo_engine::routed_transport::RoutedServiceTransport;
 use evo_engine::service_registration::{
     ServiceRegisterRequest, parse_service_register_request, registration_record,
     transport_code_digest,
@@ -75,10 +85,10 @@ use evo_engine::streaming_evaluator::{FixedGraderMethod, FixedGraderSpec};
 use evo_storage::Store;
 use evo_storage::budget::{
     BudgetCallRef, BudgetCallReservation, BudgetPreDispatchRefusal, BudgetStage,
-    RootBudgetAuthorization, RootStagePlanBindRequest,
+    RootBudgetAuthorization, RootStagePlanBindRequest, UsageCharge,
 };
 use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
-use evo_storage::routing::ServiceRegistration;
+use evo_storage::routing::{ServiceRegistration, parse_routing_bind_request};
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
 use routed_world::{PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, paid_runner, paid_world};
 use serde_json::{Value, json};
@@ -2674,4 +2684,845 @@ async fn end_to_end_model_projection_step_control_registers_sources_and_scopes_r
         assert_ne!(receipt["control_id"].as_str().unwrap(), base_mdl.id);
     }
     s.commit().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 9. Same-world 2nd-step parent receipt reuse (zero new reservation),
+//    cross-world isolation, and fresh call_id after failed Step 1 parent
+//    (plan2:D-97, plan2:D-123)
+// ---------------------------------------------------------------------------
+
+struct ToggleFailDevServer {
+    endpoint: String,
+    count: Arc<Mutex<usize>>,
+}
+
+impl ToggleFailDevServer {
+    fn spawn(answer: String, fail_first_n: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let count = Arc::new(Mutex::new(0));
+        let counter = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let req: Value = loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..pos]);
+                        let len = head
+                            .lines()
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if bytes.len() >= pos + 4 + len {
+                            break serde_json::from_slice(&bytes[pos + 4..pos + 4 + len]).unwrap();
+                        }
+                    }
+                };
+                let n = {
+                    let mut c = counter.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                if n <= fail_first_n {
+                    let body = r#"{"error":"transient upstream failure"}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    continue;
+                }
+                let model = req["model"].as_str().unwrap_or("m");
+                let skill = req["messages"][1]["content"].as_str().unwrap_or("");
+                let reply = if skill.contains("highest_layer_first") {
+                    answer.as_str()
+                } else {
+                    "ANSWER: wrong"
+                };
+                let body = json!({
+                    "id": format!("chatcmpl-world-reuse-{n}"),
+                    "model": model,
+                    "choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { endpoint, count }
+    }
+
+    fn hits(&self) -> usize {
+        *self.count.lock().unwrap()
+    }
+}
+
+async fn seed_prepared_dev_fact(world: &PaidWorld, request: &DevelopmentRunRequest) {
+    let mut s = world.store.session().await.unwrap();
+    let prepared = StageFact {
+        schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+        artifact_id: String::new(),
+        namespace: request.namespace.clone(),
+        episode_id: request.episode_id.clone(),
+        step: request.step,
+        attempt: request.attempt,
+        stage: OptimizationJournalStage::Development,
+        kind: StageFactKind::DevelopmentRequestPrepared,
+        request_id: request.request_id.clone(),
+        input_digest: request.manifest.digest.clone(),
+        output_digest: None,
+        dependencies: vec![
+            StageDependency {
+                kind: "bundle".into(),
+                id: request.parent_bundle_digest.clone(),
+            },
+            StageDependency {
+                kind: "bundle".into(),
+                id: request.candidate_bundle_digest.clone(),
+            },
+            StageDependency {
+                kind: "environment".into(),
+                id: request.environment_digest.clone(),
+            },
+            StageDependency {
+                kind: "grader".into(),
+                id: request.grader_digest.clone(),
+            },
+        ],
+        payload: serde_json::to_value(request).unwrap(),
+    }
+    .seal()
+    .unwrap();
+    s.put(
+        &world.admin,
+        "artifact",
+        &prepared.artifact_id,
+        world.admin.actor(),
+        &prepared,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+}
+
+async fn seed_observed_dev_fact(
+    world: &PaidWorld,
+    request: &DevelopmentRunRequest,
+    report: &DevelopmentRunReport,
+    run_ids: &[&str],
+) {
+    let mut deps = typed_receipt_closure(report).unwrap();
+    for run_id in run_ids {
+        deps.push(StageDependency {
+            kind: "run".into(),
+            id: (*run_id).to_owned(),
+        });
+    }
+    let observed = StageFact {
+        schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+        artifact_id: String::new(),
+        namespace: request.namespace.clone(),
+        episode_id: request.episode_id.clone(),
+        step: request.step,
+        attempt: request.attempt,
+        stage: OptimizationJournalStage::Development,
+        kind: StageFactKind::DevelopmentObserved,
+        request_id: request.request_id.clone(),
+        input_digest: request.manifest.digest.clone(),
+        output_digest: Some(fingerprint(report).unwrap()),
+        dependencies: deps,
+        payload: serde_json::to_value(report).unwrap(),
+    }
+    .seal()
+    .unwrap();
+    let mut s = world.store.session().await.unwrap();
+    s.put(
+        &world.admin,
+        "artifact",
+        &observed.artifact_id,
+        world.admin.actor(),
+        &observed,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+}
+
+fn dev_only_routing_policy(ns: &str, service_id: &str) -> Value {
+    let stages: serde_json::Map<String, Value> = [
+        "history_collection",
+        "reflection",
+        "merge",
+        "ranking",
+        "development_execution",
+        "development_scoring",
+        "practice",
+        "consolidation",
+        "guidance",
+        "curriculum",
+        "candidate_generation",
+    ]
+    .into_iter()
+    .map(|stage| {
+        let route = if stage == "development_execution" {
+            json!({"mode": "service", "service_id": service_id})
+        } else {
+            json!({"mode": "none"})
+        };
+        (stage.to_owned(), route)
+    })
+    .collect();
+    json!({
+        "schema": "rsia.model_routing_policy.v1",
+        "namespace": ns,
+        "sampling_profile": "temperature_zero_v1",
+        "stages": stages,
+    })
+}
+
+#[tokio::test]
+async fn same_world_second_step_reuses_parent_model_receipt_without_new_reservation() {
+    let server = ToggleFailDevServer::spawn(expected_oracle_json(), 0);
+    let ServiceRegisterRequest::Register(dev_desc) = parse_service_register_request(&json!({
+        "request_key": "register-svc-world-reuse",
+        "service_id": "svc-world-reuse",
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": server.endpoint,
+        "model": "world-reuse-model",
+        "credential_kind": "local_loopback",
+        "credential_environment_key": null,
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 64,
+        "timeout_ms": 5_000,
+        "price": {"currency": "USD", "input_micros_per_mtok": 1_500_000,
+                  "output_micros_per_mtok": 2_000_000},
+        "sampling_support": ["temperature_zero_v1"],
+        "declared_default_effort": null,
+    }))
+    .unwrap() else {
+        panic!("expected register")
+    };
+    let dev_reg = registration_record("n", &dev_desc, &transport_code_digest()).unwrap();
+    let policy_val = dev_only_routing_policy("n", "svc-world-reuse");
+    let parsed_policy = RoutingPolicy::parse(&policy_val, "n").unwrap();
+    let mut prices = std::collections::BTreeMap::new();
+    prices.insert(
+        "svc-world-reuse".to_owned(),
+        ServicePrice {
+            input_micros_per_mtok: 1_500_000,
+            output_micros_per_mtok: 2_000_000,
+        },
+    );
+    let price_version = price_set_version(&parsed_policy, &prices).unwrap();
+    let world = paid_world(&price_version, ROUTED_CAP, &["run-failure", "run-success"]).await;
+    {
+        let mut s = world.store.session().await.unwrap();
+        s.insert_service_registration(
+            &world.admin,
+            "svc-world-reuse",
+            &dev_reg.registration_json,
+            &dev_reg.registration_digest,
+            "svc-world-reuse",
+            &hash(b"svc-world-reuse"),
+            1,
+        )
+        .await
+        .unwrap();
+        let bind = parse_routing_bind_request(&json!({
+            "request_key": "bind-world-reuse",
+            "expected_current_binding_seq": 0,
+            "policy": policy_val,
+        }))
+        .unwrap();
+        s.bind_routing_policy(&world.admin, &bind, &transport_code_digest(), 1)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    let compiler: CompilerInputRequest =
+        serde_json::from_value(world.request["compiler"].clone()).unwrap();
+    let env_digest = compiler.environment_digest.clone();
+    let base_mdl = make_model_control(
+        "base-world-reuse",
+        "n",
+        "management-scope",
+        "management-root",
+        &env_digest,
+        vec![],
+    );
+    let base_digest =
+        register_model_projection_control(&world.admin, &world.store, base_mdl.clone())
+            .await
+            .unwrap();
+
+    let step_w1 = DevelopmentStepControlV1::build(
+        "n",
+        &base_mdl.id,
+        &base_digest,
+        StepControlOwner {
+            kind: StepOwnerKind::World,
+            id: "world-reuse-1".into(),
+        },
+        &StepSourceParts {
+            run_ids: vec!["run-failure".into(), "run-success".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_step_control(&world.store, &world.admin, &step_w1)
+        .await
+        .unwrap();
+
+    let (parent_digest, cand1_digest, cand2_digest) = {
+        let mut s = world.store.session().await.unwrap();
+        let parent = compile_current_in_session(
+            &mut s,
+            &world.admin,
+            &compiler,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &world.admin, &compiler, &parent)
+            .await
+            .unwrap();
+        let cand1 = compile_current_in_session(
+            &mut s,
+            &world.admin,
+            &compiler,
+            &SkillPatch {
+                content: PatchOp::Set {
+                    value: "config_precedence.v1: highest_layer_first step-1".into(),
+                },
+                dependencies: PatchOp::Set {
+                    value: vec!["run-failure".into()],
+                },
+                ..Default::default()
+            },
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &world.admin, &compiler, &cand1)
+            .await
+            .unwrap();
+        let cand2 = compile_current_in_session(
+            &mut s,
+            &world.admin,
+            &compiler,
+            &SkillPatch {
+                content: PatchOp::Set {
+                    value: "config_precedence.v1: highest_layer_first step-2".into(),
+                },
+                dependencies: PatchOp::Set {
+                    value: vec!["run-success".into()],
+                },
+                ..Default::default()
+            },
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &world.admin, &compiler, &cand2)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        (parent.digest, cand1.digest, cand2.digest)
+    };
+    assert_ne!(cand1_digest, cand2_digest);
+
+    let dev_svc_reg = ServiceRegistration {
+        registration_json: dev_reg.registration_json.clone(),
+        registration_digest: dev_reg.registration_digest.clone(),
+        model_digest: dev_reg.model_digest.clone(),
+        retired: false,
+    };
+    let transport = Arc::new(
+        RoutedServiceTransport::new(
+            "n",
+            &dev_svc_reg,
+            SamplingProfile::TemperatureZeroV1,
+            &price_version,
+        )
+        .unwrap(),
+    );
+    let executor = Context::new("n", "dev-executor", Role::Worker).unwrap();
+    let grader = Context::new("n", "dev-grader", Role::Evaluator).unwrap();
+    let runner_w1 = ModelProjectionDevelopmentRunner::new(
+        world.store.clone(),
+        executor.clone(),
+        grader.clone(),
+        &step_w1.id,
+        180,
+        transport.clone(),
+    )
+    .unwrap();
+    let manifest = base_mdl.manifest().unwrap();
+    let task_id = &base_mdl.tasks[0].task_id;
+
+    // Step 1 on World 1: dispatches parent + candidate 1 (2 calls, 2 budget rows).
+    let req1 = DevelopmentRunRequest {
+        request_id: "world-reuse-1-step-1".into(),
+        namespace: "n".into(),
+        purpose: Purpose::Development,
+        episode_id: "world-reuse-1".into(),
+        step: 1,
+        attempt: 1,
+        manifest: manifest.clone(),
+        parent_bundle_digest: parent_digest.clone(),
+        candidate_bundle_digest: cand1_digest.clone(),
+        environment_digest: env_digest.clone(),
+        grader_digest: model_projection_grader_digest().unwrap(),
+        rules_digest: hash(b"rules"),
+        tools_digest: hash(b"tools"),
+        revoke_watermark: 1,
+        idempotency_key: "world-reuse-1-step-1".into(),
+    };
+    seed_prepared_dev_fact(&world, &req1).await;
+    let report1 = runner_w1.run(req1.clone()).await.unwrap();
+    assert_eq!(server.hits(), 2);
+    assert_eq!(count_budget_calls(&world.path).await, 2);
+    let expected_parent_receipt =
+        model_projection_execution_receipt_id(&step_w1.id, task_id, &parent_digest).unwrap();
+    assert_eq!(
+        report1.results[0].parent_execution_id,
+        expected_parent_receipt
+    );
+    let expected_step1_parent_call = model_projection_budget_call_id(
+        &step_w1.id,
+        &req1.request_id,
+        task_id,
+        DevelopmentSide::Parent,
+    )
+    .unwrap();
+    let calls_after_1 = budget_calls_for_scope(&world.path, "management-scope").await;
+    assert!(
+        calls_after_1
+            .iter()
+            .any(|(id, _)| id == &expected_step1_parent_call),
+        "step 1 parent call_id must derive from (step.id, job_id, task_id, side): {calls_after_1:?}"
+    );
+    seed_observed_dev_fact(&world, &req1, &report1, &["run-failure", "run-success"]).await;
+    verify_model_projection_run(&world.store, &world.admin, &report1.execution_receipt_id)
+        .await
+        .unwrap();
+
+    // Step 2 on SAME World 1 with same parent + new candidate 2:
+    // MUST reuse Step 1's parent receipt with ZERO new reservation / ZERO new budget row / ZERO extra parent HTTP hit!
+    let req2 = DevelopmentRunRequest {
+        request_id: "world-reuse-1-step-2".into(),
+        namespace: "n".into(),
+        purpose: Purpose::Development,
+        episode_id: "world-reuse-1".into(),
+        step: 2,
+        attempt: 1,
+        manifest: manifest.clone(),
+        parent_bundle_digest: parent_digest.clone(),
+        candidate_bundle_digest: cand2_digest.clone(),
+        environment_digest: env_digest.clone(),
+        grader_digest: model_projection_grader_digest().unwrap(),
+        rules_digest: hash(b"rules"),
+        tools_digest: hash(b"tools"),
+        revoke_watermark: 1,
+        idempotency_key: "world-reuse-1-step-2".into(),
+    };
+    seed_prepared_dev_fact(&world, &req2).await;
+    let report2 = runner_w1.run(req2.clone()).await.unwrap();
+    assert_eq!(
+        server.hits(),
+        3,
+        "Step 2 in the same world must only dispatch candidate 2 (parent reused)"
+    );
+    assert_eq!(
+        count_budget_calls(&world.path).await,
+        3,
+        "Reusing parent receipt in Step 2 must create zero new budget reservation"
+    );
+    assert_eq!(
+        report2.results[0].parent_execution_id, report1.results[0].parent_execution_id,
+        "Step 2 must adopt Step 1's exact parent execution receipt"
+    );
+    assert_ne!(
+        report2.results[0].candidate_execution_id,
+        report1.results[0].candidate_execution_id
+    );
+    assert!(report2.results[0].candidate_passed);
+    assert!(!report2.results[0].parent_passed);
+    seed_observed_dev_fact(&world, &req2, &report2, &["run-failure", "run-success"]).await;
+    verify_model_projection_run(&world.store, &world.admin, &report1.execution_receipt_id)
+        .await
+        .unwrap();
+    verify_model_projection_run(&world.store, &world.admin, &report2.execution_receipt_id)
+        .await
+        .unwrap();
+    for (call_id, _) in budget_calls_for_scope(&world.path, "management-scope").await {
+        let budget_ref =
+            read_budget_ref(&world.store, &world.admin, "management-scope", &call_id).await;
+        assert_eq!(budget_ref.source_ids, step_w1.source_ids);
+    }
+
+    // Cross-world isolation: World 2 with SAME base control and SAME parent bundle
+    // has a distinct step control id and MUST NOT reuse World 1's parent receipt.
+    let step_w2 = DevelopmentStepControlV1::build(
+        "n",
+        &base_mdl.id,
+        &base_digest,
+        StepControlOwner {
+            kind: StepOwnerKind::World,
+            id: "world-reuse-2".into(),
+        },
+        &StepSourceParts {
+            run_ids: vec!["run-failure".into(), "run-success".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(step_w2.id, step_w1.id);
+    register_step_control(&world.store, &world.admin, &step_w2)
+        .await
+        .unwrap();
+    let runner_w2 = ModelProjectionDevelopmentRunner::new(
+        world.store.clone(),
+        executor.clone(),
+        grader.clone(),
+        &step_w2.id,
+        180,
+        transport.clone(),
+    )
+    .unwrap();
+    let req_w2 = DevelopmentRunRequest {
+        request_id: "world-reuse-2-step-1".into(),
+        namespace: "n".into(),
+        purpose: Purpose::Development,
+        episode_id: "world-reuse-2".into(),
+        step: 1,
+        attempt: 1,
+        manifest: manifest.clone(),
+        parent_bundle_digest: parent_digest.clone(),
+        candidate_bundle_digest: cand1_digest.clone(),
+        environment_digest: env_digest.clone(),
+        grader_digest: model_projection_grader_digest().unwrap(),
+        rules_digest: hash(b"rules"),
+        tools_digest: hash(b"tools"),
+        revoke_watermark: 1,
+        idempotency_key: "world-reuse-2-step-1".into(),
+    };
+    seed_prepared_dev_fact(&world, &req_w2).await;
+    let report_w2 = runner_w2.run(req_w2).await.unwrap();
+    assert_eq!(server.hits(), 5, "World 2 must execute both sides fresh");
+    assert_eq!(count_budget_calls(&world.path).await, 5);
+    assert_ne!(
+        report_w2.results[0].parent_execution_id,
+        report1.results[0].parent_execution_id
+    );
+
+    // Failed Step 1 parent (no receipt written) -> Step 2 on SAME World 3 dispatches
+    // with an independent call_id derived from Step 2's job_id and succeeds cleanly.
+    let fail_server = ToggleFailDevServer::spawn(expected_oracle_json(), 1);
+    let ServiceRegisterRequest::Register(fail_desc) = parse_service_register_request(&json!({
+        "request_key": "register-svc-world-fail",
+        "service_id": "svc-world-fail",
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": fail_server.endpoint,
+        "model": "world-reuse-model",
+        "credential_kind": "local_loopback",
+        "credential_environment_key": null,
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 64,
+        "timeout_ms": 5_000,
+        "price": {"currency": "USD", "input_micros_per_mtok": 1_500_000,
+                  "output_micros_per_mtok": 2_000_000},
+        "sampling_support": ["temperature_zero_v1"],
+        "declared_default_effort": null,
+    }))
+    .unwrap() else {
+        panic!("expected register")
+    };
+    let fail_reg = registration_record("n", &fail_desc, &transport_code_digest()).unwrap();
+    let fail_policy_val = dev_only_routing_policy("n", "svc-world-fail");
+    let fail_parsed_policy = RoutingPolicy::parse(&fail_policy_val, "n").unwrap();
+    let mut fail_prices = std::collections::BTreeMap::new();
+    fail_prices.insert(
+        "svc-world-fail".to_owned(),
+        ServicePrice {
+            input_micros_per_mtok: 1_500_000,
+            output_micros_per_mtok: 2_000_000,
+        },
+    );
+    let fail_price_version = price_set_version(&fail_parsed_policy, &fail_prices).unwrap();
+    let fail_world = paid_world(
+        &fail_price_version,
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    {
+        let mut s = fail_world.store.session().await.unwrap();
+        s.insert_service_registration(
+            &fail_world.admin,
+            "svc-world-fail",
+            &fail_reg.registration_json,
+            &fail_reg.registration_digest,
+            "svc-world-fail",
+            &hash(b"svc-world-fail"),
+            1,
+        )
+        .await
+        .unwrap();
+        let bind2 = parse_routing_bind_request(&json!({
+            "request_key": "bind-world-fail",
+            "expected_current_binding_seq": 0,
+            "policy": fail_policy_val,
+        }))
+        .unwrap();
+        s.bind_routing_policy(&fail_world.admin, &bind2, &transport_code_digest(), 1)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+    let fail_compiler: CompilerInputRequest =
+        serde_json::from_value(fail_world.request["compiler"].clone()).unwrap();
+    let fail_env = fail_compiler.environment_digest.clone();
+    let fail_base_mdl = make_model_control(
+        "base-world-fail",
+        "n",
+        "management-scope",
+        "management-root",
+        &fail_env,
+        vec![],
+    );
+    let fail_base_digest = register_model_projection_control(
+        &fail_world.admin,
+        &fail_world.store,
+        fail_base_mdl.clone(),
+    )
+    .await
+    .unwrap();
+    let (fail_parent_digest, fail_cand1_digest, fail_cand2_digest) = {
+        let mut s = fail_world.store.session().await.unwrap();
+        let p = compile_current_in_session(
+            &mut s,
+            &fail_world.admin,
+            &fail_compiler,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &fail_world.admin, &fail_compiler, &p)
+            .await
+            .unwrap();
+        let c1 = compile_current_in_session(
+            &mut s,
+            &fail_world.admin,
+            &fail_compiler,
+            &SkillPatch {
+                content: PatchOp::Set {
+                    value: "config_precedence.v1: highest_layer_first fail-step-1".into(),
+                },
+                dependencies: PatchOp::Set {
+                    value: vec!["run-failure".into()],
+                },
+                ..Default::default()
+            },
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &fail_world.admin, &fail_compiler, &c1)
+            .await
+            .unwrap();
+        let c2 = compile_current_in_session(
+            &mut s,
+            &fail_world.admin,
+            &fail_compiler,
+            &SkillPatch {
+                content: PatchOp::Set {
+                    value: "config_precedence.v1: highest_layer_first fail-step-2".into(),
+                },
+                dependencies: PatchOp::Set {
+                    value: vec!["run-success".into()],
+                },
+                ..Default::default()
+            },
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        persist_current_authenticated_bundle(&mut s, &fail_world.admin, &fail_compiler, &c2)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        (p.digest, c1.digest, c2.digest)
+    };
+    let fail_svc_reg = ServiceRegistration {
+        registration_json: fail_reg.registration_json.clone(),
+        registration_digest: fail_reg.registration_digest.clone(),
+        model_digest: fail_reg.model_digest.clone(),
+        retired: false,
+    };
+    let fail_transport = Arc::new(
+        RoutedServiceTransport::new(
+            "n",
+            &fail_svc_reg,
+            SamplingProfile::TemperatureZeroV1,
+            &fail_price_version,
+        )
+        .unwrap(),
+    );
+    let step_w3 = DevelopmentStepControlV1::build(
+        "n",
+        &fail_base_mdl.id,
+        &fail_base_digest,
+        StepControlOwner {
+            kind: StepOwnerKind::World,
+            id: "world-reuse-fail".into(),
+        },
+        &StepSourceParts {
+            run_ids: vec!["run-failure".into(), "run-success".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    register_step_control(&fail_world.store, &fail_world.admin, &step_w3)
+        .await
+        .unwrap();
+    let runner_w3 = ModelProjectionDevelopmentRunner::new(
+        fail_world.store.clone(),
+        executor,
+        grader,
+        &step_w3.id,
+        180,
+        fail_transport,
+    )
+    .unwrap();
+    let fail_manifest = fail_base_mdl.manifest().unwrap();
+    let req_w3_step1 = DevelopmentRunRequest {
+        request_id: "world-fail-step-1".into(),
+        namespace: "n".into(),
+        purpose: Purpose::Development,
+        episode_id: "world-reuse-fail".into(),
+        step: 1,
+        attempt: 1,
+        manifest: fail_manifest.clone(),
+        parent_bundle_digest: fail_parent_digest.clone(),
+        candidate_bundle_digest: fail_cand1_digest,
+        environment_digest: fail_env.clone(),
+        grader_digest: model_projection_grader_digest().unwrap(),
+        rules_digest: hash(b"rules"),
+        tools_digest: hash(b"tools"),
+        revoke_watermark: 1,
+        idempotency_key: "world-fail-step-1".into(),
+    };
+    seed_prepared_dev_fact(&fail_world, &req_w3_step1).await;
+    assert!(
+        runner_w3.run(req_w3_step1.clone()).await.is_err(),
+        "Step 1 must fail cleanly on HTTP 503 without writing a parent receipt"
+    );
+    assert_eq!(fail_server.hits(), 1);
+    assert_eq!(count_budget_calls(&fail_world.path).await, 1);
+
+    let req_w3_step2 = DevelopmentRunRequest {
+        request_id: "world-fail-step-2".into(),
+        namespace: "n".into(),
+        purpose: Purpose::Development,
+        episode_id: "world-reuse-fail".into(),
+        step: 2,
+        attempt: 1,
+        manifest: fail_manifest,
+        parent_bundle_digest: fail_parent_digest,
+        candidate_bundle_digest: fail_cand2_digest,
+        environment_digest: fail_env,
+        grader_digest: model_projection_grader_digest().unwrap(),
+        rules_digest: hash(b"rules"),
+        tools_digest: hash(b"tools"),
+        revoke_watermark: 1,
+        idempotency_key: "world-fail-step-2".into(),
+    };
+    seed_prepared_dev_fact(&fail_world, &req_w3_step2).await;
+
+    // While Step 1's uncertain call is unreconciled, Step 2 cannot bypass the concurrency gate.
+    assert!(
+        matches!(
+            runner_w3.run(req_w3_step2.clone()).await,
+            Err(Error::Conflict(ref code)) if code == "root_budget_concurrency_limit"
+        ),
+        "Unreconciled uncertain Step 1 call must still hold the concurrency slot"
+    );
+    assert_eq!(fail_server.hits(), 1);
+
+    // Reconcile Step 1's uncertain parent call (stays in ledger, no receipt written).
+    let step1_fail_call_id = model_projection_budget_call_id(
+        &step_w3.id,
+        &req_w3_step1.request_id,
+        &fail_base_mdl.tasks[0].task_id,
+        DevelopmentSide::Parent,
+    )
+    .unwrap();
+    fail_world
+        .store
+        .reconcile_budget_call_cost(
+            &fail_world.admin,
+            "management-scope",
+            &step1_fail_call_id,
+            &UsageCharge {
+                amount_micros: 100,
+                currency: "USD".into(),
+                pricing_version: fail_price_version.clone(),
+                provider_request_id: "reconciled-step1-503".into(),
+                usage_record_id: "usage-reconciled-step1-503".into(),
+                output_digest: None,
+            },
+            10,
+        )
+        .await
+        .unwrap();
+
+    let req_w3_step3 = DevelopmentRunRequest {
+        request_id: "world-fail-step-3".into(),
+        step: 3,
+        idempotency_key: "world-fail-step-3".into(),
+        ..req_w3_step2
+    };
+    seed_prepared_dev_fact(&fail_world, &req_w3_step3).await;
+    let report_w3_step3 = runner_w3.run(req_w3_step3.clone()).await.unwrap();
+    assert_eq!(
+        fail_server.hits(),
+        3,
+        "Step 3 after reconciled failed Step 1 must dispatch fresh parent + candidate 2"
+    );
+    // 1 reconciled uncertain (step 1) + 1 released pre-dispatch (step 2) + 2 finalized (step 3) = 4
+    assert_eq!(count_budget_calls(&fail_world.path).await, 4);
+    seed_observed_dev_fact(
+        &fail_world,
+        &req_w3_step3,
+        &report_w3_step3,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    verify_model_projection_run(
+        &fail_world.store,
+        &fail_world.admin,
+        &report_w3_step3.execution_receipt_id,
+    )
+    .await
+    .unwrap();
 }
