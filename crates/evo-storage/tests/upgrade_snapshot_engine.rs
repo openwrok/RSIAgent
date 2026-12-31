@@ -464,6 +464,7 @@ async fn normal_snapshot_backfills_level0_writes_non_wal_v2_manifest_restores_tw
             .arg(&delta_path)
             .arg("--trusted-revocations-db")
             .arg(&live_copy_db)
+            .arg("--defer-scrub")
             .output()
             .expect("run restore_backup.py");
         assert!(
@@ -478,6 +479,17 @@ async fn normal_snapshot_backfills_level0_writes_non_wal_v2_manifest_restores_tw
             files_before,
             "restore_backup.py must leave zero extra files in snapshot directory"
         );
+    }
+
+    // Complete offline restore-scrub before opening the restored DB via `Store::open`.
+    {
+        let scrub_store = Store::open_for_restore_scrub(&target1.join("rsia.sqlite3"))
+            .await
+            .expect("open restored db for scrub");
+        evo_storage::memory::scrub::restore_scrub(&scrub_store)
+            .await
+            .expect("restore_scrub on restored db");
+        scrub_store.close().await;
     }
 
     // Verify kernel `has_role_audit_witness` ALSO passes on the restored DB!
