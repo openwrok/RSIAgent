@@ -666,3 +666,95 @@ async fn check_order_outbound_revocation_existence_diagnosis_extra_keys_roles_an
     );
     assert_eq!(data_version(&mut watcher).await, before_conflict_v);
 }
+
+#[tokio::test]
+async fn replay_after_deleting_watermark_row_returns_409_conflict_with_zero_writes() {
+    let world = world().await;
+    insert_level_zero_watermark(&world.path, NS).await;
+    store_trusted_run(&world, "run_vec_1", None).await;
+
+    let payload = json!({
+        "request_key": "k-replay-after-wm-delete",
+        "selection": {
+            "roots": [],
+            "run_ids": ["run_vec_1"],
+            "purpose": "development",
+            "allow_model_excerpts": true
+        }
+    });
+    let first = exec_ok(&world, payload.clone()).await;
+    assert_eq!(first["replayed"], false);
+    assert_eq!(first["revoke_watermark"], 0);
+
+    // Delete the watermark row after a successful grant; replaying the exact
+    // same request_key and selection must fail closed with 409 conflict and
+    // zero writes instead of defaulting the missing row to level 0 (plan2:D-119).
+    delete_watermark_rows(&world.path, NS).await;
+    let (mut watcher, before_v) = watch(&world.path).await;
+    let before_counts = counts(&world.path).await;
+
+    let err = world
+        .dispatcher
+        .execute(&world.admin, GRANT_OP, payload)
+        .await
+        .expect_err("replay without watermark row must fail closed");
+    assert!(
+        matches!(
+            err,
+            CommandError::Engine(Error::Conflict(ref msg)) if msg.contains("watermark")
+        ),
+        "expected watermark conflict on replay, got {err:?}"
+    );
+    assert_eq!(data_version(&mut watcher).await, before_v);
+    assert_eq!(counts(&world.path).await, before_counts);
+}
+
+#[tokio::test]
+async fn empty_run_ids_with_valid_roots_writes_zero_edges_and_duplicate_run_ids_dedup_edges() {
+    let world = world().await;
+    insert_level_zero_watermark(&world.path, NS).await;
+    store_trusted_run(&world, "run_vec_1", None).await;
+
+    // 1. Empty run_ids with valid roots succeeds with 0 dependency edges.
+    let empty_runs = exec_ok(
+        &world,
+        json!({
+            "request_key": "k-empty-runs-with-root",
+            "selection": {
+                "roots": ["/work/repo"],
+                "run_ids": [],
+                "purpose": "development",
+                "allow_model_excerpts": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(empty_runs["replayed"], false);
+    assert_eq!(empty_runs["revoke_watermark"], 0);
+    let empty_ref = empty_runs["source_selection_ref"].as_str().unwrap();
+    assert!(edges_for(&world.path, empty_ref).await.is_empty());
+    assert_eq!(counts(&world.path).await, [1, 0, 1, 0, 0]);
+
+    // 2. Duplicate run_ids succeeds and writes only a single dependency edge.
+    let dup_runs = exec_ok(
+        &world,
+        json!({
+            "request_key": "k-dup-run-ids",
+            "selection": {
+                "roots": [],
+                "run_ids": ["run_vec_1", "run_vec_1"],
+                "purpose": "development",
+                "allow_model_excerpts": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(dup_runs["replayed"], false);
+    assert_eq!(dup_runs["revoke_watermark"], 0);
+    let dup_ref = dup_runs["source_selection_ref"].as_str().unwrap();
+    assert_eq!(
+        edges_for(&world.path, dup_ref).await,
+        vec![("run".to_owned(), "run_vec_1".to_owned())]
+    );
+    assert_eq!(counts(&world.path).await, [2, 1, 2, 0, 0]);
+}
