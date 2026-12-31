@@ -838,22 +838,45 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
         let req_body = match op.name {
             "view.skills.list" => r#"{"profile_id":"default"}"#,
             "view.skills.search" => r#"{"profile_id":"default","query":"skill"}"#,
+            "view.candidate.diff" => r#"{"candidate_id":"nonexistent"}"#,
+            "view.releases.chain" => r#"{"profile_id":"default"}"#,
             _ => "{}",
         };
         let (status, answer) = send(&app, "POST", &uri, ADMIN_TOKEN, req_body).await;
         if op.plane == Plane::Dispatch && evo_engine::dispatch::is_view_wired(op.name) {
             wired_plane += 1;
-            assert_eq!(status, StatusCode::OK, "{}: {answer}", op.name);
-            assert!(answer["items"].is_array(), "{}: {answer}", op.name);
-            assert!(answer["next_cursor"].is_null(), "{}: {answer}", op.name);
-            assert!(answer["as_of_ms"].is_i64(), "{}: {answer}", op.name);
+            if op.name == "view.candidate.diff" {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{}: {answer}", op.name);
+                assert_eq!(answer, json!({"error": {"code": "not_found"}}));
+            } else {
+                assert_eq!(status, StatusCode::OK, "{}: {answer}", op.name);
+                assert!(answer["items"].is_array(), "{}: {answer}", op.name);
+                assert!(answer["next_cursor"].is_null(), "{}: {answer}", op.name);
+                assert!(answer["as_of_ms"].is_i64(), "{}: {answer}", op.name);
+            }
+        } else if op.name == "findings.ack" {
+            wired_plane += 1;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", op.name);
+            assert_eq!(
+                answer,
+                json!({"error": {"code": "invalid_input"}}),
+                "{}",
+                op.name
+            );
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{}", op.name);
             let code = if op.plane == Plane::Dispatch {
                 wired_plane += 1;
                 // A wired command refuses the empty body at its own parser.
                 match op.name {
-                    "service.routing.bind" => "invalid_input",
+                    "budget.root.amend"
+                    | "service.routing.bind"
+                    | "development.edit_template.register"
+                    | "development.improver_patch.register"
+                    | "optimization.source_selection.grant"
+                    | "memory.bank.create"
+                    | "memory.bank.configure"
+                    | "memory.bank.archive" => "invalid_input",
                     _ => "management_operation_not_wired",
                 }
             } else {

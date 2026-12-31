@@ -1683,6 +1683,12 @@ async fn complete_tool_original_redaction_drops_content_and_preserves_metadata()
         status: "prepared".into(),
         source: "another-source-domain".into(),
         created_at: 100,
+        host_class: None,
+        ingress: None,
+        host_registration: None,
+        session_id: None,
+        host_model: None,
+        eval_arm_sha256: None,
     };
     let mut s = f.store.session().await.unwrap();
     s.put(

@@ -1,5 +1,6 @@
 //! One extracted memory record in an otherwise untouched store, made through the
 //! public ingest path. Its run is the service run `memory-run`.
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{LifecycleStore, TypedObjectRef};
@@ -49,8 +50,23 @@ pub async fn memory_record(store: &Store, namespace: &str) -> String {
         )
         .await
         .unwrap();
+    session
+        .put(
+            &admin,
+            "artifact",
+            "snapshot",
+            "admin",
+            &json!({"id": "snapshot"}),
+        )
+        .await
+        .unwrap();
+    session
+        .put_edge(&admin, "artifact", "memory-run", "artifact", "snapshot")
+        .await
+        .unwrap();
     let response = session
         .ingest_memory_trace(
+            ExtractionPermit::test_only_bypass_kill_switch(),
             &host,
             &IngestInput {
                 bank_id: bank.bank_id,

@@ -2654,13 +2654,63 @@ async fn current_handoff_binds_real_candidate_and_does_not_grant_release() {
             if let Some(profile) = reauthorize {
                 let changed_admin =
                     Context::new(admin.namespace(), "different-admin", Role::Admin).unwrap();
-                evo_engine::formal_authority::FormalRegistry::freeze_profile(
-                    &changed_admin,
-                    &store,
-                    profile.clone(),
-                )
-                .await
-                .unwrap();
+                // Directly attest the tampered profile preimage and update its
+                // selection record in the fixture: FormalRegistry::freeze_profile
+                // refuses to endorse an in-place mutated same-id profile body.
+                {
+                    let mut session = store.session().await.unwrap();
+                    let prof_op = format!(
+                        "formal.admin.content.v1.{}",
+                        fingerprint(&(changed_admin.namespace(), "artifact", profile.id.as_str()))
+                            .unwrap()
+                    );
+                    let prof_entity = fingerprint(&(
+                        changed_admin.namespace(),
+                        "artifact",
+                        profile.id.as_str(),
+                        evo_engine::formal_authority::content_digest(&profile).unwrap(),
+                    ))
+                    .unwrap();
+                    session
+                        .audit(&changed_admin, &prof_op, &prof_entity)
+                        .await
+                        .unwrap();
+                    let sel_id = format!("formal-profile-{}", profile.profile_id);
+                    let sel = serde_json::json!({
+                        "id": sel_id,
+                        "schema_version": "rsia.formal_profile_selection.v1",
+                        "profile_id": profile.profile_id,
+                        "registration_id": profile.id,
+                        "registration_digest": fingerprint(&profile).unwrap(),
+                    });
+                    session
+                        .put(
+                            &changed_admin,
+                            "artifact",
+                            &sel_id,
+                            changed_admin.actor(),
+                            &sel,
+                        )
+                        .await
+                        .unwrap();
+                    let sel_op = format!(
+                        "formal.admin.content.v1.{}",
+                        fingerprint(&(changed_admin.namespace(), "artifact", sel_id.as_str()))
+                            .unwrap()
+                    );
+                    let sel_entity = fingerprint(&(
+                        changed_admin.namespace(),
+                        "artifact",
+                        sel_id.as_str(),
+                        evo_engine::formal_authority::content_digest(&sel).unwrap(),
+                    ))
+                    .unwrap();
+                    session
+                        .audit(&changed_admin, &sel_op, &sel_entity)
+                        .await
+                        .unwrap();
+                    session.commit().await.unwrap();
+                }
                 let mut session = store.session().await.unwrap();
                 let closure = evo_engine::formal_authority::read_typed_closure(
                     &mut session,

@@ -106,6 +106,9 @@ pub struct DevelopmentRunRequest {
     pub step: u32,
     pub attempt: u32,
     pub manifest: DevelopmentManifest,
+    /// The bundle evaluated as the parent: the zero-skill bundle for an empty
+    /// root, else the parent release's; never compared with the digest of the
+    /// authorization compiled against (`ModelRequestContext::bundle_digest`).
     pub parent_bundle_digest: String,
     pub candidate_bundle_digest: String,
     pub environment_digest: String,
@@ -2716,15 +2719,12 @@ fn require_suggestion_bound(max_suggestions: usize) -> Result<()> {
 #[async_trait]
 trait ManagementOptimizationBackend: Send + Sync {
     async fn budget_binding(&self, namespace: &str) -> Result<crate::broker::BudgetPortBinding>;
-    async fn development_control(&self) -> Result<crate::development::DevelopmentControlV1>;
+    /// The actors, clock and lease every job's evaluator runs with.
+    fn evaluator_host(&self) -> &crate::development::RegisteredDevelopmentRunner;
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
     ) -> std::sync::Arc<dyn ModelPort>;
-    fn runner(
-        &self,
-        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
-    ) -> std::sync::Arc<dyn DevRunner>;
 }
 
 struct ManagementOptimizationBackends<T> {
@@ -2739,20 +2739,14 @@ impl<T: crate::broker::ModelTransport + 'static> ManagementOptimizationBackend
     async fn budget_binding(&self, namespace: &str) -> Result<crate::broker::BudgetPortBinding> {
         self.broker.budget_binding(namespace).await
     }
-    async fn development_control(&self) -> Result<crate::development::DevelopmentControlV1> {
-        self.runner.management_control().await
+    fn evaluator_host(&self) -> &crate::development::RegisteredDevelopmentRunner {
+        &self.runner
     }
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
     ) -> std::sync::Arc<dyn ModelPort> {
         std::sync::Arc::new(self.broker.for_management(claim))
-    }
-    fn runner(
-        &self,
-        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
-    ) -> std::sync::Arc<dyn DevRunner> {
-        std::sync::Arc::new(self.runner.for_management(claim))
     }
 }
 
@@ -2766,20 +2760,14 @@ impl ManagementOptimizationBackend for RoutedOptimizationBackends {
     async fn budget_binding(&self, namespace: &str) -> Result<crate::broker::BudgetPortBinding> {
         self.router.budget_binding(namespace).await
     }
-    async fn development_control(&self) -> Result<crate::development::DevelopmentControlV1> {
-        self.runner.management_control().await
+    fn evaluator_host(&self) -> &crate::development::RegisteredDevelopmentRunner {
+        &self.runner
     }
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
     ) -> std::sync::Arc<dyn ModelPort> {
         std::sync::Arc::new(self.router.for_management(claim))
-    }
-    fn runner(
-        &self,
-        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
-    ) -> std::sync::Arc<dyn DevRunner> {
-        std::sync::Arc::new(self.runner.for_management(claim))
     }
 }
 
@@ -2866,12 +2854,24 @@ impl ManagementOptimizationRuntime {
         self.routing_model_digest.as_deref()
     }
 
+    /// [`crate::development::RegisteredDevelopmentRunner::job_evaluator`].
+    pub(crate) async fn job_evaluator(
+        &self,
+        control_id: &str,
+    ) -> Result<std::result::Result<crate::development::JobEvaluator, &'static str>> {
+        self.backend
+            .evaluator_host()
+            .job_evaluator(control_id)
+            .await
+    }
+
     pub(crate) async fn resolve_inputs(
         &self,
         caller: &Context,
         store: &Store,
         job_id: &str,
         request: &crate::dispatch::OptimizationStepManagementRequest,
+        control: &crate::development::ManagementControl,
     ) -> Result<(
         OptimizationStepOwnedInputs,
         crate::broker::BudgetPortBinding,
@@ -2883,7 +2883,6 @@ impl ManagementOptimizationRuntime {
             return Err(Error::Forbidden);
         }
         // Store wrappers finish before the one resolver Session starts.
-        let control = self.backend.development_control().await?;
         let budget = self.backend.budget_binding(caller.namespace()).await?;
         if control.proposer_actor != self.journal_context.actor()
             || control.id != request.development_control_id
@@ -2892,9 +2891,7 @@ impl ManagementOptimizationRuntime {
             || control.root_budget_id != budget.root_budget_id
             || control.environment_digest != request.compiler.environment_digest
         {
-            return Err(Error::Conflict(
-                "management optimization runtime differs from original control".into(),
-            ));
+            return Err(Error::Conflict(crate::development::RUNTIME_DIFFERS.into()));
         }
         let mut session = store.session().await?;
         let current =
@@ -2971,6 +2968,30 @@ impl ManagementOptimizationRuntime {
                 "management optimization root differs".into(),
             ));
         }
+        // An empty root has no bundle of its own: its side of the comparison is
+        // the zero-skill bundle, whose credential was written with the root and
+        // is only read here.
+        let parent_bundle_digest = match current.original_material().1 {
+            crate::formal_authority::CurrentParentMaterial::EmptyRoot { .. } => {
+                let zero = current.compile(&Default::default(), &Default::default())?;
+                let stored = session
+                    .get::<crate::compiler::LoadedAuthenticatedBundleRecord>(
+                        caller,
+                        "artifact",
+                        &format!("formal-bundle-{}", zero.digest),
+                    )
+                    .await?;
+                match stored {
+                    Some(record) if fingerprint(&record.bundle)? == fingerprint(&zero)? => {
+                        zero.digest
+                    }
+                    _ => return Err(Error::Conflict("zero_skill_bundle_missing".into())),
+                }
+            }
+            crate::formal_authority::CurrentParentMaterial::ApprovedRelease { .. } => {
+                request.compiler.profile.parent_digest.clone()
+            }
+        };
         let identity = fingerprint(&(caller.namespace(), caller.actor(), job_id))?;
         let model_context = ModelRequestContext {
             request_id: format!("management-opt-{identity}"),
@@ -2997,9 +3018,9 @@ impl ManagementOptimizationRuntime {
             episode_id: model_context.episode_id.clone(),
             step: model_context.step,
             attempt: model_context.attempt,
-            manifest: control.manifest()?,
-            parent_bundle_digest: request.compiler.profile.parent_digest.clone(),
-            candidate_bundle_digest: request.compiler.profile.parent_digest.clone(),
+            manifest: control.manifest.clone(),
+            parent_bundle_digest: parent_bundle_digest.clone(),
+            candidate_bundle_digest: parent_bundle_digest,
             environment_digest: control.environment_digest.clone(),
             grader_digest: control.grader_digest.clone(),
             rules_digest: control.rules_digest.clone(),
@@ -3050,9 +3071,10 @@ impl ManagementOptimizationRuntime {
         store: &Store,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
         inputs: &OptimizationStepOwnedInputs,
+        evaluator: &crate::development::JobEvaluator,
     ) -> Result<(StageFact, Vec<StageFact>)> {
         let model = self.backend.model(claim.clone());
-        let runner = self.backend.runner(claim.clone());
+        let runner = evaluator.runner.for_management(claim.clone());
         let journal = StoreOptimizationJournal::new(
             store.clone(),
             self.journal_context.clone(),
@@ -3061,7 +3083,7 @@ impl ManagementOptimizationRuntime {
         .for_management(claim.clone());
         let outcome = run_optimization_step_with_stage_models(
             Some(model.as_ref()),
-            Some(runner.as_ref()),
+            Some(&runner),
             Some(&journal),
             inputs.as_request(),
             &self.stage_models,

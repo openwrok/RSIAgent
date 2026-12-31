@@ -1,6 +1,7 @@
 //! The offline scrub of a restored database (plan2:A1-03, plan2:AM-47,
 //! plan2:D-77). Each restore here is a copy taken before the revocation, into
 //! which `replay_delta` of the restore script writes it.
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role, Strategy, fingerprint, hash};
 use evo_storage::lifecycle::{LifecycleStore, TypedObjectRef};
 use evo_storage::memory::banks::{
@@ -8,7 +9,9 @@ use evo_storage::memory::banks::{
 };
 use evo_storage::memory::error::MemoryError;
 use evo_storage::memory::ingest::{CodeRoundInput, IngestCandidate, IngestInput, IngestResponse};
-use evo_storage::memory::scrub::{ScrubReport, restore_scrub};
+use evo_storage::memory::scrub::{
+    ScrubReport, restore_scrub, verify_restored_scrubbed, verify_restored_scrubbed_readonly,
+};
 use evo_storage::projection::backfill_projections;
 use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use evo_storage::{Session, Store};
@@ -22,6 +25,10 @@ const SCRIPT: &str = concat!(
     "/../../scripts/restore_backup.py"
 );
 const MARKER: &str = "zzqxerasedmarker";
+const MARKER_SUMMARY: &str = "zzqxsummarymarker0123456789";
+const MARKER_DETAILS: &str = "zzqxdetailsmarker0123456789";
+const MARKER_INHERITED: &str = "zzqxinheritedmarker0123456789";
+const MARKER_PATCH: &str = "zzqxpatchmarker0123456789";
 
 struct Bank {
     namespace: &'static str,
@@ -153,7 +160,13 @@ async fn ingest_as(
 ) -> Result<IngestResponse, MemoryError> {
     let host = Context::new(namespace, "host-1", Role::Host).unwrap();
     let mut session = store.session().await.unwrap();
-    let out = session.ingest_memory_trace(&host, input).await;
+    let out = session
+        .ingest_memory_trace(
+            ExtractionPermit::test_only_bypass_kill_switch(),
+            &host,
+            input,
+        )
+        .await;
     session.commit().await.unwrap();
     out
 }
@@ -309,12 +322,30 @@ async fn outcome(path: &Path) -> Vec<Vec<String>> {
     out
 }
 
-async fn holds_marker(path: &Path) -> bool {
-    let vacuumed = path.with_extension("vacuumed");
-    let _ = std::fs::remove_file(&vacuumed);
-    execute(path, &format!("VACUUM INTO '{}'", vacuumed.display())).await;
-    let bytes = std::fs::read(vacuumed).unwrap();
-    bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+/// Inspects the raw bytes of the main SQLite file, `-wal`, and `-shm` directly
+/// on disk (without `VACUUM INTO`) and returns every `(file_suffix, marker)` hit.
+fn raw_files_hold_markers(path: &Path, markers: &[&str]) -> Vec<String> {
+    let mut hits = Vec::new();
+    let files = [
+        ("db", path.to_path_buf()),
+        ("wal", PathBuf::from(format!("{}-wal", path.display()))),
+        ("shm", PathBuf::from(format!("{}-shm", path.display()))),
+    ];
+    for (label, file) in files {
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        for &marker in markers {
+            if bytes.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                hits.push(format!("{label}:{marker}"));
+            }
+        }
+    }
+    hits
+}
+
+fn holds_marker(path: &Path) -> bool {
+    !raw_files_hold_markers(path, &[MARKER]).is_empty()
 }
 
 fn sorted(mut ids: Vec<&String>) -> Vec<String> {
@@ -342,7 +373,7 @@ async fn a_revoked_record_is_erased_from_the_restored_copy() {
     let kept = texts(&copy, POSTINGS).await;
     let kept: Vec<String> = kept.into_iter().filter(|p| p.contains(&other)).collect();
     let epochs = texts(&copy, EPOCHS).await;
-    assert!(holds_marker(&copy).await);
+    assert!(holds_marker(&copy));
     assert_eq!(texts(&copy, JOBS).await, ["pending"]);
 
     let report = scrub(&copy).await.unwrap();
@@ -362,7 +393,7 @@ async fn a_revoked_record_is_erased_from_the_restored_copy() {
     );
     assert_eq!(texts(&copy, COUNTERS).await, ["[3,1,0]"]);
     assert_ne!(texts(&copy, EPOCHS).await, epochs);
-    assert!(!holds_marker(&copy).await);
+    assert!(!holds_marker(&copy));
     assert_eq!((report.cleanup_jobs_run, report.epochs_rotated), (1, 1));
 }
 
@@ -394,7 +425,7 @@ async fn a_revoked_service_run_loses_its_records_and_every_round() {
     let other = traced(&f, &f.bank, "run2", "i3", "b", "three", "s1").await;
     let copy = backup(&f, "copy.sqlite3").await;
     restore_revocation(&f, &copy, "n", "artifact", "run1").await;
-    assert!(holds_marker(&copy).await);
+    assert!(holds_marker(&copy));
 
     scrub(&copy).await.unwrap();
     assert_eq!(
@@ -403,7 +434,7 @@ async fn a_revoked_service_run_loses_its_records_and_every_round() {
     );
     assert_eq!(texts(&copy, INDEXED).await, [other]);
     assert_eq!(texts(&copy, COUNTERS).await, ["[2,1,0]"]);
-    assert!(!holds_marker(&copy).await);
+    assert!(!holds_marker(&copy));
 }
 
 #[tokio::test]
@@ -437,11 +468,22 @@ async fn a_request_with_the_old_epoch_is_refused() {
     let copy = backup(&f, "copy.sqlite3").await;
     scrub(&copy).await.unwrap();
     let store = Store::open(&copy).await.unwrap();
-    let refused = ingest_as(&store, "n", &input(&f.bank, "run2", "i2", "b", "two")).await;
-    assert!(
-        matches!(&refused, Err(MemoryError::Refused(r)) if r.code == "epoch_mismatch"),
-        "{refused:?}"
-    );
+    // Both a brand-new ingest and an exact replay of the already-committed
+    // `i1` carrying the pre-scrub epoch must fail with `epoch_mismatch`.
+    for (run_id, ingest_id, signal, summary) in
+        [("run2", "i2", "b", "two"), ("run1", "i1", "a", "one")]
+    {
+        let refused = ingest_as(
+            &store,
+            "n",
+            &input(&f.bank, run_id, ingest_id, signal, summary),
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(MemoryError::Refused(r)) if r.code == "epoch_mismatch"),
+            "{ingest_id}: {refused:?}"
+        );
+    }
     store.close().await;
 }
 
@@ -469,7 +511,7 @@ async fn an_archived_bank_is_erased_and_rotated_too() {
     assert!(texts(&copy, POSTINGS).await.is_empty());
     assert_eq!(texts(&copy, COUNTERS).await, ["[1,0,0]"]);
     assert_ne!(texts(&copy, EPOCHS).await, epochs);
-    assert!(!holds_marker(&copy).await);
+    assert!(!holds_marker(&copy));
 }
 
 #[tokio::test]
@@ -575,7 +617,24 @@ async fn projection_rows_of_a_revoked_source_become_revoked() {
     let immutable = texts(&copy, IMMUTABLE).await;
 
     let report = scrub(&copy).await.unwrap();
-    assert_eq!(report.projection_rows_revoked, 2);
+    // Live cleanup already marks `c-1` revoked while redacting it; `revoke_projections`
+    // catches the remaining report row `r-1`.
+    assert_eq!(report.projection_rows_revoked, 1);
+    assert_eq!(
+        texts(&copy, PROJECTIONS).await,
+        ["c-1 revoked", "c-2 pending", "r-1 revoked", "r-2 active"]
+    );
+    assert_eq!(texts(&copy, IMMUTABLE).await, immutable);
+
+    // A stale pre-live-maintenance candidate row left `pending` beside an already-redacted
+    // candidate is also caught and revoked by `revoke_projections`.
+    execute(
+        &copy,
+        "UPDATE view_candidate_index SET state='pending' WHERE candidate_id='c-1'",
+    )
+    .await;
+    let report = scrub(&copy).await.unwrap();
+    assert_eq!(report.projection_rows_revoked, 1);
     assert_eq!(
         texts(&copy, PROJECTIONS).await,
         ["c-1 revoked", "c-2 pending", "r-1 revoked", "r-2 active"]
@@ -671,7 +730,11 @@ async fn a_run_stopped_anywhere_is_finished_by_the_next() {
         ),
         (
             "BEFORE UPDATE ON view_candidate_index".to_owned(),
-            at(0, "complete", rounds, "pending", false),
+            at(0, "running", 500, "pending", false),
+        ),
+        (
+            "BEFORE UPDATE ON view_report_index".to_owned(),
+            at(0, "complete", rounds, "revoked", false),
         ),
         (
             "BEFORE UPDATE ON memory_banks WHEN NEW.record_count<>OLD.record_count".to_owned(),
@@ -741,12 +804,20 @@ async fn a_failed_job_fails_the_scrub_and_a_later_run_goes_on() {
             "{error:?}"
         );
         assert_eq!(texts(&copy, JOBS).await, ["failed"]);
-        assert!(!holds_marker(&copy).await);
+        assert_eq!(
+            texts(
+                &copy,
+                "SELECT state FROM memory_records WHERE narrative_summary IS NULL"
+            )
+            .await,
+            ["revoked"]
+        );
         assert_eq!(texts(&copy, EPOCHS).await, epochs);
     }
     execute(&copy, "DELETE FROM objects WHERE id='derived'").await;
     scrub(&copy).await.unwrap();
     assert_eq!(texts(&copy, JOBS).await, ["complete"]);
+    assert!(!holds_marker(&copy));
 }
 
 #[tokio::test]
@@ -756,6 +827,7 @@ async fn content_back_under_a_finished_job_is_an_error() {
     let copy = backup(&f, "copy.sqlite3").await;
     restore_revocation(&f, &copy, "n", "memory_record", &id).await;
     scrub(&copy).await.unwrap();
+    let epochs = texts(&copy, EPOCHS).await;
     execute(
         &copy,
         "UPDATE memory_records SET state='active', ended_seq=NULL, narrative_summary='back'",
@@ -765,5 +837,248 @@ async fn content_back_under_a_finished_job_is_an_error() {
     assert!(
         matches!(&error, Error::Conflict(m) if m.contains("under a tombstone") && m.contains(&id)),
         "{error:?}"
+    );
+    assert_eq!(
+        texts(&copy, EPOCHS).await,
+        epochs,
+        "verify failure must not rotate bank_epoch_id"
+    );
+
+    // Also verify `PATCHED_RUNS` rejects a patch restored onto a revoked run under a finished job
+    // even on a round with `record_id IS NULL` (not caught by `LEFT_BEHIND[2]`).
+    let copy2 = backup(&f, "copy2.sqlite3").await;
+    restore_revocation(&f, &copy2, "n", "artifact", "run1").await;
+    scrub(&copy2).await.unwrap();
+    let epochs2 = texts(&copy2, EPOCHS).await;
+    execute(
+        &copy2,
+        "UPDATE code_rounds SET patch_blob=X'40', record_id=NULL",
+    )
+    .await;
+    let error2 = scrub(&copy2).await.unwrap_err();
+    assert!(
+        matches!(&error2, Error::Conflict(m) if m.contains("cleared run with a patch") && m.contains("run1")),
+        "{error2:?}"
+    );
+    assert_eq!(
+        texts(&copy2, EPOCHS).await,
+        epochs2,
+        "PATCHED_RUNS verify failure must not rotate bank_epoch_id"
+    );
+}
+
+#[tokio::test]
+async fn scrub_backfills_unprojected_rows_repairs_session_count_and_revokes_descriptive_reports() {
+    let f = fixture().await;
+    // Write a session-scoped active record and leave projections un-backfilled before backup.
+    let mut sess_req = input(&f.bank, "run2", "i-sess", "sess-sig", "session text");
+    sess_req.scope_id = "sess:s1".into();
+    ingest_as(&f.store, "n", &sess_req).await.unwrap();
+
+    // Candidate + v2 report NOT backfilled yet, plus a direct-id diagnostic/descriptive report
+    // already in `view_report_index` depending on `run1`.
+    candidate_with_report(&f, "c-1", "run1", "r-1").await;
+    let mut session = f.store.session().await.unwrap();
+    put(
+        &mut session,
+        "n",
+        "artifact",
+        "r-desc",
+        &json!({
+            "schema_version": "rsia.monitoring.environment.v2",
+            "id": "r-desc",
+            "record_kind": "tool_only_diagnostic",
+            "payload": {}
+        }),
+    )
+    .await;
+    edge(&mut session, "n", "r-desc", ("artifact", "run1")).await;
+    session.commit().await.unwrap();
+    execute(
+        &f.path,
+        "INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,report_kind,verdict,applicable_config_json,state,created_at_ms)
+         VALUES('n',11,'r-desc','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','tool_only_diagnostic','descriptive','pass','null','active',1000)",
+    )
+    .await;
+
+    let copy = backup(&f, "copy.sqlite3").await;
+    // Corrupt session_active_count to 0 so recount must repair it back to 1.
+    execute(&copy, "UPDATE memory_banks SET session_active_count=0").await;
+    restore_revocation(&f, &copy, "n", "artifact", "run1").await;
+
+    let report = scrub(&copy).await.unwrap();
+    // Backfill ran inside `restore_scrub` and added `c-1` + `r-1` (already seeing the replayed
+    // tombstone), while `revoke_projections` catches the pre-existing active descriptive report `r-desc`.
+    assert_eq!(report.projection_rows_added, 2);
+    assert_eq!(report.projection_rows_revoked, 1);
+    assert_eq!(
+        texts(&copy, PROJECTIONS).await,
+        ["c-1 revoked", "r-1 revoked", "r-desc revoked"]
+    );
+    assert_eq!(texts(&copy, COUNTERS).await, ["[1,1,1]"]);
+}
+
+#[tokio::test]
+async fn physical_scrub_erases_all_four_texts_from_raw_db_wal_and_shm_and_requires_all_three_steps()
+{
+    let f = fixture().await;
+    // Populate all four distinct revoked text pieces:
+    // 1) narrative_summary (carried into child inherited_details_block via superseding),
+    // 2) own_details, 3) child narrative_summary, 4) code_rounds.patch_blob.
+    let mut r1 = input(&f.bank, "run1", "i1", "sig-phys", MARKER_INHERITED);
+    r1.candidates[0].own_details = Some(format!("details {MARKER_DETAILS} {}", "x".repeat(512)));
+    let first = ingest_as(&f.store, "n", &r1).await.unwrap().records[0]
+        .record_id
+        .clone();
+
+    let mut r2 = input(&f.bank, "run1", "i2", "sig-phys", MARKER_SUMMARY);
+    r2.candidates[0].own_details = Some(format!("more {MARKER_DETAILS} {}", "y".repeat(512)));
+    r2.code_round = Some(CodeRoundInput {
+        step_key: "s-phys".into(),
+        pre_tree_sha: "1".repeat(40),
+        post_tree_sha: "2".repeat(40),
+        worktree_side: "none".into(),
+        worktree_state_sha256: None,
+        patch: format!("+{MARKER_PATCH}\n+{}", "z".repeat(512)),
+        original_patch_sha256: "c".repeat(64),
+        redacted_patch_sha256: None,
+        exact_replayable: true,
+        gap_reasons: Vec::new(),
+    });
+    ingest_as(&f.store, "n", &r2).await.unwrap();
+
+    // Keep an unrevoked record on run2 to verify live data survives compaction intact.
+    traced(&f, &f.bank, "run2", "i3", "sig-keep", "kept live", "s-keep").await;
+
+    let markers = [
+        MARKER_SUMMARY,
+        MARKER_DETAILS,
+        MARKER_INHERITED,
+        MARKER_PATCH,
+    ];
+    let copy = backup(&f, "phys.sqlite3").await;
+    // Also create a pre-backup freelist residue of MARKER_INHERITED in the backup file
+    // (simulating pages freed during normal serving while secure_delete was OFF) so that
+    // removing VACUUM leaves raw bytes in copy.sqlite3 even with secure_delete + checkpoint.
+    execute(
+        &copy,
+        &format!(
+            "PRAGMA secure_delete=OFF; CREATE TABLE _tmp_freelist(t TEXT); \
+             INSERT INTO _tmp_freelist VALUES('{MARKER_INHERITED} {}'); \
+             DROP TABLE _tmp_freelist; PRAGMA wal_checkpoint(TRUNCATE);",
+            "q".repeat(4096)
+        ),
+    )
+    .await;
+    restore_revocation(&f, &copy, "n", "memory_record", &first).await;
+    assert_eq!(raw_files_hold_markers(&copy, &markers).len(), 4);
+
+    // 1. Mid-scrub check BEFORE VACUUM runs: fail on rotate_epochs so secure_delete
+    //    alone must have already zeroed the cleared cells in the active DB file.
+    let copy_mid = f.dir.path().join("phys-mid.sqlite3");
+    std::fs::copy(&copy, &copy_mid).unwrap();
+    // Clean only the pre-backup freelist in copy_mid so only cells cleared by scrub are tested.
+    execute(&copy_mid, "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").await;
+    execute(
+        &copy_mid,
+        "CREATE TRIGGER stop_before_vacuum BEFORE UPDATE OF bank_epoch_id ON memory_banks \
+         BEGIN SELECT RAISE(ABORT, 'stop before vacuum'); END;",
+    )
+    .await;
+    let mid_err = scrub(&copy_mid).await;
+    assert!(mid_err.is_err(), "trigger must stop before VACUUM");
+    // Checkpoint WAL without VACUUM to flush the updated B-tree pages into copy_mid.
+    execute(&copy_mid, "PRAGMA wal_checkpoint(TRUNCATE);").await;
+    let mid_hits = raw_files_hold_markers(&copy_mid, &markers);
+    assert!(
+        mid_hits.is_empty(),
+        "secure_delete=ON must zero freed cells even before VACUUM, found: {mid_hits:?}"
+    );
+
+    // 2. Full scrub on the restored copy (with pre-existing freelist + live WAL):
+    //    VACUUM + wal_checkpoint(TRUNCATE) must clear all four markers from all three files
+    //    AND truncate `-wal` to 0 bytes before the connection closes.
+    let store = Store::open(&copy).await.unwrap();
+    restore_scrub(&store).await.unwrap();
+    let wal_path = PathBuf::from(format!("{}-wal", copy.display()));
+    let wal_len_while_open = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_len_while_open, 0,
+        "PRAGMA wal_checkpoint(TRUNCATE) must truncate -wal to 0 bytes before Store::close"
+    );
+    let hits_while_open = raw_files_hold_markers(&copy, &markers);
+    assert!(
+        hits_while_open.is_empty(),
+        "expected zero raw marker hits across db/wal/shm while open, found: {hits_while_open:?}"
+    );
+    store.close().await;
+    let hits = raw_files_hold_markers(&copy, &markers);
+    assert!(
+        hits.is_empty(),
+        "expected zero raw marker hits across db/wal/shm after close, found: {hits:?}"
+    );
+    if let Ok(meta) = std::fs::metadata(&wal_path) {
+        assert_eq!(
+            meta.len(),
+            0,
+            "WAL must stay truncated to 0 bytes after scrub"
+        );
+    }
+    assert_eq!(
+        texts(
+            &copy,
+            "SELECT narrative_summary FROM memory_records WHERE state='active'"
+        )
+        .await,
+        ["kept live"]
+    );
+}
+
+#[tokio::test]
+async fn verify_restored_scrubbed_catches_miscounted_banks_and_missing_active_postings() {
+    let f = fixture().await;
+    let kept = traced(&f, &f.bank, "run1", "i1", "a", "kept active token", "s1").await;
+    let copy = backup(&f, "verify-checks.sqlite3").await;
+    scrub(&copy).await.unwrap();
+
+    // Baseline clean copy passes both read-only and open-store verification.
+    verify_restored_scrubbed_readonly(&copy).await.unwrap();
+    let store = Store::open(&copy).await.unwrap();
+    verify_restored_scrubbed(&store).await.unwrap();
+    store.close().await;
+
+    // 1. Tampered bank counters must be caught by both checks.
+    execute(&copy, "UPDATE memory_banks SET active_count=0").await;
+    let err_ro = verify_restored_scrubbed_readonly(&copy).await.unwrap_err();
+    assert!(
+        err_ro.to_string().contains("counters of bank"),
+        "unexpected readonly error: {err_ro}"
+    );
+    let store = Store::open(&copy).await.unwrap();
+    let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+    store.close().await;
+    assert!(
+        err_open.to_string().contains("counters of bank"),
+        "unexpected open error: {err_open}"
+    );
+    execute(&copy, "UPDATE memory_banks SET active_count=1").await;
+
+    // 2. Missing postings for an active indexable record must be caught by both checks.
+    execute(
+        &copy,
+        &format!("DELETE FROM memory_token_postings WHERE record_id='{kept}'"),
+    )
+    .await;
+    let err_ro = verify_restored_scrubbed_readonly(&copy).await.unwrap_err();
+    assert!(
+        err_ro.to_string().contains("missing postings"),
+        "unexpected readonly error: {err_ro}"
+    );
+    let store = Store::open(&copy).await.unwrap();
+    let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+    store.close().await;
+    assert!(
+        err_open.to_string().contains("missing postings"),
+        "unexpected open error: {err_open}"
     );
 }
