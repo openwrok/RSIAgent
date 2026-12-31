@@ -174,6 +174,17 @@ class CheckNonGoalsTest(unittest.TestCase):
         self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
         p.write_text(orig, encoding="utf-8")
 
+        svc = self.repo / "crates/evo-engine/src/service.rs"
+        svc_orig = svc.read_text(encoding="utf-8")
+        for snippet in (
+            '\nasync fn second_pool() { let _ = SqlitePool::connect("sqlite://extra.db").await; }\n',
+            '\nasync fn second_pool_opts(o: SqliteConnectOptions) { let _ = SqlitePool::connect_with(o).await; }\n',
+        ):
+            with self.subTest(snippet=snippet.strip()):
+                svc.write_text(svc_orig + snippet, encoding="utf-8")
+                self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
+        svc.write_text(svc_orig, encoding="utf-8")
+
         mig = self.repo / "crates/evo-storage/migrations/0011_relax.sql"
         mig.write_text("ALTER TABLE root_budgets ADD COLUMN extra INTEGER;\n", encoding="utf-8")
         self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
@@ -207,11 +218,31 @@ class CheckNonGoalsTest(unittest.TestCase):
     def test_n07_rejects_nonempty_verified_benefit_or_relaxed_attached_status(self) -> None:
         p = self.repo / "crates/evo-engine/src/service.rs"
         orig = p.read_text(encoding="utf-8")
-        p.write_text(
-            orig.replace("verified_benefit: Vec::new(),", 'verified_benefit: vec!["s1".into()],', 1),
-            encoding="utf-8",
-        )
-        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-07")["status"], "fail")
+        for label, mutated in (
+            (
+                "nonempty_init",
+                orig.replace("verified_benefit: Vec::new(),", 'verified_benefit: vec!["s1".into()],', 1),
+            ),
+            (
+                "method_push",
+                orig + '\nfn mut_vb(r: &mut Receipt) { r.verified_benefit.push("s1".into()); }\n',
+            ),
+            (
+                "direct_assign",
+                orig + '\nfn assign_vb(r: &mut Receipt) { r.verified_benefit = vec!["s1".into()]; }\n',
+            ),
+            (
+                "field_shorthand_only",
+                orig + '\nfn shorthand_vb(verified_benefit: Vec<String>) -> R { R { verified_benefit } }\n',
+            ),
+            (
+                "field_shorthand_mixed",
+                orig + '\nfn shorthand_vb2(verified_benefit: Vec<String>) -> R { R { a: 1, verified_benefit, b: 2 } }\n',
+            ),
+        ):
+            with self.subTest(case=label):
+                p.write_text(mutated, encoding="utf-8")
+                self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-07")["status"], "fail")
         p.write_text(orig, encoding="utf-8")
 
         m = self.repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"
@@ -293,12 +324,25 @@ class CheckNonGoalsTest(unittest.TestCase):
             '\nasync fn bad3(t: &mut Session, ctx: &Context) { let _ = t.search(ctx, "q").await; }\n',
             '\nasync fn bad4(t: &mut Session, ctx: &Context) { let _ = Session::search(t, ctx, "q").await; }\n',
             '\nasync fn bad5(t: &mut Session) { let _ = t.search(ctx(")"), "q").await; }\n',
+            '\nasync fn bad6() { let _ = sqlx::query("INSERT INTO skill_fts(namespace,candidate_id,tokens) VALUES(?,?,?)"); }\n',
+            '\nasync fn bad7() { let _ = sqlx::query("DELETE FROM skill_fts WHERE namespace=?"); }\n',
+            '\nasync fn bad8() { let _ = sqlx::query("UPDATE skill_fts SET tokens=?"); }\n',
+            '\nasync fn bad9() { let _ = sqlx::query("SELECT candidate_id FROM skill_fts WHERE skill_fts MATCH ?"); }\n',
         ]
         for snippet in snippets:
             with self.subTest(snippet=snippet.strip()):
                 p.write_text(orig + snippet, encoding="utf-8")
                 self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-13")["status"], "fail")
         p.write_text(orig, encoding="utf-8")
+
+        st = self.repo / "crates/evo-storage/src/lib.rs"
+        st_orig = st.read_text(encoding="utf-8")
+        st.write_text(
+            st_orig + '\nasync fn sneaky_fts() { let _ = sqlx::query("INSERT INTO skill_fts VALUES(1,2,3)"); }\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-13")["status"], "fail")
+        st.write_text(st_orig, encoding="utf-8")
 
     def test_n14_checks_e15_e14_claims_and_funnel_d_arm(self) -> None:
         # 1. E15 completed status fails

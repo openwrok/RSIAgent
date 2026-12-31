@@ -207,6 +207,14 @@ def _load_production_rust_sources(repo: Path) -> dict[str, str]:
                         mod_name = m.group(1)
                         test_only_modules.add((rs.parent / f"{mod_name}.rs").resolve())
                         test_only_modules.add((rs.parent / mod_name / "mod.rs").resolve())
+                    for m in re.finditer(
+                        r"(?:#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*#\[\s*path\s*=\s*\"([^\"]+)\"\s*\]"
+                        r"|#\[\s*path\s*=\s*\"([^\"]+)\"\s*\]\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\])"
+                        r"\s*(?:pub\s+)?mod\s+[A-Za-z0-9_]+\s*;",
+                        clean,
+                    ):
+                        rel_target = m.group(1) or m.group(2)
+                        test_only_modules.add((rs.parent / rel_target).resolve())
     return {
         rs.relative_to(repo).as_posix(): _strip_cfg_test_items(raw, include_test_seams=True)
         for rs, raw in raw_by_path
@@ -299,13 +307,21 @@ def _check_n03(repo: Path) -> tuple[str, str]:
 
 def _check_n04(repo: Path, prod: dict[str, str]) -> tuple[str, str]:
     hits: list[tuple[str, bool]] = []
+    direct_pools: list[str] = []
     for rel, src in prod.items():
         for m in re.finditer(r"SqlitePoolOptions::new\s*\(\s*\)", src):
             tail = src[m.end() : m.end() + 120]
             has_max_one = bool(re.match(r"\s*\.max_connections\s*\(\s*1\s*\)", tail))
             hits.append((rel, has_max_one))
+        for m in re.finditer(
+            r"\bSqlite(?:Pool|Connection)::connect(?:_with|_lazy|_lazy_with)?\s*\(",
+            src,
+        ):
+            direct_pools.append(f"{rel}: {m.group(0).strip()}")
     if hits != [("crates/evo-storage/src/lib.rs", True)]:
         return "fail", f"production SqlitePoolOptions::new() invariant failed: {hits!r}"
+    if direct_pools:
+        return "fail", f"production direct SQLite pool/connection open bypasses single-connection pool: {direct_pools!r}"
 
     mig_dir = repo / "crates/evo-storage/migrations"
     if not mig_dir.is_dir():
@@ -371,6 +387,17 @@ def _check_n07(repo: Path, prod: dict[str, str]) -> tuple[str, str]:
                 continue
             if rhs not in ("Vec::new()", "vec![]"):
                 bad_vb.append(f"{rel}: verified_benefit: {rhs}")
+        for m in re.finditer(
+            r"\.\s*verified_benefit\s*\.\s*(?:push|extend|insert|splice|append|resize|resize_with)\s*\(",
+            src,
+        ):
+            bad_vb.append(f"{rel}: {m.group(0).strip()}")
+        for m in re.finditer(r"\.\s*verified_benefit\s*=(?!=)\s*([^;\n]+)", src):
+            rhs = m.group(1).strip()
+            if rhs not in ("Vec::new()", "vec![]"):
+                bad_vb.append(f"{rel}: .verified_benefit = {rhs}")
+        for m in re.finditer(r"(?:^|[{,])\s*verified_benefit\s*(?=[,}])", src):
+            bad_vb.append(f"{rel}: struct field shorthand verified_benefit")
         for m in re.finditer(r"\battached_status\s*:\s*([^,}\n]+)", src):
             rhs = m.group(1).strip()
             if rhs in ("String", "&'static str", "AttachedStatus") or rhs.startswith(("Option<", "&")):
@@ -380,6 +407,15 @@ def _check_n07(repo: Path, prod: dict[str, str]) -> tuple[str, str]:
                 rhs,
             ):
                 bad_attached.append(f"{rel}: attached_status: {rhs}")
+        for m in re.finditer(r"\.\s*attached_status\s*=(?!=)\s*([^;\n]+)", src):
+            rhs = m.group(1).strip()
+            if not re.fullmatch(
+                r'(?:"not_claimed"(?:\.(?:into|to_string|to_owned)\(\))?|AttachedStatus::NotClaimed)',
+                rhs,
+            ):
+                bad_attached.append(f"{rel}: .attached_status = {rhs}")
+        for m in re.finditer(r"(?:^|[{,])\s*attached_status\s*(?=[,}])", src):
+            bad_attached.append(f"{rel}: struct field shorthand attached_status")
     if bad_vb:
         return "fail", f"non-empty verified_benefit in production code: {bad_vb}"
     if bad_attached:
@@ -541,6 +577,26 @@ def _extract_paren_block(src: str, open_idx: int) -> tuple[str, int]:
     return src[open_idx + 1 :], len(src)
 
 
+_SKILL_FTS_DIRECT_SQL_RE = re.compile(
+    r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM|FROM)\s+[\"`\[]?skill_fts[\"`\]]?\b"
+    r"|\bskill_fts\s+MATCH\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_uncalled_skill_fts_methods(src: str) -> str:
+    """Remove only the two uncalled Session::replace_search_index / Session::search definitions."""
+    out = src
+    for fn_name in ("replace_search_index", "search"):
+        pattern = re.compile(rf"pub\s+async\s+fn\s+{fn_name}\s*\([^{{]*\{{")
+        m = pattern.search(out)
+        if m:
+            body = _extract_brace_block(out, m.end() - 1)
+            end_idx = m.end() + len(body) + 1
+            out = out[: m.start()] + out[end_idx:]
+    return out
+
+
 def _check_n13(prod: dict[str, str]) -> tuple[str, str]:
     hits: list[str] = []
     for rel, src in prod.items():
@@ -553,9 +609,12 @@ def _check_n13(prod: dict[str, str]) -> tuple[str, str]:
             tail = src[after_paren : after_paren + 32].lstrip()
             if "," in args_text or tail.startswith(".await"):
                 hits.append(f"{rel}: .search() call")
+        sql_src = _strip_uncalled_skill_fts_methods(src) if rel == "crates/evo-storage/src/lib.rs" else src
+        for m in _SKILL_FTS_DIRECT_SQL_RE.finditer(sql_src):
+            hits.append(f"{rel}: direct skill_fts SQL ({m.group(0).strip()})")
     if hits:
         return "fail", f"production skill_fts usage detected: {hits}"
-    return "pass", "zero production calls to replace_search_index or search"
+    return "pass", "zero production calls or direct SQL against skill_fts"
 
 
 def _check_n14(

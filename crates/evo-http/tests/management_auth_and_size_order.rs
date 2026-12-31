@@ -647,3 +647,76 @@ async fn management_role_check_precedes_body_parsing_across_dispatch_operations(
     );
     store.close().await;
 }
+
+#[tokio::test]
+async fn non_admin_job_owner_can_read_status_and_cancel_own_job() {
+    let (_dir, _db_path, store, state) = build_fixture().await;
+    let app = router(state);
+
+    // Submit a real async management job as a non-Admin owner (Role::Evaluator).
+    let submit_payload = json!({
+        "schema_version": "rsia.management.evaluation_status.v1",
+        "request_key": "rk-eval-owner-01",
+        "ticket_id": "ticket-eval-owner-01"
+    })
+    .to_string();
+    let (submit_status, submit_body) = send_oneshot(
+        &app,
+        "POST",
+        "/v1/manage/evaluation.status",
+        Some(EVALUATOR_TOKEN),
+        &submit_payload,
+    )
+    .await;
+    assert_eq!(
+        submit_status,
+        StatusCode::OK,
+        "evaluator submit evaluation.status: {submit_body}"
+    );
+    let job_id = submit_body["id"]
+        .as_str()
+        .expect("submitted job must have an id")
+        .to_owned();
+
+    let status_uri = format!("/v1/manage/jobs/{job_id}");
+    let cancel_uri = format!("/v1/manage/jobs/{job_id}/cancel");
+
+    // Non-Admin job owner (Evaluator) can read job.status -> 200 OK.
+    let (status, body) = send_oneshot(&app, "GET", &status_uri, Some(EVALUATOR_TOKEN), "").await;
+    assert_eq!(status, StatusCode::OK, "evaluator owner job.status: {body}");
+    assert_eq!(body["id"], json!(job_id));
+
+    // Other roles (Admin non-owner -> 404; Agent/Host/Observer -> 403) cannot read Evaluator's job.
+    let (admin_status, _) = send_oneshot(&app, "GET", &status_uri, Some(ADMIN_TOKEN), "").await;
+    assert_eq!(admin_status, StatusCode::NOT_FOUND);
+    for (label, tok) in [
+        ("agent", AGENT_TOKEN),
+        ("host", HOST_TOKEN),
+        ("observer", OBSERVER_TOKEN),
+    ] {
+        let (s, _) = send_oneshot(&app, "GET", &status_uri, Some(tok), "").await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "{label} must not read evaluator job"
+        );
+    }
+
+    // Non-Admin job owner (Evaluator) can call job.cancel -> 200 OK.
+    let (cancel_status, cancel_body) =
+        send_oneshot(&app, "POST", &cancel_uri, Some(EVALUATOR_TOKEN), "{}").await;
+    assert_eq!(
+        cancel_status,
+        StatusCode::OK,
+        "evaluator owner job.cancel: {cancel_body}"
+    );
+    assert_eq!(cancel_body["id"], json!(job_id));
+
+    // Subsequent job.status by the same non-Admin owner remains readable -> 200 OK.
+    let (after_status, after_body) =
+        send_oneshot(&app, "GET", &status_uri, Some(EVALUATOR_TOKEN), "").await;
+    assert_eq!(after_status, StatusCode::OK, "after cancel: {after_body}");
+    assert_eq!(after_body["id"], json!(job_id));
+
+    store.close().await;
+}
