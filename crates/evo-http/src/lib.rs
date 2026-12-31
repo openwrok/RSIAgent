@@ -352,7 +352,7 @@ impl PrepareConfigTable {
     }
 
     /// Builds a validated table from pre-constructed `(host_class, ingress)`
-    /// prepare configurations. Every entry must satisfy D-59/MT-20 invariants
+    /// prepare configurations. Every entry must satisfy plan2:D-59/MT-20 invariants
     /// (`ToolOnly`, `{fs_read}`, `model_id = "disabled"`, no `uncertified-` prefix).
     pub fn from_map(
         entries: BTreeMap<(String, String), CompleteHostPrepareConfig>,
