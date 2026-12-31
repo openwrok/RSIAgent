@@ -1954,3 +1954,805 @@ async fn duplicate_inflight_jsonrpc_id_returns_error_immediately_without_second_
     handle.await.unwrap().expect("clean shutdown");
     srv.abort();
 }
+
+#[tokio::test]
+async fn forward_enforces_1_mib_tool_response_body_cap() {
+    const MAX_TOOL_RESPONSE_BYTES: usize = 1024 * 1024;
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let exp_h = expected.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                async move {
+                    Json(json!({
+                        "version": exp.version,
+                        "git_sha": exp.git_sha,
+                        "schema_digests": exp.schema_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "capability_level": "tool_only",
+                        "host_claims": "none (reference_host_structural_only)",
+                        "bank_epoch_id": null,
+                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                        "caller": {
+                            "actor": "claude-code",
+                            "role": "agent",
+                            "host_class": "claude-code",
+                            "ingress": "mcp_bridge"
+                        },
+                        "credential_isolation": "attribution_only",
+                        "self_approval_prevented": false,
+                        "credential_reachability": {"status": "unmeasured"},
+                        "eval_arm_sha256": null,
+                        "memory_banks": null,
+                        "delivery_mismatch": null
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(|body: Bytes| async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                let mut payload =
+                    serde_json::to_vec(&json!({"run": {"id": "run-cap"}, "skills": []})).unwrap();
+                if parsed["request_key"] == "resp-exact-cap" {
+                    payload.resize(MAX_TOOL_RESPONSE_BYTES, b' ');
+                } else {
+                    payload.resize(MAX_TOOL_RESPONSE_BYTES + 1, b' ');
+                }
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    payload,
+                )
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec![],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let (mut client, handle) = spawn_bridge_duplex(BridgeServer::new(startup).unwrap());
+    client.initialize().await;
+
+    // 1. Exact 1 MiB response succeeds.
+    let ok_resp = client
+        .call_tool(
+            "evo_prepare",
+            json!({
+                "request_key": "resp-exact-cap",
+                "goal": "exact 1 MiB",
+                "capabilities": ["fs_read"]
+            }),
+        )
+        .await;
+    assert_eq!(ok_resp["result"]["isError"], json!(false));
+    assert_eq!(
+        ok_resp["result"]["structuredContent"]["run"]["id"],
+        "run-cap"
+    );
+
+    // 2. 1 MiB + 1 byte response is rejected with structured internal_error.
+    let over_resp = client
+        .call_tool(
+            "evo_prepare",
+            json!({
+                "request_key": "resp-over-cap",
+                "goal": "over 1 MiB",
+                "capabilities": ["fs_read"]
+            }),
+        )
+        .await;
+    assert_eq!(over_resp["result"]["isError"], json!(true));
+    assert_eq!(
+        over_resp["result"]["structuredContent"],
+        json!({"error": {"code": "internal_error"}})
+    );
+
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn forward_strips_top_level_notices_only_on_evo_prepare() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let exp_h = expected.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                async move {
+                    Json(json!({
+                        "version": exp.version,
+                        "git_sha": exp.git_sha,
+                        "schema_digests": exp.schema_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "capability_level": "tool_only",
+                        "host_claims": "none (reference_host_structural_only)",
+                        "bank_epoch_id": null,
+                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                        "caller": {
+                            "actor": "claude-code",
+                            "role": "agent",
+                            "host_class": "claude-code",
+                            "ingress": "mcp_bridge"
+                        },
+                        "credential_isolation": "attribution_only",
+                        "self_approval_prevented": false,
+                        "credential_reachability": {"status": "unmeasured"},
+                        "eval_arm_sha256": null,
+                        "memory_banks": null,
+                        "delivery_mismatch": null
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(|| async {
+                Json(json!({
+                    "run": {"id": "run-n", "notices": ["keep-nested"]},
+                    "skills": [],
+                    "notices": [{"code": "strip-top-level"}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/tools/feedback",
+            post(|| async {
+                Json(json!({
+                    "id": "fb-n",
+                    "notices": [{"code": "keep-feedback-notices"}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/tools/propose",
+            post(|| async {
+                Json(json!({
+                    "id": "cand-n",
+                    "notices": [{"code": "keep-propose-notices"}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/tools/inspect",
+            post(|| async {
+                Json(json!({
+                    "id": "run-n",
+                    "notices": [{"code": "keep-inspect-notices"}]
+                }))
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec![],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let (mut client, handle) = spawn_bridge_duplex(BridgeServer::new(startup).unwrap());
+    client.initialize().await;
+
+    // evo_prepare strips top-level `notices` while preserving nested fields.
+    let prep = client
+        .call_tool(
+            "evo_prepare",
+            json!({"request_key": "n-prep", "goal": "strip top", "capabilities": []}),
+        )
+        .await;
+    assert_eq!(prep["result"]["isError"], json!(false));
+    assert!(
+        prep["result"]["structuredContent"].get("notices").is_none(),
+        "evo_prepare must strip top-level notices"
+    );
+    assert_eq!(
+        prep["result"]["structuredContent"]["run"]["notices"],
+        json!(["keep-nested"])
+    );
+
+    // Other three tools must NOT have `notices` stripped.
+    for (tool, args, expected_code) in [
+        (
+            "evo_feedback",
+            json!({"request_key": "n-fb", "run_id": "run-n", "outcome": "success", "details": "ok", "failure_class": "unknown"}),
+            "keep-feedback-notices",
+        ),
+        (
+            "evo_propose",
+            json!({"request_key": "n-prop", "run_id": "run-n", "kind": "skill", "parent_snapshot": "snap", "hypothesis": "h", "applicability": "a", "counterexample": "c", "content": "x"}),
+            "keep-propose-notices",
+        ),
+        (
+            "evo_inspect",
+            json!({"kind": "run", "id": "run-n"}),
+            "keep-inspect-notices",
+        ),
+    ] {
+        let resp = client.call_tool(tool, args).await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{tool}");
+        assert_eq!(
+            resp["result"]["structuredContent"]["notices"][0]["code"],
+            json!(expected_code),
+            "{tool} must preserve top-level notices"
+        );
+    }
+
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn epoch_refresh_rejects_non_active_bank_state_non_200_status_and_oversized_health() {
+    // 1. Bank with matching bank_id & new epoch but state != "active" must be rejected on refresh.
+    assert_epoch_refresh_rejects_tampered_health(
+        "non_active_bank_state",
+        |body| {
+            body["memory_banks"][0]["state"] = json!("archived");
+        },
+        "bank_unavailable",
+    )
+    .await;
+
+    // 2. Non-200 HTTP status on refresh (401, 403, 400, 404) even with a valid JSON body
+    //    must block the second POST and log the exact mapped refresh error code.
+    for (refresh_status, expected_reason) in [
+        (StatusCode::UNAUTHORIZED, "auth_or_caller_rejected"),
+        (StatusCode::FORBIDDEN, "auth_or_caller_rejected"),
+        (StatusCode::BAD_REQUEST, "health_version_or_digest_mismatch"),
+        (StatusCode::NOT_FOUND, "health_version_or_digest_mismatch"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let expected = default_expected();
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let exp_h = expected.clone();
+        let hc = health_calls.clone();
+        let pc = post_count.clone();
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(move || {
+                    let exp = exp_h.clone();
+                    let hc = hc.clone();
+                    async move {
+                        let call_idx = hc.fetch_add(1, Ordering::SeqCst);
+                        let status = if call_idx == 0 {
+                            StatusCode::OK
+                        } else {
+                            refresh_status
+                        };
+                        (
+                            status,
+                            Json(json!({
+                                "version": exp.version,
+                                "git_sha": exp.git_sha,
+                                "schema_digests": exp.schema_digests,
+                                "guarantee_tier": "default_local_single_tenant",
+                                "capability_level": "tool_only",
+                                "host_claims": "none (reference_host_structural_only)",
+                                "bank_epoch_id": null,
+                                "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                                "caller": {
+                                    "actor": "claude-code",
+                                    "role": "agent",
+                                    "host_class": "claude-code",
+                                    "ingress": "mcp_bridge"
+                                },
+                                "credential_isolation": "attribution_only",
+                                "self_approval_prevented": false,
+                                "credential_reachability": {"status": "unmeasured"},
+                                "eval_arm_sha256": null,
+                                "memory_banks": [{
+                                    "bank_id": "bank-solo",
+                                    "repo_id": "repo-1",
+                                    "bank_label": "main",
+                                    "bank_epoch_id": if call_idx == 0 { "epoch-001" } else { "epoch-002" },
+                                    "state": "active"
+                                }],
+                                "delivery_mismatch": null
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/tools/prepare",
+                post(move || {
+                    let pc = pc.clone();
+                    async move {
+                        pc.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({"error": {"code": "epoch_mismatch"}})),
+                        )
+                    }
+                }),
+            );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+        let cfg = BridgeConfig {
+            tool: Some("claude-code".into()),
+            endpoint,
+            token_file: tok,
+            bank_id: None,
+            scopes: vec!["proj:custom1".into()],
+        };
+        let startup = startup_check_with_env(&cfg, &expected, |_| None)
+            .await
+            .expect("startup");
+        let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sl = stderr_lines.clone();
+        let bridge = BridgeServer::new(startup)
+            .unwrap()
+            .with_stderr_sink(Arc::new(move |line: &str| {
+                sl.lock().unwrap().push(line.to_owned());
+            }));
+        let (mut client, handle) = spawn_bridge_duplex(bridge);
+        client.initialize().await;
+
+        let resp = client
+            .call_tool(
+                "evo_prepare",
+                json!({
+                    "protocol_version": 2,
+                    "request_key": format!("refresh-status-{}", refresh_status.as_u16()),
+                    "goal": "reject non-200 refresh health",
+                    "capabilities": ["fs_read"]
+                }),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"],
+            "epoch_mismatch"
+        );
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            1,
+            "refresh HTTP {refresh_status} must NOT trigger a second POST"
+        );
+        assert_eq!(health_calls.load(Ordering::SeqCst), 2);
+        let logged = stderr_lines.lock().unwrap().join("\n");
+        assert!(
+            logged.contains(expected_reason),
+            "refresh HTTP {refresh_status} expected {expected_reason} in stderr, got {logged:?}"
+        );
+
+        client.close().await;
+        handle.await.unwrap().expect("clean shutdown");
+        srv.abort();
+    }
+
+    // 3. Oversized (> 256 KiB) 200 OK health body on refresh must block the second POST.
+    const MAX_HEALTH_BODY_BYTES: usize = 256 * 1024;
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let health_calls = Arc::new(AtomicUsize::new(0));
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let exp_h = expected.clone();
+    let hc = health_calls.clone();
+    let pc = post_count.clone();
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                let hc = hc.clone();
+                async move {
+                    let call_idx = hc.fetch_add(1, Ordering::SeqCst);
+                    let mut raw = serde_json::to_vec(&json!({
+                        "version": exp.version,
+                        "git_sha": exp.git_sha,
+                        "schema_digests": exp.schema_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "capability_level": "tool_only",
+                        "host_claims": "none (reference_host_structural_only)",
+                        "bank_epoch_id": null,
+                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                        "caller": {
+                            "actor": "claude-code",
+                            "role": "agent",
+                            "host_class": "claude-code",
+                            "ingress": "mcp_bridge"
+                        },
+                        "credential_isolation": "attribution_only",
+                        "self_approval_prevented": false,
+                        "credential_reachability": {"status": "unmeasured"},
+                        "eval_arm_sha256": null,
+                        "memory_banks": [{
+                            "bank_id": "bank-solo",
+                            "repo_id": "repo-1",
+                            "bank_label": "main",
+                            "bank_epoch_id": if call_idx == 0 { "epoch-001" } else { "epoch-002" },
+                            "state": "active"
+                        }],
+                        "delivery_mismatch": null
+                    }))
+                    .unwrap();
+                    if call_idx >= 1 {
+                        raw.resize(MAX_HEALTH_BODY_BYTES + 1, b' ');
+                    }
+                    (StatusCode::OK, [("content-type", "application/json")], raw)
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(move || {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error": {"code": "epoch_mismatch"}})),
+                    )
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec!["proj:custom1".into()],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sl = stderr_lines.clone();
+    let bridge = BridgeServer::new(startup)
+        .unwrap()
+        .with_stderr_sink(Arc::new(move |line: &str| {
+            sl.lock().unwrap().push(line.to_owned());
+        }));
+    let (mut client, handle) = spawn_bridge_duplex(bridge);
+    client.initialize().await;
+
+    let resp = client
+        .call_tool(
+            "evo_prepare",
+            json!({
+                "protocol_version": 2,
+                "request_key": "refresh-oversized-health",
+                "goal": "reject oversized refresh health",
+                "capabilities": ["fs_read"]
+            }),
+        )
+        .await;
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert_eq!(
+        resp["result"]["structuredContent"]["error"]["code"],
+        "epoch_mismatch"
+    );
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert_eq!(health_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        stderr_lines
+            .lock()
+            .unwrap()
+            .join("\n")
+            .contains("health_version_or_digest_mismatch")
+    );
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn forward_multiple_active_banks_without_bank_id_does_not_autofill_memory() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_r = captured.clone();
+    let exp_h = expected.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                async move {
+                    Json(json!({
+                        "version": exp.version,
+                        "git_sha": exp.git_sha,
+                        "schema_digests": exp.schema_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "capability_level": "tool_only",
+                        "host_claims": "none (reference_host_structural_only)",
+                        "bank_epoch_id": null,
+                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                        "caller": {
+                            "actor": "claude-code",
+                            "role": "agent",
+                            "host_class": "claude-code",
+                            "ingress": "mcp_bridge"
+                        },
+                        "credential_isolation": "attribution_only",
+                        "self_approval_prevented": false,
+                        "credential_reachability": {"status": "unmeasured"},
+                        "eval_arm_sha256": null,
+                        "memory_banks": [
+                            {
+                                "bank_id": "bank-active-a",
+                                "repo_id": "repo-1",
+                                "bank_label": "a",
+                                "bank_epoch_id": "epoch-a",
+                                "state": "active"
+                            },
+                            {
+                                "bank_id": "bank-active-b",
+                                "repo_id": "repo-1",
+                                "bank_label": "b",
+                                "bank_epoch_id": "epoch-b",
+                                "state": "active"
+                            }
+                        ],
+                        "delivery_mismatch": null
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(move |body: Bytes| {
+                let cap = cap_r.clone();
+                async move {
+                    cap.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+                    Json(json!({"run": {"id": "run-multi-bank"}, "skills": []}))
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec!["proj:multi1".into()],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let bridge = BridgeServer::new(startup)
+        .unwrap()
+        .with_stderr_sink(Arc::new(|_| {}));
+    let (mut client, handle) = spawn_bridge_duplex(bridge);
+    client.initialize().await;
+
+    let resp = client
+        .call_tool(
+            "evo_prepare",
+            json!({
+                "protocol_version": 2,
+                "request_key": "multi-bank-no-autofill",
+                "goal": "do not pick first active bank",
+                "capabilities": ["fs_read"]
+            }),
+        )
+        .await;
+    assert_eq!(resp["result"]["isError"], json!(false));
+    let sent = captured.lock().unwrap()[0].clone();
+    assert!(
+        sent.get("memory").is_none(),
+        "multiple active banks without --bank-id must NOT auto-fill memory: {sent}"
+    );
+
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn notifications_cancelled_releases_inflight_id_for_immediate_reuse() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+
+    struct DropSignal(Option<oneshot::Sender<()>>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let (drop_tx, drop_rx) = oneshot::channel::<()>();
+    let drop_slot = Arc::new(Mutex::new(Some(drop_tx)));
+    let post_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let exp_h = expected.clone();
+    let ent = entered.clone();
+    let dslot = drop_slot.clone();
+    let pc = post_count.clone();
+
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(move || {
+                let exp = exp_h.clone();
+                async move {
+                    Json(json!({
+                        "version": exp.version,
+                        "git_sha": exp.git_sha,
+                        "schema_digests": exp.schema_digests,
+                        "guarantee_tier": "default_local_single_tenant",
+                        "capability_level": "tool_only",
+                        "host_claims": "none (reference_host_structural_only)",
+                        "bank_epoch_id": null,
+                        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+                        "caller": {
+                            "actor": "claude-code",
+                            "role": "agent",
+                            "host_class": "claude-code",
+                            "ingress": "mcp_bridge"
+                        },
+                        "credential_isolation": "attribution_only",
+                        "self_approval_prevented": false,
+                        "credential_reachability": {"status": "unmeasured"},
+                        "eval_arm_sha256": null,
+                        "memory_banks": null,
+                        "delivery_mismatch": null
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/tools/prepare",
+            post(move |body: Bytes| {
+                let ent = ent.clone();
+                let dslot = dslot.clone();
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    if parsed["request_key"] == "cancel-release-id-first" {
+                        let _guard = DropSignal(dslot.lock().unwrap().take());
+                        ent.notify_one();
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    Json(json!({
+                        "run": {"id": "run-reused-id-88", "goal": parsed["goal"]},
+                        "skills": []
+                    }))
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tok = write_token_file(dir.path(), "agent.tok", AGENT_BRIDGE_TOKEN);
+    let cfg = BridgeConfig {
+        tool: Some("claude-code".into()),
+        endpoint,
+        token_file: tok,
+        bank_id: None,
+        scopes: vec![],
+    };
+    let startup = startup_check_with_env(&cfg, &expected, |_| None)
+        .await
+        .expect("startup");
+    let (mut client, handle) = spawn_bridge_duplex(BridgeServer::new(startup).unwrap());
+    client.initialize().await;
+
+    // 1. Send slow request with explicit id = 88 and wait until server holds it.
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": 88,
+            "method": "tools/call",
+            "params": {
+                "name": "evo_prepare",
+                "arguments": {
+                    "request_key": "cancel-release-id-first",
+                    "goal": "first slow call",
+                    "capabilities": ["fs_read"]
+                }
+            }
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("first call must reach server");
+
+    // 2. Cancel id = 88; wait until HTTP connection drops (rmcp emits no response for cancelled id).
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 88, "reason": "user_cancelled"}
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), drop_rx)
+        .await
+        .expect("cancel must close in-flight HTTP call")
+        .expect("drop signal");
+
+    // 3. Reuse THE SAME id = 88 immediately: must NOT fail with -32600 duplicate in-flight id.
+    client
+        .send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": 88,
+            "method": "tools/call",
+            "params": {
+                "name": "evo_prepare",
+                "arguments": {
+                    "request_key": "cancel-release-id-reused",
+                    "goal": "reused id 88 after cancel",
+                    "capabilities": ["fs_read"]
+                }
+            }
+        }))
+        .await;
+    let resp = tokio::time::timeout(Duration::from_secs(2), client.read_json())
+        .await
+        .expect("reused id after notifications/cancelled must receive a response");
+    assert_eq!(resp["id"], json!(88));
+    assert!(
+        resp.get("error").is_none(),
+        "notifications/cancelled must release in-flight id 88, got error: {resp}"
+    );
+    assert_eq!(resp["result"]["isError"], json!(false));
+    assert_eq!(
+        resp["result"]["structuredContent"]["run"]["id"],
+        "run-reused-id-88"
+    );
+    assert_eq!(post_count.load(Ordering::SeqCst), 2);
+
+    client.close().await;
+    handle.await.unwrap().expect("clean shutdown");
+    srv.abort();
+}
