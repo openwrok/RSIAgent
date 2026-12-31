@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import check_lc04_state
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "check_lc04_state.py"
@@ -184,7 +187,15 @@ def run_checker(root: Path, *extra_args: str) -> subprocess.CompletedProcess[str
 
 
 class Lc04StateGuardTests(unittest.TestCase):
-    def test_current_repository_is_legal_s3_and_warns_when_unfrozen(self) -> None:
+    def test_current_repository_is_legal_s3_and_matches_source_frozen_flag(self) -> None:
+        lib_src = (REPO_ROOT / "crates/evo-storage/src/lib.rs").read_text(encoding="utf-8")
+        frozen_match = re.search(
+            r"pub\s+const\s+PLAN2_MIGRATIONS_FROZEN\s*:\s*bool\s*=\s*(true|false)\s*;",
+            lib_src,
+        )
+        self.assertIsNotNone(frozen_match, "PLAN2_MIGRATIONS_FROZEN constant missing")
+        expected_frozen = frozen_match.group(1) == "true"
+
         res = run_checker(REPO_ROOT)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("LC04_STATE_OK", res.stdout)
@@ -192,12 +203,43 @@ class Lc04StateGuardTests(unittest.TestCase):
         self.assertIn("catalog=109/91/14/3/1/48", res.stdout)
         self.assertIn("migrations=9", res.stdout)
         self.assertIn("occurrence_time_columns=37", res.stdout)
-        # Current main has PLAN2_MIGRATIONS_FROZEN = false -> warning on stderr.
-        self.assertIn('{"warning":"draft_migrations_not_frozen"}', res.stderr)
 
         strict = run_checker(REPO_ROOT, "--require-frozen")
-        self.assertNotEqual(strict.returncode, 0)
-        self.assertIn("draft_migrations_not_frozen", strict.stderr)
+        if expected_frozen:
+            self.assertIn("plan2_migrations_frozen=true", res.stdout)
+            self.assertEqual(res.stderr, "")
+            self.assertEqual(strict.returncode, 0, strict.stdout + strict.stderr)
+            self.assertEqual(strict.stderr, "")
+        else:
+            self.assertIn("plan2_migrations_frozen=false", res.stdout)
+            self.assertIn('{"warning":"draft_migrations_not_frozen"}', res.stderr)
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("draft_migrations_not_frozen", strict.stderr)
+
+    def test_guard_constants_pin_exact_h1_h3_views_pre_0009_helpers_and_legal_states(self) -> None:
+        self.assertEqual(
+            check_lc04_state.H1_H3_VIEWS,
+            frozenset(
+                {
+                    "view.candidates.list",
+                    "view.candidates.pending",
+                    "view.candidate.diff",
+                    "view.releases.chain",
+                    "view.reports.list",
+                    "view.skills.list",
+                    "view.skills.search",
+                    "view.jobs.list",
+                    "view.budget.summary",
+                    "view.findings.list",
+                }
+            ),
+        )
+        self.assertEqual(
+            check_lc04_state.PRE_0009_VIEW_HELPERS,
+            frozenset({"candidate_diff.rs"}),
+        )
+        self.assertEqual(set(check_lc04_state.LEGAL_STATES.keys()), {"S0", "S1", "S2", "S3"})
+        self.assertEqual(len(check_lc04_state.LEGAL_STATES), 4)
 
     def test_accepts_every_legal_state_s0_through_s3(self) -> None:
         cases = [
@@ -273,12 +315,14 @@ class Lc04StateGuardTests(unittest.TestCase):
             self.assertIn("out_of_order_0009_before_phase2_bind", res.stderr)
 
     def test_rejects_h1_and_h3_views_wired_before_0009(self) -> None:
-        for label, kwargs in [
-            ("h1_is_view_wired", {"wired_views": ("view.jobs.list",)}),
-            ("h3_is_view_wired", {"wired_views": ("view.findings.list",)}),
+        cases = [
+            (f"is_view_wired:{name}", {"wired_views": (name,)})
+            for name in sorted(check_lc04_state.H1_H3_VIEWS)
+        ] + [
             ("h1_view_submodule", {"extra_view_submodules": ("jobs_budget",)}),
             ("h3_view_submodule", {"extra_view_submodules": ("findings",)}),
-        ]:
+        ]
+        for label, kwargs in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 tree = build_tree(
                     Path(tmp),
@@ -291,6 +335,61 @@ class Lc04StateGuardTests(unittest.TestCase):
                 res = run_checker(tree)
                 self.assertNotEqual(res.returncode, 0, f"{label} must be rejected")
                 self.assertIn("out_of_order_views_before_0009", res.stderr)
+
+    def test_rejects_non_literal_is_view_wired_shapes_such_as_starts_with_and_alias_list(self) -> None:
+        bad_bodies = [
+            (
+                "starts_with",
+                'pub fn is_view_wired(operation: &str) -> bool {\n    operation.starts_with("view.")\n}\n',
+            ),
+            (
+                "alias_list",
+                'const ALIAS: &[&str] = &["view.jobs.list"];\n'
+                "pub fn is_view_wired(operation: &str) -> bool {\n    ALIAS.contains(&operation)\n}\n",
+            ),
+            (
+                "match_guard",
+                'pub fn is_view_wired(operation: &str) -> bool {\n    matches!(operation, x if x.starts_with("view."))\n}\n',
+            ),
+            (
+                "const_true",
+                "pub fn is_view_wired(_operation: &str) -> bool {\n    true\n}\n",
+            ),
+        ]
+        for label, views_src in bad_bodies:
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as tmp:
+                tree = build_tree(
+                    Path(tmp),
+                    phase2_bound=True,
+                    migrations=BASE_MIGRATIONS,
+                    occurrence_count=21,
+                    frozen=None,
+                )
+                (tree / "crates/evo-engine/src/dispatch/views.rs").write_text(
+                    views_src, encoding="utf-8"
+                )
+                res = run_checker(tree)
+                self.assertNotEqual(res.returncode, 0, f"{label} must be rejected")
+                self.assertIn("unsupported_is_view_wired_shape", res.stderr)
+
+    def test_cfg_test_blocks_are_stripped_before_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = build_tree(
+                Path(tmp),
+                phase2_bound=True,
+                migrations=BASE_MIGRATIONS + (M_0009, M_0010),
+                occurrence_count=37,
+                frozen=True,
+            )
+            reg = tree / "crates/evo-core/src/management_registry.rs"
+            reg.write_text(
+                reg.read_text(encoding="utf-8")
+                + "\n#[cfg(test)]\nmod tests {\n    const _: () = assert!(REGISTERED_COUNT == 999);\n}\n",
+                encoding="utf-8",
+            )
+            res = run_checker(tree)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("state=S3", res.stdout)
 
     def test_rejects_illegal_count_combinations_and_migration_drift(self) -> None:
         bad_cases = [
@@ -347,6 +446,8 @@ class Lc04StateGuardTests(unittest.TestCase):
                 res = run_checker(tree)
                 self.assertNotEqual(res.returncode, 0, f"{label} must fail")
                 self.assertIn(expected_code, res.stderr)
+                if expected_code == "illegal_lc04_state":
+                    self.assertIn("LEGAL_STATES", res.stderr)
 
     def test_rejects_catalog_const_assert_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

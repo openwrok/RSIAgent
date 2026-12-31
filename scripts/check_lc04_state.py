@@ -272,12 +272,12 @@ def read_management_catalog(root: Path) -> tuple[int, int, int, int, int, int]:
         "FAMILY_COUNT": observed[5],
     }
     for const_name, actual in assert_map.items():
-        am = re.search(rf"assert!\(\s*{const_name}\s*==\s*(\d+)\b", src)
-        if am and int(am.group(1)) != actual:
-            raise StateGuardError(
-                "catalog_assert_mismatch",
-                f"{const_name} asserts {am.group(1)} but catalog has {actual}",
-            )
+        for am in re.finditer(rf"assert!\(\s*{const_name}\s*==\s*(\d+)\b", src):
+            if int(am.group(1)) != actual:
+                raise StateGuardError(
+                    "catalog_assert_mismatch",
+                    f"{const_name} asserts {am.group(1)} but catalog has {actual}",
+                )
     return observed
 
 
@@ -324,14 +324,68 @@ def read_occurrence_time_columns(root: Path) -> tuple[int, int]:
     migration_entries = 0
     object_body_entries = 0
     for entry in entries:
-        # Per plan2:A1-02, the 21 -> 34 -> 37 progression counts migration table
+        # Repository rule: the 21 -> 34 -> 37 progression counts migration table
         # columns plus MANAGEMENT_JOB_V2_SCHEMA's `$.finished_at`; additional
-        # Phase-2 object-body `body_with(...)` entries are counted separately.
+        # Phase-2 object-body `body_with(...)` entries are counted separately and
+        # are only permitted once migration 0009 is present.
         if entry.startswith("body_with(") and "$.finished_at" not in entry:
             object_body_entries += 1
         else:
             migration_entries += 1
     return migration_entries, object_body_entries
+
+
+_STRING_LITERAL_RE = re.compile(r'"([^"\\]*)"')
+
+
+def _parse_is_view_wired_literals(param_name: str, fn_body: str) -> tuple[str, ...]:
+    """Require `is_view_wired` body to be `false` or pure literal `matches!(param, "a" | ...)`."""
+    body = fn_body.strip()
+    if body == "false":
+        return ()
+
+    prefix_match = re.match(r"^matches!\s*\(", body)
+    if not prefix_match:
+        raise StateGuardError(
+            "unsupported_is_view_wired_shape",
+            "is_view_wired body must be `false` or pure string-literal `matches!(param, ...)`",
+        )
+    inner, end_pos = extract_balanced(body, prefix_match.end() - 1, "(", ")")
+    if body[end_pos:].strip():
+        raise StateGuardError(
+            "unsupported_is_view_wired_shape",
+            "is_view_wired body contains trailing tokens outside `matches!(...)`",
+        )
+    parts = split_top_level(inner)
+    if len(parts) != 2:
+        raise StateGuardError(
+            "unsupported_is_view_wired_shape",
+            "is_view_wired `matches!` must take exactly (param, pattern) without guards",
+        )
+    scrutinee, pattern = parts[0].strip(), parts[1].strip()
+    if scrutinee != param_name:
+        raise StateGuardError(
+            "unsupported_is_view_wired_shape",
+            f"is_view_wired `matches!` must match parameter {param_name!r}, got {scrutinee!r}",
+        )
+    if pattern.startswith("|"):
+        pattern = pattern[1:].strip()
+    if not pattern:
+        raise StateGuardError(
+            "unsupported_is_view_wired_shape",
+            "is_view_wired `matches!` pattern is empty",
+        )
+    literals: list[str] = []
+    for arm in pattern.split("|"):
+        token = arm.strip()
+        m = _STRING_LITERAL_RE.fullmatch(token)
+        if not m:
+            raise StateGuardError(
+                "unsupported_is_view_wired_shape",
+                f"is_view_wired `matches!` arm must be a plain string literal, got {token!r}",
+            )
+        literals.append(m.group(1))
+    return tuple(literals)
 
 
 def detect_wired_h1_h3_views(root: Path) -> tuple[str, ...]:
@@ -345,19 +399,20 @@ def detect_wired_h1_h3_views(root: Path) -> tuple[str, ...]:
     views_rs = root / "crates/evo-engine/src/dispatch/views.rs"
     if views_rs.is_file():
         src = strip_rust_comments_and_tests(views_rs.read_text(encoding="utf-8"))
-        # Inspect `is_view_wired` body (or `WIRED_VIEWS` constant) for any wired H-1/H-3 view names.
-        fn_match = re.search(r"fn\s+is_view_wired\s*\([^)]*\)\s*->\s*bool\s*\{", src)
-        if fn_match:
-            fn_body, _ = extract_balanced(src, fn_match.end() - 1, "{", "}")
-            for name in sorted(H1_H3_VIEWS):
-                if f'"{name}"' in fn_body:
-                    wired.add(name)
-        const_match = re.search(r"const\s+WIRED_VIEWS\s*:\s*[^=]+=\s*&?\[", src)
-        if const_match:
-            arr_body, _ = extract_balanced(src, const_match.end() - 1, "[", "]")
-            for name in sorted(H1_H3_VIEWS):
-                if f'"{name}"' in arr_body:
-                    wired.add(name)
+        fn_match = re.search(
+            r"fn\s+is_view_wired\s*\(\s*(\w+)\s*:\s*&str\s*\)\s*->\s*bool\s*\{",
+            src,
+        )
+        if not fn_match:
+            raise StateGuardError(
+                "unsupported_is_view_wired_shape",
+                "is_view_wired(param: &str) -> bool not found in dispatch/views.rs",
+            )
+        param_name = fn_match.group(1)
+        fn_body, _ = extract_balanced(src, fn_match.end() - 1, "{", "}")
+        for lit in _parse_is_view_wired_literals(param_name, fn_body):
+            if lit in H1_H3_VIEWS:
+                wired.add(lit)
     return tuple(sorted(wired))
 
 
@@ -402,7 +457,7 @@ def validate_state(observed: ObservedState) -> str:
             f"H-1/H-3 view wiring ({', '.join(observed.wired_views)}) cannot appear before migration 0009",
         )
 
-    # 4. Partial order: Phase-2 object-body occurrence entries may never land before 0009.
+    # 4. Repository rule: Phase-2 object-body occurrence entries may never land before 0009.
     if observed.object_body_occurrence_columns > 0 and not has_0009:
         raise StateGuardError(
             "out_of_order_object_body_time_before_0009",
@@ -437,7 +492,9 @@ def validate_state(observed: ObservedState) -> str:
     raise StateGuardError(
         "illegal_lc04_state",
         f"observed (catalog={catalog_str}, migrations={len(observed.frozen_migrations)}, "
-        f"occurrence_time_columns={observed.migration_occurrence_columns}) does not match any legal S0..S3 row",
+        f"occurrence_time_columns={observed.migration_occurrence_columns}) does not match any legal S0..S3 row; "
+        "when adding a table, occurrence-time column, management command, or migration, "
+        "add the corresponding row to LEGAL_STATES in the same PR",
     )
 
 
