@@ -250,9 +250,11 @@ REVIEWED_STEPS = {
         'ddf38305ea4a215feddb6646e136aec5f74e93ec761f71f90f6d5070508a430f',
         'e5679e214bef73a6e8e2b12c3aa65df15a365b5de1caadf0b68fde2562f31eab',
         'ec4df22d439ddaa8b5ec35ee753434bd5baa5a8a10df33865f8d507c93c63026',
-        'f6a6d2ffb3a84846da0873a9138f696421b605540da58a6306533b604ef18026',
+        '57e658247c56ec0d0c6d6742ede4e062eff425bc779cb3b8d65d33ba51d028ca',
+        'cfc0311a1d213c1cd95f1b9c4ec1316f95ee75e0590a72d623ed7c7891ffd3eb',
         'fc5a7074a7f127d88a251e9c3821823eb8aa7b427e33c5ae59dcb4832a3d9d66',
         '2428e7faad389c1d14860cd899d9b95480ac8603f509431ef04fc1dd32914521',
+        'fe9e90b15475f62728b9ded46643f6268cc88363cb07ec7933a5712ea38c6a07',
     )),
     'dependency-audit.yml': frozenset((
         '05b5016d0dbda5cd85c06c4fd8d37d25d42c61e127abcd6c2c6900c1b317b8e2',
@@ -293,6 +295,7 @@ REQUIRED_CI_GATES = (
     ('Private draft references', '957898cabefbd048e7909375acf847d54c0f4ec8127efdf10329fa3312acd499'),
     ('Phase-2 pin manifest', 'e5679e214bef73a6e8e2b12c3aa65df15a365b5de1caadf0b68fde2562f31eab'),
     ('Bridge dependency boundary', '2428e7faad389c1d14860cd899d9b95480ac8603f509431ef04fc1dd32914521'),
+    ('Memory extraction feature tests', 'fe9e90b15475f62728b9ded46643f6268cc88363cb07ec7933a5712ea38c6a07'),
     ('Workspace smoke', '693467b8ec5ee7b087bfbe85468ad611be5dbad1863912861438b6accf0e9e09'),
     ('Fixed migration checksums', '2a81a4216362059ae3b291ce4adf7727de132482fa60a51ffdc20eca3338f796'),
     ('Harness2 V123 check', '548ee70b55eea29f7d3ea41cb34fc210820265e3bdca162431292018ca13e4ce'),
@@ -300,7 +303,8 @@ REQUIRED_CI_GATES = (
     ('README badge check', '130087fde4b31a01ab16603bc2382f1c734973dcd546bbdcc7e794a5eb1a696e'),
     ('Ancestry check', '5d5ce2682e76c26e9a992e2c0a2f79918a1d2215347e6e33ebb1af8410490ec6'),
     ('Budget history check', 'b087b32c01c05b97f951b987bbfd7ee09daeb1cab8b391f40da3ff30c0f971ee'),
-    ('Quality gate', 'f6a6d2ffb3a84846da0873a9138f696421b605540da58a6306533b604ef18026'),
+    ('LC-02a live bwrap real backend smoke', 'cfc0311a1d213c1cd95f1b9c4ec1316f95ee75e0590a72d623ed7c7891ffd3eb'),
+    ('Quality gate', '57e658247c56ec0d0c6d6742ede4e062eff425bc779cb3b8d65d33ba51d028ca'),
 )
 
 # Only ci.yml verifies git ancestry, so only its first step fetches full history,

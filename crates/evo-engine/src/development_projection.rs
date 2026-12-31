@@ -161,15 +161,64 @@ pub(crate) async fn verify_registered_projection_runner_control(
                 let live = if control.record.source_ids.is_empty() {
                     Ok(())
                 } else {
+                    let (seq, _) = session
+                        .watermark(ctx)
+                        .await?
+                        .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+                    let watermark = u64::try_from(seq)
+                        .map_err(|_| Error::Conflict("unknown watermark".into()))?;
+                    require_live_sources(session, ctx, &control.record.source_ids, watermark).await
+                };
+                match live {
+                    Ok(()) => return Ok(control.record.id),
+                    Err(Error::Forbidden) => {
+                        saw_revoked = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            Some(super::model_projection::MODEL_PROJECTION_CONTROL_SCHEMA) => {
+                let Ok(record) = serde_json::from_value::<
+                    super::model_projection::ModelProjectionControlV1,
+                >(payload.clone()) else {
+                    continue;
+                };
+                if record.namespace != ctx.namespace()
+                    || record.runner_digest != runner_contract_digest
+                {
+                    continue;
+                }
+                if super::model_projection::validate_control_envelope(
+                    &artifact_id,
+                    CONTROL_KIND,
+                    payload.clone(),
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let closure = session
+                    .upstream_closure(ctx, &[("artifact", artifact_id.as_str())], 256)
+                    .await?;
+                if closure
+                    .iter()
+                    .any(|node| node.tombstone.is_some() || node.redacted)
+                {
+                    saw_revoked = true;
+                    continue;
+                }
+                let live = if record.source_ids.is_empty() {
+                    Ok(())
+                } else {
                     let watermark = session
                         .watermark(ctx)
                         .await?
                         .and_then(|(seq, _)| u64::try_from(seq).ok())
                         .unwrap_or(0);
-                    require_live_sources(session, ctx, &control.record.source_ids, watermark).await
+                    require_live_sources(session, ctx, &record.source_ids, watermark).await
                 };
                 match live {
-                    Ok(()) => return Ok(control.record.id),
+                    Ok(()) => return Ok(record.id),
                     Err(Error::Forbidden) => {
                         saw_revoked = true;
                     }
@@ -598,6 +647,87 @@ async fn register_config_projection_control_in_session(
     Ok(())
 }
 
+/// Registers a basic config-projection control inside a management job write
+/// transaction (plan2:D-58, plan2:D-123). Requires empty `source_ids`, checks
+/// the persisted root budget, and returns `(control_digest, already_registered)`
+/// with zero control writes when an identical control (modulo `created_at_unix_seconds`)
+/// is already stored under the same id.
+pub(crate) async fn register_config_projection_control_from_management_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    record: ConfigProjectionControlV1,
+) -> Result<(String, bool)> {
+    ctx.require(&[Role::Admin])?;
+    let control = ConfigControl::decode(record)?;
+    let c = &control.record;
+    if c.namespace != ctx.namespace()
+        || ctx.actor() == c.executor_actor
+        || ctx.actor() == c.grader_actor
+    {
+        return Err(Error::Forbidden);
+    }
+    if !c.source_ids.is_empty() {
+        return Err(Error::Invalid(
+            "basic development control must have empty source_ids".into(),
+        ));
+    }
+    let root = s
+        .root_budget(ctx, &c.billing_scope)
+        .await?
+        .ok_or(Error::Budget)?;
+    if root.root_budget_id != c.root_budget_id {
+        return Err(Error::Conflict(
+            "control root budget differs from the persisted billing scope".into(),
+        ));
+    }
+    if let Some(old_value) = get_record::<serde_json::Value>(s, ctx, CONTROL_KIND, &c.id).await? {
+        let old: ConfigProjectionControlV1 = serde_json::from_value(old_value).map_err(|_| {
+            Error::Conflict("development control already registered with different content".into())
+        })?;
+        let old_decoded = ConfigControl::decode(old.clone()).map_err(|_| {
+            Error::Conflict("development control already registered with different content".into())
+        })?;
+        let mut expected = c.clone();
+        expected.created_at_unix_seconds = old.created_at_unix_seconds;
+        if serde_json::to_value(&old).map_err(|_| Error::Internal)?
+            != serde_json::to_value(&expected).map_err(|_| Error::Internal)?
+        {
+            return Err(Error::Conflict(
+                "development control already registered with different content".into(),
+            ));
+        }
+        if s.active_root_stage_plan(ctx, &c.billing_scope)
+            .await?
+            .is_some()
+        {
+            s.record_root_stage_plan_control(
+                ctx,
+                &c.billing_scope,
+                CONTROL_KIND,
+                &c.id,
+                &old_decoded.digest,
+            )
+            .await?;
+        }
+        return Ok((old_decoded.digest, true));
+    }
+    register_config_projection_control_in_session(s, ctx, &control).await?;
+    if s.active_root_stage_plan(ctx, &c.billing_scope)
+        .await?
+        .is_some()
+    {
+        s.record_root_stage_plan_control(
+            ctx,
+            &c.billing_scope,
+            CONTROL_KIND,
+            &c.id,
+            &control.digest,
+        )
+        .await?;
+    }
+    Ok((control.digest, false))
+}
+
 pub async fn load_config_projection_control(
     store: &Store,
     ctx: &Context,
@@ -607,6 +737,28 @@ pub async fn load_config_projection_control(
     let control = need_config_control(&mut s, ctx, id).await?;
     s.commit().await?;
     Ok(control.record)
+}
+
+pub(super) async fn management_control_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    id: &str,
+) -> Result<super::ManagementControl> {
+    let record = need_config_control(s, ctx, id).await?.record;
+    Ok(super::ManagementControl {
+        manifest: record.manifest()?,
+        id: record.id,
+        namespace: record.namespace,
+        executor_actor: record.executor_actor,
+        grader_actor: record.grader_actor,
+        proposer_actor: record.proposer_actor,
+        billing_scope: record.billing_scope,
+        root_budget_id: record.root_budget_id,
+        environment_digest: record.environment_digest,
+        grader_digest: record.grader_digest,
+        rules_digest: record.rules_digest,
+        tools_digest: record.tools_digest,
+    })
 }
 
 /// New execution wire; the original v1 receipt and its wire remain unchanged.
@@ -760,6 +912,19 @@ struct ConfigBundles {
     practice_closure: bool,
 }
 
+/// All five skill fields empty under an authorized empty root.
+fn is_zero_skill_bundle(record: &LoadedAuthenticatedBundleRecord) -> bool {
+    let skill = &record.bundle.skill;
+    matches!(
+        record.original_parent,
+        crate::formal_authority::CurrentParentMaterial::EmptyRoot { .. }
+    ) && skill.content.is_empty()
+        && skill.applicability.is_empty()
+        && skill.counterexample.is_empty()
+        && skill.required_capabilities.is_empty()
+        && skill.dependencies.is_empty()
+}
+
 /// Whether `parent` is the zero-skill baseline of `candidate`: all five skill
 /// fields empty under the authorized empty root, with the candidate's profile,
 /// parent and safe baseline. Both records have been replayed against current
@@ -769,18 +934,25 @@ fn is_zero_skill_baseline(
     parent: &LoadedAuthenticatedBundleRecord,
     candidate: &LoadedAuthenticatedBundleRecord,
 ) -> bool {
-    let skill = &parent.bundle.skill;
-    matches!(
-        parent.original_parent,
-        crate::formal_authority::CurrentParentMaterial::EmptyRoot { .. }
-    ) && skill.content.is_empty()
-        && skill.applicability.is_empty()
-        && skill.counterexample.is_empty()
-        && skill.required_capabilities.is_empty()
-        && skill.dependencies.is_empty()
+    is_zero_skill_bundle(parent)
         && parent.bundle.profile_id == candidate.bundle.profile_id
         && parent.bundle.parent_digest == candidate.bundle.parent_digest
         && parent.bundle.baseline_digest == candidate.bundle.baseline_digest
+}
+
+/// The watermark recorded in the bundle record of `digest`, if that record is
+/// a zero-skill bundle of an empty root.
+async fn zero_skill_watermark(s: &mut Session, ctx: &Context, digest: &str) -> Result<Option<u64>> {
+    let id = format!("formal-bundle-{digest}");
+    // A record this cannot decode is left to the current reader to refuse.
+    let record = s
+        .get::<LoadedAuthenticatedBundleRecord>(ctx, "artifact", &id)
+        .await
+        .ok()
+        .flatten();
+    Ok(record
+        .filter(is_zero_skill_bundle)
+        .map(|record| record.input.revoke_watermark))
 }
 
 /// Boxed here so that no caller carries the replay future inline.
@@ -805,20 +977,46 @@ async fn replay_bundles(
     let (request_fact_id, practice_closure) =
         crate::boxed(|| require_request_fact(s, ctx, c, request)).await?;
     let mut records = Vec::with_capacity(2);
-    for digest in [
-        &request.parent_bundle_digest,
-        &request.candidate_bundle_digest,
+    for (side, digest) in [
+        (DevelopmentSide::Parent, &request.parent_bundle_digest),
+        (DevelopmentSide::Candidate, &request.candidate_bundle_digest),
     ] {
-        let record = crate::boxed(|| {
-            crate::compiler::verify_current_bundle_in_session(
-                s,
-                ctx,
-                digest,
-                &request.environment_digest,
-                request.revoke_watermark,
-            )
-        })
-        .await
+        let own_watermark = match side {
+            DevelopmentSide::Parent => {
+                crate::boxed(|| zero_skill_watermark(s, ctx, digest)).await?
+            }
+            DevelopmentSide::Candidate => None,
+        };
+        let record = match own_watermark {
+            // The zero-skill credential is written once and read as of then,
+            // whatever was revoked since.
+            Some(watermark) => {
+                crate::boxed(|| async {
+                    crate::compiler::read_current_parent_bundle_in_session(
+                        s,
+                        ctx,
+                        digest,
+                        &request.environment_digest,
+                        watermark,
+                        &mut BTreeSet::new(),
+                    )
+                    .await
+                })
+                .await
+            }
+            None => {
+                crate::boxed(|| {
+                    crate::compiler::verify_current_bundle_in_session(
+                        s,
+                        ctx,
+                        digest,
+                        &request.environment_digest,
+                        request.revoke_watermark,
+                    )
+                })
+                .await
+            }
+        }
         .map_err(|error| match error {
             Error::NotFound | Error::Invalid(_) | Error::Conflict(_) => projection_mismatch(),
             other => other,
@@ -2250,7 +2448,7 @@ impl ConfigProjectionDevelopmentRunner {
         )
     }
 
-    fn with_result_clock(
+    pub(super) fn with_result_clock(
         store: Store,
         executor: Context,
         grader: Context,
@@ -2279,9 +2477,6 @@ impl ConfigProjectionDevelopmentRunner {
         })
     }
 
-    // Only the management runtime that selects an evaluator by control type
-    // will call this outside tests.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn for_management(
         &self,
         claim: Arc<crate::dispatch::ManagementOptimizationClaim>,
@@ -2830,6 +3025,90 @@ mod contract_source_pins {
             target_digest(),
             "955db85e877dc8a763563c96e86998388b0b7fb581cb2bfe5c025177d62bffae"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_skill_bundle_and_watermark_require_empty_root_parent_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("zero-skill-empty-root.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let proposer = Context::new("n", "optimizer", Role::Worker).unwrap();
+        let env = hash(b"zero-skill-env");
+        let mut s = store.session().await.unwrap();
+        s.bump_watermark(&admin, &hash(b"initial")).await.unwrap();
+        s.commit().await.unwrap();
+
+        let zero_digest =
+            crate::dispatch::claim_fixture::root_bundle(&store, &proposer, &env, "", 1).await;
+        let cand_digest = crate::dispatch::claim_fixture::root_bundle(
+            &store,
+            &proposer,
+            &env,
+            "config_precedence.v1: highest_layer_first",
+            1,
+        )
+        .await;
+
+        let mut s = store.session().await.unwrap();
+        let empty_root_record: LoadedAuthenticatedBundleRecord = s
+            .need(&admin, "artifact", &format!("formal-bundle-{zero_digest}"))
+            .await
+            .unwrap();
+        let candidate_record: LoadedAuthenticatedBundleRecord = s
+            .need(&admin, "artifact", &format!("formal-bundle-{cand_digest}"))
+            .await
+            .unwrap();
+        assert!(is_zero_skill_bundle(&empty_root_record));
+        assert!(is_zero_skill_baseline(
+            &empty_root_record,
+            &candidate_record
+        ));
+        assert_eq!(
+            zero_skill_watermark(&mut s, &admin, &zero_digest)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+
+        // Identical five empty skill fields, but backed by an ApprovedRelease
+        // instead of an EmptyRoot: must NOT qualify as a zero-skill baseline
+        // or read at its own watermark.
+        let release_digest = hash(b"approved-release-empty-skill");
+        let mut release_json = serde_json::to_value(&empty_root_record).unwrap();
+        release_json["id"] = serde_json::json!(format!("formal-bundle-{release_digest}"));
+        release_json["bundle"]["digest"] = serde_json::json!(release_digest);
+        let mut release_bundle = empty_root_record.bundle.clone();
+        release_bundle.digest = release_digest.clone();
+        release_json["original_parent"] = serde_json::to_value(
+            crate::formal_authority::CurrentParentMaterial::ApprovedRelease {
+                release_id: "release-empty-skill".into(),
+                bundle: release_bundle,
+            },
+        )
+        .unwrap();
+        let release_backed: LoadedAuthenticatedBundleRecord =
+            serde_json::from_value(release_json).unwrap();
+        assert!(!is_zero_skill_bundle(&release_backed));
+        assert!(!is_zero_skill_baseline(&release_backed, &candidate_record));
+        s.put(
+            &admin,
+            "artifact",
+            &release_backed.id,
+            admin.actor(),
+            &release_backed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            zero_skill_watermark(&mut s, &admin, &release_digest)
+                .await
+                .unwrap(),
+            None
+        );
+        s.commit().await.unwrap();
+        store.close().await;
     }
 }
 

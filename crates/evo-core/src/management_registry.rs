@@ -759,13 +759,13 @@ pub const MANAGEMENT_CATALOG: &[ManagementOperation] = &[
         AsyncJob,
         "E09；§7.2.3"
     ),
-    // L839 service.register（非正式用途的外部服务登记）
+    // L839 service.register (plan2:AM-38: loopback is unpaid; non-loopback runs one smoke test)
     op!(
         "service.register",
         839,
         Dispatch,
         Admin,
-        PaidPolicy::Never,
+        PaidPolicy::Conditional("non_loopback_smoke"),
         AsyncJob,
         "E04；§4.2"
     ),

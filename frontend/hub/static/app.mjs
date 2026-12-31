@@ -1,8 +1,9 @@
-// Hub pages (plan2:H1-08, plan2:H1-11). Everything from the server is written
-// with textContent. Nothing is stored, logged or put into the address.
+// Hub pages (plan2:H1-08, plan2:H1-11, plan2:H3-05). Everything from the
+// server is written with textContent. Nothing is stored, logged or put into
+// the address.
 
 // The views wired in the first Hub phase, with their request fields.
-export const PAGES = Object.freeze([
+export const H1_PAGES = Object.freeze([
   { view: 'view.candidates.pending', title: 'Pending candidates', fields: [] },
   { view: 'view.candidates.list', title: 'Candidates', fields: ['state'] },
   { view: 'view.candidate.diff', title: 'Candidate diff', fields: ['candidate_id'], required: ['candidate_id'] },
@@ -14,6 +15,19 @@ export const PAGES = Object.freeze([
   { view: 'view.budget.summary', title: 'Budgets', fields: ['billing_scope'] },
 ]);
 
+export const PAGES = Object.freeze([
+  ...H1_PAGES,
+  {
+    view: 'view.findings.list',
+    title: 'Findings',
+    fields: ['severity', 'kind', 'include_acked'],
+    booleans: ['include_acked'],
+  },
+]);
+
+const NON_ACKABLE_KINDS = new Set(['dev_channel_active', 'policy_unverified_benefit']);
+const ACK_NOTE_MAX_BYTES = 512;
+const utf8Length = (value) => new TextEncoder().encode(value).length;
 // Characters that a page or a terminal does not show as they are.
 const UNSEEN = /[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
 
@@ -86,15 +100,22 @@ export function start({ document, fetch }) {
       const nodes = [element('h3', operation)];
       if (context) nodes.push(element('p', context));
       nodes.push(element('pre', rendered.command), element('p', `request_sha256: ${rendered.request_sha256}`));
-      nodes.push(element('p', 'The here-document body is kept in your shell history.'));
+      const historyNote = operation === 'findings.ack'
+        ? 'The here-document body is kept in your shell history; for findings.ack, note is stored as a digest in RSIA but appears in clear in your shell history.'
+        : 'The here-document body is kept in your shell history.';
+      nodes.push(element('p', historyNote));
       if (unseen.length) {
         const warning = element('p', `This command holds characters that are not shown: ${unseen.join(', ')}`);
         warning.className = 'warning';
         nodes.push(warning);
       }
       panel.replaceChildren(...nodes);
+      if (typeof panel.focus === 'function') panel.focus();
     } catch (error) {
-      if (mine === commandGeneration) panel.replaceChildren(element('p', `No command: ${error.message}`));
+      if (mine === commandGeneration) {
+        panel.replaceChildren(element('p', `No command: ${error.message}`));
+        if (typeof panel.focus === 'function') panel.focus();
+      }
     }
   }
 
@@ -148,7 +169,36 @@ export function start({ document, fetch }) {
     })));
   }
 
+  function acknowledge(item) {
+    if (item.acked === true) return [element('p', 'Already acknowledged.')];
+    if (NON_ACKABLE_KINDS.has(item.kind)) return [element('p', 'Cannot be acknowledged: this kind is always listed.')];
+    if (!filled(item.finding_key)) return [element('p', 'No acknowledgement command: finding_key is missing.')];
+    const noteInput = element('input');
+    noteInput.name = 'note';
+    noteInput.value = '';
+    const label = element('label', 'note (optional, <= 512 bytes)');
+    label.append(noteInput);
+    const show = button('Show acknowledge command', () => showCommand(async () => {
+      const note = noteInput.value;
+      if (utf8Length(note) > ACK_NOTE_MAX_BYTES) {
+        throw new Error(`note exceeds ${ACK_NOTE_MAX_BYTES} bytes`);
+      }
+      const payload = {
+        request_key: `fack-${item.finding_key}`,
+        finding_key: item.finding_key,
+      };
+      if (note !== '') payload.note = note;
+      return {
+        operation: 'findings.ack',
+        payload,
+        context: `Acknowledge finding ${item.finding_key} (${item.kind ?? 'unknown'}).`,
+      };
+    }));
+    return [label, show];
+  }
+
   function actions(view, item, data) {
+    if (view === 'view.findings.list') return acknowledge(item);
     if (view === 'view.candidates.pending') {
       const complete = ['candidate_id', 'report_id', 'bundle_digest', 'edit_manifest_digest', 'report_digest', 'profile_id']
         .every((key) => filled(item[key]));
@@ -192,6 +242,9 @@ export function start({ document, fetch }) {
       if (data.memory_policy_enablement !== undefined) entries.push(['memory policy', data.memory_policy_enablement]);
     }
     if (view === 'view.budget.summary') entries.push(['routing binding', data.routing_binding ?? 'none']);
+    if (view === 'view.findings.list' && Array.isArray(data.truncated_kinds) && data.truncated_kinds.length) {
+      entries.push(['truncated kinds', data.truncated_kinds.join(', ')]);
+    }
     if (data.truncated === true) entries.push(['truncated', 'yes: not everything is listed']);
     return entries.length ? [list(entries)] : [];
   }
@@ -208,6 +261,12 @@ export function start({ document, fetch }) {
     try {
       data = await post(`/api/view/${page.view}`, payload);
       if (!Array.isArray(data.items)) throw new Error('unexpected answer');
+      if (page.view === 'view.findings.list') {
+        const validKinds = Array.isArray(data.truncated_kinds)
+          && data.truncated_kinds.every((kind) => filled(kind));
+        const validCursor = data.next_cursor === null || filled(data.next_cursor);
+        if (!validKinds || !validCursor) throw new Error('unexpected answer');
+      }
     } catch (error) {
       if (mine === generation) status(`Request failed: ${error.message}`, true);
       return;
@@ -218,7 +277,20 @@ export function start({ document, fetch }) {
     if (filled(data.next_cursor)) {
       byId('pager').replaceChildren(button('Next page', () => load(page, { ...payload, cursor: data.next_cursor })));
     }
-    status(data.items.length ? `${data.items.length} shown` : 'Nothing to show');
+    if (page.view === 'view.findings.list') {
+      const hasTruncated = data.truncated_kinds.length > 0;
+      const hasMore = filled(data.next_cursor);
+      if (hasTruncated || hasMore) {
+        const reasons = [];
+        if (hasTruncated) reasons.push('some kinds are truncated');
+        if (hasMore) reasons.push('more pages available');
+        status(`${data.items.length} shown (incomplete: ${reasons.join('; ')})`);
+      } else {
+        status(data.items.length ? `${data.items.length} shown` : 'Nothing to show');
+      }
+    } else {
+      status(data.items.length ? `${data.items.length} shown` : 'Nothing to show');
+    }
   }
 
   function open(page) {
@@ -249,7 +321,18 @@ export function start({ document, fetch }) {
     // The form is never submitted by the browser: it has no address to go to.
     byId('filters').onsubmit = (event) => {
       event.preventDefault();
-      const payload = Object.fromEntries(inputs.filter((i) => i.value !== '').map((i) => [i.name, i.value]));
+      const payload = {};
+      const booleans = new Set(page.booleans ?? []);
+      for (const input of inputs) {
+        if (input.value === '') continue;
+        if (booleans.has(input.name)) {
+          if (input.value === 'true') payload[input.name] = true;
+          else if (input.value === 'false') payload[input.name] = false;
+          else return status(`Invalid ${input.name}: use true or false`, true);
+        } else {
+          payload[input.name] = input.value;
+        }
+      }
       const missing = (page.required ?? []).filter((name) => !(name in payload));
       if (missing.length) return status(`Fill in: ${missing.join(', ')}`, true);
       return load(page, payload);

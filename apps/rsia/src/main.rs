@@ -19,6 +19,7 @@ use std::{
 };
 
 mod findings_cli;
+mod manage_cli;
 mod mcp_config_cli;
 
 const GATEWAY_HOST_ACTOR: &str = "reference-host-gateway";
@@ -204,12 +205,32 @@ enum Command {
         #[arg(long)]
         request_file: Option<PathBuf>,
         #[arg(long)]
+        expect_digest: Option<String>,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        #[arg(long)]
         job_id: Option<String>,
     },
     /// Poll out-of-session findings over loopback HTTP without opening a data directory.
     Findings(findings_cli::FindingsArgs),
     /// Render host MCP or hook configuration snippets to stdout without opening a data directory.
     McpConfig(mcp_config_cli::McpConfigArgs),
+    /// Offline pre-upgrade scanner, level-0 watermark backfill, and non-WAL snapshot creator.
+    ///
+    /// With `--check`, opens the database strictly read-only: when an uncheckpointed `-wal` is
+    /// present, the main database file and `-wal` remain unchanged, while SQLite may create or
+    /// update `-shm`.
+    #[command(name = "upgrade-snapshot")]
+    UpgradeSnapshot {
+        #[arg(long = "data-dir")]
+        data_dir: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        check: bool,
+        #[arg(long = "accept-listed")]
+        accept_listed: Option<String>,
+    },
 }
 
 // These names are fixed by the trusted entry point, never selected by argv.
@@ -234,6 +255,24 @@ fn required_management_token() -> Result<String> {
 
 fn main() -> Result<()> {
     evo_storage::initialize_private_process_umask()?;
+    // Dispatch `rsia recall` and `rsia capture` BEFORE `Cli::try_parse()` so
+    // invalid arguments exit with code 1 and NEVER exit with code 2
+    // (plan2:AM-24, plan2:D-106, plan2:D-121, plan2:RV-88).
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("recall") {
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(evo_bridge::recall::run_recall_cli(&raw_args[2..]));
+        std::process::exit(code);
+    }
+    if raw_args.get(1).map(String::as_str) == Some("capture") {
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(evo_bridge::capture::run_capture_cli(&raw_args[2..]));
+        std::process::exit(code);
+    }
     // Parse diagnostics can contain arbitrary argv values, including a rejected
     // credential. Help/version contain only the fixed argument model.
     let cli = match Cli::try_parse() {
@@ -323,6 +362,17 @@ async fn async_main(command: Command) -> Result<()> {
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
                 gate.admit()?;
+                // Backfill projection tables before recovering or binding the HTTP port
+                // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
+                let backfill = evo_storage::projection::backfill_projections(service.store())
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                for line in backfill
+                    .log_lines()
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                {
+                    eprintln!("{line}");
+                }
                 // The lock proves the previous process and its executions ended; only
                 // here, before anything dispatches, may its calls be closed as such.
                 // Formal task executions run in the Host process, so those still
@@ -391,14 +441,41 @@ async fn async_main(command: Command) -> Result<()> {
                 if !auth.is_configured() {
                     eprintln!("authentication is not configured; sensitive routes will return 503");
                 }
+                let prepare_configs = if auth.is_multi_identity() {
+                    let admin = Context::new(&namespace, "service-admin", Role::Admin)?;
+                    register_structural_gateway_surface(
+                        &admin,
+                        service.store(),
+                        StructuralProtocol::Mcp,
+                    )
+                    .await?;
+                    let pairs = auth.agent_host_ingress_pairs();
+                    Some(
+                        evo_http::PrepareConfigTable::build_from_store(
+                            &admin,
+                            service.store(),
+                            &prepare_config.profile_id,
+                            &pairs,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 let listener = tokio::net::TcpListener::bind(bind)
                     .await
                     .with_context(|| format!("failed to bind {bind}"))?;
                 eprintln!("rsia http listening on {}", listener.local_addr()?);
-                let health = evo_http::HealthControl::new();
+                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let approval_reachability = reachability.clone();
+                let approval_host_classes = auth.identity_host_classes();
+                let management = management.with_approval_presence_provider(move || {
+                    approval_reachability.evaluate_approval_presence(&approval_host_classes)
+                });
+                let health = evo_http::HealthControl::with_reachability(reachability);
                 axum::serve(
                     listener,
-                    evo_http::router_with_health(
+                    evo_http::router_with_health_and_prepare_configs(
                         HttpState {
                             service,
                             prepare_config,
@@ -406,6 +483,7 @@ async fn async_main(command: Command) -> Result<()> {
                             management,
                         },
                         health.clone(),
+                        prepare_configs,
                     )
                     .into_make_service_with_connect_info::<SocketAddr>(),
                 )
@@ -469,69 +547,177 @@ async fn async_main(command: Command) -> Result<()> {
             operation,
             url,
             request_file,
+            expect_digest,
+            namespace,
             job_id,
         } => {
-            let auth_token = required_management_token()?;
-            let client = reqwest::Client::new();
-            let base = url.trim_end_matches('/');
-            let response = match operation.as_str() {
-                "job.status" => {
-                    let job_id = job_id.context("--job-id is required for job.status")?;
-                    client
-                        .get(format!("{base}/v1/manage/jobs/{job_id}"))
-                        .bearer_auth(&auth_token)
-                        .send()
-                        .await?
-                }
-                "job.cancel" => {
-                    let job_id = job_id.context("--job-id is required for job.cancel")?;
-                    client
-                        .post(format!("{base}/v1/manage/jobs/{job_id}/cancel"))
-                        .bearer_auth(&auth_token)
-                        .json(&serde_json::json!({}))
-                        .send()
-                        .await?
-                }
-                _ => {
-                    let entry = evo_core::management_registry::lookup(&operation);
-                    if entry.is_none_or(|entry| {
-                        entry.plane != evo_core::management_registry::Plane::Dispatch
-                    }) {
-                        let reason = if entry.is_none() {
-                            "unknown_management_operation"
-                        } else {
-                            "management_operation_plane_mismatch"
-                        };
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({
-                                "operation": operation,
-                                "status": "unsupported",
-                                "reason": reason
-                            })
-                        );
-                        bail!("management operation refused: {reason}");
-                    }
-                    let path = request_file.context("--request-file is required")?;
-                    let body = tokio::fs::read(path).await?;
-                    client
-                        .post(format!("{base}/v1/manage/{operation}"))
-                        .bearer_auth(&auth_token)
-                        .header("content-type", "application/json")
-                        .body(body)
-                        .send()
-                        .await?
-                }
-            };
-            let status = response.status();
-            let body = response.text().await?;
-            println!("{body}");
-            if !status.is_success() {
-                bail!("management request failed with HTTP {status}");
+            let code = manage_cli::run_manage(manage_cli::ManageArgs {
+                operation,
+                url,
+                request_file,
+                expect_digest,
+                namespace,
+                job_id,
+            })
+            .await;
+            if code != manage_cli::EXIT_OK {
+                std::process::exit(code);
+            }
+        }
+        Command::UpgradeSnapshot {
+            data_dir,
+            name,
+            check,
+            accept_listed,
+        } => {
+            let code = upgrade_snapshot(data_dir, name, check, accept_listed).await;
+            if code != 0 {
+                std::process::exit(code);
             }
         }
     }
     Ok(())
+}
+
+fn collect_upgrade_tool_sources_with<FHttp, FMcp>(
+    load_http: FHttp,
+    load_mcp: FMcp,
+) -> evo_core::Result<Vec<evo_core::contract::ToolSourceV1>>
+where
+    FHttp: FnOnce() -> evo_core::Result<evo_core::contract::ToolSourceV1>,
+    FMcp: FnOnce() -> evo_core::Result<evo_core::contract::ToolSourceV1>,
+{
+    let http_source = load_http().map_err(|error| {
+        evo_core::Error::Conflict(format!(
+            "cannot load current HTTP route tool definitions: {error}"
+        ))
+    })?;
+    let mcp_source = load_mcp().map_err(|error| {
+        evo_core::Error::Conflict(format!("cannot load current MCP tool definitions: {error}"))
+    })?;
+    Ok(vec![
+        http_source,
+        mcp_source,
+        evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+    ])
+}
+
+async fn upgrade_snapshot(
+    data_dir: PathBuf,
+    name: String,
+    check: bool,
+    accept_listed: Option<String>,
+) -> i32 {
+    if let Err(error) = evo_storage::upgrade_snapshot::validate_snapshot_name(&name) {
+        eprintln!("error: {error}");
+        return 2;
+    }
+    if let Some(accepted) = accept_listed.as_deref()
+        && let Err(error) = evo_storage::upgrade_snapshot::validate_accept_listed(accepted)
+    {
+        eprintln!("error: {error}");
+        return 2;
+    }
+
+    let emit_refusal = |detail: &str| {
+        eprintln!("error: {detail}");
+        if let Ok(line) = serde_json::to_string(&serde_json::json!({
+            "status": "refused",
+            "exit_code": 1,
+            "check_only": check,
+            "error": detail,
+        })) {
+            println!("{line}");
+        }
+    };
+
+    let db_path = data_dir.join("rsia.sqlite3");
+    match std::fs::symlink_metadata(&data_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        _ => {
+            emit_refusal("data directory does not exist or is not a regular directory");
+            return 1;
+        }
+    }
+    match std::fs::symlink_metadata(&db_path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        _ => {
+            emit_refusal("database file does not exist or is not a regular file");
+            return 1;
+        }
+    }
+
+    let (_data_lock, _gate) =
+        match evo_engine::data_directory_lock::mount_gate(&db_path, None).await {
+            Ok(mounted) => mounted,
+            Err(error) => {
+                let detail = evo_storage::upgrade_snapshot::enrich_mount_gate_error(
+                    &data_dir,
+                    &error.to_string(),
+                );
+                emit_refusal(&detail);
+                return 1;
+            }
+        };
+
+    let current_tool_sources = match collect_upgrade_tool_sources_with(
+        evo_http::typed_route_tool_source,
+        evo_mcp::current_tool_source,
+    ) {
+        Ok(sources) => sources,
+        Err(error) => {
+            emit_refusal(&error.to_string());
+            return 1;
+        }
+    };
+
+    let mut handle = match evo_storage::upgrade_snapshot::open_upgrade_database(&db_path).await {
+        Ok(handle) => handle,
+        Err(error) => {
+            emit_refusal(&error.to_string());
+            return 1;
+        }
+    };
+    let request = evo_storage::upgrade_snapshot::UpgradeSnapshotRequest {
+        name,
+        check_only: check,
+        accept_listed,
+        scan_options: evo_storage::upgrade_scan::UpgradeScanOptions {
+            now_ms: None,
+            current_tool_sources,
+        },
+    };
+    let result = evo_storage::upgrade_snapshot::run_upgrade_snapshot(&mut handle, &request).await;
+    let close_result = handle.close().await;
+    match (result, close_result) {
+        (Ok(outcome), Ok(())) => {
+            if outcome.exit_code == 1
+                && let Some(msg) = outcome.error.as_deref()
+            {
+                eprintln!("error: {msg}");
+            }
+            match serde_json::to_string(&outcome) {
+                Ok(line) => println!("{line}"),
+                Err(error) => {
+                    emit_refusal(&format!(
+                        "cannot serialize upgrade-snapshot output: {error}"
+                    ));
+                    return 1;
+                }
+            }
+            outcome.exit_code
+        }
+        (Err(error), _) => {
+            emit_refusal(&error.to_string());
+            1
+        }
+        (Ok(_), Err(error)) => {
+            emit_refusal(&format!(
+                "failed to close upgrade database cleanly: {error}"
+            ));
+            1
+        }
+    }
 }
 
 async fn shutdown_signal(health: evo_http::HealthControl) {
@@ -586,6 +772,45 @@ fn lock_directory(data: &Path) -> PathBuf {
     data_directory(data)
 }
 
+async fn register_structural_gateway_surface(
+    admin: &Context,
+    store: &Store,
+    protocol: StructuralProtocol,
+) -> Result<()> {
+    let original = serde_json::json!({"schema_version":"rsia.host_reviewed_declarations.v1","host":protocol.host_id(),"host_version":"1.0.0","declarations":[{"name":"model","value_type":"string","enum_values":[],"default":{"kind":"value","value":"disabled"}}]});
+    let source = ReviewedHostSourceEnvelopeV1 {
+        schema_version: "rsia.host_source_envelope.v1".into(),
+        source_kind: "reviewed_fixture".into(),
+        source_schema: "rsia.host_reviewed_declarations.v1".into(),
+        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+        original_utf8: serde_json::to_string(&original)?,
+    };
+    let raw_source = serde_json::to_string(&source)?;
+    evo_engine::hosts::register_reviewed_host_surface_json(
+        admin,
+        store,
+        protocol.surface_id(),
+        &raw_source,
+        HostSurfaceRegistrationV2 {
+            adapter_version: "1.0.0".into(),
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "model".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "Structural ToolOnly gateway supplies protocol materials; model execution remains runtime-owned".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+            retired: vec![],
+        },
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn bootstrap(
     data: &Path,
     namespace: &str,
@@ -595,30 +820,7 @@ async fn bootstrap(
     let initialized: Result<(HostService, HostPrepareConfig)> = async {
         let host = Context::new(namespace, GATEWAY_HOST_ACTOR, Role::Host)?;
         let admin = Context::new(namespace, "service-admin", Role::Admin)?;
-        let original = serde_json::json!({"schema_version":"rsia.host_reviewed_declarations.v1","host":protocol.host_id(),"host_version":"1.0.0","declarations":[{"name":"model","value_type":"string","enum_values":[],"default":{"kind":"value","value":"disabled"}}]});
-        let source = ReviewedHostSourceEnvelopeV1 {
-            schema_version: "rsia.host_source_envelope.v1".into(),
-            source_kind: "reviewed_fixture".into(),
-            source_schema: "rsia.host_reviewed_declarations.v1".into(),
-            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
-            original_utf8: serde_json::to_string(&original)?,
-        };
-        let raw_source = serde_json::to_string(&source)?;
-        evo_engine::hosts::register_reviewed_host_surface_json(
-            &admin, &store, protocol.surface_id(), &raw_source,
-            HostSurfaceRegistrationV2 {
-                adapter_version: "1.0.0".into(),
-                classifications: vec![HostSurfaceClassificationV2 {
-                    name: "model".into(), coverage: SurfaceCoverage::RuntimeOwned,
-                    mapped_field: None, consumer: None,
-                    reason: "Structural ToolOnly gateway supplies protocol materials; model execution remains runtime-owned".into(),
-                    renamed_from: None,
-                    test_ref: None,
-                    capability: None,
-                }],
-                retired: vec![],
-            }, None,
-        ).await?;
+        register_structural_gateway_surface(&admin, &store, protocol).await?;
         let prepare_config = HostPrepareConfig {
             profile_id: "default".into(),
             system_snapshot: SystemSnapshot {
@@ -809,7 +1011,8 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
-                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
+                | Command::McpBridge { .. }
+                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(anchor, Some(PathBuf::from("/anchor/rsia.sqlite3")));
             // absent by default
@@ -826,7 +1029,8 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
-                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
+                | Command::McpBridge { .. }
+                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
             }
         }
         let manage = ["rsia", "manage", "job.status"];
@@ -890,7 +1094,8 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
-                | Command::McpBridge { .. } => panic!("unexpected subcommand"),
+                | Command::McpBridge { .. }
+                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(data, Path::new("rsia.sqlite3"), "{command}");
             assert_eq!(lock_directory(&data), Path::new("."), "{command}");
@@ -1178,5 +1383,35 @@ mod ag168_complete_binding_tests {
                 stack.push(sub.clone());
             }
         }
+    }
+
+    #[test]
+    fn upgrade_snapshot_tool_source_loader_refuses_missing_http_or_mcp_definitions() {
+        let ok = collect_upgrade_tool_sources_with(
+            evo_http::typed_route_tool_source,
+            evo_mcp::current_tool_source,
+        )
+        .expect("all current tool sources");
+        let domains: std::collections::BTreeSet<&str> =
+            ok.iter().map(|s| s.domain.as_str()).collect();
+        assert_eq!(
+            domains,
+            std::collections::BTreeSet::from([
+                "http_protocol",
+                "mcp_protocol",
+                "registered_chat_wire_v1_adapter",
+            ])
+        );
+
+        let err_http = collect_upgrade_tool_sources_with(
+            || Err(evo_core::Error::Conflict("http source broken".into())),
+            evo_mcp::current_tool_source,
+        );
+        assert!(err_http.is_err(), "HTTP tool source failure must refuse");
+
+        let err_mcp = collect_upgrade_tool_sources_with(evo_http::typed_route_tool_source, || {
+            Err(evo_core::Error::Conflict("mcp source broken".into()))
+        });
+        assert!(err_mcp.is_err(), "MCP tool source failure must refuse");
     }
 }

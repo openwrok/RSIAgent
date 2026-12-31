@@ -83,6 +83,15 @@ pub enum ServiceRunIngress {
     McpBridge,
 }
 
+impl ServiceRunIngress {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::McpBridge => "mcp_bridge",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostRegistration {
@@ -123,7 +132,7 @@ pub(crate) fn service_run_body(value: &serde_json::Value) -> Option<ServiceRunSt
 
 /// Whether the artifact `id` with body `value` is a service run: the strict
 /// shape, its own id, and the edge to the snapshot it names (plan2:D-104).
-async fn valid_service_run_source(
+pub(crate) async fn valid_service_run_source(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
     id: &str,

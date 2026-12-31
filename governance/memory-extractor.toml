@@ -92,6 +92,7 @@ replacement = ":<n>"
 strip = '^(?:\./)+'
 reject = ['^/', '\\', '(?:^|/)\.\.(?:/|$)']
 
+# DRAFT / NOT FINAL: the sealed plan2:A1-07 check on 2026-12-30 did not pass; these admission rules may change while extraction remains disabled.
 # Ordinary error-message words allowed immediately after a secret word in a
 # report line or command (plan2:AM-11, plan2:D-64). Any other token after a
 # secret word (and optional connector) is masked.
