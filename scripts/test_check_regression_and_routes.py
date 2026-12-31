@@ -56,14 +56,21 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
         self.assertGreater(mt17.scanned_files, 50)
         self.assertEqual(mt17.hits, [])
 
-        mt19 = checker.check_mt19_route_surface(ROOT, stage="A-0a-Bind")
+        mt19 = checker.check_mt19_route_surface(ROOT, stage="A-1")
         self.assertEqual(mt19.errors, [], mt19.errors)
-        self.assertEqual(len(mt19.serve_routes), 14)
+        self.assertEqual(len(mt19.serve_routes), 15)
+        self.assertIn(("POST", "/v1/host/memory/ingest_trace"), mt19.serve_routes)
         self.assertEqual(len(mt19.bridge_tools), 4)
         self.assertEqual(mt19.bff_route_groups, 4)
         self.assertEqual(mt19.model_proxy_hits, [])
 
-        rc = checker.main(["--repo-root", str(ROOT), "--stage", "A-0a-Bind"])
+        earlier = checker.check_mt19_route_surface(ROOT, stage="A-0a-Bind")
+        self.assertTrue(
+            any("unexpected serve routes" in e and "/v1/host/memory/ingest_trace" in e for e in earlier.errors),
+            earlier.errors,
+        )
+
+        rc = checker.main(["--repo-root", str(ROOT), "--stage", "A-1"])
         self.assertEqual(rc, 0)
 
     def test_mt17_fails_when_test_entry_added_to_host_paths_and_hit_in_tree(self):
@@ -207,7 +214,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertNotEqual(res.errors, [])
             self.assertNotEqual(res.model_proxy_hits, [])
             self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
@@ -226,7 +233,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertEqual(res.model_proxy_hits, [])
             self.assertTrue(any("unexpected serve routes" in e and "/v1/debug/extra" in e for e in res.errors), res.errors)
 
@@ -240,7 +247,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 src.replace('router.route("/v2/health", get(v2_health))', "router", 1),
                 encoding="utf-8",
             )
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertTrue(any("/v2/health" in e for e in res.errors), res.errors)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,7 +258,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 src.replace('router.route("/v2/health", get(v2_health))', 'router.route("/v2/health", post(v2_health))', 1),
                 encoding="utf-8",
             )
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertNotEqual(res.errors, [])
 
     def test_mt19_rejects_extra_bridge_tool_and_model_proxy_in_bff(self):
@@ -265,7 +272,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 src.replace('"evo_inspect"', '"evo_proxy"', 1),
                 encoding="utf-8",
             )
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertTrue(any("bridge MCP tool set mismatch" in e for e in res.errors), res.errors)
 
         # Model-forwarding upstream path inside bff.mjs keeping exact 4 route kinds tests MODEL_PROXY_PATTERNS alone.
@@ -281,7 +288,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertEqual(res.bff_route_groups, 4)
             self.assertNotEqual(res.model_proxy_hits, [])
             self.assertNotEqual(res.errors, [])
@@ -292,7 +299,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     repo = self._minimal_mt19_repo(Path(tmp))
                     (repo / missing_rel).unlink()
-                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    res = checker.check_mt19_route_surface(repo, stage="A-1")
                     self.assertTrue(any(missing_rel in e for e in res.errors), res.errors)
 
     def test_mt19_rejects_router_mount_bypasses_and_routes_in_other_rs_files(self):
@@ -313,7 +320,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                     src = http_lib.read_text(encoding="utf-8")
                     self.assertIn(target, src)
                     http_lib.write_text(src.replace(target, f"{target}\n        {snippet}", 1), encoding="utf-8")
-                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    res = checker.check_mt19_route_surface(repo, stage="A-1")
                     self.assertNotEqual(res.errors, [], f"{label} must fail MT-19")
                     self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
 
@@ -330,7 +337,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                         '}\n',
                         encoding="utf-8",
                     )
-                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    res = checker.check_mt19_route_surface(repo, stage="A-1")
                     self.assertNotEqual(res.errors, [], f"{other_rel} route must fail MT-19")
                     self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
 
@@ -350,7 +357,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertNotEqual(res.errors, [], "route after #[cfg(test)] item must fail MT-19")
             self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
 
@@ -368,7 +375,7 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            res = checker.check_mt19_route_surface(repo, stage="A-1")
             self.assertEqual(res.errors, [], res.errors)
 
     def test_mt17_registered_host_path_exceptions_are_per_file_bounded_and_never_exempt_training_terms(self):

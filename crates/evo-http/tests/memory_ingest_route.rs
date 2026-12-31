@@ -1002,3 +1002,173 @@ async fn ingest_trace_http_with_echo_and_diff_secret_refuses_zero_writes_under_k
     assert_eq!(count_rows(&f.db_path, "code_rounds").await, 0);
     assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
 }
+
+async fn raw_http_exchange(
+    addr: std::net::SocketAddr,
+    header_block: &str,
+    chunks: &[&[u8]],
+) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(header_block.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    for chunk in chunks {
+        if stream.write_all(chunk).await.is_err() {
+            break;
+        }
+    }
+    let _ = stream.flush().await;
+
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut buf = Vec::new();
+        let mut header_end = None;
+        let mut content_len: Option<usize> = None;
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let head = std::str::from_utf8(&buf[..pos]).unwrap();
+                for line in head.lines().skip(1) {
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = val.trim().parse::<usize>().ok();
+                    }
+                }
+            }
+            if let (Some(end), Some(len)) = (header_end, content_len)
+                && buf.len() >= end + len
+            {
+                break;
+            }
+        }
+        buf
+    })
+    .await
+    .expect("server must respond immediately without waiting for unread request body");
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid HTTP response");
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body_bytes = &raw[split + 4..];
+    let body: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|e| {
+        panic!(
+            "expected JSON body (status={status}), got {:?}: {e}",
+            String::from_utf8_lossy(body_bytes)
+        )
+    });
+    (status, body)
+}
+
+#[tokio::test]
+async fn ingest_trace_authenticates_before_reading_request_body_and_enforces_chunked_2mib_cap() {
+    let f = build_multi_identity_fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let app = f.app.clone();
+        async move {
+            let _ = axum::serve(listener, app).await;
+        }
+    });
+
+    // 1. Missing bearer token with Content-Length: 2 MiB and ZERO body bytes sent
+    //    must fail immediately with 401 without waiting for or buffering the body.
+    let (s, b) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /v1/host/memory/ingest_trace HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {MAX_INGEST_BODY_BYTES}\r\n\r\n"
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 401, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "bearer_token_required"}}));
+
+    // 2. Invalid bearer token with chunked transfer encoding and ZERO chunks sent -> immediate 401.
+    let (s, b) = raw_http_exchange(
+        addr,
+        "POST /v1/host/memory/ingest_trace HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer WRONG-TOKEN-0123456789012345\r\nTransfer-Encoding: chunked\r\n\r\n",
+        &[],
+    )
+    .await;
+    assert_eq!(s, 401, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "invalid_bearer_token"}}));
+
+    // 3. Non-Host token (Agent) with Content-Length: 2 MiB and ZERO body bytes sent -> immediate 403.
+    let (s, b) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /v1/host/memory/ingest_trace HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Length: {MAX_INGEST_BODY_BYTES}\r\n\r\n"
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 403, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "forbidden"}}));
+
+    // 4. Unauthenticated request with Content-Length > 2 MiB and ZERO body bytes -> immediate 401
+    //    (auth precedes size check); authenticated Host with Content-Length > 2 MiB and ZERO body
+    //    bytes -> immediate 413 payload_too_large without reading body bytes.
+    let over_2m = MAX_INGEST_BODY_BYTES + 1;
+    let (s, b) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /v1/host/memory/ingest_trace HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {over_2m}\r\n\r\n"
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 401, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "bearer_token_required"}}));
+
+    let (s, b) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /v1/host/memory/ingest_trace HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {HOST_CLAUDE_TOKEN}\r\nContent-Length: {over_2m}\r\n\r\n"
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 413, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "payload_too_large"}}));
+
+    // 5. Authenticated Host sending a chunked >2 MiB body (no Content-Length) -> 413 payload_too_large.
+    let chunk_payload = " ".repeat(65_536);
+    let one_chunk = format!("10000\r\n{chunk_payload}\r\n");
+    let mut chunk_slices: Vec<&[u8]> = vec![one_chunk.as_bytes(); 33];
+    chunk_slices.push(b"0\r\n\r\n");
+    let (s, b) = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /v1/host/memory/ingest_trace HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {HOST_CLAUDE_TOKEN}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ),
+        &chunk_slices,
+    )
+    .await;
+    assert_eq!(s, 413, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "payload_too_large"}}));
+
+    server.abort();
+    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
+    assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
+}

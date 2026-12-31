@@ -774,13 +774,10 @@ fn register_management_routes(router: Router<AppState>) -> Router<AppState> {
 
 /// Trace ingest route group, outside the shared 64 KiB route-level body limit (plan2:A1-15).
 fn register_memory_ingest_routes(router: Router<AppState>) -> Router<AppState> {
-    router
-        .route(
-            "/v1/host/memory/ingest_trace",
-            post(memory_ingest::ingest_trace),
-        )
-        .layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES))
-        .layer(RequestBodyLimitLayer::new(MAX_INGEST_BODY_BYTES))
+    router.route(
+        "/v1/host/memory/ingest_trace",
+        post(memory_ingest::ingest_trace).layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES)),
+    )
 }
 
 async fn normalize_payload_too_large(request: Request, next: Next) -> Response {

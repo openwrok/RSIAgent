@@ -6,7 +6,8 @@ use evo_core::{Context, Role, hash};
 use evo_engine::memory_extract::candidates::Extraction;
 use evo_engine::memory_extract::prepare::{DiffInput, TraceEvent};
 use evo_engine::memory_ingest::{
-    HostAttribution, IngestDeadlineConfig, IngestError, execute_ingest_trace_with_permit,
+    HostAttribution, IngestDeadlineConfig, IngestError, MAX_CONCURRENT_EXTRACTIONS,
+    execute_ingest_trace_with_permit, execute_ingest_trace_with_permit_and_slots,
     parse_ingest_request,
 };
 use evo_engine::service::HostService;
@@ -493,5 +494,167 @@ async fn echo_truncation_diff_redaction_and_write_lock_503_hold_in_pipeline() {
     .unwrap();
     assert!(!after_unlock.replayed);
     assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 2);
+    assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+}
+
+#[tokio::test]
+async fn extraction_concurrency_cap_bounds_timed_out_spawn_blocking_threads() {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    assert_eq!(MAX_CONCURRENT_EXTRACTIONS, 8);
+    let env = setup().await;
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    struct ReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_on_unwind = ReleaseGuard(Arc::clone(&gate));
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (exited_tx, exited_rx) = mpsc::channel::<()>();
+
+    let short = IngestDeadlineConfig {
+        hard_deadline: Duration::from_millis(250),
+        extract_timeout: Duration::from_millis(40),
+        write_timeout: Duration::from_millis(100),
+    };
+
+    // 1. Two blocking extractions time out at the caller while their blocking threads
+    //    keep running and hold both concurrency slots.
+    let spawn_blocking_call = |ingest_id: &str| {
+        let store = env.service.store().clone();
+        let host = env.host.clone();
+        let attr = env.attribution.clone();
+        let req = parse_ingest_request(&sample_payload(
+            &env,
+            ingest_id,
+            "run-with-session",
+            "proj:cap",
+        ))
+        .unwrap();
+        let slots = Arc::clone(&slots);
+        let gate = Arc::clone(&gate);
+        let entered_tx = entered_tx.clone();
+        let exited_tx = exited_tx.clone();
+        tokio::spawn(async move {
+            execute_ingest_trace_with_permit_and_slots(
+                ExtractionPermit::test_only_bypass_kill_switch(),
+                &store,
+                &host,
+                &attr,
+                req,
+                Instant::now(),
+                short,
+                &slots,
+                move |events, diff| {
+                    let _ = entered_tx.send(());
+                    let (lock, cvar) = &*gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
+                    }
+                    drop(released);
+                    let res = prepare_only_extractor(events, diff);
+                    let _ = exited_tx.send(());
+                    res
+                },
+            )
+            .await
+        })
+    };
+
+    let h1 = spawn_blocking_call("ing-slot-1");
+    let h2 = spawn_blocking_call("ing-slot-2");
+
+    let e1 = h1.await.unwrap().unwrap_err();
+    let e2 = h2.await.unwrap().unwrap_err();
+    assert!(matches!(e1, IngestError::BudgetExceeded));
+    assert!(matches!(e2, IngestError::BudgetExceeded));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(slots.available_permits(), 0);
+
+    // 2. A 3rd request arriving while the 2 timed-out blocking threads still run fails
+    //    closed immediately with BudgetExceeded without spawning or invoking extractor.
+    let called_3 = Arc::new(AtomicBool::new(false));
+    let called_3_clone = Arc::clone(&called_3);
+    let p3 = parse_ingest_request(&sample_payload(
+        &env,
+        "ing-slot-3",
+        "run-with-session",
+        "proj:cap",
+    ))
+    .unwrap();
+    let err3 = execute_ingest_trace_with_permit_and_slots(
+        ExtractionPermit::test_only_bypass_kill_switch(),
+        env.service.store(),
+        &env.host,
+        &env.attribution,
+        p3,
+        Instant::now(),
+        IngestDeadlineConfig::PRODUCTION,
+        &slots,
+        move |events, diff| {
+            called_3_clone.store(true, Ordering::SeqCst);
+            prepare_only_extractor(events, diff)
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err3, IngestError::BudgetExceeded));
+    assert!(
+        !called_3.load(Ordering::SeqCst),
+        "extractor must not run when all concurrency slots are occupied"
+    );
+    assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
+    assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+
+    // 3. Once the timed-out blocking threads finish and drop their owned permits,
+    //    new requests succeed normally.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    for _ in 0..50 {
+        if slots.available_permits() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(slots.available_permits(), 2);
+
+    let p4 = parse_ingest_request(&sample_payload(
+        &env,
+        "ing-slot-4",
+        "run-with-session",
+        "proj:cap",
+    ))
+    .unwrap();
+    let resp4 = execute_ingest_trace_with_permit_and_slots(
+        ExtractionPermit::test_only_bypass_kill_switch(),
+        env.service.store(),
+        &env.host,
+        &env.attribution,
+        p4,
+        Instant::now(),
+        IngestDeadlineConfig::PRODUCTION,
+        &slots,
+        prepare_only_extractor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp4.status, IngestStatus::NoCandidates);
+    assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
     assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
 }

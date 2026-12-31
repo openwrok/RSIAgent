@@ -21,12 +21,17 @@ use evo_storage::memory::ingest::{
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const INGEST_SCHEMA_VERSION: &str = "rsia.memory_ingest.v1";
 pub const INGEST_HARD_DEADLINE: Duration = Duration::from_millis(1_200);
 pub const INGEST_EXTRACT_TIMEOUT: Duration = Duration::from_millis(500);
 pub const INGEST_WRITE_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// Upper bound on concurrent off-lock `spawn_blocking` extraction tasks across
+/// the process, including timed-out tasks whose blocking thread has not yet
+/// exited (plan2:D-38).
+pub const MAX_CONCURRENT_EXTRACTIONS: usize = 8;
 pub const MAX_TRACE_EVENTS: usize = 2_000;
 pub const MAX_DIFF_BYTES: usize = 1_048_576;
 pub const MAX_ROLE_TAG_BYTES: usize = 64;
@@ -523,6 +528,11 @@ async fn run_preflight(
     .map_err(IngestError::from)
 }
 
+fn production_extraction_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EXTRACTIONS)))
+}
+
 pub(crate) async fn execute_ingest_trace(
     store: &Store,
     caller: &Context,
@@ -554,6 +564,7 @@ pub(crate) async fn execute_ingest_trace(
         resolved_scope_id,
         deadline,
         config,
+        production_extraction_semaphore(),
         |events, diff| extract_if_enabled(true, events, diff),
     )
     .await
@@ -576,6 +587,38 @@ where
         + Send
         + 'static,
 {
+    execute_ingest_trace_with_permit_and_slots(
+        permit,
+        store,
+        caller,
+        attribution,
+        request,
+        t0,
+        config,
+        production_extraction_semaphore(),
+        extractor,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_ingest_trace_with_permit_and_slots<F>(
+    permit: ExtractionPermit,
+    store: &Store,
+    caller: &Context,
+    attribution: &HostAttribution,
+    request: ParsedIngestRequest,
+    t0: Instant,
+    config: IngestDeadlineConfig,
+    extraction_slots: &Arc<tokio::sync::Semaphore>,
+    extractor: F,
+) -> Result<IngestResponse, IngestError>
+where
+    F: FnOnce(&[TraceEvent], Option<DiffInput<'_>>) -> evo_core::Result<Extraction>
+        + Send
+        + 'static,
+{
     let deadline = t0 + config.hard_deadline;
     let resolved_scope_id =
         match run_preflight(store, caller, attribution, &request, deadline).await? {
@@ -591,6 +634,7 @@ where
         resolved_scope_id,
         deadline,
         config,
+        extraction_slots,
         extractor,
     )
     .await
@@ -606,6 +650,7 @@ async fn execute_after_preflight<F>(
     resolved_scope_id: String,
     deadline: Instant,
     config: IngestDeadlineConfig,
+    extraction_slots: &Arc<tokio::sync::Semaphore>,
     extractor: F,
 ) -> Result<IngestResponse, IngestError>
 where
@@ -613,19 +658,25 @@ where
         + Send
         + 'static,
 {
-    // 2. Off-lock deterministic extraction under hard 500 ms timeout (plan2:D-38).
+    // 2. Off-lock deterministic extraction under hard 500 ms timeout and
+    //    bounded blocking-pool concurrency (plan2:D-38). The owned permit moves
+    //    into `spawn_blocking` so timed-out threads keep counting until exit.
     let extract_budget = config
         .extract_timeout
         .min(deadline.saturating_duration_since(Instant::now()));
     if extract_budget.is_zero() {
         return Err(IngestError::BudgetExceeded);
     }
+    let slot = Arc::clone(extraction_slots)
+        .try_acquire_owned()
+        .map_err(|_| IngestError::BudgetExceeded)?;
     let events_for_extract = request.trace_events.clone();
     let diff_for_extract = request
         .workspace_diff_attachment
         .as_ref()
         .map(|att| (att.diff.clone(), att.exact_replayable));
     let extract_handle = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         let diff_input = diff_for_extract
             .as_ref()
             .map(|(diff, exact_replayable)| DiffInput {
@@ -851,6 +902,7 @@ mod tests {
         assert_eq!(INGEST_HARD_DEADLINE, Duration::from_millis(1_200));
         assert_eq!(INGEST_EXTRACT_TIMEOUT, Duration::from_millis(500));
         assert_eq!(INGEST_WRITE_TIMEOUT, Duration::from_millis(1_000));
+        assert_eq!(MAX_CONCURRENT_EXTRACTIONS, 8);
     }
 
     #[test]

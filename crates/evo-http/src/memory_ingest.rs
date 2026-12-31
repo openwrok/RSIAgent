@@ -6,8 +6,8 @@ use crate::{HttpError, HttpState, parse_unique_value, reject_body_identity, to_j
 use axum::{
     Json,
     body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{FromRequest, Request, State},
+    http::{StatusCode, header::CONTENT_LENGTH},
 };
 use evo_core::Role;
 use evo_core::error_codes::{ConflictClassification, classify_conflict_message};
@@ -17,11 +17,12 @@ use std::time::Instant;
 
 pub(crate) async fn ingest_trace(
     State(state): State<HttpState>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let received_at = Instant::now();
-    let identity = state.auth.authenticate_identity(&headers)?;
+    // Authenticate and authorize the Host identity before buffering up to 2 MiB
+    // of request body so unauthenticated or non-Host traffic reads zero body bytes.
+    let identity = state.auth.authenticate_identity(request.headers())?;
     let caller = identity.context()?;
     caller.require(&[Role::Host])?;
     if caller.namespace() != state.service.trusted_namespace()
@@ -29,6 +30,33 @@ pub(crate) async fn ingest_trace(
     {
         return Err(HttpError::new(StatusCode::FORBIDDEN, "forbidden"));
     }
+    if let Some(len) = request
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && len > crate::MAX_INGEST_BODY_BYTES as u64
+    {
+        return Err(HttpError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+        ));
+    }
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(bytes) => bytes,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return Err(HttpError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                ));
+            }
+            return Err(HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_memory_ingest_trace_payload",
+            ));
+        }
+    };
     let raw = parse_unique_value(&body, "invalid_memory_ingest_trace_payload")?;
     reject_body_identity(&raw)?;
     let request = parse_ingest_request(&raw).map_err(ingest_error_to_http)?;

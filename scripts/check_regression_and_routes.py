@@ -824,7 +824,7 @@ def _check_bff_routes(repo_root: Path, res: Mt19Result) -> None:
         )
 
 
-def check_mt19_route_surface(repo_root: Path, stage: str = "A-0a-Bind") -> Mt19Result:
+def check_mt19_route_surface(repo_root: Path, stage: str = "A-1") -> Mt19Result:
     res = Mt19Result(stage=stage)
     if stage not in PHASE_ORDER:
         res.errors.append(f"unknown route stage: {stage}")
@@ -881,7 +881,7 @@ def check_mt19_route_surface(repo_root: Path, stage: str = "A-0a-Bind") -> Mt19R
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run MT-17 regression scan and MT-19 route surface check.")
     parser.add_argument("--repo-root", default=".", help="Repository root path")
-    parser.add_argument("--stage", default="A-0a-Bind", choices=PHASE_ORDER, help="Expected serve route stage")
+    parser.add_argument("--stage", default="A-1", choices=PHASE_ORDER, help="Expected serve route stage")
     parser.add_argument("--only-mt17", action="store_true", help="Run only MT-17 regression scan")
     parser.add_argument("--only-mt19", action="store_true", help="Run only MT-19 route surface check")
     args = parser.parse_args(argv)
