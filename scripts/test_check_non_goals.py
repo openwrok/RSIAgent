@@ -218,6 +218,38 @@ class CheckNonGoalsTest(unittest.TestCase):
     def test_n07_rejects_nonempty_verified_benefit_or_relaxed_attached_status(self) -> None:
         p = self.repo / "crates/evo-engine/src/service.rs"
         orig = p.read_text(encoding="utf-8")
+
+        # Positive cases: SQL/text string literals mentioning column names (including raw
+        # multiline strings) and code pinning attached_status to "not_claimed" must pass.
+        positive_snippets = (
+            (
+                "sql_string_column_names",
+                '\nconst Q: &str = "SELECT json_object(\'attached_status\',attached_status,\'verified_benefit\',verified_benefit) FROM t";\n',
+            ),
+            (
+                "raw_multiline_sql_string",
+                '\nconst Q2: &str = r#"\nSELECT \'attached_status\',attached_status\nFROM t WHERE attached_status = \'claimed\'\n"#;\n',
+            ),
+            (
+                "line_continued_sql_string",
+                '\nconst Q3: &str = "SELECT \\\n \'attached_status\',attached_status,\'id\' FROM t";\n',
+            ),
+            (
+                "code_assign_not_claimed",
+                '\nfn keep_not_claimed(r: &mut Receipt) { r.attached_status = "not_claimed".into(); let _ = Receipt { attached_status: "not_claimed".to_string() }; }\n',
+            ),
+        )
+        for label, snippet in positive_snippets:
+            with self.subTest(positive=label):
+                p.write_text(orig + snippet, encoding="utf-8")
+                self.assertEqual(
+                    self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-07")["status"],
+                    "pass",
+                )
+        p.write_text(orig, encoding="utf-8")
+
+        # Negative cases: actual Rust code mutating, initializing, assigning, or shorthanding
+        # verified_benefit or attached_status must fail.
         for label, mutated in (
             (
                 "nonempty_init",
@@ -233,11 +265,31 @@ class CheckNonGoalsTest(unittest.TestCase):
             ),
             (
                 "field_shorthand_only",
-                orig + '\nfn shorthand_vb(verified_benefit: Vec<String>) -> R { R { verified_benefit } }\n',
+                orig + "\nfn shorthand_vb(v: Vec<String>) -> R { let verified_benefit = v; R { verified_benefit } }\n",
             ),
             (
                 "field_shorthand_mixed",
-                orig + '\nfn shorthand_vb2(verified_benefit: Vec<String>) -> R { R { a: 1, verified_benefit, b: 2 } }\n',
+                orig + "\nfn shorthand_vb2(v: Vec<String>) -> R { let verified_benefit = v; R { a: 1, verified_benefit, b: 2 } }\n",
+            ),
+            (
+                "attached_shorthand_only",
+                orig + "\nfn shorthand_as(v: String) -> R { let attached_status = v; R { attached_status } }\n",
+            ),
+            (
+                "attached_shorthand_mixed",
+                orig + "\nfn shorthand_as2(v: String) -> R { let attached_status = v; R { a: 1, attached_status, b: 2 } }\n",
+            ),
+            (
+                "attached_init_claimed",
+                orig + '\nfn init_as() -> R { R { attached_status: "claimed".into() } }\n',
+            ),
+            (
+                "attached_assign_claimed",
+                orig + '\nfn assign_as(r: &mut R) { r.attached_status = "claimed".into(); }\n',
+            ),
+            (
+                "attached_assign_var",
+                orig + "\nfn assign_as_var(r: &mut R, status: String) { r.attached_status = status; }\n",
             ),
         ):
             with self.subTest(case=label):

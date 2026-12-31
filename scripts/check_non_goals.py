@@ -46,32 +46,59 @@ def _read_text(path: Path) -> str:
 
 
 # Single C-level regex scanning Rust literals and comment boundaries cleanly.
+# Note: `\\[\s\S]` (not `\\.`) is required so Rust `\<newline>` string line
+# continuations inside string literals never desynchronize quote matching.
 _RUST_LEX_RE = re.compile(
-    r'(?P<raw>b?r(#*)"[\s\S]*?"\2)'
-    r'|(?P<str>b?"(?:\\.|[^"\\])*")'
-    r"|(?P<chr>b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])')"
+    r'(?P<raw>(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\2)'
+    r'|(?P<str>(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*")'
+    r"|(?P<chr>(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])')"
     r"|(?P<line>//[^\n]*)"
     r"|(?P<bopen>/\*)"
     r"|(?P<bclose>\*/)"
 )
 _RUST_SCAN_RE = re.compile(
-    r'b?r(#*)"[\s\S]*?"\1'
-    r'|b?"(?:\\.|[^"\\])*"'
-    r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'"
+    r'(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\1'
+    r'|(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*"'
+    r"|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
     r"|(?P<tok>[{}\[\];])"
 )
 _RUST_PAREN_RE = re.compile(
-    r'b?r(#*)"[\s\S]*?"\1'
-    r'|b?"(?:\\.|[^"\\])*"'
-    r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'"
+    r'(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\1'
+    r'|(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*"'
+    r"|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
     r"|(?P<tok>[()])"
 )
 _RUST_DELIM_RE = re.compile(
-    r'b?r(#*)"[\s\S]*?"\1'
-    r'|b?"(?:\\.|[^"\\])*"'
-    r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'"
+    r'(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\1'
+    r'|(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*"'
+    r"|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
     r"|(?P<tok>[{}\[\](),])"
 )
+_RUST_STRING_RE = re.compile(
+    r'(?P<raw>(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\2)'
+    r'|(?P<str>(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*")'
+    r"|(?P<chr>(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])')"
+)
+
+
+def _strip_rust_string_literals(src: str, *, preserve: frozenset[str] = frozenset()) -> str:
+    """Replace Rust string/char literals with empty placeholders while keeping line boundaries.
+
+    Intended only for Rust-code syntax checks (such as N-07 field shorthands and
+    assignments). Rules that inspect SQL inside strings (such as N-13 skill_fts)
+    must continue reading the unstripped source.
+    """
+
+    def _replace(match: re.Match[str]) -> str:
+        lit = match.group(0)
+        if lit in preserve:
+            return lit
+        if match.lastgroup == "chr":
+            return "''"
+        newlines = "\n" * lit.count("\n")
+        return '""' + newlines
+
+    return _RUST_STRING_RE.sub(_replace, src)
 
 
 def _strip_rust_comments(src: str) -> str:
@@ -379,7 +406,9 @@ def _check_n06(repo: Path) -> tuple[str, str]:
 def _check_n07(repo: Path, prod: dict[str, str]) -> tuple[str, str]:
     bad_vb: list[str] = []
     bad_attached: list[str] = []
-    for rel, src in prod.items():
+    preserve_not_claimed = frozenset({'"not_claimed"'})
+    for rel, raw_src in prod.items():
+        src = _strip_rust_string_literals(raw_src, preserve=preserve_not_claimed)
         # Match struct field initializers `verified_benefit: <expr>,` (skip struct field type decls `Vec<String>`).
         for m in re.finditer(r"\bverified_benefit\s*:\s*([^,}\n]+)", src):
             rhs = m.group(1).strip()
@@ -400,7 +429,8 @@ def _check_n07(repo: Path, prod: dict[str, str]) -> tuple[str, str]:
             bad_vb.append(f"{rel}: struct field shorthand verified_benefit")
         for m in re.finditer(r"\battached_status\s*:\s*([^,}\n]+)", src):
             rhs = m.group(1).strip()
-            if rhs in ("String", "&'static str", "AttachedStatus") or rhs.startswith(("Option<", "&")):
+            type_rhs = rhs.split(")", 1)[0].strip() if "(" not in rhs else rhs
+            if type_rhs in ("String", "&'static str", "AttachedStatus") or type_rhs.startswith(("Option<", "&")):
                 continue
             if not re.fullmatch(
                 r'(?:"not_claimed"(?:\.(?:into|to_string|to_owned)\(\))?|AttachedStatus::NotClaimed)',
