@@ -143,6 +143,56 @@ const PINNED: [Row; 51] = [
     ("lineage_sources", Some("MAX_LINEAGE_SOURCES"), Some(256), None, None),
 ];
 
+/// Every planned test in `governance/planned-tests.json` that no capacity limit
+/// entry cites directly, pinned so silently deleting any of them fails review.
+const PINNED_STANDALONE_TESTS: [&str; 45] = [
+    "memory_bank_counters_equal_the_row_counts",
+    "memory_bank_counters_hold_around_snapshot_promotion_and_correction",
+    "memory_tables_are_deleted_from_only_on_the_three_paths",
+    "evo_prepare_descriptor_negotiates_protocol_version_two",
+    "evo_prepare_v1_input_keeps_its_meaning",
+    "prepare_v2_payload_hash_covers_only_the_client_request",
+    "memory_bank_create_applies_and_audits_once",
+    "memory_bank_create_refuses_with_zero_writes",
+    "memory_bank_configure_applies_and_audits_once",
+    "memory_bank_configure_refuses_with_zero_writes",
+    "memory_bank_archive_applies_and_audits_once",
+    "memory_bank_archive_refuses_with_zero_writes",
+    "memory_records_archive_applies_and_audits_once",
+    "memory_records_archive_refuses_with_zero_writes",
+    "memory_cleanup_run_applies_and_audits_once",
+    "memory_cleanup_run_refuses_with_zero_writes",
+    "v1_health_enforces_auth_roles_zero_side_effects_and_exact_schema_fields",
+    "v2_health_serves_every_field_to_the_four_roles_without_writing",
+    "phase_two_names_are_refused_over_http_without_writing",
+    "registry_matches_the_phase_two_table_exactly",
+    "restore_scrub_erases_revoked_memory_content",
+    "restore_scrub_refuses_without_a_trusted_revocation_anchor",
+    "prepare_v2_request_digest_includes_memory_context",
+    "prepare_injects_only_an_approved_or_enabled_memory_policy",
+    "prepare_without_policy_or_arm_behaves_as_without_evolution",
+    "v4_accepted_vectors",
+    "a_missing_ninth_origin_is_invalid",
+    "v3_vector_replays_and_its_bytes_are_unchanged",
+    "strict_structure_and_origin_set",
+    "each_version_reads_only_its_own_shape",
+    "staging_accepts_a_v3_parent_with_a_v4_child",
+    "ephemeral_eval_loads_the_arm_bundle_without_approval",
+    "an_import_source_artifact_is_revocable",
+    "a_memory_record_is_revocable_at_the_direct_entry",
+    "a_service_run_is_revocable_at_the_direct_entry",
+    "eligibility_and_collision_check_cover_three_source_kinds",
+    "tombstone_dependency_is_found_for_memory_record",
+    "cleanup_allowlist_recognises_service_run_and_memory_record",
+    "capacity_frees_a_cleaned_memory_record_source",
+    "upstream_walk_follows_memory_record_state",
+    "restore_accepts_trusted_memory_record_tombstones",
+    "service_run_archive_rewrites_only_eligible_runs",
+    "archived_run_refuses_new_work_and_replays_old_ingest",
+    "archived_run_stays_a_revocation_source",
+    "archived_run_leaves_the_run_count",
+];
+
 fn check_pinned(limits: &[Value]) -> Result<(), String> {
     if limits.len() != PINNED.len() {
         return Err(format!("{} limits, {} pinned", limits.len(), PINNED.len()));
@@ -203,6 +253,7 @@ fn check(limits: &Value, planned: &Value) -> Result<(), String> {
 
     let mut names = HashSet::new();
     let mut limit_names = Vec::new();
+    let mut cited_tests = HashSet::new();
     for entry in list(limits, "limits")? {
         let name = text(entry, "name")?;
         if !names.insert(name) {
@@ -224,18 +275,15 @@ fn check(limits: &Value, planned: &Value) -> Result<(), String> {
                 return Err(format!("{name}: {days}_archived is not above {days}"));
             }
         }
+        if !entry["raised_by"].is_null() || !entry["current"].is_null() {
+            return Err(format!("{name}: stale raised_by/current override"));
+        }
         match entry["constant"].as_str() {
             Some(constant_name) => {
                 let value = constant(constant_name)
                     .ok_or_else(|| format!("{name}: unknown constant {constant_name}"))?;
                 let limit = entry["limit"].as_u64().ok_or(format!("{name}: no limit"))?;
-                // A limit that a later change raises records the value still in code.
-                let agrees = if entry["raised_by"].is_string() {
-                    entry["current"].as_u64() == Some(value) && limit > value
-                } else {
-                    limit == value
-                };
-                if !agrees {
+                if limit != value {
                     return Err(format!("{name}: {limit} disagrees with {value}"));
                 }
             }
@@ -244,9 +292,13 @@ fn check(limits: &Value, planned: &Value) -> Result<(), String> {
             }
         }
         for test in list(entry, "tests")? {
-            if !test.as_str().is_some_and(|t| tests.contains(t)) {
+            let Some(test_name) = test.as_str() else {
+                return Err(format!("{name}: unknown test {test}"));
+            };
+            if !tests.contains(test_name) {
                 return Err(format!("{name}: unknown test {test}"));
             }
+            cited_tests.insert(test_name);
         }
         if let Some(limit_name) = entry["limit_name"].as_str() {
             let known = MemoryLimit::ALL
@@ -264,7 +316,25 @@ fn check(limits: &Value, planned: &Value) -> Result<(), String> {
             return Err(format!("{} must appear exactly once", limit.name()));
         }
     }
-    check_pinned(list(limits, "limits")?)
+    check_pinned(list(limits, "limits")?)?;
+    let unreferenced: HashSet<&str> = tests.difference(&cited_tests).copied().collect();
+    let pinned_standalone: HashSet<&str> = PINNED_STANDALONE_TESTS.into_iter().collect();
+    if unreferenced != pinned_standalone {
+        let mut missing: Vec<&str> = pinned_standalone
+            .difference(&unreferenced)
+            .copied()
+            .collect();
+        let mut extra: Vec<&str> = unreferenced
+            .difference(&pinned_standalone)
+            .copied()
+            .collect();
+        missing.sort_unstable();
+        extra.sort_unstable();
+        return Err(format!(
+            "unreferenced planned tests drift: missing={missing:?} extra={extra:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn registers() -> (Value, Value) {
@@ -378,4 +448,56 @@ fn a_present_test_that_is_not_in_its_file_is_reported() {
     let (limits, mut planned) = registers();
     planned["tests"][0]["state"] = "present".into();
     assert!(check(&limits, &planned).is_err());
+}
+
+#[test]
+fn a_removed_unreferenced_planned_test_is_reported() {
+    for target in [
+        "memory_tables_are_deleted_from_only_on_the_three_paths",
+        "memory_bank_counters_equal_the_row_counts",
+        "memory_bank_counters_hold_around_snapshot_promotion_and_correction",
+        "archived_run_leaves_the_run_count",
+    ] {
+        let (limits, mut planned) = registers();
+        let list = planned["tests"].as_array_mut().unwrap();
+        let before = list.len();
+        list.retain(|entry| entry["function"] != target);
+        assert_eq!(list.len(), before - 1, "{target}");
+        let error = check(&limits, &planned).unwrap_err();
+        assert!(
+            error.contains("unreferenced planned tests drift") && error.contains(target),
+            "{target}: {error}"
+        );
+    }
+}
+
+#[test]
+fn an_unpinned_standalone_planned_test_is_reported() {
+    let (limits, mut planned) = registers();
+    planned["tests"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "file": "crates/evo-storage/tests/memory_capacity.rs",
+            "function": "extra_unpinned_standalone_test",
+            "clause": "plan2:A1-13",
+            "state": "planned",
+            "asserts": ["example"]
+        }));
+    let error = check(&limits, &planned).unwrap_err();
+    assert!(
+        error.contains("unreferenced planned tests drift")
+            && error.contains("extra_unpinned_standalone_test"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_stale_raised_by_entry_is_reported() {
+    let error = edited(|l| {
+        let i = at(l, "runs");
+        l[i]["raised_by"] = "future".into();
+        l[i]["current"] = 1000.into();
+    });
+    assert!(error.contains("raised_by"), "{error}");
 }
