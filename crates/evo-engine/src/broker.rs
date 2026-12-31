@@ -296,9 +296,10 @@ impl ModelTransport for DisabledModelTransport {
 /// reservation transaction (plan2:D-123, plan2:LC-06a).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum StepSourceRegistration {
-    /// Legacy callers. If a `DevelopmentControlSelector` names a persisted
-    /// `DevelopmentStepControlV1`, step-control containment and registration
-    /// are still enforced automatically.
+    /// Legacy callers without a step control: registers `request.source_closure`
+    /// directly. If `development_control` names a persisted
+    /// `DevelopmentStepControlV1`, reservation is refused with `Error::Conflict`
+    /// and zero writes (base controls and absent records remain allowed).
     #[default]
     Legacy,
     /// `optimization.step` (v2) or non-improver `exploration.step`: requires a
@@ -344,7 +345,6 @@ async fn resolve_reservation_sources_in_session(
         .map(crate::model::ReadBoundModelRequest::binding_closure_run_ids)
         .unwrap_or_default();
 
-    let _ = (development_control, bound);
     match registration {
         StepSourceRegistration::StopDecisionForbidden => Err(Error::Conflict(
             "stop_decision_reservation_forbidden".into(),
@@ -425,13 +425,33 @@ async fn resolve_reservation_sources_in_session(
                 Err(error) => Err(error),
             }
         }
-        StepSourceRegistration::Legacy => Ok(ReservationSourcesOutcome::Sources(
-            request
-                .source_closure
-                .iter()
-                .map(|source| source.id.clone())
-                .collect(),
-        )),
+        StepSourceRegistration::Legacy => {
+            if let Some(selector) = development_control {
+                match crate::step_control::resolve_development_control_in_session(
+                    session,
+                    ctx,
+                    &selector.id,
+                    crate::step_control::ControlReadMode::AccountingReadOnly,
+                )
+                .await
+                {
+                    Ok(resolved) if resolved.step_control.is_some() => {
+                        return Err(Error::Conflict(
+                            "legacy_registration_refuses_step_control".into(),
+                        ));
+                    }
+                    Ok(_) | Err(Error::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(ReservationSourcesOutcome::Sources(
+                request
+                    .source_closure
+                    .iter()
+                    .map(|source| source.id.clone())
+                    .collect(),
+            ))
+        }
     }
 }
 
@@ -3952,14 +3972,14 @@ mod pre_dispatch_tests {
             "RequiredStepControl must refuse step omitting parent lineage L: {err_req:?}"
         );
 
-        // Legacy registration never silently upgrades to a step control: it
-        // registers only `request.source_closure` even if a step selector is passed.
+        // Legacy registration refuses any selector naming a persisted step control
+        // (zero reservation), while still allowing base controls and absent ids.
         let sel_missing = DevelopmentControlSelector {
             kind: crate::development::CONTROL_KIND.into(),
             namespace: "ns-lin".into(),
             id: step_missing_l.id.clone(),
         };
-        match resolve_reservation_sources_in_session(
+        let err_leg_missing = resolve_reservation_sources_in_session(
             &mut s,
             &worker,
             &StepSourceRegistration::Legacy,
@@ -3968,12 +3988,73 @@ mod pre_dispatch_tests {
             Some(&sel_missing),
         )
         .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_leg_missing, Error::Conflict(_)),
+            "Legacy must refuse selector pointing to a step control: {err_leg_missing:?}"
+        );
+        let sel_valid_step = DevelopmentControlSelector {
+            kind: crate::development::CONTROL_KIND.into(),
+            namespace: "ns-lin".into(),
+            id: step_with_l.id.clone(),
+        };
+        let err_leg_valid = resolve_reservation_sources_in_session(
+            &mut s,
+            &worker,
+            &StepSourceRegistration::Legacy,
+            &req,
+            Some(&bound),
+            Some(&sel_valid_step),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_leg_valid, Error::Conflict(_)),
+            "Legacy must refuse selector pointing to a valid step control: {err_leg_valid:?}"
+        );
+        let sel_base = DevelopmentControlSelector {
+            kind: crate::development::CONTROL_KIND.into(),
+            namespace: "ns-lin".into(),
+            id: step_with_l.base_control_id.clone(),
+        };
+        match resolve_reservation_sources_in_session(
+            &mut s,
+            &worker,
+            &StepSourceRegistration::Legacy,
+            &req,
+            Some(&bound),
+            Some(&sel_base),
+        )
+        .await
         .unwrap()
         {
             ReservationSourcesOutcome::Sources(got) => {
                 assert_eq!(got, vec!["run-direct-only".to_owned()]);
             }
-            ReservationSourcesOutcome::RevokedRefusal => panic!("unexpected refusal"),
+            ReservationSourcesOutcome::RevokedRefusal => panic!("unexpected refusal for base ctl"),
+        }
+        let sel_absent = DevelopmentControlSelector {
+            kind: crate::development::CONTROL_KIND.into(),
+            namespace: "ns-lin".into(),
+            id: "nonexistent-control-id".into(),
+        };
+        match resolve_reservation_sources_in_session(
+            &mut s,
+            &worker,
+            &StepSourceRegistration::Legacy,
+            &req,
+            Some(&bound),
+            Some(&sel_absent),
+        )
+        .await
+        .unwrap()
+        {
+            ReservationSourcesOutcome::Sources(got) => {
+                assert_eq!(got, vec!["run-direct-only".to_owned()]);
+            }
+            ReservationSourcesOutcome::RevokedRefusal => {
+                panic!("unexpected refusal for absent ctl")
+            }
         }
 
         // With step_with_l, RequiredStepControl succeeds and returns all 3 sources.
