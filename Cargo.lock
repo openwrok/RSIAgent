@@ -541,6 +541,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -564,6 +565,7 @@ dependencies = [
  "evo-core",
  "evo-storage",
  "flate2",
+ "regex-automata",
  "reqwest",
  "serde",
  "serde_json",
