@@ -3695,6 +3695,7 @@ mod pre_dispatch_tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         let persisted_binding_id = format!(
             "compiler-binding-{}",

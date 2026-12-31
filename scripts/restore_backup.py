@@ -628,11 +628,20 @@ def verify_manifest(backup):
             raise IsolationError("manifest/database watermark mismatch")
     return manifest,raw,watermarks
 
-# The restore knows these formats. Either revocation cleanup clears their content
-# or they are non-ledger state (such as watcher acknowledgements or delivery
-# surface records, which are restored verbatim from backup and can be
-# garbage-collected at capacity or kept outside consumed-accounting comparisons),
-# so protected_facts does not compare them for equality.
+# The restore knows these formats and does not compare them in protected_facts.
+# - `rsia.management_private_input.v2` is cleared by revocation cleanup.
+# - `rsia.finding_ack.v1` is non-ledger watcher acknowledgement state restored
+#   verbatim and garbage-collected at capacity.
+# - `rsia.delivery_surface.v1` and `rsia.delivery_surface_selection.v1` hold
+#   neither source content nor consumed budget/alpha/holdout/dispatch accounting
+#   (`cleanup = keep_metadata`, `occurrence_time = none`). `rsia serve` writes
+#   and updates them automatically at startup (including the first post-upgrade
+#   startup before any paid call or management job runs) and on config restarts;
+#   comparing them in protected_facts would close the plan2:D-82, plan2:D-119,
+#   and plan2:LC-07 rollback window on startup and falsely isolate backups across restarts.
+#   Post-backup `host_surface.register` / `evaluation.start` actions remain
+#   protected by `rsia.management_job.v2` and `evaluation` objects, and startup
+#   after restore immediately resynchronizes live delivery surfaces.
 NOT_PROTECTED_SCHEMAS = (
     "rsia.management_private_input.v2",
     "rsia.finding_ack.v1",

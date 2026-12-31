@@ -2815,20 +2815,15 @@ impl IndependentEvaluationControl {
         store: &Store,
         request: IssueTicketRequest,
     ) -> Result<ReadEvaluationTicket> {
-        Self::issue_ticket_with_live_delivery_digests(
-            ctx,
-            store,
-            request,
-            &crate::delivery_surface::LiveDeliveryDigests::Unconfigured,
-        )
-        .await
+        let unconfigured = crate::delivery_surface::LiveDeliveryDigestTable::unconfigured();
+        Self::issue_ticket_with_live_delivery_digests(ctx, store, request, &unconfigured).await
     }
 
     pub(crate) async fn issue_ticket_with_live_delivery_digests(
         ctx: &Context,
         store: &Store,
         request: IssueTicketRequest,
-        live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigests,
+        live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigestTable,
     ) -> Result<ReadEvaluationTicket> {
         ctx.require(&[Role::Evaluator])?;
         identifier(&request.ticket_id)?;
@@ -2910,11 +2905,12 @@ impl IndependentEvaluationControl {
         };
         control.current()?;
         holdout.current()?;
+        let current_live_digests = live_delivery_digests.snapshot();
         crate::delivery_surface::check_candidate_delivery_surface_current_in_session(
             &mut session,
             ctx,
             &candidate,
-            live_delivery_digests,
+            &current_live_digests,
         )
         .await?;
         crate::formal_authority::require_current_provider_sources(

@@ -907,6 +907,7 @@ async fn parent_selection_formal_dev_refusals_and_edit_template_bind() {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         let rel_val = serde_json::to_value(&release).unwrap();
         s.put(

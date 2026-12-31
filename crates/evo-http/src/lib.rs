@@ -723,6 +723,13 @@ enum RefreshFailurePoint {
     AfterDbWrite,
 }
 
+#[cfg(test)]
+type BeforeCompleteRefreshHook = Arc<
+    dyn Fn(u64, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 struct HostSurfaceDeliverySync {
     http: HttpState,
@@ -730,6 +737,8 @@ struct HostSurfaceDeliverySync {
     prepare_configs: Option<PrepareConfigTable>,
     #[cfg(test)]
     inject_failure: Arc<std::sync::Mutex<Option<RefreshFailurePoint>>>,
+    #[cfg(test)]
+    before_complete_hook: Arc<std::sync::Mutex<Option<BeforeCompleteRefreshHook>>>,
 }
 
 impl HostSurfaceDeliverySync {
@@ -744,6 +753,8 @@ impl HostSurfaceDeliverySync {
             prepare_configs,
             #[cfg(test)]
             inject_failure: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            before_complete_hook: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -759,7 +770,22 @@ impl HostSurfaceDeliverySync {
             health,
             prepare_configs,
             inject_failure,
+            before_complete_hook: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    fn set_before_complete_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(u64, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: BeforeCompleteRefreshHook =
+            Arc::new(move |generation, job_id| Box::pin(hook(generation, job_id)));
+        *self
+            .before_complete_hook
+            .lock()
+            .expect("before complete refresh hook lock poisoned") = Some(wrapped);
     }
 
     #[cfg(test)]
@@ -780,15 +806,15 @@ impl HostSurfaceDeliverySync {
     /// Runs prepare-table refresh, delivery-surface persistence, immediate
     /// dispatcher live-digest sync (before mismatch computation), and
     /// `/v2/health` mismatch update when an in-process `host_surface.register`
-    /// job commits in `Succeeded` state (plan2:D-59, plan2:MT-10). On any
-    /// failure at any step, marks the dispatcher's live delivery digest table
-    /// unavailable (closing the `evaluation.start` gate until a subsequent
-    /// refresh succeeds or the process restarts) and reports the error to
-    /// stderr.
+    /// job commits in `Succeeded` state (plan2:D-59, plan2:MT-10). Allocates a
+    /// monotonically increasing refresh generation so only the latest
+    /// generation can open or update the live delivery gate; on any failure at
+    /// any step, marks the gate unavailable and reports the error to stderr.
     async fn refresh_after_register(&self, caller: &Context, job_id: &str) {
         if caller.role() != Role::Admin {
             return;
         }
+        let refresh_generation = self.http.management.begin_live_delivery_refresh();
         let result: evo_core::Result<()> = async {
             let configs = if let Some(table) = &self.prepare_configs {
                 let pairs = self.http.auth.agent_host_ingress_pairs();
@@ -815,12 +841,25 @@ impl HostSurfaceDeliverySync {
                 &configs,
             )
             .await?;
+            #[cfg(test)]
+            {
+                let hook = self
+                    .before_complete_hook
+                    .lock()
+                    .expect("before complete refresh hook lock poisoned")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook(refresh_generation, job_id.to_owned()).await;
+                }
+            }
             // Update the live in-memory table immediately after DB sync
-            // succeeds and BEFORE computing `/v2/health` mismatches so
-            // `evaluation.start` observes the new surface as early as possible.
-            self.http
+            // succeeds and BEFORE computing `/v2/health` mismatches, fenced by
+            // `refresh_generation` so an earlier interleaved refresh cannot
+            // re-open a gate closed by a newer failed refresh.
+            let is_latest = self
+                .http
                 .management
-                .set_live_delivery_digests(sync.current_digests.clone());
+                .complete_live_delivery_refresh(refresh_generation, sync.current_digests.clone());
             #[cfg(test)]
             self.maybe_inject_failure(RefreshFailurePoint::AfterDbWrite)?;
             let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
@@ -829,14 +868,16 @@ impl HostSurfaceDeliverySync {
                 &sync.current_digests,
             )
             .await?;
-            self.health.set_delivery_mismatches(mismatches);
+            if is_latest {
+                self.health.set_delivery_mismatches(mismatches);
+            }
             Ok(())
         }
         .await;
         if let Err(error) = result {
             self.http
                 .management
-                .mark_live_delivery_digests_unavailable();
+                .fail_live_delivery_refresh(refresh_generation);
             eprintln!("delivery_surface_sync_error job_id={job_id} error={error}");
         }
     }

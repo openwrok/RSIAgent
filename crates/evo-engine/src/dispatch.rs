@@ -952,7 +952,8 @@ pub struct ManagementDispatcher {
     /// The largest job record a ledger closing may write: the store's bound.
     record_limit: usize,
     command_config: CommandConfig,
-    live_delivery_digests: Arc<std::sync::RwLock<crate::delivery_surface::LiveDeliveryDigests>>,
+    live_delivery_digests: crate::delivery_surface::LiveDeliveryDigestTable,
+    before_ticket_issue_hook: Arc<std::sync::RwLock<Option<BeforeTicketIssueHook>>>,
     on_host_surface_registered: Arc<std::sync::RwLock<Option<HostSurfaceRegisteredHook>>>,
     host_surface_sync_barriers: Arc<Mutex<BTreeMap<String, tokio::sync::watch::Receiver<bool>>>>,
     smoke_transport: Arc<dyn crate::service_registration::SmokeTransport>,
@@ -969,6 +970,10 @@ type HostSurfaceRegisteredHook = Arc<
     dyn Fn(Context, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send
         + Sync,
+>;
+
+type BeforeTicketIssueHook = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
 /// Startup configuration for `rsia serve`'s per-job routed optimization
@@ -1040,9 +1045,8 @@ impl ManagementDispatcher {
                 .map(|runtime| Arc::new(OptimizationSource::Fixed(Box::new(runtime)))),
             record_limit: JOB_RECORD_LIMIT,
             command_config: CommandConfig::default(),
-            live_delivery_digests: Arc::new(std::sync::RwLock::new(
-                crate::delivery_surface::LiveDeliveryDigests::Unconfigured,
-            )),
+            live_delivery_digests: crate::delivery_surface::LiveDeliveryDigestTable::unconfigured(),
+            before_ticket_issue_hook: Arc::new(std::sync::RwLock::new(None)),
             on_host_surface_registered: Arc::new(std::sync::RwLock::new(None)),
             host_surface_sync_barriers: Arc::new(Mutex::new(BTreeMap::new())),
             smoke_transport: Arc::new(crate::service_registration::BoundedChatSmokeTransport::new()),
@@ -1053,14 +1057,33 @@ impl ManagementDispatcher {
     }
 
     /// Updates the in-memory map of current delivery environment digests
-    /// computed by `rsia serve` at startup or after `host_surface.register`
-    /// (plan2:MT-10).
+    /// computed by `rsia serve` at startup or explicit refresh (plan2:MT-10).
     pub fn set_live_delivery_digests(&self, digests: BTreeMap<String, String>) {
-        *self
-            .live_delivery_digests
-            .write()
-            .expect("live delivery digests lock poisoned") =
-            crate::delivery_surface::LiveDeliveryDigests::Available(digests);
+        self.live_delivery_digests.set_all(digests);
+    }
+
+    /// Starts a new post-`host_surface.register` refresh generation and returns
+    /// its monotonically increasing generation number (plan2:MT-10).
+    #[must_use]
+    pub fn begin_live_delivery_refresh(&self) -> u64 {
+        self.live_delivery_digests.begin_refresh()
+    }
+
+    /// Opens or updates the live delivery digest gate only if `generation` is
+    /// still the latest refresh generation (plan2:MT-10).
+    pub fn complete_live_delivery_refresh(
+        &self,
+        generation: u64,
+        digests: BTreeMap<String, String>,
+    ) -> bool {
+        self.live_delivery_digests
+            .complete_refresh(generation, digests)
+    }
+
+    /// Closes the live delivery digest gate after a refresh failure for
+    /// `generation` without allowing older refreshes to re-open it (plan2:MT-10).
+    pub fn fail_live_delivery_refresh(&self, generation: u64) {
+        self.live_delivery_digests.fail_refresh(generation);
     }
 
     /// Marks the in-memory delivery digest table unavailable after a failed
@@ -1068,20 +1091,38 @@ impl ManagementDispatcher {
     /// `evaluation.start` refuses with `delivery_surface_changed` until a later
     /// refresh succeeds or the process restarts (plan2:MT-10).
     pub fn mark_live_delivery_digests_unavailable(&self) {
-        *self
-            .live_delivery_digests
-            .write()
-            .expect("live delivery digests lock poisoned") =
-            crate::delivery_surface::LiveDeliveryDigests::Unavailable;
+        self.live_delivery_digests.mark_unavailable();
     }
 
     /// Returns a cloned snapshot of the current live delivery digest gate state.
     #[must_use]
     pub fn live_delivery_digests_snapshot(&self) -> crate::delivery_surface::LiveDeliveryDigests {
-        self.live_delivery_digests
-            .read()
-            .expect("live delivery digests lock poisoned")
-            .clone()
+        self.live_delivery_digests.snapshot()
+    }
+
+    /// Test-only synchronization hook invoked after an `evaluation.start` job
+    /// checkpoints `before_ticket_issue` and immediately before ticket
+    /// issuance, enabling deterministic concurrency tests without sleeps.
+    #[doc(hidden)]
+    pub fn set_before_ticket_issue_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: BeforeTicketIssueHook = Arc::new(move |job_id| Box::pin(hook(job_id)));
+        *self
+            .before_ticket_issue_hook
+            .write()
+            .expect("before ticket issue hook lock poisoned") = Some(wrapped);
+    }
+
+    /// Clears the test-only `before_ticket_issue` hook.
+    #[doc(hidden)]
+    pub fn clear_before_ticket_issue_hook(&self) {
+        *self
+            .before_ticket_issue_hook
+            .write()
+            .expect("before ticket issue hook lock poisoned") = None;
     }
 
     /// Registers an async callback run after a `host_surface.register` job
@@ -1691,7 +1732,12 @@ impl ManagementDispatcher {
         let control = WorkerControl::new();
         let worker_control = control.clone();
         let optimization_runtime = self.optimization_runtime.clone();
-        let live_delivery_digests = self.live_delivery_digests_snapshot();
+        let live_delivery_digests = self.live_delivery_digests.clone();
+        let before_ticket_issue_hook = self
+            .before_ticket_issue_hook
+            .read()
+            .expect("before ticket issue hook lock poisoned")
+            .clone();
         let smoke_transport = self.smoke_transport.clone();
         let approval_presence_provider = Arc::clone(&self.approval_presence_provider);
         let mut handle = tokio::spawn(async move {
@@ -1723,6 +1769,7 @@ impl ManagementDispatcher {
                         smoke_transport: smoke_transport.as_ref(),
                         approval_presence_provider: &approval_presence_provider,
                         live_delivery_digests: &live_delivery_digests,
+                        before_ticket_issue_hook: before_ticket_issue_hook.as_ref(),
                     },
                 )
             })
@@ -4175,7 +4222,8 @@ struct WorkerRuntimeDeps<'a> {
     optimization_runtime: Option<&'a OptimizationSource>,
     smoke_transport: &'a dyn crate::service_registration::SmokeTransport,
     approval_presence_provider: &'a ApprovalPresenceProvider,
-    live_delivery_digests: &'a crate::delivery_surface::LiveDeliveryDigests,
+    live_delivery_digests: &'a crate::delivery_surface::LiveDeliveryDigestTable,
+    before_ticket_issue_hook: Option<&'a BeforeTicketIssueHook>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4190,6 +4238,7 @@ async fn execute_request(
     let transport = crate::service_registration::BoundedChatSmokeTransport::new();
     let default_provider: ApprovalPresenceProvider =
         Arc::new(|| crate::host_certification::ApprovalPresence::Unenforced);
+    let live_delivery_digests = crate::delivery_surface::LiveDeliveryDigestTable::unconfigured();
     execute_request_with_runtime(
         ctx,
         store,
@@ -4200,7 +4249,8 @@ async fn execute_request(
             optimization_runtime,
             smoke_transport: &transport,
             approval_presence_provider: &default_provider,
-            live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigests::Unconfigured,
+            live_delivery_digests: &live_delivery_digests,
+            before_ticket_issue_hook: None,
         },
     )
     .await
@@ -4219,6 +4269,7 @@ async fn execute_request_with_runtime(
         smoke_transport,
         approval_presence_provider,
         live_delivery_digests,
+        before_ticket_issue_hook,
     } = deps;
     let mut job = claimed.clone();
     let optimization_v2 = loaded.optimization_v2;
@@ -4235,7 +4286,15 @@ async fn execute_request_with_runtime(
         }
         ParsedRequest::EvaluationStart(request) => {
             return crate::boxed(|| {
-                run_evaluation_start(ctx, store, job, request, control, live_delivery_digests)
+                run_evaluation_start(
+                    ctx,
+                    store,
+                    job,
+                    request,
+                    control,
+                    live_delivery_digests,
+                    before_ticket_issue_hook,
+                )
             })
             .await;
         }
@@ -5105,9 +5164,13 @@ async fn run_evaluation_start(
     mut job: ManagementJobV2,
     request: EvaluationStartRequest,
     control: &WorkerControl,
-    live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigests,
+    live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigestTable,
+    before_ticket_issue_hook: Option<&BeforeTicketIssueHook>,
 ) -> Result<ObservedWorkerExit> {
     checkpoint_claim(ctx, store, &job, "before_ticket_issue", control).await?;
+    if let Some(hook) = before_ticket_issue_hook {
+        hook(job.id.clone()).await;
+    }
     let issued = match IndependentEvaluationControl::issue_ticket_with_live_delivery_digests(
         ctx,
         store,
