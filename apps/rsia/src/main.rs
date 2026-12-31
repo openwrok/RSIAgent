@@ -372,15 +372,45 @@ async fn async_main(command: Command) -> Result<()> {
                 gate.admit()?;
                 // Backfill projection tables before recovering or binding the HTTP port
                 // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
-                let backfill = evo_storage::projection::backfill_projections(service.store())
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                let backfill_started = std::time::Instant::now();
+                eprintln!(r#"{{"event":"projection_backfill_start"}}"#);
+                let backfill =
+                    match evo_storage::projection::backfill_projections(service.store()).await {
+                        Ok(report) => report,
+                        Err(error) => {
+                            let elapsed_ms = backfill_started.elapsed().as_millis() as u64;
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({
+                                    "event": "projection_backfill_finish",
+                                    "status": "error",
+                                    "elapsed_ms": elapsed_ms,
+                                })
+                            );
+                            return Err(anyhow::anyhow!(error.to_string()));
+                        }
+                    };
+                let backfill_elapsed_ms = backfill_started.elapsed().as_millis() as u64;
                 for line in backfill
                     .log_lines()
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?
                 {
                     eprintln!("{line}");
                 }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "projection_backfill_finish",
+                        "status": "ok",
+                        "scanned_object_rows": backfill.scanned_object_rows,
+                        "scanned_audit_rows": backfill.scanned_audit_rows,
+                        "candidates_source": backfill.candidates.source,
+                        "candidates_projected": backfill.candidates.projected,
+                        "reports_source": backfill.reports.source,
+                        "reports_projected": backfill.reports.projected,
+                        "elapsed_ms": backfill_elapsed_ms,
+                    })
+                );
                 // The lock proves the previous process and its executions ended; only
                 // here, before anything dispatches, may its calls be closed as such.
                 // Formal task executions run in the Host process, so those still

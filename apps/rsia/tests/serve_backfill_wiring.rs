@@ -200,6 +200,13 @@ fn spawn_serve(db_path: &Path, bind: &str) -> Child {
 }
 
 async fn run_serve_until_ready_and_collect_stderr(db_path: &Path) -> String {
+    run_serve_until_ready_and_collect_stderr_with_timeout(db_path, Duration::from_secs(20)).await
+}
+
+async fn run_serve_until_ready_and_collect_stderr_with_timeout(
+    db_path: &Path,
+    ready_timeout: Duration,
+) -> String {
     let bind = free_addr();
     let mut child = spawn_serve(db_path, &bind);
     let url = format!("http://{bind}/healthz");
@@ -208,7 +215,7 @@ async fn run_serve_until_ready_and_collect_stderr(db_path: &Path) -> String {
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + ready_timeout;
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             let out = child.wait_with_output().expect("collect output");
@@ -258,6 +265,22 @@ async fn serve_empty_db_backfills_zero_and_starts_cleanly() {
     let dir = Scratch::new("empty");
     let db_path = dir.0.join("rsia.sqlite3");
     let stderr = run_serve_until_ready_and_collect_stderr(&db_path).await;
+    let start_pos = stderr
+        .find("\"projection_backfill_start\"")
+        .unwrap_or_else(|| panic!("missing projection_backfill_start in stderr:\n{stderr}"));
+    let summary_pos = stderr
+        .find("\"projection_backfill\"")
+        .unwrap_or_else(|| panic!("missing projection_backfill in stderr:\n{stderr}"));
+    let finish_pos = stderr
+        .find("\"projection_backfill_finish\"")
+        .unwrap_or_else(|| panic!("missing projection_backfill_finish in stderr:\n{stderr}"));
+    let listen_pos = stderr
+        .find("rsia http listening on")
+        .unwrap_or_else(|| panic!("missing listening log in stderr:\n{stderr}"));
+    assert!(
+        start_pos < summary_pos && summary_pos < finish_pos && finish_pos < listen_pos,
+        "expected start < summary < finish < listening:\n{stderr}"
+    );
     let events = parse_json_events(&stderr);
     let summary = events
         .iter()
@@ -269,6 +292,24 @@ async fn serve_empty_db_backfills_zero_and_starts_cleanly() {
     assert_eq!(summary["reports"]["projected"], 0);
     assert_eq!(summary["reports"]["source"], 0);
     assert_eq!(summary["reports"]["skipped_unparseable"], 0);
+    let finish = events
+        .iter()
+        .find(|e| e["event"] == "projection_backfill_finish")
+        .unwrap();
+    assert_eq!(finish["status"], "ok");
+    assert_eq!(finish["scanned_object_rows"], 0);
+    // Bootstrap writes 2 initial audit rows before startup backfill runs.
+    let audit_rows = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM audit").await;
+    assert_eq!(
+        finish["scanned_audit_rows"].as_u64(),
+        Some(audit_rows[0].parse::<u64>().unwrap())
+    );
+    assert_eq!(finish["scanned_audit_rows"], 2);
+    assert_eq!(finish["candidates_source"], 0);
+    assert_eq!(finish["candidates_projected"], 0);
+    assert_eq!(finish["reports_source"], 0);
+    assert_eq!(finish["reports_projected"], 0);
+    assert!(finish["elapsed_ms"].is_u64());
     assert!(
         events
             .iter()
@@ -390,15 +431,21 @@ async fn serve_legacy_db_backfills_prints_all_three_diagnostics_and_is_idempoten
 
     // Run 1: backfills before binding and prints summary + all 3 diagnostic line classes.
     let stderr_1 = run_serve_until_ready_and_collect_stderr(&db_path).await;
+    let start_pos_1 = stderr_1
+        .find("\"projection_backfill_start\"")
+        .expect("projection_backfill_start log present");
     let backfill_pos = stderr_1
         .find("\"projection_backfill\"")
         .expect("projection_backfill log present");
+    let finish_pos_1 = stderr_1
+        .find("\"projection_backfill_finish\"")
+        .expect("projection_backfill_finish log present");
     let listen_pos = stderr_1
         .find("rsia http listening on")
         .expect("listening log present");
     assert!(
-        backfill_pos < listen_pos,
-        "backfill must finish before binding port:\n{stderr_1}"
+        start_pos_1 < backfill_pos && backfill_pos < finish_pos_1 && finish_pos_1 < listen_pos,
+        "backfill start/summary/finish must precede binding port:\n{stderr_1}"
     );
     let events_1 = parse_json_events(&stderr_1);
     let summary_1 = events_1
@@ -411,6 +458,24 @@ async fn serve_legacy_db_backfills_prints_all_three_diagnostics_and_is_idempoten
     assert_eq!(summary_1["reports"]["projected"], 2);
     assert_eq!(summary_1["reports"]["source"], 2);
     assert_eq!(summary_1["reports"]["skipped_unparseable"], 0);
+    let finish_1 = events_1
+        .iter()
+        .find(|e| e["event"] == "projection_backfill_finish")
+        .unwrap();
+    assert_eq!(finish_1["status"], "ok");
+    assert_eq!(finish_1["scanned_object_rows"], 7);
+    // 3 seeded audit rows + 2 bootstrap audit rows.
+    let audit_rows_1 = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM audit").await;
+    assert_eq!(
+        finish_1["scanned_audit_rows"].as_u64(),
+        Some(audit_rows_1[0].parse::<u64>().unwrap())
+    );
+    assert_eq!(finish_1["scanned_audit_rows"], 5);
+    assert_eq!(finish_1["candidates_source"], 2);
+    assert_eq!(finish_1["candidates_projected"], 2);
+    assert_eq!(finish_1["reports_source"], 2);
+    assert_eq!(finish_1["reports_projected"], 2);
+    assert!(finish_1["elapsed_ms"].is_u64());
 
     // Verify all 3 diagnostic classes printed line-by-line.
     assert!(
@@ -456,6 +521,28 @@ async fn serve_legacy_db_backfills_prints_all_three_diagnostics_and_is_idempoten
     // Run 2: restart on the exact same DB -> idempotent (0 new rows, identical table contents).
     let stderr_2 = run_serve_until_ready_and_collect_stderr(&db_path).await;
     let events_2 = parse_json_events(&stderr_2);
+    assert!(
+        events_2
+            .iter()
+            .any(|e| e["event"] == "projection_backfill_start")
+    );
+    let finish_2 = events_2
+        .iter()
+        .find(|e| e["event"] == "projection_backfill_finish")
+        .unwrap();
+    assert_eq!(finish_2["status"], "ok");
+    assert_eq!(finish_2["scanned_object_rows"], 7);
+    let audit_rows_2 = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM audit").await;
+    assert_eq!(
+        finish_2["scanned_audit_rows"].as_u64(),
+        Some(audit_rows_2[0].parse::<u64>().unwrap())
+    );
+    assert_eq!(finish_2["scanned_audit_rows"], 5);
+    assert_eq!(finish_2["candidates_source"], 2);
+    assert_eq!(finish_2["candidates_projected"], 0);
+    assert_eq!(finish_2["reports_source"], 2);
+    assert_eq!(finish_2["reports_projected"], 0);
+    assert!(finish_2["elapsed_ms"].is_u64());
     let summary_2 = events_2
         .iter()
         .find(|e| e["event"] == "projection_backfill")
@@ -537,6 +624,21 @@ async fn serve_rolls_back_interrupted_backfill_and_recovers_on_restart_and_refus
         !status.success(),
         "serve must fail when backfill aborts mid-transaction"
     );
+    let failed_events = parse_json_events(&failed_stderr);
+    assert!(
+        failed_events
+            .iter()
+            .any(|e| e["event"] == "projection_backfill_start"),
+        "expected projection_backfill_start on aborted backfill:\n{failed_stderr}"
+    );
+    let failed_finish = failed_events
+        .iter()
+        .find(|e| e["event"] == "projection_backfill_finish")
+        .unwrap_or_else(|| {
+            panic!("expected projection_backfill_finish on aborted backfill:\n{failed_stderr}")
+        });
+    assert_eq!(failed_finish["status"], "error");
+    assert!(failed_finish["elapsed_ms"].is_u64());
     assert!(
         !failed_stderr.contains("rsia http listening on"),
         "serve must not bind port when backfill fails:\n{failed_stderr}"
@@ -599,5 +701,72 @@ async fn serve_rolls_back_interrupted_backfill_and_recovers_on_restart_and_refus
         stderr2.contains("projection_backfill_mismatch"),
         "expected projection_backfill_mismatch in stderr:\n{stderr2}"
     );
+    let mismatch_events = parse_json_events(&stderr2);
+    assert!(
+        mismatch_events
+            .iter()
+            .any(|e| e["event"] == "projection_backfill_start")
+    );
+    let mismatch_finish = mismatch_events
+        .iter()
+        .find(|e| e["event"] == "projection_backfill_finish")
+        .unwrap();
+    assert_eq!(mismatch_finish["status"], "error");
+    assert!(mismatch_finish["elapsed_ms"].is_u64());
     assert!(!stderr2.contains("rsia http listening on"));
+}
+
+/// Measure real `rsia serve` startup backfill latency at 10,000-row scale
+/// (10,000 candidates + 10,000 audit rows), both cold first-backfill and warm restart.
+///
+/// Run with:
+/// `cargo test --locked --release -p rsia --test serve_backfill_wiring measure_ten_thousand_row_startup_backfill -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "10,000-row startup backfill timing measurement"]
+async fn measure_ten_thousand_row_startup_backfill() {
+    let dir = Scratch::new("scale-10k");
+    let db_path = dir.0.join("rsia.sqlite3");
+    {
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = Context::new("default", "admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        for i in 0..10_000_u64 {
+            let id = format!("cand-{i:05}");
+            let body = candidate_json(&id, 2, &format!("run-{i:05}"));
+            session
+                .put(&admin, "artifact", &id, admin.actor(), &body)
+                .await
+                .unwrap();
+            session.audit(&admin, "stage_candidate", &id).await.unwrap();
+        }
+        session.commit().await.unwrap();
+        store.close().await;
+    }
+
+    let cold_stderr =
+        run_serve_until_ready_and_collect_stderr_with_timeout(&db_path, Duration::from_secs(120))
+            .await;
+    let cold_finish = parse_json_events(&cold_stderr)
+        .into_iter()
+        .find(|e| e["event"] == "projection_backfill_finish")
+        .expect("cold projection_backfill_finish");
+    assert_eq!(cold_finish["status"], "ok");
+    assert_eq!(cold_finish["scanned_object_rows"], 10_000);
+    assert!(cold_finish["scanned_audit_rows"].as_u64().unwrap() >= 10_000);
+    assert_eq!(cold_finish["candidates_projected"], 10_000);
+
+    let warm_stderr =
+        run_serve_until_ready_and_collect_stderr_with_timeout(&db_path, Duration::from_secs(120))
+            .await;
+    let warm_finish = parse_json_events(&warm_stderr)
+        .into_iter()
+        .find(|e| e["event"] == "projection_backfill_finish")
+        .expect("warm projection_backfill_finish");
+    assert_eq!(warm_finish["status"], "ok");
+    assert_eq!(warm_finish["scanned_object_rows"], 10_000);
+    assert!(warm_finish["scanned_audit_rows"].as_u64().unwrap() >= 10_000);
+    assert_eq!(warm_finish["candidates_projected"], 0);
+
+    println!("10K_COLD={cold_finish}");
+    println!("10K_WARM={warm_finish}");
 }
