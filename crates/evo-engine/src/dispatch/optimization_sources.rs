@@ -309,6 +309,10 @@ async fn grant_source_selection(
     }
 
     // 1. Outbound grant and structural validation (Forbidden -> 400 invalid_input).
+    // Empty `run_ids` paired with valid `roots` stays accepted here per
+    // `SourceSelection::validate`: `roots` only bounds path-level evidence
+    // collection, and an empty run-set grant is still refused downstream by
+    // `optimization.step` v2 (plan2:D-107, plan2:AM-57).
     selection.validate().map_err(|_| invalid_input())?;
     if selection.purpose != Purpose::Development || !selection.allow_model_excerpts {
         return Err(invalid_input());

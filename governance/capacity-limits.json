@@ -277,8 +277,6 @@
       "scope": "instance",
       "limit": 10000,
       "constant": "MAX_RUNS",
-      "current": 1000,
-      "raised_by": "capacity index first",
       "on_full": "409 conflict (capacity)",
       "limit_name": null,
       "days_one_identity": 454,

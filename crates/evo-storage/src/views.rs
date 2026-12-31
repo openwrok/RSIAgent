@@ -237,17 +237,17 @@ use crate::revocation::{
 };
 use crate::routing::check_registration;
 use crate::{
-    AuditChainCache, ManagementJobState, ObjectRowSnapshot, Store, VersionedManagementJob,
+    AuditChainCache, ManagementJobState, ObjectRowSnapshot, Session, Store, VersionedManagementJob,
     has_role_audit_witness_in_tx, internal, management_job_from_value,
 };
 use evo_core::capacity::{CapacityLimits, MAX_EVENTS, MAX_MEMORY_RECORDS, MAX_SKILLS};
 use evo_core::evaluation::{OptimizationStage, RootStageBudgetPlanV1, money_micros};
 use evo_core::routing::{RoutingPolicy, RoutingStage, ServicePrice, StageRoute, price_set_version};
-use evo_core::{Error, Result, identifier};
+use evo_core::{Context, Error, Result, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Read-only view handle derived from a [`Store`].
@@ -782,7 +782,13 @@ impl ReadOnlyTx {
         finding_key: &str,
         expected_kind: &str,
     ) -> Result<Option<FindingAckRecord>> {
-        read_finding_ack_in_tx(&mut self.tx, &self.namespace, finding_key, expected_kind).await
+        read_finding_ack_in_tx(
+            &mut self.tx,
+            &self.namespace,
+            finding_key,
+            Some(expected_kind),
+        )
+        .await
     }
 
     /// Inspect `EXPLAIN QUERY PLAN` for every SQL statement executed by
@@ -1111,6 +1117,149 @@ impl ReadOnlyTx {
         Ok(plans)
     }
 
+    /// Page report projection rows from `view_report_index` in descending
+    /// `(created_at_ms, seq)` order using row-value keyset pagination
+    /// (`plan2:AM-27`, `plan2:D-69`, `plan2:D-75`, `plan2:H1-03`, `plan2:H1-04`,
+    /// `plan2:H1-06`).
+    pub async fn list_reports(
+        &mut self,
+        kind: Option<&str>,
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<ViewReportRow>> {
+        if let Some(kind_val) = kind {
+            validate_report_kind_filter(kind_val)?;
+        }
+        if limit > 101 {
+            return Err(Error::Invalid("view_bound_exceeded".into()));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = match (kind, after) {
+            (None, None) => sqlx::query(REPORTS_FIRST_SQL)
+                .bind(&self.namespace)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (None, Some((after_ms, after_seq))) => sqlx::query(REPORTS_AFTER_SQL)
+                .bind(&self.namespace)
+                .bind(after_ms)
+                .bind(after_seq)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (Some(kind_val), None) => sqlx::query(REPORTS_KIND_FIRST_SQL)
+                .bind(&self.namespace)
+                .bind(kind_val)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+            (Some(kind_val), Some((after_ms, after_seq))) => sqlx::query(REPORTS_KIND_AFTER_SQL)
+                .bind(&self.namespace)
+                .bind(kind_val)
+                .bind(after_ms)
+                .bind(after_seq)
+                .bind(limit as i64)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(internal)?,
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let model_unverified_int: i64 = row.try_get("model_unverified").map_err(internal)?;
+            let model_unverified = match model_unverified_int {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::Internal),
+            };
+            out.push(ViewReportRow {
+                seq: row.try_get("seq").map_err(internal)?,
+                report_id: row.try_get("report_id").map_err(internal)?,
+                report_digest: row.try_get("report_digest").map_err(internal)?,
+                record_kind: row.try_get("record_kind").map_err(internal)?,
+                report_kind: row.try_get("report_kind").map_err(internal)?,
+                verdict: row.try_get("verdict").map_err(internal)?,
+                grader_isolation: row.try_get("grader_isolation").map_err(internal)?,
+                applicable_config_json: row.try_get("applicable_config_json").map_err(internal)?,
+                model_unverified,
+                state: row.try_get("state").map_err(internal)?,
+                created_at_ms: row.try_get("created_at_ms").map_err(internal)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Inspect `EXPLAIN QUERY PLAN` for every SQL statement used by
+    /// `view.reports.list` (`plan2:H1-06`).
+    pub async fn explain_reports_plans(&mut self) -> Result<Vec<(&'static str, String)>> {
+        let mut plans = Vec::with_capacity(5);
+        plans.push((
+            "reports_first",
+            explain_sql(
+                &mut self.tx,
+                REPORTS_FIRST_SQL,
+                &[BindVal::Text(&self.namespace), BindVal::Int(26)],
+            )
+            .await?,
+        ));
+        plans.push((
+            "reports_after",
+            explain_sql(
+                &mut self.tx,
+                REPORTS_AFTER_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Int(1_700_000_000_000),
+                    BindVal::Int(500),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "reports_kind_first",
+            explain_sql(
+                &mut self.tx,
+                REPORTS_KIND_FIRST_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("formal"),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "reports_kind_after",
+            explain_sql(
+                &mut self.tx,
+                REPORTS_KIND_AFTER_SQL,
+                &[
+                    BindVal::Text(&self.namespace),
+                    BindVal::Text("formal"),
+                    BindVal::Int(1_700_000_000_000),
+                    BindVal::Int(500),
+                    BindVal::Int(26),
+                ],
+            )
+            .await?,
+        ));
+        plans.push((
+            "reports_has_tombstone",
+            explain_sql(
+                &mut self.tx,
+                CANDIDATES_HAS_TOMBSTONE_SQL,
+                &[BindVal::Text(&self.namespace)],
+            )
+            .await?,
+        ));
+        Ok(plans)
+    }
+
     /// Index-only count of rows carrying the `rsia.redacted.v1` marker in the
     /// run, event, and skill capacity partial indexes (plan2:D-104, plan2:A1-20).
     ///
@@ -1191,6 +1340,63 @@ const RELEASES_CHAIN_SCAN_SQL: &str = "SELECT id, body FROM objects WHERE namesp
 fn validate_candidate_state_filter(state: &str) -> Result<()> {
     match state {
         "pending" | "approved" | "rejected" | "superseded" | "revoked" => Ok(()),
+        _ => Err(Error::Invalid("invalid_input".into())),
+    }
+}
+
+/// One report projection row from `view_report_index` (`plan2:AM-27`,
+/// `plan2:D-69`, `plan2:H1-03`, `plan2:H1-04`, `plan2:H1-06`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewReportRow {
+    pub seq: i64,
+    pub report_id: String,
+    pub report_digest: String,
+    pub record_kind: String,
+    pub report_kind: String,
+    pub verdict: String,
+    pub grader_isolation: Option<String>,
+    pub applicable_config_json: String,
+    pub model_unverified: bool,
+    pub state: String,
+    pub created_at_ms: i64,
+}
+
+const REPORTS_FIRST_SQL: &str = concat!(
+    "SELECT seq, report_id, report_digest, record_kind, report_kind, verdict, ",
+    "grader_isolation, applicable_config_json, model_unverified, state, created_at_ms ",
+    "FROM view_report_index ",
+    "WHERE namespace = ?1 ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?2"
+);
+const REPORTS_AFTER_SQL: &str = concat!(
+    "SELECT seq, report_id, report_digest, record_kind, report_kind, verdict, ",
+    "grader_isolation, applicable_config_json, model_unverified, state, created_at_ms ",
+    "FROM view_report_index ",
+    "WHERE namespace = ?1 AND (created_at_ms, seq) < (?2, ?3) ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?4"
+);
+const REPORTS_KIND_FIRST_SQL: &str = concat!(
+    "SELECT seq, report_id, report_digest, record_kind, report_kind, verdict, ",
+    "grader_isolation, applicable_config_json, model_unverified, state, created_at_ms ",
+    "FROM view_report_index ",
+    "WHERE namespace = ?1 AND report_kind = ?2 ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?3"
+);
+const REPORTS_KIND_AFTER_SQL: &str = concat!(
+    "SELECT seq, report_id, report_digest, record_kind, report_kind, verdict, ",
+    "grader_isolation, applicable_config_json, model_unverified, state, created_at_ms ",
+    "FROM view_report_index ",
+    "WHERE namespace = ?1 AND report_kind = ?2 AND (created_at_ms, seq) < (?3, ?4) ",
+    "ORDER BY created_at_ms DESC, seq DESC ",
+    "LIMIT ?5"
+);
+
+fn validate_report_kind_filter(kind: &str) -> Result<()> {
+    match kind {
+        "formal" | "descriptive" => Ok(()),
         _ => Err(Error::Invalid("invalid_input".into())),
     }
 }
@@ -2057,7 +2263,7 @@ pub(crate) async fn read_finding_ack_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
     finding_key: &str,
-    expected_kind: &str,
+    expected_kind: Option<&str>,
 ) -> Result<Option<FindingAckRecord>> {
     if !is_lower_hex_len(finding_key, 32) {
         return Err(Error::Invalid("invalid_input".into()));
@@ -2084,7 +2290,7 @@ pub(crate) async fn read_finding_ack_in_tx(
         || record.id != expected_id
         || record.finding_key != finding_key
         || !is_ackable_finding_kind(&record.kind)
-        || record.kind != expected_kind
+        || expected_kind.is_some_and(|kind| record.kind != kind)
         || record.actor.is_empty()
         || !note_ok
     {
@@ -2362,6 +2568,148 @@ pub(crate) async fn collect_findings_inputs_in_tx(
         revoke_cleanup_pending,
         backup_status,
     })
+}
+
+const FINDING_ACK_PREFIX_START: &str = "fack-";
+/// ASCII '.' immediately follows '-' (45 -> 46), bounding the `fack-*` primary-key range.
+const FINDING_ACK_PREFIX_END: &str = "fack.";
+
+const FINDING_ACK_COUNT_INSTANCE_SQL: &str = concat!(
+    "SELECT COUNT(*) FROM objects ",
+    "WHERE kind = 'artifact' AND id >= ?1 AND id < ?2 ",
+    "AND json_extract(body, '$.schema_version') = ?3"
+);
+
+const FINDING_ACK_NAMESPACES_SQL: &str = concat!(
+    "SELECT DISTINCT namespace FROM objects ",
+    "WHERE kind = 'artifact' AND id >= ?1 AND id < ?2 ",
+    "AND json_extract(body, '$.schema_version') = ?3 ",
+    "ORDER BY namespace ASC"
+);
+
+const FINDING_ACK_RANGE_NS_SQL: &str = concat!(
+    "SELECT id, body FROM objects ",
+    "WHERE namespace = ?1 AND kind = 'artifact' AND id >= ?2 AND id < ?3 ",
+    "ORDER BY id ASC"
+);
+
+const FINDING_ACK_DELETE_PK_SQL: &str =
+    "DELETE FROM objects WHERE namespace = ?1 AND kind = 'artifact' AND id = ?2";
+
+impl Session {
+    /// Read one stored `rsia.finding_ack.v1` record in this write transaction
+    /// (`plan2:H3-04`).
+    pub async fn read_finding_ack(
+        &mut self,
+        ctx: &Context,
+        finding_key: &str,
+    ) -> Result<Option<FindingAckRecord>> {
+        read_finding_ack_in_tx(&mut self.tx, ctx.namespace(), finding_key, None).await
+    }
+
+    /// Collect watcher candidate inputs inside the caller's write transaction
+    /// using the exact same single-snapshot queries as `view.findings.list`
+    /// (`plan2:H3-04`).
+    pub async fn collect_findings_inputs(
+        &mut self,
+        ctx: &Context,
+        as_of_ms: i64,
+        operations: &[&str],
+    ) -> Result<FindingsInputs> {
+        collect_findings_inputs_in_tx(
+            &mut self.tx,
+            ctx.namespace(),
+            self.limits,
+            as_of_ms,
+            operations,
+        )
+        .await
+    }
+
+    /// Collect watcher candidate inputs for a named namespace inside the same
+    /// write transaction (used only when instance-wide `finding_acks` capacity
+    /// GC needs to inspect another namespace's active candidate keys).
+    pub async fn collect_findings_inputs_for_namespace(
+        &mut self,
+        namespace: &str,
+        as_of_ms: i64,
+        operations: &[&str],
+    ) -> Result<FindingsInputs> {
+        identifier(namespace)?;
+        collect_findings_inputs_in_tx(&mut self.tx, namespace, self.limits, as_of_ms, operations)
+            .await
+    }
+
+    /// Count stored `rsia.finding_ack.v1` records across the entire instance
+    /// (`plan2:AM-07`, `plan2:H3-04`).
+    pub async fn count_finding_acks_instance(&mut self) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(FINDING_ACK_COUNT_INSTANCE_SQL)
+            .bind(FINDING_ACK_PREFIX_START)
+            .bind(FINDING_ACK_PREFIX_END)
+            .bind(FINDING_ACK_SCHEMA)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        u64::try_from(count).map_err(internal)
+    }
+
+    /// List distinct namespaces currently holding at least one `rsia.finding_ack.v1`
+    /// record (`plan2:AM-07`, `plan2:H3-04`).
+    pub async fn finding_ack_namespaces(&mut self) -> Result<Vec<String>> {
+        sqlx::query_scalar(FINDING_ACK_NAMESPACES_SQL)
+            .bind(FINDING_ACK_PREFIX_START)
+            .bind(FINDING_ACK_PREFIX_END)
+            .bind(FINDING_ACK_SCHEMA)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(internal)
+    }
+
+    /// Delete stored `rsia.finding_ack.v1` records in `namespace` whose
+    /// `finding_key` is not in `active_keys`, scanning the `objects` primary-key
+    /// range `(namespace, kind='artifact', 'fack-'..'fack.')` (`plan2:H3-04`).
+    pub async fn delete_stale_finding_acks_in_namespace(
+        &mut self,
+        namespace: &str,
+        active_keys: &BTreeSet<String>,
+    ) -> Result<u64> {
+        identifier(namespace)?;
+        let rows = sqlx::query(FINDING_ACK_RANGE_NS_SQL)
+            .bind(namespace)
+            .bind(FINDING_ACK_PREFIX_START)
+            .bind(FINDING_ACK_PREFIX_END)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        let mut stale_ids = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id").map_err(internal)?;
+            let body: String = row.try_get("body").map_err(internal)?;
+            let Ok(parsed) = parse_strict_json(&body) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_value::<FindingAckRecord>(parsed) else {
+                continue;
+            };
+            if record.schema_version != FINDING_ACK_SCHEMA || record.id != id {
+                continue;
+            }
+            if !active_keys.contains(&record.finding_key) {
+                stale_ids.push(id);
+            }
+        }
+        let mut deleted: u64 = 0;
+        for id in stale_ids {
+            let res = sqlx::query(FINDING_ACK_DELETE_PK_SQL)
+                .bind(namespace)
+                .bind(&id)
+                .execute(&mut *self.tx)
+                .await
+                .map_err(internal)?;
+            deleted = deleted.saturating_add(res.rows_affected());
+        }
+        Ok(deleted)
+    }
 }
 
 #[cfg(test)]
