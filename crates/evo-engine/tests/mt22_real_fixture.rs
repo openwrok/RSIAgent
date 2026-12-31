@@ -1619,14 +1619,14 @@ async fn run_versioned_candidate_cycle(
     let store = Store::open(&world.db)
         .await
         .expect("open store for compile");
-    let (cand_bundle, maybe_base) = compile_versioned(
+    let (cand_bundle, maybe_base) = Box::pin(compile_versioned(
         &store,
         meta,
         bundle,
         &skill_text,
         watermark,
         baseline.is_none(),
-    )
+    ))
     .await;
     let base_bundle = baseline
         .get_or_insert_with(|| maybe_base.expect("baseline compiled"))
@@ -1780,19 +1780,19 @@ async fn run_versioned_candidate_cycle(
     IndependentEvaluationControl::register_current_holdout(&grader, &store, holdout)
         .await
         .expect("register_current_holdout");
-    let ticket_id = format!("mt22-ticket-{n}");
-    IndependentEvaluationControl::issue_ticket(
+    let ticket_id = IndependentEvaluationControl::issue_ticket(
         &grader,
         &store,
         IssueTicketRequest {
-            ticket_id: ticket_id.clone(),
+            ticket_id: format!("mt22-ticket-{n}"),
             registration_id: control.id.clone(),
             holdout_id,
             issued_at_unix_seconds: 5,
         },
     )
     .await
-    .expect("issue_ticket");
+    .expect("issue_ticket")
+    .id;
     let mut receipts = Vec::with_capacity(targets.len());
     for (target, is_anchor) in &targets {
         let mut pair_ids = Vec::with_capacity(2);
@@ -1804,7 +1804,7 @@ async fn run_versioned_candidate_cycle(
             };
             let output = json!({ "answer": answer }).to_string();
             pair_ids.push(
-                simulate_slot_execution(
+                Box::pin(simulate_slot_execution(
                     &store,
                     meta,
                     bundle,
@@ -1815,7 +1815,7 @@ async fn run_versioned_candidate_cycle(
                     side,
                     &output,
                     &input_text(target),
-                )
+                ))
                 .await,
             );
         }
@@ -1842,7 +1842,10 @@ async fn run_versioned_candidate_cycle(
     }
 
     let store = Store::open(&world.db).await.expect("open store for cost");
-    simulate_meter_and_cost(&store, meta, bundle, &ticket_id, &control).await;
+    Box::pin(simulate_meter_and_cost(
+        &store, meta, bundle, &ticket_id, &control,
+    ))
+    .await;
     store.close().await;
 
     world.run_grader_bin(
@@ -1992,25 +1995,24 @@ async fn run_phase1_prepare(
         .expect("open store for p1 prepare");
     let service =
         HostService::new(store.clone(), meta.ctx(Role::Host, GATEWAY_ACTOR)).expect("HostService");
-    let prepared = service
-        .prepare(
-            &meta.ctx(Role::Agent, AGENT_ACTOR),
-            Prepare {
-                request_key: request_key.into(),
-                goal: "mt22 phase1 delivery verification".into(),
-                capabilities: vec![],
-            },
-            &HostPrepareConfig {
-                profile_id: PHASE1_PROFILE_ID.into(),
-                system_snapshot: old_host.snapshot.clone(),
-                host_surface_id: SERVE_SURFACE.into(),
-                host_capabilities: old_host.capabilities.clone(),
-                evolution_enabled: true,
-                capability_level: CapabilityLevel::ToolOnly,
-            },
-        )
-        .await
-        .expect("HostService::prepare on fixture-profile");
+    let prepared = Box::pin(service.prepare(
+        &meta.ctx(Role::Agent, AGENT_ACTOR),
+        Prepare {
+            request_key: request_key.into(),
+            goal: "mt22 phase1 delivery verification".into(),
+            capabilities: vec![],
+        },
+        &HostPrepareConfig {
+            profile_id: PHASE1_PROFILE_ID.into(),
+            system_snapshot: old_host.snapshot.clone(),
+            host_surface_id: SERVE_SURFACE.into(),
+            host_capabilities: old_host.capabilities.clone(),
+            evolution_enabled: true,
+            capability_level: CapabilityLevel::ToolOnly,
+        },
+    ))
+    .await
+    .expect("HostService::prepare on fixture-profile");
     store.close().await;
     serde_json::to_vec(&prepared).expect("serialize Prepared")
 }
@@ -2027,25 +2029,24 @@ async fn run_versioned_prepare_complete(
         .expect("open store for versioned prepare_complete");
     let service =
         HostService::new(store.clone(), meta.ctx(Role::Host, GATEWAY_ACTOR)).expect("HostService");
-    let prepared = service
-        .prepare_complete(
-            &meta.ctx(Role::Agent, AGENT_ACTOR),
-            Prepare {
-                request_key: request_key.into(),
-                goal: "mt22 versioned delivery verification".into(),
-                capabilities: vec![],
-            },
-            &CompleteHostPrepareConfig {
-                profile_id: VERSIONED_PROFILE_ID.into(),
-                system_snapshot: snapshot.clone(),
-                host_surface_id: SERVE_SURFACE.into(),
-                host_capabilities: capabilities.clone(),
-                evolution_enabled: true,
-                capability_level: CapabilityLevel::ToolOnly,
-            },
-        )
-        .await
-        .expect("HostService::prepare_complete on mt22-versioned-profile");
+    let prepared = Box::pin(service.prepare_complete(
+        &meta.ctx(Role::Agent, AGENT_ACTOR),
+        Prepare {
+            request_key: request_key.into(),
+            goal: "mt22 versioned delivery verification".into(),
+            capabilities: vec![],
+        },
+        &CompleteHostPrepareConfig {
+            profile_id: VERSIONED_PROFILE_ID.into(),
+            system_snapshot: snapshot.clone(),
+            host_surface_id: SERVE_SURFACE.into(),
+            host_capabilities: capabilities.clone(),
+            evolution_enabled: true,
+            capability_level: CapabilityLevel::ToolOnly,
+        },
+    ))
+    .await
+    .expect("HostService::prepare_complete on mt22-versioned-profile");
     store.close().await;
     serde_json::to_vec(&prepared).expect("serialize Prepared")
 }
@@ -2127,6 +2128,57 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         grader_uid: meta.grader_uid,
         socket_seq: 0,
     };
+
+    // Execute each phase via Box::pin so the combined test future stays small
+    // enough to run under the default 2 MiB Rust test thread stack without
+    // setting RUST_MIN_STACK.
+    let phase1 = Box::pin(phase1_migrate_and_reserialize(&world)).await;
+    let p1_pointer = Box::pin(phase2_witness_and_audit(&world, &meta, &phase1)).await;
+    let baseline_p1_prepare = Box::pin(phase3_old_build_refusal(
+        &mut world,
+        &meta,
+        &old_host,
+        &old_principals,
+        &ws_old,
+    ))
+    .await;
+    Box::pin(phase4_backfill_and_phase1_append_refusal(
+        &mut world,
+        &meta,
+        &old_host,
+        &old_profile,
+        &phase1,
+        &p1_pointer,
+        &current_host_bin_digest,
+        &ws_p1_new,
+        &baseline_p1_prepare,
+    ))
+    .await;
+    Box::pin(phase5_versioned_profile_lifecycle(
+        &mut world,
+        &meta,
+        &old_host,
+        &current_host_bin_digest,
+        &ws_v1,
+        &ws_v2,
+        &baseline_p1_prepare,
+    ))
+    .await;
+    println!("== MT-22 real-fixture suite complete");
+}
+
+const PHASE1_PREPARE_KEY: &str = "mt22-p1-baseline-prepare";
+
+struct Phase1Summary {
+    phase1_releases: Vec<PersistentRelease>,
+    p1_superseded: PersistentRelease,
+    p1_rolled_back: PersistentRelease,
+    p1_active: PersistentRelease,
+}
+
+async fn phase1_migrate_and_reserialize(world: &World) -> Phase1Summary {
+    let python_bin = world.python_bin.clone();
+    let db_path = world.db.clone();
 
     // =========================================================================
     // Phase 1: (1) Byte-exact re-serialization before and after migrations
@@ -2241,6 +2293,23 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         .expect("fixture must contain an Active release on fixture-profile")
         .clone();
 
+    Phase1Summary {
+        phase1_releases,
+        p1_superseded,
+        p1_rolled_back,
+        p1_active,
+    }
+}
+
+async fn phase2_witness_and_audit(
+    world: &World,
+    meta: &PrincipalsMeta,
+    summary: &Phase1Summary,
+) -> PersistentProfilePointer {
+    let db_path = world.db.clone();
+    let phase1_releases = &summary.phase1_releases;
+    let p1_active = &summary.p1_active;
+
     // =========================================================================
     // Phase 2: (2) Admin content authority witness without environment_signature
     // =========================================================================
@@ -2259,7 +2328,7 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
             env_sigs.len()
         );
     }
-    for rel in &phase1_releases {
+    for rel in phase1_releases {
         ReleaseStore::verify_release_content_witness(&admin_ctx, &store, rel)
             .await
             .unwrap_or_else(|err| {
@@ -2299,12 +2368,26 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
     store.close().await;
     world.sync_db_owner();
 
+    p1_pointer
+}
+
+async fn phase3_old_build_refusal(
+    world: &mut World,
+    meta: &PrincipalsMeta,
+    old_host: &RegisteredFormalHost,
+    old_principals: &RegisteredPrincipalSet,
+    ws_old: &Path,
+) -> Vec<u8> {
+    let python_bin = world.python_bin.clone();
+    let db_path = world.db.clone();
+
     // =========================================================================
     // Phase 3: (3)(a) Old-build host registration authority window refusal
     // =========================================================================
     println!("== Phase 3: (3)(a) old-build authority window refusal with zero SQLite writes");
-    let p1_prepare_key = "mt22-p1-baseline-prepare";
-    let baseline_p1_prepare = run_phase1_prepare(&db_path, &meta, &old_host, p1_prepare_key).await;
+    let p1_prepare_key = PHASE1_PREPARE_KEY;
+    let baseline_p1_prepare =
+        Box::pin(run_phase1_prepare(&db_path, meta, old_host, p1_prepare_key)).await;
     let baseline_p1_prepare_str =
         String::from_utf8(baseline_p1_prepare.clone()).expect("prepare UTF-8");
     assert!(
@@ -2322,12 +2405,12 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
     // 3a-2: same old_host with workspace pointed at our 0700 ws_old so UID,
     //       cwd, mode, and grader credential all match and ONLY grader_code_digest mismatches.
     let mut old_host_digest_only = old_host.clone();
-    old_host_digest_only.grader_workspace = std::fs::canonicalize(&ws_old)
+    old_host_digest_only.grader_workspace = std::fs::canonicalize(ws_old)
         .expect("canonicalize ws_old")
         .to_string_lossy()
         .into_owned();
     for (case_label, candidate_old_host) in [
-        ("verbatim-stored-old-host", &old_host),
+        ("verbatim-stored-old-host", old_host),
         (
             "matched-workspace-mismatched-binary-digest",
             &old_host_digest_only,
@@ -2338,7 +2421,7 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
             .spawn_host_bin(
                 old_host.grader_uid,
                 old_host.grader_uid,
-                &ws_old,
+                ws_old,
                 (
                     &old_host.grader_credential_environment_key,
                     fixture_secret("grader"),
@@ -2391,7 +2474,8 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
             "(3)(a) {case_label}: pointer/releases changed"
         );
     }
-    let replay_p1_after_3a = run_phase1_prepare(&db_path, &meta, &old_host, p1_prepare_key).await;
+    let replay_p1_after_3a =
+        Box::pin(run_phase1_prepare(&db_path, meta, old_host, p1_prepare_key)).await;
     assert_eq!(
         replay_p1_after_3a, baseline_p1_prepare,
         "(3)(a): prepare replay bytes drifted after old-build refusal"
@@ -2402,6 +2486,27 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         snap_before_3a,
         "(3)(a): prepare replay wrote to SQLite"
     );
+    baseline_p1_prepare
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn phase4_backfill_and_phase1_append_refusal(
+    world: &mut World,
+    meta: &PrincipalsMeta,
+    old_host: &RegisteredFormalHost,
+    old_profile: &FrozenCompilerProfile,
+    summary: &Phase1Summary,
+    p1_pointer: &PersistentProfilePointer,
+    current_host_bin_digest: &str,
+    ws_p1_new: &Path,
+    baseline_p1_prepare: &[u8],
+) {
+    let python_bin = world.python_bin.clone();
+    let db_path = world.db.clone();
+    let p1_superseded = &summary.p1_superseded;
+    let p1_rolled_back = &summary.p1_rolled_back;
+    let p1_active = &summary.p1_active;
+    let p1_prepare_key = PHASE1_PREPARE_KEY;
 
     // =========================================================================
     // Phase 4: Backfill + (3)(c) pre-append + profile_append_unsupported on Phase-1 profile
@@ -2437,13 +2542,13 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         mandatory_context_digest: hash(MANDATORY_CONTEXT.as_bytes()),
     };
     let p1_new_bundle = VersionedBundle::build(
-        &meta,
+        meta,
         PHASE1_PROFILE_ID,
         old_profile.version + 1,
         "p1-new",
         "mt22-p1-new",
-        &current_host_bin_digest,
-        &ws_p1_new,
+        current_host_bin_digest,
+        ws_p1_new,
         &p1_new_snapshot,
         &empty_caps,
     );
@@ -2517,7 +2622,7 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         p1_state_before_pre
     );
     assert_eq!(
-        run_phase1_prepare(&db_path, &meta, &old_host, p1_prepare_key).await,
+        Box::pin(run_phase1_prepare(&db_path, meta, old_host, p1_prepare_key)).await,
         baseline_p1_prepare,
         "(3)(c) pre-append: prepare replay bytes drifted"
     );
@@ -2568,11 +2673,30 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         "profile_append_unsupported must perform zero SQLite writes"
     );
     assert_eq!(
-        run_phase1_prepare(&db_path, &meta, &old_host, p1_prepare_key).await,
+        Box::pin(run_phase1_prepare(&db_path, meta, old_host, p1_prepare_key)).await,
         baseline_p1_prepare,
         "Phase-1 fixture-profile delivery must stay intact after profile_append_unsupported"
     );
     world.sync_db_owner();
+}
+
+async fn phase5_versioned_profile_lifecycle(
+    world: &mut World,
+    meta: &PrincipalsMeta,
+    old_host: &RegisteredFormalHost,
+    current_host_bin_digest: &str,
+    ws_v1: &Path,
+    ws_v2: &Path,
+    baseline_p1_prepare: &[u8],
+) {
+    let python_bin = world.python_bin.clone();
+    let db_path = world.db.clone();
+    let admin_ctx = meta.ctx(Role::Admin, &meta.admin_actor);
+    let empty_caps = HostCapabilities {
+        available: Default::default(),
+        granted: Default::default(),
+    };
+    let p1_prepare_key = PHASE1_PREPARE_KEY;
 
     // =========================================================================
     // Phase 5: New versioned profile_id (v1 -> v2) in the SAME migrated DB
@@ -2634,13 +2758,13 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         mandatory_context_digest: hash(MANDATORY_CONTEXT.as_bytes()),
     };
     let v1_bundle = VersionedBundle::build(
-        &meta,
+        meta,
         VERSIONED_PROFILE_ID,
         1,
         "ver-v1",
         "mt22-ver-v1",
-        &current_host_bin_digest,
-        &ws_v1,
+        current_host_bin_digest,
+        ws_v1,
         &versioned_snapshot,
         &empty_caps,
     );
@@ -2687,9 +2811,9 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
     // Produce 4 real releases under v1:
     //   v_rel1: Superseded, v_rel2: RolledBack, v_rel3: Active, v_rel4: Canary (never activated).
     let mut baseline = None;
-    let v_rel1 = run_versioned_candidate_cycle(
-        &mut world,
-        &meta,
+    let v_rel1 = Box::pin(run_versioned_candidate_cycle(
+        world,
+        meta,
         &v1_bundle,
         1,
         watermark,
@@ -2697,13 +2821,13 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         &source_digest,
         true,
         &mut baseline,
-    )
+    ))
     .await;
     assert_eq!(v_rel1.pointer_epoch_after, Some(1));
 
-    let v_rel2 = run_versioned_candidate_cycle(
-        &mut world,
-        &meta,
+    let v_rel2 = Box::pin(run_versioned_candidate_cycle(
+        world,
+        meta,
         &v1_bundle,
         2,
         watermark,
@@ -2711,7 +2835,7 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         &source_digest,
         true,
         &mut baseline,
-    )
+    ))
     .await;
     assert_eq!(v_rel2.pointer_epoch_after, Some(2));
 
@@ -2729,9 +2853,9 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
     );
 
     // Activate v_rel3 so v_rel1 becomes Superseded and v_rel3 is Active (epoch 4).
-    let v_rel3 = run_versioned_candidate_cycle(
-        &mut world,
-        &meta,
+    let v_rel3 = Box::pin(run_versioned_candidate_cycle(
+        world,
+        meta,
         &v1_bundle,
         3,
         watermark,
@@ -2739,14 +2863,14 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         &source_digest,
         true,
         &mut baseline,
-    )
+    ))
     .await;
     assert_eq!(v_rel3.pointer_epoch_after, Some(4));
 
     // Leave v_rel4 in Canary (never activated).
-    let v_rel4 = run_versioned_candidate_cycle(
-        &mut world,
-        &meta,
+    let v_rel4 = Box::pin(run_versioned_candidate_cycle(
+        world,
+        meta,
         &v1_bundle,
         4,
         watermark,
@@ -2754,7 +2878,7 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         &source_digest,
         false,
         &mut baseline,
-    )
+    ))
     .await;
     assert_eq!(v_rel4.release.state, PersistentReleaseState::Canary);
 
@@ -2783,13 +2907,13 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         drop(session);
         store.close().await;
     }
-    let pre_v2_prepare = run_versioned_prepare_complete(
+    let pre_v2_prepare = Box::pin(run_versioned_prepare_complete(
         &db_path,
-        &meta,
+        meta,
         &versioned_snapshot,
         &empty_caps,
         "mt22-ver-prepare-r3",
-    )
+    ))
     .await;
     assert!(
         String::from_utf8_lossy(&pre_v2_prepare).contains("mt22 versioned skill 3"),
@@ -2799,13 +2923,13 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
 
     // Upgrade mt22-versioned-profile from v1 to v2 on a distinct host_v2.
     let v2_bundle = VersionedBundle::build(
-        &meta,
+        meta,
         VERSIONED_PROFILE_ID,
         2,
         "ver-v2",
         "mt22-ver-v2",
-        &current_host_bin_digest,
-        &ws_v2,
+        current_host_bin_digest,
+        ws_v2,
         &versioned_snapshot,
         &empty_caps,
     );
@@ -2992,13 +3116,13 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         store.close().await;
     }
     let v2_prepare_key = "mt22-ver-prepare-after-v2-rollback-r1";
-    let baseline_v2_r1_prepare = run_versioned_prepare_complete(
+    let baseline_v2_r1_prepare = Box::pin(run_versioned_prepare_complete(
         &db_path,
-        &meta,
+        meta,
         &versioned_snapshot,
         &empty_caps,
         v2_prepare_key,
-    )
+    ))
     .await;
     assert!(
         String::from_utf8_lossy(&baseline_v2_r1_prepare).contains("mt22 versioned skill 1"),
@@ -3050,13 +3174,13 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         ver_state_before_out2
     );
     assert_eq!(
-        run_versioned_prepare_complete(
+        Box::pin(run_versioned_prepare_complete(
             &db_path,
-            &meta,
+            meta,
             &versioned_snapshot,
             &empty_caps,
             v2_prepare_key,
-        )
+        ))
         .await,
         baseline_v2_r1_prepare,
         "(3)(c) outcome 2: prepare_complete replay bytes drifted"
@@ -3142,13 +3266,13 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
         "(3)(c) outcome 3: direct ReleaseStore::rollback conflict check wrote to SQLite"
     );
     assert_eq!(
-        run_versioned_prepare_complete(
+        Box::pin(run_versioned_prepare_complete(
             &db_path,
-            &meta,
+            meta,
             &versioned_snapshot,
             &empty_caps,
             v2_prepare_key,
-        )
+        ))
         .await,
         baseline_v2_r1_prepare,
         "(3)(c) outcome 3: prepare_complete replay bytes drifted"
@@ -3156,9 +3280,8 @@ async fn mt22_real_v101_fixture_forward_compat_and_versioned_registration_lifecy
 
     // Final cross-check: Phase-1 fixture-profile delivery remains untouched too.
     assert_eq!(
-        run_phase1_prepare(&db_path, &meta, &old_host, p1_prepare_key).await,
+        Box::pin(run_phase1_prepare(&db_path, meta, old_host, p1_prepare_key)).await,
         baseline_p1_prepare,
         "Phase-1 fixture-profile delivery must remain byte-identical at end of test"
     );
-    println!("== MT-22 real-fixture suite complete");
 }
