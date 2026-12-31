@@ -621,6 +621,248 @@ class BuildInputsTest(unittest.TestCase):
             self.assertTrue(self.errors())
 
 
+    def test_phase1_fixture_manual_workflow_contract_and_mutations(self) -> None:
+        from check_build_inputs import BUILD_WORKFLOWS
+        self.assertNotIn("phase1-fixture-manual.yml", BUILD_WORKFLOWS)
+        self.assertEqual(self.errors(), [])
+        path = self.root / ".github/workflows/phase1-fixture-manual.yml"
+        original = path.read_text()
+        uses, runs = workflow_inputs(original)
+        self.assertEqual(
+            uses,
+            [
+                "actions/checkout@" + ACTIONS["actions/checkout"],
+                "actions/setup-python@" + ACTIONS["actions/setup-python"],
+                "actions/upload-artifact@" + ACTIONS["actions/upload-artifact"],
+            ],
+        )
+        joined_runs = "\n".join(runs)
+        self.assertIn("fixtures/kernel-v1.0.1/generate.py --out \"$OUT_DIR\"", joined_runs)
+        self.assertIn("refs/tags/rsia-v1.0.1-kernel", joined_runs)
+        self.assertIn("61001 61002 61003 61004", joined_runs)
+        self.assertIn("sudo --preserve-env=GH_TOKEN env \\", joined_runs)
+        self.assertNotIn('GH_TOKEN="$GH_TOKEN"', joined_runs)
+        self.assertNotIn("\n  push:", original)
+        self.assertNotIn("\n  pull_request:", original)
+
+        mutations = [
+            ("on:\n  workflow_dispatch:", "on:\n  push:\n  workflow_dispatch:", "workflow_dispatch"),
+            ("on:\n  workflow_dispatch:", "on:\n  pull_request:\n  workflow_dispatch:", "workflow_dispatch"),
+            ("  contents: read", "  contents: write", "read-only contents"),
+            ("    timeout-minutes: 120", "    timeout-minutes: 60", "header"),
+            ("  phase1_fixture:", "  other_job:", "unsupported job structure"),
+            ("          fetch-depth: 0", "          fetch-depth: 1", "manual workflow steps differ"),
+            ("          fetch-tags: true\n", "", "manual workflow steps differ"),
+            ("actions/checkout@" + ACTIONS["actions/checkout"], "actions/checkout@v4", "unapproved or mutable Action"),
+            ("actions/upload-artifact@" + ACTIONS["actions/upload-artifact"], "actions/upload-artifact@v4", "unapproved or mutable Action"),
+            ("          path: fixture-evidence/", "          path: /tmp/rsia-fixture/", "manual workflow steps differ"),
+            ("61001 61002 61003 61004", "61001 61002", "manual workflow steps differ"),
+            ("sudo --preserve-env=GH_TOKEN env", "sudo env", "manual workflow steps differ"),
+        ]
+        for old, new, expected_msg in mutations:
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new, 1))
+                errs = self.errors()
+                self.assertTrue(any(expected_msg in e for e in errs), f"expected {expected_msg!r} in {errs}")
+        # Deleting one reviewed step must refuse.
+        del_start = original.index("      - name: Verify kernel tag, root access, and fixture uids\n")
+        del_end = original.index("      - name: Generate phase-1 release fixture as root and collect manifest and digests only\n")
+        path.write_text(original[:del_start] + original[del_end:])
+        errs = self.errors()
+        self.assertTrue(any("manual workflow steps differ" in e for e in errs), errs)
+        # Swapping the order of two reviewed steps (same step set) must refuse.
+        step_a_start = original.index("      - name: Build input contract\n")
+        step_b_start = original.index("      - name: Exact Rust toolchain\n")
+        step_b_end = original.index("      - name: Verify kernel tag, root access, and fixture uids\n")
+        step_a = original[step_a_start:step_b_start]
+        step_b = original[step_b_start:step_b_end]
+        path.write_text(original[:step_a_start] + step_b + step_a + original[step_b_end:])
+        errs = self.errors()
+        self.assertTrue(any("manual workflow steps differ" in e for e in errs), errs)
+        path.write_text(original + "      - run: cargo check --locked\n")
+        errs = self.errors()
+        self.assertTrue(any("manual workflow steps differ" in e for e in errs), errs)
+        path.unlink()
+        errs = self.errors()
+        self.assertTrue(any("required manual workflow missing" in e for e in errs), errs)
+        path.write_text(original)
+        self.assertEqual(self.errors(), [])
+
+    def test_phase1_fixture_manual_workflow_shell_syntax_and_manifest_only_extraction(self) -> None:
+        path = ROOT / ".github/workflows/phase1-fixture-manual.yml"
+        original = path.read_text()
+        _, runs = workflow_inputs(original)
+        for i, run in enumerate(runs):
+            with self.subTest(step=i):
+                res = subprocess.run(["bash", "-n"], input=run, text=True, capture_output=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+        gen_run = next(r for r in runs if "fixtures/kernel-v1.0.1/generate.py" in r)
+        py_start = gen_run.index("<<'PY'\n") + len("<<'PY'\n")
+        py_end = gen_run.index("\nPY\n", py_start)
+        snippet = gen_run[py_start:py_end]
+        with tempfile.TemporaryDirectory(prefix="rsia-fixture-wf-test-") as td:
+            work = Path(td)
+            ev = work / "fixture-evidence"
+            ev.mkdir()
+            (work / "data").mkdir()
+            (work / "data/secret.sqlite3").write_bytes(b"not-for-upload")
+            manifest = {
+                "tag": "rsia-v1.0.1-kernel",
+                "tag_object": "f6f46229e2067334383351199476c664627c2589",
+                "commit": "e96a11bf66333f7a8c9c839571ef38033e375813",
+                "generator_sha256": "a" * 64,
+                "data_directory_digest": {"sha256": "b" * 64, "method": "sha256"},
+                "candidates": 20,
+                "releases": 3,
+                "generated_at": "2026-01-01T00:00:00Z",
+                "duration_seconds": 42,
+            }
+            manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode()
+            (ev / "manifest.json").write_bytes(manifest_bytes)
+            res = subprocess.run(
+                [sys.executable, "-c", snippet], cwd=work, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            digests = json.loads(res.stdout)
+            self.assertEqual(digests["manifest_sha256"], hashlib.sha256(manifest_bytes).hexdigest())
+            self.assertEqual(digests["data_directory_digest"]["sha256"], "b" * 64)
+            self.assertFalse((ev / "data").exists())
+
+    def test_target_decoupling_manual_workflow_contract_and_mutations(self) -> None:
+        from check_build_inputs import BUILD_WORKFLOWS
+        self.assertNotIn("target-decoupling-manual.yml", BUILD_WORKFLOWS)
+        self.assertEqual(self.errors(), [])
+        path = self.root / ".github/workflows/target-decoupling-manual.yml"
+        original = path.read_text()
+        uses, runs = workflow_inputs(original)
+        self.assertEqual(
+            uses,
+            [
+                "actions/checkout@" + ACTIONS["actions/checkout"],
+                "actions/setup-python@" + ACTIONS["actions/setup-python"],
+                "actions/upload-artifact@" + ACTIONS["actions/upload-artifact"],
+            ],
+        )
+        joined_runs = "\n".join(runs)
+        self.assertIn("scripts/check_target_decoupling.py", joined_runs)
+        self.assertIn("cargo fetch --locked", joined_runs)
+        self.assertNotIn("\n  push:", original)
+        self.assertNotIn("\n  pull_request:", original)
+
+        mutations = [
+            ("on:\n  workflow_dispatch:", "on:\n  push:\n  workflow_dispatch:", "workflow_dispatch"),
+            ("on:\n  workflow_dispatch:", "on:\n  pull_request:\n  workflow_dispatch:", "workflow_dispatch"),
+            ("  contents: read", "  contents: write", "read-only contents"),
+            ("    timeout-minutes: 120", "    timeout-minutes: 15", "header"),
+            ("  target_decoupling:", "  other_job:", "unsupported job structure"),
+            ("          fetch-depth: 0", "          fetch-depth: 1", "manual workflow steps differ"),
+            ("        run: cargo fetch --locked", "        run: cargo fetch", "manual workflow steps differ"),
+            ("actions/checkout@" + ACTIONS["actions/checkout"], "actions/checkout@v4", "unapproved or mutable Action"),
+            ("actions/upload-artifact@" + ACTIONS["actions/upload-artifact"], "actions/upload-artifact@v4", "unapproved or mutable Action"),
+            ("          path: decoupling-evidence/", "          path: target/", "manual workflow steps differ"),
+            ("        run: test \"$DECOUPLING_OUTCOME\" = success", "        run: true", "manual workflow steps differ"),
+        ]
+        for old, new, expected_msg in mutations:
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, original)
+                path.write_text(original.replace(old, new, 1))
+                errs = self.errors()
+                self.assertTrue(any(expected_msg in e for e in errs), f"expected {expected_msg!r} in {errs}")
+        # Deleting one reviewed step must refuse.
+        del_start = original.index("      - name: Fetch locked dependencies for offline check\n")
+        del_end = original.index("      - name: Dependency primary evidence\n")
+        path.write_text(original[:del_start] + original[del_end:])
+        errs = self.errors()
+        self.assertTrue(any("manual workflow steps differ" in e for e in errs), errs)
+        # Swapping the order of two reviewed steps (same step set) must refuse.
+        step_a_start = original.index("      - name: Dependency register inputs\n")
+        step_b_start = original.index("      - name: Fetch locked dependencies for offline check\n")
+        step_b_end = original.index("      - name: Dependency primary evidence\n")
+        step_a = original[step_a_start:step_b_start]
+        step_b = original[step_b_start:step_b_end]
+        path.write_text(original[:step_a_start] + step_b + step_a + original[step_b_end:])
+        errs = self.errors()
+        self.assertTrue(any("manual workflow steps differ" in e for e in errs), errs)
+        path.write_text(original + "      - run: cargo check --locked\n")
+        errs = self.errors()
+        self.assertTrue(any("manual workflow steps differ" in e for e in errs), errs)
+        path.unlink()
+        errs = self.errors()
+        self.assertTrue(any("required manual workflow missing" in e for e in errs), errs)
+        path.write_text(original)
+        self.assertEqual(self.errors(), [])
+
+    def test_target_decoupling_manual_workflow_shell_syntax_and_manifest_extraction(self) -> None:
+        path = ROOT / ".github/workflows/target-decoupling-manual.yml"
+        original = path.read_text()
+        _, runs = workflow_inputs(original)
+        for i, run in enumerate(runs):
+            with self.subTest(step=i):
+                res = subprocess.run(["bash", "-n"], input=run, text=True, capture_output=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+        check_run = next(r for r in runs if "scripts/check_target_decoupling.py" in r)
+        py_start = check_run.index("<<'PY'\n") + len("<<'PY'\n")
+        py_end = check_run.index("\nPY\n", py_start)
+        snippet = check_run[py_start:py_end]
+        with tempfile.TemporaryDirectory(prefix="rsia-decoupling-wf-test-") as td:
+            work = Path(td)
+            ev = work / "decoupling-evidence"
+            ev.mkdir()
+            (work / "scripts").mkdir()
+            shutil.copyfile(ROOT / "scripts/check_target_decoupling.py", work / "scripts/check_target_decoupling.py")
+            results_bytes = b"ok: build\nok: hosts\n"
+            stderr_bytes = b"== build: export\n"
+            (ev / "results.txt").write_bytes(results_bytes)
+            stderr_file = work / "stderr.log"
+            stderr_file.write_bytes(stderr_bytes)
+            env = {
+                **os.environ,
+                "TARGET_COMMIT": "a" * 40,
+                "REV_INPUT": "HEAD",
+                "CASE_INPUT": "",
+                "EXIT_CODE": "0",
+                "DURATION_SECONDS": "12",
+                "STDERR_PATH": str(stderr_file),
+            }
+            res = subprocess.run(
+                [sys.executable, "-c", snippet], cwd=work, env=env, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            manifest = json.loads(res.stdout)
+            self.assertEqual(manifest["source_commit"], "a" * 40)
+            self.assertEqual(manifest["exit_code"], 0)
+            self.assertEqual(manifest["case_results"], ["ok: build", "ok: hosts"])
+            self.assertEqual(manifest["results_sha256"], hashlib.sha256(results_bytes).hexdigest())
+            self.assertEqual(manifest["stderr_sha256"], hashlib.sha256(stderr_bytes).hexdigest())
+            self.assertEqual(
+                manifest["script_sha256"],
+                hashlib.sha256((ROOT / "scripts/check_target_decoupling.py").read_bytes()).hexdigest(),
+            )
+
+    def test_release_debug_flags_and_bridge_all_features_cannot_be_weakened(self) -> None:
+        self.assertEqual(self.errors(), [])
+        path = self.root / ".github/workflows/ci.yml"
+        source = path.read_text()
+        for old, new, gate in [
+            ("cargo tree --locked -p evo-bridge --all-features -e normal --target all --prefix none > out/bridge-tree-all-features.txt",
+             "cargo tree --locked -p evo-bridge -e normal --target all --prefix none > out/bridge-tree-all-features.txt",
+             "Bridge dependency boundary"),
+            ("python3 scripts/check_release_debug_flags.py target/release/rsia target/release/rsia-checkpoint > out/release-debug-flags.txt 2>&1",
+             "python3 scripts/check_release_debug_flags.py target/release/rsia > out/release-debug-flags.txt 2>&1",
+             "Release debug flags"),
+            ('          test "$RELEASE_DEBUG_FLAGS" = success\n', "", "Quality gate"),
+        ]:
+            with self.subTest(gate=gate):
+                self.assertIn(old, source)
+                path.write_text(source.replace(old, new, 1))
+                self.assertTrue(any(f"required {gate}" in x for x in self.errors()))
+        path.write_text(source)
+        start = source.index("      - name: Release debug flags\n")
+        end = source.index("      - name: Baseline test inventory\n")
+        path.write_text(source[:start] + source[end:])
+        self.assertTrue(any("required Release debug flags" in x for x in self.errors()))
+
 # Exact edits derived from independently frozen full R2 YAML inputs.
 R3_FIXED_INPUTS = {'conditional_first_gate': {'sha256': '89da62fbc429911a151905054f94e0b7a46964abc7c4a95693aaa100e7ef317c', 'kind': 'new_supported_shape', 'edits': [('after', '      - name: Require committed lock\n', '        if: false\n')]}, 'dynamic_constant_executable': {'sha256': 'b555049533441060f73c02028cda26cb67cd32d04cd5aa09c4da270f3d84996f', 'kind': 'new_supported_shape', 'edits': [('append', "      - run: ${{ 'cargo' }} +stable check --locked\n", '')]}, 'dynamic_event_run': {'sha256': '68d49d8c31540fea969e0ee20acbb393cdd41c63bc6f0a70877e447f69258ced', 'kind': 'unsupported_dynamic_unexecuted', 'edits': [('append', '      - run: ${{ github.event.inputs.command }}\n', '')]}, 'explicit_run_key': {'sha256': 'bb6bd4ad1c2f8f7aa0cc2b22b213bd6e984cda054995c99edf5c55f191a374b9', 'kind': 'unsupported_structural_unexecuted', 'edits': [('append', '      - ? run\n        : cargo check\n', '')]}, 'explicit_uses_key': {'sha256': 'caa09808bcbeeb4019746ca1bbc446d31319a967979f63d475d705e54d186bbb', 'kind': 'unsupported_structural_unexecuted', 'edits': [('append', '      - ? uses\n        : actions/checkout@v4\n', '')]}, 'fake_locked_substitution': {'sha256': 'dc48782cc3ca857751f3bc2ba6009c9a667094d889555afb0e96df29227edefc', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: cargo check $(echo --locked >/dev/null)\n', '')]}, 'input_shell_python': {'sha256': '743b853c1e1bf5ea3efb32002b321ccb58b13b903ff793dca629d32801b86eee', 'kind': 'new_supported_shape', 'edits': [('after', '        id: build_inputs\n', '        shell: python\n')]}, 'line_continued_unlocked': {'sha256': '2b774e4ef6469aa5ada2b83319518b077be6e73f10c374ac758f8f26c0109fd0', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: |\n          cargo \\\n            check\n', '')]}, 'multi_job_alternative_indent': {'sha256': '7119f191e5ece99fc83e5e1d9fb583190fc367a89fb49570abb4123ff4d4d887', 'kind': 'new_supported_shape', 'edits': [('append', '\n  hidden:\n      runs-on: ubuntu-latest\n      steps:\n          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n          - run: cargo check --locked\n', '')]}, 'nonblocking_lock_and_input': {'sha256': '2241c784255abe2f70707093446966a286a517f641b27b0a23d3f30c3e5a7ed7', 'kind': 'new_supported_shape', 'edits': [('after', '      - name: Require committed lock\n', '        continue-on-error: true\n'), ('after', '        id: build_inputs\n', '        continue-on-error: true\n')]}, 'python_precondition_wrong': {'sha256': '6d2088391f6f0cc082bc38c69d186a38d556d5c8889d1b7c4d012fe361d33259', 'kind': 'new_supported_shape', 'edits': [('replace', "          python-version: '3.12'\n", "          python-version: '3.9'\n")]}, 'quoted_cargo_stable_block': {'sha256': 'bb581c4d7b5203fce0a968612fcd67f1a6929ef0556aa26480239a5ce1fe5c89', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: |\n          "cargo" +stable check --locked\n', '')]}, 'quoted_cargo_unlocked_block': {'sha256': '9b3a786e72c1874957acbdae632fbd7798cd6f7d08eca197de378ca2150aab97', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: |\n          "cargo" check\n', '')]}, 'quoted_rustup_stable_block': {'sha256': '8451a3a2ae66f70bfbd4d655fc73ac556a1c301dc3bbfd81f3a557f0b2aa9316', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: |\n          "rustup" run stable cargo check --locked\n', '')]}, 'run_key_space_before_colon': {'sha256': 'c3ec00c0fc07a8f579c713dca3b4e7c4a9acf58e1bb8f433ed3894623d9a1e27', 'kind': 'new_supported_shape', 'edits': [('append', '      - run : cargo check\n', '')]}, 'skipped_toolchain_install': {'sha256': '22a25406c3a6cdc2d88e965cc0e27d4c42ddce6fcd6e8e3e9343116bf41db437', 'kind': 'new_supported_shape', 'edits': [('after', '      - name: Exact Rust toolchain\n', '        if: false\n')]}, 'valid_outer_yaml_quote_cargo': {'sha256': '7e253302342f9ba4635fb6508c40f5a31f02b86ba0e1ad0052f07c25f131bb25', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: \'"cargo" +stable check --locked\'\n', '')]}, 'valid_outer_yaml_quote_rustup': {'sha256': '4a15ae9c309e255abac9228d295a04042c6cb03c422947475e96570c29750d44', 'kind': 'new_supported_shape', 'edits': [('append', '      - run: \'"rustup" run stable cargo check --locked\'\n', '')]}}
 
@@ -648,7 +890,7 @@ for _name, _case in R3_FIXED_INPUTS.items():
 
 
 # R4 single mutations reconstruct the four independently frozen healthy R3 inputs.
-R4_STRUCTURE_CASES = {'global_defaults_shell': ('jobs:\n', 'defaults:\n  run:\n    shell: bash --noprofile --norc {0}\njobs:\n', 'unsupported workflow/job execution default'), 'quoted_job_defaults_shell': ('    timeout-minutes: 300\n', '    timeout-minutes: 300\n    "defaults":\n      run:\n        shell: bash --noprofile --norc {0}\n', 'unsupported workflow/job execution default'), 'drop_quality_gate': ('      - name: Quality gate\n        if: always()\n        env:\n          BUILD_INPUTS: ${{ steps.build_inputs.outcome }}\n          DEPENDENCY_INPUTS: ${{ steps.dependency_inputs.outcome }}\n          DEPENDENCY_PRIMARY: ${{ steps.dependency_primary.outcome }}\n          LOCKED_INPUTS: ${{ steps.locked_inputs.outcome }}\n          FORMAT: ${{ steps.format.outcome }}\n          CHECK: ${{ steps.check.outcome }}\n          TESTS: ${{ steps.tests.outcome }}\n          MEMORY_EXTRACT_TESTS: ${{ steps.memory_extract_tests.outcome }}\n          CLIPPY: ${{ steps.clippy.outcome }}\n          SMOKE_WORKSPACE: ${{ steps.smoke_workspace.outcome }}\n          SMOKE: ${{ steps.smoke.outcome }}\n          MCP_STDIO: ${{ steps.mcp_stdio.outcome }}\n          PYTHON_TESTS: ${{ steps.python_tests.outcome }}\n          STATISTICS_REFERENCE: ${{ steps.statistics_reference.outcome }}\n          MIGRATION_CHECKSUMS: ${{ steps.migration_checksums.outcome }}\n          V123_CHECK: ${{ steps.v123_check.outcome }}\n          LEDGER_DRIFT_CHECK: ${{ steps.ledger_drift_check.outcome }}\n          README_BADGE_CHECK: ${{ steps.readme_badge_check.outcome }}\n          ANCESTRY_CHECK: ${{ steps.ancestry_check.outcome }}\n          BUDGET_HISTORY_CHECK: ${{ steps.budget_history_check.outcome }}\n          INVENTORY: ${{ steps.inventory.outcome }}\n          ARCHIVE: ${{ steps.archive.outcome }}\n        run: |\n          set -e\n          test "$BUILD_INPUTS" = success\n          test "$DEPENDENCY_INPUTS" = success\n          test "$DEPENDENCY_PRIMARY" = success\n          test "$LOCKED_INPUTS" = success\n          test "$FORMAT" = success\n          test "$CHECK" = success\n          test "$TESTS" = success\n          test "$MEMORY_EXTRACT_TESTS" = success\n          test "$CLIPPY" = success\n          test "$SMOKE_WORKSPACE" = success\n          test "$SMOKE" = success\n          test "$MCP_STDIO" = success\n          test "$PYTHON_TESTS" = success\n          test "$STATISTICS_REFERENCE" = success\n          test "$MIGRATION_CHECKSUMS" = success\n          test "$V123_CHECK" = success\n          test "$LEDGER_DRIFT_CHECK" = success\n          test "$README_BADGE_CHECK" = success\n          test "$ANCESTRY_CHECK" = success\n          test "$BUDGET_HISTORY_CHECK" = success\n          test "$INVENTORY" = success\n          test "$ARCHIVE" = success\n', '', 'unsupported required Quality gate'), 'drop_memory_extract_tests': ('      - name: Memory extraction feature tests\n        id: memory_extract_tests\n        continue-on-error: true\n        run: cargo test --locked -p evo-engine --features test-admit-policy --test memory_admit --test memory_candidates --no-fail-fast > out/memory-extract-tests.txt 2>&1\n', '', 'unsupported required Memory extraction feature tests'), 'drop_workspace_smoke': ('      - name: Workspace smoke\n        id: smoke_workspace\n        continue-on-error: true\n        run: python3 scripts/smoke_workspace.py > out/smoke-workspace.txt 2>&1\n', '', 'unsupported required Workspace smoke'), 'drop_ledger_drift_check': ('      - name: Ledger drift check\n        id: ledger_drift_check\n        continue-on-error: true\n        run: |\n          python3 scripts/gen_ledger.py > out/ledger-drift.txt 2>&1\n          git diff --exit-code reports/generated-ledger.json docs/generated-ledger.md >> out/ledger-drift.txt 2>&1\n', '', 'unsupported required Ledger drift check'), 'drop_readme_badge_check': ('      - name: README badge check\n        id: readme_badge_check\n        continue-on-error: true\n        run: |\n          python3 - > out/readme-badge-check.txt 2>&1 <<\'PY\'\n          import re\n          from pathlib import Path\n\n          pattern = re.compile(r"machine--?verified", re.IGNORECASE)\n          files = sorted(\n              p for p in Path(".").rglob("README*.md")\n              if p.is_file() and not any(part in {".git", "target", "out"} for part in p.parts)\n          )\n          if not files or Path("README.md") not in files:\n              raise SystemExit(f"README badge check failed: expected README.md in scanned files, got {len(files)}")\n          hits = []\n          for path in files:\n              for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):\n                  if pattern.search(line):\n                      hits.append(f"{path}:{lineno}: {line.strip()}")\n          if hits:\n              for hit in hits:\n                  print(f"FORBIDDEN_README_BADGE: {hit}")\n              raise SystemExit(f"Found {len(hits)} forbidden machine-verified/machine--verified match(es) across {len(files)} README*.md files")\n          print(f"README_BADGE_CHECK_OK files={len(files)} hits=0")\n          PY\n', '', 'unsupported required README badge check')}
+R4_STRUCTURE_CASES = {'global_defaults_shell': ('jobs:\n', 'defaults:\n  run:\n    shell: bash --noprofile --norc {0}\njobs:\n', 'unsupported workflow/job execution default'), 'quoted_job_defaults_shell': ('    timeout-minutes: 300\n', '    timeout-minutes: 300\n    "defaults":\n      run:\n        shell: bash --noprofile --norc {0}\n', 'unsupported workflow/job execution default'), 'drop_quality_gate': ('      - name: Quality gate\n        if: always()\n        env:\n          BUILD_INPUTS: ${{ steps.build_inputs.outcome }}\n          DEPENDENCY_INPUTS: ${{ steps.dependency_inputs.outcome }}\n          DEPENDENCY_PRIMARY: ${{ steps.dependency_primary.outcome }}\n          LOCKED_INPUTS: ${{ steps.locked_inputs.outcome }}\n          FORMAT: ${{ steps.format.outcome }}\n          CHECK: ${{ steps.check.outcome }}\n          TESTS: ${{ steps.tests.outcome }}\n          MEMORY_EXTRACT_TESTS: ${{ steps.memory_extract_tests.outcome }}\n          CLIPPY: ${{ steps.clippy.outcome }}\n          SMOKE_WORKSPACE: ${{ steps.smoke_workspace.outcome }}\n          SMOKE: ${{ steps.smoke.outcome }}\n          MCP_STDIO: ${{ steps.mcp_stdio.outcome }}\n          RELEASE_DEBUG_FLAGS: ${{ steps.release_debug_flags.outcome }}\n          PYTHON_TESTS: ${{ steps.python_tests.outcome }}\n          STATISTICS_REFERENCE: ${{ steps.statistics_reference.outcome }}\n          MIGRATION_CHECKSUMS: ${{ steps.migration_checksums.outcome }}\n          V123_CHECK: ${{ steps.v123_check.outcome }}\n          LEDGER_DRIFT_CHECK: ${{ steps.ledger_drift_check.outcome }}\n          README_BADGE_CHECK: ${{ steps.readme_badge_check.outcome }}\n          ANCESTRY_CHECK: ${{ steps.ancestry_check.outcome }}\n          BUDGET_HISTORY_CHECK: ${{ steps.budget_history_check.outcome }}\n          INVENTORY: ${{ steps.inventory.outcome }}\n          ARCHIVE: ${{ steps.archive.outcome }}\n        run: |\n          set -e\n          test "$BUILD_INPUTS" = success\n          test "$DEPENDENCY_INPUTS" = success\n          test "$DEPENDENCY_PRIMARY" = success\n          test "$LOCKED_INPUTS" = success\n          test "$FORMAT" = success\n          test "$CHECK" = success\n          test "$TESTS" = success\n          test "$MEMORY_EXTRACT_TESTS" = success\n          test "$CLIPPY" = success\n          test "$SMOKE_WORKSPACE" = success\n          test "$SMOKE" = success\n          test "$MCP_STDIO" = success\n          test "$RELEASE_DEBUG_FLAGS" = success\n          test "$PYTHON_TESTS" = success\n          test "$STATISTICS_REFERENCE" = success\n          test "$MIGRATION_CHECKSUMS" = success\n          test "$V123_CHECK" = success\n          test "$LEDGER_DRIFT_CHECK" = success\n          test "$README_BADGE_CHECK" = success\n          test "$ANCESTRY_CHECK" = success\n          test "$BUDGET_HISTORY_CHECK" = success\n          test "$INVENTORY" = success\n          test "$ARCHIVE" = success\n', '', 'unsupported required Quality gate'), 'drop_memory_extract_tests': ('      - name: Memory extraction feature tests\n        id: memory_extract_tests\n        continue-on-error: true\n        run: cargo test --locked -p evo-engine --features test-admit-policy --test memory_admit --test memory_candidates --no-fail-fast > out/memory-extract-tests.txt 2>&1\n', '', 'unsupported required Memory extraction feature tests'), 'drop_workspace_smoke': ('      - name: Workspace smoke\n        id: smoke_workspace\n        continue-on-error: true\n        run: python3 scripts/smoke_workspace.py > out/smoke-workspace.txt 2>&1\n', '', 'unsupported required Workspace smoke'), 'drop_ledger_drift_check': ('      - name: Ledger drift check\n        id: ledger_drift_check\n        continue-on-error: true\n        run: |\n          python3 scripts/gen_ledger.py > out/ledger-drift.txt 2>&1\n          git diff --exit-code reports/generated-ledger.json docs/generated-ledger.md >> out/ledger-drift.txt 2>&1\n', '', 'unsupported required Ledger drift check'), 'drop_readme_badge_check': ('      - name: README badge check\n        id: readme_badge_check\n        continue-on-error: true\n        run: |\n          python3 - > out/readme-badge-check.txt 2>&1 <<\'PY\'\n          import re\n          from pathlib import Path\n\n          pattern = re.compile(r"machine--?verified", re.IGNORECASE)\n          files = sorted(\n              p for p in Path(".").rglob("README*.md")\n              if p.is_file() and not any(part in {".git", "target", "out"} for part in p.parts)\n          )\n          if not files or Path("README.md") not in files:\n              raise SystemExit(f"README badge check failed: expected README.md in scanned files, got {len(files)}")\n          hits = []\n          for path in files:\n              for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):\n                  if pattern.search(line):\n                      hits.append(f"{path}:{lineno}: {line.strip()}")\n          if hits:\n              for hit in hits:\n                  print(f"FORBIDDEN_README_BADGE: {hit}")\n              raise SystemExit(f"Found {len(hits)} forbidden machine-verified/machine--verified match(es) across {len(files)} README*.md files")\n          print(f"README_BADGE_CHECK_OK files={len(files)} hits=0")\n          PY\n', '', 'unsupported required README badge check')}
 
 
 def _fixed_r4_case(case):

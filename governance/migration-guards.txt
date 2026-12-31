@@ -59,11 +59,9 @@ README.zh-TW.md	crates/evo-storage  單寫者持久化（凍結遷移 0001..0008
 README.zh-TW.md	| **`rsia-v1.0-kernel`** | **A-0a** | **已發行（`97d4c050`，4/4 遠端 CI 全綠）** | 第一期受控進化核心、凍結遷移 `0001..0008`、`pending_recheck = 0`、5 項容量項閉環、`HS01–HS04 / HS07 / HS08`、`V	0001..0008
 README.zh-TW.md	| **`rsia-v2.0-memory`** | **A-1 / A-2** | 須先通過 Gate 0 | 預設層級動態記憶底座（`0009`）、`PrepareV2`、執行時期記憶槽、自然鍵作用域晉升、`rsia-checkpoint` 與萬級種子決定性模擬（DST）。 |	0009
 apps/rsia/src/main.rs	if !evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
+apps/rsia/tests/draft_migrations_warning.rs	//! while `evo_storage::PLAN2_MIGRATIONS_FROZEN` is `false` (plan2:D-103).	PLAN2_MIGRATIONS_FROZEN
+apps/rsia/tests/draft_migrations_warning.rs	if evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
 apps/rsia/tests/identities_serve_v1.rs	let warning_prefix = if evo_storage::PLAN2_MIGRATIONS_FROZEN {	PLAN2_MIGRATIONS_FROZEN
-crates/evo-engine/tests/complete_batch_statistics_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
-crates/evo-engine/tests/early_stop_certificate_binding_v42.rs	/// Takes out what 0009 adds: every named object once, the new tables empty,	0009
-crates/evo-engine/tests/early_stop_certificate_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
-crates/evo-engine/tests/invalid_formal_reason_binding_v42.rs	assert_eq!(before["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "0e6345ee05ea56807bcd56fa7c634081cb4e2fa920a2ee18af47603af211e4c05a161b04c1dcd3309d24328ef7dea110"	0e6345ee05ea56807bcd56fa7c634081cb4e2fa920a2ee18af47603af211e4c05a161b04c1dcd3309d24328ef7dea110
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "34c753159160d311e72e5a8ed046bbdd7a4f506beb5752062ec316ac57505917d91d08f2bd1c36b491ea03765b5d6270"	34c753159160d311e72e5a8ed046bbdd7a4f506beb5752062ec316ac57505917d91d08f2bd1c36b491ea03765b5d6270
 crates/evo-engine/tests/late_grader_stop_preservation_v42.rs	"hex": "5371d1f447143dbad639729f416d0983211c207f350e5ee05fd09b1f88196481f4016022fe596f4f2a39e4526b74b8e1"	5371d1f447143dbad639729f416d0983211c207f350e5ee05fd09b1f88196481f4016022fe596f4f2a39e4526b74b8e1
@@ -80,7 +78,6 @@ crates/evo-engine/tests/restore_economic_v42.rs	"checksum_hex": "5371d1f447143db
 crates/evo-engine/tests/restore_economic_v42.rs	"checksum_hex": "562e6392a78b82d7a1a458f12eeb05ef223c9a8e77dc9de01e78e35b52a4360e7b9bba0a6c1d767a49398fbbd5aa961e",	562e6392a78b82d7a1a458f12eeb05ef223c9a8e77dc9de01e78e35b52a4360e7b9bba0a6c1d767a49398fbbd5aa961e
 crates/evo-engine/tests/restore_economic_v42.rs	"checksum_hex": "631ca7337e43bac5e5341c8b857e417031595e7fe117127154e8f3ef10379f8eda2c2af7943a2cffcd8412995227adc4",	631ca7337e43bac5e5341c8b857e417031595e7fe117127154e8f3ef10379f8eda2c2af7943a2cffcd8412995227adc4
 crates/evo-engine/tests/restore_economic_v42.rs	"checksum_hex": "d2114e8c1fa7277dc298d699fd2868eae699152b473325adbe6f233f5c72d8f5a2f546a675d61182bf58f03c1e7cacc8",	d2114e8c1fa7277dc298d699fd2868eae699152b473325adbe6f233f5c72d8f5a2f546a675d61182bf58f03c1e7cacc8
-crates/evo-engine/tests/streaming_verdicts_v42.rs	assert_eq!(initial_catalog["tables"].as_array().unwrap().len(), 41);	["tables"].as_array().unwrap().len()
 crates/evo-http/tests/health_v1.rs	assert_eq!(expected_migrations.len(), 9);	expected_migrations.len(), 9
 crates/evo-storage/src/lib.rs	"0009_memory_substrate.sql",	0009
 crates/evo-storage/src/lib.rs	"0010_model_routing.sql",	0010
@@ -177,6 +174,9 @@ scripts/check_lc04_state.py	frozen_match = re.search(r"pub\s+const\s+PLAN2_MIGRA
 scripts/check_lc04_state.py	help="fail non-zero when PLAN2_MIGRATIONS_FROZEN is false (release gate)",	PLAN2_MIGRATIONS_FROZEN
 scripts/check_lc04_state.py	order (phase-2 bind -> `0009` -> `0010`, and H-1/H-3 views after `0009`), and	0009
 scripts/check_lc04_state.py	print("LC04_STATE_ERROR draft_migrations_not_frozen: PLAN2_MIGRATIONS_FROZEN is false", file=sys.stderr)	PLAN2_MIGRATIONS_FROZEN
+scripts/check_non_goals.py	mig9 = repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
+scripts/check_non_goals.py	return "fail", "0009_memory_substrate.sql weakened attached_status CHECK(attached_status = 'not_claimed')"	0009
+scripts/check_non_goals.py	return "fail", "missing 0009_memory_substrate.sql"	0009
 scripts/gen_ledger.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 scripts/gen_ledger.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/gen_ledger.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
@@ -203,6 +203,8 @@ scripts/test_check_lc04_state.py	lines.append(f"    const FROZEN_MIGRATIONS: [(&
 scripts/test_check_lc04_state.py	lines.append(f"pub const PLAN2_MIGRATIONS_FROZEN: bool = {val};")	PLAN2_MIGRATIONS_FROZEN
 scripts/test_check_lc04_state.py	r"pub\s+const\s+PLAN2_MIGRATIONS_FROZEN\s*:\s*bool\s*=\s*(true|false)\s*;",	PLAN2_MIGRATIONS_FROZEN
 scripts/test_check_lc04_state.py	self.assertIsNotNone(frozen_match, "PLAN2_MIGRATIONS_FROZEN constant missing")	PLAN2_MIGRATIONS_FROZEN
+scripts/test_check_non_goals.py	"crates/evo-storage/migrations/0009_memory_substrate.sql",	0009
+scripts/test_check_non_goals.py	m = self.repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
 scripts/test_gen_ledger.py	self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 9)	frozen_migration_count
 scripts/test_restore_backup.py	CURRENT = [1, 2, 4, 5, 6, 7, 8, 9, 10]	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	[1, 2, 4, 5, 6, 7, 999],	1, 2, 4, 5, 6, 7

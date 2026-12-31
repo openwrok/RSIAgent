@@ -1084,3 +1084,8 @@ anchor = "plan2:A2-28"
 name = "rsia.credential_reachability.v1"
 reason = "local measurement file produced by scripts/probe_credential_reachability.py and read once by rsia serve for GET /v2/health; never stored in RSIA server storage"
 anchor = "plan2:RV-115"
+
+[[not_a_format_added]]
+name = "rsia.non_goals_check.v1"
+reason = "read-only CLI JSON report emitted to stdout by scripts/check_non_goals.py; never stored as a record"
+anchor = "plan2:D-61"
