@@ -61999,6 +61999,276 @@ print(cur.rowcount)
             store.close().await;
         }
 
+        // =====================================================================
+        // SECTION 7: Follow-up single-layer guard tests (plan2:D-113):
+        //   7a) Caller actor != ticket.executor_actor -> rejected upfront with
+        //       Error::Forbidden and full-DB zero writes (before any settlement;
+        //       deleting the ticket.executor_actor check turns this RED).
+        //   7b) Existing execution_receipt_v2 with missing capture artifact ->
+        //       replay backfills the missing capture artifact and subsequent
+        //       replay writes nothing (deleting the existing_cap.is_none()
+        //       backfill branch turns this RED).
+        // =====================================================================
+        {
+            // 7a) ticket.executor_actor != ctx.actor() rejected upfront, zero writes.
+            let (db_path, store, _src_run, _cid, _bundle, ticket, billing, input_r0, _input_r1) =
+                setup_fresh_store("ceh-wrong-executor-actor").await;
+            let prep: PrepareExecutionResponse = match OPERATOR_CREDENTIAL
+                .scope(
+                    make_host_cap("prepare_execution", host_peer.clone()),
+                    service.execute_prepare_execution_at(
+                        &store,
+                        &host_ctx,
+                        PrepareExecutionInput {
+                            ticket_id: ticket.id.clone(),
+                            target_id: "r0".into(),
+                            side: ExecutionSide::Candidate,
+                            mandatory_context: mandatory_context.into(),
+                            task_input_utf8: input_r0,
+                            max_cost_micros: 50,
+                            lease_seconds: 3_600,
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                        },
+                        1_000,
+                    ),
+                )
+                .await
+            {
+                OperatorOutcome::Complete(v) => serde_json::from_value(v).unwrap(),
+                other => panic!("expected prepare_execution Complete, got {other:?}"),
+            };
+            let ticket_sid = crate::streaming_evaluator::storage_id(
+                crate::streaming_evaluator::TICKET_KIND,
+                &ticket.id,
+            )
+            .unwrap();
+            assert_eq!(
+                exec_sqlite_ce(
+                    &db_path,
+                    "UPDATE objects SET body = json_set(body, '$.payload.executor_actor', 'other-executor-actor') WHERE namespace='n' AND kind='artifact' AND id=?",
+                    &[&ticket_sid]
+                ),
+                1
+            );
+            let db_before = dump(&db_path);
+            let good_body = make_provider_body(
+                "resp-ceh-wrong-exec",
+                "model-v3",
+                "should never settle",
+                100,
+                20,
+            );
+            let out_wrong_exec = OPERATOR_CREDENTIAL
+                .scope(
+                    make_host_cap("commit_execution", host_peer.clone()),
+                    service.execute_commit_execution_at(
+                        &store,
+                        &host_ctx,
+                        CommitExecutionInput {
+                            ticket_id: ticket.id.clone(),
+                            target_id: "r0".into(),
+                            side: ExecutionSide::Candidate,
+                            dispatch_id: prep.dispatch_id.clone(),
+                            latency_micros: 600,
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                            outcome: CommitExecutionOutcome::Response {
+                                response_utf8: good_body,
+                            },
+                        },
+                        1_100,
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(out_wrong_exec, OperatorOutcome::Error(Error::Forbidden)),
+                "mismatched ticket.executor_actor must fail upfront with Forbidden, got {out_wrong_exec:?}"
+            );
+            assert_eq!(
+                dump(&db_path),
+                db_before,
+                "mismatched ticket.executor_actor must write zero bytes before settlement"
+            );
+            let call_after = store
+                .budget_call(&admin_ctx, &billing, &prep.call_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(call_after.state, BudgetCallState::Dispatched);
+            assert!(!call_after.execution_closed);
+            store.close().await;
+        }
+
+        {
+            // 7b) Existing execution receipt with missing capture artifact ->
+            //     replay backfills the missing capture and subsequent replay is zero-write.
+            let (db_path, store, _src_run, _cid, _bundle, ticket, _billing, input_r0, _input_r1) =
+                setup_fresh_store("ceh-replay-backfill-capture").await;
+            let prep: PrepareExecutionResponse = match OPERATOR_CREDENTIAL
+                .scope(
+                    make_host_cap("prepare_execution", host_peer.clone()),
+                    service.execute_prepare_execution_at(
+                        &store,
+                        &host_ctx,
+                        PrepareExecutionInput {
+                            ticket_id: ticket.id.clone(),
+                            target_id: "r0".into(),
+                            side: ExecutionSide::Candidate,
+                            mandatory_context: mandatory_context.into(),
+                            task_input_utf8: input_r0,
+                            max_cost_micros: 50,
+                            lease_seconds: 3_600,
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                        },
+                        1_000,
+                    ),
+                )
+                .await
+            {
+                OperatorOutcome::Complete(v) => serde_json::from_value(v).unwrap(),
+                other => panic!("expected prepare_execution Complete, got {other:?}"),
+            };
+            let good_body = make_provider_body(
+                "resp-ceh-backfill-cap",
+                "model-v3",
+                "answer for capture backfill",
+                120,
+                30,
+            );
+            let first_resp: CommitExecutionResponse = match OPERATOR_CREDENTIAL
+                .scope(
+                    make_host_cap("commit_execution", host_peer.clone()),
+                    service.execute_commit_execution_at(
+                        &store,
+                        &host_ctx,
+                        CommitExecutionInput {
+                            ticket_id: ticket.id.clone(),
+                            target_id: "r0".into(),
+                            side: ExecutionSide::Candidate,
+                            dispatch_id: prep.dispatch_id.clone(),
+                            latency_micros: 650,
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                            outcome: CommitExecutionOutcome::Response {
+                                response_utf8: good_body.clone(),
+                            },
+                        },
+                        1_100,
+                    ),
+                )
+                .await
+            {
+                OperatorOutcome::Complete(v) => serde_json::from_value(v).unwrap(),
+                other => panic!("expected initial commit_execution Complete, got {other:?}"),
+            };
+            let rcpt_id = first_resp.receipt_id.clone().expect("receipt_id present");
+            let cap_id = first_resp.capture_id.clone().expect("capture_id present");
+            assert_eq!(cap_id, formal_capture_id(&prep.dispatch_id).unwrap());
+
+            // Delete ONLY the capture artifact while keeping the execution receipt intact.
+            assert_eq!(
+                exec_sqlite_ce(
+                    &db_path,
+                    "DELETE FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+                    &[&cap_id]
+                ),
+                1
+            );
+            {
+                let mut s = store.session().await.unwrap();
+                assert!(
+                    s.get::<FormalProviderCaptureRecord>(&host_ctx, "artifact", &cap_id)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "capture artifact must be absent before replay"
+                );
+            }
+
+            // Replay matching Response -> must return same response AND backfill capture artifact.
+            let replay_resp: CommitExecutionResponse = match OPERATOR_CREDENTIAL
+                .scope(
+                    make_host_cap("commit_execution", host_peer.clone()),
+                    service.execute_commit_execution_at(
+                        &store,
+                        &host_ctx,
+                        CommitExecutionInput {
+                            ticket_id: ticket.id.clone(),
+                            target_id: "r0".into(),
+                            side: ExecutionSide::Candidate,
+                            dispatch_id: prep.dispatch_id.clone(),
+                            latency_micros: 650,
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                            outcome: CommitExecutionOutcome::Response {
+                                response_utf8: good_body.clone(),
+                            },
+                        },
+                        1_110,
+                    ),
+                )
+                .await
+            {
+                OperatorOutcome::Complete(v) => serde_json::from_value(v).unwrap(),
+                other => panic!("expected backfill replay Complete, got {other:?}"),
+            };
+            assert_eq!(
+                replay_resp,
+                CommitExecutionResponse {
+                    receipt_id: Some(rcpt_id),
+                    capture_id: Some(cap_id.clone()),
+                    call_state: CommitExecutionCallState::Finalized,
+                    response_usable: Some(true),
+                    block_reason: None,
+                }
+            );
+            {
+                let mut s = store.session().await.unwrap();
+                let restored = s
+                    .get::<FormalProviderCaptureRecord>(&host_ctx, "artifact", &cap_id)
+                    .await
+                    .unwrap()
+                    .expect("replay must backfill missing capture artifact when receipt exists");
+                assert_eq!(restored.id, cap_id);
+                assert_eq!(restored.dispatch_id, prep.dispatch_id);
+                assert_eq!(restored.output_digest, hash(b"answer for capture backfill"));
+            }
+
+            // Subsequent replay once capture is present writes nothing at all.
+            let db_after_backfill = dump(&db_path);
+            let second_replay: CommitExecutionResponse = match OPERATOR_CREDENTIAL
+                .scope(
+                    make_host_cap("commit_execution", host_peer.clone()),
+                    service.execute_commit_execution_at(
+                        &store,
+                        &host_ctx,
+                        CommitExecutionInput {
+                            ticket_id: ticket.id,
+                            target_id: "r0".into(),
+                            side: ExecutionSide::Candidate,
+                            dispatch_id: prep.dispatch_id,
+                            latency_micros: 650,
+                            client_code_digest: host.code_digest.clone(),
+                            client_workspace: host.host_workspace.clone(),
+                            outcome: CommitExecutionOutcome::Response {
+                                response_utf8: good_body,
+                            },
+                        },
+                        1_120,
+                    ),
+                )
+                .await
+            {
+                OperatorOutcome::Complete(v) => serde_json::from_value(v).unwrap(),
+                other => panic!("expected idempotent replay Complete, got {other:?}"),
+            };
+            assert_eq!(second_replay, replay_resp);
+            assert_eq!(dump(&db_path), db_after_backfill);
+            store.close().await;
+        }
+
         println!("{DONE}");
     }
 }
