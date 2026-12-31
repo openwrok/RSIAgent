@@ -45,48 +45,51 @@ def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-# Single C-level regex scanning Rust literals and comment boundaries cleanly.
+# Single C-level regexes scanning Rust literals and top-level comment boundaries.
 # Note: `\\[\s\S]` (not `\\.`) is required so Rust `\<newline>` string line
 # continuations inside string literals never desynchronize quote matching.
-_RUST_LEX_RE = re.compile(
+# Comment scanning intentionally separates top-level literals from block-comment
+# nesting (`_BLOCK_COMMENT_DELIM_RE`) so quotes or apostrophes inside `/* ... */`
+# can never swallow following Rust code.
+_RUST_TOP_RE = re.compile(
     r'(?P<raw>(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\2)'
-    r'|(?P<str>(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*")'
-    r"|(?P<chr>(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])')"
+    r'|(?P<str>(?:(?<![A-Za-z0-9_])[bc])?"(?:\\[\s\S]|[^"\\])*")'
+    r"|(?P<chr>(?:(?<![A-Za-z0-9_])b)?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])')"
     r"|(?P<line>//[^\n]*)"
     r"|(?P<bopen>/\*)"
-    r"|(?P<bclose>\*/)"
 )
+_BLOCK_COMMENT_DELIM_RE = re.compile(r"/\*|\*/")
 _RUST_SCAN_RE = re.compile(
     r'(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\1'
-    r'|(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*"'
-    r"|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
+    r'|(?:(?<![A-Za-z0-9_])[bc])?"(?:\\[\s\S]|[^"\\])*"'
+    r"|(?:(?<![A-Za-z0-9_])b)?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
     r"|(?P<tok>[{}\[\];])"
 )
 _RUST_PAREN_RE = re.compile(
     r'(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\1'
-    r'|(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*"'
-    r"|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
+    r'|(?:(?<![A-Za-z0-9_])[bc])?"(?:\\[\s\S]|[^"\\])*"'
+    r"|(?:(?<![A-Za-z0-9_])b)?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
     r"|(?P<tok>[()])"
 )
 _RUST_DELIM_RE = re.compile(
     r'(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\1'
-    r'|(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*"'
-    r"|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
+    r'|(?:(?<![A-Za-z0-9_])[bc])?"(?:\\[\s\S]|[^"\\])*"'
+    r"|(?:(?<![A-Za-z0-9_])b)?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])'"
     r"|(?P<tok>[{}\[\](),])"
 )
 _RUST_STRING_RE = re.compile(
     r'(?P<raw>(?<![A-Za-z0-9_])[bc]?r(#*)"[\s\S]*?"\2)'
-    r'|(?P<str>(?<![A-Za-z0-9_])[bc]?"(?:\\[\s\S]|[^"\\])*")'
-    r"|(?P<chr>(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])')"
+    r'|(?P<str>(?:(?<![A-Za-z0-9_])[bc])?"(?:\\[\s\S]|[^"\\])*")'
+    r"|(?P<chr>(?:(?<![A-Za-z0-9_])b)?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\])')"
 )
 
 
 def _strip_rust_string_literals(src: str, *, preserve: frozenset[str] = frozenset()) -> str:
     """Replace Rust string/char literals with empty placeholders while keeping line boundaries.
 
-    Intended only for Rust-code syntax checks (such as N-07 field shorthands and
-    assignments). Rules that inspect SQL inside strings (such as N-13 skill_fts)
-    must continue reading the unstripped source.
+    Intended only for Rust-code syntax checks (such as N-04 pool openers and N-07
+    field shorthands and assignments). Rules that inspect SQL inside strings (such
+    as N-13 skill_fts) must continue reading the unstripped source.
     """
 
     def _replace(match: re.Match[str]) -> str:
@@ -102,35 +105,44 @@ def _strip_rust_string_literals(src: str, *, preserve: frozenset[str] = frozense
 
 
 def _strip_rust_comments(src: str) -> str:
-    """Strip Rust // and nested /* ... */ comments while preserving literals."""
+    """Strip Rust // and nested /* ... */ comments while preserving literals.
+
+    Inside block comments only `/*` and `*/` delimiters are recognized so quotes
+    and apostrophes in comment prose never desynchronize comment termination.
+    """
     out: list[str] = []
     pos = 0
-    depth = 0
-    for m in _RUST_LEX_RE.finditer(src):
+    n = len(src)
+    while pos < n:
+        m = _RUST_TOP_RE.search(src, pos)
+        if not m:
+            out.append(src[pos:])
+            break
+        if m.start() > pos:
+            out.append(src[pos : m.start()])
         kind = m.lastgroup
-        if depth == 0:
-            if m.start() > pos:
-                out.append(src[pos : m.start()])
-            if kind in ("raw", "str", "chr"):
-                out.append(m.group(0))
-            elif kind == "line":
-                pass
-            elif kind == "bopen":
-                depth = 1
-            elif kind == "bclose":
-                out.append(m.group(0))
-        else:
-            if kind == "bopen":
-                depth += 1
-            elif kind == "bclose":
-                depth -= 1
-            else:
-                newlines = m.group(0).count("\n")
-                if newlines:
-                    out.append("\n" * newlines)
-        pos = m.end()
-    if depth == 0 and pos < len(src):
-        out.append(src[pos:])
+        if kind in ("raw", "str", "chr"):
+            out.append(m.group(0))
+            pos = m.end()
+        elif kind == "line":
+            pos = m.end()
+        elif kind == "bopen":
+            depth = 1
+            cursor = m.end()
+            while depth > 0:
+                bm = _BLOCK_COMMENT_DELIM_RE.search(src, cursor)
+                if not bm:
+                    cursor = n
+                    break
+                if bm.group(0) == "/*":
+                    depth += 1
+                else:
+                    depth -= 1
+                cursor = bm.end()
+            newlines = src[m.start() : cursor].count("\n")
+            if newlines:
+                out.append("\n" * newlines)
+            pos = cursor
     return "".join(out)
 
 
@@ -332,21 +344,115 @@ def _check_n03(repo: Path) -> tuple[str, str]:
     return "pass", f"ModelStage={sorted(variant_set)} and HS05 stays registered_only"
 
 
+ALLOWED_STORE_POOL_OPENERS: tuple[tuple[str, str], ...] = (
+    ("crates/evo-storage/src/lib.rs", "Store::open"),
+    ("crates/evo-storage/src/lib.rs", "Store::open_for_restore_scrub"),
+)
+
+
+def _extract_brace_span(src: str, open_brace_idx: int) -> tuple[int, int]:
+    """Return (open_brace_idx + 1, close_brace_idx) for the balanced `{...}` block."""
+    assert src[open_brace_idx] == "{"
+    depth = 1
+    for m in _RUST_SCAN_RE.finditer(src, open_brace_idx + 1):
+        tok = m.group("tok")
+        if tok == "{":
+            depth += 1
+        elif tok == "}":
+            depth -= 1
+            if depth == 0:
+                return open_brace_idx + 1, m.start()
+    raise ValueError("unbalanced braces in Rust source")
+
+
+def _store_method_spans(lib_src: str) -> list[tuple[int, int, str]]:
+    """Return (body_start, body_end, 'Store::<method>') spans for methods inside `impl Store`."""
+    spans: list[tuple[int, int, str]] = []
+    for impl_match in re.finditer(r"\bimpl\s+Store\s*\{", lib_src):
+        impl_start, impl_end = _extract_brace_span(lib_src, impl_match.end() - 1)
+        cursor = impl_start
+        while cursor < impl_end:
+            fn_match = re.search(
+                r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*(?:<[^>]*>\s*)?\(",
+                lib_src[cursor:impl_end],
+            )
+            if not fn_match:
+                break
+            fn_name = fn_match.group(1)
+            paren_open = cursor + fn_match.end() - 1
+            # Advance past balanced parameter list `(...)`.
+            pdepth = 1
+            after_params = None
+            for pm in _RUST_PAREN_RE.finditer(lib_src, paren_open + 1, impl_end):
+                tok = pm.group("tok")
+                if tok == "(":
+                    pdepth += 1
+                elif tok == ")":
+                    pdepth -= 1
+                    if pdepth == 0:
+                        after_params = pm.end()
+                        break
+            if after_params is None:
+                break
+            # Find function body `{` (skipping return type / where clauses; stop at `;` if bodyless).
+            body_open = None
+            for sm in _RUST_SCAN_RE.finditer(lib_src, after_params, impl_end):
+                tok = sm.group("tok")
+                if tok == "{":
+                    body_open = sm.start()
+                    break
+                if tok == ";":
+                    cursor = sm.end()
+                    break
+            if body_open is None:
+                if cursor <= paren_open:
+                    cursor = after_params
+                continue
+            body_start, body_end = _extract_brace_span(lib_src, body_open)
+            spans.append((body_start, body_end, f"Store::{fn_name}"))
+            cursor = body_end + 1
+    return spans
+
+
 def _check_n04(repo: Path, prod: dict[str, str]) -> tuple[str, str]:
-    hits: list[tuple[str, bool]] = []
+    hits: list[tuple[tuple[str, str], bool]] = []
     direct_pools: list[str] = []
+    allowed_set = frozenset(ALLOWED_STORE_POOL_OPENERS)
     for rel, src in prod.items():
-        for m in re.finditer(r"SqlitePoolOptions::new\s*\(\s*\)", src):
-            tail = src[m.end() : m.end() + 120]
-            has_max_one = bool(re.match(r"\s*\.max_connections\s*\(\s*1\s*\)", tail))
-            hits.append((rel, has_max_one))
+        clean_src = _strip_rust_string_literals(src)
+        method_spans = _store_method_spans(clean_src) if rel == "crates/evo-storage/src/lib.rs" else []
+        for m in re.finditer(r"\bSqlitePoolOptions::new\s*\(\s*\)", clean_src):
+            has_max_one = bool(re.match(r"\s*\.max_connections\s*\(\s*1\s*\)", clean_src[m.end() :]))
+            enclosing = "<unwhitelisted>"
+            for b_start, b_end, qualified in method_spans:
+                if b_start <= m.start() < b_end:
+                    enclosing = qualified
+                    break
+            hits.append(((rel, enclosing), has_max_one))
         for m in re.finditer(
             r"\bSqlite(?:Pool|Connection)::connect(?:_with|_lazy|_lazy_with)?\s*\(",
-            src,
+            clean_src,
         ):
             direct_pools.append(f"{rel}: {m.group(0).strip()}")
-    if hits != [("crates/evo-storage/src/lib.rs", True)]:
-        return "fail", f"production SqlitePoolOptions::new() invariant failed: {hits!r}"
+
+    counts: dict[tuple[str, str], int] = {site: 0 for site in ALLOWED_STORE_POOL_OPENERS}
+    unwhitelisted: list[str] = []
+    missing_max_one: list[str] = []
+    for site, has_max_one in hits:
+        if site not in allowed_set:
+            unwhitelisted.append(f"{site[0]}:{site[1]}")
+            continue
+        counts[site] += 1
+        if not has_max_one:
+            missing_max_one.append(f"{site[0]}:{site[1]}")
+
+    bad_counts = {f"{site[0]}:{site[1]}": cnt for site, cnt in counts.items() if cnt != 1}
+    if unwhitelisted or missing_max_one or bad_counts:
+        return (
+            "fail",
+            "production SqlitePoolOptions::new() whitelist invariant failed: "
+            f"unwhitelisted={unwhitelisted!r} missing_max_one={missing_max_one!r} bad_counts={bad_counts!r}",
+        )
     if direct_pools:
         return "fail", f"production direct SQLite pool/connection open bypasses single-connection pool: {direct_pools!r}"
 
@@ -368,7 +474,10 @@ def _check_n04(repo: Path, prod: dict[str, str]) -> tuple[str, str]:
             return "fail", f"migration {sql_file.name} modifies root_budgets"
         if re.search(r"\b(?:UPDATE|DELETE\s+FROM)\s+root_budgets\b", sql, re.IGNORECASE):
             return "fail", f"migration {sql_file.name} mutates root_budgets"
-    return "pass", "single SqlitePoolOptions::new().max_connections(1) and no post-0005 migration modifies root_budgets"
+    return (
+        "pass",
+        "only Store::open and Store::open_for_restore_scrub call SqlitePoolOptions::new().max_connections(1) once each and no post-0005 migration modifies root_budgets",
+    )
 
 
 def _check_n05(repo: Path) -> tuple[str, str]:

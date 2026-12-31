@@ -874,7 +874,7 @@ fn mixed_bench_mock_accept_and_reject_matrix() {
     }
     stop_cli.store(true, Ordering::Relaxed);
 
-    // 2. Full D-45 2,000-request 3-actor run against fast mock with --enforce-thresholds -> exit 0.
+    // 2. Full plan2:D-45 2,000-request 3-actor run against fast mock with --enforce-thresholds -> exit 0.
     let (url_ok, rec_ok, stop_ok) = spawn_mock_mixed_server(MockMixedConfig {
         token_to_actor: token_map.clone(),
         drop_idle_before_reply_on_seq: Some(7),

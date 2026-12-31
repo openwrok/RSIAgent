@@ -167,11 +167,69 @@ class CheckNonGoalsTest(unittest.TestCase):
         ss_path.write_text(json.dumps(ss), encoding="utf-8")
         self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-03")["status"], "fail")
 
-    def test_n04_rejects_pool_increase_second_pool_or_root_budgets_migration(self) -> None:
+    def test_n04_enforces_whitelisted_store_openers_max_one_and_root_budgets_migration(self) -> None:
+        # Positive: real fixture has Store::open and Store::open_for_restore_scrub with max_connections(1).
+        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "pass")
+
         p = self.repo / "crates/evo-storage/src/lib.rs"
         orig = p.read_text(encoding="utf-8")
+
+        # Negative 1: raising max_connections or omitting immediate max_connections(1) in Store::open fails.
         p.write_text(orig.replace(".max_connections(1)", ".max_connections(4)", 1), encoding="utf-8")
         self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
+        p.write_text(orig, encoding="utf-8")
+
+        # Negative 2: raising max_connections or inserting another chained call before max_connections(1)
+        # in Store::open_for_restore_scrub fails.
+        scrub_idx = orig.index("pub async fn open_for_restore_scrub")
+        mut_scrub_max = orig[:scrub_idx] + orig[scrub_idx:].replace(".max_connections(1)", ".max_connections(2)", 1)
+        p.write_text(mut_scrub_max, encoding="utf-8")
+        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
+
+        mut_scrub_order = orig[:scrub_idx] + orig[scrub_idx:].replace(
+            "SqlitePoolOptions::new()\n            .max_connections(1)",
+            "SqlitePoolOptions::new()\n            .min_connections(1)\n            .max_connections(1)",
+            1,
+        )
+        self.assertNotEqual(mut_scrub_order, orig)
+        p.write_text(mut_scrub_order, encoding="utf-8")
+        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
+
+        # Negative 3 (too few): missing SqlitePoolOptions::new() in either Store::open or Store::open_for_restore_scrub fails.
+        open_idx = orig.index("pub async fn open(")
+        mut_missing_open = orig[:open_idx] + orig[open_idx:].replace("SqlitePoolOptions::new()", "other_pool()", 1)
+        p.write_text(mut_missing_open, encoding="utf-8")
+        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
+
+        mut_missing_scrub = orig[:scrub_idx] + orig[scrub_idx:].replace("SqlitePoolOptions::new()", "other_pool()", 1)
+        p.write_text(mut_missing_scrub, encoding="utf-8")
+        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
+
+        # Negative 4 (too many inside a whitelisted opener): duplicate SqlitePoolOptions::new().max_connections(1) fails.
+        dup_stmt = "let _dup = SqlitePoolOptions::new().max_connections(1);\n        let pool = SqlitePoolOptions::new()"
+        mut_dup_open = orig[:open_idx] + orig[open_idx:].replace("let pool = SqlitePoolOptions::new()", dup_stmt, 1)
+        p.write_text(mut_dup_open, encoding="utf-8")
+        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
+
+        mut_dup_scrub = orig[:scrub_idx] + orig[scrub_idx:].replace("let pool = SqlitePoolOptions::new()", dup_stmt, 1)
+        p.write_text(mut_dup_scrub, encoding="utf-8")
+        self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
+
+        # Negative 5 (unwhitelisted function): extra impl Store method, free fn named open_for_restore_scrub,
+        # or opener in another crate file all fail even with .max_connections(1).
+        for label, extra in (
+            (
+                "extra_impl_store_method",
+                "\nimpl Store { pub async fn open_extra(o: SqliteConnectOptions) { let _ = SqlitePoolOptions::new().max_connections(1).connect_lazy_with(o); } }\n",
+            ),
+            (
+                "free_fn_same_name_outside_impl_store",
+                "\nasync fn open_for_restore_scrub(o: SqliteConnectOptions) { let _ = SqlitePoolOptions::new().max_connections(1).connect_lazy_with(o); }\n",
+            ),
+        ):
+            with self.subTest(unwhitelisted=label):
+                p.write_text(orig + extra, encoding="utf-8")
+                self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-04")["status"], "fail")
         p.write_text(orig, encoding="utf-8")
 
         svc = self.repo / "crates/evo-engine/src/service.rs"
@@ -179,6 +237,7 @@ class CheckNonGoalsTest(unittest.TestCase):
         for snippet in (
             '\nasync fn second_pool() { let _ = SqlitePool::connect("sqlite://extra.db").await; }\n',
             '\nasync fn second_pool_opts(o: SqliteConnectOptions) { let _ = SqlitePool::connect_with(o).await; }\n',
+            '\nasync fn extra_opts_pool(o: SqliteConnectOptions) { let _ = SqlitePoolOptions::new().max_connections(1).connect_lazy_with(o); }\n',
         ):
             with self.subTest(snippet=snippet.strip()):
                 svc.write_text(svc_orig + snippet, encoding="utf-8")
@@ -301,6 +360,94 @@ class CheckNonGoalsTest(unittest.TestCase):
         m_orig = m.read_text(encoding="utf-8")
         m.write_text(m_orig.replace("CHECK(attached_status = 'not_claimed')", "CHECK(attached_status IN ('not_claimed', 'attached'))", 1), encoding="utf-8")
         self.assertEqual(self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-07")["status"], "fail")
+
+    def test_rust_comment_and_string_stripping_edge_cases(self) -> None:
+        # 1. Block comments containing apostrophes or unmatched quotes must NEVER swallow
+        #    following code, while nested block comments are fully stripped.
+        p = self.repo / "crates/evo-engine/src/service.rs"
+        orig = p.read_text(encoding="utf-8")
+
+        comment_positive_snippets = (
+            (
+                "nested_block_comment_with_quotes_and_forbidden_code",
+                '\n/* outer /* inner "quote \' r.attached_status = "claimed".into(); */ still_comment r.attached_status = "claimed".into(); */\n',
+            ),
+            (
+                "string_containing_block_comment_opener",
+                '\nconst S: &str = "/* not a comment attached_status: claimed";\n',
+            ),
+            (
+                "char_double_quote_literal_with_benign_string",
+                '\nfn q() -> char { let c: char = \'"\'; let _ = "attached_status: claimed"; c }\n',
+            ),
+            (
+                "raw_string_with_odd_quotes_only",
+                '\nconst RAW_ODD: &str = r#"odd " quote attached_status: claimed"#;\n',
+            ),
+            (
+                "lifetime_and_ident_preceding_lookbehind",
+                '\nfn life<\'r>(x: &\'r str) -> &\'r str { let foo_r = 1; let _ = foo_r; x }\n',
+            ),
+        )
+        for label, snippet in comment_positive_snippets:
+            with self.subTest(positive=label):
+                p.write_text(orig + snippet, encoding="utf-8")
+                self.assertEqual(
+                    self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-07")["status"],
+                    "pass",
+                )
+        p.write_text(orig, encoding="utf-8")
+
+        comment_negative_snippets = (
+            (
+                "block_comment_unclosed_double_quote_before_violation",
+                '\n/* "unclosed quote in comment */ fn leak1(r: &mut R) { r.attached_status = "claimed".into(); }\n',
+            ),
+            (
+                "block_comment_apostrophe_before_violation",
+                '\n/* don\'t swallow */ fn leak2(r: &mut R) { r.attached_status = "claimed".into(); } /* \' */\n',
+            ),
+            (
+                "line_comment_unclosed_double_quote_before_violation",
+                '\n// "unclosed quote in line comment\nfn leak3(r: &mut R) { r.attached_status = "claimed".into(); }\n',
+            ),
+            (
+                "char_double_quote_literal_before_violation",
+                '\nfn leak4(r: &mut R) { let _q: char = \'"\'; r.attached_status = "claimed".into(); }\n',
+            ),
+            (
+                "raw_string_odd_quotes_before_violation",
+                '\nfn leak5(r: &mut R) { let _raw = r#"one " two """#; r.attached_status = "claimed".into(); }\n',
+            ),
+            (
+                "ident_preceding_r_before_string_and_violation",
+                '\nfn leak6<\'r>(r: &mut R, _s: &\'r str) { let bar_r = "ok"; let _ = bar_r; r.attached_status = "claimed".into(); }\n',
+            ),
+        )
+        for label, snippet in comment_negative_snippets:
+            with self.subTest(negative=label):
+                p.write_text(orig + snippet, encoding="utf-8")
+                self.assertEqual(
+                    self.item(ng.evaluate_repo(self.repo, "rsia-v2.0-memory"), "N-07")["status"],
+                    "fail",
+                )
+        p.write_text(orig, encoding="utf-8")
+
+        # Direct unit checks on _strip_rust_comments and _strip_rust_string_literals.
+        stripped_comment = ng._strip_rust_comments('/* "unclosed */ let x = "keep"; /* a /* "b */ c */ let y = 1;')
+        self.assertIn('let x = "keep";', stripped_comment)
+        self.assertIn("let y = 1;", stripped_comment)
+        self.assertNotIn("unclosed", stripped_comment)
+        self.assertNotIn("c */", stripped_comment)
+
+        self.assertEqual(ng._strip_rust_string_literals('let q = \'"\'; let s = "hi";'), "let q = ''; let s = \"\";")
+        self.assertEqual(ng._strip_rust_string_literals('let a = r#"odd " quote"#; let b = 1;'), 'let a = ""; let b = 1;')
+        # Identifier ending in r/b/c immediately before raw/byte/c-string syntax must NOT
+        # consume the identifier character as a literal prefix, while real prefixed literals strip.
+        self.assertEqual(ng._strip_rust_string_literals('foo_r#"abc"#'), 'foo_r#""#')
+        self.assertEqual(ng._strip_rust_string_literals('foo_b"abc"'), 'foo_b""')
+        self.assertEqual(ng._strip_rust_string_literals("foo_b'x'"), "foo_b''")
+        self.assertEqual(ng._strip_rust_string_literals('let a = r#"abc"#; let b = b"xyz";'), 'let a = ""; let b = "";')
 
     def test_n08_rejects_modified_bernstein_radius_or_range_r(self) -> None:
         p = self.repo / "crates/evo-core/src/evaluation.rs"

@@ -53943,6 +53943,24 @@ mod authentication_digest_pin_tests {
             ),
         ];
         assert_eq!(actual.len(), expected.len());
+        let sample_label_set: std::collections::BTreeSet<&str> =
+            actual.iter().map(|(label, _)| *label).collect();
+        let expected_label_set: std::collections::BTreeSet<&str> =
+            expected.iter().map(|(label, _)| *label).collect();
+        assert_eq!(
+            sample_label_set.len(),
+            actual.len(),
+            "every FormalOperatorCommand sample must map to a distinct variant label"
+        );
+        assert_eq!(
+            expected_label_set.len(),
+            expected.len(),
+            "every pinned expected entry must have a distinct variant label"
+        );
+        assert_eq!(
+            sample_label_set, expected_label_set,
+            "sample variant label set must equal pinned expected label set"
+        );
         for ((label, digest), (expected_label, expected_digest)) in
             actual.iter().zip(expected.iter())
         {
