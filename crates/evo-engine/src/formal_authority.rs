@@ -44468,6 +44468,87 @@ print(json.dumps(list(row)))
             report_edge.failures[0].failure_kind,
             StartupRegistrationChainFailureKind::RecordUnreadable
         );
+        assert_eq!(
+            report_edge.failures[0].stderr_line(),
+            "rsia startup registration chain validation failed: pointer=profile-pointer-prof-t11-corrupt-ptr failed_version=unknown failure_kind=record_unreadable"
+        );
+
+        // Pointer metadata mismatches (id, profile_id, schema_version) on both
+        // active and inactive pointers must report InconsistentRecord and block
+        // the keyed profile_id (plan2:RV-180, plan2:UV-38).
+        let mismatch_rows = [
+            (
+                "profile-pointer-prof-t11-bad-schema",
+                "prof-t11-bad-schema",
+                serde_json::json!({
+                    "id": "profile-pointer-prof-t11-bad-schema",
+                    "schema_version": "rsia.profile_pointer.v999",
+                    "profile_id": "prof-t11-bad-schema",
+                    "active_release_id": serde_json::Value::Null,
+                    "active_bundle_digest": serde_json::Value::Null,
+                    "epoch": 1
+                })
+                .to_string(),
+            ),
+            (
+                "profile-pointer-prof-t11-bad-prof",
+                "prof-t11-bad-prof",
+                serde_json::json!({
+                    "id": "profile-pointer-prof-t11-bad-prof",
+                    "schema_version": crate::release_store::PROFILE_POINTER_SCHEMA,
+                    "profile_id": "prof-other",
+                    "active_release_id": "rel-ignored",
+                    "active_bundle_digest": hash(b"ignored"),
+                    "epoch": 1
+                })
+                .to_string(),
+            ),
+            (
+                "profile-pointer-prof-t11-bad-id",
+                "prof-t11-bad-id",
+                serde_json::json!({
+                    "id": "profile-pointer-other",
+                    "schema_version": crate::release_store::PROFILE_POINTER_SCHEMA,
+                    "profile_id": "prof-t11-bad-id",
+                    "active_release_id": "rel-ignored-2",
+                    "active_bundle_digest": hash(b"ignored-2"),
+                    "epoch": 1
+                })
+                .to_string(),
+            ),
+        ];
+        for (row_id, _, body) in &mismatch_rows {
+            mutate_sqlite_object(
+                &db_path,
+                "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES(?,?,?,?,?,1)",
+                &["n", "pointer", row_id, "admin", body],
+            );
+        }
+        let report_meta = validate_startup_pointer_registration_chains(&store, &admin_ctx)
+            .await
+            .unwrap();
+        let meta_blocked = report_meta.blocked_profile_ids();
+        for (row_id, prof_id, _) in &mismatch_rows {
+            let f = report_meta
+                .failures
+                .iter()
+                .find(|f| f.pointer_id == *row_id)
+                .unwrap_or_else(|| {
+                    panic!("expected metadata mismatch failure for {row_id}: {report_meta:?}")
+                });
+            assert_eq!(f.profile_id, *prof_id);
+            assert_eq!(f.failed_version, None);
+            assert_eq!(
+                f.failure_kind,
+                StartupRegistrationChainFailureKind::InconsistentRecord
+            );
+            assert!(meta_blocked.contains(*prof_id), "must block {prof_id}");
+        }
+        mutate_sqlite_object(
+            &db_path,
+            "DELETE FROM objects WHERE namespace=? AND kind='pointer' AND id IN ('profile-pointer-prof-t11-bad-schema','profile-pointer-prof-t11-bad-prof','profile-pointer-prof-t11-bad-id')",
+            &["n"],
+        );
 
         // Missing latest V3 version record (delete v3 of prof-a) -> ChainBroken at version 3!
         let regver_a3_id = FormalRegistrationVersion::compute_id("n", prof_a_id, 3).unwrap();
