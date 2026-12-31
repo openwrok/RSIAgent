@@ -1184,3 +1184,173 @@ async fn startup_refuses_307_and_302_redirects_without_forwarding_token() {
         "bearer token must never be forwarded to redirect target"
     );
 }
+
+#[tokio::test]
+async fn startup_enforces_256_kib_health_response_body_cap() {
+    const MAX_HEALTH_BODY_BYTES: usize = 256 * 1024;
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let tok = write_token_file(
+        dir.path(),
+        "agent.tok",
+        AGENT_BRIDGE_TOKEN.as_bytes(),
+        0o600,
+    );
+
+    let base_json = serde_json::to_vec(&json!({
+        "version": expected.version,
+        "git_sha": expected.git_sha,
+        "schema_digests": expected.schema_digests,
+        "guarantee_tier": "default_local_single_tenant",
+        "capability_level": "tool_only",
+        "host_claims": "none (reference_host_structural_only)",
+        "bank_epoch_id": null,
+        "enabled_capabilities": ["host_surface_v3", "management_dispatch", "v1_tools"],
+        "caller": {
+            "actor": "claude-code",
+            "role": "agent",
+            "host_class": "claude-code",
+            "ingress": "mcp_bridge"
+        },
+        "credential_isolation": "attribution_only",
+        "self_approval_prevented": false,
+        "credential_reachability": {"status": "unmeasured"},
+        "eval_arm_sha256": null,
+        "memory_banks": null,
+        "delivery_mismatch": null
+    }))
+    .unwrap();
+    assert!(base_json.len() < MAX_HEALTH_BODY_BYTES);
+
+    // Exact 256 KiB valid JSON (trailing ASCII spaces) must be accepted.
+    let mut exact_body = base_json.clone();
+    exact_body.resize(MAX_HEALTH_BODY_BYTES, b' ');
+    assert_eq!(exact_body.len(), MAX_HEALTH_BODY_BYTES);
+    let exact_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let exact_ep = format!(
+        "http://127.0.0.1:{}",
+        exact_listener.local_addr().unwrap().port()
+    );
+    let exact_srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v2/health",
+            get(move || {
+                let body = exact_body.clone();
+                async move { (StatusCode::OK, [("content-type", "application/json")], body) }
+            }),
+        );
+        let _ = axum::serve(exact_listener, app).await;
+    });
+    let ok = startup_check_with_env(&base_config(exact_ep, tok.clone()), &expected, |_| None).await;
+    exact_srv.abort();
+    assert!(
+        ok.is_ok(),
+        "health response at exact 256 KiB cap must succeed: {ok:?}"
+    );
+
+    // 256 KiB + 1 byte must be rejected with VersionOrDigestMismatch (exit 4).
+    let mut over_body = base_json;
+    over_body.resize(MAX_HEALTH_BODY_BYTES + 1, b' ');
+    assert_eq!(over_body.len(), MAX_HEALTH_BODY_BYTES + 1);
+    let over_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let over_ep = format!(
+        "http://127.0.0.1:{}",
+        over_listener.local_addr().unwrap().port()
+    );
+    let over_srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v2/health",
+            get(move || {
+                let body = over_body.clone();
+                async move { (StatusCode::OK, [("content-type", "application/json")], body) }
+            }),
+        );
+        let _ = axum::serve(over_listener, app).await;
+    });
+    let err = startup_check_with_env(&base_config(over_ep, tok), &expected, |_| None)
+        .await
+        .expect_err("health response over 256 KiB cap must fail");
+    over_srv.abort();
+    assert_eq!(err, BridgeError::VersionOrDigestMismatch);
+    assert_eq!(err.exit_code(), EXIT_VERSION_OR_DIGEST_MISMATCH);
+}
+
+#[tokio::test]
+async fn startup_omitted_bank_id_refuses_to_pick_first_when_multiple_active_banks_exist() {
+    let dir = TempDir::new().unwrap();
+    let expected = default_expected();
+    let tok = write_token_file(
+        dir.path(),
+        "agent.tok",
+        AGENT_BRIDGE_TOKEN.as_bytes(),
+        0o600,
+    );
+
+    // 1. Two active banks without --bank-id -> discovered_bank must be None (never pick the first).
+    let two_active = vec![
+        MockBank {
+            bank_id: "bank-active-1".into(),
+            repo_id: "repo-demo".into(),
+            bank_label: "first".into(),
+            bank_epoch_id: "epoch-001".into(),
+            state: "active".into(),
+            allow_host_scope_promotion: true,
+        },
+        MockBank {
+            bank_id: "bank-active-2".into(),
+            repo_id: "repo-demo".into(),
+            bank_label: "second".into(),
+            bank_epoch_id: "epoch-002".into(),
+            state: "active".into(),
+            allow_host_scope_promotion: true,
+        },
+    ];
+    let srv_two = RunningMock::spawn(mock_config_with_banks(Some(two_active), &expected)).await;
+    let started_two = startup_check_with_env(
+        &base_config(srv_two.base_url.clone(), tok.clone()),
+        &expected,
+        |_| None,
+    )
+    .await
+    .expect("startup without --bank-id must succeed even with multiple active banks");
+    assert_eq!(started_two.selected_bank, None);
+    assert_eq!(
+        started_two.discovered_bank, None,
+        "omitted --bank-id must NOT auto-select the first bank when >= 2 active banks exist"
+    );
+
+    // 2. Contrast: 1 active + 1 archived without --bank-id -> discovers the single active bank.
+    let one_active = vec![
+        MockBank {
+            bank_id: "bank-archived-1".into(),
+            repo_id: "repo-demo".into(),
+            bank_label: "old".into(),
+            bank_epoch_id: "epoch-000".into(),
+            state: "archived".into(),
+            allow_host_scope_promotion: false,
+        },
+        MockBank {
+            bank_id: "bank-solo-active".into(),
+            repo_id: "repo-demo".into(),
+            bank_label: "current".into(),
+            bank_epoch_id: "epoch-010".into(),
+            state: "active".into(),
+            allow_host_scope_promotion: true,
+        },
+    ];
+    let srv_one = RunningMock::spawn(mock_config_with_banks(Some(one_active), &expected)).await;
+    let started_one = startup_check_with_env(
+        &base_config(srv_one.base_url.clone(), tok),
+        &expected,
+        |_| None,
+    )
+    .await
+    .expect("startup with one active and one archived bank must succeed");
+    assert_eq!(started_one.selected_bank, None);
+    let discovered = started_one
+        .discovered_bank
+        .as_ref()
+        .expect("single active bank must be auto-discovered");
+    assert_eq!(discovered.bank_id, "bank-solo-active");
+    assert_eq!(discovered.bank_epoch_id, "epoch-010");
+}

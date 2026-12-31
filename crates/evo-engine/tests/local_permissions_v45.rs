@@ -5,7 +5,8 @@ use evo_core::{Context, Role, hash};
 use evo_engine::data_directory_lock::{DataDirectoryLock, mount_gate};
 use evo_engine::startup_gate::{
     AdmissionRecord, DATA_LOCK_FILE, RECEIPT_SCOPE, RESTORE_ADMISSION_FILE,
-    RESTORE_ADMISSION_SCHEMA, RESTORE_RECEIPT_FILE, StartupGate, StartupGateError,
+    RESTORE_ADMISSION_SCHEMA, RESTORE_RECEIPT_FILE, RESTORE_SCRUB_FILE, StartupGate,
+    StartupGateError,
 };
 use evo_storage::Store;
 use std::collections::BTreeMap;
@@ -157,12 +158,14 @@ async fn insecure_managed_members_leave_the_full_snapshot_unchanged() {
         (DATA_LOCK_FILE, false),
         (RESTORE_RECEIPT_FILE, false),
         (RESTORE_ADMISSION_FILE, false),
+        (RESTORE_SCRUB_FILE, false),
         ("restore.migrations.json", false),
         ("blobs", true),
         (".blob-staging", true),
         (".export-staging", true),
         ("exports", true),
         (".restore.admission.json.tmp-r8-permission-case", false),
+        (".restore.scrub.json.tmp-r8-permission-case", false),
     ]
     .into_iter()
     .enumerate()
@@ -180,7 +183,11 @@ async fn insecure_managed_members_leave_the_full_snapshot_unchanged() {
                 private_member(&path, b"{}");
             }
         }
-        if member == ".restore.admission.json.tmp-r8-permission-case" {
+        if matches!(
+            member,
+            ".restore.admission.json.tmp-r8-permission-case"
+                | ".restore.scrub.json.tmp-r8-permission-case"
+        ) {
             // private_member uses create_new/0600/write_all; its File is closed
             // before this healthy gate. Only the following mode change is bad.
             let metadata = fs::symlink_metadata(&path).unwrap();
@@ -191,7 +198,11 @@ async fn insecure_managed_members_leave_the_full_snapshot_unchanged() {
         StartupGate::new(&database, None).evaluate().await.unwrap();
         let bad_mode = if directory_member {
             0o755
-        } else if member == ".restore.admission.json.tmp-r8-permission-case" {
+        } else if matches!(
+            member,
+            ".restore.admission.json.tmp-r8-permission-case"
+                | ".restore.scrub.json.tmp-r8-permission-case"
+        ) {
             0o640
         } else {
             0o644

@@ -87,6 +87,21 @@ impl PrepareHold {
         })
     }
 
+    pub fn new_disarmed(target: usize) -> Arc<Self> {
+        Arc::new(Self {
+            entered: AtomicUsize::new(0),
+            target,
+            all_entered: Notify::new(),
+            release: Notify::new(),
+            released: AtomicBool::new(true),
+        })
+    }
+
+    pub fn arm(&self) {
+        self.entered.store(0, Ordering::SeqCst);
+        self.released.store(false, Ordering::SeqCst);
+    }
+
     pub async fn wait_all_entered(&self) {
         loop {
             let notified = self.all_entered.notified();
@@ -103,6 +118,9 @@ impl PrepareHold {
     }
 
     async fn wait_release(&self) {
+        if self.released.load(Ordering::SeqCst) {
+            return;
+        }
         let prev = self.entered.fetch_add(1, Ordering::SeqCst);
         if prev + 1 >= self.target {
             self.all_entered.notify_waiters();

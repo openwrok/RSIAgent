@@ -90,3 +90,75 @@ fn evo_mcp_descriptors_match_evo_mcp_schema_single_source_byte_for_byte() {
         "evo_mcp and evo_mcp_schema must produce byte-for-byte identical descriptor lists"
     );
 }
+
+#[test]
+fn evo_mcp_uses_evo_mcp_schema_as_its_sole_descriptor_source() {
+    // 1. Runtime source parity: evo_mcp::mcp_tool_source and current_tool_source
+    //    must match evo_mcp_schema::v1_tool_source verbatim, including pinned producer_version.
+    let expected = evo_mcp_schema::v1_tool_source().expect("evo_mcp_schema v1_tool_source");
+    assert_eq!(expected.producer_id, "rmcp.ToolRouter.list_all");
+    assert_eq!(expected.producer_version, "rmcp-3.9.0");
+    assert_eq!(
+        evo_mcp::mcp_tool_source().expect("evo_mcp mcp_tool_source"),
+        expected
+    );
+    assert_eq!(
+        evo_mcp::current_tool_source().expect("evo_mcp current_tool_source"),
+        expected
+    );
+
+    // 2. Structural single-source guard over crates/evo-mcp/src/*.rs (non-test code):
+    //    evo-mcp must obtain all four descriptors from evo_mcp_schema and validate
+    //    via evo_mcp_schema::tool_source_from_tools, never hand-building Tool or ToolSourceV1.
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut prod_sources = String::new();
+    let mut stack = vec![src_dir];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read evo-mcp/src") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let raw = fs::read_to_string(&path).expect("read rs source");
+                let prod = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+                prod_sources.push_str(prod);
+                prod_sources.push('\n');
+            }
+        }
+    }
+
+    for required in [
+        "evo_mcp_schema::v1_prepare_tool()",
+        "evo_mcp_schema::v1_feedback_tool()",
+        "evo_mcp_schema::v1_propose_tool()",
+        "evo_mcp_schema::v1_inspect_tool()",
+        "evo_mcp_schema::tool_source_from_tools(",
+    ] {
+        assert!(
+            prod_sources.contains(required),
+            "crates/evo-mcp/src must delegate descriptor definition/validation via `{required}`"
+        );
+    }
+
+    for forbidden in [
+        "Tool::new(",
+        "#[tool(",
+        "#[tool_router",
+        "schemars",
+        "fixtures/contracts/v1",
+    ] {
+        assert!(
+            !prod_sources.contains(forbidden),
+            "crates/evo-mcp/src must not bypass evo-mcp-schema with `{forbidden}`"
+        );
+    }
+    for line in prod_sources.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("ToolSourceV1 {") && !trimmed.contains("->") {
+            panic!("crates/evo-mcp/src must not hand-construct ToolSourceV1 literal: `{trimmed}`");
+        }
+        if trimmed.contains("Tool {") && !trimmed.contains("->") {
+            panic!("crates/evo-mcp/src must not hand-construct Tool literal: `{trimmed}`");
+        }
+    }
+}

@@ -218,6 +218,11 @@ fn run_is_archived(_run: &Value) -> bool {
     false
 }
 
+pub(super) fn has_indexable_tokens(texts: [Option<&str>; 3]) -> bool {
+    let body = texts.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    memory_tokens_v1(&body).doc_len > 0
+}
+
 fn inherited_block(previous_summary: &str) -> String {
     let mut block = format!("previous: {previous_summary}");
     let mut end = block.len().min(MAX_INHERITED_BYTES);
@@ -758,6 +763,34 @@ impl Session {
         Ok(response)
     }
 
+    /// One posting row per term of the three texts of a record; returns how
+    /// many.
+    pub(super) async fn write_postings(
+        &mut self,
+        bank_id: &str,
+        record_id: &str,
+        texts: [Option<&str>; 3],
+    ) -> Result<usize> {
+        // A line break keeps a token from spanning two fields.
+        let body = texts.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let tokens = memory_tokens_v1(&body);
+        for (token, term_freq) in &tokens.terms {
+            sqlx::query(
+                "INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) VALUES(?,?,?,?,?,?)",
+            )
+            .bind(bank_id)
+            .bind(token)
+            .bind(record_id)
+            .bind(term_freq)
+            .bind(tokens.doc_len)
+            .bind(TOKENIZER_VERSION)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        }
+        Ok(tokens.terms.len())
+    }
+
     /// The old version leaves `active` before the new one is inserted.
     async fn write_record(
         &mut self,
@@ -842,27 +875,12 @@ impl Session {
             )
             .await?;
         }
-        // A line break keeps a token from spanning two fields.
-        let body = [Some(summary), record.own_details, inherited]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let tokens = memory_tokens_v1(&body);
-        for (token, term_freq) in &tokens.terms {
-            sqlx::query(
-                "INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) VALUES(?,?,?,?,?,?)",
-            )
-            .bind(&input.bank_id)
-            .bind(token)
-            .bind(&record.record_id)
-            .bind(term_freq)
-            .bind(tokens.doc_len)
-            .bind(TOKENIZER_VERSION)
-            .execute(&mut *self.tx)
-            .await
-            .map_err(internal)?;
-        }
+        self.write_postings(
+            &input.bank_id,
+            &record.record_id,
+            [Some(summary), record.own_details, inherited],
+        )
+        .await?;
         Ok(IngestedRecord {
             record_id: record.record_id.clone(),
             lineage_id: record.lineage_id.clone(),

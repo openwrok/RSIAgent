@@ -138,6 +138,53 @@ that source. **It does not mean that the text is gone from the disk.**
   that session with the host's own means. A session started after the revocation does not get the
   record.
 
+## Physical erasure boundary of `rsia restore-scrub`
+
+When an operator restores a backup and runs offline `rsia restore-scrub`, the scrub enables
+`PRAGMA secure_delete = ON`, compacts the database with `VACUUM`, and runs
+`PRAGMA wal_checkpoint(TRUNCATE)` before verifying the result. After `rsia restore-scrub` succeeds,
+revoked text is absent from the raw bytes of the three SQLite files inside the restored data
+directory (the main database file, `-wal`, and `-shm`).
+
+That physical erasure guarantee applies **only** to those three files inside the restored data
+directory. It does **not** cover older backup files, physical storage-device or filesystem layers
+(such as SSD wear-leveling blocks or copy-on-write snapshots), or free pages left behind by routine
+online revocation cleanup before an offline restore scrub.
+
+Every restore produced by `scripts/restore_backup.py` — **including restores with zero new
+revocations** — requires `rsia restore-scrub` before the service can start (`plan2:AM-47`,
+`plan2:A1-03`). Before publishing, `scripts/restore_backup.py` sets the SQLite database header
+field `PRAGMA user_version = 1` inside staging so the pending-scrub marker travels with the
+database file itself; `rsia restore-scrub` clears `PRAGMA user_version = 0` atomically inside its
+final post-verification transaction and also writes `restore.scrub.json` as a local receipt. While
+`PRAGMA user_version` is non-zero, every production opener (`rsia serve`, `rsia mcp`,
+`formal_local_host`, `rsia upgrade-snapshot`, `Store::open`) and `backup.create` refuse with a
+non-zero exit code and zero writes.
+
+`rsia restore-scrub` also rotates `bank_epoch_id` for every memory bank; clients holding cached
+epochs must re-fetch the current bank epoch after a restore.
+
+Running `scripts/restore_backup.py`:
+
+- **Default (one-step restore + scrub):** pass `--rsia-bin /path/to/rsia` or export
+  `RSIA_BIN=/path/to/rsia`. Without `--rsia-bin` / `RSIA_BIN` (and without `--defer-scrub`), the
+  script refuses upfront with zero writes. For large databases, increase the scrub timeout with
+  `--scrub-timeout <seconds>` (default `1800`).
+- **Two-step restore or manual recovery:** pass `--defer-scrub` to publish the restored directory
+  with `PRAGMA user_version = 1` still set (the service cannot start yet). Whenever `--defer-scrub`
+  was used, or if `rsia restore-scrub` was interrupted or timed out, run the scrub manually (it is
+  safe to re-run until it succeeds):
+
+  ```sh
+  rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>
+  ```
+
+- **Interrupted staging directories:** if `scripts/restore_backup.py` is terminated abruptly (for
+  example by `SIGKILL` or power loss) before publishing, a leftover `.dest.restore-*` staging
+  directory next to `--dest` may still contain unscrubbed revoked text. Subsequent runs of
+  `scripts/restore_backup.py` warn on `stderr` when `.dest.restore-*` directories exist next to
+  `--dest`; remove them once you confirm no restore is active.
+
 ## Memory cleanup (`memory.cleanup.run`)
 
 - **Idle archiving and prior receipt cleanup (`plan2:AM-16`, `plan2:D-84`):** Within a single `memory.cleanup.run`, `idle_archive_after_days` may not exceed `receipt_retention_days` and idle archiving runs before old recall receipts are deleted. However, if an earlier cleanup ran with a shorter `receipt_retention_days`, idle archiving only sees the recall receipts that still remain.
