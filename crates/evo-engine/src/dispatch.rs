@@ -1217,6 +1217,25 @@ impl ManagementDispatcher {
         payload: Value,
     ) -> std::result::Result<VersionedManagementJob, CommandError> {
         self.require_trusted(ctx)?;
+        let expected_step_billing = if operation == "optimization.step" {
+            match self.optimization_runtime.as_deref() {
+                Some(OptimizationSource::Fixed(runtime)) => {
+                    match runtime.expected_budget_binding(ctx.namespace()).await {
+                        Ok(binding) => ExpectedStepBilling::FixedBinding {
+                            billing_scope: binding.billing_scope,
+                            root_budget_id: binding.root_budget_id,
+                        },
+                        Err(_) => ExpectedStepBilling::AnyAuthorized,
+                    }
+                }
+                Some(OptimizationSource::PerJob(factory)) => {
+                    ExpectedStepBilling::FixedScope(factory.billing_scope().to_owned())
+                }
+                Some(OptimizationSource::Serve(_)) | None => ExpectedStepBilling::AnyAuthorized,
+            }
+        } else {
+            ExpectedStepBilling::AnyAuthorized
+        };
         let job = crate::boxed(|| {
             persist_management_with_approval_presence(
                 ctx,
@@ -1224,6 +1243,7 @@ impl ManagementDispatcher {
                 operation,
                 payload,
                 self.current_approval_presence(),
+                &expected_step_billing,
             )
         })
         .await?;
@@ -2114,6 +2134,15 @@ fn command_error_to_engine(error: CommandError) -> Error {
     }
 }
 
+enum ExpectedStepBilling {
+    AnyAuthorized,
+    FixedScope(String),
+    FixedBinding {
+        billing_scope: String,
+        root_budget_id: String,
+    },
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 async fn persist_management(
     ctx: &Context,
@@ -2127,6 +2156,7 @@ async fn persist_management(
         operation,
         payload,
         crate::host_certification::ApprovalPresence::Unenforced,
+        &ExpectedStepBilling::AnyAuthorized,
     )
     .await
     .map_err(command_error_to_engine)
@@ -2138,6 +2168,7 @@ async fn persist_management_with_approval_presence(
     operation: &str,
     payload: Value,
     approval_presence: crate::host_certification::ApprovalPresence,
+    expected_step_billing: &ExpectedStepBilling,
 ) -> std::result::Result<VersionedManagementJob, CommandError> {
     let entry = evo_core::management_registry::lookup(operation)
         .ok_or_else(|| Error::Invalid("unknown_management_operation".into()))?;
@@ -2217,6 +2248,7 @@ async fn persist_management_with_approval_presence(
                 &payload_digest,
                 &request,
                 step_v2,
+                expected_step_billing,
             )
         })
         .await?;
@@ -2397,12 +2429,14 @@ fn map_edit_template_scope_error(error: &Error) -> CommandError {
 
 /// Isolated validation of the base development control at `optimization.step`
 /// v2 admission: absence, redaction, current-build code parity, non-nested
-/// base check, Admin actor separation, empty `source_ids`, and active stage
-/// plan binding parity (plan2:D-97, plan2:D-123).
+/// base check, Admin actor separation, empty `source_ids`, persisted root
+/// budget & billing-scope parity, and active stage plan binding parity
+/// (plan2:D-97, plan2:D-123).
 async fn validate_base_control_for_step_v2(
     session: &mut Session,
     ctx: &Context,
     base_control_id: &str,
+    expected_billing: &ExpectedStepBilling,
 ) -> std::result::Result<crate::step_control::ResolvedDevelopmentControl, CommandError> {
     if let Err(err) =
         crate::step_control::check_control_current_build_in_session(session, ctx, base_control_id)
@@ -2441,7 +2475,7 @@ async fn validate_base_control_for_step_v2(
             Error::Conflict("step control base cannot be another step control".into()).into(),
         );
     }
-    if let Some((executor_actor, grader_actor, billing_scope, base_sources)) =
+    if let Some((executor_actor, grader_actor, billing_scope, root_budget_id, base_sources)) =
         base_resolved.base.billing_and_actors()
     {
         if executor_actor == ctx.actor() || grader_actor == ctx.actor() {
@@ -2451,6 +2485,34 @@ async fn validate_base_control_for_step_v2(
             return Err(CommandError::detailed(
                 "step_inputs_mismatch",
                 [("field", serde_json::json!("control_sources"))],
+            ));
+        }
+        match expected_billing {
+            ExpectedStepBilling::FixedScope(expected_scope) if billing_scope != expected_scope => {
+                return Err(CommandError::detailed(
+                    "step_inputs_mismatch",
+                    [("field", serde_json::json!("control_billing_scope"))],
+                ));
+            }
+            ExpectedStepBilling::FixedBinding {
+                billing_scope: expected_scope,
+                root_budget_id: expected_root,
+            } if billing_scope != expected_scope || root_budget_id != expected_root => {
+                return Err(CommandError::detailed(
+                    "step_inputs_mismatch",
+                    [("field", serde_json::json!("control_billing_scope"))],
+                ));
+            }
+            _ => {}
+        }
+        let persisted_root = session.root_budget(ctx, billing_scope).await?;
+        let root_matches = persisted_root.as_ref().is_some_and(|root| {
+            root.billing_scope == billing_scope && root.root_budget_id == root_budget_id
+        });
+        if !root_matches {
+            return Err(CommandError::detailed(
+                "step_inputs_mismatch",
+                [("field", serde_json::json!("control_billing_scope"))],
             ));
         }
         let active_plan = session.active_root_stage_plan(ctx, billing_scope).await?;
@@ -2475,6 +2537,7 @@ async fn validate_base_control_for_step_v2(
     Ok(base_resolved)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn admit_optimization_step_v2(
     mut session: Session,
     ctx: &Context,
@@ -2483,6 +2546,7 @@ async fn admit_optimization_step_v2(
     payload_digest: &str,
     request: &ParsedRequest,
     step_v2: &crate::compiler_derivation::OptimizationStepManagementRequestV2,
+    expected_step_billing: &ExpectedStepBilling,
 ) -> std::result::Result<ManagementJobV2, CommandError> {
     // 1. Server-side parent selection & CompilerInputRequest derivation
     //    (before the general revocation gate; zero writes on refusal).
@@ -2603,9 +2667,14 @@ async fn admit_optimization_step_v2(
     }
 
     // 4. Validate base development control (existence, current build, actors,
-    //    empty source_ids, active stage plan parity).
+    //    empty source_ids, billing_scope/root_budget parity, active stage plan parity).
     let base_resolved = crate::boxed(|| {
-        validate_base_control_for_step_v2(&mut session, ctx, &step_v2.development_control_id)
+        validate_base_control_for_step_v2(
+            &mut session,
+            ctx,
+            &step_v2.development_control_id,
+            expected_step_billing,
+        )
     })
     .await?;
 
@@ -2681,12 +2750,35 @@ async fn admit_optimization_step_v2(
         return Err(Error::Conflict("improver patch digest mismatch".into()).into());
     }
 
+    // 5.5. Check stored `run -> service_run -> snapshot -> release/candidate`
+    //      edges on ALL runs entering this step (`selection.run_ids ∪ binding_closure_runs`)
+    //      before lineage bounds and before any writes or reservations (plan2:3.5.2).
+    let mut in_use_check_runs = selection.run_ids.clone();
+    in_use_check_runs.extend(derived.binding_closure_runs.iter().cloned());
+    let in_use_sources = match crate::boxed(|| {
+        crate::step_control::check_step_in_use_content_in_session(
+            &mut session,
+            ctx,
+            &in_use_check_runs,
+        )
+    })
+    .await
+    {
+        Ok(sources) => sources,
+        Err(Error::Conflict(code)) if code == crate::step_control::TRACE_CONTENT_IN_USE_CODE => {
+            return Err(CommandError::refusal(
+                crate::step_control::TRACE_CONTENT_IN_USE_CODE,
+            ));
+        }
+        Err(other) => return Err(other.into()),
+    };
+
     // 6. Construct DevelopmentStepControlV1 from the 4-part union and enforce
     //    lineage depth (<= 16) and source count (<= 256) limits before writing.
     let parts = crate::step_control::StepSourceParts {
         run_ids: selection.run_ids.clone(),
         closure_sources: derived.binding_closure_runs.clone(),
-        in_use_sources: Vec::new(),
+        in_use_sources,
         parent_sources: derived.parent_source_set_l.clone(),
     };
     let step_control = crate::step_control::DevelopmentStepControlV1::build(

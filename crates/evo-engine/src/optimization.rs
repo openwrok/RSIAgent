@@ -2668,6 +2668,10 @@ impl RoutedRuntimeFactory {
         })
     }
 
+    pub(crate) fn billing_scope(&self) -> &str {
+        &self.account.billing_scope
+    }
+
     /// The runtime of the stored policy `policy_digest`, whatever is bound now.
     /// `None` if that policy names no reflection service.
     pub(crate) async fn runtime(
@@ -2877,6 +2881,13 @@ impl ManagementOptimizationRuntime {
     }
 
     /// [`crate::development::RegisteredDevelopmentRunner::job_evaluator`].
+    pub(crate) async fn expected_budget_binding(
+        &self,
+        namespace: &str,
+    ) -> Result<crate::broker::BudgetPortBinding> {
+        self.backend.budget_binding(namespace).await
+    }
+
     pub(crate) async fn job_evaluator(
         &self,
         control_id: &str,
@@ -3129,6 +3140,20 @@ impl ManagementOptimizationRuntime {
         Ok((resolved, budget))
     }
 
+    fn step_registration_for_control(
+        step_control: Option<&crate::step_control::DevelopmentStepControlV1>,
+    ) -> Result<crate::broker::StepSourceRegistration> {
+        match step_control {
+            Some(step) => Ok(crate::broker::StepSourceRegistration::RequiredStepControl {
+                step_control_id: step.id.clone(),
+                required_parent_sources: Vec::new(),
+            }),
+            None => Err(Error::Conflict(
+                "management optimization step requires a persisted step control".into(),
+            )),
+        }
+    }
+
     pub(crate) async fn run_claimed(
         &self,
         store: &Store,
@@ -3136,13 +3161,8 @@ impl ManagementOptimizationRuntime {
         inputs: &OptimizationStepOwnedInputs,
         evaluator: &crate::development::JobEvaluator,
     ) -> Result<(StageFact, Vec<StageFact>)> {
-        let step_registration = match &evaluator.control.step_control {
-            Some(step) => crate::broker::StepSourceRegistration::RequiredStepControl {
-                step_control_id: step.id.clone(),
-                required_parent_sources: Vec::new(),
-            },
-            None => crate::broker::StepSourceRegistration::Legacy,
-        };
+        let step_registration =
+            Self::step_registration_for_control(evaluator.control.step_control.as_ref())?;
         let model = self.backend.model(claim.clone(), step_registration);
         let runner = evaluator.runner.for_management(claim.clone());
         let journal = StoreOptimizationJournal::new(
@@ -6556,5 +6576,39 @@ mod current_use_late_revocation_tests {
         session.commit().await.unwrap();
         assert_eq!(store.verify_audit(&admin).await.unwrap(), before_audit);
         store.close().await;
+    }
+
+    #[test]
+    fn step_registration_for_control_requires_step_control_and_refuses_none() {
+        let step = crate::step_control::DevelopmentStepControlV1::build(
+            "n",
+            "base-ctl",
+            &evo_core::hash(b"base"),
+            crate::step_control::StepControlOwner {
+                kind: crate::step_control::StepOwnerKind::Job,
+                id: "job-1".into(),
+            },
+            &crate::step_control::StepSourceParts {
+                run_ids: vec!["run-1".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reg = ManagementOptimizationRuntime::step_registration_for_control(Some(&step))
+            .expect("persisted step control must yield RequiredStepControl");
+        assert!(matches!(
+            reg,
+            crate::broker::StepSourceRegistration::RequiredStepControl {
+                ref step_control_id,
+                ..
+            } if step_control_id == &step.id
+        ));
+
+        let err = ManagementOptimizationRuntime::step_registration_for_control(None)
+            .expect_err("missing step control must fail with Conflict, never fall back to Legacy");
+        assert!(
+            matches!(err, Error::Conflict(ref msg) if msg.contains("step control")),
+            "expected Conflict for missing step control, got {err:?}"
+        );
     }
 }

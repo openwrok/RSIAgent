@@ -344,6 +344,7 @@ async fn resolve_reservation_sources_in_session(
         .map(crate::model::ReadBoundModelRequest::binding_closure_run_ids)
         .unwrap_or_default();
 
+    let _ = (development_control, bound);
     match registration {
         StepSourceRegistration::StopDecisionForbidden => Err(Error::Conflict(
             "stop_decision_reservation_forbidden".into(),
@@ -424,70 +425,13 @@ async fn resolve_reservation_sources_in_session(
                 Err(error) => Err(error),
             }
         }
-        StepSourceRegistration::Legacy => {
-            if let Some(selector) = development_control
-                && selector.kind == crate::development::CONTROL_KIND
-            {
-                match crate::step_control::try_load_step_control_in_session(
-                    session,
-                    ctx,
-                    &selector.id,
-                    crate::step_control::ControlReadMode::AccountingReadOnly,
-                )
-                .await
-                {
-                    Ok(Some(resolved)) => {
-                        let step = resolved.step_control.ok_or(Error::Internal)?;
-                        let parent_sources = match bound.and_then(|b| b.parent_authorization_id()) {
-                            Some(parent_id) => {
-                                crate::step_control::parent_source_set_l_in_session(
-                                    session, ctx, parent_id,
-                                )
-                                .await?
-                            }
-                            None => Vec::new(),
-                        };
-                        crate::step_control::check_step_source_containment(
-                            &step,
-                            &request_sources,
-                            &binding_closure_runs,
-                            &parent_sources,
-                        )?;
-                        match crate::step_control::require_step_sources_live_in_session(
-                            session,
-                            ctx,
-                            &step.source_ids,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                return Ok(ReservationSourcesOutcome::Sources(step.source_ids));
-                            }
-                            Err(Error::Conflict(code))
-                                if code == crate::step_control::SOURCE_REVOKED_CODE =>
-                            {
-                                return Ok(ReservationSourcesOutcome::RevokedRefusal);
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(Error::Conflict(code))
-                        if code == crate::step_control::SOURCE_REVOKED_CODE =>
-                    {
-                        return Ok(ReservationSourcesOutcome::RevokedRefusal);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(ReservationSourcesOutcome::Sources(
-                request
-                    .source_closure
-                    .iter()
-                    .map(|source| source.id.clone())
-                    .collect(),
-            ))
-        }
+        StepSourceRegistration::Legacy => Ok(ReservationSourcesOutcome::Sources(
+            request
+                .source_closure
+                .iter()
+                .map(|source| source.id.clone())
+                .collect(),
+        )),
     }
 }
 
@@ -4008,13 +3952,14 @@ mod pre_dispatch_tests {
             "RequiredStepControl must refuse step omitting parent lineage L: {err_req:?}"
         );
 
-        // Legacy + step selector MUST also fail on step_missing_l.
+        // Legacy registration never silently upgrades to a step control: it
+        // registers only `request.source_closure` even if a step selector is passed.
         let sel_missing = DevelopmentControlSelector {
             kind: crate::development::CONTROL_KIND.into(),
             namespace: "ns-lin".into(),
             id: step_missing_l.id.clone(),
         };
-        let err_leg = resolve_reservation_sources_in_session(
+        match resolve_reservation_sources_in_session(
             &mut s,
             &worker,
             &StepSourceRegistration::Legacy,
@@ -4023,13 +3968,15 @@ mod pre_dispatch_tests {
             Some(&sel_missing),
         )
         .await
-        .unwrap_err();
-        assert!(
-            matches!(&err_leg, Error::Conflict(m) if m != crate::step_control::SOURCE_REVOKED_CODE),
-            "Legacy+step selector must refuse step omitting parent lineage L: {err_leg:?}"
-        );
+        .unwrap()
+        {
+            ReservationSourcesOutcome::Sources(got) => {
+                assert_eq!(got, vec!["run-direct-only".to_owned()]);
+            }
+            ReservationSourcesOutcome::RevokedRefusal => panic!("unexpected refusal"),
+        }
 
-        // With step_with_l, both RequiredStepControl and Legacy+selector succeed and return all 3 sources.
+        // With step_with_l, RequiredStepControl succeeds and returns all 3 sources.
         let expected = vec![
             "run-direct-only".to_owned(),
             "run-lineage-bind-only".to_owned(),
@@ -4052,28 +3999,9 @@ mod pre_dispatch_tests {
             ReservationSourcesOutcome::Sources(got) => assert_eq!(got, expected),
             ReservationSourcesOutcome::RevokedRefusal => panic!("expected live sources"),
         }
-        let sel_ok = DevelopmentControlSelector {
-            kind: crate::development::CONTROL_KIND.into(),
-            namespace: "ns-lin".into(),
-            id: step_with_l.id.clone(),
-        };
-        match resolve_reservation_sources_in_session(
-            &mut s,
-            &worker,
-            &StepSourceRegistration::Legacy,
-            &req,
-            Some(&bound),
-            Some(&sel_ok),
-        )
-        .await
-        .unwrap()
-        {
-            ReservationSourcesOutcome::Sources(got) => assert_eq!(got, expected),
-            ReservationSourcesOutcome::RevokedRefusal => panic!("expected live sources"),
-        }
         s.commit().await.unwrap();
 
-        // Revoking run-lineage-only turns both into RevokedRefusal.
+        // Revoking run-lineage-only turns RequiredStepControl into RevokedRefusal.
         LifecycleStore::begin_revoke(
             &admin,
             &store,
@@ -4098,19 +4026,6 @@ mod pre_dispatch_tests {
                 &req,
                 Some(&bound),
                 None,
-            )
-            .await
-            .unwrap(),
-            ReservationSourcesOutcome::RevokedRefusal
-        ));
-        assert!(matches!(
-            resolve_reservation_sources_in_session(
-                &mut s,
-                &worker,
-                &StepSourceRegistration::Legacy,
-                &req,
-                Some(&bound),
-                Some(&sel_ok),
             )
             .await
             .unwrap(),

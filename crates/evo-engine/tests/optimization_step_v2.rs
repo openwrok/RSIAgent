@@ -2795,3 +2795,1613 @@ async fn formal_empty_root_derivation_vector_matches_frozen_file() {
         evo_core::canonical_fingerprint(&private_input_v2).unwrap()
     );
 }
+
+#[tokio::test]
+async fn trace_content_in_use_admission_guards_service_facts_closure_baseline_and_corrupt_snapshot()
+{
+    use evo_core::Prepare;
+    use evo_engine::release_store::LoadedRunApplicationSnapshot;
+    use evo_engine::service::{CompleteHostPrepareConfig, HostService};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activated-inuse.sqlite3");
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/provider_other_build/activated.sqlite3"),
+        &path,
+    )
+    .unwrap();
+    let store = Store::open(&path).await.unwrap();
+    let admin = Context::new("n", "fixture-admin", Role::Admin).unwrap();
+    let gateway_host = Context::new("n", "gateway-host", Role::Host).unwrap();
+    let agent = Context::new("n", "agent-a", Role::Agent).unwrap();
+
+    // Load the real formal profile, empty root, and active-release service snapshot from the fixture.
+    let (frozen, root, active_snapshot) = {
+        let mut s = store.session().await.unwrap();
+        let mut profiles: Vec<Value> = s
+            .list::<Value>(&admin, "artifact")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|v| v["schema_version"] == "rsia.frozen_compiler_profile.v2")
+            .collect();
+        assert_eq!(profiles.len(), 1);
+        let frozen: evo_engine::formal_authority::FrozenCompilerProfileV2 =
+            serde_json::from_value(profiles.pop().unwrap()).unwrap();
+        let mut roots: Vec<Value> = s
+            .list::<Value>(&admin, "artifact")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|v| v["schema_version"] == "rsia.empty_root_authorization.v1")
+            .collect();
+        assert_eq!(roots.len(), 1);
+        let root: EmptyRootAuthorization = serde_json::from_value(roots.pop().unwrap()).unwrap();
+        let active_snapshot: LoadedRunApplicationSnapshot = s
+            .need(
+                &admin,
+                "artifact",
+                "run-snapshot-v3-run-ea8bc3f0f6794ae26de28986",
+            )
+            .await
+            .unwrap();
+        assert!(active_snapshot.release_id.is_some());
+        s.commit().await.unwrap();
+        (frozen, root, active_snapshot)
+    };
+
+    // Ensure the empty root's zero-skill bundle credential exists at the current watermark.
+    {
+        let mut s = store.session().await.unwrap();
+        let wm = s.watermark(&admin).await.unwrap().unwrap().0 as u64;
+        let compiler = CompilerInputRequest {
+            profile: evo_core::contract::Profile {
+                id: frozen.profile_id.clone(),
+                evolution_enabled: true,
+                parent_digest: root.digest().unwrap(),
+                baseline_digest: frozen.baseline_digest().unwrap(),
+            },
+            search_parent: root.skill.clone(),
+            baseline: frozen.baseline_skill.clone(),
+            search_parent_strategy: root.strategy.clone(),
+            expected_parent_strategy_digest: None,
+            baseline_strategy: frozen.baseline_strategy.clone(),
+            capabilities: frozen.capabilities.clone(),
+            environment_digest: frozen.environment_digest.clone(),
+            purpose: Purpose::Development,
+            revoke_watermark: wm,
+        };
+        compile_current_in_session(
+            &mut s,
+            &admin,
+            &compiler,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    store
+        .authorize_root_budget(
+            &admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "inuse-root".into(),
+                billing_scope: "inuse-scope".into(),
+                allowed_namespaces: vec!["n".into()],
+                currency: "USD".into(),
+                pricing_version: "p".into(),
+                payment_subject: "fixture".into(),
+                authorization_receipt_digest: hash(b"inuse-auth"),
+                per_call_cap_micros: 10_000,
+                total_limit_micros: 100_000,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    register_base_config_control(
+        &store,
+        &admin,
+        "inuse-base-ctl",
+        "inuse-scope",
+        "inuse-root",
+        &frozen.environment_digest,
+        vec![],
+    )
+    .await;
+
+    // 1. Produce a REAL `record_service_facts` source from the active-release service run.
+    let service = HostService::new(store.clone(), gateway_host.clone()).unwrap();
+    let svc_active = service
+        .record_service_facts(&gateway_host, "run-ea8bc3f0f6794ae26de28986")
+        .await
+        .unwrap();
+
+    // 2. Produce a REAL zero-skill baseline `record_service_facts` source via `prepare_complete`
+    //    with `evolution_enabled: false`.
+    let zero_prepare_cfg = CompleteHostPrepareConfig {
+        profile_id: active_snapshot.profile_id.clone(),
+        system_snapshot: active_snapshot
+            .current_v3()
+            .unwrap()
+            .system_snapshot
+            .clone(),
+        host_surface_id: active_snapshot.host_surface_id.clone(),
+        host_capabilities: active_snapshot.raw_capabilities().unwrap().clone(),
+        evolution_enabled: false,
+        capability_level: active_snapshot.capability_level,
+    };
+    let zero_prepared = service
+        .prepare_complete(
+            &agent,
+            Prepare {
+                request_key: "zero-skill-prepare-inuse-test".into(),
+                goal: "zero baseline goal".into(),
+                capabilities: zero_prepare_cfg
+                    .host_capabilities
+                    .granted
+                    .iter()
+                    .cloned()
+                    .collect(),
+            },
+            &zero_prepare_cfg,
+        )
+        .await
+        .unwrap();
+    let svc_zero = service
+        .record_service_facts(&gateway_host, &zero_prepared.run.id)
+        .await
+        .unwrap();
+
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    let patch_ref =
+        register_improver_patch_cmd(&dispatcher, &admin, &ImproverPatch::default()).await;
+    let ManagementOutcome::Command(bind_out) = dispatcher
+        .execute(
+            &admin,
+            "development.edit_template.register",
+            json!({
+                "request_key": "bind-inuse-ag095",
+                "bind": {
+                    "profile_id": frozen.profile_id,
+                    "skill_id": "skill-inuse",
+                    "skill_version": "v1",
+                    "parent": {"kind": "empty_root", "id": root.id},
+                }
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected command outcome");
+    };
+    let template_ref = bind_out["edit_template_ref"].as_str().unwrap().to_owned();
+    let grant_active = grant_sources_cmd(&dispatcher, &admin, &[&svc_active.record.id]).await;
+    let grant_zero = grant_sources_cmd(&dispatcher, &admin, &[&svc_zero.record.id]).await;
+
+    // (a) Active-release service-fact source in selection -> 409 trace_content_in_use, 0 writes, 0 reservations.
+    let before_active = store_snapshot(&store, &admin).await;
+    let counts_before_active = sqlite_admission_counts(&path).await;
+    assert_refusal(
+        "optimization.step",
+        dispatcher
+            .execute(
+                &admin,
+                "optimization.step",
+                json!({
+                    "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                    "request_key": "inuse-active-release-selected",
+                    "profile_id": frozen.profile_id,
+                    "parent": {"kind": "empty_root", "id": root.id},
+                    "source_selection_ref": grant_active,
+                    "edit_template_ref": template_ref,
+                    "improver_patch_ref": patch_ref,
+                    "development_control_id": "inuse-base-ctl",
+                }),
+            )
+            .await,
+        409,
+        "trace_content_in_use",
+    );
+    assert_eq!(before_active, store_snapshot(&store, &admin).await);
+    assert_eq!(sqlite_admission_counts(&path).await, counts_before_active);
+
+    // (b) Zero-skill baseline service-fact source in selection -> ADMITTED.
+    let ok_zero = dispatcher
+        .execute(
+            &admin,
+            "optimization.step",
+            json!({
+                "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                "request_key": "inuse-zero-baseline-selected",
+                "profile_id": frozen.profile_id,
+                "parent": {"kind": "empty_root", "id": root.id},
+                "source_selection_ref": grant_zero,
+                "edit_template_ref": template_ref,
+                "improver_patch_ref": patch_ref,
+                "development_control_id": "inuse-base-ctl",
+            }),
+        )
+        .await
+        .unwrap();
+    let ManagementOutcome::Job(zero_job) = ok_zero else {
+        panic!("expected zero-skill service-fact step to be admitted");
+    };
+    let _ = wait_terminal(&dispatcher, &admin, &zero_job.id).await;
+
+    // (c) Active-release service-fact source entering ONLY via skill `dependencies`
+    //     (NOT in `selection.run_ids`, which selects clean `S1`) -> 409 trace_content_in_use, 0 writes.
+    {
+        let closure_env = hash(b"closure-inuse-env");
+        let mut fx = trusted_compiler_inputs::inputs(
+            "n",
+            "prof-closure-inuse",
+            SkillSnapshot {
+                content: "base".into(),
+                applicability: "a".into(),
+                counterexample: "c".into(),
+                required_capabilities: vec![],
+                dependencies: vec![svc_active.record.id.clone()],
+            },
+            Strategy::default(),
+            HostCapabilities {
+                available: BTreeSet::new(),
+                granted: BTreeSet::new(),
+            },
+            &closure_env,
+        );
+        fx.root.profile_digest = fingerprint(&fx.frozen).unwrap();
+        fx.profile.parent_digest = fx.root.digest().unwrap();
+        fx.profile.baseline_digest = fx.frozen.baseline_digest().unwrap();
+        trusted_compiler_inputs::install(&store, &fx).await.unwrap();
+        register_base_config_control(
+            &store,
+            &admin,
+            "closure-inuse-ctl",
+            "inuse-scope",
+            "inuse-root",
+            &closure_env,
+            vec![],
+        )
+        .await;
+        let closure_tpl = SkillEditBatch {
+            schema_version: SKILL_EDIT_SCHEMA.into(),
+            compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+            namespace: "n".into(),
+            profile_id: "prof-closure-inuse".into(),
+            skill_id: "skill-closure".into(),
+            skill_version: "v1".into(),
+            input_digest: skill_snapshot_digest(&fx.root.skill).unwrap(),
+            approved_parent_digest: fx.profile.parent_digest.clone(),
+            safe_baseline_digest: fx.profile.baseline_digest.clone(),
+            evidence: EvidenceClosure {
+                support: vec![],
+                counterexamples: vec![],
+                dependencies: vec![],
+            },
+            edits: vec![],
+        };
+        let closure_tpl_ref = register_edit_template_cmd(&dispatcher, &admin, &closure_tpl).await;
+        let grant_clean_s1 = grant_sources_cmd(&dispatcher, &admin, &["S1"]).await;
+        let before_closure = store_snapshot(&store, &admin).await;
+        let counts_before_closure = sqlite_admission_counts(&path).await;
+        assert_refusal(
+            "optimization.step",
+            dispatcher
+                .execute(
+                    &admin,
+                    "optimization.step",
+                    json!({
+                        "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                        "request_key": "inuse-via-skill-dep-only",
+                        "profile_id": "prof-closure-inuse",
+                        "parent": {"kind": "empty_root", "id": fx.root.id},
+                        "source_selection_ref": grant_clean_s1,
+                        "edit_template_ref": closure_tpl_ref,
+                        "improver_patch_ref": patch_ref,
+                        "development_control_id": "closure-inuse-ctl",
+                    }),
+                )
+                .await,
+            409,
+            "trace_content_in_use",
+        );
+        assert_eq!(before_closure, store_snapshot(&store, &admin).await);
+        assert_eq!(sqlite_admission_counts(&path).await, counts_before_closure);
+    }
+
+    // (d) Corrupted application snapshot on `svc_zero` -> 409 conflict (NOT trace_content_in_use, NOT admitted), 0 writes.
+    {
+        let mut s = store.session().await.unwrap();
+        s.put(
+            &admin,
+            "artifact",
+            &zero_prepared.run.snapshot_id,
+            admin.actor(),
+            &json!({"corrupted_snapshot": true}),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    let before_corrupt = store_snapshot(&store, &admin).await;
+    let counts_before_corrupt = sqlite_admission_counts(&path).await;
+    let err = dispatcher
+        .execute(
+            &admin,
+            "optimization.step",
+            json!({
+                "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                "request_key": "inuse-corrupt-snapshot",
+                "profile_id": frozen.profile_id,
+                "parent": {"kind": "empty_root", "id": root.id},
+                "source_selection_ref": grant_zero,
+                "edit_template_ref": template_ref,
+                "improver_patch_ref": patch_ref,
+                "development_control_id": "inuse-base-ctl",
+            }),
+        )
+        .await
+        .expect_err("corrupted application snapshot must refuse");
+    assert!(
+        matches!(err, CommandError::Engine(Error::Conflict(ref msg)) if msg != "trace_content_in_use"),
+        "corrupted snapshot must return generic 409 conflict, got {err:?}"
+    );
+    assert_eq!(before_corrupt, store_snapshot(&store, &admin).await);
+    assert_eq!(sqlite_admission_counts(&path).await, counts_before_corrupt);
+}
+
+#[tokio::test]
+async fn v2_e2e_closure_only_source_registered_on_both_reflection_and_ranking_calls() {
+    // Use model `"five"` so Reflection produces 5 suggestions (3 failure + 2 success),
+    // forcing a real paid Ranking call in addition to Reflection and DevelopmentExecution.
+    let table = RoutingTable::named("n", "rk5", "five", &ROUTED_SLOTS, 200, 1_500_000);
+    let dir = tempfile::tempdir().unwrap();
+    let _turn = routed_world::WorkspaceTurn::take();
+    let path = dir.path().join("closure-rank.sqlite3");
+    let store = Store::open(&path).await.unwrap();
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let host = Context::new("n", "host", Role::Host).unwrap();
+    let journal = Context::new("n", "optimizer", Role::Worker).unwrap();
+    let env = hash(b"closure-rank-env");
+
+    // Seed closure-only run + failure & success traces BEFORE compiling zero-skill bundle.
+    seed_trace(
+        &store,
+        &host,
+        "run-closure-only",
+        TraceOutcome::Success,
+        None,
+    )
+    .await;
+    seed_trace(&store, &host, "run-success", TraceOutcome::Success, None).await;
+    let caps = HostCapabilities {
+        available: BTreeSet::new(),
+        granted: BTreeSet::new(),
+    };
+    let mut originals = trusted_compiler_inputs::inputs(
+        "n",
+        "prof-rk5",
+        SkillSnapshot {
+            content: "old".into(),
+            applicability: "applies".into(),
+            counterexample: "counter".into(),
+            required_capabilities: vec![],
+            dependencies: vec!["run-closure-only".into()],
+        },
+        Strategy::default(),
+        caps.clone(),
+        &env,
+    );
+    originals.root.profile_digest = fingerprint(&originals.frozen).unwrap();
+    originals.profile.parent_digest = originals.root.digest().unwrap();
+    originals.profile.baseline_digest = originals.frozen.baseline_digest().unwrap();
+    trusted_compiler_inputs::install(&store, &originals)
+        .await
+        .unwrap();
+
+    // Seed failure trace referencing this profile's parent_digest so reflection failure batch runs.
+    let fail_diag = SkillFailureDiagnosis {
+        kind: evo_core::optimization::SkillFailureKind::SkillDefect,
+        skill_id: "skill-a".into(),
+        bundle_digest: originals.profile.parent_digest.clone(),
+        request_digest: hash(b"task-request-rk5"),
+        rule_id: Some("rule-a".into()),
+        support: vec![evo_core::skill_edit::EvidenceRef {
+            id: "run-failure".into(),
+            digest: hash(b"trace-run-failure"),
+        }],
+        counterexamples: vec![],
+        reason: "fixture defect".into(),
+    };
+    seed_trace(
+        &store,
+        &host,
+        "run-failure",
+        TraceOutcome::TaskFailure,
+        Some(fail_diag),
+    )
+    .await;
+
+    {
+        let mut s = store.session().await.unwrap();
+        s.bump_watermark(&admin, &hash(b"wm-rk5")).await.unwrap();
+        for (id, registration) in &table.registrations {
+            s.insert_service_registration(
+                &admin,
+                id,
+                &registration.registration_json,
+                &registration.registration_digest,
+                id,
+                &hash(id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+        }
+        let compiler = CompilerInputRequest {
+            profile: originals.profile.clone(),
+            search_parent: originals.root.skill.clone(),
+            baseline: originals.frozen.baseline_skill.clone(),
+            search_parent_strategy: originals.root.strategy.clone(),
+            expected_parent_strategy_digest: None,
+            baseline_strategy: originals.frozen.baseline_strategy.clone(),
+            capabilities: caps,
+            environment_digest: env.clone(),
+            purpose: Purpose::Development,
+            revoke_watermark: 1,
+        };
+        compile_current_in_session(
+            &mut s,
+            &admin,
+            &compiler,
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    routed_world::authorize(
+        &store,
+        &admin,
+        "management",
+        &table.price_version(),
+        ROUTED_CAP,
+        &env,
+    )
+    .await;
+
+    let runtime = evo_engine::optimization::ManagementOptimizationRuntime::routed(
+        table.router(&store),
+        routed_world::paid_runner(&store),
+        journal,
+        evo_engine::optimization::RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        store.clone(),
+        vec![admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+
+    // Select ONLY ["run-failure", "run-success"] — NOT "run-closure-only".
+    // Use `store_source_selection` directly because `run-failure` carries a
+    // synthetic diagnosis (which `optimization.source_selection.grant` refuses).
+    let selection = SourceSelection {
+        roots: vec![],
+        run_ids: vec!["run-failure".into(), "run-success".into()],
+        purpose: Purpose::Development,
+        allow_model_excerpts: true,
+    };
+    evo_engine::evidence::store_source_selection(&store, &host, &selection)
+        .await
+        .unwrap();
+    let source_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+    let patch_ref =
+        register_improver_patch_cmd(&dispatcher, &admin, &ImproverPatch::default()).await;
+    let ManagementOutcome::Command(bind_val) = dispatcher
+        .execute(
+            &admin,
+            "development.edit_template.register",
+            json!({
+                "request_key": "bind-rk5",
+                "bind": {
+                    "profile_id": "prof-rk5",
+                    "skill_id": "skill-a",
+                    "skill_version": "v1",
+                }
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected command outcome");
+    };
+    let template_ref = bind_val["edit_template_ref"].as_str().unwrap().to_owned();
+
+    let ManagementOutcome::Job(view) = dispatcher
+        .execute(
+            &admin,
+            "optimization.step",
+            json!({
+                "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                "request_key": "rk5-closure-e2e",
+                "profile_id": "prof-rk5",
+                "source_selection_ref": source_ref,
+                "edit_template_ref": template_ref,
+                "improver_patch_ref": patch_ref,
+                "development_control_id": "management-development",
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected job outcome");
+    };
+    let done = wait_terminal(&dispatcher, &admin, &view.id).await;
+    // Model `"five"` outputs 5 suggestions (triggering Reflection x2 + Ranking x1 +
+    // DevelopmentExecution x2) with `"lowest_layer_first"`, completing normally as
+    // `keep_incumbent_not_improved`.
+    assert_eq!(done.step, "optimization_completed", "{done:?}");
+    assert_eq!(
+        done.error_code.as_deref(),
+        Some("keep_incumbent_not_improved"),
+        "{done:?}"
+    );
+
+    // Both Reflection (2 batches) AND Ranking (5 suggestions > 4) MUST have made paid calls.
+    assert_eq!(table.services["reflection"].count(), 2);
+    assert_eq!(table.services["ranking"].count(), 1);
+
+    let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let calls: Vec<(String, String)> = evo_storage::sqlx::query_as(
+        "SELECT call_id, stage FROM root_budget_calls WHERE billing_scope='management-scope'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let reflection_calls: Vec<&str> = calls
+        .iter()
+        .filter(|(_, stage)| stage == "reflection")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let ranking_calls: Vec<&str> = calls
+        .iter()
+        .filter(|(_, stage)| stage == "ranking")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(reflection_calls.len(), 2, "expected 2 reflection calls");
+    assert_eq!(ranking_calls.len(), 1, "expected 1 ranking call");
+
+    let expected_sources = json!(["run-closure-only", "run-failure", "run-success"]);
+    let mut s = store.session().await.unwrap();
+    for (call_id, stage) in &calls {
+        let digest = fingerprint(&(
+            "rsia.budget_call_ref.v1",
+            "n",
+            "management-scope",
+            call_id.as_str(),
+        ))
+        .unwrap();
+        let ref_id = format!("budget-ref-{}", &digest[..32]);
+        let budget_ref: Value = s.need(&admin, "artifact", &ref_id).await.unwrap();
+        assert_eq!(
+            budget_ref["source_ids"], expected_sources,
+            "stage={stage} call={call_id} must register full step control source_ids including closure-only run"
+        );
+    }
+    s.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn admission_refuses_revoked_non_run_dependencies_with_source_revoked_and_zero_writes() {
+    let table = RoutingTable::named("n", "nrr", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+    for target_label in [
+        "edit_template",
+        "improver_patch",
+        "base_control",
+        "parent_record",
+    ] {
+        let world = paid_world(&table.price_version(), ROUTED_CAP, &["run-success"]).await;
+        let dispatcher =
+            ManagementDispatcher::new(world.store.clone(), vec![world.admin.clone()]).unwrap();
+        let parent_sel: Value = {
+            let mut s = world.store.session().await.unwrap();
+            let v = s
+                .need(
+                    &world.admin,
+                    "formal_parent",
+                    &world.compiler.profile.parent_digest,
+                )
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            v
+        };
+        let empty_root_id = parent_sel["authority"]["EmptyRoot"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let base_control_sid = evo_engine::development::storage_id(
+            evo_engine::development::CONTROL_KIND,
+            "management-development",
+        )
+        .unwrap();
+        let revoke_id = match target_label {
+            "edit_template" => world.request["edit_template_ref"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            "improver_patch" => world.request["improver_patch_ref"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            "base_control" => base_control_sid,
+            "parent_record" => empty_root_id,
+            _ => unreachable!(),
+        };
+
+        // Attach an upstream run dependency (NOT in `selection.run_ids`) to this
+        // non-run artifact and revoke that upstream run WITHOUT running cleanup
+        // redaction. The artifact body stays intact so admission must catch it via
+        // the general revocation gate (`judge_upstream` on `initial_deps`).
+        let host = Context::new("n", "host", Role::Host).unwrap();
+        let upstream_run = format!("run-upstream-{target_label}");
+        seed_trace(
+            &world.store,
+            &host,
+            &upstream_run,
+            TraceOutcome::Success,
+            None,
+        )
+        .await;
+        {
+            let mut s = world.store.session().await.unwrap();
+            s.put_edge(&world.admin, "artifact", &revoke_id, "run", &upstream_run)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        revoke_run(
+            &world.store,
+            &world.admin,
+            &upstream_run,
+            &format!("revoke-non-run-{target_label}"),
+        )
+        .await;
+
+        let before = store_snapshot(&world.store, &world.admin).await;
+        let counts_before = sqlite_admission_counts(&world.path).await;
+        let mut req = world.request.clone();
+        req["request_key"] = json!(format!("ref-non-run-{target_label}"));
+        assert_refusal(
+            "optimization.step",
+            dispatcher
+                .execute(&world.admin, "optimization.step", req)
+                .await,
+            409,
+            "source_revoked",
+        );
+        assert_eq!(
+            before,
+            store_snapshot(&world.store, &world.admin).await,
+            "{target_label}: revoked non-run dependency must perform zero writes"
+        );
+        assert_eq!(
+            sqlite_admission_counts(&world.path).await,
+            counts_before,
+            "{target_label}: zero jobs/idempotency/audit/budget rows"
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_projection_observation_gate_rejects_missing_empty_extra_and_revoked_in_use_sources()
+{
+    let table = RoutingTable::named("n", "cfgobs", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+    let mut world = paid_world(
+        &table.price_version(),
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    world._dir.take_turn();
+    {
+        let mut s = world.store.session().await.unwrap();
+        for (id, registration) in &table.registrations {
+            s.insert_service_registration(
+                &world.admin,
+                id,
+                &registration.registration_json,
+                &registration.registration_digest,
+                id,
+                &hash(id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+        }
+        s.commit().await.unwrap();
+    }
+    let runtime = evo_engine::optimization::ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        routed_world::paid_runner(&world.store),
+        world.journal.clone(),
+        evo_engine::optimization::RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    let ManagementOutcome::Job(view) = dispatcher
+        .execute(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("expected job outcome");
+    };
+    let done = wait_terminal(&dispatcher, &world.admin, &view.id).await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+
+    let step_id = step_control_id(
+        "n",
+        "management-development",
+        &StepControlOwner {
+            kind: StepOwnerKind::Job,
+            id: done.id.clone(),
+        },
+    )
+    .unwrap();
+
+    // Locate the real DevelopmentRequestPrepared and DevelopmentObserved stage facts.
+    let (req_fact_id, orig_obs_fact): (String, evo_engine::optimization::StageFact) = {
+        let mut s = world.store.session().await.unwrap();
+        let all: Vec<Value> = s.list(&world.admin, "artifact").await.unwrap();
+        s.commit().await.unwrap();
+        let mut req_id = None;
+        let mut obs = None;
+        for val in all {
+            if matches!(
+                val.get("schema_version").and_then(Value::as_str),
+                Some("rsia.optimization.stage_fact.v1" | "rsia.optimization.stage_fact.v2")
+            ) {
+                let fact: evo_engine::optimization::StageFact =
+                    serde_json::from_value(val).unwrap();
+                if fact.stage == evo_engine::optimization::OptimizationJournalStage::Development {
+                    if fact.kind
+                        == evo_engine::optimization::StageFactKind::DevelopmentRequestPrepared
+                    {
+                        req_id = Some(fact.artifact_id.clone());
+                    } else if fact.kind
+                        == evo_engine::optimization::StageFactKind::DevelopmentObserved
+                    {
+                        obs = Some(fact);
+                    }
+                }
+            }
+        }
+        (req_id.expect("request fact"), obs.expect("observed fact"))
+    };
+
+    // Baseline: unmodified observation passes the config-projection observation gate.
+    {
+        let mut s = world.store.session().await.unwrap();
+        evo_engine::optimization::verify_skill_content_development_evidence_in_session(
+            &world.admin,
+            &mut s,
+            &req_fact_id,
+            &orig_obs_fact.artifact_id,
+        )
+        .await
+        .expect("original config projection observation must pass");
+        s.commit().await.unwrap();
+    }
+
+    let store_tampered = |fact: &evo_engine::optimization::StageFact| {
+        let store = world.store.clone();
+        let admin = world.admin.clone();
+        let fact = fact.clone();
+        async move {
+            let mut s = store.session().await.unwrap();
+            s.put(&admin, "artifact", &fact.artifact_id, admin.actor(), &fact)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+    };
+
+    // 1. Missing observed run (drop "run-success") -> Conflict!
+    {
+        let mut missing = orig_obs_fact.clone();
+        missing
+            .dependencies
+            .retain(|d| !(d.kind == "run" && d.id == "run-success"));
+        let missing = missing.seal().unwrap();
+        store_tampered(&missing).await;
+        let mut s = world.store.session().await.unwrap();
+        let err = evo_engine::optimization::verify_skill_content_development_evidence_in_session(
+            &world.admin,
+            &mut s,
+            &req_fact_id,
+            &missing.artifact_id,
+        )
+        .await
+        .expect_err("missing observed run must fail config projection observation gate");
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        s.commit().await.unwrap();
+    }
+
+    // 2. Empty observed runs (drop all "run" deps) -> Conflict!
+    {
+        let mut empty = orig_obs_fact.clone();
+        empty.dependencies.retain(|d| d.kind != "run");
+        let empty = empty.seal().unwrap();
+        store_tampered(&empty).await;
+        let mut s = world.store.session().await.unwrap();
+        let err = evo_engine::optimization::verify_skill_content_development_evidence_in_session(
+            &world.admin,
+            &mut s,
+            &req_fact_id,
+            &empty.artifact_id,
+        )
+        .await
+        .expect_err("empty observed runs must fail config projection observation gate");
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        s.commit().await.unwrap();
+    }
+
+    // 3. Extra observed run (add "run-extra-obs") -> Conflict!
+    {
+        let host = Context::new("n", "host", Role::Host).unwrap();
+        seed_trace(
+            &world.store,
+            &host,
+            "run-extra-obs",
+            TraceOutcome::Success,
+            None,
+        )
+        .await;
+        let mut extra = orig_obs_fact.clone();
+        extra
+            .dependencies
+            .push(evo_engine::optimization::StageDependency {
+                kind: "run".into(),
+                id: "run-extra-obs".into(),
+            });
+        let extra = extra.seal().unwrap();
+        store_tampered(&extra).await;
+        let mut s = world.store.session().await.unwrap();
+        let err = evo_engine::optimization::verify_skill_content_development_evidence_in_session(
+            &world.admin,
+            &mut s,
+            &req_fact_id,
+            &extra.artifact_id,
+        )
+        .await
+        .expect_err("extra observed run must fail config projection observation gate");
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        s.commit().await.unwrap();
+    }
+
+    // 4. Stored `in_use_source_ids` run: restore `orig_obs_fact` first (since
+    //    StageFact::seal derives artifact_id from stage/request identity, so
+    //    subcases 1-3 overwrote the same slot), then verify revoked `in_use`
+    //    fails with `source_revoked`!
+    {
+        store_tampered(&orig_obs_fact).await;
+        let host = Context::new("n", "host", Role::Host).unwrap();
+        seed_trace(
+            &world.store,
+            &host,
+            "run-in-use-cfg",
+            TraceOutcome::Success,
+            None,
+        )
+        .await;
+        let step_sid =
+            evo_engine::development::storage_id(evo_engine::development::CONTROL_KIND, &step_id)
+                .unwrap();
+        let mut s = world.store.session().await.unwrap();
+        let mut env_val: Value = s.need(&world.admin, "artifact", &step_sid).await.unwrap();
+        env_val["payload"]["in_use_source_ids"] = json!(["run-in-use-cfg"]);
+        env_val["payload"]["source_ids"] = json!(["run-failure", "run-in-use-cfg", "run-success"]);
+        s.put(
+            &world.admin,
+            "artifact",
+            &step_sid,
+            world.admin.actor(),
+            &env_val,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+
+        // Revoking run-in-use-cfg must fail at the config-projection observation gate with source_revoked!
+        revoke_run(
+            &world.store,
+            &world.admin,
+            "run-in-use-cfg",
+            "revoke-in-use-cfg-gate",
+        )
+        .await;
+        let mut s = world.store.session().await.unwrap();
+        let err = evo_engine::optimization::verify_skill_content_development_evidence_in_session(
+            &world.admin,
+            &mut s,
+            &req_fact_id,
+            &orig_obs_fact.artifact_id,
+        )
+        .await
+        .expect_err("revoked in_use source must fail config projection observation gate");
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "source_revoked"),
+            "expected source_revoked, got {err:?}"
+        );
+        s.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn admission_refuses_control_billing_scope_mismatch_with_zero_writes() {
+    let table = RoutingTable::named("n", "bsm", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+    let world = paid_world(&table.price_version(), ROUTED_CAP, &["run-success"]).await;
+    let env_digest = world.compiler.environment_digest.clone();
+    {
+        let mut s = world.store.session().await.unwrap();
+        for (id, registration) in &table.registrations {
+            s.insert_service_registration(
+                &world.admin,
+                id,
+                &registration.registration_json,
+                &registration.registration_digest,
+                id,
+                &hash(id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+        }
+        s.commit().await.unwrap();
+    }
+
+    // Authorize a SECOND valid root budget under "other-scope" and register a base control for it.
+    world
+        .store
+        .authorize_root_budget(
+            &world.admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "other-root".into(),
+                billing_scope: "other-scope".into(),
+                allowed_namespaces: vec!["n".into()],
+                currency: "USD".into(),
+                pricing_version: table.price_version(),
+                payment_subject: "fixture-other".into(),
+                authorization_receipt_digest: hash(b"other-auth"),
+                per_call_cap_micros: ROUTED_CAP,
+                total_limit_micros: 50 * ROUTED_CAP,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    register_base_config_control(
+        &world.store,
+        &world.admin,
+        "other-scope-ctl",
+        "other-scope",
+        "other-root",
+        &env_digest,
+        vec![],
+    )
+    .await;
+
+    // 1. Fixed runtime bound to "management-scope" refuses "other-scope-ctl" AT ADMISSION
+    //    with 409 step_inputs_mismatch {"field":"control_billing_scope"} and zero writes!
+    let runtime = evo_engine::optimization::ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        routed_world::paid_runner(&world.store),
+        world.journal.clone(),
+        evo_engine::optimization::RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let fixed_disp = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+
+    let mut req_other = world.request.clone();
+    req_other["request_key"] = json!("ref-fixed-billing-scope");
+    req_other["development_control_id"] = json!("other-scope-ctl");
+    let before = store_snapshot(&world.store, &world.admin).await;
+    let counts_before = sqlite_admission_counts(&world.path).await;
+    let details = assert_refusal(
+        "optimization.step",
+        fixed_disp
+            .execute(&world.admin, "optimization.step", req_other)
+            .await,
+        409,
+        "step_inputs_mismatch",
+    )
+    .unwrap();
+    assert_eq!(details["field"], "control_billing_scope");
+    assert_eq!(before, store_snapshot(&world.store, &world.admin).await);
+    assert_eq!(sqlite_admission_counts(&world.path).await, counts_before);
+    assert_eq!(table.services["reflection"].count(), 0);
+
+    // 2. PerJob factory bound to "management-scope" refuses "other-scope-ctl" AT ADMISSION
+    //    with 409 step_inputs_mismatch {"field":"control_billing_scope"} and zero writes!
+    let factory = evo_engine::optimization::RoutedRuntimeFactory::new(
+        routed_world::paid_runner(&world.store),
+        world.journal.clone(),
+        evo_engine::optimization::RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+        evo_engine::stage_router::StageBrokerAccount {
+            billing_scope: "management-scope".into(),
+            actor: "optimizer".into(),
+            lease_seconds: 180,
+        },
+    )
+    .unwrap();
+    let perjob_disp = ManagementDispatcher::with_optimization_runtime_factory(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        factory,
+    )
+    .unwrap();
+    let mut req_perjob = world.request.clone();
+    req_perjob["request_key"] = json!("ref-perjob-billing-scope");
+    req_perjob["development_control_id"] = json!("other-scope-ctl");
+    let details = assert_refusal(
+        "optimization.step",
+        perjob_disp
+            .execute(&world.admin, "optimization.step", req_perjob)
+            .await,
+        409,
+        "step_inputs_mismatch",
+    )
+    .unwrap();
+    assert_eq!(details["field"], "control_billing_scope");
+    assert_eq!(before, store_snapshot(&world.store, &world.admin).await);
+
+    // 3. Base control whose billing_scope has NO matching authorized root budget ->
+    //    refused AT ADMISSION on serve/plain dispatcher with 409 step_inputs_mismatch
+    //    {"field":"control_billing_scope"} and zero writes!
+    let orphan_ctl = ConfigProjectionControlV1::registered(
+        "orphan-scope-ctl",
+        "n",
+        "no-such-billing-scope",
+        "no-such-root",
+        "dev-executor",
+        "dev-grader",
+        "optimizer",
+        "orphan-manifest",
+        vec![
+            ConfigProjectionTaskV1::registered(
+                "family-a",
+                json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+            )
+            .unwrap(),
+        ],
+        env_digest,
+        hash(b"rules"),
+        hash(b"tools"),
+        vec![],
+        1,
+    )
+    .unwrap();
+    let orphan_sid =
+        evo_engine::development::storage_id(evo_engine::development::CONTROL_KIND, &orphan_ctl.id)
+            .unwrap();
+    {
+        let mut s = world.store.session().await.unwrap();
+        s.put(
+            &world.admin,
+            "artifact",
+            &orphan_sid,
+            world.admin.actor(),
+            &json!({
+                "schema_version": "rsia.typed_artifact_envelope.v1",
+                "id": orphan_sid,
+                "record_kind": evo_engine::development::CONTROL_KIND,
+                "payload": orphan_ctl,
+            }),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    let serve_disp = ManagementDispatcher::with_serve_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        false,
+    )
+    .unwrap();
+    let before_orphan = store_snapshot(&world.store, &world.admin).await;
+    let counts_before_orphan = sqlite_admission_counts(&world.path).await;
+    let mut req_orphan = world.request.clone();
+    req_orphan["request_key"] = json!("ref-orphan-billing-scope");
+    req_orphan["development_control_id"] = json!("orphan-scope-ctl");
+    let details = assert_refusal(
+        "optimization.step",
+        serve_disp
+            .execute(&world.admin, "optimization.step", req_orphan)
+            .await,
+        409,
+        "step_inputs_mismatch",
+    )
+    .unwrap();
+    assert_eq!(details["field"], "control_billing_scope");
+    assert_eq!(
+        before_orphan,
+        store_snapshot(&world.store, &world.admin).await
+    );
+    assert_eq!(
+        sqlite_admission_counts(&world.path).await,
+        counts_before_orphan
+    );
+}
+
+#[tokio::test]
+async fn pre_upgrade_v1_job_with_committed_reserved_undispatched_call_reconciles_without_dispatch()
+{
+    use evo_core::optimization::{
+        ModelInputPart, ModelInputRole, ModelRequest, ModelRequestContext, ModelStage,
+    };
+    use evo_core::skill_edit::EvidenceRef;
+    use evo_engine::model::{
+        CURRENT_BOUND_MODEL_SCHEMA, CurrentBoundModelRequest, CurrentCompilerInputUse,
+    };
+    use evo_engine::optimization::{
+        OPTIMIZATION_STAGE_FACT_SCHEMA, OptimizationJournalStage, StageFact, StageFactKind,
+    };
+    use evo_storage::budget::{
+        BudgetArtifact, BudgetCallReservation, BudgetCallState, BudgetStage,
+    };
+
+    let table = RoutingTable::named("n", "v1res", "scoring", &ROUTED_SLOTS, 200, 1_500_000);
+    let world = paid_world(&table.price_version(), ROUTED_CAP, &["run-success"]).await;
+    {
+        let mut s = world.store.session().await.unwrap();
+        for (id, registration) in &table.registrations {
+            s.insert_service_registration(
+                &world.admin,
+                id,
+                &registration.registration_json,
+                &registration.registration_digest,
+                id,
+                &hash(id.as_bytes()),
+                1,
+            )
+            .await
+            .unwrap();
+        }
+        s.commit().await.unwrap();
+    }
+
+    #[derive(serde::Serialize)]
+    struct TaggedV1<'a> {
+        operation: &'static str,
+        #[serde(flatten)]
+        inner: &'a OptimizationStepManagementRequest,
+    }
+    let mut v1_req_val = world.v1_request.clone();
+    v1_req_val["request_key"] = json!("pre-upgrade-v1-reserved-undispatched");
+    let req: OptimizationStepManagementRequest =
+        serde_json::from_value(v1_req_val.clone()).unwrap();
+    let tagged = TaggedV1 {
+        operation: "optimization_step",
+        inner: &req,
+    };
+    let payload = serde_json::to_value(&tagged).unwrap();
+    let payload_digest = fingerprint(&tagged).unwrap();
+    let id_digest = hash(
+        format!(
+            "{}\0{}\0{}\0{}",
+            world.admin.namespace(),
+            world.admin.actor(),
+            "optimization.step",
+            req.request_key
+        )
+        .as_bytes(),
+    );
+    let job_id = format!("management-job-{}", &id_digest[..24]);
+    let private_id = format!("management-input-{}", &id_digest[..24]);
+    let private = json!({
+        "id": private_id,
+        "schema_version": "rsia.management_private_input.v1",
+        "operation": "optimization.step",
+        "payload_digest": payload_digest,
+        "payload": payload,
+    });
+    let private_body = serde_json::to_string(&private).unwrap();
+    let private_input_digest = hash(private_body.as_bytes());
+
+    let producer = fingerprint(&(world.admin.namespace(), world.admin.actor(), &job_id)).unwrap();
+    let episode_id = format!("management-episode-{producer}");
+    let call_id = "v1-reserved-call-001";
+    let call_lease_token = "v1-call-lease-token";
+    let now_ts = evo_core::now().unwrap();
+
+    // Build a real StepPrepared + CurrentBoundModelRequest + DispatchPrepared StageFact
+    // so restart ledger accounting recognizes this Reserved call as owned by the v1 job.
+    let (compiler_binding, bound) = {
+        let mut s = world.store.session().await.unwrap();
+        let current = evo_engine::formal_authority::resolve_current_compiler_inputs(
+            &mut s,
+            &world.admin,
+            &world.compiler,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        let model_req = ModelRequest::build(
+            ModelRequestContext {
+                request_id: call_id.into(),
+                namespace: "n".into(),
+                purpose: Purpose::Development,
+                stage: ModelStage::ReflectSuccess,
+                episode_id: episode_id.clone(),
+                step: 0,
+                attempt: 0,
+                parent_skill_digest: skill_snapshot_digest(&world.compiler.search_parent).unwrap(),
+                bundle_digest: world.compiler.profile.parent_digest.clone(),
+                source_closure: vec![EvidenceRef {
+                    id: "run-success".into(),
+                    digest: hash(b"run-success"),
+                }],
+                model_digest: hash(b"model"),
+                tools_digest: hash(b"tools"),
+                rules_digest: hash(b"rules"),
+                sampling_digest: hash(b"sampling"),
+                revoke_watermark: world.compiler.revoke_watermark,
+                max_suggestions: 4,
+            },
+            vec![ModelInputPart {
+                role: ModelInputRole::User,
+                label: "prompt".into(),
+                content: "pre-upgrade reflection prompt".into(),
+            }],
+        )
+        .unwrap();
+        let binding = current.binding().clone();
+        let compiler_use = CurrentCompilerInputUse::new(world.compiler.clone(), binding.clone());
+        (
+            binding,
+            CurrentBoundModelRequest::new(model_req, compiler_use).unwrap(),
+        )
+    };
+    let step_request_id = format!("management-opt-{producer}");
+    let step_input_body = json!({"v1_step_input": true});
+    let step_payload = json!({
+        "v1_step_input": true,
+        "compiler_request": world.compiler,
+        "compiler_binding": compiler_binding,
+    });
+    let step_prepared_fact = StageFact {
+        schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+        artifact_id: String::new(),
+        namespace: "n".into(),
+        episode_id: episode_id.clone(),
+        step: 0,
+        attempt: 0,
+        stage: OptimizationJournalStage::Merge,
+        kind: StageFactKind::StepPrepared,
+        request_id: step_request_id.clone(),
+        input_digest: fingerprint(&(fingerprint(&step_input_body).unwrap(), &compiler_binding))
+            .unwrap(),
+        output_digest: None,
+        payload: step_payload,
+        dependencies: vec![],
+    }
+    .seal()
+    .unwrap();
+    let step_prepared_record_digest = hash(
+        serde_json::to_string(&step_prepared_fact)
+            .unwrap()
+            .as_bytes(),
+    );
+    let call_input_digest = bound.request.cache_key_digest.clone();
+    let request_artifact =
+        BudgetArtifact::from_serializable(CURRENT_BOUND_MODEL_SCHEMA, &bound).unwrap();
+    let prepared_fact = StageFact {
+        schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+        artifact_id: String::new(),
+        namespace: "n".into(),
+        episode_id: episode_id.clone(),
+        step: 0,
+        attempt: 0,
+        stage: OptimizationJournalStage::ReflectSuccess,
+        kind: StageFactKind::DispatchPrepared,
+        request_id: call_id.into(),
+        input_digest: fingerprint(&bound).unwrap(),
+        output_digest: None,
+        payload: serde_json::to_value(&bound).unwrap(),
+        dependencies: vec![],
+    }
+    .seal()
+    .unwrap();
+    let prepared_record_digest = hash(serde_json::to_string(&prepared_fact).unwrap().as_bytes());
+
+    // Commit a real undispatched `Reserved` budget call with original v1 `source_ids = ["run-success"]`.
+    let reservation = BudgetCallReservation {
+        billing_scope: "management-scope".into(),
+        call_id: call_id.into(),
+        dispatch_group_id: episode_id.clone(),
+        stage: BudgetStage::Reflection,
+        actual_input_digest: call_input_digest.clone(),
+        request_artifact: Some(request_artifact.clone()),
+        max_cost_micros: 5_000,
+        lease_token: call_lease_token.into(),
+        lease_until: now_ts + 300,
+        now: now_ts,
+    };
+    let budget_ref_digest_id =
+        fingerprint(&("rsia.budget_call_ref.v1", "n", "management-scope", call_id)).unwrap();
+    let budget_ref_id = format!("budget-ref-{}", &budget_ref_digest_id[..32]);
+    let (reserved_call, budget_ref_body_digest) = {
+        let mut s = world.store.session().await.unwrap();
+        let outcome = s
+            .reserve_budget_call_with_sources_typed(
+                &world.journal,
+                &reservation,
+                &["run-success".to_owned()],
+            )
+            .await
+            .unwrap()
+            .expect("v1 reservation must succeed");
+        let ref_row = s
+            .object_row(&world.admin, "artifact", &budget_ref_id)
+            .await
+            .unwrap()
+            .expect("budget-ref must be stored");
+        let body_digest = hash(ref_row.body.as_bytes());
+        s.put(
+            &world.journal,
+            "artifact",
+            &step_prepared_fact.artifact_id,
+            world.journal.actor(),
+            &step_prepared_fact,
+        )
+        .await
+        .unwrap();
+        s.put(
+            &world.journal,
+            "artifact",
+            &prepared_fact.artifact_id,
+            world.journal.actor(),
+            &prepared_fact,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        (outcome, body_digest)
+    };
+    assert_eq!(reserved_call.state, BudgetCallState::Reserved);
+
+    // Seed the already-started pre-upgrade v1 job referencing that Reserved call.
+    let job_record = ManagementJobV2 {
+        id: job_id.clone(),
+        schema_version: "rsia.management_job.v2".into(),
+        operation: "optimization.step".into(),
+        request_key: req.request_key.clone(),
+        payload_digest,
+        owner_actor: world.admin.actor().into(),
+        owner_role: world.admin.role(),
+        state: ManagementJobState::Running,
+        step: "claimed".into(),
+        private_input_ref: private_id.clone(),
+        result: None,
+        error_code: None,
+        cancel_requested: false,
+        lease_token: Some("old-worker-lease".into()),
+        lease_until: now_ts + 60,
+        generation: 1,
+        diagnostics: vec![],
+        created_at: now_ts - 10,
+        finished_at: None,
+        cancel_arrival: None,
+        pending_terminal_state: None,
+        optimization: Some(evo_storage::ManagementOptimizationProgressV2 {
+            private_input_digest,
+            journal_actor: world.journal.actor().into(),
+            stages: vec![
+                evo_storage::ManagementOptimizationStageRef {
+                    artifact_id: step_prepared_fact.artifact_id.clone(),
+                    kind: "step_prepared".into(),
+                    request_id: step_request_id,
+                    record_digest: step_prepared_record_digest,
+                    dispatch_not_performed: false,
+                    input_digest: step_prepared_fact.input_digest.clone(),
+                    generation: 1,
+                },
+                evo_storage::ManagementOptimizationStageRef {
+                    artifact_id: prepared_fact.artifact_id.clone(),
+                    kind: "dispatch_prepared".into(),
+                    request_id: call_id.into(),
+                    record_digest: prepared_record_digest,
+                    dispatch_not_performed: false,
+                    input_digest: prepared_fact.input_digest.clone(),
+                    generation: 1,
+                },
+            ],
+            calls: vec![evo_storage::ManagementOptimizationCallRef {
+                producer_actor: world.journal.actor().into(),
+                budget_ref_digest: budget_ref_body_digest,
+                producer: evo_storage::ManagementOptimizationCallProducer::Model,
+                prepared_stage_id: prepared_fact.artifact_id.clone(),
+                generation: 1,
+                billing_scope: "management-scope".into(),
+                root_budget_id: "management-root".into(),
+                call_id: call_id.into(),
+                actual_input_digest: call_input_digest,
+                request_schema: request_artifact.schema_version,
+                request_digest: request_artifact.digest,
+                lease_token: call_lease_token.into(),
+                lease_epoch: reserved_call.lease_epoch,
+            }],
+        }),
+        backup: None,
+        routing_policy_digest: None,
+        routing_model_digest: None,
+        development_control_id: Some(req.development_control_id.clone()),
+    };
+    {
+        let mut s = world.store.session().await.unwrap();
+        s.put(
+            &world.admin,
+            "artifact",
+            &private_id,
+            world.admin.actor(),
+            &private,
+        )
+        .await
+        .unwrap();
+        s.put_edge(
+            &world.admin,
+            "artifact",
+            &private_id,
+            "artifact",
+            &req.source_selection_ref,
+        )
+        .await
+        .unwrap();
+        s.put(
+            &world.admin,
+            "job",
+            &job_id,
+            world.admin.actor(),
+            &job_record,
+        )
+        .await
+        .unwrap();
+        s.put_edge(&world.admin, "job", &job_id, "artifact", &private_id)
+            .await
+            .unwrap();
+        s.put_edge(
+            &world.admin,
+            "job",
+            &job_id,
+            "artifact",
+            &step_prepared_fact.artifact_id,
+        )
+        .await
+        .unwrap();
+        s.put_edge(
+            &world.admin,
+            "job",
+            &job_id,
+            "artifact",
+            &prepared_fact.artifact_id,
+        )
+        .await
+        .unwrap();
+        s.cache(
+            &world.admin,
+            "optimization.step",
+            &req.request_key,
+            &tagged,
+            &job_id,
+            &job_record,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    // Startup recovery on upgraded v2 dispatcher reconciles the started v1 job
+    // WITHOUT sending any upstream request, WITHOUT creating any new budget row,
+    // releases the Reserved undispatched call cleanly, and preserves original v1 source_ids!
+    let dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        false,
+    )
+    .unwrap();
+    dispatcher.recover_pending().await.unwrap();
+    let done = wait_terminal(&dispatcher, &world.admin, &job_id).await;
+    assert_eq!(done.state, ManagementJobState::Failed, "{done:?}");
+    assert_eq!(
+        done.error_code.as_deref(),
+        Some("management_worker_exited"),
+        "upgraded started v1 job must close via restart reconciliation, not conflict/re-dispatch: {done:?}"
+    );
+    assert_eq!(table.services["reflection"].count(), 0);
+    assert_eq!(table.services["ranking"].count(), 0);
+    assert_eq!(sqlite_admission_counts(&world.path).await.3, 1);
+
+    let call_after = world
+        .store
+        .budget_call(&world.admin, "management-scope", call_id)
+        .await
+        .unwrap()
+        .expect("pre-existing v1 call row must remain persisted");
+    assert_eq!(
+        call_after.state,
+        BudgetCallState::Cancelled,
+        "committed Reserved undispatched call must be cleanly released on upgrade recovery"
+    );
+    let root_after = world
+        .store
+        .root_budget(&world.admin, "management-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root_after.reserved_micros, 0);
+    assert_eq!(root_after.spent_micros, 0);
+
+    // Original v1 budget-ref source_ids must remain completely untouched.
+    {
+        let mut s = world.store.session().await.unwrap();
+        let budget_ref: Value = s
+            .need(&world.admin, "artifact", &budget_ref_id)
+            .await
+            .unwrap();
+        assert_eq!(budget_ref["source_ids"], json!(["run-success"]));
+        s.commit().await.unwrap();
+    }
+
+    // Same-key replay of the v1 request still returns the terminal job with zero writes.
+    let before_replay = store_snapshot(&world.store, &world.admin).await;
+    let ManagementOutcome::Job(replayed) = dispatcher
+        .execute(&world.admin, "optimization.step", v1_req_val)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Job replay");
+    };
+    assert_eq!(replayed.id, job_id);
+    assert_eq!(replayed.state, ManagementJobState::Failed);
+    assert_eq!(
+        before_replay,
+        store_snapshot(&world.store, &world.admin).await
+    );
+}
