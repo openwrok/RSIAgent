@@ -157,6 +157,30 @@ class RevocationResidueDoc(unittest.TestCase):
         self.assertIn("older backup files", text)
         self.assertIn("physical storage-device", text)
         self.assertIn("free pages left behind by routine online revocation cleanup", text)
+        # Operational requirements: every restore (including zero new revocations),
+        # in-DB marker, epoch rotation, --rsia-bin / RSIA_BIN / --defer-scrub /
+        # --scrub-timeout, manual command, and leftover .dest.restore-* staging dirs.
+        self.assertIn("including restores with zero new revocations", text)
+        self.assertIn("`PRAGMA user_version = 1`", text)
+        self.assertIn("`bank_epoch_id`", text)
+        self.assertIn("`--rsia-bin /path/to/rsia`", text)
+        self.assertIn("`RSIA_BIN=/path/to/rsia`", text)
+        self.assertIn("`--defer-scrub`", text)
+        self.assertIn("`--scrub-timeout <seconds>`", text)
+        self.assertIn("rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>", text)
+        self.assertIn("`.dest.restore-*`", text)
+
+        known_limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
+        self.assertIn("including restores with zero new revocations", known_limits)
+        self.assertIn("`PRAGMA user_version = 1`", known_limits)
+        self.assertIn("`--rsia-bin <path/to/rsia>`", known_limits)
+        self.assertIn("`RSIA_BIN=<path/to/rsia>`", known_limits)
+        self.assertIn("`--defer-scrub`", known_limits)
+        self.assertIn("`bank_epoch_id`", known_limits)
+        self.assertIn(
+            "rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>",
+            known_limits,
+        )
 
     def test_a_lost_or_foreign_name_is_seen(self):
         for old, new in [

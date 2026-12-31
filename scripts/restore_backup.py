@@ -26,6 +26,11 @@ KNOWN_MIGRATIONS = [1, 2, 4, 5, 6, 7, 8, 9, 10]
 # root budget ledger: protected_facts compares the root_budget% tables 0005 creates.
 ROOT_BUDGET_MIGRATION = 5
 MIGRATIONS_RECORD_SCHEMA = "rsia.restore_migrations.v1"
+# Built-in SQLite database header field (`PRAGMA user_version`, bytes 60..64)
+# set inside the staging database before publication and cleared atomically in
+# the final post-scrub verification transaction of `rsia restore-scrub`.
+RESTORE_SCRUB_PENDING_USER_VERSION = 1
+DEFAULT_SCRUB_TIMEOUT_SECS = 1800.0
 
 class IsolationError(Exception):
     pass
@@ -840,7 +845,8 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
         "scope":"Operator designates this SQLite path as the current trusted control plane. Verification covers backup namespaces, all anchored revocations and non-rewound consumed facts at this observed snapshot. The source may carry later migrations than this program knows; what they added or changed is not compared. It cannot authenticate a stale copy falsely designated as current; administrator switching remains separate."}
 
 def replay_delta(database,events):
-    with sqlite3.connect(database) as con:
+    con = sqlite3.connect(database, isolation_level=None)
+    try:
         con.execute("BEGIN IMMEDIATE")
         for e in events:
             body={"id":e["source_id"],"schema_version":"rsia.revoke_tombstone.v1","source_kind":e["source_kind"],"reason":e["reason"],"watermark_seq":e["seq"],"watermark_digest":e["digest"],"created_at":e["created_at"]}
@@ -852,6 +858,25 @@ def replay_delta(database,events):
             for kind in ("__budget_scan","__world_scan",e["source_kind"]):
                 con.execute("INSERT INTO revoke_cleanup_frontier(namespace,job_id,node_kind,node_id) VALUES(?,?,?,?)",(e["namespace"],job_id,kind,e["source_id"]))
             con.execute("INSERT INTO revoke_cleanup_events(namespace,job_id,node_kind,node_id,event_kind,event_at,details) VALUES(?,?,?,?,?,?,?)",(e["namespace"],job_id,e["source_kind"],e["source_id"],"logical_block_restored",e["created_at"],json.dumps({"watermark_seq":e["seq"],"watermark_digest":e["digest"]})))
+        # Mark every restored database as pending offline scrub in its SQLite
+        # header before publication, even when zero new revocations were replayed.
+        con.execute(f"PRAGMA user_version = {RESTORE_SCRUB_PENDING_USER_VERSION}")
+        con.execute("COMMIT")
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+        if version != RESTORE_SCRUB_PENDING_USER_VERSION:
+            raise IsolationError("failed to persist in-database pending-scrub marker")
+    except BaseException:
+        if con.in_transaction:
+            try: con.execute("ROLLBACK")
+            except sqlite3.Error: pass
+        raise
+    finally:
+        con.close()
+    fd = os.open(database, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 def apply_missing_migrations(database,versions):
     """Upgrade the private restore copy from a strict prefix to the current migration set.
@@ -911,6 +936,17 @@ def publish_exclusive(source,dest):
     if result:
         raise OSError(ctypes.get_errno(),"exclusive directory publication failed")
 
+def resolve_scrub_timeout(value):
+    if value is None:
+        return DEFAULT_SCRUB_TIMEOUT_SECS
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as error:
+        raise IsolationError("invalid --scrub-timeout: must be a positive number of seconds") from error
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise IsolationError("invalid --scrub-timeout: must be a positive number of seconds")
+    return parsed
+
 def resolve_rsia_bin(explicit):
     if explicit is not None:
         if not explicit.strip():
@@ -927,26 +963,55 @@ def resolve_rsia_bin(explicit):
         raise IsolationError("rsia binary is not executable")
     return path
 
-def run_restore_scrub(rsia_bin, temp_dir, anchor):
+def warn_leftover_staging(dest):
+    prefix = f".{dest.name}.restore-"
+    try:
+        leftovers = sorted(
+            entry.name for entry in dest.parent.iterdir() if entry.name.startswith(prefix)
+        )
+    except OSError:
+        return
+    if leftovers:
+        joined = ", ".join(leftovers)
+        print(
+            f"WARNING leftover interrupted restore staging directories found next to {dest} "
+            f"(may contain unscrubbed revoked text): {joined}; remove them once confirmed unused",
+            file=sys.stderr,
+        )
+
+def run_restore_scrub(rsia_bin, temp_dir, anchor, timeout_secs=DEFAULT_SCRUB_TIMEOUT_SECS):
     if anchor is None:
         raise IsolationError("trusted revocations db is required for restore-scrub")
-    result = subprocess.run(
-        [
-            str(rsia_bin),
-            "restore-scrub",
-            "--data-dir",
-            str(temp_dir),
-            "--trusted-revocations-db",
-            str(Path(anchor).resolve()),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    try:
+        result = subprocess.run(
+            [
+                str(rsia_bin),
+                "restore-scrub",
+                "--data-dir",
+                str(temp_dir),
+                "--trusted-revocations-db",
+                str(Path(anchor).resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_secs,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise IsolationError(
+            f"restore-scrub timed out after {timeout_secs:g}s; "
+            f"re-run with a larger --scrub-timeout or pass --defer-scrub and run rsia restore-scrub directly"
+        ) from error
     if result.returncode != 0:
         lines = (result.stderr or result.stdout).strip().splitlines()
         detail = lines[-1][:200] if lines else f"exit={result.returncode}"
         raise IsolationError(f"restore-scrub failed: {detail}")
+    check = readonly(temp_dir / "rsia.sqlite3")
+    try:
+        marker = check.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        check.close()
+    if marker != 0:
+        raise IsolationError("restore-scrub did not clear in-database pending-scrub marker")
     scrub_receipt = temp_dir / "restore.scrub.json"
     if not scrub_receipt.exists() or stat.S_ISLNK(scrub_receipt.lstat().st_mode) or not stat.S_ISREG(scrub_receipt.lstat().st_mode):
         raise IsolationError("restore-scrub did not write restore.scrub.json")
@@ -976,16 +1041,37 @@ def main():
         parser.add_argument("--"+name,required=True)
     parser.add_argument("--trusted-revocations-db")
     parser.add_argument("--rsia-bin")
+    parser.add_argument(
+        "--defer-scrub",
+        action="store_true",
+        help="Publish the restored directory with the in-database pending-scrub marker still set; the service cannot start until rsia restore-scrub completes.",
+    )
+    parser.add_argument(
+        "--scrub-timeout",
+        default=None,
+        help=f"Timeout in seconds for offline rsia restore-scrub (default: {int(DEFAULT_SCRUB_TIMEOUT_SECS)}).",
+    )
     args=parser.parse_args();backup=Path(args.backup);dest=Path(args.dest)
     if os.path.lexists(dest):
         print("dest exists; refusing overwrite",file=sys.stderr);return 2
     temp=dest.parent/f".{dest.name}.restore-{uuid.uuid4().hex}"
     try:
-        rsia_bin = resolve_rsia_bin(args.rsia_bin)
+        scrub_timeout = resolve_scrub_timeout(args.scrub_timeout)
+        if args.defer_scrub:
+            if args.rsia_bin is not None:
+                raise IsolationError("--defer-scrub cannot be combined with --rsia-bin")
+            rsia_bin = None
+        else:
+            rsia_bin = resolve_rsia_bin(args.rsia_bin)
+            if rsia_bin is None:
+                raise IsolationError(
+                    "restore-scrub requires --rsia-bin or RSIA_BIN (or pass --defer-scrub for a two-step restore)"
+                )
         restore_ancestors(dest.parent)
         parent_info=dest.parent.lstat()
         if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid not in (0,os.geteuid()) or parent_info.st_mode & 0o022:
             raise IsolationError("data_directory_insecure")
+        warn_leftover_staging(dest)
         restore_ancestors(backup)
         if args.trusted_revocations_db is not None:
             anchor=Path(args.trusted_revocations_db)
@@ -1035,7 +1121,7 @@ def main():
                 record.write(json.dumps({"schema":MIGRATIONS_RECORD_SCHEMA,"source_versions":source_versions,"applied":applied,"current_versions":KNOWN_MIGRATIONS})+"\n")
                 record.flush();os.fsync(record.fileno())
         if rsia_bin is not None:
-            run_restore_scrub(rsia_bin, temp, args.trusted_revocations_db)
+            run_restore_scrub(rsia_bin, temp, args.trusted_revocations_db, scrub_timeout)
         for directory,_,_ in os.walk(temp,topdown=False):
             directory_fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
             try: os.fsync(directory_fd)
@@ -1047,7 +1133,14 @@ def main():
     for ns in new_namespaces:
         # JSON quoting keeps any name on its own line.
         print(f"NEW_NAMESPACE {json.dumps(ns)}")
-    print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}");return 0
+    print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}")
+    if args.defer_scrub:
+        anchor_arg = str(Path(args.trusted_revocations_db).resolve()) if args.trusted_revocations_db else "<trusted-revocations-db>"
+        print(
+            f"SCRUB_DEFERRED service cannot start until offline scrub completes; "
+            f"next run: rsia restore-scrub --data-dir {dest} --trusted-revocations-db {anchor_arg}"
+        )
+    return 0
 
 if __name__=="__main__":
     os.umask(0o077)

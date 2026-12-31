@@ -397,14 +397,31 @@ fn restore_without_scrub(fixture: &RestorableBackup, dest: &Path) {
         .args(["--dest", dest.to_str().unwrap()])
         .args(["--revoke-delta", fixture.delta.to_str().unwrap()])
         .args(["--trusted-revocations-db", fixture.live.to_str().unwrap()])
+        .arg("--defer-scrub")
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&restore_out.stdout);
+    let stderr = String::from_utf8_lossy(&restore_out.stderr);
     assert!(
         restore_out.status.success(),
-        "restore_backup.py failed: {} {}",
-        String::from_utf8_lossy(&restore_out.stdout),
-        String::from_utf8_lossy(&restore_out.stderr)
+        "restore_backup.py --defer-scrub failed: {stdout} {stderr}"
     );
+    assert!(
+        stdout.contains("SCRUB_DEFERRED") && stdout.contains("rsia restore-scrub"),
+        "expected SCRUB_DEFERRED guidance in stdout: {stdout}"
+    );
+}
+
+async fn user_version(db_path: &Path) -> i64 {
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(db_path))
+        .await
+        .unwrap();
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    version
 }
 
 #[tokio::test]
@@ -486,8 +503,8 @@ async fn unscrubbed_restored_dir_is_refused_by_serve_and_mcp_then_admitted_after
     ])
     .await;
     assert!(
-        forged_err.contains("restore_scrub_incomplete"),
-        "unexpected forged-receipt refusal: {forged_err}"
+        forged_err.contains("restore_scrub_required"),
+        "unexpected forged-receipt refusal (pending marker set): {forged_err}"
     );
     assert_eq!(
         dir_snapshot(&restored),
@@ -509,14 +526,37 @@ async fn unscrubbed_restored_dir_is_refused_by_serve_and_mcp_then_admitted_after
     ])
     .await;
     assert!(
-        forged_mcp_err.contains("restore_scrub_incomplete"),
-        "unexpected forged-receipt mcp refusal: {forged_mcp_err}"
+        forged_mcp_err.contains("restore_scrub_required"),
+        "unexpected forged-receipt mcp refusal (pending marker set): {forged_mcp_err}"
     );
     assert_eq!(
         dir_snapshot(&restored),
         before_forged,
         "forged-receipt mcp refusal must leave restored directory byte-identical with zero writes"
     );
+    // Even if someone also manually zeroes PRAGMA user_version without scrubbing,
+    // `verify_restored_scrubbed_readonly` still refuses with `restore_scrub_incomplete` and zero writes.
+    execute_sql(&data, "PRAGMA user_version = 0").await;
+    let before_zeroed = dir_snapshot(&restored);
+    let bind2b = free_addr();
+    let forged_zeroed_err = run_expect_refused(&[
+        "serve",
+        "--bind",
+        &bind2b,
+        "--namespace",
+        "other-ns",
+        "--data",
+        data.to_str().unwrap(),
+        "--trusted-revocations-db",
+        fixture.live.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        forged_zeroed_err.contains("restore_scrub_incomplete"),
+        "expected restore_scrub_incomplete when marker manually cleared: {forged_zeroed_err}"
+    );
+    assert_eq!(dir_snapshot(&restored), before_zeroed);
+    execute_sql(&data, "PRAGMA user_version = 1").await;
     fs::remove_file(&scrub_path).unwrap();
 
     // 4. `rsia restore-scrub` without `--trusted-revocations-db` on an unadmitted restore
@@ -1179,4 +1219,323 @@ async fn tampered_or_mismatched_restore_scrub_receipt_is_refused_with_zero_write
         "symlink restore.scrub.json must be refused: {sym_err}"
     );
     assert!(!restored.join(RESTORE_ADMISSION_FILE).exists());
+}
+
+#[tokio::test]
+async fn in_db_pending_scrub_marker_blocks_all_four_evasion_paths_and_all_entry_points() {
+    let fixture = create_revoked_memory_backup("evasion").await;
+
+    // 1. Delete `restore.json` on an unscrubbed restored dir and start without anchor:
+    //    `serve`, `mcp`, `upgrade-snapshot --check`, `upgrade-snapshot`, and `Store::open`
+    //    must ALL refuse with non-zero exit and zero writes (not even `.rsia.lock`).
+    let dir_no_receipt = fixture.root.join("no-restore-json");
+    restore_without_scrub(&fixture, &dir_no_receipt);
+    let db_no_receipt = dir_no_receipt.join("rsia.sqlite3");
+    assert_eq!(user_version(&db_no_receipt).await, 1);
+    fs::remove_file(dir_no_receipt.join(RESTORE_RECEIPT_FILE)).unwrap();
+    let snap_no_receipt = dir_snapshot(&dir_no_receipt);
+
+    let bind = free_addr();
+    let err_serve = run_expect_refused(&[
+        "serve",
+        "--bind",
+        &bind,
+        "--data",
+        db_no_receipt.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        err_serve.contains("restore_scrub_required"),
+        "serve after deleting restore.json: {err_serve}"
+    );
+    assert_eq!(dir_snapshot(&dir_no_receipt), snap_no_receipt);
+
+    let err_mcp = run_expect_refused(&["mcp", "--data", db_no_receipt.to_str().unwrap()]).await;
+    assert!(
+        err_mcp.contains("restore_scrub_required"),
+        "mcp after deleting restore.json: {err_mcp}"
+    );
+    assert_eq!(dir_snapshot(&dir_no_receipt), snap_no_receipt);
+
+    let up_check = Command::new(env!("CARGO_BIN_EXE_rsia"))
+        .args([
+            "upgrade-snapshot",
+            "--data-dir",
+            dir_no_receipt.to_str().unwrap(),
+            "--name",
+            "blocked-snap",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(!up_check.status.success());
+    assert!(
+        String::from_utf8_lossy(&up_check.stderr).contains("restore_scrub_required")
+            || String::from_utf8_lossy(&up_check.stdout).contains("restore_scrub_required"),
+        "upgrade-snapshot --check: out={} err={}",
+        String::from_utf8_lossy(&up_check.stdout),
+        String::from_utf8_lossy(&up_check.stderr)
+    );
+    assert_eq!(dir_snapshot(&dir_no_receipt), snap_no_receipt);
+
+    let up_run = Command::new(env!("CARGO_BIN_EXE_rsia"))
+        .args([
+            "upgrade-snapshot",
+            "--data-dir",
+            dir_no_receipt.to_str().unwrap(),
+            "--name",
+            "blocked-snap-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!up_run.status.success());
+    assert_eq!(dir_snapshot(&dir_no_receipt), snap_no_receipt);
+
+    // Direct `Store::open` (the shared opener used by formal_local_host, serve_owned, and custom hosts)
+    // and `mount_gate` both refuse with zero writes.
+    let err_store = Store::open(&db_no_receipt)
+        .await
+        .err()
+        .expect("Store::open must refuse pending-scrub DB");
+    assert!(err_store.to_string().contains("restore_scrub_required"));
+    let err_gate = evo_engine::data_directory_lock::mount_gate(&db_no_receipt, None)
+        .await
+        .expect_err("mount_gate must refuse pending-scrub DB");
+    assert!(err_gate.to_string().contains("restore_scrub_required"));
+    assert_eq!(dir_snapshot(&dir_no_receipt), snap_no_receipt);
+    assert!(!dir_no_receipt.join(".rsia.lock").exists());
+
+    // 2. Delete `restore.scrub.json` after scrub completes (before first-start admission):
+    //    `serve` and `mcp` must still refuse with zero writes.
+    let dir_del_scrub = fixture.root.join("deleted-scrub-receipt");
+    restore_without_scrub(&fixture, &dir_del_scrub);
+    let scrub_ok = Command::new(env!("CARGO_BIN_EXE_rsia"))
+        .args([
+            "restore-scrub",
+            "--data-dir",
+            dir_del_scrub.to_str().unwrap(),
+            "--trusted-revocations-db",
+            fixture.live.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(scrub_ok.status.success());
+    fs::remove_file(dir_del_scrub.join(RESTORE_SCRUB_FILE)).unwrap();
+    let snap_del_scrub = dir_snapshot(&dir_del_scrub);
+    let bind_del = free_addr();
+    let err_del_scrub = run_expect_refused(&[
+        "serve",
+        "--bind",
+        &bind_del,
+        "--data",
+        dir_del_scrub.join("rsia.sqlite3").to_str().unwrap(),
+        "--trusted-revocations-db",
+        fixture.live.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        err_del_scrub.contains("recovery_quarantine") && err_del_scrub.contains("restore-scrub"),
+        "serve after deleting restore.scrub.json: {err_del_scrub}"
+    );
+    assert_eq!(dir_snapshot(&dir_del_scrub), snap_del_scrub);
+
+    // 3. Copy ONLY the three SQLite files (`rsia.sqlite3`, `-wal`, `-shm`) from an
+    //    interrupted WAL-mode unscrubbed database into a clean private directory:
+    //    `serve`, `mcp`, and `upgrade-snapshot` all refuse with zero writes.
+    let dir_wal_src = fixture.root.join("wal-src");
+    restore_without_scrub(&fixture, &dir_wal_src);
+    let db_wal_src = dir_wal_src.join("rsia.sqlite3");
+    // Open with `Store::open_for_restore_scrub` + trigger to create real WAL/SHM sidecars
+    // while `PRAGMA user_version = 1` remains set in page 1.
+    execute_sql(
+        &db_wal_src,
+        "CREATE TRIGGER abort_wal BEFORE UPDATE OF bank_epoch_id ON memory_banks \
+         BEGIN SELECT RAISE(ABORT, 'abort with wal'); END;",
+    )
+    .await;
+    let _ = Command::new(env!("CARGO_BIN_EXE_rsia"))
+        .args([
+            "restore-scrub",
+            "--data-dir",
+            dir_wal_src.to_str().unwrap(),
+            "--trusted-revocations-db",
+            fixture.live.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    // Ensure a non-empty -wal and -shm exist alongside the main DB file while user_version=1.
+    let mut wal_conn =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db_wal_src))
+            .await
+            .unwrap();
+    sqlx::query("PRAGMA journal_mode = WAL")
+        .execute(&mut wal_conn)
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA user_version = 1")
+        .execute(&mut wal_conn)
+        .await
+        .unwrap();
+    let dir_three = fixture.root.join("only-sqlite-three");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir_three)
+        .unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut src = db_wal_src.as_os_str().to_os_string();
+        src.push(suffix);
+        let src_path = PathBuf::from(src);
+        assert!(
+            src_path.is_file(),
+            "expected SQLite member to exist: {}",
+            src_path.display()
+        );
+        let dst_path = dir_three.join(format!("rsia.sqlite3{suffix}"));
+        fs::copy(&src_path, &dst_path).unwrap();
+        fs::set_permissions(&dst_path, Permissions::from_mode(0o600)).unwrap();
+    }
+    wal_conn.close().await.unwrap();
+    let db_three = dir_three.join("rsia.sqlite3");
+    let snap_three = dir_snapshot(&dir_three);
+    let bind_three = free_addr();
+    let err_three_serve = run_expect_refused(&[
+        "serve",
+        "--bind",
+        &bind_three,
+        "--data",
+        db_three.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        err_three_serve.contains("restore_scrub_required"),
+        "serve on 3-file SQLite copy: {err_three_serve}"
+    );
+    assert_eq!(
+        dir_snapshot(&dir_three),
+        snap_three,
+        "3-file SQLite copy refusal must leave all three files byte-identical with zero writes"
+    );
+    let err_three_mcp = run_expect_refused(&["mcp", "--data", db_three.to_str().unwrap()]).await;
+    assert!(err_three_mcp.contains("restore_scrub_required"));
+    assert_eq!(dir_snapshot(&dir_three), snap_three);
+
+    // 4. Rename the SQLite file and move it to a different directory:
+    //    `serve` and `mcp` refuse with zero writes.
+    let dir_renamed = fixture.root.join("moved-dir");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir_renamed)
+        .unwrap();
+    let renamed_db = dir_renamed.join("custom-renamed.sqlite3");
+    fs::copy(&db_no_receipt, &renamed_db).unwrap();
+    fs::set_permissions(&renamed_db, Permissions::from_mode(0o600)).unwrap();
+    let snap_renamed = dir_snapshot(&dir_renamed);
+    let bind_renamed = free_addr();
+    let err_renamed = run_expect_refused(&[
+        "serve",
+        "--bind",
+        &bind_renamed,
+        "--data",
+        renamed_db.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        err_renamed.contains("restore_scrub_required"),
+        "serve on renamed/moved DB: {err_renamed}"
+    );
+    assert_eq!(dir_snapshot(&dir_renamed), snap_renamed);
+
+    // 5. Zero-revocation restore (`events = []`) STILL writes PRAGMA user_version = 1,
+    //    refuses `serve`, rotates bank_epoch_id on `restore-scrub`, and admits afterward.
+    let manifest_bytes = fs::read(fixture.backup.join("backup-manifest.json")).unwrap();
+    let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let anchor_zero = fixture.root.join("anchor-zero.sqlite3");
+    fs::copy(fixture.backup.join("rsia.sqlite3"), &anchor_zero).unwrap();
+    fs::set_permissions(&anchor_zero, Permissions::from_mode(0o600)).unwrap();
+    let delta_zero = fixture.root.join("delta-zero.json");
+    fs::write(
+        &delta_zero,
+        serde_json::to_vec(&json!({
+            "schema_version": "rsia.revoke_delta.v1",
+            "base_manifest_sha256": hash(&manifest_bytes),
+            "namespaces": manifest.watermarks.iter().map(|m| json!({
+                "namespace": m.namespace,
+                "base_seq": m.seq,
+                "base_digest": m.digest,
+                "events": [],
+                "latest_seq": m.seq,
+                "latest_digest": m.digest,
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let dir_zero = fixture.root.join("restored-zero-events");
+    let out_zero = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("RSIA_BIN")
+        .arg(RESTORE_SCRIPT)
+        .args(["--backup", fixture.backup.to_str().unwrap()])
+        .args(["--dest", dir_zero.to_str().unwrap()])
+        .args(["--revoke-delta", delta_zero.to_str().unwrap()])
+        .args(["--trusted-revocations-db", anchor_zero.to_str().unwrap()])
+        .arg("--defer-scrub")
+        .output()
+        .unwrap();
+    assert!(
+        out_zero.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out_zero.stdout),
+        String::from_utf8_lossy(&out_zero.stderr)
+    );
+    let db_zero = dir_zero.join("rsia.sqlite3");
+    assert_eq!(user_version(&db_zero).await, 1);
+    let bind_zero = free_addr();
+    let err_zero = run_expect_refused(&[
+        "serve",
+        "--bind",
+        &bind_zero,
+        "--data",
+        db_zero.to_str().unwrap(),
+        "--trusted-revocations-db",
+        anchor_zero.to_str().unwrap(),
+    ])
+    .await;
+    assert!(err_zero.contains("restore_scrub_required"), "{err_zero}");
+
+    let scrub_zero = Command::new(env!("CARGO_BIN_EXE_rsia"))
+        .args([
+            "restore-scrub",
+            "--data-dir",
+            dir_zero.to_str().unwrap(),
+            "--trusted-revocations-db",
+            anchor_zero.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(scrub_zero.status.success());
+    assert_eq!(user_version(&db_zero).await, 0);
+    let epochs_after_zero = query_texts(&db_zero, "SELECT bank_epoch_id FROM memory_banks").await;
+    assert_ne!(epochs_after_zero, [fixture.original_epoch]);
+
+    let bind_zero_ok = free_addr();
+    let child = Command::new(env!("CARGO_BIN_EXE_rsia"))
+        .args([
+            "serve",
+            "--bind",
+            &bind_zero_ok,
+            "--data",
+            db_zero.to_str().unwrap(),
+            "--trusted-revocations-db",
+            anchor_zero.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr_ok = wait_health_and_stop(child, &bind_zero_ok).await;
+    assert!(
+        stderr_ok.contains("recovery=restored_verified"),
+        "{stderr_ok}"
+    );
 }

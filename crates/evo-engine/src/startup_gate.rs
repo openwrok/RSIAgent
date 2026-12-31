@@ -375,6 +375,7 @@ impl GateDecision {
 pub struct StartupGate {
     data: PathBuf,
     trusted_anchor: Option<PathBuf>,
+    allow_pending_scrub: bool,
 }
 
 impl StartupGate {
@@ -382,6 +383,19 @@ impl StartupGate {
         Self {
             data: data.to_path_buf(),
             trusted_anchor: trusted_anchor.map(Path::to_path_buf),
+            allow_pending_scrub: false,
+        }
+    }
+
+    /// Gate constructor exclusively for offline `rsia restore-scrub`
+    /// (`plan2:AM-47`, `plan2:LC-05`). Permits opening a database whose
+    /// in-database pending-scrub marker (`PRAGMA user_version = 1`) is still
+    /// set while enforcing every anchor, receipt, and permission check.
+    pub fn new_for_restore_scrub(data: &Path, trusted_anchor: Option<&Path>) -> Self {
+        Self {
+            data: data.to_path_buf(),
+            trusted_anchor: trusted_anchor.map(Path::to_path_buf),
+            allow_pending_scrub: true,
         }
     }
 
@@ -403,6 +417,11 @@ impl StartupGate {
             if self.trusted_anchor.is_some() {
                 return Err(StartupGateError::Rejected(ANCHOR_WITHOUT_RESTORE.into()));
             }
+            if !self.allow_pending_scrub {
+                evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                    .await
+                    .map_err(|error| quarantine(error_reason(&error)))?;
+            }
             code_execution_gate(&isolation)?;
             return Ok(decision(RecoveryPosture::Normal, None));
         }
@@ -421,6 +440,11 @@ impl StartupGate {
             if self.trusted_anchor.is_some() {
                 return Err(StartupGateError::Rejected(ANCHOR_WITHOUT_RESTORE.into()));
             }
+            if !self.allow_pending_scrub {
+                evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                    .await
+                    .map_err(|error| quarantine(error_reason(&error)))?;
+            }
             code_execution_gate(&isolation)?;
             return Ok(decision(RecoveryPosture::AdmittedPreviously, None));
         }
@@ -433,6 +457,15 @@ impl StartupGate {
         let pending = self
             .verify_restored(&dir, &receipt_bytes, receipt_sha256, anchor, &isolation)
             .await?;
+        if !self.allow_pending_scrub {
+            evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                .await
+                .map_err(|error| quarantine(error_reason(&error)))?;
+            require_restore_scrub_receipt(&self.data)?;
+            evo_storage::memory::scrub::verify_restored_scrubbed_readonly(&self.data)
+                .await
+                .map_err(|error| quarantine(error_reason(&error)))?;
+        }
         Ok(decision(RecoveryPosture::RestoredVerified, Some(pending)))
     }
 

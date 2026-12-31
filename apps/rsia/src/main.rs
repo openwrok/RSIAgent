@@ -359,12 +359,6 @@ async fn async_main(command: Command) -> Result<()> {
                     environment_token("RSIA_EVALUATOR_TOKEN")?,
                 )
             };
-            if evo_engine::startup_gate::needs_restore_scrub_verification(&data)? {
-                evo_engine::startup_gate::require_restore_scrub_receipt(&data)?;
-                evo_storage::memory::scrub::verify_restored_scrubbed_readonly(&data)
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            }
             let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db.as_deref()).await?;
             let (service, prepare_config) = bootstrap(
                 &data,
@@ -515,12 +509,6 @@ async fn async_main(command: Command) -> Result<()> {
             actor,
             trusted_revocations_db,
         } => {
-            if evo_engine::startup_gate::needs_restore_scrub_verification(&data)? {
-                evo_engine::startup_gate::require_restore_scrub_receipt(&data)?;
-                evo_storage::memory::scrub::verify_restored_scrubbed_readonly(&data)
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            }
             let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db.as_deref()).await?;
             let (service, prepare_config) = bootstrap(
                 &data,
@@ -677,7 +665,7 @@ async fn restore_scrub(
     evo_storage::lifecycle::read_control_plane_facts(&data)
         .await
         .map_err(|error| anyhow::anyhow!("restore_scrub_rejected: {error}"))?;
-    let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db).await?;
+    let (_data_lock, gate) = mount_gate_for_restore_scrub(&data, trusted_revocations_db).await?;
     // Recheck the compiled migration set under the exclusive lock before opening.
     evo_storage::lifecycle::read_control_plane_facts(&data)
         .await
@@ -687,7 +675,7 @@ async fn restore_scrub(
     if gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified {
         evo_engine::startup_gate::clear_restore_scrub_receipt(&data)?;
     }
-    let store = Store::open(&data).await?;
+    let store = Store::open_for_restore_scrub(&data).await?;
     let result = evo_storage::memory::scrub::restore_scrub(&store)
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()));
@@ -882,6 +870,18 @@ async fn mount_gate(
     Ok(mounted)
 }
 
+async fn mount_gate_for_restore_scrub(
+    data: &Path,
+    trusted_revocations_db: Option<&Path>,
+) -> Result<(DataDirectoryLock, GateDecision)> {
+    let mounted =
+        evo_engine::data_directory_lock::mount_gate_for_restore_scrub(data, trusted_revocations_db)
+            .await?;
+    // stderr only: stdout is the MCP JSON-RPC channel.
+    eprintln!("{}", mounted.1.startup_line());
+    Ok(mounted)
+}
+
 /// The directory the data-directory lock is taken in, before it is created and
 /// canonicalized. It is the startup gate's own definition of the data directory,
 /// not a second computation of it: a bare file name (the `--data` default) is the
@@ -995,10 +995,10 @@ mod tests {
     ];
 
     /// A unique scratch directory (this binary crate has no tempfile dev-dependency).
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1543,5 +1543,81 @@ mod ag168_complete_binding_tests {
             Err(evo_core::Error::Conflict("mcp source broken".into()))
         });
         assert!(err_mcp.is_err(), "MCP tool source failure must refuse");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_reverify_scrubbed_rejects_tampered_db_before_registering_surface() {
+        let scratch = super::tests::Scratch::new("bootstrap-reverify");
+        let data = scratch.0.join("rsia.sqlite3");
+        let store = Store::open(&data).await.unwrap();
+        let admin = Context::new("default", "admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        let created = session
+            .create_memory_bank(
+                &admin,
+                evo_storage::memory::banks::InstanceKind::PersistentDev,
+                &evo_storage::memory::banks::CreateBankRequest {
+                    request_key: "create-b".into(),
+                    repo_id: "repo".into(),
+                    bank_label: "main".into(),
+                    data_use: evo_storage::memory::banks::DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        store.close().await;
+
+        // Write a valid restore.json + restore.scrub.json pair and leave a revoked
+        // record with non-NULL text while PRAGMA user_version = 0, so only the
+        // defense-in-depth `verify_restored_scrubbed(&store)` inside `bootstrap`
+        // catches the post-mount tampering.
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(
+                    scratch
+                        .0
+                        .join(evo_engine::startup_gate::RESTORE_RECEIPT_FILE),
+                )
+                .unwrap();
+            f.write_all(b"{\"schema_version\":\"rsia.restore_receipt.v3\"}\n")
+                .unwrap();
+        }
+        evo_engine::startup_gate::write_restore_scrub_receipt(&data).unwrap();
+
+        use evo_storage::sqlx::Connection as _;
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect_with(
+            &evo_storage::sqlx::sqlite::SqliteConnectOptions::new().filename(&data),
+        )
+        .await
+        .unwrap();
+        let sig = hash(b"sig-bootstrap");
+        let content = hash(b"leaked text");
+        evo_storage::sqlx::query(
+            "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,origin,state,narrative_summary,content_sha256,run_id,ingest_id,commit_seq,ended_seq,created_at_ms) \
+             VALUES('rec-bad',?,'lin-bad',?,'project','working_fact','extracted','revoked','leaked text',?,'run-1','ing-1',1,2,1000)"
+        )
+        .bind(&created.bank_id)
+        .bind(&sig)
+        .bind(&content)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        evo_storage::sqlx::Connection::close(conn).await.unwrap();
+
+        let err = match bootstrap(&data, "default", StructuralProtocol::Http, true).await {
+            Ok(_) => panic!("bootstrap(verify_scrubbed=true) must reject tampered revoked text"),
+            Err(error) => error,
+        };
+        assert!(
+            err.to_string().contains("revoked record with text"),
+            "unexpected bootstrap error: {err}"
+        );
     }
 }

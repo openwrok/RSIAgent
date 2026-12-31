@@ -340,6 +340,7 @@ class Scenario:
                 "--dest", str(dest),
                 "--revoke-delta", str(delta or self.delta(backup)),
                 "--trusted-revocations-db", str(anchor),
+                "--defer-scrub",
             ],
             capture_output=True,
             text=True,
@@ -455,11 +456,26 @@ class UpgradeStepTests(unittest.TestCase):
 
 
 class RestoreTests(unittest.TestCase):
-    def assert_restored(self, dest, result, events, applied, new=()):
+    def assert_restored(self, dest, result, events, applied, new=(), *, deferred=True):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         named = "".join(f"NEW_NAMESPACE {json.dumps(namespace)}\n" for namespace in new)
-        self.assertEqual(result.stdout, f"{named}RESTORE_OK events={events} migrations_applied={applied}\n")
+        expected_prefix = f"{named}RESTORE_OK events={events} migrations_applied={applied}\n"
+        if deferred:
+            self.assertTrue(result.stdout.startswith(expected_prefix), result.stdout)
+            tail = result.stdout[len(expected_prefix):]
+            self.assertTrue(tail.startswith("SCRUB_DEFERRED "), result.stdout)
+            self.assertIn("service cannot start until offline scrub completes", tail)
+            self.assertIn(f"rsia restore-scrub --data-dir {dest}", tail)
+            self.assertEqual(len(tail.splitlines()), 1)
+        else:
+            self.assertEqual(result.stdout, expected_prefix)
+        con = sqlite3.connect((dest / "rsia.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            marker = con.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(marker, restore.RESTORE_SCRUB_PENDING_USER_VERSION if deferred else 0)
         receipt = json.loads((dest / "restore.json").read_text())
         self.assertEqual(set(receipt), RECEIPT_KEYS)
         self.assertEqual(set(receipt["trusted_anchor"]), ANCHOR_KEYS)
@@ -572,7 +588,12 @@ class RestoreTests(unittest.TestCase):
         dest, result = scenario.restore(backup, anchor)
         self.assert_restored(dest, result, 0, "none")
         self.assertEqual(sorted(path.name for path in dest.iterdir()), ["restore.json", "rsia.sqlite3"])
-        self.assertEqual((dest / "rsia.sqlite3").read_bytes(), (backup / "rsia.sqlite3").read_bytes())
+        restored_bytes = (dest / "rsia.sqlite3").read_bytes()
+        backup_bytes = (backup / "rsia.sqlite3").read_bytes()
+        # Only the 100-byte SQLite header changes (PRAGMA user_version=1 + change counter);
+        # every table, index, and page beyond the header is byte-for-byte identical.
+        self.assertEqual(restored_bytes[100:], backup_bytes[100:])
+        self.assertEqual(database_image(dest / "rsia.sqlite3"), database_image(backup / "rsia.sqlite3"))
 
     def test_a_gap_is_isolated(self):
         scenario = Scenario(self, [1, 2, 4, 5, 7])
@@ -1521,7 +1542,8 @@ class LocalPermissionsTests(unittest.TestCase):
         dest = dest or scenario.base / "permission-refused"
         delta = scenario.delta(backup)
         argv = [str(SCRIPT), "--backup", str(backup), "--dest", str(dest),
-                "--revoke-delta", str(delta), "--trusted-revocations-db", str(anchor)]
+                "--revoke-delta", str(delta), "--trusted-revocations-db", str(anchor),
+                "--defer-scrub"]
         before = _permission_image(scenario.base)
         stdout, stderr = io.StringIO(), io.StringIO()
         # A regression reaching any SQLite reader is an actual test failure;
@@ -1612,19 +1634,20 @@ raise SystemExit(code)
 """
         result = subprocess.run([sys.executable, "-B", "-c", child, str(SCRIPT),
             "--backup", str(backup), "--dest", str(dest), "--revoke-delta", str(delta),
-            "--trusted-revocations-db", str(anchor)], capture_output=True, text=True, timeout=120,
+            "--trusted-revocations-db", str(anchor), "--defer-scrub"], capture_output=True, text=True, timeout=120,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         lines = result.stdout.splitlines()
         self.assertEqual(lines[0], "RESTORE_OK events=0 migrations_applied=7,8,9,10")
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[1].startswith("AG157_PY_SQLITE_V1 "))
-        observed = json.loads(lines[1].split(" ", 1)[1])
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[1].startswith("SCRUB_DEFERRED "))
+        self.assertTrue(lines[2].startswith("AG157_PY_SQLITE_V1 "))
+        observed = json.loads(lines[2].split(" ", 1)[1])
         self.assertEqual(observed["umask_after_restore"], 0)
         self.assertTrue(observed["version"])
         self.assertTrue(observed["source_id"])
-        print(lines[1])  # Actual Python linkage; SQLx linkage has its own Rust evidence.
+        print(lines[2])  # Actual Python linkage; SQLx linkage has its own Rust evidence.
         self.assertEqual(database_image(dest / "rsia.sqlite3"), database_image(anchor))
         for path in [dest, *dest.rglob("*")]:
             info = path.lstat()
@@ -2267,7 +2290,8 @@ class NewNamespaceRestoreTests(unittest.TestCase):
                 dest = scenario.base / f"dest-{label}"
                 delta = scenario.delta(backup)
                 argv = [str(SCRIPT), "--backup", str(backup), "--dest", str(dest),
-                        "--revoke-delta", str(delta), "--trusted-revocations-db", str(anchor)]
+                        "--revoke-delta", str(delta), "--trusted-revocations-db", str(anchor),
+                        "--defer-scrub"]
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with mock.patch.object(sys, "argv", argv), \
                      mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
@@ -2301,7 +2325,8 @@ class NewNamespaceRestoreTests(unittest.TestCase):
         dest = self.scenario.base / "refused-anchor-l0"
         delta = self.scenario.delta(self.backup)
         argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
-                "--revoke-delta", str(delta), "--trusted-revocations-db", str(self.anchor)]
+                "--revoke-delta", str(delta), "--trusted-revocations-db", str(self.anchor),
+                "--defer-scrub"]
         stdout, stderr = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
@@ -2324,7 +2349,8 @@ class NewNamespaceRestoreTests(unittest.TestCase):
         dest = self.scenario.base / "refused-anchor-other-l0"
         delta = self.scenario.delta(self.backup)
         argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
-                "--revoke-delta", str(delta), "--trusted-revocations-db", str(self.anchor)]
+                "--revoke-delta", str(delta), "--trusted-revocations-db", str(self.anchor),
+                "--defer-scrub"]
         stdout, stderr = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
@@ -2354,7 +2380,7 @@ class NewNamespaceRestoreTests(unittest.TestCase):
 
         argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
                 "--revoke-delta", str(self.scenario.delta(self.backup)),
-                "--trusted-revocations-db", str(self.anchor)]
+                "--trusted-revocations-db", str(self.anchor), "--defer-scrub"]
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "argv", argv), mock.patch.object(
             restore, "apply_missing_migrations", add_then_upgrade
@@ -2398,7 +2424,7 @@ class UncomparedStoredSchemasTests(unittest.TestCase):
 
 
 class RestoreScrubInvocationTests(unittest.TestCase):
-    """scripts/restore_backup.py invokes `rsia restore-scrub` before publishing when --rsia-bin / RSIA_BIN is set."""
+    """scripts/restore_backup.py requires --rsia-bin / RSIA_BIN (or explicit --defer-scrub) and enforces in-DB pending-scrub marker clearing."""
 
     def write_stub(self, base, name, body):
         path = base / name
@@ -2406,7 +2432,18 @@ class RestoreScrubInvocationTests(unittest.TestCase):
         path.chmod(0o700)
         return path
 
-    def run_restore(self, scenario, backup, anchor, dest_name, *, rsia_bin=None, env_rsia_bin=None):
+    def run_restore(
+        self,
+        scenario,
+        backup,
+        anchor,
+        dest_name,
+        *,
+        rsia_bin=None,
+        env_rsia_bin=None,
+        defer_scrub=False,
+        scrub_timeout=None,
+    ):
         dest = scenario.base / dest_name
         argv = [
             sys.executable,
@@ -2418,12 +2455,63 @@ class RestoreScrubInvocationTests(unittest.TestCase):
         ]
         if rsia_bin is not None:
             argv.extend(["--rsia-bin", str(rsia_bin)])
+        if defer_scrub:
+            argv.append("--defer-scrub")
+        if scrub_timeout is not None:
+            argv.extend(["--scrub-timeout", str(scrub_timeout)])
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         env.pop("RSIA_BIN", None)
         if env_rsia_bin is not None:
             env["RSIA_BIN"] = str(env_rsia_bin)
         result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=env)
         return dest, result
+
+    def test_missing_rsia_bin_without_defer_scrub_refuses_upfront_with_zero_writes(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        dest = scenario.base / "refused-no-rsia"
+        delta = scenario.delta(backup)
+        argv = [
+            str(SCRIPT),
+            "--backup", str(backup),
+            "--dest", str(dest),
+            "--revoke-delta", str(delta),
+            "--trusted-revocations-db", str(anchor),
+        ]
+        before = _permission_image(scenario.base)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "RSIA_BIN"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(restore, "readonly", side_effect=AssertionError("upfront refusal reached SQLite")), \
+             mock.patch.object(Path, "mkdir", side_effect=AssertionError("upfront refusal created staging directory")), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            code = restore.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("restore-scrub requires --rsia-bin or RSIA_BIN", stderr.getvalue())
+        self.assertIn("--defer-scrub", stderr.getvalue())
+        self.assertEqual(_permission_image(scenario.base), before)
+        self.assertFalse(dest.exists())
+
+    def test_defer_scrub_conflicts_with_rsia_bin_and_prints_guidance_when_used_alone(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        stub = self.write_stub(scenario.base, "noop-rsia-conflict", "print('{}')\n")
+        dest, result = self.run_restore(
+            scenario, backup, anchor, "conflict-dest", rsia_bin=stub, defer_scrub=True
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(dest.exists())
+        self.assertIn("--defer-scrub cannot be combined with --rsia-bin", result.stderr)
+
+        dest2, result2 = self.run_restore(
+            scenario, backup, anchor, "deferred-dest", defer_scrub=True
+        )
+        RestoreTests.assert_restored(self, dest2, result2, 0, "none", deferred=True)
+        self.assertFalse((dest2 / "restore.scrub.json").exists())
 
     def test_rsia_bin_flag_and_env_invoke_restore_scrub_before_publish(self):
         scenario = Scenario(self, CURRENT)
@@ -2434,7 +2522,7 @@ class RestoreScrubInvocationTests(unittest.TestCase):
             scenario.base,
             "stub-rsia",
             f"""
-import hashlib, json, os, sys
+import hashlib, json, os, sqlite3, sys
 from pathlib import Path
 args = sys.argv[1:]
 assert args[0] == "restore-scrub", args
@@ -2442,6 +2530,11 @@ data_dir = Path(args[args.index("--data-dir") + 1])
 anchor = Path(args[args.index("--trusted-revocations-db") + 1])
 assert (data_dir / "rsia.sqlite3").is_file()
 assert (data_dir / "restore.json").is_file()
+con = sqlite3.connect(data_dir / "rsia.sqlite3")
+assert con.execute("PRAGMA user_version").fetchone()[0] == 1
+con.execute("PRAGMA user_version = 0")
+con.commit()
+con.close()
 (data_dir / ".rsia.lock").write_bytes(b"")
 receipt_sha = hashlib.sha256((data_dir / "restore.json").read_bytes()).hexdigest()
 scrub = data_dir / "restore.scrub.json"
@@ -2458,7 +2551,7 @@ print(json.dumps({{"epochs_rotated": 0}}))
             with self.subTest(mode=mode):
                 log_file.unlink(missing_ok=True)
                 dest, result = self.run_restore(scenario, backup, anchor, f"dest-{mode}", **kwargs)
-                RestoreTests.assert_restored(self, dest, result, 0, "none")
+                RestoreTests.assert_restored(self, dest, result, 0, "none", deferred=False)
                 self.assertTrue((dest / "restore.scrub.json").is_file())
                 self.assertFalse((dest / ".rsia.lock").exists())
                 recorded = json.loads(log_file.read_text())
@@ -2471,15 +2564,48 @@ print(json.dumps({{"epochs_rotated": 0}}))
         backup = scenario.backup()
         anchor = scenario.anchor()
         failing = self.write_stub(scenario.base, "fail-rsia", "import sys; sys.stderr.write('boom\\n'); raise SystemExit(1)\n")
-        no_receipt = self.write_stub(scenario.base, "noop-rsia", "print('{}')\n")
+        no_receipt = self.write_stub(
+            scenario.base,
+            "noop-rsia",
+            """
+import sqlite3, sys
+from pathlib import Path
+args = sys.argv[1:]
+data_dir = Path(args[args.index("--data-dir") + 1])
+con = sqlite3.connect(data_dir / "rsia.sqlite3")
+con.execute("PRAGMA user_version = 0")
+con.commit()
+con.close()
+print('{}')
+""",
+        )
+        keeps_marker = self.write_stub(
+            scenario.base,
+            "keeps-marker-rsia",
+            """
+import hashlib, json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+data_dir = Path(args[args.index("--data-dir") + 1])
+receipt_sha = hashlib.sha256((data_dir / "restore.json").read_bytes()).hexdigest()
+scrub = data_dir / "restore.scrub.json"
+with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
+    h.write(json.dumps({"format": "restore_scrub_v1", "receipt_sha256": receipt_sha, "scrubbed_at": 1, "scope": "local_only_not_for_export"}) + "\\n")
+print("{}")
+""",
+        )
         bad_receipt = self.write_stub(
             scenario.base,
             "bad-receipt-rsia",
             """
-import json, os, sys
+import json, os, sqlite3, sys
 from pathlib import Path
 args = sys.argv[1:]
 data_dir = Path(args[args.index("--data-dir") + 1])
+con = sqlite3.connect(data_dir / "rsia.sqlite3")
+con.execute("PRAGMA user_version = 0")
+con.commit()
+con.close()
 scrub = data_dir / "restore.scrub.json"
 with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
     h.write(json.dumps({"format": "restore_scrub_v1", "receipt_sha256": "0" * 64, "scrubbed_at": 1, "scope": "local_only_not_for_export"}) + "\\n")
@@ -2491,6 +2617,7 @@ print("{}")
         non_exec.chmod(0o600)
         for label, binary, expected in (
             ("failing", failing, "restore-scrub failed"),
+            ("keeps-marker", keeps_marker, "did not clear in-database pending-scrub marker"),
             ("no-receipt", no_receipt, "restore.scrub.json"),
             ("bad-receipt", bad_receipt, "malformed or mismatched restore.scrub.json"),
             ("empty", "", "rsia binary path is empty"),
@@ -2503,6 +2630,40 @@ print("{}")
                 self.assertFalse(dest.exists())
                 self.assertIn("ISOLATE", result.stderr)
                 self.assertIn(expected, result.stderr)
+
+    def test_scrub_timeout_validation_and_timeout_cleanup(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        slow = self.write_stub(scenario.base, "slow-rsia", "import time; time.sleep(5)\n")
+        for bad in ("0", "-1", "nan", "inf", "not-a-number"):
+            with self.subTest(bad=bad):
+                dest, result = self.run_restore(
+                    scenario, backup, anchor, f"bad-timeout-{bad}", rsia_bin=slow, scrub_timeout=bad
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(dest.exists())
+                self.assertIn("invalid --scrub-timeout", result.stderr)
+        dest, result = self.run_restore(
+            scenario, backup, anchor, "timed-out-dest", rsia_bin=slow, scrub_timeout="0.2"
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(dest.exists())
+        self.assertIn("restore-scrub timed out after 0.2s", result.stderr)
+        self.assertEqual(list(scenario.base.glob(".timed-out-dest.restore-*")), [])
+
+    def test_leftover_interrupted_staging_directory_emits_warning_on_next_run(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        leftover = scenario.base / ".warn-dest.restore-deadbeef"
+        leftover.mkdir(mode=0o700)
+        dest, result = self.run_restore(scenario, backup, anchor, "warn-dest", defer_scrub=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("WARNING leftover interrupted restore staging directories", result.stderr)
+        self.assertIn(".warn-dest.restore-deadbeef", result.stderr)
+        self.assertIn("revoked text", result.stderr)
+        self.assertTrue(dest.is_dir())
 
 
 if __name__ == "__main__":

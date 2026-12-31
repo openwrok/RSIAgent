@@ -16,7 +16,7 @@ use crate::projection::{
     backfill_projections, projections_complete_in_tx, revoke_projections,
     stale_revoked_projections_in_tx,
 };
-use crate::{Store, internal};
+use crate::{RESTORE_SCRUB_PENDING_USER_VERSION, Store, check_restore_scrub_marker_conn, internal};
 use evo_core::{Context, Error, Result, Role};
 use serde::Serialize;
 use sqlx::{ConnectOptions, Connection, Row, sqlite::SqliteConnectOptions};
@@ -114,9 +114,12 @@ fn incomplete(what: impl std::fmt::Display) -> Error {
 
 /// Erases what the revocations of every namespace reach, rebuilds postings,
 /// counters and projection states, gives every bank a new epoch, compacts and
-/// truncates the WAL under `secure_delete`, and verifies the final state.
+/// truncates the WAL under `secure_delete`, verifies the final state, and
+/// clears the in-database pending-scrub marker atomically inside the final
+/// verification transaction.
 pub async fn restore_scrub(store: &Store) -> Result<ScrubReport> {
     enable_secure_delete(store).await?;
+    mark_pending_and_checkpoint(store).await?;
     let backfilled = backfill_projections(store).await?;
     let mut report = ScrubReport {
         projection_rows_added: backfilled.candidates.projected + backfilled.reports.projected,
@@ -130,13 +133,18 @@ pub async fn restore_scrub(store: &Store) -> Result<ScrubReport> {
     verify(store).await?;
     report.epochs_rotated = rotate_epochs(store).await?;
     compact_and_checkpoint(store).await?;
-    verify(store).await?;
+    verify_and_clear_pending_marker(store).await?;
+    checkpoint_wal_truncate(store).await?;
     Ok(report)
 }
 
-/// Read-only check that a restored database has no unfinished cleanup jobs
-/// and satisfies every post-scrub invariant (`plan2:A1-03`, `plan2:AM-47`, `plan2:D-77`).
+/// Read-only check that a restored database has no pending-scrub marker, no
+/// unfinished cleanup jobs, and satisfies every post-scrub invariant
+/// (`plan2:A1-03`, `plan2:AM-47`, `plan2:D-77`).
 pub async fn verify_restored_scrubbed(store: &Store) -> Result<()> {
+    let mut conn = store.pool.acquire().await.map_err(internal)?;
+    check_restore_scrub_marker_conn(&mut conn, false).await?;
+    drop(conn);
     let open: Option<(String, String)> = sqlx::query_as(OPEN_JOBS)
         .fetch_optional(&store.pool)
         .await
@@ -153,6 +161,7 @@ pub async fn verify_restored_scrubbed(store: &Store) -> Result<()> {
 /// against a database file before taking locks or opening `Store` (`plan2:A1-03`,
 /// `plan2:AM-47`, `plan2:D-77`).
 pub async fn verify_restored_scrubbed_readonly(path: &Path) -> Result<()> {
+    crate::check_restore_scrub_header_user_version(path, false)?;
     let now_ms = evo_core::clock::Clock::process().millis()?;
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -170,6 +179,7 @@ pub async fn verify_restored_scrubbed_readonly(path: &Path) -> Result<()> {
             .execute(&mut connection)
             .await
             .map_err(internal)?;
+        check_restore_scrub_marker_conn(&mut connection, false).await?;
         let mut tx = connection.begin().await.map_err(internal)?;
         let open: Option<(String, String)> = sqlx::query_as(OPEN_JOBS)
             .fetch_optional(&mut *tx)
@@ -189,6 +199,38 @@ pub async fn verify_restored_scrubbed_readonly(path: &Path) -> Result<()> {
     outcome
 }
 
+async fn mark_pending_and_checkpoint(store: &Store) -> Result<()> {
+    let mut session = store.registered_blob_write_session().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {RESTORE_SCRUB_PENDING_USER_VERSION}"
+    )))
+    .execute(&mut *session.tx)
+    .await
+    .map_err(internal)?;
+    session.commit().await?;
+    checkpoint_wal_truncate(store).await
+}
+
+async fn verify_and_clear_pending_marker(store: &Store) -> Result<()> {
+    let now_ms = store.now_millis()?;
+    let mut session = store.registered_blob_write_session().await?;
+    let open: Option<(String, String)> = sqlx::query_as(OPEN_JOBS)
+        .fetch_optional(&mut *session.tx)
+        .await
+        .map_err(internal)?;
+    if let Some((namespace, job_id)) = open {
+        return Err(incomplete(format!(
+            "unfinished cleanup job {job_id} in namespace {namespace}"
+        )));
+    }
+    verify_in_tx(&mut session.tx, now_ms).await?;
+    sqlx::query("PRAGMA user_version = 0")
+        .execute(&mut *session.tx)
+        .await
+        .map_err(internal)?;
+    session.commit().await
+}
+
 async fn enable_secure_delete(store: &Store) -> Result<()> {
     sqlx::query("PRAGMA secure_delete = ON")
         .execute(&store.pool)
@@ -204,11 +246,7 @@ async fn enable_secure_delete(store: &Store) -> Result<()> {
     Ok(())
 }
 
-async fn compact_and_checkpoint(store: &Store) -> Result<()> {
-    sqlx::query("VACUUM")
-        .execute(&store.pool)
-        .await
-        .map_err(internal)?;
+async fn checkpoint_wal_truncate(store: &Store) -> Result<()> {
     let (busy, log, checkpointed): (i64, i64, i64) =
         sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
             .fetch_one(&store.pool)
@@ -220,6 +258,14 @@ async fn compact_and_checkpoint(store: &Store) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+async fn compact_and_checkpoint(store: &Store) -> Result<()> {
+    sqlx::query("VACUUM")
+        .execute(&store.pool)
+        .await
+        .map_err(internal)?;
+    checkpoint_wal_truncate(store).await
 }
 
 async fn drop_postings(store: &Store) -> Result<u64> {

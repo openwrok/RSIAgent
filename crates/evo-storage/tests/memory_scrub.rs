@@ -3,7 +3,7 @@
 //! which `replay_delta` of the restore script writes it.
 use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role, Strategy, fingerprint, hash};
-use evo_storage::lifecycle::{LifecycleStore, TypedObjectRef};
+use evo_storage::lifecycle::{BackupName, LifecycleStore, TypedObjectRef};
 use evo_storage::memory::banks::{
     ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
 };
@@ -14,7 +14,10 @@ use evo_storage::memory::scrub::{
 };
 use evo_storage::projection::backfill_projections;
 use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
-use evo_storage::{Session, Store};
+use evo_storage::upgrade_snapshot::open_upgrade_database;
+use evo_storage::{
+    RESTORE_SCRUB_PENDING_USER_VERSION, Session, Store, check_restore_scrub_not_pending_readonly,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -272,10 +275,20 @@ module.replay_delta(sys.argv[2],json.loads(sys.argv[3]))";
 }
 
 async fn scrub(path: &Path) -> Result<ScrubReport, Error> {
-    let store = Store::open(path).await.unwrap();
+    let store = Store::open_for_restore_scrub(path).await.unwrap();
     let out = restore_scrub(&store).await;
     store.close().await;
     out
+}
+
+async fn user_version(path: &Path) -> i64 {
+    let mut connection = connect(path).await;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    version
 }
 
 const RECORDS: &str = "SELECT json_array(record_id,state,ended_seq,narrative_summary,own_details,inherited_details_block) FROM memory_records ORDER BY record_id";
@@ -998,7 +1011,7 @@ async fn physical_scrub_erases_all_four_texts_from_raw_db_wal_and_shm_and_requir
     // 2. Full scrub on the restored copy (with pre-existing freelist + live WAL):
     //    VACUUM + wal_checkpoint(TRUNCATE) must clear all four markers from all three files
     //    AND truncate `-wal` to 0 bytes before the connection closes.
-    let store = Store::open(&copy).await.unwrap();
+    let store = Store::open_for_restore_scrub(&copy).await.unwrap();
     restore_scrub(&store).await.unwrap();
     let wal_path = PathBuf::from(format!("{}-wal", copy.display()));
     let wal_len_while_open = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
@@ -1081,4 +1094,529 @@ async fn verify_restored_scrubbed_catches_miscounted_banks_and_missing_active_po
         err_open.to_string().contains("missing postings"),
         "unexpected open error: {err_open}"
     );
+}
+
+#[tokio::test]
+async fn every_verify_probe_catches_its_own_residue_and_fails_closed() {
+    let f = fixture().await;
+    // Record 1: superseded by Record 2 so we also cover live-snapshot-visible superseded postings.
+    let first = traced(&f, &f.bank, "run1", "i1", "sig-r", "revoked summary", "s1").await;
+    let superseded = traced(
+        &f,
+        &f.bank,
+        "run2",
+        "i2",
+        "sig-s",
+        "superseded visible",
+        "s2",
+    )
+    .await;
+    let active = traced(&f, &f.bank, "run2", "i3", "sig-s", "active visible", "s3").await;
+    // Live snapshot that still sees `superseded` (commit_seq = 2).
+    snapshot(&f, "snap-live", 2, f.store.now_millis().unwrap() + 600_000).await;
+    // Candidate + report projections on run2 so we can test projection probes cleanly.
+    candidate_with_report(&f, "cand-p", "run2", "rep-p").await;
+    backfill_projections(&f.store).await.unwrap();
+
+    let copy = backup(&f, "probes-base.sqlite3").await;
+    // Revoke ONLY `memory_record` (`first`), NOT `run1`, so `PATCHED_RUNS` does NOT
+    // fire for `first`'s round and `LEFT_BEHIND[2]` is tested in isolation.
+    restore_revocation(&f, &copy, "n", "memory_record", &first).await;
+    scrub(&copy).await.unwrap();
+    verify_restored_scrubbed_readonly(&copy).await.unwrap();
+
+    let clone_copy = |name: &str| {
+        let p = f.dir.path().join(name);
+        std::fs::copy(&copy, &p).unwrap();
+        p
+    };
+
+    // Probe 1 — LEFT_BEHIND[0]: revoked record still has text in each of the 3 columns.
+    for col in [
+        "narrative_summary",
+        "own_details",
+        "inherited_details_block",
+    ] {
+        let p = clone_copy(&format!("probe-lb0-{col}.sqlite3"));
+        execute(
+            &p,
+            &format!("UPDATE memory_records SET {col}='leaked text' WHERE record_id='{first}'"),
+        )
+        .await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(
+            err_ro.to_string().contains("revoked record with text"),
+            "{col} readonly: {err_ro}"
+        );
+        let store = Store::open(&p).await.unwrap();
+        let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+        store.close().await;
+        assert!(
+            err_open.to_string().contains("revoked record with text"),
+            "{col} open: {err_open}"
+        );
+        let epochs_before = texts(&p, EPOCHS).await;
+        let err_scrub = scrub(&p).await.unwrap_err();
+        assert!(
+            err_scrub.to_string().contains("revoked record with text"),
+            "{col} scrub: {err_scrub}"
+        );
+        assert_eq!(texts(&p, EPOCHS).await, epochs_before);
+        assert_eq!(
+            user_version(&p).await,
+            i64::from(RESTORE_SCRUB_PENDING_USER_VERSION)
+        );
+    }
+
+    // Probe 2 — LEFT_BEHIND[1]: revoked record still has a row in memory_token_postings.
+    {
+        let p = clone_copy("probe-lb1.sqlite3");
+        execute(
+            &p,
+            &format!(
+                "INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) \
+                 VALUES('{}','leakedtok','{first}',1,1,'tok-v1')",
+                f.bank.id
+            ),
+        )
+        .await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(
+            err_ro.to_string().contains("revoked record with postings"),
+            "{err_ro}"
+        );
+        let store = Store::open(&p).await.unwrap();
+        let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+        store.close().await;
+        assert!(
+            err_open
+                .to_string()
+                .contains("revoked record with postings"),
+            "{err_open}"
+        );
+    }
+
+    // Probe 3 — LEFT_BEHIND[2]: revoked record with patch_blob (run1 is NOT revoked, isolating LEFT_BEHIND[2]).
+    {
+        let p = clone_copy("probe-lb2.sqlite3");
+        execute(
+            &p,
+            &format!("UPDATE code_rounds SET patch_blob=X'4142' WHERE record_id='{first}'"),
+        )
+        .await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(
+            err_ro.to_string().contains("revoked record with a patch"),
+            "{err_ro}"
+        );
+        let store = Store::open(&p).await.unwrap();
+        let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+        store.close().await;
+        assert!(
+            err_open.to_string().contains("revoked record with a patch"),
+            "{err_open}"
+        );
+        let epochs_before = texts(&p, EPOCHS).await;
+        let err_scrub = scrub(&p).await.unwrap_err();
+        assert!(
+            err_scrub
+                .to_string()
+                .contains("revoked record with a patch"),
+            "{err_scrub}"
+        );
+        assert_eq!(texts(&p, EPOCHS).await, epochs_before);
+    }
+
+    // Probe 4 — LEFT_BEHIND[3]: record under tombstone that is not revoked.
+    {
+        let p = clone_copy("probe-lb3.sqlite3");
+        execute(
+            &p,
+            &format!(
+                "UPDATE memory_records SET state='active', ended_seq=NULL, narrative_summary='back' WHERE record_id='{first}'"
+            ),
+        )
+        .await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(err_ro.to_string().contains("under a tombstone"), "{err_ro}");
+    }
+
+    // Probe 5 — MISSING_POSTINGS on live-snapshot-visible superseded record (not just active).
+    {
+        let p = clone_copy("probe-missing-snap-postings.sqlite3");
+        execute(
+            &p,
+            &format!("DELETE FROM memory_token_postings WHERE record_id='{superseded}'"),
+        )
+        .await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(
+            err_ro.to_string().contains("missing postings")
+                && err_ro.to_string().contains(&superseded),
+            "{err_ro}"
+        );
+        let _ = &active;
+    }
+
+    // Probe 6 — PRAGMA foreign_key_check.
+    {
+        let p = clone_copy("probe-fk.sqlite3");
+        execute(
+            &p,
+            "PRAGMA foreign_keys=OFF; \
+             INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) \
+             VALUES('missing-bank','tok','missing-rec',1,1,'tok-v1');",
+        )
+        .await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(err_ro.to_string().contains("foreign_key_check"), "{err_ro}");
+        let store = Store::open(&p).await.unwrap();
+        let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+        store.close().await;
+        assert!(
+            err_open.to_string().contains("foreign_key_check"),
+            "{err_open}"
+        );
+    }
+
+    // Probe 7 — stale_revoked_projections_in_tx (active projection row under a revoked source).
+    {
+        let p = backup(&f, "probe-stale-proj.sqlite3").await;
+        restore_revocation(&f, &p, "n", "artifact", "run2").await;
+        scrub(&p).await.unwrap();
+        execute(
+            &p,
+            "UPDATE view_candidate_index SET state='pending' WHERE candidate_id='cand-p'",
+        )
+        .await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(err_ro.to_string().contains("projection states"), "{err_ro}");
+        let store = Store::open(&p).await.unwrap();
+        let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+        store.close().await;
+        assert!(
+            err_open.to_string().contains("projection states"),
+            "{err_open}"
+        );
+    }
+
+    // Probe 8 — projections_complete_in_tx (missing projection row).
+    {
+        let p = clone_copy("probe-missing-proj.sqlite3");
+        execute(
+            &p,
+            "DELETE FROM view_candidate_index WHERE candidate_id='cand-p'",
+        )
+        .await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(
+            err_ro.to_string().contains("projection rows are missing"),
+            "{err_ro}"
+        );
+        let store = Store::open(&p).await.unwrap();
+        let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+        store.close().await;
+        assert!(
+            err_open.to_string().contains("projection rows are missing"),
+            "{err_open}"
+        );
+    }
+
+    // Probe 9 — OPEN_JOBS (unfinished cleanup job).
+    {
+        let p = clone_copy("probe-open-job.sqlite3");
+        execute(&p, "UPDATE revoke_cleanup_jobs SET state='pending'").await;
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(
+            err_ro.to_string().contains("unfinished cleanup job"),
+            "{err_ro}"
+        );
+        let store = Store::open(&p).await.unwrap();
+        let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+        store.close().await;
+        assert!(
+            err_open.to_string().contains("unfinished cleanup job"),
+            "{err_open}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn second_verification_after_vacuum_catches_late_corruption_and_keeps_pending_marker() {
+    let f = fixture().await;
+    let revoked_id = traced(&f, &f.bank, "run1", "i1", "sig-v2", "secret v2", "s1").await;
+    let copy = backup(&f, "second-verify.sqlite3").await;
+    restore_revocation(&f, &copy, "n", "memory_record", &revoked_id).await;
+    assert_eq!(
+        user_version(&copy).await,
+        i64::from(RESTORE_SCRUB_PENDING_USER_VERSION)
+    );
+
+    // Inject corruption ONLY when `rotate_epochs` updates `bank_epoch_id` (AFTER the
+    // first `verify(store)` has already succeeded). Only the post-VACUUM second
+    // verification inside `verify_and_clear_pending_marker` can catch this and keep
+    // `PRAGMA user_version = 1` intact.
+    execute(
+        &copy,
+        &format!(
+            "CREATE TRIGGER corrupt_after_first_verify AFTER UPDATE OF bank_epoch_id ON memory_banks \
+             BEGIN UPDATE memory_records SET narrative_summary='reintroduced' WHERE record_id='{revoked_id}'; END;"
+        ),
+    )
+    .await;
+
+    let err = scrub(&copy).await.unwrap_err();
+    assert!(
+        err.to_string().contains("revoked record with text"),
+        "expected post-VACUUM second verification failure, got: {err}"
+    );
+    assert_eq!(
+        user_version(&copy).await,
+        i64::from(RESTORE_SCRUB_PENDING_USER_VERSION),
+        "failed post-VACUUM verification must roll back clearing PRAGMA user_version"
+    );
+    assert!(
+        Store::open(&copy).await.is_err(),
+        "Store::open must still refuse after failed post-VACUUM verification"
+    );
+
+    // Clean up trigger + injected text and verify rerun clears marker cleanly.
+    execute(
+        &copy,
+        &format!(
+            "DROP TRIGGER corrupt_after_first_verify; \
+             UPDATE memory_records SET narrative_summary=NULL WHERE record_id='{revoked_id}';"
+        ),
+    )
+    .await;
+    scrub(&copy).await.unwrap();
+    assert_eq!(user_version(&copy).await, 0);
+    let reopened = Store::open(&copy).await.unwrap();
+    reopened.close().await;
+}
+
+#[tokio::test]
+async fn pending_scrub_marker_refuses_store_open_upgrade_open_and_backup_with_zero_writes() {
+    let f = fixture().await;
+    traced(&f, &f.bank, "run1", "i1", "sig-gate", "hello", "s1").await;
+    let isolated_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(isolated_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let root = isolated_dir.path().canonicalize().unwrap();
+    let copy = root.join("rsia.sqlite3");
+    execute(&f.path, &format!("VACUUM INTO '{}'", copy.display())).await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Even with zero revocation events, `replay_delta` sets PRAGMA user_version = 1.
+    let code = "import importlib.util,sys
+spec=importlib.util.spec_from_file_location('restore_backup',sys.argv[1])
+module=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.replay_delta(sys.argv[2],[])";
+    let out = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .args(["-c", code, SCRIPT])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        user_version(&copy).await,
+        i64::from(RESTORE_SCRUB_PENDING_USER_VERSION)
+    );
+
+    let before_bytes = std::fs::read(&copy).unwrap();
+    let before_entries = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let entries0 = before_entries();
+
+    // 1. Read-only helper, Store::open, and open_upgrade_database all refuse with zero writes.
+    let err_ro = check_restore_scrub_not_pending_readonly(&copy)
+        .await
+        .unwrap_err();
+    assert!(
+        err_ro.to_string().contains("restore_scrub_required"),
+        "{err_ro}"
+    );
+    let err_open = Store::open(&copy)
+        .await
+        .err()
+        .expect("Store::open must refuse");
+    assert!(
+        err_open.to_string().contains("restore_scrub_required"),
+        "{err_open}"
+    );
+    let err_upgrade = open_upgrade_database(&copy)
+        .await
+        .err()
+        .expect("open_upgrade_database must refuse");
+    assert!(
+        err_upgrade.to_string().contains("restore_scrub_required"),
+        "{err_upgrade}"
+    );
+    assert_eq!(std::fs::read(&copy).unwrap(), before_bytes);
+    assert_eq!(before_entries(), entries0);
+
+    // 2. Store::backup must refuse a pending-scrub DB with zero writes (no `backups/` created).
+    let scrub_store = Store::open_for_restore_scrub(&copy).await.unwrap();
+    let err_backup = scrub_store
+        .backup(&admin("n"), BackupName::parse("blocked").unwrap())
+        .unwrap()
+        .complete()
+        .await
+        .unwrap_err();
+    assert!(
+        err_backup.to_string().contains("restore_scrub_required"),
+        "{err_backup}"
+    );
+    assert!(
+        !root.join("backups").exists(),
+        "refused backup must not create backups/ directory"
+    );
+
+    // 3. Running restore_scrub clears PRAGMA user_version = 0, unblocking Store::open & Store::backup.
+    restore_scrub(&scrub_store).await.unwrap();
+    scrub_store.close().await;
+    assert_eq!(user_version(&copy).await, 0);
+
+    let live_store = Store::open(&copy).await.unwrap();
+    live_store
+        .backup(&admin("n"), BackupName::parse("allowed").unwrap())
+        .unwrap()
+        .complete()
+        .await
+        .unwrap();
+    live_store.close().await;
+
+    // 4. Unknown non-zero user_version fails closed even for open_for_restore_scrub.
+    execute(&copy, "PRAGMA user_version = 99").await;
+    let err_unknown_norm = Store::open(&copy)
+        .await
+        .err()
+        .expect("Store::open must refuse unknown user_version");
+    assert!(
+        err_unknown_norm
+            .to_string()
+            .contains("unsupported database user_version 99"),
+        "{err_unknown_norm}"
+    );
+    let err_unknown_scrub = Store::open_for_restore_scrub(&copy)
+        .await
+        .err()
+        .expect("Store::open_for_restore_scrub must refuse unknown user_version");
+    assert!(
+        err_unknown_scrub
+            .to_string()
+            .contains("unsupported database user_version 99"),
+        "{err_unknown_scrub}"
+    );
+}
+
+#[tokio::test]
+async fn uncheckpointed_wal_pending_scrub_marker_refuses_with_zero_shm_or_file_writes() {
+    let f = fixture().await;
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_db = src_dir.path().join("rsia.sqlite3");
+    std::fs::copy(&f.path, &src_db).unwrap();
+    // Keep WAL uncheckpointed so main DB page 1 bytes 60..64 remain 0 while
+    // ONLY the `-wal` file carries the committed `PRAGMA user_version = 1`.
+    let mut conn = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&src_db)
+            .create_if_missing(false),
+    )
+    .await
+    .unwrap();
+    sqlx::query("PRAGMA journal_mode = WAL")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA wal_autocheckpoint = 0")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA user_version = 1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let mut hdr = [0u8; 100];
+    std::io::Read::read_exact(&mut std::fs::File::open(&src_db).unwrap(), &mut hdr).unwrap();
+    assert_eq!(
+        i32::from_be_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]),
+        0,
+        "main DB page 1 must still have user_version = 0 before checkpoint"
+    );
+    let copied_dir = tempfile::tempdir().unwrap();
+    let copied_db = copied_dir.path().join("rsia.sqlite3");
+    for suffix in ["", "-wal", "-shm"] {
+        let mut from = src_db.as_os_str().to_os_string();
+        from.push(suffix);
+        let mut to = copied_db.as_os_str().to_os_string();
+        to.push(suffix);
+        std::fs::copy(&from, &to).unwrap();
+    }
+    let _ = conn.close().await;
+
+    let snap_dir = |dir: &Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            out.insert(name, std::fs::read(entry.path()).unwrap());
+        }
+        out
+    };
+    let before = snap_dir(copied_dir.path());
+    assert!(before["rsia.sqlite3-wal"].len() > 32);
+
+    let err_ro = evo_storage::check_restore_scrub_not_pending_readonly(&copied_db)
+        .await
+        .unwrap_err();
+    assert!(
+        err_ro.to_string().contains("restore_scrub_required"),
+        "{err_ro}"
+    );
+    assert_eq!(snap_dir(copied_dir.path()), before);
+
+    let err_open = Store::open(&copied_db)
+        .await
+        .err()
+        .expect("Store::open must refuse uncheckpointed WAL pending-scrub marker");
+    assert!(
+        err_open.to_string().contains("restore_scrub_required"),
+        "{err_open}"
+    );
+    assert_eq!(snap_dir(copied_dir.path()), before);
+
+    let err_up = evo_storage::upgrade_snapshot::open_upgrade_database(&copied_db)
+        .await
+        .err()
+        .expect("open_upgrade_database must refuse uncheckpointed WAL pending-scrub marker");
+    assert!(
+        err_up.to_string().contains("restore_scrub_required"),
+        "{err_up}"
+    );
+    assert_eq!(snap_dir(copied_dir.path()), before);
+
+    let scrub_store = Store::open_for_restore_scrub(&copied_db).await.unwrap();
+    restore_scrub(&scrub_store).await.unwrap();
+    scrub_store.close().await;
+
+    let reopened = Store::open(&copied_db).await.unwrap();
+    reopened.close().await;
 }

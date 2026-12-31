@@ -132,6 +132,8 @@ pub async fn open_upgrade_database(db_path: &Path) -> Result<UpgradeDatabaseHand
         .ok_or_else(|| Error::Conflict("database path has no parent directory".into()))?
         .to_path_buf();
 
+    crate::check_restore_scrub_header_user_version(db_path, false)?;
+
     let opts = SqliteConnectOptions::new()
         .filename(db_path)
         .create_if_missing(false)
@@ -151,6 +153,10 @@ pub async fn open_upgrade_database(db_path: &Path) -> Result<UpgradeDatabaseHand
         return Err(Error::Conflict(format!(
             "cannot enforce PRAGMA query_only=ON: {error}"
         )));
+    }
+    if let Err(error) = crate::check_restore_scrub_marker_conn(&mut conn, false).await {
+        let _ = conn.close().await;
+        return Err(error);
     }
     Ok(UpgradeDatabaseHandle {
         data_dir,
