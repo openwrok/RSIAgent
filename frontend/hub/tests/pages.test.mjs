@@ -4,9 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startBff } from '../bff.mjs';
-import { PAGES, start } from '../static/app.mjs';
+import { H1_PAGES, PAGES, start } from '../static/app.mjs';
 import { fakeDocument } from './fake-dom.mjs';
 import { RESPONSES, startMockServe } from './mock-serve.mjs';
+import { check, normSchema } from './schema-check.mjs';
 
 const TOKEN = 'observer-token-9f3c1a7e55b04d2e';
 const HEX = 'a'.repeat(64);
@@ -79,7 +80,7 @@ async function setup(t) {
       response.end(JSON.stringify(body ?? RESPONSES[name]));
     };
   };
-  return { mock, bff, $, open, submit, press, pairs, answer, calls, settle };
+  return { mock, bff, document, $, open, submit, press, pairs, answer, calls, settle };
 }
 
 const page = (items, extra = {}) => ({ items, next_cursor: null, as_of_ms: 1, ...extra });
@@ -87,9 +88,10 @@ const pending = RESPONSES['view.candidates.pending'].items[0];
 const complete = { ...pending, report_id: 'rep-1', report_digest: HEX };
 const VALUES = { candidate_id: 'cand-1', profile_id: 'base', query: 'q' };
 
-test('the nine views render against the stand-in', async (t) => {
+test('the nine H-1 views and the Findings view render against the stand-in', async (t) => {
   const hub = await setup(t);
-  assert.equal(PAGES.length, 9);
+  assert.equal(H1_PAGES.length, 9);
+  assert.equal(PAGES.length, 10);
   assert.deepEqual(hub.$('views').children.map((node) => node.textContent), PAGES.map((p) => p.title));
   for (const entry of PAGES) {
     hub.mock.requests.length = 0;
@@ -330,4 +332,438 @@ test('the BFF serves the page files, which refer to nothing outside', async (t) 
   }
   const html = readFileSync(new URL('index.html', STATIC), 'utf8');
   assert.ok(!/<style|\sstyle=|\son[a-z]+=|<script(?![^>]*\ssrc=)|<form[^>]*\saction=/.test(html));
+});
+
+test('findings page lists, filters with typed include_acked, paginates and shows truncated kinds', async (t) => {
+  const hub = await setup(t);
+  const first = {
+    finding_key: '1'.repeat(32), kind: 'budget_low', severity: 'warn', subject_id: 'scope.dev',
+    occurrence: 'auth-1', summary: 'billing_scope scope.dev used 85% of limit',
+    since_ms: 1000, acked: false, ack: null,
+  };
+  const second = { ...first, finding_key: '2'.repeat(32), occurrence: 'auth-2' };
+  hub.answer((name, body) => {
+    assert.equal(name, 'view.findings.list');
+    if (body.cursor === 'cur-findings-1') return page([second], { truncated_kinds: [] });
+    return page([first], { next_cursor: 'cur-findings-1', truncated_kinds: ['budget_low', 'job_blocked'] });
+  });
+  await hub.open('Findings');
+  assert.equal(hub.pairs(hub.$('summary'))['truncated kinds'], 'budget_low, job_blocked');
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '1'.repeat(32));
+
+  // Invalid boolean string is refused client-side before sending.
+  const beforeInvalid = hub.mock.requests.length;
+  await hub.submit({ include_acked: 'yes' });
+  assert.equal(hub.mock.requests.length, beforeInvalid);
+  assert.match(hub.$('status').textContent, /include_acked/);
+
+  await hub.submit({ severity: 'warn', kind: 'budget_low', include_acked: 'false' });
+  assert.deepEqual(JSON.parse(hub.mock.requests.at(-1).body), {
+    severity: 'warn', kind: 'budget_low', include_acked: false,
+  });
+  await hub.press(hub.$('pager'), 'Next page');
+  assert.deepEqual(JSON.parse(hub.mock.requests.at(-1).body), {
+    severity: 'warn', kind: 'budget_low', include_acked: false, cursor: 'cur-findings-1',
+  });
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '2'.repeat(32));
+
+  await hub.submit({ include_acked: 'true' });
+  assert.deepEqual(JSON.parse(hub.mock.requests.at(-1).body), { include_acked: true });
+});
+
+test('findings page renders findings.ack without executing it and warns about shell history', async (t) => {
+  const hub = await setup(t);
+  const item = RESPONSES['view.findings.list'].items[0];
+  await hub.open('Findings');
+  const readsBefore = hub.mock.requests.length;
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  // Never calls serve for findings.ack; only calls /api/commands/render.
+  assert.equal(hub.mock.requests.length, readsBefore);
+  assert.equal(hub.calls.at(-1).path, '/api/commands/render');
+  assert.deepEqual(JSON.parse(hub.calls.at(-1).options.body), {
+    operation: 'findings.ack',
+    payload: {
+      request_key: `fack-${item.finding_key}`,
+      finding_key: item.finding_key,
+    },
+  });
+  assert.deepEqual(check(normSchema('findings-ack.request'), JSON.parse(hub.calls.at(-1).options.body).payload), []);
+  const pre = hub.$('command').find('pre')[0].textContent;
+  assert.match(pre, /^rsia manage 'findings\.ack' --url 'http:\/\/127\.0\.0\.1:\d+' --namespace 'default' --request-file - --expect-digest '[0-9a-f]{64}' <<'RSIA_JSON'\n/);
+  assert.ok(!pre.includes(TOKEN));
+  assert.ok(!pre.includes('"note"'));
+  const panelText = hub.$('command').textContent;
+  assert.match(panelText, /shell history/);
+  assert.match(panelText, /note is stored as a digest/i);
+  assert.match(panelText, /in clear/i);
+
+  // With a note, note is included in payload; over 512 UTF-8 bytes is refused.
+  const noteInput = hub.$('items').find('input').find((n) => n.name === 'note');
+  assert.ok(noteInput);
+  noteInput.value = 'reviewed budget spike';
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.deepEqual(JSON.parse(hub.calls.at(-1).options.body), {
+    operation: 'findings.ack',
+    payload: {
+      request_key: `fack-${item.finding_key}`,
+      finding_key: item.finding_key,
+      note: 'reviewed budget spike',
+    },
+  });
+  assert.deepEqual(check(normSchema('findings-ack.request'), JSON.parse(hub.calls.at(-1).options.body).payload), []);
+
+  // 512 UTF-8 bytes exactly is accepted (170*3 + 2 = 512).
+  noteInput.value = '\u5b57'.repeat(170) + 'ab';
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.equal(JSON.parse(hub.calls.at(-1).options.body).payload.note, '\u5b57'.repeat(170) + 'ab');
+  assert.deepEqual(check(normSchema('findings-ack.request'), JSON.parse(hub.calls.at(-1).options.body).payload), []);
+
+  // 171 three-byte UTF-8 characters = 513 UTF-8 bytes > 512 -> refused without calling render.
+  const callsBeforeOversize = hub.calls.length;
+  noteInput.value = '\u5b57'.repeat(171);
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.equal(hub.calls.length, callsBeforeOversize);
+  assert.match(hub.$('command').textContent, /512 bytes/);
+
+  // Control/bidi characters in note trigger the unseen-characters warning.
+  noteInput.value = 'ok\u202e\u007f';
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.match(hub.$('command').textContent, /not shown: U\+202E, U\+007F/);
+  // Serve still received zero findings.ack calls.
+  assert.ok(hub.mock.requests.every((r) => r.url === '/v1/manage/view.findings.list'));
+});
+
+test('findings page omits acknowledge button for acked, non-ackable, or missing-key items', async (t) => {
+  const hub = await setup(t);
+  const base = RESPONSES['view.findings.list'].items[0];
+  hub.answer({
+    'view.findings.list': page([
+      { ...base, finding_key: 'a'.repeat(32), acked: true, ack: { actor: 'admin', created_at_ms: 5 } },
+      { ...base, finding_key: 'b'.repeat(32), kind: 'dev_channel_active', severity: 'info', acked: false, ack: null },
+      { ...base, finding_key: 'c'.repeat(32), kind: 'policy_unverified_benefit', severity: 'info', acked: false, ack: null },
+      { ...base, finding_key: '', acked: false, ack: null },
+      { id: 'run-revoked', state: 'revoked', summary: 'secret leaked body' },
+    ], { truncated_kinds: [] }),
+  });
+  await hub.open('Findings');
+  assert.equal(hub.$('items').find('button').length, 0);
+  assert.equal(hub.$('items').find('input').length, 0);
+  const text = hub.$('items').textContent;
+  assert.match(text, /Already acknowledged/);
+  assert.match(text, /always listed/);
+  assert.ok(!text.includes('secret leaked body'));
+
+  // Hostile markup in finding fields remains plain text with zero injected elements.
+  const markup = '<script>alert(1)</script>';
+  hub.answer({
+    'view.findings.list': page([{ ...base, summary: markup, subject_id: markup }], { truncated_kinds: [] }),
+  });
+  await hub.open('Findings');
+  assert.equal(hub.pairs(hub.$('items')).summary, markup);
+  assert.equal(hub.$('items').find('script').length, 0);
+});
+
+test('findings page never reports incomplete or malformed responses as Nothing to show', async (t) => {
+  const hub = await setup(t);
+
+  await t.test('missing truncated_kinds and next_cursor fails', async () => {
+    hub.answer({ 'view.findings.list': { items: [] } });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^Request failed:/);
+    assert.equal(hub.$('status').className, 'error');
+    assert.notEqual(hub.$('status').textContent, 'Nothing to show');
+  });
+
+  await t.test('missing truncated_kinds with valid next_cursor fails', async () => {
+    hub.answer({ 'view.findings.list': { items: [], next_cursor: null, as_of_ms: 1 } });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^Request failed:/);
+    assert.equal(hub.$('status').className, 'error');
+    assert.notEqual(hub.$('status').textContent, 'Nothing to show');
+  });
+
+  await t.test('string truncated_kinds fails', async () => {
+    hub.answer({ 'view.findings.list': { items: [], next_cursor: null, as_of_ms: 1, truncated_kinds: 'budget_low' } });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^Request failed:/);
+    assert.equal(hub.$('status').className, 'error');
+  });
+
+  await t.test('non-string element in truncated_kinds fails', async () => {
+    hub.answer({ 'view.findings.list': { items: [], next_cursor: null, as_of_ms: 1, truncated_kinds: ['budget_low', 123] } });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^Request failed:/);
+    assert.equal(hub.$('status').className, 'error');
+  });
+
+  await t.test('empty string element in truncated_kinds fails', async () => {
+    hub.answer({ 'view.findings.list': { items: [], next_cursor: null, as_of_ms: 1, truncated_kinds: [''] } });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^Request failed:/);
+    assert.equal(hub.$('status').className, 'error');
+  });
+
+  await t.test('empty items with non-empty truncated_kinds reports incomplete', async () => {
+    hub.answer({ 'view.findings.list': page([], { truncated_kinds: ['budget_low'] }) });
+    await hub.open('Findings');
+    assert.notEqual(hub.$('status').textContent, 'Nothing to show');
+    assert.match(hub.$('status').textContent, /incomplete/i);
+    assert.equal(hub.pairs(hub.$('summary'))['truncated kinds'], 'budget_low');
+  });
+
+  await t.test('empty items with next_cursor reports incomplete', async () => {
+    hub.answer({ 'view.findings.list': page([], { next_cursor: 'cur-next', truncated_kinds: [] }) });
+    await hub.open('Findings');
+    assert.notEqual(hub.$('status').textContent, 'Nothing to show');
+    assert.match(hub.$('status').textContent, /incomplete/i);
+    assert.equal(hub.$('pager').find('button').length, 1);
+  });
+
+  await t.test('complete empty response shows Nothing to show', async () => {
+    hub.answer({ 'view.findings.list': page([], { next_cursor: null, truncated_kinds: [] }) });
+    await hub.open('Findings');
+    assert.equal(hub.$('status').textContent, 'Nothing to show');
+    assert.equal(hub.$('status').className, '');
+  });
+
+  await t.test('non-empty items with truncation or next_cursor also marks status incomplete', async () => {
+    const one = RESPONSES['view.findings.list'].items[0];
+    hub.answer({ 'view.findings.list': page([one], { next_cursor: 'cur-2', truncated_kinds: ['budget_low'] }) });
+    await hub.open('Findings');
+    assert.match(hub.$('status').textContent, /^1 shown.*incomplete/i);
+  });
+});
+
+test('non-array items fails and failed pagination or re-query clears stale items', async (t) => {
+  const hub = await setup(t);
+
+  // items is not an array -> Request failed.
+  hub.answer({ 'view.jobs.list': { items: 'bad', next_cursor: null, as_of_ms: 1 } });
+  await hub.open('Jobs');
+  assert.match(hub.$('status').textContent, /^Request failed:/);
+  assert.equal(hub.$('status').className, 'error');
+  assert.equal(hub.$('items').children.length, 0);
+
+  // Load page 1 of Findings cleanly, then fail on Next page -> old list/summary/pager must clear.
+  const one = RESPONSES['view.findings.list'].items[0];
+  hub.answer({ 'view.findings.list': page([one], { next_cursor: 'cur-p2', truncated_kinds: ['budget_low'] }) });
+  await hub.open('Findings');
+  assert.equal(hub.$('items').children.length, 1);
+  assert.equal(hub.$('summary').children.length, 1);
+  assert.equal(hub.$('pager').children.length, 1);
+
+  hub.mock.override = (_req, res) => { res.writeHead(500); res.end('{"error":{"code":"internal"}}'); };
+  await hub.press(hub.$('pager'), 'Next page');
+  assert.equal(hub.$('status').textContent, 'Request failed: 500 internal');
+  assert.equal(hub.$('items').children.length, 0);
+  assert.equal(hub.$('summary').children.length, 0);
+  assert.equal(hub.$('pager').children.length, 0);
+
+  // Load page 1 again, then fail on re-query submit -> old list must clear.
+  hub.answer({ 'view.findings.list': page([one], { next_cursor: null, truncated_kinds: [] }) });
+  await hub.open('Findings');
+  assert.equal(hub.$('items').children.length, 1);
+  hub.mock.override = (_req, res) => { res.writeHead(503); res.end('{"error":{"code":"unavailable"}}'); };
+  await hub.submit({ severity: 'warn' });
+  assert.equal(hub.$('status').textContent, 'Request failed: 503 unavailable');
+  assert.equal(hub.$('items').children.length, 0);
+});
+
+test('late responses for success, failure, and command panel never overwrite newer state', async (t) => {
+  const waitUntil = async (predicate, label, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+
+  // 1 & 2: Late success and late failure on same view must not overwrite newer listing.
+  const hub = await setup(t);
+  const held = [];
+  let seq = 0;
+  let fastAnswered = 0;
+  hub.mock.override = (req, res) => {
+    const body = JSON.parse(req.body);
+    seq += 1;
+    if (body.severity === 'slow-ok') {
+      held.push(() => {
+        res.writeHead(200);
+        res.end(JSON.stringify(page([{ ...RESPONSES['view.findings.list'].items[0], finding_key: '1'.repeat(32) }], { truncated_kinds: [] })));
+      });
+    } else if (body.severity === 'slow-fail') {
+      held.push(() => {
+        res.writeHead(500);
+        res.end('{"error":{"code":"late_boom"}}');
+      });
+    } else {
+      res.writeHead(200);
+      res.end(JSON.stringify(page([{ ...RESPONSES['view.findings.list'].items[0], finding_key: '9'.repeat(32) }], { truncated_kinds: [] })));
+      fastAnswered += 1;
+    }
+  };
+  await hub.open('Findings');
+  // Fire slow-ok first (do not settle), then fast newer query.
+  const inputs = hub.$('filters').find('input');
+  const sev = inputs.find((i) => i.name === 'severity');
+  sev.value = 'slow-ok';
+  hub.$('filters').onsubmit({ preventDefault() {} });
+  await waitUntil(() => held.length >= 1, 'slow-ok request to reach mock');
+  const fastTarget1 = fastAnswered + 1;
+  sev.value = 'fast';
+  hub.$('filters').onsubmit({ preventDefault() {} });
+  await waitUntil(
+    () => fastAnswered >= fastTarget1 && hub.pairs(hub.$('items')).finding_key === '9'.repeat(32) && hub.$('status').textContent === '1 shown',
+    'fast query #1 to render',
+  );
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '9'.repeat(32));
+  held.shift()();
+  await hub.settle();
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '9'.repeat(32));
+  assert.equal(hub.$('status').textContent, '1 shown');
+
+  // Now fire slow-fail first, then fast newer query; releasing slow-fail must not overwrite status.
+  sev.value = 'slow-fail';
+  hub.$('filters').onsubmit({ preventDefault() {} });
+  await waitUntil(() => held.length >= 1, 'slow-fail request to reach mock');
+  const fastTarget2 = fastAnswered + 1;
+  sev.value = 'fast';
+  hub.$('filters').onsubmit({ preventDefault() {} });
+  await waitUntil(
+    () => fastAnswered >= fastTarget2 && hub.pairs(hub.$('items')).finding_key === '9'.repeat(32) && hub.$('status').textContent === '1 shown',
+    'fast query #2 to render',
+  );
+  assert.equal(hub.$('status').textContent, '1 shown');
+  held.shift()();
+  await hub.settle();
+  assert.equal(hub.$('status').textContent, '1 shown');
+  assert.equal(hub.pairs(hub.$('items')).finding_key, '9'.repeat(32));
+  assert.ok(seq >= 4);
+
+  // 3: Late command render (both success and failure) must not overwrite a newer command panel.
+  const doc = fakeDocument(new URL('index.html', STATIC));
+  const pendingRenders = [];
+  let failStale = false;
+  const itemA = { ...RESPONSES['view.findings.list'].items[0], finding_key: 'a'.repeat(32) };
+  const itemB = { ...RESPONSES['view.findings.list'].items[0], finding_key: 'b'.repeat(32) };
+  const customFetch = (path, options) => {
+    if (path === '/api/view/view.findings.list') {
+      return Promise.resolve(new Response(JSON.stringify(page([itemA, itemB], { truncated_kinds: [] })), { status: 200 }));
+    }
+    if (path === '/api/commands/render') {
+      const req = JSON.parse(options.body);
+      if (req.payload.finding_key === 'a'.repeat(32)) {
+        const shouldFail = failStale;
+        return new Promise((resolve) => {
+          pendingRenders.push(() => resolve(shouldFail
+            ? new Response('{"error":{"code":"late_render_err"}}', { status: 500 })
+            : new Response(JSON.stringify({ command: 'STALE_CMD_A', request_sha256: '1'.repeat(64) }), { status: 200 })));
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ command: 'FRESH_CMD_B', request_sha256: '2'.repeat(64) }), { status: 200 }));
+    }
+    return Promise.resolve(new Response('{}', { status: 404 }));
+  };
+  start({ document: doc, fetch: customFetch });
+  doc.getElementById('views').children.find((n) => n.textContent === 'Findings').click();
+  await waitUntil(
+    () => doc.getElementById('items').find('button').filter((b) => b.textContent === 'Show acknowledge command').length === 2,
+    'findings items with acknowledge buttons',
+  );
+  const ackButtons = doc.getElementById('items').find('button').filter((b) => b.textContent === 'Show acknowledge command');
+  assert.equal(ackButtons.length, 2);
+  // Click A (held success), then click B (completes immediately), then release A.
+  ackButtons[0].click();
+  await waitUntil(() => pendingRenders.length === 1, 'pending render A (success)');
+  ackButtons[1].click();
+  await waitUntil(() => /FRESH_CMD_B/.test(doc.getElementById('command').textContent), 'fresh command B render #1');
+  pendingRenders.shift()();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.match(doc.getElementById('command').textContent, /FRESH_CMD_B/);
+  assert.ok(!doc.getElementById('command').textContent.includes('STALE_CMD_A'));
+
+  // Repeat with late command render failure: must also not overwrite FRESH_CMD_B.
+  failStale = true;
+  ackButtons[0].click();
+  await waitUntil(() => pendingRenders.length === 1, 'pending render A (failure)');
+  ackButtons[1].click();
+  await waitUntil(() => /FRESH_CMD_B/.test(doc.getElementById('command').textContent), 'fresh command B render #2');
+  pendingRenders.shift()();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.match(doc.getElementById('command').textContent, /FRESH_CMD_B/);
+  assert.ok(!doc.getElementById('command').textContent.includes('late_render_err'));
+});
+
+test('command panel receives focus, exposes live region, and wraps long digests', async (t) => {
+  const hub = await setup(t);
+  await hub.open('Findings');
+  assert.equal(hub.document.activeElement, null);
+  await hub.press(hub.$('items'), 'Show acknowledge command');
+  assert.equal(hub.document.activeElement, hub.$('command'));
+  assert.ok(hub.$('command').focused >= 1);
+
+  // Command panel must also receive focus when command rendering fails.
+  const errDoc = fakeDocument(new URL('index.html', STATIC));
+  const one = RESPONSES['view.findings.list'].items[0];
+  start({
+    document: errDoc,
+    fetch: (path) => {
+      if (path === '/api/view/view.findings.list') {
+        return Promise.resolve(new Response(JSON.stringify(page([one], { truncated_kinds: [] })), { status: 200 }));
+      }
+      if (path === '/api/commands/render') {
+        return Promise.resolve(new Response('{"error":{"code":"render_boom"}}', { status: 500 }));
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    },
+  });
+  errDoc.getElementById('views').children.find((n) => n.textContent === 'Findings').click();
+  for (let i = 0; i < 40 && errDoc.getElementById('items').find('button').length === 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const errBtn = errDoc.getElementById('items').find('button').find((b) => b.textContent === 'Show acknowledge command');
+  assert.ok(errBtn);
+  errBtn.click();
+  for (let i = 0; i < 40 && !/No command:/.test(errDoc.getElementById('command').textContent); i += 1) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.match(errDoc.getElementById('command').textContent, /No command: 500 render_boom/);
+  assert.equal(errDoc.activeElement, errDoc.getElementById('command'));
+  assert.ok(errDoc.getElementById('command').focused >= 1);
+
+  const html = readFileSync(new URL('index.html', STATIC), 'utf8');
+  assert.match(html, /<section[^>]*id="command"[^>]*tabindex="-1"/);
+  assert.match(html, /<section[^>]*id="command"[^>]*aria-live="polite"/);
+  const css = readFileSync(new URL('app.css', STATIC), 'utf8');
+  assert.match(css, /dl\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*max-content\)\s+minmax\(0,\s*1fr\)/);
+  assert.match(css, /dt\s*\{[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(css, /#command\s+p\s*\{[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(css, /pre\s*\{[^}]*box-sizing:\s*border-box/);
+  assert.match(css, /pre\s*\{[^}]*max-width:\s*100%/);
+});
+
+test('findings fails closed when truncated_kinds is valid but next_cursor is missing or non-string', async (t) => {
+  const hub = await setup(t);
+  for (const [label, body] of [
+    ['missing next_cursor with empty truncated_kinds', { items: [], as_of_ms: 1, truncated_kinds: [] }],
+    ['missing next_cursor with populated truncated_kinds', { items: [], as_of_ms: 1, truncated_kinds: ['budget_low'] }],
+    ['empty string next_cursor', { items: [], next_cursor: '', as_of_ms: 1, truncated_kinds: [] }],
+    ['numeric next_cursor', { items: [], next_cursor: 42, as_of_ms: 1, truncated_kinds: [] }],
+    ['boolean next_cursor', { items: [], next_cursor: false, as_of_ms: 1, truncated_kinds: ['budget_low'] }],
+    ['object next_cursor', { items: [], next_cursor: {}, as_of_ms: 1, truncated_kinds: [] }],
+  ]) {
+    // Prime with a valid listing first so we also prove stale items are cleared.
+    hub.answer({ 'view.findings.list': RESPONSES['view.findings.list'] });
+    await hub.open('Findings');
+    assert.equal(hub.$('items').children.length, 1, label);
+
+    hub.answer({ 'view.findings.list': body });
+    await hub.submit({});
+    assert.match(hub.$('status').textContent, /^Request failed:/, label);
+    assert.equal(hub.$('status').className, 'error', label);
+    assert.equal(hub.$('items').children.length, 0, label);
+    assert.equal(hub.$('pager').children.length, 0, label);
+  }
 });
