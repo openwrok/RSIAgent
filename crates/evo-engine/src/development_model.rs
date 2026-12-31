@@ -1501,6 +1501,7 @@ async fn check_active_routing_binding(
     let Some(binding) = s.current_routing_binding(ctx).await? else {
         return Ok(None);
     };
+    // Stage table lookup via RoutingPolicy, not an HTTP route.
     let StageRoute::Service { service_id } = evo_core::routing::RoutingPolicy::route(
         &binding.policy,
         RoutingStage::DevelopmentExecution,
@@ -1612,28 +1613,22 @@ async fn verify_live_execution_preconditions(
     {
         return Err(Error::Conflict("configuration_mismatch".into()));
     }
-    if mode == PreconditionMode::Reuse {
-        let available = live_root_available_micros(&live_root)?;
-        let needed = u128::try_from(max_cost_micros).map_err(|_| Error::Budget)?;
-        if available < needed {
-            return Err(Error::Budget);
-        }
-        if let Some(active_plan) = s
+    if mode == PreconditionMode::Reuse
+        && let Some(active_plan) = s
             .active_root_stage_plan(ctx, &c.record.billing_scope)
             .await?
+    {
+        let Some(control_ref) = s
+            .root_stage_plan_control_ref(ctx, CONTROL_KIND, &c.record.id)
+            .await?
+        else {
+            return Err(Error::Budget);
+        };
+        if control_ref.billing_scope != c.record.billing_scope
+            || control_ref.binding_seq != active_plan.seq
+            || control_ref.plan_digest != active_plan.plan_digest
         {
-            let Some(control_ref) = s
-                .root_stage_plan_control_ref(ctx, CONTROL_KIND, &c.record.id)
-                .await?
-            else {
-                return Err(Error::Budget);
-            };
-            if control_ref.billing_scope != c.record.billing_scope
-                || control_ref.binding_seq != active_plan.seq
-                || control_ref.plan_digest != active_plan.plan_digest
-            {
-                return Err(Error::Budget);
-            }
+            return Err(Error::Budget);
         }
     }
     Ok(max_cost_micros)
@@ -3080,7 +3075,7 @@ mod tests {
     use evo_core::optimization::{OptimizationTrace, TraceOutcome};
     use evo_core::routing::SamplingProfile;
     use evo_storage::budget::{RootBudgetAuthorization, parse_root_budget_amend};
-    use evo_storage::routing::ServiceRegistration;
+    use evo_storage::routing::{ServiceRegistration, parse_routing_bind_request};
     use evo_storage::sqlx;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -4098,5 +4093,154 @@ mod tests {
             "{err:?}"
         );
         s.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_routing_binding_changed_after_reservation_releases_cleanly() {
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let (_frozen, wire, call, fence) = w.reserve_parent().await;
+
+        // Register a second active service and bind development_execution to it while
+        // the original "svc-dev" remains active so only the pre-dispatch binding check fires.
+        let alt_reg = make_service_registration(
+            "svc-dev-alt",
+            &srv.endpoint,
+            "unit-alt-model",
+            "temperature_zero_v1",
+        );
+        let mut stages = serde_json::Map::new();
+        for stage in evo_core::routing::RoutingStage::ALL {
+            let entry = if stage == RoutingStage::DevelopmentExecution {
+                json!({"mode": "service", "service_id": "svc-dev-alt"})
+            } else {
+                json!({"mode": "none"})
+            };
+            stages.insert(stage.as_str().into(), entry);
+        }
+        let bind_req = parse_routing_bind_request(&json!({
+            "request_key": "unit-rebind-dev-alt",
+            "expected_current_binding_seq": 0,
+            "policy": {
+                "schema": "rsia.model_routing_policy.v1",
+                "namespace": "n",
+                "sampling_profile": "temperature_zero_v1",
+                "stages": stages,
+            },
+        }))
+        .unwrap();
+        let mut s = w.store.session().await.unwrap();
+        s.insert_service_registration(
+            &w.admin,
+            "svc-dev-alt",
+            &alt_reg.registration_json,
+            &alt_reg.registration_digest,
+            "reg-svc-dev-alt",
+            &hash(b"reg-svc-dev-alt"),
+            2,
+        )
+        .await
+        .unwrap();
+        s.bind_routing_policy(&w.admin, &bind_req, &transport_code_digest(), 3)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+
+        let err = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (
+                &w.control.record.tasks[0],
+                &w.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &call,
+            &fence,
+            &wire,
+            &w.transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+            "{err:?}"
+        );
+        assert_eq!(srv.count(), 0);
+        assert_eq!(w.snapshot().await, (1, 0, 0));
+        assert_eq!(
+            w.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.configuration_mismatch".into())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_root_budget_pricing_currency_or_id_changed_releases_cleanly() {
+        for (label, sql) in [
+            (
+                "pricing_version",
+                "UPDATE root_budgets SET pricing_version = 'unit-price-v2' WHERE billing_scope = 'unit-scope'",
+            ),
+            (
+                "currency",
+                "UPDATE root_budgets SET currency = 'EUR' WHERE billing_scope = 'unit-scope'",
+            ),
+            (
+                "root_budget_id",
+                "UPDATE root_budgets SET root_budget_id = 'other-unit-root' WHERE billing_scope = 'unit-scope'",
+            ),
+        ] {
+            let srv = UnitLoopback::spawn("ANSWER: unused".into());
+            let w = UnitWorld::open(&srv.endpoint).await;
+            let (_frozen, wire, call, fence) = w.reserve_parent().await;
+
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", w.path.display()))
+                .await
+                .unwrap();
+            sqlx::query(sql).execute(&pool).await.unwrap();
+            pool.close().await;
+
+            let err = begin_model_dispatch(
+                &w.store,
+                &w.executor,
+                &w.control,
+                &w.request,
+                (
+                    &w.control.record.tasks[0],
+                    &w.control.cases[0],
+                    DevelopmentSide::Parent,
+                ),
+                &call,
+                &fence,
+                &wire,
+                &w.transport,
+                DispatchAuthority::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+                "case {label}: expected configuration_mismatch, got {err:?}"
+            );
+            assert_eq!(srv.count(), 0, "case {label}: must not dispatch");
+            assert_eq!(
+                w.snapshot().await,
+                (1, 0, 0),
+                "case {label}: reservation must be released back to zero"
+            );
+            assert_eq!(
+                w.call_state(&call.call_id).await,
+                (
+                    "released".into(),
+                    Some("development_pre_dispatch_v1.configuration_mismatch".into())
+                ),
+                "case {label}: terminal_reason must record pre-dispatch release"
+            );
+        }
     }
 }
