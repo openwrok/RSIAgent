@@ -34,7 +34,11 @@ use evo_core::holdout::{
 };
 use evo_core::optimization::{OptimizationTrace, TraceOutcome};
 use evo_core::sequential::{AlphaAllocation, FormalClaimKind, ResearchFamilyAlphaPlan};
-use evo_core::{Context, Role, Strategy, canonical_fingerprint, fingerprint, hash};
+use evo_core::{
+    ArtifactKind, Context, Error, FailureClass, Feedback, Outcome, Prepare, Proposal, Role,
+    Strategy, canonical_fingerprint, fingerprint, hash,
+};
+use evo_engine::dispatch::ManagementDispatcher;
 use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
 use evo_engine::formal_authority::{
     CONTROL_PRINCIPAL_ACTION_SCHEMA, CompilerInputRequest, EmptyRootAuthorization,
@@ -50,25 +54,26 @@ use evo_engine::model::FormalTaskRequest;
 use evo_engine::release_store::{
     CompletePrepareRunRequest, CurrentStageBundleRequest, PROFILE_POINTER_SCHEMA,
     PersistentProfilePointer, PersistentRelease, PersistentReleaseState, ReleaseStore,
-    TypedSourceRef,
+    TrustedHostExecutionEvidence, TypedSourceRef,
 };
+use evo_engine::service::HostService;
 use evo_engine::streaming_evaluator::{
     EvaluationEvidenceScope, EvaluationTargetKind, ExecutionReceiptRequest, ExecutionSide,
     FixedGraderMethod, FixedGraderSpec, FrozenOracleEntry, GraderReceiptRequest,
     IndependentEvaluationControl, IssueTicketRequest, ProtectedHoldoutRecordV2, ProtectedInputRef,
     RegisteredEvaluationControlV3, StartExecutionRequest,
 };
-use evo_http::{IDENTITIES_SCHEMA_V1, PrepareConfigTable};
+use evo_http::{AuthIdentity, AuthRegistry, HttpState, IDENTITIES_SCHEMA_V1, PrepareConfigTable};
 use evo_storage::budget::{
     BudgetArtifact, BudgetCallFence, BudgetCallReservation, BudgetExecutionProvenance, BudgetStage,
     E05TicketWitness, ModelCallSettlementEvidence, RootBudgetAuthorization,
     RootStagePlanBindRequest, StagePlanAttribution, UsageCharge,
 };
-use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+use evo_storage::sqlx::{self, Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
 use evo_storage::{Session, Store};
 use rmcp::serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -83,7 +88,11 @@ const TOK_ADMIN: &str = "tok_chain_admin_secret_0123456789abcdef0";
 const GRADER_KEY: &str = "RSIA_SERVE_CHAIN_GRADER_KEY";
 const GRADER_SECRET: &str = "serve-chain-grader-secret-32bytes!";
 const CHILD_ENV: &str = "RSIA_SERVE_CHAIN_E2E_CHILD";
+const CHILD_ENV_EIGHT: &str = "RSIA_SERVE_CHAIN_EIGHT_CHILD";
 const DONE_MARKER: &str = "RSIA-SERVE-CHAIN-E2E-OK";
+const DONE_MARKER_EIGHT: &str = "RSIA-SERVE-CHAIN-EIGHT-OK";
+const TOK_HOST: &str = "tok_chain_host_secret_0123456789abcdef01";
+const TOK_AGENT: &str = "tok_chain_agent_secret_0123456789abcdef0";
 const ACTIVE_SKILL_CONTENT: &str = "serve-chain-active-skill";
 const MANDATORY_CTX: &str = "serve-chain-mandatory-context";
 
@@ -1962,4 +1971,810 @@ async fn serve_startup_walks_active_pointer_chain_logs_stderr_blocks_only_failed
         "repaired startup must emit zero failure lines, got:\n{stderr2}"
     );
     println!("{DONE_MARKER}");
+}
+
+async fn dump_sqlite_all_tables(db_path: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(db_path))
+        .await
+        .unwrap();
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let mut out = BTreeMap::new();
+    for table in tables {
+        let pragma = format!("PRAGMA table_info(\"{table}\")");
+        let cols: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(pragma))
+            .fetch_all(&mut conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+        let mut rows_str = if cols.is_empty() {
+            Vec::new()
+        } else {
+            let expr = cols
+                .iter()
+                .map(|c| format!("quote(\"{c}\")"))
+                .collect::<Vec<_>>()
+                .join(" || '|' || ");
+            let q = format!("SELECT {expr} FROM \"{table}\"");
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(q))
+                .fetch_all(&mut conn)
+                .await
+                .unwrap()
+        };
+        rows_str.sort();
+        out.insert(table, rows_str);
+    }
+    conn.close().await.unwrap();
+    out
+}
+
+async fn spawn_in_process_http_router(
+    service: HostService,
+    prepare_config: evo_engine::service::CompleteHostPrepareConfig,
+) -> (tokio::task::JoinHandle<()>, String) {
+    let auth = AuthRegistry::from_plaintext(vec![
+        (
+            TOK_AGENT.into(),
+            AuthIdentity::new(NS, "agent-eight", Role::Agent).unwrap(),
+        ),
+        (
+            TOK_HOST.into(),
+            AuthIdentity::new(NS, "service-host", Role::Host).unwrap(),
+        ),
+        (
+            TOK_ADMIN.into(),
+            AuthIdentity::new(NS, "service-admin", Role::Admin).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let management = ManagementDispatcher::with_optimization_runtime(
+        service.store().clone(),
+        auth.management_contexts().unwrap(),
+        None,
+    )
+    .unwrap();
+    let router = evo_http::router(HttpState {
+        service,
+        prepare_config,
+        auth,
+        management,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (handle, base_url)
+}
+
+fn evidence_for_snapshot(
+    snap: &evo_engine::release_store::LoadedRunApplicationSnapshot,
+) -> TrustedHostExecutionEvidence {
+    TrustedHostExecutionEvidence {
+        actual_request_material: snap.request_material.clone(),
+        environment_digest: snap.environment_digest.clone(),
+        host_surface_digest: snap.host_surface_digest.clone(),
+        host_capabilities_digest: snap.host_capabilities_digest.clone(),
+        offered: vec![],
+        attached: vec![],
+        used: vec![],
+        execution_receipt_id: None,
+        truncated: false,
+    }
+}
+
+/// Verifies that sinking the startup-blocked profile check into `ReleaseStore`
+/// (`validate_run_snapshot_source_in_session` and `prepare_run_material`)
+/// blocks ALL eight runtime entrypoints on a release-backed run from before
+/// restart with exact Conflict and full-DB zero writes, while allowing all
+/// three negative controls (another `profile_id`, a release-less run on the
+/// same blocked `profile_id`, and all eight entrypoints after repairing the
+/// broken registration version and restarting).
+///
+/// Removing the two `ReleaseStore` checks turns all eight blocked-phase
+/// assertions RED simultaneously (`plan2:RV-180`, `plan2:UV-38`).
+#[tokio::test]
+async fn blocked_registration_chain_refuses_all_eight_runtime_entrypoints_and_allows_three_controls()
+ {
+    if std::env::var(CHILD_ENV_EIGHT).as_deref() != Ok("1") {
+        let scratch = TempScratch::new("eight-parent");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "blocked_registration_chain_refuses_all_eight_runtime_entrypoints_and_allows_three_controls",
+                "--nocapture",
+            ])
+            .current_dir(scratch.path())
+            .env(CHILD_ENV_EIGHT, "1")
+            .env(GRADER_KEY, GRADER_SECRET)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(DONE_MARKER_EIGHT),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    Box::pin(run_blocked_registration_chain_eight_entrypoints_child()).await;
+}
+
+async fn run_blocked_registration_chain_eight_entrypoints_child() {
+    let workspace = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let data_dir = workspace.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::set_permissions(&data_dir, Permissions::from_mode(0o700)).unwrap();
+    let db_path = data_dir.join("rsia.sqlite3");
+
+    let broken_profile_id = "default:hc-a:http";
+    let healthy_profile_id = "default:hc-b:http";
+    let svc_admin = Context::new(NS, "service-admin", Role::Admin).unwrap();
+    let svc_host = Context::new(NS, "service-host", Role::Host).unwrap();
+    let agent_ctx = Context::new(NS, "agent-eight", Role::Agent).unwrap();
+
+    let req_a_rel = Prepare {
+        request_key: "eight-pre-restart-a-rel".into(),
+        goal: "pre-restart release-backed run on broken profile".into(),
+        capabilities: vec![],
+    };
+    let req_a_norel = Prepare {
+        request_key: "eight-pre-restart-a-norel".into(),
+        goal: "pre-restart release-less run on broken profile".into(),
+        capabilities: vec![],
+    };
+    let req_b = Prepare {
+        request_key: "eight-pre-restart-b".into(),
+        goal: "pre-restart run on unrelated healthy profile".into(),
+        capabilities: vec![],
+    };
+
+    // Phase 0 (chain intact): seed active release on `broken_profile_id` with
+    // v1 -> v2 -> v3 chain (active release pinned to v1), and prepare pre-restart
+    // runs across all three cases before deleting v2.
+    let (
+        regver_v2_id,
+        cfg_a,
+        cfg_a_norel,
+        cfg_b,
+        prep_a_rel,
+        snap_a_rel,
+        prep_a_norel,
+        snap_a_norel,
+        prep_b,
+        snap_b,
+        direct_req_a,
+    ) = Box::pin(async {
+        let store = Store::open(&db_path).await.unwrap();
+        register_surface(&svc_admin, &store, "hc-a-surf", "hc-a", "1.0.0").await;
+        register_surface(&svc_admin, &store, "hc-b-surf", "hc-b", "1.0.0").await;
+        let pairs: BTreeSet<(String, String)> = [
+            ("hc-a".to_string(), "http".to_string()),
+            ("hc-b".to_string(), "http".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let table = PrepareConfigTable::build_from_store(&svc_admin, &store, "default", &pairs)
+            .await
+            .unwrap();
+        let cfg_a = table.get("hc-a", "http").unwrap();
+        let cfg_b = table.get("hc-b", "http").unwrap();
+        assert_eq!(cfg_a.profile_id, broken_profile_id);
+        assert_eq!(cfg_b.profile_id, healthy_profile_id);
+        let mut cfg_a_norel = cfg_a.clone();
+        cfg_a_norel.evolution_enabled = false;
+
+        let regver_v2_id = Box::pin(seed_real_active_release_with_three_version_chain(
+            &store,
+            broken_profile_id,
+            &cfg_a,
+            &workspace,
+        ))
+        .await;
+
+        let service = HostService::new(store.clone(), svc_host.clone()).unwrap();
+        let prep_a_rel = Box::pin(service.prepare_complete(&agent_ctx, req_a_rel.clone(), &cfg_a))
+            .await
+            .unwrap();
+        assert_eq!(prep_a_rel.skills.len(), 1);
+        assert_eq!(prep_a_rel.skills[0].content, ACTIVE_SKILL_CONTENT);
+        let snap_a_rel = Box::pin(ReleaseStore::read_run_snapshot(
+            &svc_host,
+            &store,
+            &prep_a_rel.run.id,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(snap_a_rel.release_id.as_deref(), Some("rel-serve-chain-v1"));
+
+        let prep_a_norel =
+            Box::pin(service.prepare_complete(&agent_ctx, req_a_norel.clone(), &cfg_a_norel))
+                .await
+                .unwrap();
+        assert!(prep_a_norel.skills.is_empty());
+        let snap_a_norel = Box::pin(ReleaseStore::read_run_snapshot(
+            &svc_host,
+            &store,
+            &prep_a_norel.run.id,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(snap_a_norel.release_id, None);
+
+        let prep_b = Box::pin(service.prepare_complete(&agent_ctx, req_b.clone(), &cfg_b))
+            .await
+            .unwrap();
+        let snap_b = Box::pin(ReleaseStore::read_run_snapshot(
+            &svc_host,
+            &store,
+            &prep_b.run.id,
+        ))
+        .await
+        .unwrap();
+
+        let direct_req_a = CompletePrepareRunRequest {
+            run_id: "eight-direct-run-a".into(),
+            profile_id: cfg_a.profile_id.clone(),
+            system_snapshot: cfg_a.system_snapshot.clone(),
+            host_surface_id: cfg_a.host_surface_id.clone(),
+            host_capabilities: cfg_a.host_capabilities.clone(),
+            task_input_digest: hash(b"eight-direct-a"),
+            evolution_enabled: true,
+            capability_level: evo_core::contract::CapabilityLevel::ToolOnly,
+        };
+        let direct_snap_a = Box::pin(ReleaseStore::prepare_complete_run(
+            &svc_host,
+            &store,
+            direct_req_a.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_snap_a.release_id.as_deref(),
+            Some("rel-serve-chain-v1")
+        );
+
+        store.close().await;
+        (
+            regver_v2_id,
+            cfg_a,
+            cfg_a_norel,
+            cfg_b,
+            prep_a_rel,
+            snap_a_rel,
+            prep_a_norel,
+            snap_a_norel,
+            prep_b,
+            snap_b,
+            direct_req_a,
+        )
+    })
+    .await;
+
+    // Delete ONLY middle version `regver_v2` (leaving v1 pinned by active release
+    // and v3 latest intact) so ONLY the startup chain walk catches the break.
+    let (v2_owner, v2_body, v2_rev): (String, String, i64) = {
+        let mut conn =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db_path))
+                .await
+                .unwrap();
+        let row: (String, String, i64) = sqlx::query_as(
+            "SELECT owner, body, revision FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(NS)
+        .bind(&regver_v2_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM objects WHERE namespace=? AND kind='artifact' AND id=?")
+            .bind(NS)
+            .bind(&regver_v2_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        row
+    };
+
+    // Phase 1 (restarted with broken v2): startup check populates Store's
+    // process-local blocked set with ONLY `broken_profile_id`.
+    let assert_startup_conflict = |label: &str, err: Error| {
+        assert!(
+            matches!(
+                err,
+                Error::Conflict(ref msg)
+                    if msg == "active release registration chain failed startup validation"
+            ),
+            "{label}: expected startup chain Conflict, got {err:?}"
+        );
+    };
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    Box::pin(async {
+        let store = Store::open(&db_path).await.unwrap();
+        let (service, report) = Box::pin(
+            HostService::new(store.clone(), svc_host.clone())
+                .unwrap()
+                .validate_startup_pointer_registration_chains(&svc_admin),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report.blocked_profile_ids(),
+            BTreeSet::from([broken_profile_id.to_owned()])
+        );
+        assert!(
+            store
+                .is_release_profile_blocked(NS, broken_profile_id)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_release_profile_blocked(NS, healthy_profile_id)
+                .unwrap()
+        );
+
+        let (server_handle, base_url) =
+            spawn_in_process_http_router(service.clone(), cfg_a.clone()).await;
+
+        let db_before = dump_sqlite_all_tables(&db_path).await;
+
+        // 1) POST /v1/host/snapshot on pre-restart run_id -> 409 Conflict, zero writes.
+        let http_snap = client
+            .post(format!("{base_url}/v1/host/snapshot"))
+            .bearer_auth(TOK_HOST)
+            .json(&json!({"run_id": prep_a_rel.run.id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_snap.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            http_snap.json::<Value>().await.unwrap(),
+            json!({"error": {"code": "conflict"}})
+        );
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // 2) Same-key prepare replay on pre-restart run_id -> Conflict, zero writes.
+        let err_replay = Box::pin(service.prepare_complete(&agent_ctx, req_a_rel.clone(), &cfg_a))
+            .await
+            .unwrap_err();
+        assert_startup_conflict("same-key prepare replay", err_replay);
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // 3) New-key prepare on blocked profile -> Conflict, zero writes.
+        let err_new_prep = Box::pin(service.prepare_complete(
+            &agent_ctx,
+            Prepare {
+                request_key: "eight-blocked-new-key".into(),
+                goal: "new key must fail on blocked profile".into(),
+                capabilities: vec![],
+            },
+            &cfg_a,
+        ))
+        .await
+        .unwrap_err();
+        assert_startup_conflict("new-key prepare", err_new_prep);
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // 4) record_application on pre-restart run_id -> Conflict, zero writes.
+        let err_app = Box::pin(service.record_application(
+            &svc_host,
+            &prep_a_rel.run.id,
+            evidence_for_snapshot(&snap_a_rel),
+        ))
+        .await
+        .unwrap_err();
+        assert_startup_conflict("record_application", err_app);
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // 5) record_service_facts on pre-restart run_id -> Conflict, zero writes.
+        let err_facts = Box::pin(service.record_service_facts(&svc_host, &prep_a_rel.run.id))
+            .await
+            .unwrap_err();
+        assert_startup_conflict("record_service_facts", err_facts);
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // 6) feedback on pre-restart run_id -> Conflict, zero writes.
+        let err_fb = Box::pin(service.feedback(
+            &agent_ctx,
+            Feedback {
+                request_key: "eight-blocked-fb".into(),
+                run_id: prep_a_rel.run.id.clone(),
+                outcome: Outcome::Success,
+                details: "must be refused".into(),
+                failure_class: FailureClass::Unknown,
+            },
+        ))
+        .await
+        .unwrap_err();
+        assert_startup_conflict("feedback", err_fb);
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // 7) propose on pre-restart run_id -> Conflict, zero writes.
+        let err_prop = Box::pin(
+            service.propose(
+                &agent_ctx,
+                Proposal {
+                    request_key: "eight-blocked-prop".into(),
+                    run_id: prep_a_rel.run.id.clone(),
+                    kind: ArtifactKind::Improver,
+                    parent_snapshot: prep_a_rel.run.snapshot_id.clone(),
+                    hypothesis: "blocked proposal hypothesis".into(),
+                    applicability: "blocked test".into(),
+                    counterexample: "none".into(),
+                    content: serde_json::to_string(&Strategy {
+                        instruction: "blocked proposal strategy".into(),
+                        ..empty_root_strategy()
+                    })
+                    .unwrap(),
+                    evidence_refs: vec![],
+                    required_capabilities: vec![],
+                    dependencies: vec![],
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_startup_conflict("propose", err_prop);
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // 8a) Direct ReleaseStore::prepare_complete_run replay -> Conflict, zero writes.
+        let err_direct_replay = Box::pin(ReleaseStore::prepare_complete_run(
+            &svc_host,
+            &store,
+            direct_req_a.clone(),
+        ))
+        .await
+        .unwrap_err();
+        assert_startup_conflict(
+            "ReleaseStore::prepare_complete_run replay",
+            err_direct_replay,
+        );
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // 8b) Direct ReleaseStore::prepare_complete_run new run -> Conflict, zero writes.
+        let mut direct_req_a_new = direct_req_a.clone();
+        direct_req_a_new.run_id = "eight-direct-run-a-new".into();
+        let err_direct_new = Box::pin(ReleaseStore::prepare_complete_run(
+            &svc_host,
+            &store,
+            direct_req_a_new,
+        ))
+        .await
+        .unwrap_err();
+        assert_startup_conflict("ReleaseStore::prepare_complete_run new", err_direct_new);
+        assert_eq!(dump_sqlite_all_tables(&db_path).await, db_before);
+
+        // Negative Control 1: another `profile_id` (`default:hc-b:http`) succeeds across all entrypoints.
+        let http_snap_b = client
+            .post(format!("{base_url}/v1/host/snapshot"))
+            .bearer_auth(TOK_HOST)
+            .json(&json!({"run_id": prep_b.run.id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_snap_b.status(), reqwest::StatusCode::OK);
+        Box::pin(service.prepare_complete(&agent_ctx, req_b.clone(), &cfg_b))
+            .await
+            .unwrap();
+        Box::pin(service.prepare_complete(
+            &agent_ctx,
+            Prepare {
+                request_key: "eight-ctrl1-new-b".into(),
+                goal: "other profile new prepare allowed".into(),
+                capabilities: vec![],
+            },
+            &cfg_b,
+        ))
+        .await
+        .unwrap();
+        Box::pin(service.record_application(
+            &svc_host,
+            &prep_b.run.id,
+            evidence_for_snapshot(&snap_b),
+        ))
+        .await
+        .unwrap();
+        Box::pin(service.feedback(
+            &agent_ctx,
+            Feedback {
+                request_key: "eight-ctrl1-fb-b".into(),
+                run_id: prep_b.run.id.clone(),
+                outcome: Outcome::Success,
+                details: "other profile feedback allowed".into(),
+                failure_class: FailureClass::Unknown,
+            },
+        ))
+        .await
+        .unwrap();
+        Box::pin(service.record_service_facts(&svc_host, &prep_b.run.id))
+            .await
+            .unwrap();
+        Box::pin(
+            service.propose(
+                &agent_ctx,
+                Proposal {
+                    request_key: "eight-ctrl1-prop-b".into(),
+                    run_id: prep_b.run.id.clone(),
+                    kind: ArtifactKind::Improver,
+                    parent_snapshot: prep_b.run.snapshot_id.clone(),
+                    hypothesis: "other profile proposal allowed".into(),
+                    applicability: "ctrl1".into(),
+                    counterexample: "none".into(),
+                    content: serde_json::to_string(&Strategy {
+                        instruction: "other profile improver strategy".into(),
+                        ..empty_root_strategy()
+                    })
+                    .unwrap(),
+                    evidence_refs: vec![],
+                    required_capabilities: vec![],
+                    dependencies: vec![],
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        Box::pin(ReleaseStore::prepare_complete_run(
+            &svc_host,
+            &store,
+            CompletePrepareRunRequest {
+                run_id: "eight-ctrl1-direct-b".into(),
+                profile_id: cfg_b.profile_id.clone(),
+                system_snapshot: cfg_b.system_snapshot.clone(),
+                host_surface_id: cfg_b.host_surface_id.clone(),
+                host_capabilities: cfg_b.host_capabilities.clone(),
+                task_input_digest: hash(b"eight-ctrl1-direct-b"),
+                evolution_enabled: true,
+                capability_level: evo_core::contract::CapabilityLevel::ToolOnly,
+            },
+        ))
+        .await
+        .unwrap();
+
+        // Negative Control 2: same blocked `profile_id` WITHOUT a release
+        // (`release_id == None` / `evolution_enabled == false`) succeeds across all entrypoints.
+        let http_snap_norel = client
+            .post(format!("{base_url}/v1/host/snapshot"))
+            .bearer_auth(TOK_HOST)
+            .json(&json!({"run_id": prep_a_norel.run.id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_snap_norel.status(), reqwest::StatusCode::OK);
+        Box::pin(service.prepare_complete(&agent_ctx, req_a_norel.clone(), &cfg_a_norel))
+            .await
+            .unwrap();
+        Box::pin(service.prepare_complete(
+            &agent_ctx,
+            Prepare {
+                request_key: "eight-ctrl2-new-a-norel".into(),
+                goal: "evolution_enabled false allowed on blocked profile".into(),
+                capabilities: vec![],
+            },
+            &cfg_a_norel,
+        ))
+        .await
+        .unwrap();
+        Box::pin(service.record_application(
+            &svc_host,
+            &prep_a_norel.run.id,
+            evidence_for_snapshot(&snap_a_norel),
+        ))
+        .await
+        .unwrap();
+        Box::pin(service.feedback(
+            &agent_ctx,
+            Feedback {
+                request_key: "eight-ctrl2-fb-a-norel".into(),
+                run_id: prep_a_norel.run.id.clone(),
+                outcome: Outcome::Success,
+                details: "release-less feedback allowed".into(),
+                failure_class: FailureClass::Unknown,
+            },
+        ))
+        .await
+        .unwrap();
+        Box::pin(service.record_service_facts(&svc_host, &prep_a_norel.run.id))
+            .await
+            .unwrap();
+        Box::pin(
+            service.propose(
+                &agent_ctx,
+                Proposal {
+                    request_key: "eight-ctrl2-prop-a-norel".into(),
+                    run_id: prep_a_norel.run.id.clone(),
+                    kind: ArtifactKind::Improver,
+                    parent_snapshot: prep_a_norel.run.snapshot_id.clone(),
+                    hypothesis: "release-less proposal allowed".into(),
+                    applicability: "ctrl2".into(),
+                    counterexample: "none".into(),
+                    content: serde_json::to_string(&Strategy {
+                        instruction: "release-less improver strategy".into(),
+                        ..empty_root_strategy()
+                    })
+                    .unwrap(),
+                    evidence_refs: vec![],
+                    required_capabilities: vec![],
+                    dependencies: vec![],
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let direct_norel = Box::pin(ReleaseStore::prepare_complete_run(
+            &svc_host,
+            &store,
+            CompletePrepareRunRequest {
+                run_id: "eight-ctrl2-direct-a-norel".into(),
+                profile_id: cfg_a_norel.profile_id.clone(),
+                system_snapshot: cfg_a_norel.system_snapshot.clone(),
+                host_surface_id: cfg_a_norel.host_surface_id.clone(),
+                host_capabilities: cfg_a_norel.host_capabilities.clone(),
+                task_input_digest: hash(b"eight-ctrl2-direct-a-norel"),
+                evolution_enabled: false,
+                capability_level: evo_core::contract::CapabilityLevel::ToolOnly,
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(direct_norel.release_id, None);
+
+        server_handle.abort();
+        store.close().await;
+    })
+    .await;
+
+    // Negative Control 3: restore `regver_v2` and restart; all eight entrypoints
+    // on `broken_profile_id` resume succeeding cleanly.
+    {
+        let mut conn =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db_path))
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES(?,'artifact',?,?,?,?)",
+        )
+        .bind(NS)
+        .bind(&regver_v2_id)
+        .bind(&v2_owner)
+        .bind(&v2_body)
+        .bind(v2_rev)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    Box::pin(async {
+        let store = Store::open(&db_path).await.unwrap();
+        let (service, report) = Box::pin(
+            HostService::new(store.clone(), svc_host.clone())
+                .unwrap()
+                .validate_startup_pointer_registration_chains(&svc_admin),
+        )
+        .await
+        .unwrap();
+        assert!(report.failures.is_empty());
+        assert!(
+            !store
+                .is_release_profile_blocked(NS, broken_profile_id)
+                .unwrap()
+        );
+
+        let (server_handle, base_url) =
+            spawn_in_process_http_router(service.clone(), cfg_a.clone()).await;
+
+        let http_snap_ok = client
+            .post(format!("{base_url}/v1/host/snapshot"))
+            .bearer_auth(TOK_HOST)
+            .json(&json!({"run_id": prep_a_rel.run.id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_snap_ok.status(), reqwest::StatusCode::OK);
+
+        let replayed_ok = Box::pin(service.prepare_complete(&agent_ctx, req_a_rel, &cfg_a))
+            .await
+            .unwrap();
+        assert_eq!(replayed_ok.skills.len(), 1);
+        assert_eq!(replayed_ok.skills[0].content, ACTIVE_SKILL_CONTENT);
+
+        let new_ok = Box::pin(service.prepare_complete(
+            &agent_ctx,
+            Prepare {
+                request_key: "eight-ctrl3-repaired-new".into(),
+                goal: "repaired profile delivers active release".into(),
+                capabilities: vec![],
+            },
+            &cfg_a,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(new_ok.skills.len(), 1);
+        assert_eq!(new_ok.skills[0].content, ACTIVE_SKILL_CONTENT);
+
+        Box::pin(service.record_application(
+            &svc_host,
+            &prep_a_rel.run.id,
+            evidence_for_snapshot(&snap_a_rel),
+        ))
+        .await
+        .unwrap();
+        Box::pin(service.feedback(
+            &agent_ctx,
+            Feedback {
+                request_key: "eight-ctrl3-repaired-fb".into(),
+                run_id: prep_a_rel.run.id.clone(),
+                outcome: Outcome::Success,
+                details: "repaired profile feedback succeeds".into(),
+                failure_class: FailureClass::Unknown,
+            },
+        ))
+        .await
+        .unwrap();
+        Box::pin(service.record_service_facts(&svc_host, &prep_a_rel.run.id))
+            .await
+            .unwrap();
+        Box::pin(
+            service.propose(
+                &agent_ctx,
+                Proposal {
+                    request_key: "eight-ctrl3-repaired-prop".into(),
+                    run_id: prep_a_rel.run.id.clone(),
+                    kind: ArtifactKind::Improver,
+                    parent_snapshot: prep_a_rel.run.snapshot_id.clone(),
+                    hypothesis: "repaired profile proposal succeeds".into(),
+                    applicability: "ctrl3".into(),
+                    counterexample: "none".into(),
+                    content: serde_json::to_string(&Strategy {
+                        instruction: "repaired profile improver strategy".into(),
+                        ..empty_root_strategy()
+                    })
+                    .unwrap(),
+                    evidence_refs: vec![],
+                    required_capabilities: vec![],
+                    dependencies: vec![],
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+        let direct_replay_ok = Box::pin(ReleaseStore::prepare_complete_run(
+            &svc_host,
+            &store,
+            direct_req_a.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_replay_ok.release_id.as_deref(),
+            Some("rel-serve-chain-v1")
+        );
+        let mut direct_new_ok_req = direct_req_a;
+        direct_new_ok_req.run_id = "eight-ctrl3-direct-a-new".into();
+        let direct_new_ok = Box::pin(ReleaseStore::prepare_complete_run(
+            &svc_host,
+            &store,
+            direct_new_ok_req,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_new_ok.release_id.as_deref(),
+            Some("rel-serve-chain-v1")
+        );
+
+        server_handle.abort();
+        store.close().await;
+    })
+    .await;
+
+    println!("{DONE_MARKER_EIGHT}");
 }

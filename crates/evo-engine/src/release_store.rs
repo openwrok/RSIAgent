@@ -1559,6 +1559,13 @@ impl ReleaseStore {
         )?;
         let environment_digest = requested_environment_digest;
         let caps_digest = requested_caps_digest;
+        if request.evolution_enabled
+            && session.is_release_profile_blocked(ctx.namespace(), &request.profile_id)?
+        {
+            return Err(Error::Conflict(
+                "active release registration chain failed startup validation".into(),
+            ));
+        }
         let pointer = load_pointer(&mut session, ctx, &request.profile_id).await?;
         let (release_id, bundle_digest, projection) = if request.evolution_enabled {
             if let Some(release_id) = &pointer.active_release_id {
@@ -1830,6 +1837,11 @@ impl ReleaseStore {
             }
         };
         if let Some(release_id) = &snapshot.release_id {
+            if session.is_release_profile_blocked(ctx.namespace(), &snapshot.profile_id)? {
+                return Err(Error::Conflict(
+                    "active release registration chain failed startup validation".into(),
+                ));
+            }
             let release: PersistentRelease = session.need(ctx, "release", release_id).await?;
             if !matches!(
                 release.state,

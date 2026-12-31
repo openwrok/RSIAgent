@@ -7686,6 +7686,7 @@ pub async fn validate_startup_pointer_registration_chains(
         // Intentionally drop `session` without committing: startup pointer chain
         // validation performs zero writes (plan2:RV-180).
         drop(session);
+        store.set_blocked_release_profiles(ctx.namespace(), report.blocked_profile_ids())?;
         Ok(report)
     })
     .await
