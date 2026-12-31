@@ -1652,9 +1652,11 @@ async fn verify_live_execution_preconditions(
     Ok(max_cost_micros)
 }
 
-/// Checks upfront that the live root budget has enough remaining balance for
-/// every un-reused, un-reserved `(task, side)` pair (`2 * tasks * per_call_reserve`
-/// on a fresh run) before any dispatch occurs.
+/// Checks upfront that both the live root budget and, when an active stage plan
+/// allocates `DevelopmentExecution`, the remaining stage total
+/// (`stage_total - (known_actual + held_reservation)`) cover every un-reused,
+/// un-reserved `(task, side)` pair (`2 * tasks * per_call_reserve` on a fresh
+/// run) before any dispatch occurs.
 async fn verify_upfront_budget_balance(
     s: &mut Session,
     ctx: &Context,
@@ -1724,6 +1726,17 @@ async fn verify_upfront_budget_balance(
         .ok_or(Error::Budget)?;
     let available = live_root_available_micros(&live_root)?;
     if available < required {
+        return Err(Error::Budget);
+    }
+    if let Some(stage_available) = s
+        .root_stage_remaining_total_micros(
+            ctx,
+            &c.record.billing_scope,
+            BudgetStage::DevelopmentExecution,
+        )
+        .await?
+        && stage_available < required
+    {
         return Err(Error::Budget);
     }
     Ok(())

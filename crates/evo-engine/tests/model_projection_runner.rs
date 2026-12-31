@@ -12,6 +12,9 @@ use evo_core::evaluation::config_precedence_generator::{
     build_descriptive_catalog, generate_case, parse_case_selector,
 };
 use evo_core::evaluation::config_precedence_oracle::oracle_answer;
+use evo_core::evaluation::{
+    Money, OptimizationBudgetPlan, OptimizationStage, RootStageBudgetPlanV1,
+};
 use evo_core::evidence::Purpose;
 use evo_core::routing::SamplingProfile;
 use evo_core::{Context, Error, Role, fingerprint, hash};
@@ -52,7 +55,8 @@ use evo_engine::service_registration::{
 use evo_storage::ManagementPendingTerminalState;
 use evo_storage::budget::{
     BudgetArtifact, BudgetCallRef, BudgetCallReservation, BudgetStage, RootBudgetAuthorization,
-    StagePlanAttribution, StagePlanControlSelector, UsageCharge, parse_root_budget_amend,
+    RootStagePlanBindRequest, StagePlanAttribution, StagePlanControlSelector, UsageCharge,
+    parse_root_budget_amend,
 };
 use evo_storage::routing::{ServiceRegistration, parse_routing_bind_request};
 use evo_storage::{Store, sqlx};
@@ -3042,6 +3046,249 @@ async fn upfront_balance_check_refuses_before_first_dispatch_when_below_two_time
         },
     )
     .await;
+    let report = f_exact.runner().run(f_exact.request.clone()).await.unwrap();
+    assert_eq!(dev_exact.count(), 4);
+    assert_eq!(report.results.len(), 2);
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|r| r.candidate_score_micros == 1_000_000)
+    );
+}
+
+async fn bind_dev_stage_plan_for_fixture(
+    f: &DirectModelFixture,
+    root_total_usd: &str,
+    dev_per_call_usd: &str,
+    dev_total_usd: &str,
+) {
+    let pricing_version = f.table.price_version();
+    let mut budget =
+        OptimizationBudgetPlan::unfunded(&f.control.billing_scope, "fixture-only", "USD").unwrap();
+    budget.root_total = Money {
+        currency: "USD".into(),
+        pricing_version: pricing_version.clone(),
+        amount: root_total_usd.into(),
+    };
+    budget.admin_authorization_receipt_digest = Some(hash(b"direct-model-auth"));
+    for stage in &mut budget.stages {
+        stage.per_call_limit = Money {
+            currency: "USD".into(),
+            pricing_version: pricing_version.clone(),
+            amount: "0".into(),
+        };
+        stage.experiment_total = Money {
+            currency: "USD".into(),
+            pricing_version: pricing_version.clone(),
+            amount: "0".into(),
+        };
+    }
+    let dev_stage = budget
+        .stages
+        .iter_mut()
+        .find(|entry| entry.stage == OptimizationStage::DevelopmentExecution)
+        .unwrap();
+    dev_stage.per_call_limit.amount = dev_per_call_usd.into();
+    dev_stage.experiment_total.amount = dev_total_usd.into();
+    budget.validate().unwrap();
+    let plan = RootStageBudgetPlanV1::from_optimization_budget(budget);
+    let mut s = f.world.store.session().await.unwrap();
+    s.bind_root_stage_plan(
+        &f.world.admin,
+        &RootStagePlanBindRequest {
+            billing_scope: f.control.billing_scope.clone(),
+            expected_seq: 0,
+            plan,
+        },
+    )
+    .await
+    .unwrap();
+    let control_digest = fingerprint(&f.control).unwrap();
+    s.record_root_stage_plan_control(
+        &f.world.admin,
+        &f.control.billing_scope,
+        CONTROL_KIND,
+        &f.control.id,
+        &control_digest,
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
+}
+
+async fn seed_dev_stage_usage(
+    f: &DirectModelFixture,
+    call_id: &str,
+    reserved_micros: i64,
+    finalize_actual_micros: Option<i64>,
+) {
+    let pricing_version = f.table.price_version();
+    let control_sel = StagePlanAttribution::Control(StagePlanControlSelector {
+        namespace: "n".into(),
+        control_kind: CONTROL_KIND.into(),
+        control_id: f.control.id.clone(),
+    });
+    let mut s = f.world.store.session().await.unwrap();
+    let res = s
+        .reserve_budget_call_with_stage_plan_typed(
+            &f.executor,
+            &BudgetCallReservation {
+                billing_scope: f.control.billing_scope.clone(),
+                call_id: call_id.into(),
+                dispatch_group_id: "prior-dev-group".into(),
+                stage: BudgetStage::DevelopmentExecution,
+                actual_input_digest: hash(call_id.as_bytes()),
+                request_artifact: None,
+                max_cost_micros: reserved_micros,
+                lease_token: format!("lease-{call_id}"),
+                lease_until: 1_000_000,
+                now: 10,
+            },
+            &[],
+            &control_sel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    s.commit().await.unwrap();
+    if let Some(actual_micros) = finalize_actual_micros {
+        let fence = evo_storage::budget::BudgetCallFence {
+            billing_scope: f.control.billing_scope.clone(),
+            call_id: call_id.into(),
+            actual_input_digest: res.actual_input_digest.clone(),
+            lease_token: res.lease_token.clone(),
+            lease_epoch: res.lease_epoch,
+            now: 11,
+        };
+        let dispatch = f
+            .world
+            .store
+            .begin_budget_dispatch_typed(&f.executor, &fence)
+            .await
+            .unwrap()
+            .unwrap();
+        f.world
+            .store
+            .finalize_budget_call(
+                &f.executor,
+                &fence,
+                &UsageCharge {
+                    amount_micros: actual_micros,
+                    currency: "USD".into(),
+                    pricing_version,
+                    provider_request_id: format!("prov-{call_id}"),
+                    usage_record_id: format!("usage-{call_id}"),
+                    output_digest: Some(hash(b"prior-resp")),
+                },
+            )
+            .await
+            .unwrap();
+        f.world
+            .store
+            .close_budget_call_execution(
+                &f.executor,
+                &f.control.billing_scope,
+                call_id,
+                dispatch.call.dispatch_id.as_deref().unwrap(),
+                "completed",
+                12,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn upfront_balance_check_enforces_development_execution_stage_total() {
+    let selectors = vec![
+        json!({"template": "F", "layer_count": 2, "key_type": "B", "placement": "E", "seed": 1}),
+        json!({"template": "F", "layer_count": 2, "key_type": "H", "placement": "E", "seed": 1}),
+    ];
+
+    // Case 1: Root balance is ample (10 USD = 10_000_000 micros), stage per_call
+    // is 0.1 USD (100_000 micros), and stage experiment_total is 0.35 USD
+    // (350_000 micros) — enough for 1..3 calls, NOT enough for 2*2 = 4 calls
+    // (400_000 micros). Must refuse upfront with 0 upstream requests and 0 rows.
+    let dev_short =
+        DevEvalLoopback::spawn(|_, _| panic!("must never dispatch when stage total short"));
+    let f_short = DirectModelFixture::build(
+        dev_short.endpoint.clone(),
+        DirectModelConfig {
+            selectors: selectors.clone(),
+            per_call_cap_micros: ROUTED_CAP,
+            total_limit_micros: 10_000_000,
+            ..Default::default()
+        },
+    )
+    .await;
+    bind_dev_stage_plan_for_fixture(&f_short, "10", "0.1", "0.35").await;
+    let err1 = f_short
+        .runner()
+        .run(f_short.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err1, Error::Budget),
+        "expected Error::Budget when stage total < 2N * per_call: {err1:?}"
+    );
+    assert_eq!(dev_short.count(), 0);
+    assert_eq!(f_short.budget_snapshot().await, (0, 0, 0));
+
+    // Case 2: Stage experiment_total is 0.45 USD (450_000 >= 400_000), but prior
+    // known_actual (30_000) + held_reservation (30_000) = 60_000 leaves 390_000
+    // < 400_000. Must refuse upfront with 0 requests and unchanged budget rows.
+    let dev_used = DevEvalLoopback::spawn(|_, _| {
+        panic!("must never dispatch when remaining stage total short")
+    });
+    let f_used = DirectModelFixture::build(
+        dev_used.endpoint.clone(),
+        DirectModelConfig {
+            selectors: selectors.clone(),
+            per_call_cap_micros: ROUTED_CAP,
+            total_limit_micros: 10_000_000,
+            ..Default::default()
+        },
+    )
+    .await;
+    bind_dev_stage_plan_for_fixture(&f_used, "10", "0.1", "0.45").await;
+    seed_dev_stage_usage(&f_used, "prior-finalized", 50_000, Some(30_000)).await;
+    seed_dev_stage_usage(&f_used, "prior-reserved", 30_000, None).await;
+    let before_used = f_used.budget_snapshot().await;
+    assert_eq!(before_used, (2, 30_000, 30_000));
+    let err2 = f_used
+        .runner()
+        .run(f_used.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err2, Error::Budget),
+        "expected Error::Budget when stage_total - (known_actual + held_reservation) < required: {err2:?}"
+    );
+    assert_eq!(dev_used.count(), 0);
+    assert_eq!(f_used.budget_snapshot().await, before_used);
+
+    // Case 3: Exact remaining stage total (450_000 - 50_000 = 400_000 == 4 * 100_000)
+    // passes the upfront check and dispatches all 4 calls.
+    let dev_exact = DevEvalLoopback::spawn(|req, count| {
+        let model = req["model"].as_str().unwrap();
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        let user = req["messages"][2]["content"].as_str().unwrap();
+        let reply = solve_purely_from_request_prompt(system, user);
+        chat_ok(model, &format!("stage-exact-{count}"), &reply)
+    });
+    let f_exact = DirectModelFixture::build(
+        dev_exact.endpoint.clone(),
+        DirectModelConfig {
+            selectors,
+            per_call_cap_micros: ROUTED_CAP,
+            total_limit_micros: 10_000_000,
+            ..Default::default()
+        },
+    )
+    .await;
+    bind_dev_stage_plan_for_fixture(&f_exact, "10", "0.1", "0.45").await;
+    seed_dev_stage_usage(&f_exact, "prior-exact-spend", 50_000, Some(50_000)).await;
     let report = f_exact.runner().run(f_exact.request.clone()).await.unwrap();
     assert_eq!(dev_exact.count(), 4);
     assert_eq!(report.results.len(), 2);
