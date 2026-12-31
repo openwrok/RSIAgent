@@ -21,28 +21,32 @@ use std::{
 const TOKEN: &str = "budget-cli-fixture-secret-0123456789";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-struct Scratch(PathBuf);
+struct Scratch {
+    root: PathBuf,
+    namespace: String,
+}
 impl Scratch {
     fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "rsia-budget-cli-{}-{}-{}",
+            "rsia-budget-cli-{}-{nanos}-{seq}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        let namespace = format!("test-budget-{}-{nanos}-{seq}", std::process::id());
         std::fs::create_dir(&root).unwrap();
         std::fs::write(
             root.join("rsia.sqlite3"),
             b"client sentinel, never opened as a database",
         )
         .unwrap();
-        Self(root)
+        Self { root, namespace }
     }
     fn contents(&self) -> BTreeMap<PathBuf, Vec<u8>> {
-        std::fs::read_dir(&self.0)
+        std::fs::read_dir(&self.root)
             .unwrap()
             .map(|entry| {
                 let path = entry.unwrap().path();
@@ -56,8 +60,9 @@ impl Scratch {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rsia"));
         command
-            .current_dir(&self.0)
+            .current_dir(&self.root)
             .env("RSIA_MANAGEMENT_TOKEN", TOKEN)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("RSIA_HTTP_TOKEN")
             .env_remove("RSIA_HOST_TOKEN")
             .env_remove("RSIA_ADMIN_TOKEN")
@@ -67,7 +72,7 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -185,13 +190,20 @@ async fn budget_operations_forward_exact_request_files_and_responses() {
     ] {
         let request = payload(operation);
         std::fs::write(
-            scratch.0.join("request.json"),
+            scratch.root.join("request.json"),
             serde_json::to_vec(&request).unwrap(),
         )
         .unwrap();
         let mut command = scratch.command();
         command
-            .args(["manage", operation, "--url", &url])
+            .args([
+                "manage",
+                operation,
+                "--url",
+                &url,
+                "--namespace",
+                &scratch.namespace,
+            ])
             .args(["--request-file", "request.json"]);
         let output = tokio::task::spawn_blocking(move || command.output().unwrap())
             .await
@@ -217,7 +229,7 @@ async fn budget_operations_forward_exact_request_files_and_responses() {
     assert_eq!(requests.lock().unwrap().len(), 4);
     // The request file is test input; every other byte is unchanged and the
     // sentinel database was never opened.
-    std::fs::remove_file(scratch.0.join("request.json")).unwrap();
+    std::fs::remove_file(scratch.root.join("request.json")).unwrap();
     assert_eq!(scratch.contents(), before);
     server.abort();
 }
@@ -238,7 +250,14 @@ async fn budget_job_status_reconnects_and_never_opens_the_local_store() {
     for _ in 0..2 {
         let mut command = scratch.command();
         command
-            .args(["manage", "job.status", "--job-id", "existing-budget-job"])
+            .args([
+                "manage",
+                "job.status",
+                "--job-id",
+                "existing-budget-job",
+                "--namespace",
+                &scratch.namespace,
+            ])
             .args(["--url", &url]);
         let output = tokio::task::spawn_blocking(move || command.output().unwrap())
             .await

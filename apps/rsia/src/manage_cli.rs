@@ -12,11 +12,17 @@
 
 use serde_json::{Map, Number, Value};
 use std::{
+    ffi::OsString,
     fmt,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{Ordering, compiler_fence},
+    sync::{
+        atomic::{Ordering, compiler_fence},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(crate) const EXIT_OK: i32 = 0;
@@ -27,6 +33,29 @@ pub(crate) const EXIT_CREDENTIAL_ACCESS_DENIED: i32 = 6;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 128;
+const KEYCHAIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_KEYCHAIN_OUTPUT_BYTES: usize = 1024 * 1024;
+
+#[allow(dead_code)]
+const MACOS_SECURITY_BIN: &str = "/usr/bin/security";
+#[allow(dead_code)]
+const LINUX_SECRET_TOOL_BIN: &str = "/usr/bin/secret-tool";
+
+#[allow(dead_code)]
+const MACOS_KEYCHAIN_ALLOWED_ENV: &[&str] = &[
+    "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+];
+
+#[allow(dead_code)]
+const LINUX_KEYCHAIN_ALLOWED_ENV: &[&str] = &[
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "HOME",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+];
 
 #[derive(Debug, Clone)]
 pub(crate) struct ManageArgs {
@@ -137,8 +166,8 @@ pub(crate) fn keychain_entry_name(namespace: &str) -> String {
 }
 
 pub(crate) struct KeychainWithEnvProvider<K, E> {
-    keychain: K,
-    env: E,
+    pub(crate) keychain: K,
+    pub(crate) env: E,
 }
 
 impl<K, E> KeychainWithEnvProvider<K, E> {
@@ -200,53 +229,285 @@ impl KeychainBackend for OsKeychainBackend {
     fn read_entry(&self, entry: &str) -> KeychainOutcome {
         #[cfg(target_os = "macos")]
         {
-            match Command::new("/usr/bin/security")
-                .args(["find-generic-password", "-s", entry, "-w"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-            {
-                Ok(output) => classify_macos_security_output(
-                    output.status.code(),
-                    output.stdout,
-                    &output.stderr,
-                ),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    KeychainOutcome::BackendUnavailable
-                }
-                Err(_) => KeychainOutcome::AccessDenied,
-            }
+            read_macos_keychain_entry(
+                Path::new(MACOS_SECURITY_BIN),
+                entry,
+                KEYCHAIN_COMMAND_TIMEOUT,
+                None,
+            )
         }
         #[cfg(target_os = "linux")]
         {
             let has_bus =
                 std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
-            if !has_bus {
-                return KeychainOutcome::BackendUnavailable;
-            }
-            match Command::new("secret-tool")
-                .args(["lookup", "service", entry])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-            {
-                Ok(output) => classify_linux_secret_tool_output(
-                    output.status.code(),
-                    output.stdout,
-                    &output.stderr,
-                ),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    KeychainOutcome::BackendUnavailable
-                }
-                Err(_) => KeychainOutcome::AccessDenied,
-            }
+            read_linux_keychain_entry(
+                Path::new(LINUX_SECRET_TOOL_BIN),
+                entry,
+                has_bus,
+                KEYCHAIN_COMMAND_TIMEOUT,
+                None,
+            )
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = entry;
             KeychainOutcome::BackendUnavailable
+        }
+    }
+}
+
+#[derive(Debug)]
+enum KeychainCommandResult {
+    Exited {
+        code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    NotFound,
+    SpawnFailed,
+    TimedOut,
+}
+
+fn collect_sanitized_env(
+    allowed_keys: &[&str],
+    parent_env: Option<&[(OsString, OsString)]>,
+) -> Vec<(OsString, OsString)> {
+    let mut sanitized = Vec::new();
+    for &key in allowed_keys {
+        // Defense-in-depth: never forward any RSIA_* variable to a keychain helper.
+        if key.starts_with("RSIA_") {
+            continue;
+        }
+        let value = match parent_env {
+            Some(entries) => entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone()),
+            None => std::env::var_os(key),
+        };
+        if let Some(value) = value {
+            sanitized.push((OsString::from(key), value));
+        }
+    }
+    sanitized
+}
+
+struct ZeroizingBuf(Vec<u8>);
+
+impl Drop for ZeroizingBuf {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.0);
+    }
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+) -> mpsc::Receiver<ZeroizingBuf> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = ZeroizingBuf(Vec::new());
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.0.len() < MAX_KEYCHAIN_OUTPUT_BYTES {
+                        let take = n.min(MAX_KEYCHAIN_OUTPUT_BYTES - out.0.len());
+                        out.0.extend_from_slice(&chunk[..take]);
+                    }
+                    // Continue draining remaining bytes so child cannot deadlock on full pipe.
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        for byte in &mut chunk {
+            *byte = 0;
+            std::hint::black_box(&*byte);
+        }
+        compiler_fence(Ordering::SeqCst);
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+fn run_keychain_command(
+    program: &Path,
+    args: &[&str],
+    allowed_env: &[&str],
+    deadline: Instant,
+    parent_env: Option<&[(OsString, OsString)]>,
+) -> KeychainCommandResult {
+    if !program.is_absolute() {
+        return KeychainCommandResult::SpawnFailed;
+    }
+    if Instant::now() >= deadline {
+        return KeychainCommandResult::TimedOut;
+    }
+
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in collect_sanitized_env(allowed_env, parent_env) {
+        command.env(key, value);
+    }
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return KeychainCommandResult::NotFound;
+        }
+        Err(_) => return KeychainCommandResult::SpawnFailed,
+    };
+
+    let stdout_rx = child.stdout.take().map(spawn_bounded_pipe_reader);
+    let stderr_rx = child.stderr.take().map(spawn_bounded_pipe_reader);
+
+    let drain_and_scrub = |out_rx: Option<mpsc::Receiver<ZeroizingBuf>>,
+                           err_rx: Option<mpsc::Receiver<ZeroizingBuf>>| {
+        let grace = Duration::from_millis(200);
+        if let Some(rx) = out_rx {
+            let _ = rx.recv_timeout(grace);
+        }
+        if let Some(rx) = err_rx {
+            let _ = rx.recv_timeout(grace);
+        }
+    };
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let take_buf = |rx: Option<mpsc::Receiver<ZeroizingBuf>>| -> Vec<u8> {
+                    rx.and_then(|r| r.recv_timeout(Duration::from_secs(2)).ok())
+                        .map(|mut zb| std::mem::take(&mut zb.0))
+                        .unwrap_or_default()
+                };
+                return KeychainCommandResult::Exited {
+                    code: status.code(),
+                    stdout: take_buf(stdout_rx),
+                    stderr: take_buf(stderr_rx),
+                };
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drain_and_scrub(stdout_rx, stderr_rx);
+                    return KeychainCommandResult::TimedOut;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drain_and_scrub(stdout_rx, stderr_rx);
+                return KeychainCommandResult::SpawnFailed;
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_macos_keychain_entry(
+    program: &Path,
+    entry: &str,
+    timeout: Duration,
+    parent_env: Option<&[(OsString, OsString)]>,
+) -> KeychainOutcome {
+    let deadline = Instant::now() + timeout;
+    match run_keychain_command(
+        program,
+        &["find-generic-password", "-s", entry, "-w"],
+        MACOS_KEYCHAIN_ALLOWED_ENV,
+        deadline,
+        parent_env,
+    ) {
+        KeychainCommandResult::Exited {
+            code,
+            stdout,
+            mut stderr,
+        } => {
+            let outcome = classify_macos_security_output(code, stdout, &stderr);
+            scrub_bytes(&mut stderr);
+            outcome
+        }
+        KeychainCommandResult::NotFound => KeychainOutcome::BackendUnavailable,
+        KeychainCommandResult::SpawnFailed | KeychainCommandResult::TimedOut => {
+            KeychainOutcome::AccessDenied
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn read_linux_keychain_entry(
+    program: &Path,
+    entry: &str,
+    has_dbus_session: bool,
+    timeout: Duration,
+    parent_env: Option<&[(OsString, OsString)]>,
+) -> KeychainOutcome {
+    if !has_dbus_session {
+        return KeychainOutcome::BackendUnavailable;
+    }
+    let deadline = Instant::now() + timeout;
+    match run_keychain_command(
+        program,
+        &["lookup", "service", entry],
+        LINUX_KEYCHAIN_ALLOWED_ENV,
+        deadline,
+        parent_env,
+    ) {
+        KeychainCommandResult::Exited {
+            code,
+            stdout,
+            mut stderr,
+        } => {
+            let lookup = classify_linux_secret_tool_lookup(code, stdout, &stderr);
+            scrub_bytes(&mut stderr);
+            match lookup {
+                LinuxLookupClassification::Resolved(outcome) => outcome,
+                LinuxLookupClassification::NeedsSearchDisambiguation => {
+                    // `secret-tool lookup` exited 1 with empty output: disambiguate
+                    // missing item vs. user-canceled unlock via `search` without `--unlock`.
+                    match run_keychain_command(
+                        program,
+                        &["search", "service", entry],
+                        LINUX_KEYCHAIN_ALLOWED_ENV,
+                        deadline,
+                        parent_env,
+                    ) {
+                        KeychainCommandResult::Exited {
+                            code: search_code,
+                            stdout: mut search_stdout,
+                            stderr: mut search_stderr,
+                        } => {
+                            let outcome = classify_linux_secret_tool_search_output(
+                                search_code,
+                                &search_stdout,
+                                &search_stderr,
+                            );
+                            // `search` output may include secret material; scrub immediately.
+                            scrub_bytes(&mut search_stdout);
+                            scrub_bytes(&mut search_stderr);
+                            outcome
+                        }
+                        KeychainCommandResult::NotFound => KeychainOutcome::BackendUnavailable,
+                        KeychainCommandResult::SpawnFailed | KeychainCommandResult::TimedOut => {
+                            KeychainOutcome::AccessDenied
+                        }
+                    }
+                }
+            }
+        }
+        KeychainCommandResult::NotFound => KeychainOutcome::BackendUnavailable,
+        KeychainCommandResult::SpawnFailed | KeychainCommandResult::TimedOut => {
+            KeychainOutcome::AccessDenied
         }
     }
 }
@@ -292,20 +553,14 @@ pub(crate) fn classify_macos_security_output(
 }
 
 #[allow(dead_code)]
-pub(crate) fn classify_linux_secret_tool_output(
-    code: Option<i32>,
-    mut stdout: Vec<u8>,
-    stderr: &[u8],
-) -> KeychainOutcome {
-    if code == Some(0) {
-        if stdout.is_empty() {
-            return KeychainOutcome::NotFound;
-        }
-        return decode_keychain_stdout(stdout);
-    }
-    scrub_bytes(&mut stdout);
-    let err_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if err_lower.contains("dismissed")
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinuxLookupClassification {
+    Resolved(KeychainOutcome),
+    NeedsSearchDisambiguation,
+}
+
+fn is_linux_access_denied_stderr(err_lower: &str) -> bool {
+    err_lower.contains("dismissed")
         || err_lower.contains("denied")
         || err_lower.contains("cancel")
         || err_lower.contains("not authorized")
@@ -313,10 +568,11 @@ pub(crate) fn classify_linux_secret_tool_output(
         || err_lower.contains("permission")
         || err_lower.contains("locked")
         || err_lower.contains("unlock")
-    {
-        return KeychainOutcome::AccessDenied;
-    }
-    if err_lower.contains("cannot autolaunch")
+}
+
+fn is_linux_backend_unavailable_stderr(err_lower: &str) -> bool {
+    err_lower.contains("cannot autolaunch")
+        || err_lower.contains("could not connect")
         || err_lower.contains("failed to connect")
         || err_lower.contains("no such interface")
         || err_lower.contains("not provided by any .service")
@@ -324,10 +580,57 @@ pub(crate) fn classify_linux_secret_tool_output(
         || err_lower.contains("dbus")
         || err_lower.contains("connection refused")
         || err_lower.contains("no display")
-    {
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_linux_secret_tool_lookup(
+    code: Option<i32>,
+    mut stdout: Vec<u8>,
+    stderr: &[u8],
+) -> LinuxLookupClassification {
+    if code == Some(0) {
+        if stdout.is_empty() {
+            return LinuxLookupClassification::Resolved(KeychainOutcome::NotFound);
+        }
+        return LinuxLookupClassification::Resolved(decode_keychain_stdout(stdout));
+    }
+    let stdout_empty = stdout.is_empty();
+    scrub_bytes(&mut stdout);
+    let err_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if is_linux_access_denied_stderr(&err_lower) {
+        return LinuxLookupClassification::Resolved(KeychainOutcome::AccessDenied);
+    }
+    if is_linux_backend_unavailable_stderr(&err_lower) {
+        return LinuxLookupClassification::Resolved(KeychainOutcome::BackendUnavailable);
+    }
+    if code == Some(1) && stdout_empty && err_lower.trim().is_empty() {
+        return LinuxLookupClassification::NeedsSearchDisambiguation;
+    }
+    LinuxLookupClassification::Resolved(KeychainOutcome::AccessDenied)
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_linux_secret_tool_search_output(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> KeychainOutcome {
+    if stdout.iter().any(|b| !b.is_ascii_whitespace()) {
+        // Entry exists in the collection but lookup could not read it -> denied.
+        return KeychainOutcome::AccessDenied;
+    }
+    let err_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if code == Some(0) && err_lower.contains("attribute.") {
+        // Some libsecret builds print matched item attributes on stderr.
+        return KeychainOutcome::AccessDenied;
+    }
+    if is_linux_access_denied_stderr(&err_lower) {
+        return KeychainOutcome::AccessDenied;
+    }
+    if is_linux_backend_unavailable_stderr(&err_lower) {
         return KeychainOutcome::BackendUnavailable;
     }
-    if code == Some(1) && err_lower.trim().is_empty() {
+    if matches!(code, Some(0) | Some(1)) && err_lower.trim().is_empty() {
         return KeychainOutcome::NotFound;
     }
     KeychainOutcome::AccessDenied
@@ -439,13 +742,13 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
 
     match args.operation.as_str() {
         "job.status" => {
+            let job_id = args
+                .job_id
+                .as_deref()
+                .expect("validated above that job.status requires --job-id");
             let cred = match load_credentials(provider, &args.namespace, stderr) {
                 Ok(cred) => cred,
                 Err(code) => return code,
-            };
-            let Some(job_id) = args.job_id else {
-                let _ = writeln!(stderr, "--job-id is required for job.status");
-                return EXIT_ERROR;
             };
             let req = HttpRequest {
                 method: HttpMethod::Get,
@@ -455,13 +758,13 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
             dispatch_http(transport, req, cred, stdout, stderr).await
         }
         "job.cancel" => {
+            let job_id = args
+                .job_id
+                .as_deref()
+                .expect("validated above that job.cancel requires --job-id");
             let cred = match load_credentials(provider, &args.namespace, stderr) {
                 Ok(cred) => cred,
                 Err(code) => return code,
-            };
-            let Some(job_id) = args.job_id else {
-                let _ = writeln!(stderr, "--job-id is required for job.cancel");
-                return EXIT_ERROR;
             };
             let req = HttpRequest {
                 method: HttpMethod::Post,
@@ -534,7 +837,7 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
 }
 
 fn validate_args(args: &ManageArgs) -> Result<String, &'static str> {
-    if args.operation.is_empty() || args.operation.chars().any(char::is_control) {
+    if args.operation.is_empty() {
         return Err("invalid management operation");
     }
     if evo_core::identifier(&args.namespace).is_err() {
@@ -556,6 +859,11 @@ fn validate_args(args: &ManageArgs) -> Result<String, &'static str> {
         .is_some_and(|path| path.as_os_str().is_empty())
     {
         return Err("empty --request-file");
+    }
+    if matches!(args.operation.as_str(), "job.status" | "job.cancel")
+        && args.job_id.as_deref().is_none_or(str::is_empty)
+    {
+        return Err("--job-id is required for job.status and job.cancel");
     }
     if let Some(digest) = &args.expect_digest {
         if !is_lower_hex_64(digest) {
@@ -621,14 +929,18 @@ fn read_request_bytes(path: &Path, stdin: &mut dyn Read) -> Result<Vec<u8>, Stri
         }
         Ok(buf)
     } else {
-        let metadata = std::fs::metadata(path)
+        let file = std::fs::File::open(path)
             .map_err(|error| format!("failed to read request file: {error}"))?;
-        if metadata.len() > MAX_REQUEST_BYTES as u64 {
+        let mut buf = Vec::new();
+        file.take((MAX_REQUEST_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|error| format!("failed to read request file: {error}"))?;
+        if buf.len() > MAX_REQUEST_BYTES {
             return Err(format!(
                 "request body exceeds maximum size of {MAX_REQUEST_BYTES} bytes"
             ));
         }
-        std::fs::read(path).map_err(|error| format!("failed to read request file: {error}"))
+        Ok(buf)
     }
 }
 
@@ -1263,7 +1575,10 @@ mod tests {
         // U+1F600 (UTF-16: D83D DE00) sorts BEFORE U+E000 (UTF-16: E000),
         // opposite of UTF-8 byte order.
         let value = parse_strict_json("{\"\\uE000\":1,\"\\uD83D\\uDE00\":2}".as_bytes()).unwrap();
-        assert_eq!(jcs_canonical(&value).unwrap(), "{\"😀\":2,\"\u{e000}\":1}");
+        assert_eq!(
+            jcs_canonical(&value).unwrap(),
+            "{\"\u{1f600}\":2,\"\u{e000}\":1}"
+        );
 
         // RFC 8785 number normalization vectors.
         for (input, expected) in [
@@ -1718,44 +2033,213 @@ mod tests {
     #[test]
     fn linux_secret_tool_output_classifier_covers_all_outcomes() {
         assert_eq!(
-            classify_linux_secret_tool_output(
+            classify_linux_secret_tool_lookup(
                 Some(0),
                 format!("{KEYCHAIN_TOKEN}\n").into_bytes(),
                 b""
             ),
-            KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())
+            LinuxLookupClassification::Resolved(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned()))
         );
         assert_eq!(
-            classify_linux_secret_tool_output(Some(0), Vec::new(), b""),
-            KeychainOutcome::NotFound
+            classify_linux_secret_tool_lookup(Some(0), Vec::new(), b""),
+            LinuxLookupClassification::Resolved(KeychainOutcome::NotFound)
         );
         assert_eq!(
-            classify_linux_secret_tool_output(Some(1), Vec::new(), b""),
-            KeychainOutcome::NotFound
+            classify_linux_secret_tool_lookup(Some(1), Vec::new(), b""),
+            LinuxLookupClassification::NeedsSearchDisambiguation
         );
         assert_eq!(
-            classify_linux_secret_tool_output(
+            classify_linux_secret_tool_lookup(
                 Some(1),
                 Vec::new(),
                 b"secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY\n"
             ),
-            KeychainOutcome::BackendUnavailable
+            LinuxLookupClassification::Resolved(KeychainOutcome::BackendUnavailable)
         );
         assert_eq!(
-            classify_linux_secret_tool_output(
+            classify_linux_secret_tool_lookup(
+                Some(1),
+                Vec::new(),
+                b"secret-tool: Could not connect: No such file or directory\n"
+            ),
+            LinuxLookupClassification::Resolved(KeychainOutcome::BackendUnavailable)
+        );
+        assert_eq!(
+            classify_linux_secret_tool_search_output(
+                Some(0),
+                b"",
+                b"attribute.service = rsia-admin:dbus\n"
+            ),
+            KeychainOutcome::AccessDenied
+        );
+        assert_eq!(
+            classify_linux_secret_tool_lookup(
                 Some(1),
                 Vec::new(),
                 b"secret-tool: Prompt was dismissed by user\n"
             ),
-            KeychainOutcome::AccessDenied
+            LinuxLookupClassification::Resolved(KeychainOutcome::AccessDenied)
         );
         assert_eq!(
-            classify_linux_secret_tool_output(
+            classify_linux_secret_tool_lookup(
                 Some(1),
                 Vec::new(),
                 b"secret-tool: Collection is locked / permission denied\n"
             ),
+            LinuxLookupClassification::Resolved(KeychainOutcome::AccessDenied)
+        );
+        assert_eq!(
+            classify_linux_secret_tool_search_output(
+                Some(0),
+                b"[/org/freedesktop/secrets/collection/login/1]\nsecret = hidden\n",
+                b""
+            ),
             KeychainOutcome::AccessDenied
         );
+        assert_eq!(
+            classify_linux_secret_tool_search_output(Some(0), b"", b""),
+            KeychainOutcome::NotFound
+        );
+        assert_eq!(
+            classify_linux_secret_tool_search_output(Some(1), b"", b""),
+            KeychainOutcome::NotFound
+        );
+        assert_eq!(
+            classify_linux_secret_tool_search_output(
+                Some(1),
+                b"",
+                b"secret-tool: Failed to connect to D-Bus\n"
+            ),
+            KeychainOutcome::BackendUnavailable
+        );
+        assert_eq!(
+            classify_linux_secret_tool_search_output(Some(2), b"", b"unexpected error\n"),
+            KeychainOutcome::AccessDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn request_file_is_read_once_and_never_reread_before_send() {
+        struct MutatingProvider {
+            path: PathBuf,
+            delete_instead: bool,
+        }
+
+        impl CredentialProvider for MutatingProvider {
+            fn load(&self, _namespace: &str) -> Result<LoadedCredential, CredentialError> {
+                if self.delete_instead {
+                    std::fs::remove_file(&self.path).unwrap();
+                } else {
+                    std::fs::write(&self.path, br#"{"tampered":true}"#).unwrap();
+                }
+                Ok(LoadedCredential {
+                    token: SecretToken::new(ENV_TOKEN.to_owned()).unwrap(),
+                    source: CredentialSource::Environment,
+                })
+            }
+        }
+
+        for delete_instead in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "rsia-manage-toctou-{}-{}-{delete_instead}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let req_path = dir.join("ack.json");
+            std::fs::write(&req_path, ACK_BODY).unwrap();
+
+            let provider = MutatingProvider {
+                path: req_path.clone(),
+                delete_instead,
+            };
+            let transport = CountingTransport::ok(r#"{"acked":true}"#);
+            let mut args = base_args(Some(ACK_DIGEST));
+            args.request_file = Some(req_path.clone());
+            let mut stdin = io::Cursor::new(b"");
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            let code = run_with_deps(
+                args,
+                &provider,
+                &transport,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(
+                code,
+                EXIT_OK,
+                "delete={delete_instead} stderr={}",
+                String::from_utf8_lossy(&stderr)
+            );
+            let sent = transport.requests.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].body.as_deref(), Some(ACK_BODY));
+        }
+    }
+
+    #[tokio::test]
+    async fn job_status_and_cancel_missing_job_id_exit_2_before_credentials() {
+        for op in ["job.status", "job.cancel"] {
+            for job_id in [None, Some(String::new())] {
+                let provider = KeychainWithEnvProvider::new(
+                    StubKeychain::new(KeychainOutcome::AccessDenied),
+                    StubEnv::none(),
+                );
+                let transport = CountingTransport::ok("{}");
+                let args = ManageArgs {
+                    operation: op.to_owned(),
+                    url: "http://127.0.0.1:7788".to_owned(),
+                    request_file: None,
+                    expect_digest: None,
+                    namespace: "ns_a".to_owned(),
+                    job_id: job_id.clone(),
+                };
+                let mut stdin = io::Cursor::new(b"");
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+
+                let code = run_with_deps(
+                    args,
+                    &provider,
+                    &transport,
+                    &mut stdin,
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .await;
+
+                assert_eq!(code, EXIT_INVALID_ARGS, "op={op} job_id={job_id:?}");
+                assert!(provider.keychain.reads().is_empty());
+                assert_eq!(provider.env.reads(), 0);
+                assert_eq!(transport.count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn keychain_constants_use_absolute_paths_and_120s_timeout() {
+        assert!(Path::new(MACOS_SECURITY_BIN).is_absolute());
+        assert_eq!(MACOS_SECURITY_BIN, "/usr/bin/security");
+        assert!(Path::new(LINUX_SECRET_TOOL_BIN).is_absolute());
+        assert_eq!(LINUX_SECRET_TOOL_BIN, "/usr/bin/secret-tool");
+        assert_eq!(KEYCHAIN_COMMAND_TIMEOUT, Duration::from_secs(120));
+        for list in [MACOS_KEYCHAIN_ALLOWED_ENV, LINUX_KEYCHAIN_ALLOWED_ENV] {
+            for &key in list {
+                assert!(
+                    !key.starts_with("RSIA_"),
+                    "allowlist must never contain RSIA_* variable: {key}"
+                );
+                assert_ne!(key, "PATH", "allowlist must never forward PATH");
+            }
+        }
     }
 }

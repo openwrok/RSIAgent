@@ -24,30 +24,42 @@ use std::{
 const TOKEN: &str = "manage-expect-digest-fixture-secret-0123456789";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-struct Scratch(PathBuf);
+struct Scratch {
+    root: PathBuf,
+    namespace: String,
+}
 
 impl Scratch {
     fn new(label: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "rsia-manage-digest-{label}-{}-{}-{}",
+            "rsia-manage-digest-{label}-{}-{nanos}-{seq}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        let namespace = format!("test-ns-{label}-{}-{nanos}-{seq}", std::process::id());
         std::fs::create_dir(&root).unwrap();
         std::fs::write(
             root.join("rsia.sqlite3"),
             b"client sentinel, never opened as a database",
         )
         .unwrap();
-        Self(root)
+        Self { root, namespace }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn namespace(&self) -> &str {
+        &self.namespace
     }
 
     fn contents(&self) -> BTreeMap<PathBuf, Vec<u8>> {
-        std::fs::read_dir(&self.0)
+        std::fs::read_dir(&self.root)
             .unwrap()
             .map(|entry| {
                 let path = entry.unwrap().path();
@@ -62,8 +74,9 @@ impl Scratch {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rsia"));
         command
-            .current_dir(&self.0)
+            .current_dir(&self.root)
             .env("RSIA_MANAGEMENT_TOKEN", TOKEN)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("RSIA_HTTP_TOKEN")
             .env_remove("RSIA_HOST_TOKEN")
             .env_remove("RSIA_ADMIN_TOKEN")
@@ -74,7 +87,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -169,7 +182,7 @@ async fn manage_stdin_accepts_every_normative_dispatch_render_vector() {
             "--url",
             &url,
             "--namespace",
-            "ns_a",
+            scratch.namespace(),
             "--request-file",
             "-",
             "--expect-digest",
@@ -219,7 +232,7 @@ async fn manage_expect_digest_matches_reordered_pretty_json_from_file_and_stdin(
     // Same semantic object as vector `ack`, with reordered keys and whitespace.
     let pretty = "{\n  \"request_key\": \"ack-1\",\n  \"note\": \"seen\",\n  \"finding_key\": \"00000000000000000000000000000000\"\n}\n";
     let expected_digest = "508372fbc288444309ad560b775beb0e255207d477633163d73c72cc6d26bfed";
-    std::fs::write(scratch.0.join("ack.json"), pretty).unwrap();
+    std::fs::write(scratch.path().join("ack.json"), pretty).unwrap();
 
     // 1. From file
     let mut cmd_file = scratch.command();
@@ -228,6 +241,8 @@ async fn manage_expect_digest_matches_reordered_pretty_json_from_file_and_stdin(
         "findings.ack",
         "--url",
         &url,
+        "--namespace",
+        scratch.namespace(),
         "--request-file",
         "ack.json",
         "--expect-digest",
@@ -249,6 +264,8 @@ async fn manage_expect_digest_matches_reordered_pretty_json_from_file_and_stdin(
         "findings.ack",
         "--url",
         &url,
+        "--namespace",
+        scratch.namespace(),
         "--request-file",
         "-",
         "--expect-digest",
@@ -272,7 +289,7 @@ async fn manage_expect_digest_matches_reordered_pretty_json_from_file_and_stdin(
 fn manage_expect_digest_mismatch_exits_5_before_env_credentials_and_network() {
     let scratch = Scratch::new("mismatch");
     let body = br#"{"finding_key":"00000000000000000000000000000000","note":"seen","request_key":"ack-1"}"#;
-    std::fs::write(scratch.0.join("ack.json"), body).unwrap();
+    std::fs::write(scratch.path().join("ack.json"), body).unwrap();
     let before = scratch.contents();
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -282,7 +299,7 @@ fn manage_expect_digest_mismatch_exits_5_before_env_credentials_and_network() {
 
     // Test both file and stdin, across missing token, invalid token ("short"), and valid token.
     // Even with an invalid RSIA_MANAGEMENT_TOKEN ("short"), exit must be 5 (`request_digest_mismatch`),
-    // never `invalid authentication environment` — proving the env var was not read before digest comparison.
+    // never `invalid authentication environment` -- proving the env var was not read before digest comparison.
     for (source, use_stdin) in [("ack.json", false), ("-", true)] {
         for token_state in [None, Some("short"), Some(TOKEN)] {
             let mut command = scratch.command();
@@ -300,7 +317,7 @@ fn manage_expect_digest_mismatch_exits_5_before_env_credentials_and_network() {
                 "--url",
                 &url,
                 "--namespace",
-                "ns_a",
+                scratch.namespace(),
                 "--request-file",
                 source,
                 "--expect-digest",
@@ -368,6 +385,8 @@ fn manage_rejects_invalid_json_and_duplicate_keys_before_credentials_and_network
             "findings.ack",
             "--url",
             &url,
+            "--namespace",
+            scratch.namespace(),
             "--request-file",
             "-",
             "--expect-digest",
@@ -526,6 +545,23 @@ fn manage_rejects_invalid_arguments_with_exit_2_before_io_credentials_or_network
             "--request-file",
             "-",
         ],
+        // job.status / job.cancel missing --job-id must exit 2 before reading credentials
+        vec![
+            "manage",
+            "job.status",
+            "--url",
+            &url,
+            "--namespace",
+            scratch.namespace(),
+        ],
+        vec![
+            "manage",
+            "job.cancel",
+            "--url",
+            &url,
+            "--namespace",
+            scratch.namespace(),
+        ],
     ];
 
     for args in cases {
@@ -539,10 +575,202 @@ fn manage_rejects_invalid_arguments_with_exit_2_before_io_credentials_or_network
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("RSIA_MANAGEMENT_TOKEN"),
+            "args={args:?} touched credentials: {stderr}"
+        );
+        assert!(
+            !stderr.contains("invalid authentication environment"),
+            "args={args:?} validated env before arg check: {stderr}"
+        );
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
     }
     assert_eq!(scratch.contents(), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manage_ignores_fake_keychain_helpers_in_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("path-poison");
+    let requests = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let router = axum::Router::new()
+        .fallback(capture)
+        .with_state(requests.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let fake_bin = scratch.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    let marker = scratch.path().join("poison-triggered.txt");
+    for helper in ["secret-tool", "security"] {
+        let script = fake_bin.join(helper);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s:%s\\n' '{helper}' \"$RSIA_MANAGEMENT_TOKEN\" >> '{}'\nprintf 'hijacked-token-0123456789abcdef\\n'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let poisoned_path = std::env::join_paths(
+        std::iter::once(fake_bin.clone()).chain(std::env::split_paths(&orig_path)),
+    )
+    .unwrap();
+
+    let body = br#"{"finding_key":"00000000000000000000000000000000","note":"seen","request_key":"ack-1"}"#;
+    let digest = "508372fbc288444309ad560b775beb0e255207d477633163d73c72cc6d26bfed";
+    let mut command = scratch.command();
+    command
+        .env("PATH", &poisoned_path)
+        // Exercise Linux lookup path without talking to any real session bus.
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent-rsia-test-bus",
+        )
+        .args([
+            "manage",
+            "findings.ack",
+            "--url",
+            &url,
+            "--namespace",
+            scratch.namespace(),
+            "--request-file",
+            "-",
+            "--expect-digest",
+            digest,
+        ]);
+
+    let output = tokio::task::spawn_blocking(move || run_with_stdin(command, body))
+        .await
+        .unwrap();
+    assert!(
+        !marker.exists(),
+        "PATH-poisoned keychain helper was executed: {:?}",
+        std::fs::read_to_string(&marker)
+    );
+    assert_token_hidden(&output);
+    assert!(
+        output.status.success(),
+        "expected env fallback to succeed without running PATH fake: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(requests.lock().unwrap()[0].authorized);
+    server.abort();
+}
+
+#[tokio::test]
+async fn manage_refuses_http_redirects_without_following() {
+    let scratch = Scratch::new("no-redirect");
+    let redirect_hits = Arc::new(AtomicU64::new(0));
+    let hits_for_route = redirect_hits.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let target_url = format!("{url}/redirect-target");
+
+    let target_for_post = target_url.clone();
+    let target_for_get = target_url.clone();
+    let router = axum::Router::new()
+        .route(
+            "/v1/manage/findings.ack",
+            axum::routing::post(move || {
+                let loc = target_for_post.clone();
+                async move { (StatusCode::TEMPORARY_REDIRECT, [("location", loc)], "") }
+            }),
+        )
+        .route(
+            "/v1/manage/jobs/{id}",
+            axum::routing::get(move || {
+                let loc = target_for_get.clone();
+                async move { (StatusCode::FOUND, [("location", loc)], "") }
+            }),
+        )
+        .route(
+            "/redirect-target",
+            axum::routing::any(move || {
+                let hits = hits_for_route.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({"redirected":true})))
+                }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    // 1. POST dispatch operation receiving 307 must fail and never follow redirect
+    let body = br#"{"finding_key":"00000000000000000000000000000000","note":"seen","request_key":"ack-1"}"#;
+    let digest = "508372fbc288444309ad560b775beb0e255207d477633163d73c72cc6d26bfed";
+    let mut cmd_post = scratch.command();
+    cmd_post.args([
+        "manage",
+        "findings.ack",
+        "--url",
+        &url,
+        "--namespace",
+        scratch.namespace(),
+        "--request-file",
+        "-",
+        "--expect-digest",
+        digest,
+    ]);
+    let out_post = tokio::task::spawn_blocking(move || run_with_stdin(cmd_post, body))
+        .await
+        .unwrap();
+    assert_token_hidden(&out_post);
+    assert_eq!(
+        out_post.status.code(),
+        Some(1),
+        "307 redirect must not succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_post.stdout),
+        String::from_utf8_lossy(&out_post.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_post.stderr).contains("HTTP 307"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_post.stderr)
+    );
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+
+    // 2. GET job.status receiving 302 must fail and never follow redirect
+    let mut cmd_get = scratch.command();
+    cmd_get.args([
+        "manage",
+        "job.status",
+        "--job-id",
+        "job-redir",
+        "--url",
+        &url,
+        "--namespace",
+        scratch.namespace(),
+    ]);
+    let out_get = tokio::task::spawn_blocking(move || cmd_get.output().unwrap())
+        .await
+        .unwrap();
+    assert_token_hidden(&out_get);
+    assert_eq!(out_get.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_get.stderr).contains("HTTP 302"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_get.stderr)
+    );
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+
+    server.abort();
 }

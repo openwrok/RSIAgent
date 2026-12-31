@@ -19,28 +19,32 @@ use std::{
 const TOKEN: &str = "management-gate-fixture-secret-0123456789";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-struct Scratch(PathBuf);
+struct Scratch {
+    root: PathBuf,
+    namespace: String,
+}
 impl Scratch {
     fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "rsia-manage-gate-{}-{}-{}",
+            "rsia-manage-gate-{}-{nanos}-{seq}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        let namespace = format!("test-gate-{}-{nanos}-{seq}", std::process::id());
         std::fs::create_dir(&root).unwrap();
         std::fs::write(
             root.join("rsia.sqlite3"),
             b"client sentinel, never opened as a database",
         )
         .unwrap();
-        Self(root)
+        Self { root, namespace }
     }
     fn contents(&self) -> BTreeMap<PathBuf, Vec<u8>> {
-        std::fs::read_dir(&self.0)
+        std::fs::read_dir(&self.root)
             .unwrap()
             .map(|entry| {
                 let path = entry.unwrap().path();
@@ -54,8 +58,9 @@ impl Scratch {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rsia"));
         command
-            .current_dir(&self.0)
+            .current_dir(&self.root)
             .env("RSIA_MANAGEMENT_TOKEN", TOKEN)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("RSIA_HTTP_TOKEN")
             .env_remove("RSIA_HOST_TOKEN")
             .env_remove("RSIA_ADMIN_TOKEN")
@@ -65,7 +70,7 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 fn assert_token_hidden(output: &Output) {
@@ -81,7 +86,14 @@ fn static_refusal(names: &[&str], reason: &str) {
     for name in names {
         for request_file in [None, Some("absent-management-request.json")] {
             let mut command = scratch.command();
-            command.args(["manage", name, "--url", &url]);
+            command.args([
+                "manage",
+                name,
+                "--url",
+                &url,
+                "--namespace",
+                &scratch.namespace,
+            ]);
             if let Some(path) = request_file {
                 command.args(["--request-file", path]);
             }
@@ -111,6 +123,8 @@ fn static_refusal(names: &[&str], reason: &str) {
         "unknown.management",
         "--url",
         &url,
+        "--namespace",
+        &scratch.namespace,
     ]);
     let output = command.output().unwrap();
     assert_token_hidden(&output);
@@ -194,7 +208,7 @@ async fn manage_registered_dispatch_keeps_forwarding_and_dedicated_job_routes() 
     let request =
         json!({"schema_version":"rsia.management.meta_start.v1","request_key":"cli-forward"});
     std::fs::write(
-        scratch.0.join("request.json"),
+        scratch.root.join("request.json"),
         serde_json::to_vec(&request).unwrap(),
     )
     .unwrap();
@@ -217,7 +231,14 @@ async fn manage_registered_dispatch_keeps_forwarding_and_dedicated_job_routes() 
         "job.cancel",
     ] {
         let mut command = scratch.command();
-        command.args(["manage", name, "--url", &url]);
+        command.args([
+            "manage",
+            name,
+            "--url",
+            &url,
+            "--namespace",
+            &scratch.namespace,
+        ]);
         let (expected_method, expected_path, expected_body, expected_response) = match name {
             "job.status" => {
                 command.args(["--job-id", "existing-job"]);
