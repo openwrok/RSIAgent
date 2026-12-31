@@ -20,6 +20,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parents[1] / "fixtures" / "kernel-v1.0.1" / "generate.py"
 SPEC = importlib.util.spec_from_file_location("kernel_fixture_generate", SOURCE)
 gen = importlib.util.module_from_spec(SPEC)
@@ -138,7 +139,7 @@ from pathlib import Path
 box = Path(os.environ["FAKE_BOX"])
 words = " ".join(sys.argv[3:5])
 with (box / "git.log").open("a") as log:
-    log.write(f"{os.environ.get('GIT_NO_REPLACE_OBJECTS')} {words}\\n")
+    log.write(f"{os.environ.get('GIT_NO_REPLACE_OBJECTS')} {os.getsid(0)} {os.getpid()} {words}\\n")
 if words == os.environ.get("FAKE_GIT_FAIL"):
     sys.exit("made to fail")
 if words == os.environ.get("FAKE_GIT_SLOW"):
@@ -215,6 +216,7 @@ class Sandbox(unittest.TestCase):
             "FAKE_REAL_GIT": real_git,
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
         }
         patcher = patch.dict(os.environ, environment, clear=True)
         patcher.start()
@@ -358,6 +360,21 @@ class Run(Sandbox):
         os.environ["FAKE_GIT_FAIL"] = "worktree remove"
         self.assert_refused(self.main(), "git worktree failed")
 
+    def test_git_runs_in_its_own_session(self) -> None:
+        (self.box / "git.log").unlink(missing_ok=True)
+        self.assertEqual(self.main(), (0, ""))
+        parent_sid = os.getsid(0)
+        lines = (self.box / "git.log").read_text().splitlines()
+        worktree_lines = 0
+        for line in lines:
+            no_replace, sid, pid, *rest = line.split()
+            if rest and rest[0] == "worktree":
+                worktree_lines += 1
+                self.assertEqual(no_replace, "1", line)
+                self.assertEqual(int(sid), int(pid), f"git did not start a new session: {line}")
+                self.assertNotEqual(int(sid), parent_sid, f"git shared caller session: {line}")
+        self.assertGreaterEqual(worktree_lines, 3, lines)
+
 
 class Approval(Sandbox):
     def assert_nothing_built(self, result: tuple[int, str], word: str) -> None:
@@ -431,6 +448,16 @@ class BuildPlace(Sandbox):
         self.assertEqual(self.cargo_calls(), [])
         self.assertTrue((self.box / "builds").is_dir())
 
+    def test_build_dir_inside_another_worktree_is_refused(self) -> None:
+        linked, other = self.box / "linked", self.box / "other"
+        for tree in (linked, other):
+            self.git("worktree", "add", "-q", "--detach", str(tree))
+        with patch.object(gen, "REPOSITORY", linked):
+            for place in (self.repo / "b", other / "b"):
+                with self.subTest(place=place):
+                    self.assert_refused(self.main("--build-dir", str(place)), "inside the checkout")
+        self.assertEqual(self.cargo_calls(), [])
+
     def test_an_ancestor_others_can_write_to_is_refused_sticky_or_not(self) -> None:
         shared = self.box / "shared"
         (shared / "mine").mkdir(parents=True)
@@ -491,7 +518,7 @@ class Signals(Sandbox):
         driver = self.box / "driver.py"
         driver.write_text(DRIVER)
         child = subprocess.Popen(
-            [sys.executable, str(driver), str(SOURCE), str(self.box), str(self.repo), self.commit,
+            [sys.executable, "-B", str(driver), str(SOURCE), str(self.box), str(self.repo), self.commit,
              self.tag_object, ignored, "--out", str(self.out)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -534,6 +561,101 @@ class Signals(Sandbox):
         self.assertTrue(waited(lambda: (self.box / "slow").exists()))
         child.send_signal(signal.SIGHUP)
         self.assertEqual(child.wait(30), 0)
+
+    def test_subprocess_does_not_create_pycache_in_fixture_dir(self) -> None:
+        pycache = SOURCE.parent / "__pycache__"
+        if pycache.exists():
+            shutil.rmtree(pycache)
+        child = self.start()
+        self.assertEqual(child.wait(30), 0)
+        self.assertFalse(pycache.exists(), f"unexpected bytecode cache created at {pycache}")
+
+    def test_critical_sections_hold_stop_signals(self) -> None:
+        def reset_signal_state() -> None:
+            gen.stopped = 0
+            gen.holding = 0
+
+        self.addCleanup(reset_signal_state)
+
+        # 1. build_place finally rmtree must run inside held().
+        reset_signal_state()
+        completed_rmtree = False
+        real_rmtree = gen.shutil.rmtree
+
+        def guarded_rmtree(path, *args, **kwargs):
+            nonlocal completed_rmtree
+            self.assertGreater(gen.holding, 0)
+            gen.on_stop_signal(signal.SIGTERM, None)
+            real_rmtree(path, *args, **kwargs)
+            completed_rmtree = True
+
+        with patch.object(gen.shutil, "rmtree", side_effect=guarded_rmtree):
+            with self.assertRaises(SystemExit) as exited:
+                with gen.build_place(None) as place:
+                    self.assertTrue(place.is_dir())
+        self.assertTrue(completed_rmtree)
+        self.assertEqual(exited.exception.code, 128 + signal.SIGTERM)
+
+        # 2. run() Popen spawn must run inside held().
+        reset_signal_state()
+        spawned_and_finished = False
+        real_popen = gen.subprocess.Popen
+
+        def guarded_popen(*args, **kwargs):
+            nonlocal spawned_and_finished
+            self.assertGreater(gen.holding, 0)
+            gen.on_stop_signal(signal.SIGTERM, None)
+            proc = real_popen(*args, **kwargs)
+            spawned_and_finished = True
+            return proc
+
+        with patch.object(gen.subprocess, "Popen", side_effect=guarded_popen):
+            with self.assertRaises(SystemExit) as exited:
+                gen.run([sys.executable, "-B", "-c", "pass"])
+        self.assertTrue(spawned_and_finished)
+        self.assertEqual(exited.exception.code, 128 + signal.SIGTERM)
+
+        # 3. run() finally killpg + wait must run inside held().
+        reset_signal_state()
+        killed_inside_held = False
+        real_killpg = gen.os.killpg
+
+        def guarded_killpg(pgid, sig):
+            nonlocal killed_inside_held
+            self.assertGreater(gen.holding, 0)
+            gen.on_stop_signal(signal.SIGTERM, None)
+            try:
+                real_killpg(pgid, sig)
+            finally:
+                killed_inside_held = True
+
+        with patch.object(gen.os, "killpg", side_effect=guarded_killpg):
+            with self.assertRaises(SystemExit) as exited:
+                gen.run([sys.executable, "-B", "-c", "pass"])
+        self.assertTrue(killed_inside_held)
+        self.assertEqual(exited.exception.code, 128 + signal.SIGTERM)
+
+        # 4. generate() git worktree add must run inside held() and still clean up.
+        reset_signal_state()
+        added_worktree = False
+        real_git = gen.git
+
+        def guarded_git(*args):
+            nonlocal added_worktree
+            if args[:2] == ("worktree", "add"):
+                self.assertGreater(gen.holding, 0)
+                gen.on_stop_signal(signal.SIGTERM, None)
+                out = real_git(*args)
+                added_worktree = True
+                return out
+            return real_git(*args)
+
+        with patch.object(gen, "git", side_effect=guarded_git):
+            with self.assertRaises(SystemExit) as exited:
+                gen.generate(self.out, 3, None)
+        self.assertTrue(added_worktree)
+        self.assertEqual(exited.exception.code, 128 + signal.SIGTERM)
+        self.assert_cleaned()
 
 
 if __name__ == "__main__":
