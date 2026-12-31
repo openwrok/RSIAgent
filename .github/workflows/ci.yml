@@ -65,6 +65,12 @@ jobs:
             echo 'evo-bridge must not depend on storage, engine or sqlx (plan2:MT-16)'
             exit 1
           fi
+          cargo tree --locked -p evo-bridge --all-features -e normal --target all --prefix none > out/bridge-tree-all-features.txt
+          grep -q '^evo-bridge ' out/bridge-tree-all-features.txt
+          if grep -E '^(evo-storage|evo-engine|sqlx(-[a-z]+)?) ' out/bridge-tree-all-features.txt; then
+            echo 'evo-bridge --all-features must not depend on storage, engine or sqlx (plan2:MT-16)'
+            exit 1
+          fi
       - name: Format check
         id: format
         continue-on-error: true
@@ -183,6 +189,12 @@ jobs:
         id: mcp_stdio
         continue-on-error: true
         run: python3 scripts/test_mcp_stdio.py target/debug/rsia > out/mcp-stdio.txt 2>&1
+      - name: Release debug flags
+        id: release_debug_flags
+        continue-on-error: true
+        run: |
+          cargo build --release --locked -p rsia -p rsia-checkpoint
+          python3 scripts/check_release_debug_flags.py target/release/rsia target/release/rsia-checkpoint > out/release-debug-flags.txt 2>&1
       - name: Baseline test inventory
         id: inventory
         continue-on-error: true
@@ -222,6 +234,7 @@ jobs:
           SMOKE_WORKSPACE: ${{ steps.smoke_workspace.outcome }}
           SMOKE: ${{ steps.smoke.outcome }}
           MCP_STDIO: ${{ steps.mcp_stdio.outcome }}
+          RELEASE_DEBUG_FLAGS: ${{ steps.release_debug_flags.outcome }}
           PYTHON_TESTS: ${{ steps.python_tests.outcome }}
           STATISTICS_REFERENCE: ${{ steps.statistics_reference.outcome }}
           MIGRATION_CHECKSUMS: ${{ steps.migration_checksums.outcome }}
@@ -246,6 +259,7 @@ jobs:
           test "$SMOKE_WORKSPACE" = success
           test "$SMOKE" = success
           test "$MCP_STDIO" = success
+          test "$RELEASE_DEBUG_FLAGS" = success
           test "$PYTHON_TESTS" = success
           test "$STATISTICS_REFERENCE" = success
           test "$MIGRATION_CHECKSUMS" = success
