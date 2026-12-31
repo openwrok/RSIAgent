@@ -373,6 +373,10 @@ def check_tree(root: Path) -> list[str]:
         if relative not in ("crates/evo-engine/src/startup_gate.rs", "crates/evo-engine/src/data_directory_lock.rs"):
             if re.search(r"\bnew_for_restore_scrub\b", code):
                 errors.append(f"{relative}: unauthorized StartupGate::new_for_restore_scrub reference")
+    lock_fns = {name: shared[start:end] for name, start, end in functions(shared)}
+    mount_scrub_body = lock_fns.get("mount_gate_for_restore_scrub", "")
+    if len(re.findall(r"\bnew_for_restore_scrub\b", shared)) != 1 or len(re.findall(r"\bnew_for_restore_scrub\b", mount_scrub_body)) != 1:
+        errors.append("data_directory_lock.rs may call StartupGate::new_for_restore_scrub only once, inside mount_gate_for_restore_scrub")
     if len(re.findall(r"\bmount_gate_for_restore_scrub\s*\(", cli)) != 3:
         errors.append("CLI mount_gate_for_restore_scrub must have only its wrapper, call into engine, and single restore_scrub caller")
     storage = contents.get("crates/evo-storage/src/lib.rs", "")

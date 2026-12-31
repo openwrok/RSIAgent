@@ -1631,6 +1631,7 @@ async fn an_action_fact_the_anchor_advanced_after_the_restore_quarantines_the_di
         let scenario = Scenario::with_backup(std::slice::from_ref(&before)).await;
         let restored = scenario.restore_without_events("restored");
         restored.assert_restored(before.label, 0);
+        scrub_restored_dir(&restored.data()).await;
         scenario.anchor_writes(std::slice::from_ref(&after)).await;
         let reason = quarantine_reason(&restored.data(), &scenario.live, &restored.dest).await;
         assert!(

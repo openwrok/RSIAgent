@@ -1005,13 +1005,20 @@ def run_restore_scrub(rsia_bin, temp_dir, anchor, timeout_secs=DEFAULT_SCRUB_TIM
         lines = (result.stderr or result.stdout).strip().splitlines()
         detail = lines[-1][:200] if lines else f"exit={result.returncode}"
         raise IsolationError(f"restore-scrub failed: {detail}")
-    check = readonly(temp_dir / "rsia.sqlite3")
-    try:
-        marker = check.execute("PRAGMA user_version").fetchone()[0]
-    finally:
-        check.close()
+    # Inspect the closed SQLite header directly (zero SQLite opens) so we neither
+    # recreate empty `-wal`/`-shm` sidecars in the staged directory nor accept an
+    # uncheckpointed WAL masking a non-zero page-1 user_version.
+    db_file = temp_dir / "rsia.sqlite3"
+    with open(db_file, "rb") as handle:
+        header = handle.read(100)
+    if len(header) < 100 or header[:16] != b"SQLite format 3\x00":
+        raise IsolationError("restore-scrub left a malformed SQLite header")
+    marker = int.from_bytes(header[60:64], "big", signed=True)
     if marker != 0:
         raise IsolationError("restore-scrub did not clear in-database pending-scrub marker")
+    wal_file = temp_dir / "rsia.sqlite3-wal"
+    if wal_file.exists() and wal_file.stat().st_size > 0:
+        raise IsolationError("restore-scrub left an uncheckpointed WAL file")
     scrub_receipt = temp_dir / "restore.scrub.json"
     if not scrub_receipt.exists() or stat.S_ISLNK(scrub_receipt.lstat().st_mode) or not stat.S_ISREG(scrub_receipt.lstat().st_mode):
         raise IsolationError("restore-scrub did not write restore.scrub.json")

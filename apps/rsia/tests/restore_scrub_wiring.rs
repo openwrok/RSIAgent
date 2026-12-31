@@ -1338,6 +1338,20 @@ async fn in_db_pending_scrub_marker_blocks_all_four_evasion_paths_and_all_entry_
         "serve after deleting restore.scrub.json: {err_del_scrub}"
     );
     assert_eq!(dir_snapshot(&dir_del_scrub), snap_del_scrub);
+    let err_del_scrub_mcp = run_expect_refused(&[
+        "mcp",
+        "--data",
+        dir_del_scrub.join("rsia.sqlite3").to_str().unwrap(),
+        "--trusted-revocations-db",
+        fixture.live.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        err_del_scrub_mcp.contains("recovery_quarantine")
+            && err_del_scrub_mcp.contains("restore-scrub"),
+        "mcp after deleting restore.scrub.json: {err_del_scrub_mcp}"
+    );
+    assert_eq!(dir_snapshot(&dir_del_scrub), snap_del_scrub);
 
     // 3. Copy ONLY the three SQLite files (`rsia.sqlite3`, `-wal`, `-shm`) from an
     //    interrupted WAL-mode unscrubbed database into a clean private directory:
@@ -1418,6 +1432,103 @@ async fn in_db_pending_scrub_marker_blocks_all_four_evasion_paths_and_all_entry_
     let err_three_mcp = run_expect_refused(&["mcp", "--data", db_three.to_str().unwrap()]).await;
     assert!(err_three_mcp.contains("restore_scrub_required"));
     assert_eq!(dir_snapshot(&dir_three), snap_three);
+    let up_three = Command::new(env!("CARGO_BIN_EXE_rsia"))
+        .args([
+            "upgrade-snapshot",
+            "--data-dir",
+            dir_three.to_str().unwrap(),
+            "--name",
+            "blocked-three",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(!up_three.status.success());
+    assert_eq!(dir_snapshot(&dir_three), snap_three);
+
+    // 3b. RestoredVerified path (`restore.json` present + `--trusted-revocations-db` given)
+    //     with uncheckpointed WAL carrying `PRAGMA user_version = 1` and NO `-shm` file:
+    //     must refuse with `restore_scrub_required` and ZERO writes (must NOT create `-shm`!).
+    let dir_restored_wal = fixture.root.join("restored-uncheckpointed-wal");
+    restore_without_scrub(&fixture, &dir_restored_wal);
+    let db_restored_wal = dir_restored_wal.join("rsia.sqlite3");
+    // Reset page 1 to 0, switch to WAL, disable autocheckpoint, write user_version = 1 to WAL only.
+    {
+        let mut c = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&db_restored_wal)
+                .create_if_missing(false),
+        )
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA user_version = 0")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA wal_autocheckpoint = 0")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA user_version = 1")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        // Copy main + -wal (without -shm) into a clean restored directory with restore.json.
+        let dir_wal_only = fixture.root.join("restored-wal-no-shm");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir_wal_only)
+            .unwrap();
+        fs::copy(
+            dir_restored_wal.join(RESTORE_RECEIPT_FILE),
+            dir_wal_only.join(RESTORE_RECEIPT_FILE),
+        )
+        .unwrap();
+        fs::set_permissions(
+            dir_wal_only.join(RESTORE_RECEIPT_FILE),
+            Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        for suffix in ["", "-wal"] {
+            let mut src = db_restored_wal.as_os_str().to_os_string();
+            src.push(suffix);
+            let dst = dir_wal_only.join(format!("rsia.sqlite3{suffix}"));
+            fs::copy(&src, &dst).unwrap();
+            fs::set_permissions(&dst, Permissions::from_mode(0o600)).unwrap();
+        }
+        c.close().await.unwrap();
+
+        assert!(!dir_wal_only.join("rsia.sqlite3-shm").exists());
+        let snap_wal_only = dir_snapshot(&dir_wal_only);
+        let bind_wal_only = free_addr();
+        let err_wal_only = run_expect_refused(&[
+            "serve",
+            "--bind",
+            &bind_wal_only,
+            "--data",
+            dir_wal_only.join("rsia.sqlite3").to_str().unwrap(),
+            "--trusted-revocations-db",
+            fixture.live.to_str().unwrap(),
+        ])
+        .await;
+        assert!(
+            err_wal_only.contains("restore_scrub_required"),
+            "RestoredVerified uncheckpointed WAL refusal: {err_wal_only}"
+        );
+        assert!(
+            !dir_wal_only.join("rsia.sqlite3-shm").exists(),
+            "refusal on RestoredVerified uncheckpointed WAL must not create -shm"
+        );
+        assert_eq!(dir_snapshot(&dir_wal_only), snap_wal_only);
+    }
 
     // 4. Rename the SQLite file and move it to a different directory:
     //    `serve` and `mcp` refuse with zero writes.
@@ -1442,6 +1553,13 @@ async fn in_db_pending_scrub_marker_blocks_all_four_evasion_paths_and_all_entry_
     assert!(
         err_renamed.contains("restore_scrub_required"),
         "serve on renamed/moved DB: {err_renamed}"
+    );
+    assert_eq!(dir_snapshot(&dir_renamed), snap_renamed);
+    let err_renamed_mcp =
+        run_expect_refused(&["mcp", "--data", renamed_db.to_str().unwrap()]).await;
+    assert!(
+        err_renamed_mcp.contains("restore_scrub_required"),
+        "mcp on renamed/moved DB: {err_renamed_mcp}"
     );
     assert_eq!(dir_snapshot(&dir_renamed), snap_renamed);
 

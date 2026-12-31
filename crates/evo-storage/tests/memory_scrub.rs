@@ -1339,6 +1339,53 @@ async fn every_verify_probe_catches_its_own_residue_and_fails_closed() {
             "{err_open}"
         );
     }
+
+    // Probe 10 — PRAGMA integrity_check (corrupted index key on a table index that no earlier probe scans).
+    {
+        let p = clone_copy("probe-integrity.sqlite3");
+        let (rootpage, page_size, repo_id): (i64, i64, String) = {
+            let mut c = connect(&p).await;
+            let rp: i64 = sqlx::query_scalar(
+                "SELECT rootpage FROM sqlite_master \
+                 WHERE type='index' AND tbl_name='memory_banks' \
+                 AND name LIKE 'sqlite_autoindex_memory_banks_%' \
+                 ORDER BY rootpage DESC LIMIT 1",
+            )
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+            let ps: i64 = sqlx::query_scalar("PRAGMA page_size")
+                .fetch_one(&mut c)
+                .await
+                .unwrap();
+            let rid: String = sqlx::query_scalar("SELECT repo_id FROM memory_banks LIMIT 1")
+                .fetch_one(&mut c)
+                .await
+                .unwrap();
+            c.close().await.unwrap();
+            (rp, ps, rid)
+        };
+        let mut raw = std::fs::read(&p).unwrap();
+        let page_start = usize::try_from((rootpage - 1) * page_size).unwrap();
+        let page_end = page_start + usize::try_from(page_size).unwrap();
+        let needle = repo_id.as_bytes();
+        let rel = raw[page_start..page_end]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("unique index page must contain repo_id");
+        raw[page_start + rel] ^= 0x01;
+        std::fs::write(&p, raw).unwrap();
+
+        let err_ro = verify_restored_scrubbed_readonly(&p).await.unwrap_err();
+        assert!(err_ro.to_string().contains("integrity_check"), "{err_ro}");
+        let store = Store::open(&p).await.unwrap();
+        let err_open = verify_restored_scrubbed(&store).await.unwrap_err();
+        store.close().await;
+        assert!(
+            err_open.to_string().contains("integrity_check"),
+            "{err_open}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -2554,6 +2554,11 @@ print(json.dumps({{"epochs_rotated": 0}}))
                 RestoreTests.assert_restored(self, dest, result, 0, "none", deferred=False)
                 self.assertTrue((dest / "restore.scrub.json").is_file())
                 self.assertFalse((dest / ".rsia.lock").exists())
+                self.assertFalse((dest / "rsia.sqlite3-wal").exists())
+                self.assertFalse((dest / "rsia.sqlite3-shm").exists())
+                with open(dest / "rsia.sqlite3", "rb") as db_h:
+                    hdr = db_h.read(100)
+                self.assertEqual(int.from_bytes(hdr[60:64], "big", signed=True), 0)
                 recorded = json.loads(log_file.read_text())
                 self.assertEqual(recorded["args"][0], "restore-scrub")
                 self.assertIn("--data-dir", recorded["args"])
@@ -2594,6 +2599,26 @@ with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
 print("{}")
 """,
         )
+        leaves_wal = self.write_stub(
+            scenario.base,
+            "leaves-wal-rsia",
+            """
+import hashlib, json, os, sqlite3, sys
+from pathlib import Path
+args = sys.argv[1:]
+data_dir = Path(args[args.index("--data-dir") + 1])
+con = sqlite3.connect(data_dir / "rsia.sqlite3")
+con.execute("PRAGMA user_version = 0")
+con.commit()
+con.close()
+(data_dir / "rsia.sqlite3-wal").write_bytes(b"uncheckpointed-wal-bytes")
+receipt_sha = hashlib.sha256((data_dir / "restore.json").read_bytes()).hexdigest()
+scrub = data_dir / "restore.scrub.json"
+with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
+    h.write(json.dumps({"format": "restore_scrub_v1", "receipt_sha256": receipt_sha, "scrubbed_at": 1, "scope": "local_only_not_for_export"}) + "\\n")
+print("{}")
+""",
+        )
         bad_receipt = self.write_stub(
             scenario.base,
             "bad-receipt-rsia",
@@ -2618,6 +2643,7 @@ print("{}")
         for label, binary, expected in (
             ("failing", failing, "restore-scrub failed"),
             ("keeps-marker", keeps_marker, "did not clear in-database pending-scrub marker"),
+            ("leaves-wal", leaves_wal, "uncheckpointed WAL"),
             ("no-receipt", no_receipt, "restore.scrub.json"),
             ("bad-receipt", bad_receipt, "malformed or mismatched restore.scrub.json"),
             ("empty", "", "rsia binary path is empty"),

@@ -1609,6 +1609,10 @@ mod ag168_complete_binding_tests {
         .execute(&mut conn)
         .await
         .unwrap();
+        let objects_before: i64 = evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM objects")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
         evo_storage::sqlx::Connection::close(conn).await.unwrap();
 
         let err = match bootstrap(&data, "default", StructuralProtocol::Http, true).await {
@@ -1618,6 +1622,22 @@ mod ag168_complete_binding_tests {
         assert!(
             err.to_string().contains("revoked record with text"),
             "unexpected bootstrap error: {err}"
+        );
+        let mut check = evo_storage::sqlx::SqliteConnection::connect_with(
+            &evo_storage::sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&data)
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let objects_after: i64 = evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM objects")
+            .fetch_one(&mut check)
+            .await
+            .unwrap();
+        evo_storage::sqlx::Connection::close(check).await.unwrap();
+        assert_eq!(
+            objects_after, objects_before,
+            "refused bootstrap re-verification must not write any structural surface rows"
         );
     }
 }

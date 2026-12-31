@@ -454,13 +454,18 @@ impl StartupGate {
                 "restored data directory has no admission record and no --trusted-revocations-db anchor was given",
             ));
         };
+        if !self.allow_pending_scrub {
+            // Pure file-I/O header + WAL check runs BEFORE `verify_restored` opens
+            // SQLite so an unscrubbed restored database with an uncheckpointed `-wal`
+            // is refused with zero `-shm` creation or mutation.
+            evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                .await
+                .map_err(|error| quarantine(error_reason(&error)))?;
+        }
         let pending = self
             .verify_restored(&dir, &receipt_bytes, receipt_sha256, anchor, &isolation)
             .await?;
         if !self.allow_pending_scrub {
-            evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
-                .await
-                .map_err(|error| quarantine(error_reason(&error)))?;
             require_restore_scrub_receipt(&self.data)?;
             evo_storage::memory::scrub::verify_restored_scrubbed_readonly(&self.data)
                 .await

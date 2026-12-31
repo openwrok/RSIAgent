@@ -346,6 +346,19 @@ const C: char = '{';
         )
         self.assertTrue(check_tree(self.root))
         main_path.write_text(original)
+        # Using StartupGate::new_for_restore_scrub inside mount_gate() must also fail.
+        lock_path = self.root / "crates/evo-engine/src/data_directory_lock.rs"
+        lock_original = lock_path.read_text()
+        self.assertIn("StartupGate::new(data, trusted_revocations_db)", lock_original)
+        lock_path.write_text(
+            lock_original.replace(
+                "StartupGate::new(data, trusted_revocations_db)",
+                "StartupGate::new_for_restore_scrub(data, trusted_revocations_db)",
+                1,
+            )
+        )
+        self.assertTrue(check_tree(self.root))
+        lock_path.write_text(lock_original)
 
 
 if __name__ == "__main__": unittest.main()

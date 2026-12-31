@@ -2405,6 +2405,7 @@ async fn a_level_zero_row_only_in_the_backup_copy_is_refused_by_script_and_gate(
     let (ok, output) = run_restore(&backup, &dest, &delta_path, &with_row);
     assert!(ok, "{output}");
     let data = dest.join("rsia.sqlite3");
+    scrub_restored_dir(&data).await;
     expect_quarantine(
         &StartupGate::new(&data, Some(&fixture.live)),
         &dest,
