@@ -2,12 +2,19 @@
 import { readFileSync } from 'node:fs';
 
 class Element {
-  constructor(tag) {
+  constructor(tag, owner = null) {
     this.tagName = tag.toUpperCase();
+    this.owner = owner;
     this.children = [];
     this.attributes = {};
     this.listeners = {};
     this.text = '';
+    this.focused = 0;
+  }
+
+  focus() {
+    this.focused += 1;
+    if (this.owner) this.owner.activeElement = this;
   }
 
   get textContent() {
@@ -48,14 +55,16 @@ class Element {
 
 export function fakeDocument(htmlUrl) {
   const byId = new Map();
-  for (const [, tag, id] of readFileSync(htmlUrl, 'utf8').matchAll(/<([a-z0-9]+)[^>]*\sid="([^"]+)"/g)) {
-    byId.set(id, new Element(tag));
-  }
-  return {
-    createElement: (tag) => new Element(tag),
+  const doc = {
+    activeElement: null,
+    createElement: (tag) => new Element(tag, doc),
     getElementById: (id) => {
       if (!byId.has(id)) throw new Error(`no element ${id}`);
       return byId.get(id);
     },
   };
+  for (const [, tag, id] of readFileSync(htmlUrl, 'utf8').matchAll(/<([a-z0-9]+)[^>]*\sid="([^"]+)"/g)) {
+    byId.set(id, new Element(tag, doc));
+  }
+  return doc;
 }

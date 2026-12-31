@@ -135,13 +135,23 @@ def replay_run_request(request_key: str, pool_digest: str) -> dict[str, Any]:
     }
 
 
+SMOKE_KEYCHAIN_NAMESPACE = f"rsia-smoke-ns-{os.getpid()}-{time.time_ns()}"
+
+
 def cli_manage(
     binary: Path, base: str, operation: str, *extra: str
 ) -> subprocess.CompletedProcess[str]:
+    env = credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN)
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    env.pop("XDG_RUNTIME_DIR", None)
+    args = [str(binary), "manage", operation, "--url", base]
+    if "--namespace" not in extra:
+        args.extend(["--namespace", SMOKE_KEYCHAIN_NAMESPACE])
+    args.extend(extra)
     return run_process(
-        [str(binary), "manage", operation, "--url", base, *extra],
+        args,
         capture_output=True, text=True, timeout=5,
-        env=credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN),
+        env=env,
     )
 
 
@@ -1281,11 +1291,14 @@ def main(argv: list[str]) -> int:
             print("CLI help exposed an environment token", file=sys.stderr)
             return 1
     unusual_operation = 'unknown"\noperation'
+    unusual_env = credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN)
+    unusual_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    unusual_env.pop("XDG_RUNTIME_DIR", None)
     unusual = run_process(
-        [str(binary), "manage", unusual_operation],
+        [str(binary), "manage", unusual_operation, "--namespace", SMOKE_KEYCHAIN_NAMESPACE],
         capture_output=True,
         text=True,
-        env=credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN),
+        env=unusual_env,
     )
     try:
         unusual_json = json.loads(unusual.stderr.splitlines()[0])
