@@ -205,6 +205,11 @@ pub fn tool_descriptors() -> CoreResult<Vec<Value>> {
     Ok(mcp_tool_source()?.definitions)
 }
 
+/// Complete MCP tool source produced by the live router for this build.
+pub fn current_tool_source() -> CoreResult<ToolSourceV1> {
+    router_tool_source(&McpHost::tool_router())
+}
+
 pub async fn serve_stdio(
     server: McpHost,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {

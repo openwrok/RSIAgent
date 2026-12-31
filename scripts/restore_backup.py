@@ -622,11 +622,14 @@ def verify_manifest(backup):
             raise IsolationError("manifest/database watermark mismatch")
     return manifest,raw,watermarks
 
-# The restore knows these formats. The revocation cleanup clears their content or
-# keeps them outside consumed-accounting comparisons, so protected_facts does not
-# compare them for equality.
+# The restore knows these formats. Either revocation cleanup clears their content
+# or they are non-ledger state (such as watcher acknowledgements or delivery
+# surface records, which are restored verbatim from backup and can be
+# garbage-collected at capacity or kept outside consumed-accounting comparisons),
+# so protected_facts does not compare them for equality.
 NOT_PROTECTED_SCHEMAS = (
     "rsia.management_private_input.v2",
+    "rsia.finding_ack.v1",
     "rsia.delivery_surface.v1",
     "rsia.delivery_surface_selection.v1",
 )
@@ -634,7 +637,27 @@ NOT_PROTECTED_SCHEMAS = (
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
     "rsia.formal_principal_set_observation.v2",
+    "rsia.formal_registration_version.v1",
+    "rsia.host_certification.v1",
 )
+
+def database_namespaces(con):
+    # The root_budget% tables need no entry here: protected_facts compares them whole.
+    return {row[0] for row in con.execute("SELECT namespace FROM revoke_watermark UNION SELECT namespace FROM objects UNION SELECT namespace FROM audit")}
+
+def state_namespaces(con):
+    # Exact table set checked pre-migration by Phase-2 Store::open (plan2:D-119, plan2:A1-21).
+    tables = {
+        row[0]
+        for row in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('objects','audit','root_budget_namespaces')"
+        )
+    }
+    namespaces = set()
+    for table in ("objects", "audit", "root_budget_namespaces"):
+        if table in tables:
+            namespaces.update(row[0] for row in con.execute(f"SELECT DISTINCT namespace FROM {table}"))
+    return namespaces
 
 def protected_facts(con,namespaces):
     # Conservative restore: later consumption requires a new backup; never reset a ledger.
@@ -731,9 +754,53 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
     with readonly(anchor) as trusted, readonly(database or backup/"rsia.sqlite3") as old:
         trusted.execute("BEGIN")
         verify_db_schema(trusted,current_migrations(),revocation_source=True)
-        accounting=protected_facts(trusted,base)
-        if accounting!=protected_facts(old,base):
+        backed_up=database_namespaces(old);current=database_namespaces(trusted)
+        accounting=protected_facts(trusted,backed_up|current)
+        if accounting!=protected_facts(old,backed_up|current):
             raise IsolationError("consumed query/alpha/dispatch/accounting facts changed; make a fresh backup")
+        # plan2:D-119: a namespace added after the backup passes only at revocation level 0.
+        # Code point order is UTF-8 byte order.
+        new_namespaces=sorted(current-backed_up)
+        for ns in new_namespaces:
+            mark=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
+            if mark is None:
+                raise IsolationError("namespace added after the backup has no revoke watermark")
+            if mark!=(0,"0"*64):
+                raise IsolationError("namespace added after the backup is not at revocation level 0; make a fresh backup")
+            if trusted.execute("SELECT 1 FROM objects WHERE namespace=? AND kind='tombstone'",(ns,)).fetchone():
+                raise IsolationError("namespace added after the backup has a tombstone at revocation level 0")
+        # The delta covers only the namespaces of the manifest: a later revocation elsewhere would be lost.
+        backup_state=state_namespaces(old)
+        for ns in sorted((backed_up|backup_state)-base.keys()):
+            mark=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
+            if mark not in (None,(0,"0"*64)):
+                raise IsolationError("namespace without a watermark in the backup was revoked later; make a fresh backup")
+        # Phase-2 Store::open refuses any namespace with persisted state and no
+        # revoke_watermark row; reject before writing any target files even if
+        # the trusted database already backfilled level 0. Distinguish whether
+        # the trusted database already holds watermark rows absent from the
+        # backup (an already-upgraded instance whose older startup gate rejects
+        # extra watermarks) from an un-backfilled pre-upgrade trusted database.
+        unwatermarked_state=sorted(backup_state-base.keys())
+        if unwatermarked_state:
+            names=", ".join(unwatermarked_state)
+            extra_trusted_watermarks=sorted(
+                r[0] for r in trusted.execute("SELECT namespace FROM revoke_watermark")
+                if r[0] not in base
+            )
+            if extra_trusted_watermarks:
+                raise IsolationError(
+                    f"backup has namespace(s) with state and no revoke watermark ({names}); "
+                    "an older unwatermarked backup cannot be restored on an already-upgraded "
+                    "instance because the older startup gate rejects extra watermark rows; "
+                    "restore from the snapshot produced by `rsia upgrade-snapshot` or a fresh post-upgrade backup"
+                )
+            raise IsolationError(
+                f"backup has namespace(s) with state and no revoke watermark ({names}); "
+                "restore with the older script and program that produced this backup, "
+                "start and stop it cleanly once, upgrade with `rsia upgrade-snapshot`, "
+                "and make a fresh backup"
+            )
         for entry in entries:
             ns=entry["namespace"]; seq,digest=base[ns]
             latest=trusted.execute("SELECT seq,digest FROM revoke_watermark WHERE namespace=?",(ns,)).fetchone()
@@ -765,7 +832,7 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
             replay.extend({"namespace":ns,**event} for event in expected)
     snapshot={"watermarks":latest_watermarks,"tombstones":sorted(anchored_tombstones,key=lambda row:(row[0],row[1])),"accounting":accounting}
     snapshot_bytes=json.dumps(snapshot,sort_keys=True,separators=(",",":"),default=lambda v:bytes(v).hex()).encode()
-    return replay,{"path_local_only":str(anchor.resolve()),"watermarks":latest_watermarks,
+    return replay,new_namespaces,{"path_local_only":str(anchor.resolve()),"watermarks":latest_watermarks,
         "control_plane_digest":hashlib.sha256(snapshot_bytes).hexdigest(),
         "verified_at":datetime.now(timezone.utc).isoformat(),
         "scope":"Operator designates this SQLite path as the current trusted control plane. Verification covers backup namespaces, all anchored revocations and non-rewound consumed facts at this observed snapshot. The source may carry later migrations than this program knows; what they added or changed is not compared. It cannot authenticate a stale copy falsely designated as current; administrator switching remains separate."}
@@ -871,7 +938,7 @@ def main():
                         raise IsolationError("data_directory_insecure")
                     private_metadata(info)
         manifest,raw,base=verify_manifest(backup)
-        events,anchor_receipt=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup)
+        events,new_namespaces,anchor_receipt=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup)
         temp.mkdir(mode=0o700)
         for entry in [manifest["database"],*manifest["blobs"]]:
             source=safe_member(backup,entry["path"]);target=temp/entry["path"]
@@ -893,13 +960,13 @@ def main():
         source_versions=[m["version"] for m in manifest["migrations"]]
         applied=apply_missing_migrations(temp/"rsia.sqlite3",source_versions)
         # Re-read the independent anchor immediately before applying/publishing.
-        latest_events,latest_anchor=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,temp/"rsia.sqlite3")
-        if events!=latest_events or anchor_receipt["control_plane_digest"]!=latest_anchor["control_plane_digest"]:
+        latest_events,latest_namespaces,latest_anchor=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,temp/"rsia.sqlite3")
+        if events!=latest_events or new_namespaces!=latest_namespaces or anchor_receipt["control_plane_digest"]!=latest_anchor["control_plane_digest"]:
             raise IsolationError("trusted anchor changed during restore")
         anchor_receipt=latest_anchor
         replay_delta(temp/"rsia.sqlite3",events)
         with os.fdopen(os.open(temp/"restore.json",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as receipt:
-            receipt.write(json.dumps({"schema_version":"rsia.restore_receipt.v2","backup_manifest_sha256":hashlib.sha256(raw).hexdigest(),"replayed_revoke_events":len(events),"isolated":False,"trusted_anchor":anchor_receipt,"receipt_scope":"local_only_not_for_export"})+"\n")
+            receipt.write(json.dumps({"schema_version":"rsia.restore_receipt.v3","backup_manifest_sha256":hashlib.sha256(raw).hexdigest(),"replayed_revoke_events":len(events),"isolated":False,"trusted_anchor":anchor_receipt,"receipt_scope":"local_only_not_for_export","new_namespaces":new_namespaces})+"\n")
             receipt.flush();os.fsync(receipt.fileno())
         if applied:
             # Operator-facing side record; restore.json and the startup gate are unchanged.
@@ -914,6 +981,9 @@ def main():
     except (IsolationError,OSError,sqlite3.Error,ValueError,KeyError,TypeError) as error:
         shutil.rmtree(temp,ignore_errors=True)
         print(f"ISOLATE {error}; not mounting",file=sys.stderr);return 1
+    for ns in new_namespaces:
+        # JSON quoting keeps any name on its own line.
+        print(f"NEW_NAMESPACE {json.dumps(ns)}")
     print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}");return 0
 
 if __name__=="__main__":

@@ -32,6 +32,10 @@ pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length of `adapter_name` in `rsia.host_adapter_manifest.v1`.
 pub const MAX_ADAPTER_NAME_BYTES: usize = 64;
 
+/// Maximum ASCII byte length of a non-null `error_class` on a generic stderr
+/// JSON status line (`^[a-z0-9_]{1,64}$`).
+pub const MAX_ERROR_CLASS_BYTES: usize = 64;
+
 /// The six conformance vectors under `conformance-vectors/host-adapter/` in
 /// normative execution order (plan2:A2-28, plan2:RV-72).
 pub const CONFORMANCE_VECTOR_IDS: [&str; 6] = [
@@ -43,6 +47,7 @@ pub const CONFORMANCE_VECTOR_IDS: [&str; 6] = [
     "host-adapter-06-never-exit-2",
 ];
 
+const WATERMARK_TAG_OPEN: &str = "<rsia_memory_context";
 const WATERMARK_OPEN_PREFIX: &str = "<rsia_memory_context watermark=\"rsia-derived:";
 const WATERMARK_OPEN_SUFFIX: &str = "\">";
 const WATERMARK_CLOSE_TAG: &str = "</rsia_memory_context>";
@@ -267,9 +272,17 @@ pub struct CaptureStatusLine {
     pub error_class: Option<String>,
 }
 
+fn is_valid_error_class(value: &str) -> bool {
+    (1..=MAX_ERROR_CLASS_BYTES).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Parses one JSON status line emitted by `rsia recall --tool generic`,
-/// enforcing exact required keys (`status`, `error_class`) and rejecting
-/// duplicate or unknown keys.
+/// enforcing exact required keys (`status`, `error_class`), rejecting
+/// duplicate or unknown keys, and requiring any non-null `error_class` to
+/// match `^[a-z0-9_]{1,64}$`.
 ///
 /// # Errors
 ///
@@ -285,12 +298,20 @@ pub fn parse_recall_status_line(line: &str) -> Result<RecallStatusLine, GenericC
     if !obj.contains_key("status") || !obj.contains_key("error_class") {
         return Err(GenericContractError::InvalidStatusLine);
     }
-    serde_json::from_str(line).map_err(|_| GenericContractError::InvalidStatusLine)
+    let parsed: RecallStatusLine =
+        serde_json::from_str(line).map_err(|_| GenericContractError::InvalidStatusLine)?;
+    if let Some(ref ec) = parsed.error_class
+        && !is_valid_error_class(ec)
+    {
+        return Err(GenericContractError::InvalidStatusLine);
+    }
+    Ok(parsed)
 }
 
 /// Parses one JSON status line emitted by `rsia capture --tool generic`,
-/// enforcing exact required keys (`status`, `error_class`) and rejecting
-/// duplicate or unknown keys.
+/// enforcing exact required keys (`status`, `error_class`), rejecting
+/// duplicate or unknown keys, and requiring any non-null `error_class` to
+/// match `^[a-z0-9_]{1,64}$`.
 ///
 /// # Errors
 ///
@@ -306,7 +327,14 @@ pub fn parse_capture_status_line(line: &str) -> Result<CaptureStatusLine, Generi
     if !obj.contains_key("status") || !obj.contains_key("error_class") {
         return Err(GenericContractError::InvalidStatusLine);
     }
-    serde_json::from_str(line).map_err(|_| GenericContractError::InvalidStatusLine)
+    let parsed: CaptureStatusLine =
+        serde_json::from_str(line).map_err(|_| GenericContractError::InvalidStatusLine)?;
+    if let Some(ref ec) = parsed.error_class
+        && !is_valid_error_class(ec)
+    {
+        return Err(GenericContractError::InvalidStatusLine);
+    }
+    Ok(parsed)
 }
 
 fn last_non_empty_line(stderr: &str) -> Result<&str, GenericContractError> {
@@ -344,49 +372,66 @@ pub fn parse_last_stderr_capture_status(
     parse_capture_status_line(last_non_empty_line(stderr)?)
 }
 
-/// Verifies the `<rsia_memory_context watermark="rsia-derived:<sha256>">...</rsia_memory_context>`
-/// block in `stdout` per vector `host-adapter-02-memory-recall`: the SHA-256
-/// digest of all bytes strictly between the open and close tags (including
-/// adjacent newlines) must equal the 64 lowercase hex digest in the open tag
-/// (plan2:ER-15, plan2:A2-28).
+/// Verifies every `<rsia_memory_context watermark="rsia-derived:<sha256>">...</rsia_memory_context>`
+/// block in `stdout` per vector `host-adapter-02-memory-recall`: at least one
+/// block must exist, every `<rsia_memory_context` occurrence must carry a valid
+/// 64-character lowercase hex digest and matching closing tag, and the SHA-256
+/// digest of all bytes strictly between each open and close tag (including
+/// adjacent newlines) must equal its declared digest (plan2:ER-15, plan2:A2-28).
 ///
-/// Returns the verified 64-character lowercase hex digest.
+/// Returns the first verified 64-character lowercase hex digest after every
+/// block in `stdout` has passed verification.
 ///
 /// # Errors
 ///
-/// Returns [`GenericContractError`] if the block is missing, malformed, or
-/// its digest does not match.
+/// Returns [`GenericContractError`] if no block exists or any block is
+/// malformed, unclosed, or has a digest mismatch.
 pub fn verify_memory_recall_watermark(stdout: &str) -> Result<String, GenericContractError> {
-    let open_start = stdout
-        .find(WATERMARK_OPEN_PREFIX)
-        .ok_or(GenericContractError::MissingWatermarkBlock)?;
-    let digest_start = open_start + WATERMARK_OPEN_PREFIX.len();
-    let rest = &stdout[digest_start..];
-    if rest.len() < 64 + WATERMARK_OPEN_SUFFIX.len() {
-        return Err(GenericContractError::InvalidWatermarkDigestFormat);
-    }
-    let declared_digest = &rest[..64];
-    if !declared_digest
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(GenericContractError::InvalidWatermarkDigestFormat);
-    }
-    let after_digest = &rest[64..];
-    if !after_digest.starts_with(WATERMARK_OPEN_SUFFIX) {
-        return Err(GenericContractError::InvalidWatermarkDigestFormat);
-    }
-    let body_start = digest_start + 64 + WATERMARK_OPEN_SUFFIX.len();
-    let close_rel = stdout[body_start..]
-        .find(WATERMARK_CLOSE_TAG)
-        .ok_or(GenericContractError::MissingWatermarkBlock)?;
-    let inner_bytes = &stdout.as_bytes()[body_start..body_start + close_rel];
+    let mut cursor = 0usize;
+    let mut first_digest: Option<String> = None;
 
-    let computed = sha256_hex(inner_bytes);
-    if computed != declared_digest {
-        return Err(GenericContractError::WatermarkDigestMismatch);
+    while let Some(rel) = stdout[cursor..].find(WATERMARK_TAG_OPEN) {
+        let open_start = cursor + rel;
+        let block_rest = &stdout[open_start..];
+        let Some(after_prefix) = block_rest.strip_prefix(WATERMARK_OPEN_PREFIX) else {
+            return Err(GenericContractError::InvalidWatermarkDigestFormat);
+        };
+        let Some(declared_digest) = after_prefix.get(..64) else {
+            return Err(GenericContractError::InvalidWatermarkDigestFormat);
+        };
+        if !declared_digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(GenericContractError::InvalidWatermarkDigestFormat);
+        }
+        let Some(after_digest) = after_prefix.get(64..) else {
+            return Err(GenericContractError::InvalidWatermarkDigestFormat);
+        };
+        let Some(body_and_after) = after_digest.strip_prefix(WATERMARK_OPEN_SUFFIX) else {
+            return Err(GenericContractError::InvalidWatermarkDigestFormat);
+        };
+        let Some(close_rel) = body_and_after.find(WATERMARK_CLOSE_TAG) else {
+            return Err(GenericContractError::MissingWatermarkBlock);
+        };
+        let inner_bytes = &body_and_after.as_bytes()[..close_rel];
+
+        let computed = sha256_hex(inner_bytes);
+        if computed != declared_digest {
+            return Err(GenericContractError::WatermarkDigestMismatch);
+        }
+        if first_digest.is_none() {
+            first_digest = Some(computed);
+        }
+        cursor = open_start
+            + WATERMARK_OPEN_PREFIX.len()
+            + 64
+            + WATERMARK_OPEN_SUFFIX.len()
+            + close_rel
+            + WATERMARK_CLOSE_TAG.len();
     }
-    Ok(computed)
+
+    first_digest.ok_or(GenericContractError::MissingWatermarkBlock)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -483,11 +528,14 @@ pub fn materialize_vector_stdin(
                 .and_then(Value::as_str)
                 .ok_or(GenericContractError::InvalidVectorGenerator("suffix_utf8"))?
                 .replace("${WORKSPACE}", &ws_escaped);
-            let total_bytes = generator
+            let total_bytes_u64 = generator
                 .get("total_bytes")
                 .and_then(Value::as_u64)
-                .ok_or(GenericContractError::InvalidVectorGenerator("total_bytes"))?
-                as usize;
+                .ok_or(GenericContractError::InvalidVectorGenerator("total_bytes"))?;
+            let total_bytes = usize::try_from(total_bytes_u64)
+                .ok()
+                .filter(|&n| n <= 16 * 1024 * 1024)
+                .ok_or(GenericContractError::InvalidVectorGenerator("total_bytes"))?;
             let fill_hex = generator
                 .get("fill_byte_hex")
                 .and_then(Value::as_str)

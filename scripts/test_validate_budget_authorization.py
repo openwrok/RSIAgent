@@ -5801,7 +5801,7 @@ class RegistrationInPlaceTests(_LedgerCase):
             self.commit()
             self.released(first)
 
-    def test_a_price_snapshot_added_late_is_still_only_listed(self) -> None:
+    def test_a_price_snapshot_added_late_without_spend_lists_price_and_order_faults(self) -> None:
         first = self.first()
         price = json.loads(self.path.read_text())["price_snapshot"]
         self.edit(lambda doc: doc.pop("price_snapshot"))

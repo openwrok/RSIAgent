@@ -1,25 +1,21 @@
-//! Phase-one forward-compatibility tests for releases, management jobs, v1
-//! service runs, content authority witnesses, and authority-window / activation
-//! / rollback refusals across build upgrades (plan2:MT-22, plan2:D-81,
+//! Hand-assembled JSON unit checks for phase-one forward compatibility of
+//! releases, management jobs, v1 service runs, content authority witnesses,
+//! and old-build authority-window refusal, plus an ignored harness for a real
+//! tag-built `rsia-v1.0.1-kernel` fixture (plan2:MT-22, plan2:D-81,
 //! plan2:D-124).
 //!
-//! Covers the v1 subset of plan2:MT-22 without requiring root:
-//! - (1) Byte-exact re-serialization of phase-1 `PersistentRelease`,
-//!   `ManagementJobV2`, and single-identity v1 `Run` records stored in SQLite;
-//! - (2) Content authority witness verification on every persisted release and
-//!   legacy-pointer prepare delivery without requiring `environment_signature.v1`;
-//! - (3)(a) Opening the current `formal_local_host` `Authority` window with the
-//!   original build's host registration fails specifically on executable digest
-//!   mismatch before binding any socket with exit code 2, `reason = "forbidden"`,
-//!   zero SQLite writes, and unchanged prepare delivery;
-//! - (3)(b) Pre-append-mechanism refusal of `Activate` and `Rollback` against
-//!   releases pinned to the prior host registration under a new-build host
-//!   registration, with zero SQLite writes and unchanged prepare delivery.
-//!
-//! When `RSIA_KERNEL_V101_FIXTURE_DIR` points to an output directory generated
-//! by `fixtures/kernel-v1.0.1/generate.py`, `mt22_external_v101_fixture_check_or_generator_pin_verified`
-//! runs the same (1) and (2) verifications on a private copy of that live
-//! tagged-kernel directory.
+//! Scope boundary:
+//! - The default tests below operate on hand-assembled JSON written and read
+//!   through current types. Passing them is a fast unit check only and does
+//!   NOT satisfy full `plan2:MT-22`, which requires running (1), (2), and (3)
+//!   against a real fixture produced by `fixtures/kernel-v1.0.1/generate.py`.
+//! - Pre-append sub-case `(3)(b)` is intentionally not tested here (the
+//!   hand-assembled store does not build the full formal candidate/report/bundle
+//!   chain, and append-only formal host registration is now on `main`,
+//!   superseding `(3)(b)` with `(3)(c)` on a real fixture).
+//! - `v101_real_fixture_reserialization_and_witness_check` is marked
+//!   `#[ignore = "requires a tag-built v1.0.1 fixture"]` and fails if run
+//!   without `RSIA_KERNEL_V101_FIXTURE_DIR` pointing to a real fixture.
 
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
@@ -31,12 +27,11 @@ use evo_core::contract::{
 use evo_core::prepare_contract::{CompleteHostPrepareConfig, HostPrepareConfig};
 use evo_core::{Context, Prepare, Role, Run, Strategy, fingerprint, hash};
 use evo_engine::formal_authority::{
-    FormalOperatorCommand, PRINCIPALS_SCHEMA, RegisteredFormalHost, RegisteredPrincipal,
-    RegisteredPrincipalSet, content_digest,
+    PRINCIPALS_SCHEMA, RegisteredFormalHost, RegisteredPrincipal, RegisteredPrincipalSet,
+    content_digest,
 };
 use evo_engine::release_store::{
-    PERSISTENT_RELEASE_SCHEMA, PersistentProfilePointer, PersistentRelease, PersistentReleaseState,
-    ReleaseStore,
+    PERSISTENT_RELEASE_SCHEMA, PersistentProfilePointer, PersistentRelease, ReleaseStore,
 };
 use evo_engine::service::HostService;
 use evo_storage::{ManagementJobState, ManagementJobV2, Store};
@@ -48,7 +43,6 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const NS: &str = "n";
 const ADMIN: &str = "fixture-admin";
@@ -558,7 +552,7 @@ async fn create_phase_one_compat_store() -> PhaseOneCompatStore {
 }
 
 #[tokio::test]
-async fn mt22_v1_wire_reserialization_releases_jobs_and_v1_runs_byte_exact() {
+async fn v1_wire_reserialization_unit_check_releases_jobs_and_v1_runs() {
     let fx = create_phase_one_compat_store().await;
 
     // 1. Direct wire-format roundtrip against hand-built rsia-v1.0.1-kernel JSON
@@ -675,7 +669,7 @@ async fn mt22_v1_wire_reserialization_releases_jobs_and_v1_runs_byte_exact() {
 }
 
 #[tokio::test]
-async fn mt22_v1_releases_pass_content_authority_witness_without_environment_signature() {
+async fn v1_release_content_witness_unit_check_without_env_signature() {
     let fx = create_phase_one_compat_store().await;
     let store = Store::open(&fx.db_path).await.unwrap();
     let admin = ctx(Role::Admin, ADMIN);
@@ -719,7 +713,7 @@ async fn mt22_v1_releases_pass_content_authority_witness_without_environment_sig
 }
 
 #[tokio::test]
-async fn mt22_3a_old_host_registration_authority_window_fails_exit_2_zero_writes() {
+async fn v1_old_host_registration_authority_window_unit_check_exit_2_zero_writes() {
     let fx = create_phase_one_compat_store().await;
 
     let mut baseline_cfg = fx.prepare_config.clone();
@@ -835,244 +829,8 @@ async fn mt22_3a_old_host_registration_authority_window_fails_exit_2_zero_writes
     store.close().await;
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn mt22_3b_new_host_registration_refuses_activate_and_rollback_zero_writes() {
-    let fx = create_phase_one_compat_store().await;
-
-    let mut baseline_cfg = fx.prepare_config.clone();
-    baseline_cfg.evolution_enabled = false;
-    let prepare_req = Prepare {
-        request_key: "rk-mt22-3b-prepare".into(),
-        goal: "mt22 3b baseline check".into(),
-        capabilities: vec!["fs_read".into()],
-    };
-    let before_prepared = {
-        let store = Store::open(&fx.db_path).await.unwrap();
-        let svc = HostService::new(store.clone(), ctx(Role::Host, HOST)).unwrap();
-        let p = svc
-            .prepare_complete(&ctx(Role::Agent, AGENT), prepare_req.clone(), &baseline_cfg)
-            .await
-            .unwrap();
-        store.close().await;
-        p
-    };
-
-    // Build a NEW host registration matching the CURRENT `formal_local_host`
-    // binary's executable digest, UID, and private 0700 workspace.
-    let grader_uid = std::fs::metadata(&fx.grader_workspace).unwrap().uid();
-    let mut other_uids = (62_001_u32..).filter(|uid| *uid != grader_uid);
-    let current_flh_digest = hash(&std::fs::read(env!("CARGO_BIN_EXE_formal_local_host")).unwrap());
-    let mut new_host = fx.old_host.clone();
-    new_host.id = format!("new-build-host-{}", &d("new-build-v2")[..32]);
-    new_host.host_version = "2.0.0-new-build".into();
-    new_host.snapshot.host_version = "2.0.0-new-build".into();
-    new_host.grader_uid = grader_uid;
-    new_host.grader_workspace = fx.grader_workspace.to_str().unwrap().into();
-    new_host.grader_code_digest = current_flh_digest;
-    new_host.grader_credential_environment_key = GRADER_KEY.into();
-    let new_principals = RegisteredPrincipalSet {
-        id: format!("formal-principals-{}", new_host.id),
-        schema_version: PRINCIPALS_SCHEMA.into(),
-        namespace: NS.into(),
-        host_registration_id: new_host.id.clone(),
-        version: 1,
-        host: principal(
-            other_uids.next().unwrap(),
-            HOST,
-            "v2-new-host-secret-credential-32-bytes",
-        ),
-        grader: principal(grader_uid, GRADER, GRADER_SECRET),
-        administrator: principal(
-            other_uids.next().unwrap(),
-            ADMIN,
-            "v2-new-admin-secret-credential-32-bytes",
-        ),
-        worker: principal(
-            other_uids.next().unwrap(),
-            WORKER,
-            "v2-new-worker-secret-credential-32-bytes",
-        ),
-    };
-    new_host.host_uid = new_principals.host.uid;
-    new_host.administrator_uid = new_principals.administrator.uid;
-    new_host.host_principal = new_principals.host.principal.clone();
-    new_host.grader_principal = new_principals.grader.principal.clone();
-    new_host.administrator_principal = new_principals.administrator.principal.clone();
-    new_host.worker_principal = new_principals.worker.principal.clone();
-    new_host.credential_binding_digest = new_principals.binding_digest().unwrap();
-    new_principals.validate(&new_host).unwrap();
-
-    // (i) Open a REAL `formal_local_host` Authority window with the new-build
-    //     host registration (binds socket cleanly, unlike 3(a)), then submit
-    //     Activate + Rollback for releases pinned to the old registration.
-    let snapshot_before_socket = sqlite_persistent_snapshot(&fx.db_path);
-    let socket_dir = tempfile::Builder::new()
-        .prefix("mt22-3b-sock-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-        .unwrap();
-    let socket = std::fs::canonicalize(socket_dir.path()).unwrap().join("s");
-    let authority_cmd = json!({
-        "operation": "authority",
-        "database": fx.db_path.to_str().unwrap(),
-        "host": new_host,
-        "principals": new_principals,
-        "socket": socket.to_str().unwrap(),
-        "connections": 2,
-    });
-    let mut authority_child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
-        .current_dir(&fx.grader_workspace)
-        .env_clear()
-        .env(GRADER_KEY, GRADER_SECRET)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn new-build formal_local_host authority");
-    {
-        let mut stdin = authority_child.stdin.take().unwrap();
-        stdin
-            .write_all(&serde_json::to_vec(&authority_cmd).unwrap())
-            .unwrap();
-    }
-
-    // Wait for the real authority binary to pass self-verification and bind the socket.
-    let mut bound = false;
-    for _ in 0..500 {
-        if socket.exists() {
-            bound = true;
-            break;
-        }
-        if let Some(status) = authority_child.try_wait().unwrap() {
-            let out = authority_child.wait_with_output().unwrap();
-            panic!(
-                "new-build formal_local_host exited early ({status:?}): stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(bound, "new-build formal_local_host did not bind its socket");
-
-    let env_digest = fx.r1_superseded.environment_digest.clone();
-    for cmd in [
-        FormalOperatorCommand::Activate {
-            release_id: fx.r4_canary.id.clone(),
-            expected_pointer_epoch: 4,
-        },
-        FormalOperatorCommand::Rollback {
-            profile_id: PROFILE_ID.into(),
-            target_release_id: fx.r1_superseded.id.clone(),
-            expected_pointer_epoch: 4,
-            environment_digest: env_digest.clone(),
-        },
-    ] {
-        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-        let envelope = serde_json::to_vec(&json!({
-            "credential": "v2-new-admin-secret-credential-32-bytes",
-            "command": cmd,
-        }))
-        .unwrap();
-        stream.write_u32(envelope.len() as u32).await.unwrap();
-        stream.write_all(&envelope).await.unwrap();
-        let mut reply = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            stream.read_to_end(&mut reply),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        if !reply.is_empty() {
-            assert!(reply.len() > 4);
-            let body: Value = serde_json::from_slice(&reply[4..]).unwrap();
-            assert_eq!(body["status"], "refused");
-        }
-    }
-    let auth_out = authority_child.wait_with_output().unwrap();
-    assert!(
-        auth_out.status.success(),
-        "authority drain failed: {}",
-        String::from_utf8_lossy(&auth_out.stderr)
-    );
-
-    assert_eq!(
-        sqlite_persistent_snapshot(&fx.db_path),
-        snapshot_before_socket,
-        "socket Activate/Rollback under new host registration must write zero bytes"
-    );
-
-    // (ii) Direct authenticated Admin ReleaseStore::activate and ReleaseStore::rollback
-    //      against the prior-registration releases are ALSO refused with zero writes.
-    let snapshot_before_direct = sqlite_persistent_snapshot(&fx.db_path);
-    let store = Store::open(&fx.db_path).await.unwrap();
-    let admin = ctx(Role::Admin, ADMIN);
-    assert!(
-        ReleaseStore::activate(&admin, &store, &fx.r4_canary.id, 4)
-            .await
-            .is_err(),
-        "pre-append Activate on old-registration canary release must be refused"
-    );
-    assert!(
-        ReleaseStore::rollback(
-            &admin,
-            &store,
-            PROFILE_ID,
-            &fx.r1_superseded.id,
-            4,
-            &env_digest,
-        )
-        .await
-        .is_err(),
-        "pre-append Rollback to old-registration superseded release must be refused"
-    );
-    store.close().await;
-
-    assert_eq!(
-        sqlite_persistent_snapshot(&fx.db_path),
-        snapshot_before_direct,
-        "direct Activate/Rollback refusal must write zero bytes to SQLite"
-    );
-
-    // Pointer, releases, and identical prepare request response remain unchanged.
-    let store = Store::open(&fx.db_path).await.unwrap();
-    let mut s = store.session().await.unwrap();
-    let ptr: PersistentProfilePointer = s
-        .need(&admin, "pointer", &format!("profile-pointer-{PROFILE_ID}"))
-        .await
-        .unwrap();
-    assert_eq!(ptr.epoch, 4);
-    assert_eq!(
-        ptr.active_release_id.as_deref(),
-        Some(fx.r3_active.id.as_str())
-    );
-    let r1: PersistentRelease = s
-        .need(&admin, "release", &fx.r1_superseded.id)
-        .await
-        .unwrap();
-    let r3: PersistentRelease = s.need(&admin, "release", &fx.r3_active.id).await.unwrap();
-    let r4: PersistentRelease = s.need(&admin, "release", &fx.r4_canary.id).await.unwrap();
-    assert_eq!(r1.state, PersistentReleaseState::Superseded);
-    assert_eq!(r3.state, PersistentReleaseState::Active);
-    assert_eq!(r4.state, PersistentReleaseState::Canary);
-    s.commit().await.unwrap();
-
-    let svc = HostService::new(store.clone(), ctx(Role::Host, HOST)).unwrap();
-    let after_prepared = svc
-        .prepare_complete(&ctx(Role::Agent, AGENT), prepare_req, &baseline_cfg)
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::to_vec(&after_prepared).unwrap(),
-        serde_json::to_vec(&before_prepared).unwrap(),
-        "prepare response must be byte-for-byte identical after refused Activate/Rollback"
-    );
-    store.close().await;
-}
-
-#[tokio::test]
-async fn mt22_external_v101_fixture_check_or_generator_pin_verified() {
+#[test]
+fn v101_fixture_generator_files_and_tag_pin_exist() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -1085,13 +843,30 @@ async fn mt22_external_v101_fixture_check_or_generator_pin_verified() {
     assert!(gen_rs.is_file(), "missing {}", gen_rs.display());
     let py_src = std::fs::read_to_string(&gen_py).unwrap();
     assert!(py_src.contains(r#"TAG = "rsia-v1.0.1-kernel""#));
+}
 
-    let Ok(fixture_dir) = std::env::var("RSIA_KERNEL_V101_FIXTURE_DIR") else {
-        return;
-    };
+#[tokio::test]
+#[ignore = "requires a tag-built v1.0.1 fixture"]
+async fn v101_real_fixture_reserialization_and_witness_check() {
+    let fixture_dir = std::env::var("RSIA_KERNEL_V101_FIXTURE_DIR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .expect(
+            "RSIA_KERNEL_V101_FIXTURE_DIR must point to a real tag-built rsia-v1.0.1-kernel fixture directory",
+        );
     let src_dir = PathBuf::from(&fixture_dir);
-    let src_db = src_dir.join("rsia.sqlite3");
-    assert!(src_db.is_file(), "missing {}", src_db.display());
+    let nested_db = src_dir.join("data").join("rsia.sqlite3");
+    let (db_dir, src_db) = if nested_db.is_file() {
+        (src_dir.join("data"), nested_db)
+    } else {
+        (src_dir.clone(), src_dir.join("rsia.sqlite3"))
+    };
+    assert!(
+        src_db.is_file(),
+        "missing rsia.sqlite3 under {} (checked data/rsia.sqlite3 and rsia.sqlite3)",
+        src_dir.display()
+    );
 
     // Copy to a private 0700 work directory so the caller's fixture stays untouched.
     let tmp = TempDir::new().unwrap();
@@ -1107,6 +882,12 @@ async fn mt22_external_v101_fixture_check_or_generator_pin_verified() {
     std::fs::create_dir_all(&work_dir).unwrap();
     let work_db = work_dir.join("rsia.sqlite3");
     std::fs::copy(&src_db, &work_db).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = db_dir.join(format!("rsia.sqlite3{suffix}"));
+        if sidecar.is_file() {
+            std::fs::copy(&sidecar, work_dir.join(format!("rsia.sqlite3{suffix}"))).unwrap();
+        }
+    }
 
     // (1) Every release, job, and v1 run in the real tagged-kernel fixture
     //     re-serializes byte-for-byte identically.
@@ -1133,13 +914,21 @@ async fn mt22_external_v101_fixture_check_or_generator_pin_verified() {
             "v1.0.1 fixture job {id} drifted on re-serialization"
         );
     }
-    for (id, stored) in sqlite_raw_object_bodies(&work_db, "run") {
-        if let Ok(run) = serde_json::from_slice::<Run>(&stored) {
-            assert_eq!(
-                serde_json::to_vec(&run).unwrap(),
-                stored,
-                "v1.0.1 fixture run {id} drifted on re-serialization"
-            );
+    for kind in ["run", "artifact"] {
+        for (id, stored) in sqlite_raw_object_bodies(&work_db, kind) {
+            let Ok(val) = serde_json::from_slice::<Value>(&stored) else {
+                continue;
+            };
+            if kind == "artifact" && val.get("schema_version").is_some() {
+                continue;
+            }
+            if let Ok(run) = serde_json::from_slice::<Run>(&stored) {
+                assert_eq!(
+                    serde_json::to_vec(&run).unwrap(),
+                    stored,
+                    "v1.0.1 fixture {kind} run {id} drifted on re-serialization"
+                );
+            }
         }
     }
 

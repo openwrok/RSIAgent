@@ -266,6 +266,44 @@ impl HostService {
         ))
         .await
     }
+    async fn replay_cached_prepare_in_session(
+        &self,
+        session: &mut Session,
+        caller: &Context,
+        config: &PrepareConfiguration<'_>,
+        existing: Prepared,
+        delivery_mode: crate::delivery_surface::DeliveryMode,
+    ) -> Result<Prepared> {
+        let live = ReleaseStore::validate_run_snapshot_live_in_session(
+            &self.trusted_host,
+            session,
+            &existing.run.id,
+        )
+        .await?;
+        if delivery_mode == crate::delivery_surface::DeliveryMode::StandaloneMcp
+            && live.delivery_environment_differs()
+        {
+            return Err(Error::Conflict(
+                crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+            ));
+        }
+        config.matches(&live)?;
+        let run: Run = session
+            .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+            .await?;
+        caller.owns(&run.owner)?;
+        if fingerprint(&run)? != fingerprint(&existing.run)? {
+            return Err(Error::Conflict("cached service run changed".into()));
+        }
+        ReleaseStore::validate_run_capability_for_new_use_in_session(
+            &self.trusted_host,
+            session,
+            &live,
+        )
+        .await?;
+        Ok(existing)
+    }
+
     async fn prepare_inner(
         &self,
         caller: &Context,
@@ -299,35 +337,17 @@ impl HostService {
                 .cached::<Prepared, _>(caller, "service.prepare", &request.request_key, &operation)
                 .await?
             {
-                let live = ReleaseStore::validate_run_snapshot_live_in_session(
-                    &self.trusted_host,
-                    &mut session,
-                    &existing.run.id,
-                )
-                .await?;
-                if delivery_mode == crate::delivery_surface::DeliveryMode::StandaloneMcp
-                    && live.delivery_environment_differs()
-                {
-                    return Err(Error::Conflict(
-                        crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
-                    ));
-                }
-                config.matches(&live)?;
-                let run: Run = session
-                    .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+                let verified = self
+                    .replay_cached_prepare_in_session(
+                        &mut session,
+                        caller,
+                        &config,
+                        existing,
+                        delivery_mode,
+                    )
                     .await?;
-                caller.owns(&run.owner)?;
-                if fingerprint(&run)? != fingerprint(&existing.run)? {
-                    return Err(Error::Conflict("cached service run changed".into()));
-                }
-                ReleaseStore::validate_run_capability_for_new_use_in_session(
-                    &self.trusted_host,
-                    &mut session,
-                    &live,
-                )
-                .await?;
                 session.commit().await?;
-                return Ok(existing);
+                return Ok(verified);
             }
             // Idempotent replays above are not new derivations. A miss is:
             // refuse here, before the run snapshot is frozen, so a refused
@@ -414,28 +434,17 @@ impl HostService {
             .cached::<Prepared, _>(caller, "service.prepare", &request.request_key, &operation)
             .await?
         {
-            let live = ReleaseStore::validate_run_snapshot_live_in_session(
-                &self.trusted_host,
-                &mut session,
-                &existing.run.id,
-            )
-            .await?;
-            config.matches(&live)?;
-            let run: Run = session
-                .need(caller, SERVICE_RUN_KIND, &existing.run.id)
+            let verified = self
+                .replay_cached_prepare_in_session(
+                    &mut session,
+                    caller,
+                    &config,
+                    existing,
+                    delivery_mode,
+                )
                 .await?;
-            caller.owns(&run.owner)?;
-            if fingerprint(&run)? != fingerprint(&existing.run)? {
-                return Err(Error::Conflict("cached service run changed".into()));
-            }
-            ReleaseStore::validate_run_capability_for_new_use_in_session(
-                &self.trusted_host,
-                &mut session,
-                &live,
-            )
-            .await?;
             session.commit().await?;
-            return Ok(existing);
+            return Ok(verified);
         }
         let live = ReleaseStore::validate_run_snapshot_live_in_session(
             &self.trusted_host,
@@ -717,8 +726,25 @@ impl HostService {
     }
 
     pub async fn inspect(&self, caller: &Context, request: Inspect) -> Result<Value> {
+        self.inspect_with_host_class(caller, request, None).await
+    }
+
+    /// Inspects a stored record, enforcing multi-identity Host `host_class`
+    /// scoping on service runs and `HostApplicationRecord` receipts when
+    /// `caller.role() == Role::Host` and `host_class` is `Some`
+    /// (plan2:AM-24, plan2:MT-14). Single-identity calls (`None`) and all
+    /// other roles/kinds remain byte-for-byte unchanged.
+    pub async fn inspect_with_host_class(
+        &self,
+        caller: &Context,
+        request: Inspect,
+        host_class: Option<&str>,
+    ) -> Result<Value> {
         self.authorize_inspector(caller)?;
         identifier(&request.id)?;
+        let scoped_host_class = (caller.role() == Role::Host)
+            .then_some(host_class)
+            .flatten();
         let mut session = self.store.session().await?;
         let value = match request.kind {
             EntityKind::Run => {
@@ -728,6 +754,11 @@ impl HostService {
                 {
                     let run: Run = serde_json::from_value(raw).map_err(|_| Error::NotFound)?;
                     caller.owns(&run.owner)?;
+                    if let Some(expected_host_class) = scoped_host_class
+                        && run.host_class.as_deref() != Some(expected_host_class)
+                    {
+                        return Err(Error::NotFound);
+                    }
                     let mut view = json!({
                         "kind": "run",
                         "id": run.id,
@@ -778,8 +809,22 @@ impl HostService {
                     if caller.role() == Role::Agent {
                         return Err(Error::NotFound);
                     }
-                    serde_json::from_value::<HostApplicationRecord>(raw.clone())
+                    let record = serde_json::from_value::<HostApplicationRecord>(raw.clone())
                         .map_err(|_| Error::NotFound)?;
+                    if let Some(expected_host_class) = scoped_host_class {
+                        let run_raw: Value = session
+                            .get(&self.trusted_host, SERVICE_RUN_KIND, &record.run_id)
+                            .await?
+                            .ok_or(Error::NotFound)?;
+                        let run: Run =
+                            serde_json::from_value(run_raw).map_err(|_| Error::NotFound)?;
+                        if run.id != record.run_id
+                            || run.source != "trusted_host_snapshot"
+                            || run.host_class.as_deref() != Some(expected_host_class)
+                        {
+                            return Err(Error::NotFound);
+                        }
+                    }
                     raw
                 } else {
                     owned_value_from::<Receipt>(caller, raw)?

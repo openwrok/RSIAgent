@@ -1384,7 +1384,7 @@ print(n)
         parent_digest: String,
         parent_skill: SkillSnapshot,
         parent_strategy: Strategy,
-        baseline_bundle: evo_core::contract::ResolvedBundleV3,
+        baseline_bundle: Option<evo_core::contract::ResolvedBundleV3>,
     }
 
     /// Runs a complete, non-bypassed `Current` formal evaluation and promotes
@@ -1524,6 +1524,7 @@ print(n)
             parent_strategy,
             baseline_bundle,
         } = state;
+        let baseline_bundle = baseline_bundle.expect("registered baseline bundle");
 
         // Issue ticket, execute/grade targets, seal budget, record episode cost, finalize.
         let report_id = {
@@ -2000,7 +2001,7 @@ print(n)
             parent_digest,
             parent_skill,
             parent_strategy,
-            baseline_bundle,
+            baseline_bundle: Some(baseline_bundle),
         };
         (next_state, approved)
     }
@@ -2054,7 +2055,7 @@ print(n)
                 prev.parent_digest,
                 prev.parent_skill,
                 prev.parent_strategy,
-                Some(prev.baseline_bundle),
+                prev.baseline_bundle,
                 pv,
             )
         } else {
@@ -2618,7 +2619,7 @@ print(n)
             parent_digest,
             parent_skill,
             parent_strategy,
-            baseline_bundle,
+            baseline_bundle: Some(baseline_bundle),
         };
         let prepared = PreparedEvalCandidate {
             candidate_id,
@@ -4073,20 +4074,32 @@ con.close()
             );
             store.close().await;
         }
+        let expected_wire_changed = json!({
+            "status": "refused",
+            "error": {
+                "schema_version": "rsia.formal_operator_refusal.v1",
+                "code": DELIVERY_SURFACE_CHANGED_CODE,
+            }
+        });
+        let (sock_canary_res, sock_canary_wire) = state3
+            .authority
+            .send_wire(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::Canary {
+                    release_id: rel2.id.clone(),
+                },
+            )
+            .await;
         assert!(
-            state3
-                .authority
-                .send(
-                    &db_path,
-                    admin_peer.clone(),
-                    ADMIN_SECRET,
-                    FormalOperatorCommand::Canary {
-                        release_id: rel2.id.clone(),
-                    },
-                )
-                .await
-                .is_err(),
+            sock_canary_res.is_err(),
             "socket Canary must refuse stale delivery surface"
+        );
+        assert_eq!(
+            sock_canary_wire,
+            Some(expected_wire_changed.clone()),
+            "socket Canary must emit coded delivery_surface_changed wire refusal"
         );
         assert_eq!(count_audit_rows(&db_path), audit_before_canary);
 
@@ -4159,21 +4172,26 @@ con.close()
                 "Activate on stale delivery surface must return delivery_surface_changed, got {activate_err:?}"
             );
             store.close().await;
+            let (sock_act_res, sock_act_wire) = state3
+                .authority
+                .send_wire(
+                    &db_path,
+                    admin_peer.clone(),
+                    ADMIN_SECRET,
+                    FormalOperatorCommand::Activate {
+                        release_id: rel2.id.clone(),
+                        expected_pointer_epoch: 1,
+                    },
+                )
+                .await;
             assert!(
-                state3
-                    .authority
-                    .send(
-                        &db_path,
-                        admin_peer.clone(),
-                        ADMIN_SECRET,
-                        FormalOperatorCommand::Activate {
-                            release_id: rel2.id.clone(),
-                            expected_pointer_epoch: 1,
-                        },
-                    )
-                    .await
-                    .is_err(),
+                sock_act_res.is_err(),
                 "socket Activate must refuse stale delivery surface"
+            );
+            assert_eq!(
+                sock_act_wire,
+                Some(expected_wire_changed.clone()),
+                "socket Activate must emit coded delivery_surface_changed wire refusal"
             );
             assert_eq!(count_audit_rows(&db_path), audit_before_act);
         }
@@ -4241,12 +4259,12 @@ con.close()
             assert_eq!(count_audit_rows(&db_path), audit_before_rb);
         }
 
-        // Also verify real formal socket Rollback is refused under d2 with zero writes,
-        // and succeeds when selection is restored to d1 (then restore d2 for step 7).
+        // Also verify real formal socket Rollback emits coded delivery_surface_changed under d2
+        // with zero writes, and succeeds when selection is restored to d1.
         let audit_before_sock_rb = count_audit_rows(&db_path);
-        let sock_rb = state3
+        let (sock_rb, sock_rb_wire) = state3
             .authority
-            .send(
+            .send_wire(
                 &db_path,
                 admin_peer.clone(),
                 ADMIN_SECRET,
@@ -4261,6 +4279,11 @@ con.close()
         assert!(
             sock_rb.is_err(),
             "socket Rollback must refuse stale delivery surface"
+        );
+        assert_eq!(
+            sock_rb_wire,
+            Some(expected_wire_changed),
+            "socket Rollback must emit coded delivery_surface_changed wire refusal"
         );
         assert_eq!(count_audit_rows(&db_path), audit_before_sock_rb);
         {
@@ -4303,12 +4326,179 @@ con.close()
             store.close().await;
         }
 
+        // 6. MT-10(5)(d): Append profile version 2 referencing the new hc-a v2 delivery surface
+        //    record (d2), re-promote & activate a new release over the real formal socket, and
+        //    verify real `rsia serve` returns the new bundle with `evidence_environment_differs`
+        //    and `GET /v2/health` `delivery_mismatch` returns to `[]`!
+        let (delivery_ref_v2, digest_v2_for_d) = {
+            let store = Store::open(&db_path).await.unwrap();
+            let mut s = store.session().await.unwrap();
+            let d2 = load_selected_delivery_surface_digest_in_session(&mut s, &admin_c, &profile_a)
+                .await
+                .unwrap()
+                .expect("hc-a v2 selection");
+            let rec_id = delivery_surface_record_id(&d2);
+            let body: Value = s.need(&admin_c, "artifact", &rec_id).await.unwrap();
+            let r = TypedContentRef {
+                kind: "artifact".into(),
+                id: rec_id,
+                schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+                content_digest: fingerprint(&body).unwrap(),
+            };
+            s.commit().await.unwrap();
+            store.close().await;
+            (r, d2)
+        };
+        assert_ne!(digest_v2_for_d, digest_v1);
+        let mut frozen_v2 = state3.frozen.clone();
+        frozen_v2.version = 2;
+        frozen_v2.dependencies = vec![delivery_ref_v2];
+        frozen_v2.id = frozen_v2.recompute_id().unwrap();
+        state3
+            .authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(frozen_v2.clone()),
+                },
+            )
+            .await
+            .expect("appending profile version 2 referencing new delivery surface must succeed");
+        let root_v2 = EmptyRootAuthorization {
+            id: "root-mt10-5d-v2".into(),
+            schema_version: crate::formal_authority::ROOT_SCHEMA.into(),
+            namespace: NS.into(),
+            host_registration_id: state3.host.id.clone(),
+            profile_registration_id: frozen_v2.id.clone(),
+            profile_digest: fingerprint(&frozen_v2).unwrap(),
+            skill: SkillSnapshot::empty(),
+            strategy: empty_root_strategy(),
+            authorized_by: ADMIN_ACTOR.into(),
+        };
+        let parent_digest_v2 = state3
+            .authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::EmptyRoot {
+                    root: Box::new(root_v2.clone()),
+                },
+            )
+            .await
+            .expect("EmptyRoot for appended profile version 2 must succeed")
+            .as_str()
+            .unwrap()
+            .to_string();
+        let state_v2_seed = PromotionState {
+            host: state3.host.clone(),
+            set: state3.set.clone(),
+            authority: std::sync::Arc::clone(&state3.authority),
+            provider: state3.provider.clone(),
+            meter: state3.meter.clone(),
+            frozen: frozen_v2,
+            parent_digest: parent_digest_v2,
+            parent_skill: root_v2.skill,
+            parent_strategy: root_v2.strategy,
+            baseline_bundle: None,
+        };
+        let (state4, rel_v2) = run_formal_promotion_over_socket(
+            &db_path,
+            &profile_a,
+            None,
+            "skill content v2-repromoted for mt10-5d",
+            &workspace,
+            grader_uid,
+            host_uid,
+            admin_uid,
+            worker_uid,
+            &grader_code,
+            "d2",
+            Some(state_v2_seed),
+            3,
+        )
+        .await;
+        assert_eq!(rel_v2.state, PersistentReleaseState::Active);
+        assert_eq!(
+            rel_v2.delivery_environment_digest.as_deref(),
+            Some(digest_v2_for_d.as_str())
+        );
+
+        let bind_d = free_bind_addr();
+        let stderr_d = root_dir.join("serve_d.stderr");
+        {
+            let _serve = spawn_serve(
+                &db_path,
+                &bind_d,
+                &identities_path,
+                admin_tok,
+                eval_tok,
+                &stderr_d,
+            );
+            wait_healthz(&client, &bind_d, &stderr_d).await;
+
+            let prep_d = client
+                .post(format!("http://{bind_d}/v1/tools/prepare"))
+                .bearer_auth(agent_a_tok)
+                .json(&json!({
+                    "request_key": "mt10-5d-hca-repromoted-prep",
+                    "goal": "verify repromoted bundle after profile v2 append",
+                    "capabilities": ["fs_read"]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(prep_d.status().as_u16(), 200);
+            let prep_d_body: Value = prep_d.json().await.unwrap();
+            let skills_arr = prep_d_body["skills"].as_array().unwrap();
+            assert!(
+                skills_arr.iter().any(|s| s["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("skill content v2-repromoted for mt10-5d"))),
+                "prepare after MT-10(5)(d) must return the newly activated v2 bundle; got {prep_d_body}"
+            );
+            let limits = prep_d_body["limitations"].as_array().unwrap();
+            assert!(
+                limits
+                    .iter()
+                    .any(|v| v.as_str() == Some(EVIDENCE_ENVIRONMENT_DIFFERS_LIMITATION)),
+                "limitations must retain evidence_environment_differs; got {prep_d_body}"
+            );
+
+            let health_d = client
+                .get(format!("http://{bind_d}/v2/health"))
+                .bearer_auth(admin_tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(health_d.status().as_u16(), 200);
+            let health_d_body: Value = health_d.json().await.unwrap();
+            assert_eq!(
+                health_d_body["delivery_mismatch"],
+                json!([]),
+                "delivery_mismatch must return to [] after MT-10(5)(d) re-promotion; got {health_d_body}"
+            );
+
+            let health_d_agent = client
+                .get(format!("http://{bind_d}/v2/health"))
+                .bearer_auth(agent_a_tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(health_d_agent.status().as_u16(), 200);
+            let health_d_agent_body: Value = health_d_agent.json().await.unwrap();
+            assert_eq!(health_d_agent_body["delivery_mismatch"], Value::Null);
+        }
+
         // 7. MT-10(5)(f): Fill delivery_surface records to MAX_DELIVERY_SURFACE_RECORDS (10,000),
         //    register hc-a v3 (new unstored digest d3), restart real `rsia serve`:
         //    - startup succeeds, stderr contains `delivery_surface_capacity_exceeded`
         //    - record count remains 10,000, delivery-current-<base>:hc-a:http remains d2
+        //    - delivery_mismatch still detects rel_v2 (d2 vs live d3) even though d3 was not written
         //    - hc-b prepare returns 200
-        //    - FreezeProfileComplete citing unstored d3 is REFUSED with zero writes!
+        //    - FreezeProfileComplete (version 3) citing unstored d3 is REFUSED with zero writes!
         let (digest_v2, current_surface_count) = {
             let store = Store::open(&db_path).await.unwrap();
             let mut s = store.session().await.unwrap();
@@ -4324,7 +4514,7 @@ con.close()
             store.close().await;
             (d2, n)
         };
-        assert_ne!(digest_v2, digest_v1);
+        assert_eq!(digest_v2, digest_v2_for_d);
         bulk_seed_delivery_surfaces_unit(
             &db_path,
             MAX_DELIVERY_SURFACE_RECORDS - current_surface_count,
@@ -4337,7 +4527,9 @@ con.close()
             store.close().await;
             s3
         };
-        let cfg_a_v3 = make_prepare_config(&profile_a, &surface_a_v3);
+        let mut cfg_a_v3 = cfg_a_v2_exact.clone();
+        cfg_a_v3.host_surface_id = surface_a_v3.id.clone();
+        cfg_a_v3.system_snapshot.host_version = surface_a_v3.manifest.host_version.clone();
         let (unstored_rec_v3, digest_v3) = build_delivery_surface_record(
             NS,
             &profile_a,
@@ -4362,6 +4554,25 @@ con.close()
                 &stderr3,
             );
             wait_healthz(&client, &bind3, &stderr3).await;
+
+            // Even at the capacity ceiling, /v2/health still reports mismatch for rel_v2 (d2 vs d3).
+            let health3 = client
+                .get(format!("http://{bind3}/v2/health"))
+                .bearer_auth(admin_tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(health3.status().as_u16(), 200);
+            let health3_body: Value = health3.json().await.unwrap();
+            assert_eq!(
+                health3_body["delivery_mismatch"],
+                json!([{
+                    "profile_id": profile_a,
+                    "release_id": rel_v2.id,
+                    "release_delivery_environment_digest": digest_v2,
+                    "current_delivery_environment_digest": digest_v3,
+                }])
+            );
 
             // hc-b prepare still succeeds cleanly!
             let prep_b = client
@@ -4403,10 +4614,11 @@ con.close()
             store.close().await;
         }
 
-        // FreezeProfileComplete citing the unstored delivery surface record v3 must be REFUSED with zero writes!
+        // FreezeProfileComplete (version 3) citing the unstored delivery surface record v3 must be
+        // REFUSED with zero writes!
         let audit_before_freeze = count_audit_rows(&db_path);
-        let mut frozen_v3 = state3.frozen.clone();
-        frozen_v3.version = 2;
+        let mut frozen_v3 = state4.frozen.clone();
+        frozen_v3.version = 3;
         frozen_v3.dependencies = vec![TypedContentRef {
             kind: "artifact".into(),
             id: unstored_rec_v3.id.clone(),
@@ -4414,7 +4626,7 @@ con.close()
             content_digest: fingerprint(&unstored_rec_v3).unwrap(),
         }];
         frozen_v3.id = frozen_v3.recompute_id().unwrap();
-        let freeze_err = state3
+        let freeze_err = state4
             .authority
             .send(
                 &db_path,

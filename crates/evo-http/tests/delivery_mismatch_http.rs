@@ -356,3 +356,348 @@ async fn v2_health_delivery_mismatch_role_visibility_live_refresh_and_200_cap() 
     }
     store.close().await;
 }
+
+/// Real `POST /v1/manage/host_surface.register` async job completion must
+/// automatically refresh `PrepareConfigTable`, persist the new delivery surface
+/// and selection, update `/v2/health` `delivery_mismatch`, refuse mismatched
+/// `hc-a` prepare with `409 conflict` (zero new runs), and leave `hc-b`
+/// unaffected — without any manual refresh helper call (plan2:MT-10, plan2:D-59).
+#[tokio::test]
+async fn host_surface_register_async_job_live_refreshes_health_and_prepare() {
+    use evo_http::{IDENTITIES_SCHEMA_V1, ServeAuthEnv, load_serve_auth_registry};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(&root.join("async-hsr.sqlite3")).await.unwrap();
+    let admin = Context::new(NS, "service-admin", Role::Admin).unwrap();
+
+    register_surface(
+        &admin,
+        &store,
+        HTTP_GATEWAY_SURFACE_ID,
+        HTTP_GATEWAY_HOST_ID,
+        "1.0.0",
+        "disabled",
+    )
+    .await;
+    register_surface(
+        &admin,
+        &store,
+        MCP_GATEWAY_SURFACE_ID,
+        MCP_GATEWAY_HOST_ID,
+        "1.0.0",
+        "disabled",
+    )
+    .await;
+    register_surface(&admin, &store, "hc-a-live-v1", "hc-a", "1.0.0", "disabled").await;
+    register_surface(&admin, &store, "hc-b-live-v1", "hc-b", "1.0.0", "disabled").await;
+
+    let write_tok = |name: &str, tok: &str| {
+        let p = root.join(name);
+        std::fs::write(&p, format!("{tok}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    };
+    let agent_a_tok = "live-agent-a-tok-0123456789abc";
+    let agent_b_tok = "live-agent-b-tok-0123456789abd";
+    let agent_a_f = write_tok("tok-a", agent_a_tok);
+    let agent_b_f = write_tok("tok-b", agent_b_tok);
+    let ids_path = root.join("identities.json");
+    std::fs::write(
+        &ids_path,
+        serde_json::to_string(&json!({
+            "schema": IDENTITIES_SCHEMA_V1,
+            "namespace": NS,
+            "identities": [
+                {"actor": "agent-a", "role": "agent", "host_class": "hc-a", "ingress": "http", "token_file": agent_a_f.to_str().unwrap()},
+                {"actor": "agent-b", "role": "agent", "host_class": "hc-b", "ingress": "http", "token_file": agent_b_f.to_str().unwrap()}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ids_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let auth = load_serve_auth_registry(
+        &ServeAuthEnv {
+            identities_file: Some(ids_path.into_os_string()),
+            admin_token: Some(ADMIN_TOKEN.into()),
+            ..ServeAuthEnv::default()
+        },
+        NS,
+        "agent",
+        "evaluator",
+    )
+    .unwrap();
+
+    let pairs = auth.agent_host_ingress_pairs();
+    let table = PrepareConfigTable::build_from_store(&admin, &store, BASE_PROFILE, &pairs)
+        .await
+        .unwrap();
+    let initial_configs: Vec<_> = table.entries_snapshot().into_values().collect();
+    let sync = sync_delivery_surfaces_for_configs(&admin, &store, &initial_configs)
+        .await
+        .unwrap();
+    let profile_a = format!("{BASE_PROFILE}:hc-a:http");
+    let digest_v1 = sync.current_digests[&profile_a].clone();
+
+    write_active_release_fixture(
+        &admin,
+        &store,
+        &profile_a,
+        "release-live-hca-1",
+        Some(digest_v1.clone()),
+    )
+    .await;
+    let initial_mismatches = compute_delivery_mismatches(&admin, &store, &sync.current_digests)
+        .await
+        .unwrap();
+    assert!(initial_mismatches.is_empty());
+
+    let health = HealthControl::new();
+    health.set_delivery_mismatches(initial_mismatches);
+    let host_ctx = Context::new(NS, "reference-host-gateway", Role::Host).unwrap();
+    let service = HostService::new(store.clone(), host_ctx).unwrap();
+    let management = ManagementDispatcher::with_optimization_runtime(
+        store.clone(),
+        auth.management_contexts().unwrap(),
+        None,
+    )
+    .unwrap();
+    management.set_live_delivery_digests(sync.current_digests);
+    let mut base_cfg = table.get("hc-a", "http").unwrap();
+    base_cfg.profile_id = BASE_PROFILE.into();
+    let app = router_with_health_and_prepare_configs(
+        HttpState {
+            service,
+            prepare_config: base_cfg,
+            auth,
+            management,
+        },
+        health,
+        Some(table),
+    );
+
+    // Before re-registration, /v2/health reports zero delivery mismatches.
+    let (h0_status, h0_body) = send_v2_health(&app, ADMIN_TOKEN).await;
+    assert_eq!(h0_status, StatusCode::OK);
+    assert_eq!(h0_body["delivery_mismatch"], json!([]));
+
+    // Submit real async POST /v1/manage/host_surface.register changing hc-a's surface content.
+    let changed_original = json!({
+        "schema_version": "rsia.host_reviewed_declarations.v1",
+        "host": "hc-a",
+        "host_version": "1.0.0",
+        "declarations": [{
+            "name": "model",
+            "value_type": "string",
+            "enum_values": [],
+            "default": {"kind": "value", "value": "changed-via-http-job"}
+        }]
+    });
+    let register_payload = json!({
+        "schema": "rsia.host_surface_register.v1",
+        "request_key": "live-hsr-hca-v2",
+        "surface_id": "hc-a-live-v2",
+        "source": ReviewedHostSourceEnvelopeV1 {
+            schema_version: "rsia.host_source_envelope.v1".into(),
+            source_kind: "reviewed_fixture".into(),
+            source_schema: "rsia.host_reviewed_declarations.v1".into(),
+            extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
+            original_utf8: serde_json::to_string(&changed_original).unwrap(),
+        },
+        "registration": HostSurfaceRegistrationV2 {
+            adapter_version: "1.0.0".into(),
+            classifications: vec![HostSurfaceClassificationV2 {
+                name: "model".into(),
+                coverage: SurfaceCoverage::RuntimeOwned,
+                mapped_field: None,
+                consumer: None,
+                reason: "runtime owned".into(),
+                renamed_from: None,
+                test_ref: None,
+                capability: None,
+            }],
+            retired: vec![],
+        },
+    });
+    let post_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/manage/host_surface.register")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&register_payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let post_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(post_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let job_id = post_body["id"].as_str().unwrap().to_string();
+
+    // Poll GET /v1/manage/jobs/{job_id} until succeeded; no manual refresh call is made.
+    let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let poll_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/manage/jobs/{job_id}"))
+                        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(poll_resp.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(poll_resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if body["state"].as_str() == Some("succeeded") {
+                break body;
+            }
+            assert_ne!(body["state"].as_str(), Some("failed"), "job failed: {body}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("host_surface.register job must succeed");
+    assert_eq!(terminal["state"], "succeeded");
+
+    // Immediately after polling succeeded, /v2/health reports the exact hc-a mismatch.
+    let (h1_status, h1_body) = send_v2_health(&app, ADMIN_TOKEN).await;
+    assert_eq!(h1_status, StatusCode::OK);
+    let entries = h1_body["delivery_mismatch"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected 1 delivery_mismatch; got {h1_body}"
+    );
+    assert_eq!(entries[0]["profile_id"], profile_a);
+    assert_eq!(entries[0]["release_id"], "release-live-hca-1");
+    assert_eq!(entries[0]["release_delivery_environment_digest"], digest_v1);
+    let digest_v2 = entries[0]["current_delivery_environment_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(digest_v2, digest_v1);
+
+    // hc-a v1 prepare is now immediately refused with 409 conflict and writes 0 new runs.
+    let runs_before = {
+        let mut s = store.session().await.unwrap();
+        let rows: Vec<Value> = s.list(&admin, "artifact").await.unwrap();
+        s.commit().await.unwrap();
+        rows.len()
+    };
+    let prep_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tools/prepare")
+                .header("authorization", format!("Bearer {agent_a_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "request_key": "live-hca-prep-after-hsr",
+                        "goal": "must refuse on delivery mismatch",
+                        "capabilities": ["fs_read"]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prep_a.status(), StatusCode::CONFLICT);
+    let prep_a_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(prep_a.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prep_a_body["error"]["code"], "conflict");
+    let runs_after = {
+        let mut s = store.session().await.unwrap();
+        let rows: Vec<Value> = s.list(&admin, "artifact").await.unwrap();
+        s.commit().await.unwrap();
+        rows.len()
+    };
+    assert_eq!(
+        runs_after, runs_before,
+        "refused prepare must write 0 new artifacts/runs"
+    );
+
+    // hc-b prepare remains completely unaffected (200 OK).
+    let prep_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tools/prepare")
+                .header("authorization", format!("Bearer {agent_b_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "request_key": "live-hcb-prep-after-hsr",
+                        "goal": "hc-b unaffected by hc-a surface change",
+                        "capabilities": ["fs_read"]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prep_b.status(), StatusCode::OK);
+
+    // Re-polling job status is strictly idempotent (zero additional delivery surface records).
+    let count_before_repoll = {
+        let mut s = store.session().await.unwrap();
+        let n = s
+            .count_delivery_surface_records_instance(&admin)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        n
+    };
+    let repoll = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/manage/jobs/{job_id}"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repoll.status(), StatusCode::OK);
+    let count_after_repoll = {
+        let mut s = store.session().await.unwrap();
+        let n = s
+            .count_delivery_surface_records_instance(&admin)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        n
+    };
+    assert_eq!(count_after_repoll, count_before_repoll);
+    store.close().await;
+}

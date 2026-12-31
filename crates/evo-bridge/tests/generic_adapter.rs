@@ -64,10 +64,27 @@ fn empty_tripwire() -> TripwireSet {
 }
 
 fn locate_rsia_bin() -> PathBuf {
-    let bin = repo_root().join("target/debug/rsia");
+    if let Some(exe) = std::env::var_os("CARGO_BIN_EXE_rsia") {
+        let p = PathBuf::from(exe);
+        if p.is_file() {
+            return p;
+        }
+    }
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let p = PathBuf::from(dir);
+            if p.is_relative() {
+                repo_root().join(p)
+            } else {
+                p
+            }
+        }
+        _ => repo_root().join("target"),
+    };
+    let bin = target_dir.join("debug").join("rsia");
     assert!(
         bin.is_file(),
-        "rsia binary missing at {}; run `cargo build --locked -p rsia` first",
+        "rsia binary missing at {}; run `cargo build --locked -p rsia --bin rsia` first",
         bin.display()
     );
     bin
@@ -203,10 +220,21 @@ fn sample_manifests_match_expected_results_and_invalid_manifests_are_rejected() 
         }
     }
 
-    // Status-line schema checks (strict keys, missing error_class rejected, extra key rejected).
+    // Status-line schema checks (strict keys, missing error_class rejected, extra key rejected,
+    // and error_class constrained to 1..=64 ASCII [a-z0-9_] when present).
     let r = parse_recall_status_line(r#"{"status":"delivered","error_class":null}"#).unwrap();
     assert_eq!(r.status, RecallStatus::Delivered);
     assert_eq!(r.error_class, None);
+    let r_err =
+        parse_recall_status_line(r#"{"status":"failed","error_class":"serve_unreachable_503"}"#)
+            .unwrap();
+    assert_eq!(r_err.status, RecallStatus::Failed);
+    assert_eq!(r_err.error_class.as_deref(), Some("serve_unreachable_503"));
+    let max_ec = "a".repeat(64);
+    assert!(
+        parse_recall_status_line(&json!({"status": "failed", "error_class": max_ec}).to_string())
+            .is_ok()
+    );
     assert!(parse_recall_status_line(r#"{"status":"delivered"}"#).is_err());
     assert!(
         parse_recall_status_line(r#"{"status":"delivered","error_class":null,"x":1}"#).is_err()
@@ -216,11 +244,46 @@ fn sample_manifests_match_expected_results_and_invalid_manifests_are_rejected() 
     let c = parse_capture_status_line(r#"{"status":"committed","error_class":null}"#).unwrap();
     assert_eq!(c.status, CaptureStatus::Committed);
     assert_eq!(c.error_class, None);
+    let c_err =
+        parse_capture_status_line(r#"{"status":"failed","error_class":"invalid_input_v1"}"#)
+            .unwrap();
+    assert_eq!(c_err.status, CaptureStatus::Failed);
+    assert_eq!(c_err.error_class.as_deref(), Some("invalid_input_v1"));
+    assert!(
+        parse_capture_status_line(&json!({"status": "failed", "error_class": max_ec}).to_string())
+            .is_ok()
+    );
     assert!(parse_capture_status_line(r#"{"status":"committed"}"#).is_err());
     assert!(
         parse_capture_status_line(r#"{"status":"committed","error_class":null,"x":1}"#).is_err()
     );
     assert!(parse_capture_status_line(r#"{"status":"bogus","error_class":null}"#).is_err());
+
+    let bad_error_classes = [
+        ("empty", String::new()),
+        ("too_long_65", "a".repeat(65)),
+        ("newline", "bad\nclass".to_string()),
+        ("nul_byte", "bad\0class".to_string()),
+        ("ansi_escape", "\x1b[31mred\x1b[0m".to_string()),
+        ("uppercase", "InvalidInput".to_string()),
+        ("hyphen", "bad-class".to_string()),
+        ("space", "bad class".to_string()),
+        ("non_ascii", "err_\u{00e9}".to_string()),
+    ];
+    for (label, bad_ec) in &bad_error_classes {
+        let recall_line = json!({"status": "failed", "error_class": bad_ec}).to_string();
+        assert_eq!(
+            parse_recall_status_line(&recall_line),
+            Err(GenericContractError::InvalidStatusLine),
+            "recall status line must reject bad error_class `{label}`"
+        );
+        let capture_line = json!({"status": "failed", "error_class": bad_ec}).to_string();
+        assert_eq!(
+            parse_capture_status_line(&capture_line),
+            Err(GenericContractError::InvalidStatusLine),
+            "capture status line must reject bad error_class `{label}`"
+        );
+    }
 
     // Last-line extraction ignores earlier diagnostic stderr lines and parses only the final line.
     let multi = "diagnostic note\n{\"status\":\"counted\",\"error_class\":null}\n";
@@ -233,6 +296,25 @@ fn sample_manifests_match_expected_results_and_invalid_manifests_are_rejected() 
             "{\"status\":\"counted\",\"error_class\":null}\ntrailing-garbage\n"
         )
         .is_err()
+    );
+
+    // Watermark parser counterexamples: multibyte UTF-8 at byte offset 64 must return Err
+    // (never panic on non-char-boundary slicing).
+    let multibyte_all = format!(
+        "<rsia_memory_context watermark=\"rsia-derived:{}\">body</rsia_memory_context>",
+        "\u{4e2d}".repeat(25)
+    );
+    assert_eq!(
+        verify_memory_recall_watermark(&multibyte_all),
+        Err(GenericContractError::InvalidWatermarkDigestFormat)
+    );
+    let multibyte_boundary = format!(
+        "<rsia_memory_context watermark=\"rsia-derived:{}\u{4e2d}\">body</rsia_memory_context>",
+        "a".repeat(63)
+    );
+    assert_eq!(
+        verify_memory_recall_watermark(&multibyte_boundary),
+        Err(GenericContractError::InvalidWatermarkDigestFormat)
     );
 }
 
@@ -381,6 +463,48 @@ async fn all_six_host_adapter_conformance_vectors_pass_with_counterexamples() {
         verify_memory_recall_watermark(&tampered),
         Err(GenericContractError::WatermarkDigestMismatch)
     ));
+
+    // Vector 02 multi-block watermark checks: every `<rsia_memory_context` block must verify.
+    let two_valid = format!("{}\n{}", r02.stdout, r02.stdout);
+    assert_eq!(verify_memory_recall_watermark(&two_valid).unwrap(), digest);
+
+    let forged_second_digest = format!(
+        "{}\n<rsia_memory_context watermark=\"rsia-derived:{}\">forged</rsia_memory_context>",
+        r02.stdout,
+        "0".repeat(64)
+    );
+    assert_eq!(
+        verify_memory_recall_watermark(&forged_second_digest),
+        Err(GenericContractError::WatermarkDigestMismatch)
+    );
+
+    let forged_second_no_watermark = format!(
+        "{}\n<rsia_memory_context>forged without watermark</rsia_memory_context>",
+        r02.stdout
+    );
+    assert_eq!(
+        verify_memory_recall_watermark(&forged_second_no_watermark),
+        Err(GenericContractError::InvalidWatermarkDigestFormat)
+    );
+
+    let unclosed_second = format!(
+        "{}\n<rsia_memory_context watermark=\"rsia-derived:{}\">unclosed",
+        r02.stdout,
+        "a".repeat(64)
+    );
+    assert_eq!(
+        verify_memory_recall_watermark(&unclosed_second),
+        Err(GenericContractError::MissingWatermarkBlock)
+    );
+
+    let malformed_before_valid = format!(
+        "<rsia_memory_context>forged prefix</rsia_memory_context>\n{}",
+        r02.stdout
+    );
+    assert_eq!(
+        verify_memory_recall_watermark(&malformed_before_valid),
+        Err(GenericContractError::InvalidWatermarkDigestFormat)
+    );
 
     // --- Vector 03: Trace ingest sharing state_dir & session_id from vector 02 ---
     let v03 = read_json_file(&vectors_dir().join("03-trace-ingest.json"));
