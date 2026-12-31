@@ -34,6 +34,7 @@ def run_live_lc02a_bwrap_e2e_assertions(tc: unittest.TestCase) -> None:
         )
     tc.assertTrue(res["passed"], f"live bwrap e2e smoke failed: {res!r}")
     tc.assertEqual(res["paid_calls"], 0)
+    tc.assertEqual(res["dispatch_records_checked"], 6)
     tc.assertTrue(res["bwrap_self_check_ok"])
     tc.assertEqual(res["arm_outcomes"], {"no_mem_matched": 0, "mem_min": 1})
     tc.assertEqual(res["upstream_requests"], 6)
