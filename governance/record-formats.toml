@@ -1075,6 +1075,11 @@ reason = "canonical digest preimage schema string used to compute promote_scope 
 anchor = "plan2:RV-67"
 
 [[not_a_format_added]]
+name = "rsia.host_adapter_manifest.v1"
+reason = "client-side generic host adapter manifest JSON validated by conformance tooling; never stored in RSIA server storage"
+anchor = "plan2:A2-28"
+
+[[not_a_format_added]]
 name = "rsia.credential_reachability.v1"
 reason = "local measurement file produced by scripts/probe_credential_reachability.py and read once by rsia serve for GET /v2/health; never stored in RSIA server storage"
 anchor = "plan2:RV-115"
