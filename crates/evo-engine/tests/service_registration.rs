@@ -2645,3 +2645,133 @@ async fn nul_content_in_smoke_is_uncertain_holds_reservation_and_does_not_regist
         session.commit().await.unwrap();
     }
 }
+
+/// Non-loopback service registration rejects any `credential_environment_key`
+/// starting with `RSIA_` so registered services cannot reference process
+/// authentication secrets, while non-`RSIA_` uppercase keys remain accepted
+/// (plan2:AM-38, plan2:RV-135).
+#[test]
+fn non_loopback_credential_environment_key_rejects_rsia_prefix_and_accepts_external_keys() {
+    for reserved in [
+        "RSIA_HOST_TOKEN",
+        "RSIA_ADMIN_TOKEN",
+        "RSIA_EVALUATOR_TOKEN",
+        "RSIA_HTTP_TOKEN",
+        "RSIA_ADMIN_TOKEN_SHA256",
+        "RSIA_AGENT_IDENTITIES_FILE",
+        "RSIA_CUSTOM_SECRET",
+    ] {
+        refused(
+            &with(remote(), "credential_environment_key", json!(reserved)),
+            "invalid_input",
+        );
+    }
+    accepted(&with(
+        remote(),
+        "credential_environment_key",
+        json!("EXAMPLE_API_KEY"),
+    ));
+}
+
+/// Extracts every environment variable name read inside
+/// `ServeAuthEnv::from_process_env` in `crates/evo-http/src/identities.rs` and
+/// asserts that every single one starts with `RSIA_` (and is rejected as a
+/// non-loopback `credential_environment_key`). If a new server secret variable
+/// is added without the `RSIA_` prefix or via indirect lookup, this guard fails
+/// (plan2:AM-22, plan2:AM-38, plan2:RV-135).
+#[test]
+fn server_auth_env_vars_in_from_process_env_all_share_rsia_prefix() {
+    let identities_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../evo-http/src/identities.rs");
+    let source = std::fs::read_to_string(&identities_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", identities_path.display()));
+    let fn_start = source
+        .find("pub fn from_process_env()")
+        .expect("ServeAuthEnv::from_process_env not found in identities.rs");
+    let rest = &source[fn_start..];
+    let body_open = rest
+        .find('{')
+        .expect("opening brace for from_process_env not found");
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut body_end = None;
+    for (idx, ch) in rest[body_open..].char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    body_end = Some(body_open + idx + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = &rest[body_open..body_end.expect("closing brace for from_process_env not found")];
+
+    // Strip line comments before counting env reads and extracting literals.
+    let code_only: String = body
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let env_calls = code_only.matches("var_os(").count() + code_only.matches("var(").count();
+    assert!(
+        env_calls > 0,
+        "expected at least one env var read in from_process_env"
+    );
+
+    let mut env_names = Vec::new();
+    let mut chars = code_only.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            let mut literal = String::new();
+            for inner in chars.by_ref() {
+                if inner == '"' {
+                    break;
+                }
+                literal.push(inner);
+            }
+            env_names.push(literal);
+        }
+    }
+    assert_eq!(
+        env_names.len(),
+        env_calls,
+        "every env var lookup in from_process_env must pass a string literal: {env_names:?}"
+    );
+    for required in [
+        "RSIA_HOST_TOKEN",
+        "RSIA_ADMIN_TOKEN",
+        "RSIA_EVALUATOR_TOKEN",
+    ] {
+        assert!(
+            env_names.iter().any(|name| name == required),
+            "expected {required} in from_process_env: {env_names:?}"
+        );
+    }
+    for name in &env_names {
+        assert!(
+            name.starts_with("RSIA_"),
+            "server auth env var {name:?} in from_process_env lacks RSIA_ prefix"
+        );
+        refused(
+            &with(remote(), "credential_environment_key", json!(name)),
+            "invalid_input",
+        );
+    }
+}

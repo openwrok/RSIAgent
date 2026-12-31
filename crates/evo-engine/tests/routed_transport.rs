@@ -611,7 +611,7 @@ fn the_credential_comes_from_the_named_variable_and_is_never_shown() {
     let endpoint = "https://provider.invalid/v1/chat/completions";
     let missing = registration_of(
         endpoint,
-        Some("RSIA_TEST_ROUTED_ABSENT_KEY"),
+        Some("TEST_ROUTED_ABSENT_KEY"),
         &transport_code_digest(),
     );
     assert!(matches!(transport(&missing), Err(Error::Forbidden)));
