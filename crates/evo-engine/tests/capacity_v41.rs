@@ -828,7 +828,7 @@ fn capacity_limits_default_pins_the_plan_constants() {
             MAX_STAGED_PACKAGES,
             MAX_CONCURRENT_DISPATCH
         ),
-        (1_000, 10_000, 1_000, 5, 500, 100, 10, 20, 1)
+        (10_000, 10_000, 1_000, 5, 500, 100, 10, 20, 1)
     );
 }
 

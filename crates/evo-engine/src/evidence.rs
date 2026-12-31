@@ -450,10 +450,19 @@ pub async fn store_trace_authority(
     context: &evo_core::Context,
     authority: &StoredTraceAuthority,
 ) -> Result<()> {
+    store_trace_authority_with_attribution(store, context, authority, None).await
+}
+
+pub async fn store_trace_authority_with_attribution(
+    store: &evo_storage::Store,
+    context: &evo_core::Context,
+    authority: &StoredTraceAuthority,
+    attribution: Option<&evo_core::HostAttribution>,
+) -> Result<()> {
     context.require(&[evo_core::Role::Host])?;
     authority.validate()?;
     let mut session = store.session().await?;
-    store_trace_authority_in_session(&mut session, context, authority).await?;
+    store_trace_authority_in_session(&mut session, context, authority, attribution).await?;
     session.commit().await
 }
 
@@ -462,6 +471,7 @@ pub(crate) async fn store_trace_authority_in_session(
     session: &mut evo_storage::Session,
     context: &evo_core::Context,
     authority: &StoredTraceAuthority,
+    attribution: Option<&evo_core::HostAttribution>,
 ) -> Result<()> {
     if session
         .get::<serde_json::Value>(context, "tombstone", &authority.record.id)
@@ -548,7 +558,12 @@ pub(crate) async fn store_trace_authority_in_session(
             )
             .await?;
         session
-            .audit(context, "optimization.source.host", &authority.record.id)
+            .audit_with_host_attribution(
+                context,
+                "optimization.source.host",
+                &authority.record.id,
+                attribution,
+            )
             .await?;
     }
     Ok(())
