@@ -2468,6 +2468,19 @@ pub struct UpstreamNode {
     pub redacted: bool,
 }
 
+/// Fields for inserting a `pending` row into `view_candidate_index` inside an
+/// existing transaction (plan2:D-86, plan2:D-104).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewCandidateIndexInsert {
+    pub candidate_id: String,
+    pub parent_digest: String,
+    pub bundle_digest: String,
+    pub edit_manifest_digest: String,
+    pub profile_id: String,
+    pub proposer_actor: String,
+    pub created_at_ms: i64,
+}
+
 fn internal(e: impl std::fmt::Display) -> Error {
     tracing::error!(error=%e,"database operation failed");
     Error::Internal
@@ -6769,6 +6782,118 @@ impl Session {
         }
         nodes.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
         Ok(nodes)
+    }
+
+    /// Reads the `view_candidate_index.state` column for `candidate_id` in the
+    /// caller's namespace and transaction snapshot (plan2:D-107).
+    pub async fn view_candidate_index_state(
+        &mut self,
+        ctx: &Context,
+        candidate_id: &str,
+    ) -> Result<Option<String>> {
+        ctx.require(&[Role::Worker, Role::Admin, Role::Evaluator, Role::Host])?;
+        identifier(candidate_id)?;
+        sqlx::query_scalar(
+            "SELECT state FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+        )
+        .bind(ctx.namespace())
+        .bind(candidate_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)
+    }
+
+    /// Inserts a `pending` candidate projection row in the caller's transaction
+    /// when none exists yet (plan2:D-86, plan2:D-104).
+    pub async fn insert_view_candidate_index_pending(
+        &mut self,
+        ctx: &Context,
+        row: &ViewCandidateIndexInsert,
+    ) -> Result<()> {
+        ctx.require(&[Role::Worker, Role::Admin])?;
+        identifier(&row.candidate_id)?;
+        identifier(&row.profile_id)?;
+        identifier(&row.proposer_actor)?;
+        for d in [
+            row.parent_digest.as_str(),
+            row.bundle_digest.as_str(),
+            row.edit_manifest_digest.as_str(),
+        ] {
+            if d.len() != 64
+                || !d
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(Error::Invalid("invalid projection digest".into()));
+            }
+        }
+        if row.created_at_ms < 0 {
+            return Err(Error::Invalid("negative created_at_ms".into()));
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+        )
+        .bind(ctx.namespace())
+        .bind(&row.candidate_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        if existing.is_some() {
+            return Ok(());
+        }
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM view_candidate_index WHERE namespace=?",
+        )
+        .bind(ctx.namespace())
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query(
+            "INSERT INTO view_candidate_index(
+                namespace,seq,candidate_id,parent_digest,bundle_digest,
+                edit_manifest_digest,report_id,report_digest,profile_id,
+                proposer_actor,state,created_at_ms
+             ) VALUES(?,?,?,?,?,?,NULL,NULL,?,?,'pending',?)",
+        )
+        .bind(ctx.namespace())
+        .bind(next_seq)
+        .bind(&row.candidate_id)
+        .bind(&row.parent_digest)
+        .bind(&row.bundle_digest)
+        .bind(&row.edit_manifest_digest)
+        .bind(&row.profile_id)
+        .bind(&row.proposer_actor)
+        .bind(row.created_at_ms)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    /// Updates `view_candidate_index.state` for `candidate_id` in the caller's
+    /// namespace and transaction snapshot (plan2:D-86).
+    pub async fn set_view_candidate_index_state(
+        &mut self,
+        ctx: &Context,
+        candidate_id: &str,
+        state: &str,
+    ) -> Result<()> {
+        ctx.require(&[Role::Admin])?;
+        identifier(candidate_id)?;
+        if !matches!(
+            state,
+            "pending" | "approved" | "rejected" | "superseded" | "revoked"
+        ) {
+            return Err(Error::Invalid("invalid candidate projection state".into()));
+        }
+        sqlx::query("UPDATE view_candidate_index SET state=? WHERE namespace=? AND candidate_id=?")
+            .bind(state)
+            .bind(ctx.namespace())
+            .bind(candidate_id)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        Ok(())
     }
 
     pub async fn bump_watermark(&mut self, ctx: &Context, digest: &str) -> Result<i64> {
