@@ -352,6 +352,18 @@ fn receipt_scope_id<'a>(c: &'a ModelControl, request: &'a DevelopmentRunRequest)
     }
 }
 
+fn budget_call_scope_and_job<'a>(
+    c: &'a ModelControl,
+    request_id: &'a str,
+    episode_id: &'a str,
+) -> (&'a str, &'a str) {
+    if c.step_control.is_some() {
+        (&c.record.id, request_id)
+    } else {
+        (request_id, episode_id)
+    }
+}
+
 impl ModelControl {
     fn decode(record: ModelProjectionControlV1) -> Result<Self> {
         if record.schema_version != MODEL_PROJECTION_CONTROL_SCHEMA {
@@ -1173,13 +1185,11 @@ pub(super) async fn verify_management_budget_call(
         || call.dispatch_group_id != request.episode_id
         || call.billing_scope != c.record.billing_scope
         || call.actual_input_digest != fingerprint(&original)?
-        || call.call_id
-            != model_projection_budget_call_id(
-                &request.request_id,
-                &request.episode_id,
-                &task.task_id,
-                original.side,
-            )?
+        || call.call_id != {
+            let (call_scope, call_job) =
+                budget_call_scope_and_job(&c, &request.request_id, &request.episode_id);
+            model_projection_budget_call_id(call_scope, call_job, &task.task_id, original.side)?
+        }
         || call.stage != BudgetStage::DevelopmentExecution
     {
         return Err(unknown());
@@ -1211,13 +1221,15 @@ async fn verify_side(
     let receipt: DevelopmentExecutionReceiptV1 =
         crate::boxed(|| need_record(s, ctx, EXECUTION_RECEIPT_KIND, &receipt_id)).await?;
     let same_request_required = c.step_control.is_none();
+    let (receipt_call_scope, receipt_call_job) =
+        budget_call_scope_and_job(c, &receipt.request_id, &receipt.episode_id);
     if receipt.schema_version != DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA_V2
         || receipt.receipt_id != receipt_id
         || receipt.control_id != c.record.id
         || receipt.namespace != ctx.namespace()
+        || receipt.episode_id != request.episode_id
         || (same_request_required
-            && (receipt.episode_id != request.episode_id
-                || receipt.step != request.step
+            && (receipt.step != request.step
                 || receipt.attempt != request.attempt
                 || receipt.request_id != request.request_id))
         || receipt.task_id != task.task_id
@@ -1226,8 +1238,8 @@ async fn verify_side(
         || receipt.environment_digest != request.environment_digest
         || receipt.budget_call_id
             != model_projection_budget_call_id(
-                &receipt.request_id,
-                &receipt.episode_id,
+                receipt_call_scope,
+                receipt_call_job,
                 &task.task_id,
                 receipt.side,
             )?
@@ -1731,12 +1743,10 @@ async fn verify_upfront_budget_balance(
             {
                 continue;
             }
-            let call_id = model_projection_budget_call_id(
-                &request.request_id,
-                &request.episode_id,
-                &task.task_id,
-                side,
-            )?;
+            let (call_scope, call_job) =
+                budget_call_scope_and_job(c, &request.request_id, &request.episode_id);
+            let call_id =
+                model_projection_budget_call_id(call_scope, call_job, &task.task_id, side)?;
             if s.budget_call(ctx, &c.record.billing_scope, &call_id)
                 .await?
                 .is_some()
@@ -2051,12 +2061,9 @@ async fn reserve_side(
     let (task, case, side) = side_case;
     let mut s = crate::boxed(|| store.session()).await?;
     let request_digest = fingerprint(frozen)?;
-    let call_id = model_projection_budget_call_id(
-        &request.request_id,
-        &request.episode_id,
-        &task.task_id,
-        side,
-    )?;
+    let (call_scope, call_job) =
+        budget_call_scope_and_job(c, &request.request_id, &request.episode_id);
+    let call_id = model_projection_budget_call_id(call_scope, call_job, &task.task_id, side)?;
     let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
     let (recomputed, _) = freeze_request(c, request, &current, task, case, side, transport)?;
     if fingerprint(&recomputed)? != request_digest {
@@ -2502,12 +2509,9 @@ async fn record_side(
     let (task, _, side) = side_case;
     let output_digest = hash(output_utf8.as_bytes());
     let request_digest = fingerprint(frozen)?;
-    let call_id = model_projection_budget_call_id(
-        &request.request_id,
-        &request.episode_id,
-        &task.task_id,
-        side,
-    )?;
+    let (call_scope, call_job) =
+        budget_call_scope_and_job(c, &request.request_id, &request.episode_id);
+    let call_id = model_projection_budget_call_id(call_scope, call_job, &task.task_id, side)?;
     let bundle_digest = side_bundle_digest(request, side);
     let receipt_id = model_projection_execution_receipt_id(
         receipt_scope_id(c, request),
