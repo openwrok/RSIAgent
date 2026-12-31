@@ -55,8 +55,7 @@ use evo_engine::exploration::{
     exploration_world_storage_id,
 };
 use evo_engine::formal_authority::{
-    CURRENT_BINDING_SCHEMA, CompilerInputRequest, CurrentFormalCompilerInputBinding,
-    TypedContentClosure, TypedContentRef,
+    CURRENT_BINDING_SCHEMA, CurrentFormalCompilerInputBinding, TypedContentClosure, TypedContentRef,
 };
 use evo_engine::model::{
     ModelExecutionProvenance, ModelPort, ModelRejectionKind, ModelResponse, RejectedDispatch,
@@ -2956,8 +2955,7 @@ async fn same_world_second_step_reuses_parent_model_receipt_without_new_reservat
         s.commit().await.unwrap();
     }
 
-    let compiler: CompilerInputRequest =
-        serde_json::from_value(world.request["compiler"].clone()).unwrap();
+    let compiler = world.compiler.clone();
     let env_digest = compiler.environment_digest.clone();
     let base_mdl = make_model_control(
         "base-world-reuse",
@@ -3298,8 +3296,7 @@ async fn same_world_second_step_reuses_parent_model_receipt_without_new_reservat
             .unwrap();
         s.commit().await.unwrap();
     }
-    let fail_compiler: CompilerInputRequest =
-        serde_json::from_value(fail_world.request["compiler"].clone()).unwrap();
+    let fail_compiler = fail_world.compiler.clone();
     let fail_env = fail_compiler.environment_digest.clone();
     let fail_base_mdl = make_model_control(
         "base-world-fail",
