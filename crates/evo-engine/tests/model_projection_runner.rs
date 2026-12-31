@@ -1893,6 +1893,83 @@ async fn pre_spend_guard_pricing_version_mismatch_refuses_zero_dispatch_zero_res
 }
 
 #[tokio::test]
+async fn pre_spend_guard_binding_price_set_version_mismatch_refuses_zero_reserve() {
+    // Keep root_budget.pricing_version equal to transport.pricing_version() and keep
+    // development_execution bound to the same service/model/sampling, changing only a
+    // sibling stage service price so the active binding's price_set_version diverges.
+    let dev_server = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
+    let fixture = DirectModelFixture::build(
+        dev_server.endpoint.clone(),
+        DirectModelConfig {
+            bind_routing: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let ServiceRegisterRequest::Register(other_desc) = parse_service_register_request(&json!({
+        "request_key": "register-svc-other-price",
+        "service_id": "svc-other-price",
+        "protocol": "chat_completions_nonstream_v1",
+        "endpoint": dev_server.endpoint,
+        "model": "other-slot-model",
+        "credential_kind": "local_loopback",
+        "credential_environment_key": null,
+        "credential_principal": "fixture-account",
+        "max_output_tokens": 128,
+        "timeout_ms": 5_000,
+        "price": {
+            "currency": "USD",
+            "input_micros_per_mtok": 9_000_000,
+            "output_micros_per_mtok": 12_000_000,
+        },
+        "sampling_support": ["temperature_zero_v1"],
+        "declared_default_effort": null,
+    }))
+    .unwrap() else {
+        panic!("registration expected")
+    };
+    let other_rec = registration_record("n", &other_desc, &transport_code_digest()).unwrap();
+    let mut updated_policy = serde_json::to_value(&fixture.table.policy).unwrap();
+    updated_policy["stages"]["reflection"] =
+        json!({"mode": "service", "service_id": "svc-other-price"});
+    let bind_req = parse_routing_bind_request(&json!({
+        "request_key": "rebind-sibling-slot-price",
+        "expected_current_binding_seq": 1,
+        "policy": updated_policy,
+    }))
+    .unwrap();
+    let mut s = fixture.world.store.session().await.unwrap();
+    s.insert_service_registration(
+        &fixture.world.admin,
+        "svc-other-price",
+        &other_rec.registration_json,
+        &other_rec.registration_digest,
+        "register-svc-other-price",
+        &hash(b"register-svc-other-price"),
+        2,
+    )
+    .await
+    .unwrap();
+    s.bind_routing_policy(&fixture.world.admin, &bind_req, &transport_code_digest(), 3)
+        .await
+        .unwrap();
+    s.commit().await.unwrap();
+
+    let err = fixture
+        .runner()
+        .run(fixture.request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+        "expected configuration_mismatch when binding price_set_version differs: {err:?}"
+    );
+    assert_eq!(dev_server.count(), 0);
+    assert_eq!(fixture.budget_snapshot().await, (0, 0, 0));
+}
+
+#[tokio::test]
 async fn pre_spend_guard_currency_mismatch_refuses_zero_dispatch_zero_reserve() {
     let dev_server = DevEvalLoopback::spawn(|_, _| panic!("must never dispatch"));
     let fixture = DirectModelFixture::build(
@@ -2836,7 +2913,9 @@ async fn adopt_side_refuses_when_limits_violated() {
     assert_eq!(dev1.count(), 1);
     assert_eq!(f1.budget_snapshot().await, before1);
 
-    // 2. total_limit_micros amended so remaining balance < live per_call_cap -> adopt_side refuses.
+    // 2. total_limit_micros amended so remaining balance < live per_call_cap ->
+    // receipt reuse does not require fresh balance and returns the byte-identical report
+    // with zero sends and zero budget changes.
     let ans2 = answer.clone();
     let dev2 = DevEvalLoopback::spawn(move |req, count| {
         chat_ok(
@@ -2853,7 +2932,7 @@ async fn adopt_side_refuses_when_limits_violated() {
         },
     )
     .await;
-    f2.runner().run(f2.request.clone()).await.unwrap();
+    let first2 = f2.runner().run(f2.request.clone()).await.unwrap();
     assert_eq!(dev2.count(), 1);
     let before2 = f2.budget_snapshot().await;
 
@@ -2870,10 +2949,11 @@ async fn adopt_side_refuses_when_limits_violated() {
         .unwrap();
     s.commit().await.unwrap();
 
-    let err2 = f2.runner().run(f2.request.clone()).await.unwrap_err();
-    assert!(
-        matches!(err2, Error::Budget),
-        "expected Error::Budget when remaining balance below live cap on adopt_side: {err2:?}"
+    let second2 = f2.runner().run(f2.request.clone()).await.unwrap();
+    assert_eq!(
+        serde_json::to_vec(&second2).unwrap(),
+        serde_json::to_vec(&first2).unwrap(),
+        "reused report under remaining balance < per_call_cap must be byte-identical"
     );
     assert_eq!(dev2.count(), 1);
     assert_eq!(f2.budget_snapshot().await, before2);
