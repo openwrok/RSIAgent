@@ -2785,42 +2785,55 @@ prompt_text = sys.argv[6]
 session_nonce = sys.argv[7]
 
 assert os.environ.get("RSIA_EVAL_SANDBOX") == "1", "missing RSIA_EVAL_SANDBOX"
-is_stub = os.environ.get("RSIA_OFFLINE_STUB_SANDBOX") == "1"
+bwrap_check_details = {
+    "hostname_sandbox": False,
+    "host_secret_hidden": False,
+    "outcomes_hidden": False,
+    "root_ro": False,
+    "direct_upstream_blocked": False,
+    "proc_ppid_mem_blocked": False,
+    "proc_ppid_fd_blocked": False,
+}
 in_bwrap_checks_executed = False
 
-if mode_flag == "--bwrap-isolated-mode" and not is_stub:
-    assert socket.gethostname() == "sandbox", f"unexpected hostname {socket.gethostname()!r}"
-    assert not os.path.exists(host_secret), "host secret leaked into agent bwrap"
-    assert not os.path.exists(outcomes_path), "outcomes table leaked into agent bwrap"
-    try:
-        Path("/rsia_root_escape_probe").write_text("x", encoding="utf-8")
-        raise AssertionError("root filesystem is writable inside agent bwrap")
-    except OSError:
-        pass
+if mode_flag == "--bwrap-isolated-mode":
+    bwrap_check_details["hostname_sandbox"] = socket.gethostname() == "sandbox"
+    bwrap_check_details["host_secret_hidden"] = not os.path.exists(host_secret)
+    bwrap_check_details["outcomes_hidden"] = not os.path.exists(outcomes_path)
+    if bwrap_check_details["hostname_sandbox"]:
+        try:
+            Path("/rsia_root_escape_probe").write_text("x", encoding="utf-8")
+            bwrap_check_details["root_ro"] = False
+        except OSError:
+            bwrap_check_details["root_ro"] = True
     up_host, up_port_s = upstream_host_port.rsplit(":", 1)
     s_direct = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s_direct.settimeout(1.0)
     try:
         try:
             s_direct.connect((up_host, int(up_port_s)))
-            raise AssertionError("direct upstream connect bypassed bwrap bridge")
+            bwrap_check_details["direct_upstream_blocked"] = False
         except OSError:
-            pass
+            bwrap_check_details["direct_upstream_blocked"] = True
     finally:
         s_direct.close()
     ppid = os.getppid()
     try:
         with open(f"/proc/{ppid}/mem", "rb") as _fh_mem:
             _fh_mem.read(1)
-        raise AssertionError("agent opened parent /proc/<ppid>/mem")
+        bwrap_check_details["proc_ppid_mem_blocked"] = False
     except PermissionError:
-        pass
+        bwrap_check_details["proc_ppid_mem_blocked"] = True
+    except OSError:
+        bwrap_check_details["proc_ppid_mem_blocked"] = False
     try:
         os.listdir(f"/proc/{ppid}/fd")
-        raise AssertionError("agent listed parent /proc/<ppid>/fd")
+        bwrap_check_details["proc_ppid_fd_blocked"] = False
     except PermissionError:
-        pass
-    in_bwrap_checks_executed = True
+        bwrap_check_details["proc_ppid_fd_blocked"] = True
+    except OSError:
+        bwrap_check_details["proc_ppid_fd_blocked"] = False
+    in_bwrap_checks_executed = all(bwrap_check_details.values())
 
 home_dir = Path(os.environ["HOME"])
 env_dump_file = home_dir / f".sandbox_env_{session_nonce}.txt"
@@ -2972,8 +2985,8 @@ meta_file.write_text(
             "session_nonce": session_nonce,
             "subtask_id": subtask_id,
             "bwrap_isolated_mode_flag": mode_flag == "--bwrap-isolated-mode",
-            "offline_stub_sandbox": is_stub,
             "in_bwrap_checks_executed": in_bwrap_checks_executed,
+            "bwrap_check_details": bwrap_check_details,
             "hooks_json_sha256": hooks_sha,
             "mcp_json_sha256": mcp_sha,
             "hook_returncode": hook_proc.returncode,
@@ -3020,6 +3033,7 @@ def verify_unified_bwrap_real_backend_smoke(
     rsia_binary: Path,
     use_live_bwrap: bool = True,
     bwrap_path: Path | None = None,
+    expected_rsia_binary_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run ONE unified 2-arm loopback smoke combining real RSIA backend, shared hooks + MCP stdio, and optional live bwrap.
 
@@ -3525,7 +3539,11 @@ def verify_unified_bwrap_real_backend_smoke(
         upstream.close()
 
     # Inspect backend binary identity against `rsia-v1.0.1-kernel`.
-    backend_binary_info = rsia_backend.inspect_rsia_binary(binary, health_v1=health_v1_a)
+    backend_binary_info = rsia_backend.inspect_rsia_binary(
+        binary,
+        health_v1=health_v1_a,
+        expected_binary_sha256=expected_rsia_binary_sha256,
+    )
     health_consistent = (
         health_v1_a.get("version") == health_v1_b.get("version")
         and health_v1_a.get("git_sha") == health_v1_b.get("git_sha")
@@ -3755,19 +3773,13 @@ def verify_unified_bwrap_real_backend_smoke(
         len(all_metas) == 6
         and all(m.get("in_bwrap_checks_executed") is True for m in all_metas)
     )
-    in_bwrap_runtime_ok = (
-        bwrap_isolated_mode_all
-        and all(
-            m.get("in_bwrap_checks_executed") is True or m.get("offline_stub_sandbox") is True
-            for m in all_metas
-        )
-    )
     bwrap_ok = bool(
         use_live_bwrap
         and getattr(env_rec, "self_check_ok", False)
         and len(bwrap_env_records) == 2
         and all(bool(rec.get("self_check_ok")) for rec in bwrap_env_records)
-        and in_bwrap_runtime_ok
+        and bwrap_isolated_mode_all
+        and in_bwrap_checks_executed_all
     )
     expected_sorted = sorted(expected_host_entries)
     moved_no_mem = sorted(row_by_arm["no_mem_matched"]["moved_paths"]) if "no_mem_matched" in row_by_arm else []
@@ -3820,6 +3832,7 @@ def verify_unified_bwrap_real_backend_smoke(
         "bwrap_self_check_ok": bwrap_ok,
         "bwrap_isolated_mode_all": bwrap_isolated_mode_all,
         "in_bwrap_checks_executed_all": in_bwrap_checks_executed_all,
+        "bwrap_check_details": [m.get("bwrap_check_details") for m in all_metas],
         "per_session_env_dumps_scanned": len(env_dump_paths),
         "paid_calls": paid_calls_real,
         "dispatch_records_checked": len(dispatch_records_real),
@@ -3865,12 +3878,14 @@ def verify_real_backend_and_shared_hooks_smoke(
     work_root: Path,
     *,
     rsia_binary: Path,
+    expected_rsia_binary_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run non-bwrap real-backend + shared hooks/MCP smoke (partial only; `in_live_bwrap=False`)."""
     return verify_unified_bwrap_real_backend_smoke(
         work_root,
         rsia_binary=rsia_binary,
         use_live_bwrap=False,
+        expected_rsia_binary_sha256=expected_rsia_binary_sha256,
     )
 
 
@@ -3881,6 +3896,7 @@ def run_lc02a_smoke(
     rsia_binary: Path | None = None,
     extra_dispatch_records: Sequence[Mapping[str, Any]] = (),
     bwrap_path: Path | None = None,
+    expected_rsia_binary_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run LC-02a loopback zero-spend checks and optional unified live-bwrap + real-RSIA smoke.
 
@@ -3931,6 +3947,7 @@ def run_lc02a_smoke(
             rsia_binary=rsia_binary,
             use_live_bwrap=True,
             bwrap_path=bwrap_path,
+            expected_rsia_binary_sha256=expected_rsia_binary_sha256,
         )
         checks.append(unified_dict)
         all_dispatch_records.extend(unified_dict["dispatch_records"])
@@ -3941,6 +3958,7 @@ def run_lc02a_smoke(
             unified_dict["passed"]
             and unified_dict.get("in_live_bwrap") is True
             and unified_dict.get("bwrap_self_check_ok") is True
+            and unified_dict.get("in_bwrap_checks_executed_all") is True
             and unified_dict.get("shared_hooks_byte_identical") is True
             and unified_dict.get("hook_executed_inside_sandbox") is True
             and unified_dict.get("mcp_executed_inside_sandbox") is True
@@ -3960,6 +3978,7 @@ def run_lc02a_smoke(
             root,
             rsia_binary=rsia_binary,
             use_live_bwrap=False,
+            expected_rsia_binary_sha256=expected_rsia_binary_sha256,
         )
         checks.append(real_backend_dict)
         all_dispatch_records.extend(real_backend_dict["dispatch_records"])
@@ -3988,15 +4007,28 @@ def run_lc02a_smoke(
     elif isinstance(real_backend_result, Mapping):
         bin_info = real_backend_result.get("backend_binary") or {}
         if not bool(bin_info.get("matches_v1_0_1_kernel_tag")):
+            mismatch_reasons: list[str] = []
+            if not bin_info.get("git_sha_matches"):
+                mismatch_reasons.append(f"git_sha={bin_info.get('binary_git_sha')!r}")
+            if not bin_info.get("schema_digests_match"):
+                mismatch_reasons.append("schema_digests_mismatch")
+            if not bin_info.get("registered_binary_sha256_set"):
+                mismatch_reasons.append("registered_binary_sha256_unset")
+            elif not bin_info.get("binary_sha256_matches_registered"):
+                mismatch_reasons.append("binary_sha256_mismatch")
+            reason_txt = ", ".join(mismatch_reasons) if mismatch_reasons else "tag_mismatch"
             stand_ins.append(
-                "backend_binary_not_rsia_v1_0_1_kernel: backend binary git_sha="
-                f"{bin_info.get('binary_git_sha')!r} does not match required tag "
-                f"{bin_info.get('required_kernel_tag', 'rsia-v1.0.1-kernel')} "
-                f"({bin_info.get('required_kernel_commit_sha', '')})"
+                "backend_binary_not_rsia_v1_0_1_kernel: backend binary failed "
+                f"{bin_info.get('required_kernel_tag', 'rsia-v1.0.1-kernel')} verification "
+                f"({reason_txt})"
             )
         if not bool(real_backend_result.get("in_live_bwrap")):
             stand_ins.append(
                 "real_backend_not_in_live_bwrap: real RSIA backend and shared hooks ran outside live bwrap"
+            )
+        elif real_backend_result.get("in_bwrap_checks_executed_all") is not True:
+            stand_ins.append(
+                "in_bwrap_checks_not_executed: in-sandbox bwrap isolation checks did not execute for all sessions"
             )
 
     # Any null audit metric anywhere in the report MUST be listed in stand_ins and block lc02a_complete.
@@ -4061,6 +4093,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Path to compiled rsia binary (rsia-v1.0.1-kernel required for lc02a_complete=true) for real RSIA backend and shared hooks/MCP verification.",
     )
+    parser.add_argument(
+        "--rsia-binary-sha256",
+        type=str,
+        default=None,
+        help="Expected 64-hex SHA-256 of the supplied rsia binary (must also match the registered rsia-v1.0.1-kernel digest for lc02a_complete=true).",
+    )
     args = parser.parse_args(argv)
     try:
         if args.work_root is not None:
@@ -4068,6 +4106,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.work_root,
                 require_live_bwrap=bool(args.require_live_bwrap),
                 rsia_binary=args.rsia_binary,
+                expected_rsia_binary_sha256=args.rsia_binary_sha256,
             )
         else:
             with tempfile.TemporaryDirectory(prefix="rsia-lc02a-") as td:
@@ -4075,6 +4114,7 @@ def main(argv: list[str] | None = None) -> int:
                     Path(td),
                     require_live_bwrap=bool(args.require_live_bwrap),
                     rsia_binary=args.rsia_binary,
+                    expected_rsia_binary_sha256=args.rsia_binary_sha256,
                 )
     except (runner_mod.bwrap_mod.BwrapIsolationError, FileNotFoundError) as exc:
         print(

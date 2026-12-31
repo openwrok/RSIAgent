@@ -927,7 +927,6 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                         config.home_dir / ".config" / "rsia-harness" / "agent.token"
                     ),
                     "RSIA_EVAL_SANDBOX": "1",
-                    "RSIA_OFFLINE_STUB_SANDBOX": "1",
                 }
                 if config.env:
                     env.update({str(k): str(v) for k, v in config.env.items()})
@@ -979,34 +978,60 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                     bwrap_mod, "run_in_bwrap_sandbox", side_effect=_fake_run_in_bwrap
                 ),
             ):
-                non_tag_full = self.smoke.run_lc02a_smoke(
+                stubbed_non_tag = self.smoke.run_lc02a_smoke(
                     Path(tmp3), require_live_bwrap=True, rsia_binary=rsia_bin
                 )
-        self.assertTrue(non_tag_full["passed"])
-        self.assertTrue(non_tag_full["unified_bwrap_real_backend"]["passed"])
-        self.assertTrue(non_tag_full["unified_bwrap_real_backend"]["in_live_bwrap"])
+        # Stubbed bwrap outside a real Linux sandbox MUST NEVER satisfy in_bwrap_checks_executed_all,
+        # bwrap_self_check_ok, passed, or lc02a_complete.
+        self.assertFalse(stubbed_non_tag["passed"])
+        self.assertFalse(stubbed_non_tag["lc02a_complete"])
+        self.assertFalse(stubbed_non_tag["unified_bwrap_real_backend"]["passed"])
+        self.assertFalse(stubbed_non_tag["unified_bwrap_real_backend"]["bwrap_self_check_ok"])
+        self.assertFalse(
+            stubbed_non_tag["unified_bwrap_real_backend"]["in_bwrap_checks_executed_all"]
+        )
+        self.assertTrue(stubbed_non_tag["unified_bwrap_real_backend"]["in_live_bwrap"])
+        self.assertTrue(
+            stubbed_non_tag["unified_bwrap_real_backend"]["shared_hooks_byte_identical"]
+        )
+        self.assertTrue(
+            stubbed_non_tag["unified_bwrap_real_backend"]["hook_executed_inside_sandbox"]
+        )
+        self.assertTrue(
+            stubbed_non_tag["unified_bwrap_real_backend"]["mcp_executed_inside_sandbox"]
+        )
+        self.assertTrue(stubbed_non_tag["unified_bwrap_real_backend"]["sqlite_run_ids_verified"])
+        self.assertTrue(stubbed_non_tag["unified_bwrap_real_backend"]["f7_passed"])
         self.assertEqual(len(unified_session_calls), 6)
         self.assertEqual(len(unified_grader_calls), 6)
-        if not non_tag_full["unified_bwrap_real_backend"]["backend_binary"]["matches_v1_0_1_kernel_tag"]:
-            self.assertFalse(non_tag_full["lc02a_complete"])
-            self.assertTrue(
-                any(
-                    s.startswith("backend_binary_not_rsia_v1_0_1_kernel:")
-                    for s in non_tag_full["stand_ins"]
-                )
+        self.assertTrue(
+            any(
+                s.startswith("in_bwrap_checks_not_executed:")
+                for s in stubbed_non_tag["stand_ins"]
             )
+        )
+        self.assertTrue(
+            any(
+                s.startswith("backend_binary_not_rsia_v1_0_1_kernel:")
+                for s in stubbed_non_tag["stand_ins"]
+            )
+        )
 
-        # When backend health matches rsia-v1.0.1-kernel, unified live-bwrap run achieves lc02a_complete=True
-        # with ONLY the 3 allowed stand-in classes.
+        # Even if backend health + registered binary digest match rsia-v1.0.1-kernel,
+        # a stubbed bwrap run (in_bwrap_checks_executed_all=False) MUST keep lc02a_complete=False.
+        mig_dir = self.smoke.REPO_ROOT / "crates" / "evo-storage" / "migrations"
+        real_kernel_digests = {
+            m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+            for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+        }
         v101_health = {
             "version": "0.2.0",
             "git_sha": rsia_backend.REQUIRED_KERNEL_COMMIT_SHA,
-            "schema_digests": {
-                m: "0" * 64 for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
-            },
+            "schema_digests": real_kernel_digests,
             "guarantee_tier": "default_local_single_tenant",
             "bank_epoch_id": None,
         }
+        actual_bin_sha = rsia_backend.sha256_file(rsia_bin)
         with tempfile.TemporaryDirectory() as tmp4:
             with (
                 mock.patch.object(bwrap_mod, "self_check_bwrap", side_effect=_fake_self_check),
@@ -1016,18 +1041,32 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 mock.patch.object(
                     rsia_backend.RsiaServeProcess, "fetch_v1_health", return_value=v101_health
                 ),
+                mock.patch.object(
+                    rsia_backend, "REGISTERED_KERNEL_BINARY_SHA256", actual_bin_sha
+                ),
             ):
-                complete_full = self.smoke.run_lc02a_smoke(
-                    Path(tmp4), require_live_bwrap=True, rsia_binary=rsia_bin
+                stubbed_v101 = self.smoke.run_lc02a_smoke(
+                    Path(tmp4),
+                    require_live_bwrap=True,
+                    rsia_binary=rsia_bin,
+                    expected_rsia_binary_sha256=actual_bin_sha,
                 )
-        self.assertTrue(complete_full["passed"])
-        self.assertTrue(complete_full["lc02a_complete"])
-        self.assertEqual(complete_full["paid_calls"], 0)
-        self.assertEqual(
-            len(complete_full["stand_ins"]),
-            len(self.smoke.BASE_ALLOWED_STAND_INS),
+        self.assertTrue(
+            stubbed_v101["unified_bwrap_real_backend"]["backend_binary"][
+                "matches_v1_0_1_kernel_tag"
+            ]
         )
-        self.assertTrue(self.smoke._stand_ins_allow_complete(complete_full["stand_ins"]))
+        self.assertFalse(stubbed_v101["unified_bwrap_real_backend"]["in_bwrap_checks_executed_all"])
+        self.assertFalse(stubbed_v101["unified_bwrap_real_backend"]["passed"])
+        self.assertFalse(stubbed_v101["passed"])
+        self.assertFalse(stubbed_v101["lc02a_complete"])
+        self.assertEqual(stubbed_v101["paid_calls"], 0)
+        self.assertTrue(
+            any(
+                s.startswith("in_bwrap_checks_not_executed:")
+                for s in stubbed_v101["stand_ins"]
+            )
+        )
 
     def test_real_credential_findings_reports_integer_count_not_null(self) -> None:
         """Detected real credentials (scan exit 1) must report integer count >= 1, never None."""
@@ -1390,8 +1429,16 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 self.assertNotIn(forbidden_k, captured_mcp_env)
 
     def test_backend_binary_tag_verification_and_empty_db_enforcement(self) -> None:
-        """inspect_rsia_binary checks rsia-v1.0.1-kernel commit+migrations; RsiaServeProcess refuses non-empty DB."""
+        """inspect_rsia_binary checks commit + migration digest values + registered binary SHA-256; RsiaServeProcess refuses non-empty DB."""
         from eval.memmin import rsia_backend
+
+        # Registered release digest is intentionally empty until formally registered.
+        self.assertEqual(rsia_backend.REGISTERED_KERNEL_BINARY_SHA256, "")
+        mig_dir = self.smoke.REPO_ROOT / "crates" / "evo-storage" / "migrations"
+        real_kernel_digests = {
+            m: hashlib.sha256((mig_dir / m).read_bytes()).hexdigest()
+            for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+        }
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "fake-rsia"
@@ -1400,27 +1447,111 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(fake_bin, 0o755)
+            bin_sha = rsia_backend.sha256_file(fake_bin)
 
             v101_health = {
                 "version": "0.2.0",
                 "git_sha": rsia_backend.REQUIRED_KERNEL_COMMIT_SHA,
-                "schema_digests": {
-                    m: "0" * 64 for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
-                },
+                "schema_digests": real_kernel_digests,
                 "guarantee_tier": "default_local_single_tenant",
                 "bank_epoch_id": None,
             }
-            ok_info = rsia_backend.inspect_rsia_binary(fake_bin, health_v1=v101_health)
+
+            # Default empty REGISTERED_KERNEL_BINARY_SHA256 MUST keep matches_v1_0_1_kernel_tag=False
+            # even when git_sha, migration digest values, and expected_binary_sha256 all match.
+            unregistered_info = rsia_backend.inspect_rsia_binary(
+                fake_bin,
+                health_v1=v101_health,
+                expected_binary_sha256=bin_sha,
+            )
+            self.assertTrue(unregistered_info["git_sha_matches"])
+            self.assertTrue(unregistered_info["schema_digests_match"])
+            self.assertTrue(unregistered_info["binary_sha256_matches_expected"])
+            self.assertFalse(unregistered_info["registered_binary_sha256_set"])
+            self.assertFalse(unregistered_info["binary_sha256_matches_registered"])
+            self.assertFalse(unregistered_info["matches_v1_0_1_kernel_tag"])
+
+            # With registered_binary_sha256 AND matching expected_binary_sha256, tag matches.
+            ok_info = rsia_backend.inspect_rsia_binary(
+                fake_bin,
+                health_v1=v101_health,
+                expected_binary_sha256=bin_sha,
+                registered_binary_sha256=bin_sha,
+            )
             self.assertTrue(ok_info["matches_v1_0_1_kernel_tag"])
-            self.assertEqual(len(ok_info["binary_sha256"]), 64)
+            self.assertTrue(ok_info["schema_digests_match"])
+            self.assertTrue(ok_info["binary_sha256_matches_registered"])
+            self.assertEqual(ok_info["binary_sha256"], bin_sha)
             self.assertEqual(ok_info["binary_cli_version"], "rsia 0.2.0")
+
+            # Omitting expected_binary_sha256 or passing a wrong one MUST NOT match.
+            self.assertFalse(
+                rsia_backend.inspect_rsia_binary(
+                    fake_bin,
+                    health_v1=v101_health,
+                    expected_binary_sha256=None,
+                    registered_binary_sha256=bin_sha,
+                )["matches_v1_0_1_kernel_tag"]
+            )
+            self.assertFalse(
+                rsia_backend.inspect_rsia_binary(
+                    fake_bin,
+                    health_v1=v101_health,
+                    expected_binary_sha256="f" * 64,
+                    registered_binary_sha256=bin_sha,
+                )["matches_v1_0_1_kernel_tag"]
+            )
+            # Mismatched registered digest vs on-disk binary MUST NOT match.
+            self.assertFalse(
+                rsia_backend.inspect_rsia_binary(
+                    fake_bin,
+                    health_v1=v101_health,
+                    expected_binary_sha256=bin_sha,
+                    registered_binary_sha256="e" * 64,
+                )["matches_v1_0_1_kernel_tag"]
+            )
+
+            # Spoofed git_sha with placeholder/wrong migration digest values MUST NOT match.
+            placeholder_digests = dict(
+                v101_health,
+                schema_digests={
+                    m: "0" * 64 for m in sorted(rsia_backend.REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+                },
+            )
+            ph_info = rsia_backend.inspect_rsia_binary(
+                fake_bin,
+                health_v1=placeholder_digests,
+                expected_binary_sha256=bin_sha,
+                registered_binary_sha256=bin_sha,
+            )
+            self.assertFalse(ph_info["schema_digests_match"])
+            self.assertFalse(ph_info["matches_v1_0_1_kernel_tag"])
+
+            # Single-character tamper in one migration digest value MUST NOT match.
+            orig_d = real_kernel_digests["0001_runtime.sql"]
+            tampered_d = ("1" if orig_d[0] == "0" else "0") + orig_d[1:]
+            tampered_health = dict(
+                v101_health,
+                schema_digests={**real_kernel_digests, "0001_runtime.sql": tampered_d},
+            )
+            self.assertFalse(
+                rsia_backend.inspect_rsia_binary(
+                    fake_bin,
+                    health_v1=tampered_health,
+                    expected_binary_sha256=bin_sha,
+                    registered_binary_sha256=bin_sha,
+                )["matches_v1_0_1_kernel_tag"]
+            )
 
             # Wrong git_sha must NOT match rsia-v1.0.1-kernel.
             bad_sha = dict(v101_health, git_sha="1" * 40)
             self.assertFalse(
-                rsia_backend.inspect_rsia_binary(fake_bin, health_v1=bad_sha)[
-                    "matches_v1_0_1_kernel_tag"
-                ]
+                rsia_backend.inspect_rsia_binary(
+                    fake_bin,
+                    health_v1=bad_sha,
+                    expected_binary_sha256=bin_sha,
+                    registered_binary_sha256=bin_sha,
+                )["matches_v1_0_1_kernel_tag"]
             )
             # Any extra schema migration beyond the kernel set must NOT match rsia-v1.0.1-kernel.
             extra_mig = dict(
@@ -1431,9 +1562,12 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 },
             )
             self.assertFalse(
-                rsia_backend.inspect_rsia_binary(fake_bin, health_v1=extra_mig)[
-                    "matches_v1_0_1_kernel_tag"
-                ]
+                rsia_backend.inspect_rsia_binary(
+                    fake_bin,
+                    health_v1=extra_mig,
+                    expected_binary_sha256=bin_sha,
+                    registered_binary_sha256=bin_sha,
+                )["matches_v1_0_1_kernel_tag"]
             )
             # Missing a required kernel migration must also NOT match rsia-v1.0.1-kernel.
             missing_mig = dict(
@@ -1445,9 +1579,12 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 },
             )
             self.assertFalse(
-                rsia_backend.inspect_rsia_binary(fake_bin, health_v1=missing_mig)[
-                    "matches_v1_0_1_kernel_tag"
-                ]
+                rsia_backend.inspect_rsia_binary(
+                    fake_bin,
+                    health_v1=missing_mig,
+                    expected_binary_sha256=bin_sha,
+                    registered_binary_sha256=bin_sha,
+                )["matches_v1_0_1_kernel_tag"]
             )
 
             # Single-identity empty DB enforcement: pre-existing DB file must be refused.
@@ -1631,6 +1768,8 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 "passed": True,
                 "in_live_bwrap": True,
                 "bwrap_self_check_ok": True,
+                "bwrap_isolated_mode_all": True,
+                "in_bwrap_checks_executed_all": True,
                 "shared_hooks_byte_identical": True,
                 "hook_executed_inside_sandbox": True,
                 "mcp_executed_inside_sandbox": True,
@@ -1648,6 +1787,10 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                     "binary_git_sha": "1" * 40,
                     "required_kernel_tag": "rsia-v1.0.1-kernel",
                     "required_kernel_commit_sha": rsia_backend.REQUIRED_KERNEL_COMMIT_SHA,
+                    "git_sha_matches": False,
+                    "schema_digests_match": False,
+                    "registered_binary_sha256_set": False,
+                    "binary_sha256_matches_registered": False,
                     "matches_v1_0_1_kernel_tag": False,
                 },
             }
@@ -1690,9 +1833,60 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                 "backend_binary": {
                     **base_unified["backend_binary"],
                     "binary_git_sha": rsia_backend.REQUIRED_KERNEL_COMMIT_SHA,
+                    "git_sha_matches": True,
+                    "schema_digests_match": True,
+                    "registered_binary_sha256_set": True,
+                    "binary_sha256_matches_registered": True,
                     "matches_v1_0_1_kernel_tag": True,
                 },
             }
+            # Mutant kill: if in_bwrap_checks_executed_all is False, lc02a_complete MUST be False
+            # even when passed=True and backend_binary matches rsia-v1.0.1-kernel.
+            v101_without_bwrap_checks = {
+                **v101_unified,
+                "in_bwrap_checks_executed_all": False,
+            }
+            with (
+                mock.patch.object(bwrap_mod, "self_check_bwrap", return_value=fake_env),
+                mock.patch.object(
+                    self.smoke, "verify_item1_gate0_registration", return_value=fake_item
+                ),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_item2_5_6_cluster_f7_host_configs_and_recompute",
+                    return_value=fake_item,
+                ),
+                mock.patch.object(
+                    self.smoke, "verify_item3_three_layer_hard_stop", return_value=fake_item
+                ),
+                mock.patch.object(
+                    self.smoke, "verify_item4_v335_rules", return_value=fake_item
+                ),
+                mock.patch.object(
+                    self.smoke,
+                    "verify_unified_bwrap_real_backend_smoke",
+                    return_value=v101_without_bwrap_checks,
+                ),
+            ):
+                rep_no_bwrap_checks = self.smoke.run_lc02a_smoke(
+                    Path(tmp), require_live_bwrap=True, rsia_binary=fake_bin
+                )
+                self.assertFalse(rep_no_bwrap_checks["lc02a_complete"])
+                self.assertTrue(
+                    any(
+                        s.startswith("in_bwrap_checks_not_executed:")
+                        for s in rep_no_bwrap_checks["stand_ins"]
+                    )
+                )
+                # Also prove unified_live_passed itself blocks lc02a_complete independently of stand_ins.
+                with mock.patch.object(
+                    self.smoke, "_stand_ins_allow_complete", return_value=True
+                ):
+                    rep_no_bwrap_direct = self.smoke.run_lc02a_smoke(
+                        Path(tmp), require_live_bwrap=True, rsia_binary=fake_bin
+                    )
+                self.assertFalse(rep_no_bwrap_direct["lc02a_complete"])
+
             with (
                 mock.patch.object(bwrap_mod, "self_check_bwrap", return_value=fake_env),
                 mock.patch.object(
@@ -1724,6 +1918,246 @@ class Lc02aLoopbackSmokeTests(unittest.TestCase):
                     list(rep_complete["stand_ins"]),
                     list(self.smoke.BASE_ALLOWED_STAND_INS),
                 )
+
+    def _write_fake_rsia_binary(
+        self,
+        bin_path: Path,
+        *,
+        skip_sqlite_write: bool = False,
+    ) -> Path:
+        """Create a fast stdlib-only test-fixture rsia executable for offline unified-smoke fault injection."""
+        script = (
+            f"#!{sys.executable}\n"
+            "import hashlib, http.server, json, os, signal, sqlite3, sys\n"
+            "from pathlib import Path\n"
+            f"SKIP_SQLITE = {bool(skip_sqlite_write)!r}\n"
+            "TOOLS = {'tools': [{'name': 'evo_prepare', 'description': 'Prepare run'}]}\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['--version']:\n"
+            "    print('rsia 0.2.0')\n"
+            "    raise SystemExit(0)\n"
+            "if args and args[0] == 'mcp':\n"
+            "    for raw in sys.stdin:\n"
+            "        line = raw.strip()\n"
+            "        if not line:\n"
+            "            continue\n"
+            "        msg = json.loads(line)\n"
+            "        m = msg.get('method')\n"
+            "        rid = msg.get('id')\n"
+            "        if m == 'initialize':\n"
+            "            sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':'2025-06-18'}}, separators=(',',':')) + '\\n')\n"
+            "            sys.stdout.flush()\n"
+            "        elif m == 'tools/list':\n"
+            "            sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':TOOLS}, separators=(',',':')) + '\\n')\n"
+            "            sys.stdout.flush()\n"
+            "    raise SystemExit(0)\n"
+            "if args and args[0] == 'serve':\n"
+            "    bind = args[args.index('--bind') + 1]\n"
+            "    data_p = Path(args[args.index('--data') + 1])\n"
+            "    ns = args[args.index('--namespace') + 1]\n"
+            "    actor = args[args.index('--actor') + 1]\n"
+            "    token = os.environ.get('RSIA_HTTP_TOKEN', '')\n"
+            "    host, port_s = bind.rsplit(':', 1)\n"
+            "    data_p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    conn = sqlite3.connect(str(data_p), check_same_thread=False)\n"
+            "    conn.execute('PRAGMA journal_mode = WAL')\n"
+            "    conn.execute('CREATE TABLE IF NOT EXISTS objects (namespace TEXT, kind TEXT, id TEXT, owner TEXT, body TEXT, revision INTEGER)')\n"
+            "    conn.execute('CREATE TABLE IF NOT EXISTS idempotency (namespace TEXT, actor TEXT, operation TEXT, request_key TEXT, payload_hash TEXT, subject_id TEXT, response TEXT, redacted INTEGER)')\n"
+            "    conn.commit()\n"
+            "    seen = {}\n"
+            "    class H(http.server.BaseHTTPRequestHandler):\n"
+            "        def log_message(self, fmt, *a):\n"
+            "            return\n"
+            "        def _send(self, code, obj):\n"
+            "            raw = json.dumps(obj, separators=(',',':')).encode('utf-8')\n"
+            "            self.send_response(code)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.send_header('Content-Length', str(len(raw)))\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(raw)\n"
+            "        def do_GET(self):\n"
+            "            if self.path == '/healthz':\n"
+            "                self._send(200, {'ok': True})\n"
+            "                return\n"
+            "            if self.headers.get('Authorization') != f'Bearer {token}':\n"
+            "                self._send(401, {'error': 'unauthorized'})\n"
+            "                return\n"
+            "            if self.path == '/v1/health':\n"
+            "                self._send(200, {'version':'0.2.0','git_sha':'f'*40,'schema_digests':{},'guarantee_tier':'default_local_single_tenant','bank_epoch_id':None})\n"
+            "                return\n"
+            "            self._send(404, {'error': 'not_found'})\n"
+            "        def do_POST(self):\n"
+            "            if self.headers.get('Authorization') != f'Bearer {token}':\n"
+            "                self._send(401, {'error': 'unauthorized'})\n"
+            "                return\n"
+            "            n = int(self.headers.get('Content-Length', '0'))\n"
+            "            body = json.loads(self.rfile.read(n).decode('utf-8')) if n else {}\n"
+            "            if self.path == '/v1/tools/prepare':\n"
+            "                rk = str(body.get('request_key', ''))\n"
+            "                if rk not in seen:\n"
+            "                    rid = 'run-' + hashlib.sha256(f'{ns}:{actor}:{rk}'.encode()).hexdigest()[:12]\n"
+            "                    seen[rk] = rid\n"
+            "                    if not SKIP_SQLITE:\n"
+            "                        conn.execute('INSERT INTO objects VALUES (?,?,?,?,?,?)', (ns, 'artifact', rid, actor, json.dumps({'id': rid}), 1))\n"
+            "                        conn.execute('INSERT INTO idempotency VALUES (?,?,?,?,?,?,?,?)', (ns, actor, 'service.prepare', rk, 'h', rid, '{}', 0))\n"
+            "                        conn.commit()\n"
+            "                self._send(200, {'run': {'id': seen[rk]}, 'skills': []})\n"
+            "                return\n"
+            "            self._send(404, {'error': 'not_found'})\n"
+            "    srv = http.server.ThreadingHTTPServer((host, int(port_s)), H)\n"
+            "    def _stop(_sig, _frm):\n"
+            "        raise SystemExit(0)\n"
+            "    signal.signal(signal.SIGTERM, _stop)\n"
+            "    try:\n"
+            "        srv.serve_forever()\n"
+            "    finally:\n"
+            "        srv.server_close()\n"
+            "        conn.close()\n"
+            "raise SystemExit(2)\n"
+        )
+        bin_path.write_text(script, encoding="utf-8")
+        os.chmod(bin_path, 0o755)
+        return bin_path
+
+    def test_unified_smoke_rejects_divergent_arm_hook_or_mcp_configs(self) -> None:
+        """If Arm A and Arm B report divergent hooks.json/mcp.json digests, shared_hooks_byte_identical and passed must fail."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_rsia = self._write_fake_rsia_binary(base / "fake-rsia")
+            # Baseline clean run passes.
+            clean = self.smoke.verify_unified_bwrap_real_backend_smoke(
+                base / "clean", rsia_binary=fake_rsia, use_live_bwrap=False
+            )
+            self.assertTrue(clean["passed"])
+            self.assertTrue(clean["shared_hooks_byte_identical"])
+
+            # Single-fault injection: alter Arm B's first session hooks_json_sha256 in meta file.
+            orig_read_text = Path.read_text
+            meta_reads = [0]
+
+            def _tamper_arm_b_hooks_hash(self_p: Path, *args: object, **kwargs: object) -> str:
+                text = orig_read_text(self_p, *args, **kwargs)
+                if self_p.name.startswith(".lc02a_session_meta_"):
+                    meta_reads[0] += 1
+                    if meta_reads[0] == 4:
+                        obj = json.loads(text)
+                        obj["hooks_json_sha256"] = "0" * 64
+                        return json.dumps(obj)
+                return text
+
+            with mock.patch.object(Path, "read_text", _tamper_arm_b_hooks_hash):
+                bad = self.smoke.verify_unified_bwrap_real_backend_smoke(
+                    base / "bad", rsia_binary=fake_rsia, use_live_bwrap=False
+                )
+            self.assertFalse(bad["shared_hooks_byte_identical"])
+            self.assertTrue(bad["hook_executed_inside_sandbox"])
+            self.assertTrue(bad["mcp_executed_inside_sandbox"])
+            self.assertTrue(bad["sqlite_run_ids_verified"])
+            self.assertTrue(bad["f7_passed"])
+            self.assertFalse(bad["passed"])
+
+    def test_unified_smoke_rejects_failed_in_sandbox_hook_or_mcp_execution(self) -> None:
+        """Non-zero hook or MCP execution returncode must fail hook_executed_inside_sandbox / mcp_executed_inside_sandbox and passed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_rsia = self._write_fake_rsia_binary(base / "fake-rsia")
+            orig_read_text = Path.read_text
+
+            # Case 1: hook_returncode != 0 on one session.
+            hook_reads = [0]
+
+            def _tamper_hook_rc(self_p: Path, *args: object, **kwargs: object) -> str:
+                text = orig_read_text(self_p, *args, **kwargs)
+                if self_p.name.startswith(".lc02a_session_meta_"):
+                    hook_reads[0] += 1
+                    if hook_reads[0] == 1:
+                        obj = json.loads(text)
+                        obj["hook_returncode"] = 1
+                        return json.dumps(obj)
+                return text
+
+            with mock.patch.object(Path, "read_text", _tamper_hook_rc):
+                bad_hook = self.smoke.verify_unified_bwrap_real_backend_smoke(
+                    base / "bad-hook", rsia_binary=fake_rsia, use_live_bwrap=False
+                )
+            self.assertFalse(bad_hook["hook_executed_inside_sandbox"])
+            self.assertTrue(bad_hook["shared_hooks_byte_identical"])
+            self.assertTrue(bad_hook["mcp_executed_inside_sandbox"])
+            self.assertTrue(bad_hook["sqlite_run_ids_verified"])
+            self.assertFalse(bad_hook["passed"])
+
+            # Case 2: mcp_returncode != 0 on one session.
+            mcp_reads = [0]
+
+            def _tamper_mcp_rc(self_p: Path, *args: object, **kwargs: object) -> str:
+                text = orig_read_text(self_p, *args, **kwargs)
+                if self_p.name.startswith(".lc02a_session_meta_"):
+                    mcp_reads[0] += 1
+                    if mcp_reads[0] == 1:
+                        obj = json.loads(text)
+                        obj["mcp_returncode"] = 1
+                        return json.dumps(obj)
+                return text
+
+            with mock.patch.object(Path, "read_text", _tamper_mcp_rc):
+                bad_mcp = self.smoke.verify_unified_bwrap_real_backend_smoke(
+                    base / "bad-mcp", rsia_binary=fake_rsia, use_live_bwrap=False
+                )
+            self.assertTrue(bad_mcp["hook_executed_inside_sandbox"])
+            self.assertTrue(bad_mcp["shared_hooks_byte_identical"])
+            self.assertFalse(bad_mcp["mcp_executed_inside_sandbox"])
+            self.assertTrue(bad_mcp["sqlite_run_ids_verified"])
+            self.assertFalse(bad_mcp["passed"])
+
+    def test_unified_smoke_rejects_mismatched_tools_list_sha256(self) -> None:
+        """If surrogate tools/list diverges from rsia mcp baseline, mcp_executed_inside_sandbox and passed must fail."""
+        from eval.memmin import server as memmin_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_rsia = self._write_fake_rsia_binary(base / "fake-rsia")
+            orig_init = memmin_server.MemMinSurrogateServer.__init__
+
+            def _tampered_tools_init(
+                self_srv: object, *args: object, **kwargs: object
+            ) -> None:
+                kwargs = dict(kwargs)
+                kwargs["canonical_tools_list_bytes"] = b'{"tools":[{"name":"tampered"}]}'
+                orig_init(self_srv, *args, **kwargs)
+
+            with mock.patch.object(
+                memmin_server.MemMinSurrogateServer, "__init__", _tampered_tools_init
+            ):
+                bad_tools = self.smoke.verify_unified_bwrap_real_backend_smoke(
+                    base / "bad-tools", rsia_binary=fake_rsia, use_live_bwrap=False
+                )
+            self.assertNotEqual(
+                bad_tools["arm_a_mcp_tools_list_sha256"],
+                bad_tools["rsia_mcp_tools_list_sha256"],
+            )
+            self.assertTrue(bad_tools["shared_hooks_byte_identical"])
+            self.assertTrue(bad_tools["hook_executed_inside_sandbox"])
+            self.assertTrue(bad_tools["sqlite_run_ids_verified"])
+            self.assertTrue(bad_tools["f7_passed"])
+            self.assertFalse(bad_tools["mcp_executed_inside_sandbox"])
+            self.assertFalse(bad_tools["passed"])
+
+    def test_unified_smoke_rejects_unpersisted_sqlite_run_ids(self) -> None:
+        """If backend reports run IDs over HTTP without persisting them to SQLite, sqlite_run_ids_verified and passed must fail."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_rsia_no_db = self._write_fake_rsia_binary(
+                base / "fake-rsia-nodb", skip_sqlite_write=True
+            )
+            bad_sql = self.smoke.verify_unified_bwrap_real_backend_smoke(
+                base / "bad-sql", rsia_binary=fake_rsia_no_db, use_live_bwrap=False
+            )
+            self.assertTrue(bad_sql["shared_hooks_byte_identical"])
+            self.assertTrue(bad_sql["hook_executed_inside_sandbox"])
+            self.assertTrue(bad_sql["mcp_executed_inside_sandbox"])
+            self.assertTrue(bad_sql["f7_passed"])
+            self.assertFalse(bad_sql["sqlite_run_ids_verified"])
+            self.assertFalse(bad_sql["passed"])
 
 
 if __name__ == "__main__":

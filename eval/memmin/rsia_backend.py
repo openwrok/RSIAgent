@@ -50,6 +50,43 @@ REQUIRED_KERNEL_SCHEMA_MIGRATIONS: frozenset[str] = frozenset(
         "0008_root_stage_plan.sql",
     }
 )
+# SHA-256 of canonical sorted JSON mapping the 7 frozen rsia-v1.0.1-kernel
+# migration filenames to their exact lowercase SHA-256 file digests.
+REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256 = (
+    "bbf9136bb07b3b524ddcd60bdd5455b8996f4671660d8181a4411ebcbcd2b6f0"
+)
+# Registered SHA-256 of the authoritative rsia-v1.0.1-kernel release binary.
+# Intentionally left empty until a release binary digest is formally registered;
+# while empty, matches_v1_0_1_kernel_tag and lc02a_complete MUST remain False.
+REGISTERED_KERNEL_BINARY_SHA256 = ""
+_LOWER_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _LOWER_HEX_CHARS for ch in value)
+    )
+
+
+def compute_schema_digests_bundle_sha256(
+    schema_digests: Mapping[str, Any],
+) -> str | None:
+    """Compute canonical SHA-256 over the exact required kernel migration digest mapping."""
+    if set(schema_digests.keys()) != set(REQUIRED_KERNEL_SCHEMA_MIGRATIONS):
+        return None
+    normalized: dict[str, str] = {}
+    for name in sorted(REQUIRED_KERNEL_SCHEMA_MIGRATIONS):
+        raw = schema_digests.get(name)
+        if not isinstance(raw, str):
+            return None
+        digest = raw.strip().lower()
+        if not _is_sha256_hex(digest):
+            return None
+        normalized[name] = digest
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _pick_free_loopback_port() -> int:
@@ -131,8 +168,20 @@ def inspect_rsia_binary(
     rsia_binary: Path,
     *,
     health_v1: Mapping[str, Any] | None = None,
+    expected_binary_sha256: str | None = None,
+    registered_binary_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Record binary SHA-256, CLI/health version, git SHA, and `rsia-v1.0.1-kernel` match status."""
+    """Record binary SHA-256, CLI/health version, git SHA, migration digests, and `rsia-v1.0.1-kernel` match status.
+
+    Matching `rsia-v1.0.1-kernel` requires ALL of:
+      1. `/v1/health` `git_sha` equals `REQUIRED_KERNEL_COMMIT_SHA`;
+      2. `/v1/health` `schema_digests` contains the exact 7 kernel migrations with
+         exact SHA-256 digest values matching `REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256`;
+      3. `registered_binary_sha256` (default `REGISTERED_KERNEL_BINARY_SHA256`) is a
+         non-empty registered 64-hex SHA-256 digest;
+      4. `expected_binary_sha256` is explicitly supplied by the caller as a 64-hex
+         SHA-256 digest and equals BOTH the on-disk `binary_sha256` AND the registered digest.
+    """
     binary = Path(rsia_binary).resolve()
     binary_sha256 = sha256_file(binary)
     cli_version = read_rsia_cli_version(binary)
@@ -140,6 +189,7 @@ def inspect_rsia_binary(
     health_version: str | None = None
     git_sha: str | None = None
     schema_migrations: list[str] = []
+    schema_bundle_sha256: str | None = None
     guarantee_tier: str | None = None
     bank_epoch_id: Any = None
     if isinstance(health_v1, Mapping):
@@ -150,13 +200,36 @@ def inspect_rsia_binary(
         raw_digests = health_v1.get("schema_digests")
         if isinstance(raw_digests, Mapping):
             schema_migrations = sorted(str(k) for k in raw_digests.keys())
+            schema_bundle_sha256 = compute_schema_digests_bundle_sha256(raw_digests)
         raw_tier = health_v1.get("guarantee_tier")
         guarantee_tier = str(raw_tier) if isinstance(raw_tier, str) else None
         bank_epoch_id = health_v1.get("bank_epoch_id")
 
+    reg_raw = (
+        REGISTERED_KERNEL_BINARY_SHA256
+        if registered_binary_sha256 is None
+        else registered_binary_sha256
+    )
+    reg_norm = reg_raw.strip().lower() if isinstance(reg_raw, str) else ""
+    registered_set = _is_sha256_hex(reg_norm)
+
+    exp_norm = (
+        expected_binary_sha256.strip().lower()
+        if isinstance(expected_binary_sha256, str)
+        else ""
+    )
+    expected_provided = _is_sha256_hex(exp_norm)
+
+    git_sha_matches = bool(git_sha == REQUIRED_KERNEL_COMMIT_SHA)
+    schema_digests_match = bool(
+        schema_bundle_sha256 == REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256
+    )
+    binary_matches_expected = bool(expected_provided and binary_sha256 == exp_norm)
+    binary_matches_registered = bool(
+        registered_set and binary_matches_expected and binary_sha256 == reg_norm
+    )
     matches_tag = bool(
-        git_sha == REQUIRED_KERNEL_COMMIT_SHA
-        and set(schema_migrations) == set(REQUIRED_KERNEL_SCHEMA_MIGRATIONS)
+        git_sha_matches and schema_digests_match and binary_matches_registered
     )
     return {
         "binary_path": str(binary),
@@ -165,6 +238,14 @@ def inspect_rsia_binary(
         "binary_health_version": health_version,
         "binary_git_sha": git_sha,
         "schema_migrations": schema_migrations,
+        "schema_bundle_sha256": schema_bundle_sha256,
+        "required_schema_bundle_sha256": REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256,
+        "git_sha_matches": git_sha_matches,
+        "schema_digests_match": schema_digests_match,
+        "expected_binary_sha256_provided": expected_provided,
+        "binary_sha256_matches_expected": binary_matches_expected,
+        "registered_binary_sha256_set": registered_set,
+        "binary_sha256_matches_registered": binary_matches_registered,
         "guarantee_tier": guarantee_tier,
         "bank_epoch_id": bank_epoch_id,
         "required_kernel_tag": REQUIRED_KERNEL_TAG,
