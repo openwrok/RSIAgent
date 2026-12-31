@@ -41293,3 +41293,304 @@ c.close()
         println!("{DONE}");
     }
 }
+
+#[cfg(test)]
+mod authentication_digest_pin_tests {
+    use super::{CommitExecutionOutcome, FormalOperatorCommand, fingerprint};
+    use crate::streaming_evaluator::ExecutionSide;
+
+    const REGISTRATION_SHAPES: &str =
+        include_str!("../tests/fixtures/registration_command_shapes_v1.jsonl");
+
+    fn variant_label(command: &FormalOperatorCommand) -> &'static str {
+        match command {
+            FormalOperatorCommand::Bootstrap => "bootstrap",
+            FormalOperatorCommand::RegisterProvider { .. } => "provider_v1",
+            FormalOperatorCommand::RegisterProviderCurrent { .. } => "provider_v2",
+            FormalOperatorCommand::RegisterProviderSource { .. } => "provider_v3",
+            FormalOperatorCommand::RegisterMeter { .. } => "meter",
+            FormalOperatorCommand::FreezeProfile { .. } => "profile_v1",
+            FormalOperatorCommand::FreezeProfileComplete { .. } => "profile_v2",
+            FormalOperatorCommand::EmptyRoot { .. } => "empty_root",
+            FormalOperatorCommand::Stage { .. } => "stage_v1",
+            FormalOperatorCommand::StageCurrent { .. } => "stage_v2",
+            FormalOperatorCommand::RegisterControl { .. } => "control_v1",
+            FormalOperatorCommand::RegisterControlCurrent { .. } => "control_v2",
+            FormalOperatorCommand::Approve { .. } => "approve",
+            FormalOperatorCommand::Canary { .. } => "canary",
+            FormalOperatorCommand::Activate { .. } => "activate",
+            FormalOperatorCommand::Rollback { .. } => "rollback",
+            FormalOperatorCommand::PrepareExecution { .. } => "prepare_execution",
+            FormalOperatorCommand::CommitExecution { .. } => "commit_execution",
+            FormalOperatorCommand::PrepareGrade { .. } => "prepare_grade",
+            FormalOperatorCommand::CommitGrade { .. } => "commit_grade",
+            FormalOperatorCommand::SealBudget { .. } => "seal_budget",
+            FormalOperatorCommand::CaptureCost { .. } => "capture_cost",
+            FormalOperatorCommand::RecordCost { .. } => "record_cost",
+            FormalOperatorCommand::Finalize { .. } => "finalize",
+            FormalOperatorCommand::Status { .. } => "status",
+        }
+    }
+
+    #[test]
+    fn authentication_digest_is_frozen_for_every_command_variant() {
+        let mut commands: Vec<FormalOperatorCommand> = REGISTRATION_SHAPES
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        commands.extend([
+            FormalOperatorCommand::Bootstrap,
+            FormalOperatorCommand::Approve {
+                candidate_id: "cand-pin-v1".into(),
+                report_id: "report-pin-v1".into(),
+            },
+            FormalOperatorCommand::Canary {
+                release_id: "release-pin-v1".into(),
+            },
+            FormalOperatorCommand::Activate {
+                release_id: "release-pin-v1".into(),
+                expected_pointer_epoch: 7,
+            },
+            FormalOperatorCommand::Rollback {
+                profile_id: "profile-pin-v1".into(),
+                target_release_id: "release-pin-v0".into(),
+                expected_pointer_epoch: 8,
+                environment_digest:
+                    "1111111111111111111111111111111111111111111111111111111111111111".into(),
+            },
+            FormalOperatorCommand::PrepareExecution {
+                ticket_id: "ticket-pin-v1".into(),
+                target_id: "target-pin-v1".into(),
+                side: ExecutionSide::Candidate,
+                mandatory_context: "ctx-pin-v1".into(),
+                task_input_utf8: "input-pin-v1".into(),
+                max_cost_micros: 1000,
+                lease_seconds: 60,
+                client_code_digest:
+                    "2222222222222222222222222222222222222222222222222222222222222222".into(),
+                client_workspace: "ws-pin-v1".into(),
+            },
+            FormalOperatorCommand::CommitExecution {
+                ticket_id: "ticket-pin-v1".into(),
+                target_id: "target-pin-v1".into(),
+                side: ExecutionSide::Candidate,
+                dispatch_id: "dispatch-pin-v1".into(),
+                latency_micros: 250,
+                client_code_digest:
+                    "2222222222222222222222222222222222222222222222222222222222222222".into(),
+                client_workspace: "ws-pin-v1".into(),
+                outcome: CommitExecutionOutcome::Response {
+                    response_utf8: "ok-pin-v1".into(),
+                },
+            },
+            FormalOperatorCommand::PrepareGrade {
+                ticket_id: "ticket-pin-v1".into(),
+                target_id: "target-pin-v1".into(),
+            },
+            FormalOperatorCommand::CommitGrade {
+                ticket_id: "ticket-pin-v1".into(),
+                target_id: "target-pin-v1".into(),
+                candidate_execution_receipt_id: "cand-rcpt-pin-v1".into(),
+                baseline_execution_receipt_id: "base-rcpt-pin-v1".into(),
+                client_code_digest:
+                    "2222222222222222222222222222222222222222222222222222222222222222".into(),
+                client_workspace: "ws-pin-v1".into(),
+            },
+            FormalOperatorCommand::SealBudget {
+                ticket_id: "ticket-pin-v1".into(),
+                reason: "budget-exhausted-pin-v1".into(),
+            },
+            FormalOperatorCommand::CaptureCost {
+                ticket_id: "ticket-pin-v1".into(),
+                profile_registration_id: "prof-reg-pin-v1".into(),
+                client_code_digest:
+                    "2222222222222222222222222222222222222222222222222222222222222222".into(),
+                client_workspace: "ws-pin-v1".into(),
+            },
+            FormalOperatorCommand::RecordCost {
+                ticket_id: "ticket-pin-v1".into(),
+                profile_registration_id: "prof-reg-pin-v1".into(),
+                meter_response_utf8: "{\"cost_micros\":42}".into(),
+                client_code_digest:
+                    "2222222222222222222222222222222222222222222222222222222222222222".into(),
+                client_workspace: "ws-pin-v1".into(),
+            },
+            FormalOperatorCommand::Finalize {
+                ticket_id: "ticket-pin-v1".into(),
+            },
+            FormalOperatorCommand::Status {
+                ticket_id: Some("ticket-pin-v1".into()),
+                pointer_profile_id: Some("profile-pin-v1".into()),
+            },
+        ]);
+
+        let actual: Vec<(&'static str, String)> = commands
+            .iter()
+            .map(|cmd| (variant_label(cmd), cmd.authentication_digest().unwrap()))
+            .collect();
+        // plan2:D-124 item 10: authentication_digest() values are frozen across
+        // all FormalOperatorCommand variants; changing any serialization shape
+        // or candidate-record projection breaks authentication of existing records.
+        let expected: [(&str, &str); 25] = [
+            (
+                "provider_v1",
+                "58035ff5c464177a5c2df2df49d141959047b6c0429d9df8517ac2199b032652",
+            ),
+            (
+                "provider_v2",
+                "2431339df367b36d5ee211ab690778bc498f667bdb12b2db771fa87bf831dfce",
+            ),
+            (
+                "provider_v3",
+                "6f91441d4896f270f1f54486d97594b7894fdcacaffde1a34d219cd64d070102",
+            ),
+            (
+                "meter",
+                "5914a95b773d8d4e3e37ffb55b16f2771f2f359a92cb67036102f8f329a2aa9b",
+            ),
+            (
+                "profile_v1",
+                "82085fcf0c4e01b56eb3a3116be237d8de7905d48ca9ec6b7b8e32209c65282d",
+            ),
+            (
+                "profile_v2",
+                "3ed47a6e9fe79717913b856be3b6e9ff3d9d0ee6f556541a3186692d5c289d0f",
+            ),
+            (
+                "empty_root",
+                "1c813517f063c6ba037d69a36232964b6056b3d16eaa2544f4d45c29d5c485e6",
+            ),
+            (
+                "stage_v1",
+                "5142e727436fa04dfdecad5ee539997084570f2a7e7f642b73040f9a06daa6ac",
+            ),
+            (
+                "stage_v2",
+                "e532188c944f26d0de1a278867f4b5a47a6d0dce9fa62b49399a30bedf0cfd2c",
+            ),
+            (
+                "control_v1",
+                "4f55a26aa0aec563eb2d70e61947864710e8a1d7d08c846af7a28cd3cf49fa4c",
+            ),
+            (
+                "control_v2",
+                "5501ff8b7057326d63d17dc5ff14daf9e31ded3dc55d30011dc7b04f5a7ee1ed",
+            ),
+            (
+                "bootstrap",
+                "c527ba02530fa83467aeac9c795df3ec9d152b79af495bb28e37c0c1f63c115b",
+            ),
+            (
+                "approve",
+                "bc827b97f8a03d8ee315a05946d520e7643078ff22bf5f40d0f2c8a1072fea63",
+            ),
+            (
+                "canary",
+                "e44ccd2fb0ffade2bdf78bbc252ceca9cbac82222a3882c3c9225391336061e1",
+            ),
+            (
+                "activate",
+                "29050208ccd3d9b7be26d0f96fac147075df7804f1ae3fb787e0b1843ae47aba",
+            ),
+            (
+                "rollback",
+                "5a7ace150cf98bf594a0af7fb0392ea44a0072727f0baeae1a7db8e9d6c8447f",
+            ),
+            (
+                "prepare_execution",
+                "4a57a53fc64cce7be60342f395ea7d67597fe0fe262dc201e53b46e1e99e1448",
+            ),
+            (
+                "commit_execution",
+                "e24fc34d7b975587efbb591155a8a1ae140f1c4615c8edb6eaf76bcf34ddbcf0",
+            ),
+            (
+                "prepare_grade",
+                "9bfe33fd98bba4eda7c3b4842d9e040ad8e0206adadaa9a50ae79062800e4255",
+            ),
+            (
+                "commit_grade",
+                "c918daf5ad5b4162f546b5bbabee2d5b1ae4fa6ae758bc0d14f43d3e35fb35a9",
+            ),
+            (
+                "seal_budget",
+                "4a7400ee9def3cef214d258405fa69db0392f2396d1ae097b850f4ab2dbf9900",
+            ),
+            (
+                "capture_cost",
+                "acfb0fe3f73fe3186747b2a77c2a83c494ca7949a71458c2ad7efe93ea89ea3c",
+            ),
+            (
+                "record_cost",
+                "cae8799772ee4dcc9e3dc9b377b3900c36fbade7a5333a4fe68c17af41359f1e",
+            ),
+            (
+                "finalize",
+                "d60f8f0b8980488269aabc7b5b59d4def0c8c20e3fc18c2761530d9b2e6c723a",
+            ),
+            (
+                "status",
+                "43b5b5262661e34ba7618d558a3b0a1b9a05afcf0b488158dadf2bc05fe14fb2",
+            ),
+        ];
+        assert_eq!(actual.len(), expected.len());
+        for ((label, digest), (expected_label, expected_digest)) in
+            actual.iter().zip(expected.iter())
+        {
+            assert_eq!(label, expected_label);
+            assert_eq!(digest, expected_digest, "variant={label}");
+        }
+
+        // Mutating a single field changes the authentication digest.
+        assert_ne!(
+            FormalOperatorCommand::Activate {
+                release_id: "release-pin-v1".into(),
+                expected_pointer_epoch: 8,
+            }
+            .authentication_digest()
+            .unwrap(),
+            expected[14].1
+        );
+
+        // Stage and StageCurrent authenticate the canonical ReleaseCandidateRecord,
+        // independent of wire source ordering and distinct from raw command bytes.
+        for command in &commands {
+            match command {
+                FormalOperatorCommand::Stage { request } => {
+                    let mut reversed = request.clone();
+                    assert!(reversed.sources.len() >= 2);
+                    reversed.sources.reverse();
+                    let reordered = FormalOperatorCommand::Stage { request: reversed };
+                    assert_eq!(
+                        reordered.authentication_digest().unwrap(),
+                        command.authentication_digest().unwrap()
+                    );
+                    assert_ne!(
+                        command.authentication_digest().unwrap(),
+                        fingerprint(command).unwrap()
+                    );
+                }
+                FormalOperatorCommand::StageCurrent { request } => {
+                    let mut reversed = request.clone();
+                    assert!(reversed.sources.len() >= 2);
+                    reversed.sources.reverse();
+                    let reordered = FormalOperatorCommand::StageCurrent { request: reversed };
+                    assert_eq!(
+                        reordered.authentication_digest().unwrap(),
+                        command.authentication_digest().unwrap()
+                    );
+                    assert_ne!(
+                        command.authentication_digest().unwrap(),
+                        fingerprint(command).unwrap()
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        command.authentication_digest().unwrap(),
+                        fingerprint(command).unwrap()
+                    );
+                }
+            }
+        }
+    }
+}
