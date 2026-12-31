@@ -1,6 +1,7 @@
 //! Integration tests for `view.findings.list`
 //! (`plan2:AM-54`, `plan2:D-95`, `plan2:D-111`, `plan2:H3-01`, `plan2:H3-02`, `plan2:H3-03`).
 
+use evo_core::capacity::MAX_RUNS;
 use evo_core::{Context, Error, Role, hash};
 use evo_engine::dispatch::{ManagementDispatcher, ViewContext};
 use evo_engine::monitoring::findings::{Kind, finding_key, utc_month};
@@ -924,7 +925,9 @@ async fn capacity_near_limit_runs_events_skills_revoke_escalation_and_banks() {
     let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
     let now_s = store.now().unwrap();
 
-    // Seed 899 runs, 8,999 declared events (via E16 import result), and 899 skill candidates -> all below 90%.
+    // Seed 90%-1 runs (8,999/10,000), 8,999 declared events (via E16 import result), and 899 skill candidates -> all below 90%.
+    let runs_at_warn = MAX_RUNS * 9 / 10;
+    let runs_below_warn = runs_at_warn - 1;
     let mut session = store.session().await.unwrap();
     session
         .put(
@@ -936,7 +939,7 @@ async fn capacity_near_limit_runs_events_skills_revoke_escalation_and_banks() {
         )
         .await
         .unwrap();
-    for i in 1..899 {
+    for i in 1..runs_below_warn {
         let rid = format!("run-pad-{i:04}");
         session
             .put(&admin, "run", &rid, "admin-1", &json!({"id": rid}))
@@ -978,19 +981,14 @@ async fn capacity_near_limit_runs_events_skills_revoke_escalation_and_banks() {
     assert_eq!(
         below["items"],
         json!([]),
-        "899/1000 runs, 8999/10000 events, and 899/1000 skills must not fire"
+        "{runs_below_warn}/{MAX_RUNS} runs, 8999/10000 events, and 899/1000 skills must not fire"
     );
 
-    // Push all three to 90% (900 runs, 9,000 events, 900 skills where 900th skill depends on revocable run-source-0).
+    // Push all three to 90% (9,000 runs, 9,000 events, 900 skills where 900th skill depends on revocable run-source-0).
     let mut session = store.session().await.unwrap();
+    let pad_id = format!("run-pad-{runs_below_warn:04}");
     session
-        .put(
-            &admin,
-            "run",
-            "run-pad-0899",
-            "admin-1",
-            &json!({"id": "run-pad-0899"}),
-        )
+        .put(&admin, "run", &pad_id, "admin-1", &json!({"id": pad_id}))
         .await
         .unwrap();
     session
@@ -1056,7 +1054,7 @@ async fn capacity_near_limit_runs_events_skills_revoke_escalation_and_banks() {
     let warn_key = skills_warn["finding_key"].as_str().unwrap().to_owned();
     assert!(skills_warn["since_ms"].is_null());
 
-    // Revoke run-source-0 and complete cleanup -> runs drops to 899, skills drops to 899; only events remains!
+    // Revoke run-source-0 and complete cleanup -> runs drops to 8,999, skills drops to 899; only events remains!
     let status = LifecycleStore::begin_revoke(
         &admin,
         &store,
@@ -1088,7 +1086,7 @@ async fn capacity_near_limit_runs_events_skills_revoke_escalation_and_banks() {
     assert_eq!(
         after_subjects,
         BTreeSet::from(["events:instance"]),
-        "after lawful revoke cleanup drops runs & skills to 899, both must stop firing"
+        "after lawful revoke cleanup drops runs to {runs_below_warn} & skills to 899, both must stop firing"
     );
 
     // Seed up to 989 skills -> warn; ack warn -> acked=true; add 990th -> critical, new key, acked=false!

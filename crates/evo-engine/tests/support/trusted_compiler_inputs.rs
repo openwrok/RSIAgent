@@ -1140,3 +1140,731 @@ con.close()
     }
     Ok(dataset["metadata"].clone())
 }
+
+pub const PROFILE_SELECTION_FIELDS: &[&str] = &[
+    "id",
+    "profile_id",
+    "registration_digest",
+    "registration_id",
+    "schema_version",
+];
+pub const REGISTRATION_VERSION_FIELDS: &[&str] = &[
+    "host_registration_digest",
+    "host_registration_id",
+    "id",
+    "namespace",
+    "previous_version_digest",
+    "profile_id",
+    "profile_registration_digest",
+    "profile_registration_id",
+    "schema_version",
+    "version",
+];
+pub const PRINCIPAL_ACTION_FIELDS: &[&str] = &[
+    "actor",
+    "authority_executable_digest",
+    "authority_pid",
+    "authority_uid",
+    "authenticated_request_digest",
+    "credential_digest",
+    "host_digest",
+    "host_registration_id",
+    "id",
+    "namespace",
+    "operation",
+    "peer_gid",
+    "peer_pid",
+    "peer_uid",
+    "principal",
+    "principal_set_digest",
+    "role",
+    "schema_version",
+    "subject_content_digest",
+    "subject_id",
+    "subject_kind",
+    "uid",
+];
+
+#[derive(Clone)]
+pub struct CompleteV2FixtureInputs {
+    pub host: evo_engine::formal_authority::RegisteredFormalHostV2,
+    pub principals: evo_engine::formal_authority::RegisteredPrincipalSet,
+    pub provider: evo_engine::formal_authority::RegisteredExternalProviderV3,
+    pub frozen: evo_engine::formal_authority::FrozenCompilerProfileV2,
+    pub root: EmptyRootAuthorization,
+    pub profile: Profile,
+}
+
+fn assert_json_object_fields(value: &serde_json::Value, expected: &[&str]) -> Result<()> {
+    let actual: std::collections::BTreeSet<&str> = value
+        .as_object()
+        .ok_or(Error::Internal)?
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
+    if actual != expected_set {
+        return Err(Error::Conflict(format!(
+            "fixture field set drifted: actual={actual:?} expected={expected_set:?}"
+        )));
+    }
+    Ok(())
+}
+
+async fn write_witness_v2<T: serde::Serialize>(
+    s: &mut evo_storage::Session,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    body: &T,
+) -> Result<()> {
+    let prefix = match ctx.role() {
+        Role::Admin => "formal.admin.content.v1",
+        Role::Evaluator => "formal.evaluator.content.v1",
+        Role::Host => "formal.host.content.v1",
+        _ => return Err(Error::Forbidden),
+    };
+    let op = format!("{prefix}.{}", fingerprint(&(ctx.namespace(), kind, id))?);
+    let entity = fingerprint(&(
+        ctx.namespace(),
+        kind,
+        id,
+        evo_engine::formal_authority::content_digest(body)?,
+    ))?;
+    s.audit(ctx, &op, &entity).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_admin_action_v2(
+    s: &mut evo_storage::Session,
+    host: &evo_engine::formal_authority::RegisteredFormalHostV2,
+    principals: &evo_engine::formal_authority::RegisteredPrincipalSet,
+    grader: &Context,
+    kind: &str,
+    id: &str,
+    subject_content_digest: String,
+    operation: &str,
+    authenticated_request_digest: String,
+) -> Result<()> {
+    let action_id = format!(
+        "principal-action-{}",
+        fingerprint(&(kind, id, Role::Admin))?
+    );
+    let action = serde_json::json!({
+        "id": action_id,
+        "schema_version": evo_engine::formal_authority::PRINCIPAL_ACTION_SCHEMA,
+        "namespace": host.namespace,
+        "host_registration_id": host.id,
+        "host_digest": fingerprint(host)?,
+        "principal_set_digest": principals.binding_digest()?,
+        "role": Role::Admin,
+        "actor": principals.administrator.actor,
+        "uid": principals.administrator.uid,
+        "principal": principals.administrator.principal,
+        "credential_digest": principals.administrator.credential_digest,
+        "subject_kind": kind,
+        "subject_id": id,
+        "subject_content_digest": subject_content_digest,
+        "operation": operation,
+        "authenticated_request_digest": authenticated_request_digest,
+        "peer_uid": principals.administrator.uid,
+        "peer_gid": serde_json::Value::Null,
+        "peer_pid": serde_json::Value::Null,
+        "authority_pid": std::process::id(),
+        "authority_uid": principals.grader.uid,
+        "authority_executable_digest": host.grader_code_digest,
+    });
+    assert_json_object_fields(&action, PRINCIPAL_ACTION_FIELDS)?;
+    s.put(grader, "artifact", &action_id, grader.actor(), &action)
+        .await?;
+    write_witness_v2(s, grader, "artifact", &action_id, &action).await?;
+    s.put_edge(grader, "artifact", &action_id, "artifact", &principals.id)
+        .await?;
+    s.put_edge(grader, kind, id, "artifact", &action_id).await
+}
+
+pub fn complete_v2_inputs(
+    namespace: &str,
+    profile_id: &str,
+    baseline: SkillSnapshot,
+    baseline_strategy: Strategy,
+    capabilities: HostCapabilities,
+    environment: &str,
+) -> CompleteV2FixtureInputs {
+    use evo_engine::formal_authority::{
+        FrozenCompilerProfileV2, HOST_SCHEMA_V2, LoadedFrozenCompilerProfile, PRINCIPALS_SCHEMA,
+        PROFILE_SCHEMA_V2, PROVIDER_CURRENT_SCHEMA, RegisteredExternalProviderV2,
+        RegisteredExternalProviderV3, RegisteredFormalHostV2, RegisteredPrincipal,
+        RegisteredPrincipalSet,
+    };
+    let scope = fingerprint(&(
+        "complete-v2",
+        namespace,
+        profile_id,
+        &baseline,
+        &baseline_strategy,
+        &capabilities,
+        environment,
+    ))
+    .unwrap();
+    let mk_principal = |uid: u32, actor: &str, tag: &str| RegisteredPrincipal {
+        uid,
+        actor: actor.into(),
+        principal: hash(format!("complete-v2-{scope}-{tag}-principal").as_bytes()),
+        credential_digest: hash(format!("complete-v2-{scope}-{tag}-credential").as_bytes()),
+    };
+    let mut principals = RegisteredPrincipalSet {
+        id: String::new(),
+        schema_version: PRINCIPALS_SCHEMA.into(),
+        namespace: namespace.into(),
+        host_registration_id: String::new(),
+        version: 1,
+        host: mk_principal(10001, "fixture-host", "host"),
+        grader: mk_principal(10002, "fixture-grader", "grader"),
+        administrator: mk_principal(10003, "fixture-admin", "admin"),
+        worker: mk_principal(10004, "worker", "worker"),
+    };
+    let snapshot = evo_core::contract::SystemSnapshotV3 {
+        schema_version: "rsia.system_snapshot.v3".into(),
+        profile_id: profile_id.into(),
+        host_id: format!("fixture-host-v2-{}", &scope[..16]),
+        host_version: "fixture-v2".into(),
+        model_id: "fixture-model".into(),
+        tools: vec![],
+        tool_source: evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+        mandatory_context_digest: hash(b"fixture-mandatory-context"),
+    };
+    let mut host = RegisteredFormalHostV2 {
+        id: String::new(),
+        schema_version: HOST_SCHEMA_V2.into(),
+        namespace: namespace.into(),
+        host_id: snapshot.host_id.clone(),
+        host_version: snapshot.host_version.clone(),
+        code_digest: hash(b"fixture-program-code"),
+        grader_code_digest: hash(b"fixture-grader-code"),
+        host_uid: principals.host.uid,
+        grader_uid: principals.grader.uid,
+        administrator_uid: principals.administrator.uid,
+        host_workspace: "/unavailable/fixture-host".into(),
+        grader_workspace: "/unavailable/fixture-grader".into(),
+        grader_credential_environment_key: "RSIA_FIXTURE_UNAVAILABLE_GRADER_KEY".into(),
+        host_principal: principals.host.principal.clone(),
+        grader_principal: principals.grader.principal.clone(),
+        administrator_principal: principals.administrator.principal.clone(),
+        worker_principal: principals.worker.principal.clone(),
+        credential_binding_digest: principals.credential_binding_digest_v2().unwrap(),
+        isolated_workspace_digest: hash(b"/unavailable/fixture-host"),
+        grader_workspace_digest: hash(b"/unavailable/fixture-grader"),
+        snapshot,
+        capabilities: capabilities.clone(),
+        host_surface_digest: hash(b"fixture-surface"),
+        adapter_digest: hash(b"fixture-adapter"),
+        authorized_by: principals.administrator.actor.clone(),
+    };
+    host.id = host.recompute_id().unwrap();
+    principals.host_registration_id = host.id.clone();
+    principals.id = format!("formal-principals-{}", host.id);
+    principals.validate_complete_host(&host).unwrap();
+
+    let provider_v2 = RegisteredExternalProviderV2 {
+        id: format!("fixture-provider-v3-{scope}"),
+        schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+        namespace: namespace.into(),
+        host_registration_id: host.id.clone(),
+        endpoint: "https://fixture.invalid/v1/chat/completions".into(),
+        provider_model: "fixture-model".into(),
+        model_digest: String::new(),
+        transport_code_digest: String::new(),
+        credential_environment_key: "RSIA_FIXTURE_UNAVAILABLE_PROVIDER_KEY".into(),
+        credential_principal: host.host_principal.clone(),
+        currency: "USD".into(),
+        pricing_version: "fixture-pricing".into(),
+        input_micros_per_million_tokens: 1,
+        output_micros_per_million_tokens: 1,
+        max_output_tokens: 256,
+        authorized_by: principals.administrator.actor.clone(),
+        service_category: evo_engine::formal_authority::ExternalServiceCategory::Model,
+        protocol_id: evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+        sampling_profile: evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+        sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+            evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1,
+            evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1,
+        )
+        .unwrap(),
+        request_timeout_seconds: 30,
+    };
+    let provider = RegisteredExternalProviderV3::from_configuration(provider_v2).unwrap();
+
+    let environment_digest = host.snapshot.environment_digest(&capabilities).unwrap();
+    let mut frozen = FrozenCompilerProfileV2 {
+        id: String::new(),
+        schema_version: PROFILE_SCHEMA_V2.into(),
+        namespace: namespace.into(),
+        profile_id: profile_id.into(),
+        version: 1,
+        host_registration_id: host.id.clone(),
+        provider_registration_id: provider.id.clone(),
+        resource_instrumentation_id: None,
+        system_snapshot: host.snapshot.clone(),
+        capabilities,
+        environment_digest,
+        baseline_skill: baseline,
+        baseline_strategy,
+        dependencies: vec![],
+        purpose: Purpose::Development,
+        application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+        authorized_by: principals.administrator.actor.clone(),
+    };
+    frozen.id = frozen.recompute_id().unwrap();
+    let root = EmptyRootAuthorization {
+        id: format!("fixture-root-v2-{scope}"),
+        schema_version: ROOT_SCHEMA.into(),
+        namespace: namespace.into(),
+        profile_registration_id: frozen.id.clone(),
+        profile_digest: fingerprint(&frozen).unwrap(),
+        host_registration_id: host.id.clone(),
+        skill: SkillSnapshot::empty(),
+        strategy: empty_root_strategy(),
+        authorized_by: principals.administrator.actor.clone(),
+    };
+    let profile = Profile {
+        id: profile_id.into(),
+        evolution_enabled: true,
+        parent_digest: root.digest().unwrap(),
+        baseline_digest: LoadedFrozenCompilerProfile::from(frozen.clone())
+            .baseline_digest()
+            .unwrap(),
+    };
+    CompleteV2FixtureInputs {
+        host,
+        principals,
+        provider,
+        frozen,
+        root,
+        profile,
+    }
+}
+
+/// Installs an unreferenced V2 host + complete profile v1 fixture for external
+/// integration tests. Single-UID test processes cannot supply a distinct kernel
+/// `SO_PEERCRED` UID for the Administrator principal on `serve_connection`; as
+/// in `formal_external_host_authority_v42.rs`, every persisted record, witness,
+/// edge, and `PrincipalAction` field matches the real authority socket schema.
+pub async fn install_complete_v2(store: &Store, fixture: &CompleteV2FixtureInputs) -> Result<()> {
+    let admin = Context::new(
+        &fixture.host.namespace,
+        &fixture.principals.administrator.actor,
+        Role::Admin,
+    )?;
+    let grader = Context::new(
+        &fixture.host.namespace,
+        &fixture.principals.grader.actor,
+        Role::Evaluator,
+    )?;
+    let mut s = store.session().await?;
+    s.put(
+        &admin,
+        "artifact",
+        &fixture.host.id,
+        admin.actor(),
+        &fixture.host,
+    )
+    .await?;
+    write_witness_v2(&mut s, &admin, "artifact", &fixture.host.id, &fixture.host).await?;
+    let obs = serde_json::json!({
+        "id": fixture.principals.id,
+        "schema_version": "rsia.formal_principal_set_observation.v1",
+        "namespace": fixture.host.namespace,
+        "host_digest": fingerprint(&fixture.host)?,
+        "principals": fixture.principals,
+        "grader_pid": std::process::id(),
+        "grader_uid": fixture.principals.grader.uid,
+        "grader_executable_digest": fixture.host.grader_code_digest,
+        "grader_workspace": fixture.host.grader_workspace,
+    });
+    s.put(
+        &admin,
+        "artifact",
+        &fixture.principals.id,
+        admin.actor(),
+        &obs,
+    )
+    .await?;
+    write_witness_v2(&mut s, &admin, "artifact", &fixture.principals.id, &obs).await?;
+    write_witness_v2(&mut s, &grader, "artifact", &fixture.principals.id, &obs).await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "artifact",
+        &fixture.host.id,
+        evo_engine::formal_authority::content_digest(&fixture.host)?,
+        "bootstrap",
+        fingerprint(&fixture.host)?,
+    )
+    .await?;
+
+    s.put(
+        &admin,
+        "artifact",
+        &fixture.provider.id,
+        admin.actor(),
+        &fixture.provider,
+    )
+    .await?;
+    write_witness_v2(
+        &mut s,
+        &admin,
+        "artifact",
+        &fixture.provider.id,
+        &fixture.provider,
+    )
+    .await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &fixture.provider.id,
+        "artifact",
+        &fixture.host.id,
+    )
+    .await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "artifact",
+        &fixture.provider.id,
+        evo_engine::formal_authority::content_digest(&fixture.provider)?,
+        "register_provider",
+        fingerprint(
+            &evo_engine::formal_authority::FormalOperatorCommand::RegisterProviderSource {
+                provider: Box::new(fixture.provider.clone()),
+            },
+        )?,
+    )
+    .await?;
+
+    s.put(
+        &admin,
+        "artifact",
+        &fixture.frozen.id,
+        admin.actor(),
+        &fixture.frozen,
+    )
+    .await?;
+    write_witness_v2(
+        &mut s,
+        &admin,
+        "artifact",
+        &fixture.frozen.id,
+        &fixture.frozen,
+    )
+    .await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &fixture.frozen.id,
+        "artifact",
+        &fixture.host.id,
+    )
+    .await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &fixture.frozen.id,
+        "artifact",
+        &fixture.provider.id,
+    )
+    .await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "artifact",
+        &fixture.frozen.id,
+        evo_engine::formal_authority::content_digest(&fixture.frozen)?,
+        "freeze_profile",
+        fingerprint(&fixture.frozen)?,
+    )
+    .await?;
+
+    let sel_id = format!("formal-profile-{}", fixture.frozen.profile_id);
+    let sel_v1 = serde_json::json!({
+        "id": sel_id,
+        "schema_version": "rsia.formal_profile_selection.v1",
+        "profile_id": fixture.frozen.profile_id,
+        "registration_id": fixture.frozen.id,
+        "registration_digest": fingerprint(&fixture.frozen)?,
+    });
+    assert_json_object_fields(&sel_v1, PROFILE_SELECTION_FIELDS)?;
+    s.put(&admin, "artifact", &sel_id, admin.actor(), &sel_v1)
+        .await?;
+    write_witness_v2(&mut s, &admin, "artifact", &sel_id, &sel_v1).await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "artifact",
+        &sel_id,
+        evo_engine::formal_authority::content_digest(&sel_v1)?,
+        "freeze_profile",
+        fingerprint(&fixture.frozen)?,
+    )
+    .await?;
+
+    s.put(
+        &admin,
+        "artifact",
+        &fixture.root.id,
+        admin.actor(),
+        &fixture.root,
+    )
+    .await?;
+    write_witness_v2(&mut s, &admin, "artifact", &fixture.root.id, &fixture.root).await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &fixture.root.id,
+        "artifact",
+        &fixture.frozen.id,
+    )
+    .await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "artifact",
+        &fixture.root.id,
+        evo_engine::formal_authority::content_digest(&fixture.root)?,
+        "empty_root",
+        fingerprint(&fixture.root)?,
+    )
+    .await?;
+
+    let parent_id = fixture.root.digest()?;
+    let parent_sel = serde_json::json!({
+        "id": parent_id,
+        "schema_version": "rsia.formal_parent_selection.v1",
+        "authority": { "EmptyRoot": { "id": fixture.root.id } },
+    });
+    s.put(
+        &admin,
+        "formal_parent",
+        &parent_id,
+        admin.actor(),
+        &parent_sel,
+    )
+    .await?;
+    write_witness_v2(&mut s, &admin, "formal_parent", &parent_id, &parent_sel).await?;
+    s.put_edge(
+        &admin,
+        "formal_parent",
+        &parent_id,
+        "artifact",
+        &fixture.root.id,
+    )
+    .await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "formal_parent",
+        &parent_id,
+        evo_engine::formal_authority::content_digest(&parent_sel)?,
+        "empty_root",
+        fingerprint(&fixture.root)?,
+    )
+    .await?;
+
+    s.audit(&admin, "formal.profile.freeze", &fixture.frozen.id)
+        .await?;
+    s.commit().await
+}
+
+/// Advances an unreferenced V2 complete profile from v1 to v2 with the exact
+/// version-chain backfill, new `FormalRegistrationVersion`, updated
+/// `ProfileSelection`, Admin content witnesses, and `PrincipalAction` records
+/// written by socket `FreezeProfileComplete`. Because external integration
+/// tests execute under a single OS UID and cannot forge a distinct kernel
+/// `SO_PEERCRED` Administrator UID on `serve_connection`, unit-test mirrors in
+/// `formal_authority.rs` verify key-by-key field parity against the real socket
+/// command output.
+pub async fn advance_complete_v2_selection(
+    store: &Store,
+    fixture: &CompleteV2FixtureInputs,
+    updated: evo_engine::formal_authority::FrozenCompilerProfileV2,
+) -> Result<()> {
+    use evo_engine::formal_authority::{
+        FormalOperatorCommand, FormalRegistrationVersion, REGISTRATION_VERSION_SCHEMA,
+    };
+    let admin = Context::new(
+        &fixture.host.namespace,
+        &fixture.principals.administrator.actor,
+        Role::Admin,
+    )?;
+    let grader = Context::new(
+        &fixture.host.namespace,
+        &fixture.principals.grader.actor,
+        Role::Evaluator,
+    )?;
+    let request_digest = fingerprint(&FormalOperatorCommand::FreezeProfileComplete {
+        profile: Box::new(updated.clone()),
+    })?;
+    let host_digest = fingerprint(&fixture.host)?;
+    let head_ver = FormalRegistrationVersion {
+        id: FormalRegistrationVersion::compute_id(
+            &fixture.host.namespace,
+            &fixture.frozen.profile_id,
+            fixture.frozen.version,
+        )?,
+        schema_version: REGISTRATION_VERSION_SCHEMA.into(),
+        namespace: fixture.host.namespace.clone(),
+        profile_id: fixture.frozen.profile_id.clone(),
+        version: fixture.frozen.version,
+        profile_registration_id: fixture.frozen.id.clone(),
+        profile_registration_digest: fingerprint(&fixture.frozen)?,
+        host_registration_id: fixture.host.id.clone(),
+        host_registration_digest: host_digest.clone(),
+        previous_version_digest: None,
+    };
+    let head_ver_val = serde_json::to_value(&head_ver).map_err(|_| Error::Internal)?;
+    assert_json_object_fields(&head_ver_val, REGISTRATION_VERSION_FIELDS)?;
+
+    let new_ver = FormalRegistrationVersion {
+        id: FormalRegistrationVersion::compute_id(
+            &fixture.host.namespace,
+            &updated.profile_id,
+            updated.version,
+        )?,
+        schema_version: REGISTRATION_VERSION_SCHEMA.into(),
+        namespace: fixture.host.namespace.clone(),
+        profile_id: updated.profile_id.clone(),
+        version: updated.version,
+        profile_registration_id: updated.id.clone(),
+        profile_registration_digest: fingerprint(&updated)?,
+        host_registration_id: fixture.host.id.clone(),
+        host_registration_digest: host_digest,
+        previous_version_digest: Some(fingerprint(&head_ver)?),
+    };
+    let new_ver_val = serde_json::to_value(&new_ver).map_err(|_| Error::Internal)?;
+    assert_json_object_fields(&new_ver_val, REGISTRATION_VERSION_FIELDS)?;
+
+    let sel_id = format!("formal-profile-{}", updated.profile_id);
+    let sel_v2 = serde_json::json!({
+        "id": sel_id,
+        "schema_version": "rsia.formal_profile_selection.v1",
+        "profile_id": updated.profile_id,
+        "registration_id": updated.id,
+        "registration_digest": fingerprint(&updated)?,
+    });
+    assert_json_object_fields(&sel_v2, PROFILE_SELECTION_FIELDS)?;
+
+    let mut s = store.session().await?;
+    // Backfilled chain head v1: Admin content witness only, no PrincipalAction (plan2:UV-38).
+    s.put(&admin, "artifact", &head_ver.id, admin.actor(), &head_ver)
+        .await?;
+    write_witness_v2(&mut s, &admin, "artifact", &head_ver.id, &head_ver).await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &head_ver.id,
+        "artifact",
+        &head_ver.profile_registration_id,
+    )
+    .await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &head_ver.id,
+        "artifact",
+        &head_ver.host_registration_id,
+    )
+    .await?;
+
+    // New complete profile v2.
+    s.put(&admin, "artifact", &updated.id, admin.actor(), &updated)
+        .await?;
+    write_witness_v2(&mut s, &admin, "artifact", &updated.id, &updated).await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &updated.id,
+        "artifact",
+        &fixture.host.id,
+    )
+    .await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &updated.id,
+        "artifact",
+        &fixture.provider.id,
+    )
+    .await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "artifact",
+        &updated.id,
+        evo_engine::formal_authority::content_digest(&updated)?,
+        "freeze_profile",
+        request_digest.clone(),
+    )
+    .await?;
+
+    // New registration version v2.
+    s.put(&admin, "artifact", &new_ver.id, admin.actor(), &new_ver)
+        .await?;
+    write_witness_v2(&mut s, &admin, "artifact", &new_ver.id, &new_ver).await?;
+    s.put_edge(&admin, "artifact", &new_ver.id, "artifact", &updated.id)
+        .await?;
+    s.put_edge(
+        &admin,
+        "artifact",
+        &new_ver.id,
+        "artifact",
+        &fixture.host.id,
+    )
+    .await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "artifact",
+        &new_ver.id,
+        evo_engine::formal_authority::content_digest(&new_ver)?,
+        "freeze_profile",
+        request_digest.clone(),
+    )
+    .await?;
+
+    // Updated profile selection pointing to v2.
+    s.put(&admin, "artifact", &sel_id, admin.actor(), &sel_v2)
+        .await?;
+    write_witness_v2(&mut s, &admin, "artifact", &sel_id, &sel_v2).await?;
+    put_admin_action_v2(
+        &mut s,
+        &fixture.host,
+        &fixture.principals,
+        &grader,
+        "artifact",
+        &sel_id,
+        evo_engine::formal_authority::content_digest(&sel_v2)?,
+        "freeze_profile",
+        request_digest,
+    )
+    .await?;
+
+    s.audit(&admin, "formal.profile.freeze", &updated.id)
+        .await?;
+    s.commit().await
+}
