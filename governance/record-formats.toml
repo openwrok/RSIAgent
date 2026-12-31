@@ -862,7 +862,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::new" = 3
 "crates/evo-engine/src/formal_authority.rs::observe_host_principal" = 3
 "crates/evo-engine/src/formal_authority.rs::persist_principal_action" = 3
-"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 9
+"crates/evo-engine/src/formal_authority.rs::preflight_current_candidate_principal" = 3
 "crates/evo-engine/src/formal_authority.rs::principal" = 1
 "crates/evo-engine/src/formal_authority.rs::principal_set" = 4
 "crates/evo-engine/src/formal_authority.rs::process_principal" = 4
@@ -888,6 +888,7 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate_shape" = 1
 "crates/evo-engine/src/formal_authority.rs::verify_issue_authority_principal_and_pids" = 3
 "crates/evo-engine/src/formal_authority.rs::verify_per_target_grader_pid_independence" = 4
+"crates/evo-engine/src/formal_authority.rs::verify_v3_worker_stage_credential" = 6
 
 # Code that lists which kinds of source can be revoked (plan2:D-90).
 [[inventory]]
@@ -1074,6 +1075,11 @@ anchor = "plan2:D-83"
 name = "rsia.memory_promotion_payload.v1"
 reason = "canonical digest preimage schema string used to compute promote_scope payload_sha256; never stored as a record"
 anchor = "plan2:RV-67"
+
+[[not_a_format_added]]
+name = "rsia.stage_by_reference.v1"
+reason = "formal-socket stage-by-reference wire request; never stored as a record"
+anchor = "plan2:D-107"
 
 [[not_a_format_added]]
 name = "rsia.host_adapter_manifest.v1"
