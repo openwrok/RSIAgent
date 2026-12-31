@@ -177,7 +177,7 @@ fn bounded(value: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn admit(limit: MemoryLimit, used: u64, bound: u64, delta: i64) -> MemoryResult<()> {
+pub(super) fn admit(limit: MemoryLimit, used: u64, bound: u64, delta: i64) -> MemoryResult<()> {
     let delta = u64::try_from(delta).unwrap_or(0);
     if delta == 0 || used.saturating_add(delta) <= bound {
         return Ok(());
@@ -379,7 +379,10 @@ impl Session {
             .filter(|events| *events > 0)
             .ok_or_else(|| Error::Invalid("n_events: expected at least 1".into()))?;
         let bank = self.bank_row(namespace, bank_id).await?;
-        if bank.archived && !matches!(op, DiffOp::Cleanup | DiffOp::Revoke) {
+        let grows = [delta.records, delta.active, delta.session_active]
+            .iter()
+            .any(|&change| change > 0);
+        if bank.archived && (grows || !matches!(op, DiffOp::Cleanup | DiffOp::Revoke)) {
             return Err(MemoryError::refused("bank_archived"));
         }
         let limits = self.limits();
@@ -408,6 +411,15 @@ impl Session {
                 limits.diff_events,
                 events,
             )?;
+        }
+        // SQLite turns an overflowing sum into a REAL instead of failing. The
+        // counters cannot get there: the record total and the table's checks
+        // bound them.
+        let fits = i64::try_from(bank.current_seq)
+            .ok()
+            .and_then(|seq| seq.checked_add(events));
+        if fits.is_none() {
+            return Err(Error::Invalid("n_events: the event sequence is exhausted".into()).into());
         }
         let last: i64 = sqlx::query_scalar(
             "UPDATE memory_banks SET current_seq=current_seq+?, record_count=record_count+?, active_count=active_count+?, session_active_count=session_active_count+?, updated_at_ms=MAX(updated_at_ms,?) WHERE bank_id=? RETURNING current_seq",
