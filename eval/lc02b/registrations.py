@@ -802,7 +802,7 @@ def verify_fr13_budget_boundaries() -> dict[str, Any]:
         if r_l1_k0["valid"] or l1_k0_cls != ["FR-13"]:
             raise SyntheticRegistrationsError(f"L1 K=0 must hit [FR-13], got {l1_k0_cls!r}")
 
-        # 2) A-2 L2 4-arm (900 * c_cap): exact passes, 1 micro short rejected with FR-13.
+        # 2) A-2 L2 4-arm (900 * c_cap): exact passes; each FR-13 L2 sub-clause triggered ALONE.
         fx_a2_ok = _FunnelFixture(Path(td) / "a2-ok", level="L2", phase="A-2")
         canary_a2 = 6_720_000
         arms_need_a2 = 900 * c_cap
@@ -818,21 +818,41 @@ def verify_fr13_budget_boundaries() -> dict[str, Any]:
         if not r_a2_ok["valid"]:
             raise SyntheticRegistrationsError(f"A-2 L2 exact failed: {r_a2_ok['errors']!r}")
 
-        fx_a2_bad = _FunnelFixture(Path(td) / "a2-bad", level="L2", phase="A-2")
-        fx_a2_bad.add_authorization(
-            fx_a2_bad.doc,
+        # FR-13 L2 sub-clause 1 ALONE: need + canary > limit while need <= arms_limit.
+        fx_a2_total_bad = _FunnelFixture(Path(td) / "a2-total-bad", level="L2", phase="A-2")
+        fx_a2_total_bad.add_authorization(
+            fx_a2_total_bad.doc,
             limit_usd_micros=canary_a2 + arms_need_a2 - 1,
             parts=[
-                {"part": "canary", "limit_usd_micros": canary_a2},
+                {"part": "canary", "limit_usd_micros": canary_a2 - 1},
+                {"part": "arms", "limit_usd_micros": arms_need_a2},
+            ],
+        )
+        r_a2_total_bad = fx_a2_total_bad.write_and_validate()
+        a2_total_bad_cls = sorted({e["class"] for e in r_a2_total_bad["errors"]})
+        if r_a2_total_bad["valid"] or a2_total_bad_cls != ["FR-13"]:
+            raise SyntheticRegistrationsError(
+                f"A-2 L2 total-limit-only short must hit [FR-13], got {a2_total_bad_cls!r}"
+            )
+
+        # FR-13 L2 sub-clause 2 ALONE: need > arms_limit while need + canary <= limit.
+        fx_a2_arms_bad = _FunnelFixture(Path(td) / "a2-arms-bad", level="L2", phase="A-2")
+        fx_a2_arms_bad.add_authorization(
+            fx_a2_arms_bad.doc,
+            limit_usd_micros=canary_a2 + arms_need_a2,
+            parts=[
+                {"part": "canary", "limit_usd_micros": canary_a2 + 1},
                 {"part": "arms", "limit_usd_micros": arms_need_a2 - 1},
             ],
         )
-        r_a2_bad = fx_a2_bad.write_and_validate()
-        a2_bad_cls = sorted({e["class"] for e in r_a2_bad["errors"]})
-        if r_a2_bad["valid"] or a2_bad_cls != ["FR-13"]:
-            raise SyntheticRegistrationsError(f"A-2 L2 short must hit [FR-13], got {a2_bad_cls!r}")
+        r_a2_arms_bad = fx_a2_arms_bad.write_and_validate()
+        a2_arms_bad_cls = sorted({e["class"] for e in r_a2_arms_bad["errors"]})
+        if r_a2_arms_bad["valid"] or a2_arms_bad_cls != ["FR-13"]:
+            raise SyntheticRegistrationsError(
+                f"A-2 L2 arms-part-only short must hit [FR-13], got {a2_arms_bad_cls!r}"
+            )
 
-        # 3) A-3 L2 5-arm (1,125 * c_cap): exact passes, 1 micro short rejected with FR-13.
+        # 3) A-3 L2 5-arm (1,125 * c_cap): exact passes; each FR-13 L2 sub-clause triggered ALONE.
         fx_a3_ok = _FunnelFixture(Path(td) / "a3-ok", level="L2", phase="A-3")
         arms_need_a3 = 1_125 * c_cap
         fx_a3_ok.add_authorization(
@@ -847,28 +867,93 @@ def verify_fr13_budget_boundaries() -> dict[str, Any]:
         if not r_a3_ok["valid"]:
             raise SyntheticRegistrationsError(f"A-3 L2 exact failed: {r_a3_ok['errors']!r}")
 
-        fx_a3_bad = _FunnelFixture(Path(td) / "a3-bad", level="L2", phase="A-3")
-        fx_a3_bad.add_authorization(
-            fx_a3_bad.doc,
+        fx_a3_total_bad = _FunnelFixture(Path(td) / "a3-total-bad", level="L2", phase="A-3")
+        fx_a3_total_bad.add_authorization(
+            fx_a3_total_bad.doc,
             limit_usd_micros=canary_a2 + arms_need_a3 - 1,
             parts=[
-                {"part": "canary", "limit_usd_micros": canary_a2},
+                {"part": "canary", "limit_usd_micros": canary_a2 - 1},
+                {"part": "arms", "limit_usd_micros": arms_need_a3},
+            ],
+        )
+        r_a3_total_bad = fx_a3_total_bad.write_and_validate()
+        a3_total_bad_cls = sorted({e["class"] for e in r_a3_total_bad["errors"]})
+        if r_a3_total_bad["valid"] or a3_total_bad_cls != ["FR-13"]:
+            raise SyntheticRegistrationsError(
+                f"A-3 L2 total-limit-only short must hit [FR-13], got {a3_total_bad_cls!r}"
+            )
+
+        fx_a3_arms_bad = _FunnelFixture(Path(td) / "a3-arms-bad", level="L2", phase="A-3")
+        fx_a3_arms_bad.add_authorization(
+            fx_a3_arms_bad.doc,
+            limit_usd_micros=canary_a2 + arms_need_a3,
+            parts=[
+                {"part": "canary", "limit_usd_micros": canary_a2 + 1},
                 {"part": "arms", "limit_usd_micros": arms_need_a3 - 1},
             ],
         )
-        r_a3_bad = fx_a3_bad.write_and_validate()
-        a3_bad_cls = sorted({e["class"] for e in r_a3_bad["errors"]})
-        if r_a3_bad["valid"] or a3_bad_cls != ["FR-13"]:
-            raise SyntheticRegistrationsError(f"A-3 L2 short must hit [FR-13], got {a3_bad_cls!r}")
+        r_a3_arms_bad = fx_a3_arms_bad.write_and_validate()
+        a3_arms_bad_cls = sorted({e["class"] for e in r_a3_arms_bad["errors"]})
+        if r_a3_arms_bad["valid"] or a3_arms_bad_cls != ["FR-13"]:
+            raise SyntheticRegistrationsError(
+                f"A-3 L2 arms-part-only short must hit [FR-13], got {a3_arms_bad_cls!r}"
+            )
+
+        # 4) Canary ceiling rounding in FR-13: 240*(4000*2_000_000 + 2000*10_000_001)/10^6 = 6_720_000.48
+        #    -> ceil is 6_720_001 (passes) while floor 6_720_000 MUST be refused with [FR-13]!
+        fx_ceil_ok = _FunnelFixture(Path(td) / "a2-canary-ceil-ok", level="L2", phase="A-2")
+        fx_ceil_ok.doc["cost_metric"]["price_snapshot"]["output_micros_per_mtok"] = 10_000_001
+        c_cap_ceil = funnel.c_cap_usd_micros(fx_ceil_ok.pilot, funnel.usage_prices(fx_ceil_ok.doc))
+        fx_ceil_ok.doc["caps"]["c_cap_usd_micros"] = c_cap_ceil
+        canary_ceil = funnel.budget.compute_canary_limit_usd_micros(2_000_000, 10_000_001)
+        if canary_ceil != 6_720_001:
+            raise SyntheticRegistrationsError(f"expected canary ceil 6720001, got {canary_ceil}")
+        arms_need_ceil = 900 * c_cap_ceil
+        fx_ceil_ok.add_authorization(
+            fx_ceil_ok.doc,
+            limit_usd_micros=canary_ceil + arms_need_ceil,
+            parts=[
+                {"part": "canary", "limit_usd_micros": canary_ceil},
+                {"part": "arms", "limit_usd_micros": arms_need_ceil},
+            ],
+        )
+        r_ceil_ok = fx_ceil_ok.write_and_validate()
+        if not r_ceil_ok["valid"]:
+            raise SyntheticRegistrationsError(f"A-2 L2 canary ceil exact failed: {r_ceil_ok['errors']!r}")
+
+        fx_ceil_floor = _FunnelFixture(Path(td) / "a2-canary-floor-bad", level="L2", phase="A-2")
+        fx_ceil_floor.doc["cost_metric"]["price_snapshot"]["output_micros_per_mtok"] = 10_000_001
+        fx_ceil_floor.doc["caps"]["c_cap_usd_micros"] = c_cap_ceil
+        fx_ceil_floor.add_authorization(
+            fx_ceil_floor.doc,
+            limit_usd_micros=(canary_ceil - 1) + arms_need_ceil,
+            parts=[
+                {"part": "canary", "limit_usd_micros": canary_ceil - 1},
+                {"part": "arms", "limit_usd_micros": arms_need_ceil},
+            ],
+        )
+        r_ceil_floor = fx_ceil_floor.write_and_validate()
+        canary_floor_cls = sorted({e["class"] for e in r_ceil_floor["errors"]})
+        if r_ceil_floor["valid"] or canary_floor_cls != ["FR-13"]:
+            raise SyntheticRegistrationsError(
+                f"A-2 L2 canary floor must hit [FR-13], got {canary_floor_cls!r}"
+            )
 
         return {
             "ok": True,
             "l1_k1_passed": True,
             "l1_k0_rejected_classes": l1_k0_cls,
             "a2_l2_4arm_exact_passed": True,
-            "a2_l2_4arm_short_rejected_classes": a2_bad_cls,
+            "a2_l2_4arm_short_rejected_classes": a2_total_bad_cls,
+            "a2_l2_4arm_total_only_rejected_classes": a2_total_bad_cls,
+            "a2_l2_4arm_arms_only_rejected_classes": a2_arms_bad_cls,
             "a3_l2_5arm_exact_passed": True,
-            "a3_l2_5arm_short_rejected_classes": a3_bad_cls,
+            "a3_l2_5arm_short_rejected_classes": a3_total_bad_cls,
+            "a3_l2_5arm_total_only_rejected_classes": a3_total_bad_cls,
+            "a3_l2_5arm_arms_only_rejected_classes": a3_arms_bad_cls,
+            "canary_ceil_usd_micros": canary_ceil,
+            "canary_ceil_exact_passed": True,
+            "canary_floor_rejected_classes": canary_floor_cls,
         }
 
 

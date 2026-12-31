@@ -2384,10 +2384,6 @@ async fn authenticated_management_submit_preserves_three_exact_fixed_codes() {
         ("release.rollback", "management_operation_plane_mismatch"),
         ("restore", "management_operation_plane_mismatch"),
         ("consolidation.run", "management_operation_not_wired"),
-        (
-            "development.control.register",
-            "management_operation_not_wired",
-        ),
         ("repair_template.register", "management_operation_not_wired"),
     ] {
         let response = post(
@@ -2404,9 +2400,11 @@ async fn authenticated_management_submit_preserves_three_exact_fixed_codes() {
             json!({"error":{"code":code}})
         );
     }
-    // Wired development.probe_compose.{enable,disable} reject empty/malformed
-    // payloads at the strict DTO boundary with 400 and zero database writes.
+    // Wired development.{control.register,probe_compose.{enable,disable}}
+    // reject empty/malformed payloads at the strict DTO boundary with 400 and
+    // zero database writes.
     for name in [
+        "development.control.register",
         "development.probe_compose.enable",
         "development.probe_compose.disable",
     ] {
