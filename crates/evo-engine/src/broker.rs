@@ -2766,6 +2766,7 @@ mod pre_dispatch_tests {
                                 lease_seconds: 60,
                             },
                             clock: Arc::new(|| Ok(10)),
+                            serve_actor_policy: None,
                         };
                         let settled = sibling.dispatch(request).await.unwrap();
                         let amend =
@@ -2803,6 +2804,7 @@ mod pre_dispatch_tests {
                 lease_seconds: 60,
             },
             clock,
+            serve_actor_policy: None,
         };
 
         let replayed = broker.dispatch(fixture.request.clone()).await.unwrap();
@@ -3008,6 +3010,7 @@ mod pre_dispatch_tests {
             transport: Q03ClockTransport,
             config: fixture.broker.config.clone(),
             clock: Arc::new(|| Err(Error::ClockRegressed)),
+            serve_actor_policy: None,
         };
         let call = broker
             .store

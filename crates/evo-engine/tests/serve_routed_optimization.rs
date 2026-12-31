@@ -1393,6 +1393,11 @@ async fn mid_job_formal_worker_revocation_blocks_next_paid_call_with_zero_reques
             0,
             "Ranking must receive 0 requests after mid-job formal worker revocation"
         );
+        assert_eq!(
+            total_budget_rows_at(&world.path).await,
+            1,
+            "Only Reflection's budget row may exist; Ranking must refuse before reservation"
+        );
         assert_ne!(
             job.state,
             ManagementJobState::Succeeded,
@@ -1511,6 +1516,11 @@ async fn mid_job_formal_worker_revocation_blocks_next_paid_call_with_zero_reques
             dev_server.hits(),
             0,
             "ModelProjection development_execution must receive 0 requests after mid-job formal worker revocation"
+        );
+        assert_eq!(
+            total_budget_rows_at(&world.path).await,
+            1,
+            "Only Reflection's budget row may exist; development_execution must refuse before reservation"
         );
         assert_ne!(
             job.state,
