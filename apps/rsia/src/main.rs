@@ -378,7 +378,8 @@ async fn async_main(command: Command) -> Result<()> {
                     match evo_storage::projection::backfill_projections(service.store()).await {
                         Ok(report) => report,
                         Err(error) => {
-                            let elapsed_ms = backfill_started.elapsed().as_millis() as u64;
+                            let elapsed_ms = u64::try_from(backfill_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX);
                             eprintln!(
                                 "{}",
                                 serde_json::json!({
@@ -390,7 +391,8 @@ async fn async_main(command: Command) -> Result<()> {
                             return Err(anyhow::anyhow!(error.to_string()));
                         }
                     };
-                let backfill_elapsed_ms = backfill_started.elapsed().as_millis() as u64;
+                let backfill_elapsed_ms =
+                    u64::try_from(backfill_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 for line in backfill
                     .log_lines()
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?
@@ -500,6 +502,7 @@ async fn async_main(command: Command) -> Result<()> {
                 } else {
                     None
                 };
+                let signals = ShutdownSignals::register()?;
                 let listener = tokio::net::TcpListener::bind(bind)
                     .await
                     .with_context(|| format!("failed to bind {bind}"))?;
@@ -522,9 +525,9 @@ async fn async_main(command: Command) -> Result<()> {
                         },
                         health.clone(),
                         prepare_configs,
-                    )
-                    .into_make_service_with_connect_info::<SocketAddr>(),
+                    ),
                     health,
+                    signals,
                     drain_timeout,
                 )
                 .await
@@ -535,8 +538,15 @@ async fn async_main(command: Command) -> Result<()> {
                     mounted_store.close().await;
                 }
                 Ok(Some(code)) => {
-                    let _ = tokio::time::timeout(FORCED_STORE_CLOSE_TIMEOUT, mounted_store.close())
-                        .await;
+                    if tokio::time::timeout(FORCED_STORE_CLOSE_TIMEOUT, mounted_store.close())
+                        .await
+                        .is_err()
+                    {
+                        eprintln!(
+                            "rsia http forced shutdown: store close timed out after {}ms; WAL checkpoint may be incomplete",
+                            FORCED_STORE_CLOSE_TIMEOUT.as_millis()
+                        );
+                    }
                     drop(_data_lock);
                     std::process::exit(code);
                 }
@@ -871,17 +881,18 @@ impl ShutdownSignals {
 /// - 2nd signal during drain: returns `Ok(Some(130))` (SIGINT) or `Ok(Some(143))` (SIGTERM).
 async fn serve_with_graceful_shutdown(
     listener: tokio::net::TcpListener,
-    make_service: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<
-        axum::Router,
-        SocketAddr,
-    >,
+    router: axum::Router,
     health: evo_http::HealthControl,
+    mut signals: ShutdownSignals,
     timeout: std::time::Duration,
 ) -> Result<Option<i32>> {
-    let mut signals = ShutdownSignals::register()?;
     let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
     let server = std::future::IntoFuture::into_future(
-        axum::serve(listener, make_service).with_graceful_shutdown(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = graceful_rx.await;
         }),
     );
@@ -906,16 +917,10 @@ async fn serve_with_graceful_shutdown(
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     tokio::select! {
+        biased;
         result = &mut server => {
             result?;
             Ok(None)
-        }
-        _ = &mut deadline => {
-            eprintln!(
-                "rsia http shutdown timed out after {}ms; forcing exit (code {EXIT_CODE_SHUTDOWN_TIMEOUT})",
-                timeout.as_millis()
-            );
-            Ok(Some(EXIT_CODE_SHUTDOWN_TIMEOUT))
         }
         second = signals.recv() => {
             let code = second.force_exit_code();
@@ -924,6 +929,13 @@ async fn serve_with_graceful_shutdown(
                 second.label()
             );
             Ok(Some(code))
+        }
+        _ = &mut deadline => {
+            eprintln!(
+                "rsia http shutdown timed out after {}ms; forcing exit (code {EXIT_CODE_SHUTDOWN_TIMEOUT})",
+                timeout.as_millis()
+            );
+            Ok(Some(EXIT_CODE_SHUTDOWN_TIMEOUT))
         }
     }
 }

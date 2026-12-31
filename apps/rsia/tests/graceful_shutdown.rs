@@ -312,24 +312,37 @@ fn invalid_shutdown_timeout_env_refuses_startup() {
         let scratch = Scratch::new("bad-timeout");
         let data = scratch.0.join("rsia.sqlite3");
         let addr = free_addr();
-        let out = Command::new(env!("CARGO_BIN_EXE_rsia"))
-            .args([
-                "serve",
-                "--bind",
-                &addr.to_string(),
-                "--data",
-                data.to_str().unwrap(),
-            ])
-            .env("RSIA_SHUTDOWN_TIMEOUT_MS", bad)
-            .output()
-            .unwrap();
-        assert!(
-            !out.status.success(),
-            "RSIA_SHUTDOWN_TIMEOUT_MS={bad} should be refused"
+        let child = spawn_serve(addr, &data, Some(bad));
+        let (code, stderr) = wait_exit_bounded(child, Duration::from_secs(5));
+        assert_ne!(
+            code,
+            Some(0),
+            "RSIA_SHUTDOWN_TIMEOUT_MS={bad} should be refused; stderr={stderr}"
         );
         assert!(
             !data.exists(),
             "invalid timeout must fail before opening DB"
         );
     }
+}
+
+#[test]
+fn first_sigint_also_drains_cleanly_to_exit_0() {
+    let scratch = Scratch::new("first-sigint");
+    let data = scratch.0.join("rsia.sqlite3");
+    let addr = free_addr();
+    let mut child = spawn_serve(addr, &data, None);
+    wait_ready(&mut child, addr);
+
+    send_signal(child.id(), "-INT");
+    let (code, stderr) = wait_exit_bounded(child, Duration::from_secs(5));
+    assert_eq!(
+        code,
+        Some(0),
+        "expected clean exit 0 on SIGINT; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("SIGINT"),
+        "expected SIGINT diagnostic in stderr: {stderr}"
+    );
 }

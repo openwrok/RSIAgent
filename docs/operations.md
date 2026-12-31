@@ -84,7 +84,7 @@ Maintenance-window procedure:
 
 1. Send `SIGTERM` and wait slightly beyond 30 seconds for `rsia serve` to exit (`0` on clean drain, or `124` on drain timeout).
 2. If the process is still present after the grace window, send `SIGKILL`.
-3. After a `SIGKILL` (or any forced stop that leaves a non-empty `rsia.sqlite3-wal`), do not delete the WAL file. Start the service once on the same data directory with the same version of the program, wait until `GET /v1/health` (or loopback `GET /healthz`) answers `200`, and stop it normally so the WAL checkpoints cleanly.
+3. After a `SIGKILL` (or any forced stop that leaves a non-empty `rsia.sqlite3-wal`), do not delete the WAL file. Start the service once on the same data directory with the same version of the program, wait until `GET /v1/health` (or loopback `GET /healthz`) answers `200`, and stop it normally so the WAL checkpoints cleanly. A signal sent before the service answers can end it at once and leave the file there.
 
 Before copying the data directory, starting a maintenance-window `serve_owned` session, or upgrading, the last stop must have been a normal one: exit code `0`, and no `rsia.sqlite3-wal` or an empty one.
 
