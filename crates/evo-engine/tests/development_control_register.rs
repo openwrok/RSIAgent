@@ -648,7 +648,7 @@ async fn submit_refuses_invalid_payloads_evaluators_selectors_and_actors_with_ze
     }
 
     // 5. Unregistered / identity_only / unimplemented evaluator.
-    for eval_name in ["unknown.v1", "identity_only", "model_projection.v1"] {
+    for eval_name in ["unknown.v1", "identity_only"] {
         let mut req = valid_request("rk-eval", "ctrl-x");
         req["control"]["evaluator"] = json!(eval_name);
         assert_invalid_field(

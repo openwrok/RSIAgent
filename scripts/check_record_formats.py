@@ -226,7 +226,9 @@ def check_stored(tree: Tree, f: dict, constants, times) -> list[str]:
 
     cleanup = region(tree.text(CLEANUP), "async fn cleanup_node_content(", "if !redact && !preserve", CLEANUP)
     keep = region(cleanup, "let preserve = match", "let redact = match", CLEANUP)
+    # The redaction arms are a function of their own, which the memory cleanup asks too.
     clear = cleanup[cleanup.find("let redact = match") :]
+    clear += region(tree.text(CLEANUP), "fn redacts_content(", "\n}\n", CLEANUP)
     wanted = {"redact": clear, "keep_metadata": keep, "redact_fields": cleanup}[f["cleanup"]]
     if not names(wanted, schema, constants):
         problems.append(f"{schema}: not in the {f['cleanup']} part of the revocation cleanup list ({CLEANUP})")

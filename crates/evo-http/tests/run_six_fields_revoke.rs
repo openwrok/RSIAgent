@@ -329,7 +329,8 @@ fn mt21_item2_lifecycle_cleanup_has_zero_service_run_key_count_checks() {
         .expect("read lifecycle.rs");
     let prod = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
     assert!(
-        prod.contains("crate::revocation::service_run_body(&value).is_some()"),
+        prod.contains("crate::revocation::service_run_body(value).is_some()")
+            || prod.contains("crate::revocation::service_run_body(&value).is_some()"),
         "lifecycle cleanup must recognize service runs via service_run_body"
     );
     assert!(

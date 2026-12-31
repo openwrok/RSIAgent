@@ -182,6 +182,22 @@ def seed(con, versions):
         )
 
 
+def insert_memory_record(path, record_id, namespace="legacy-a"):
+    con = connect(path)
+    con.execute(
+        "INSERT INTO memory_banks(bank_id,namespace,repo_id,bank_label,data_use,bank_epoch_id,created_at_ms,updated_at_ms) "
+        "VALUES('bank',?,'repo','main','development','epoch',1,1)",
+        (namespace,),
+    )
+    con.execute(
+        "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,narrative_summary,"
+        "content_sha256,run_id,commit_seq,created_at_ms) "
+        "VALUES(?,'bank','lineage',?,'project','working_fact','active','text',?,'run-1',1,1)",
+        (record_id, "a" * 64, "b" * 64),
+    )
+    con.close()
+
+
 def quoted(name):
     return '"' + name.replace('"', '""') + '"'
 
@@ -1790,6 +1806,73 @@ VALUES('scope','call','legacy-a','optimization',{seq},'{self.PLAN_DIGEST}',NULL,
             (1,),
         )
         con.close()
+
+class MemoryRecordRevocationTests(unittest.TestCase):
+    RECORD = "rec_" + "0" * 32
+    UNNAMED = "trusted memory record tombstone names no record"
+
+    def revoked_after_backup(self, namespace="legacy-a", kind="memory_record", record_id=None):
+        """A backup, and an anchor that has since revoked `record_id` as `kind`."""
+        rid = self.RECORD if record_id is None else record_id
+        scenario = Scenario(self, CURRENT)
+        if namespace is not None:
+            insert_memory_record(scenario.history, rid, namespace)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        base_seq, base_digest = WATERMARKS["legacy-a"]
+        latest_digest = sha256_text("legacy-a-4")
+        body = json.dumps({**tombstone(rid, base_seq + 1, latest_digest, "revoked", 9), "source_kind": kind})
+        con = connect(anchor)
+        con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','tombstone',?,'admin',?)", (rid, body))
+        con.execute("UPDATE revoke_watermark SET seq=?,digest=? WHERE namespace='legacy-a'", (base_seq + 1, latest_digest))
+        con.close()
+        event = {
+            "seq": base_seq + 1, "previous_digest": base_digest, "digest": latest_digest,
+            "source_kind": kind, "source_id": rid, "tombstone_digest": sha256_text(body),
+            "reason": "revoked", "created_at": 9,
+        }
+        delta = scenario.delta(backup, [event], (base_seq + 1, latest_digest))
+        return scenario, scenario.restore(backup, anchor, delta=delta)
+
+    def test_a_memory_record_revocation_is_replayed(self):
+        _, (dest, result) = self.revoked_after_backup()
+        RestoreTests.assert_restored(self, dest, result, 1, "none")
+        con = sqlite3.connect(dest / "rsia.sqlite3")
+        self.assertEqual(
+            con.execute("SELECT source_kind,source_id,state FROM revoke_cleanup_jobs WHERE source_id=?", (self.RECORD,)).fetchall(),
+            [("memory_record", self.RECORD, "pending")],
+        )
+        con.close()
+
+    def test_a_record_tombstone_without_a_record_of_its_namespace_is_isolated(self):
+        for namespace in (None, "legacy-b"):
+            scenario, (dest, result) = self.revoked_after_backup(namespace)
+            RestoreTests.assert_isolated(self, scenario, dest, result, self.UNNAMED)
+        # Non-canonical record IDs must be isolated even if a row was stored under them.
+        scenario, (dest, result) = self.revoked_after_backup("legacy-a", record_id="memrec_" + "0" * 32)
+        RestoreTests.assert_isolated(self, scenario, dest, result, self.UNNAMED)
+
+    def test_delta_events_accept_only_registered_source_kinds(self):
+        event = {
+            "seq": 1, "previous_digest": "a" * 64, "digest": "b" * 64, "source_kind": "memory_record",
+            "source_id": self.RECORD, "tombstone_digest": "c" * 64, "reason": "revoked", "created_at": 9,
+        }
+        restore.verify_delta_event(event)
+        with self.assertRaisesRegex(restore.IsolationError, "^unsupported delta source kind$"):
+            restore.verify_delta_event({**event, "source_kind": "memory_bank"})
+
+    def test_a_tombstone_of_an_unregistered_kind_is_isolated(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        base_seq = WATERMARKS["legacy-a"][0]
+        body = json.dumps({**tombstone(self.RECORD, base_seq - 2, "a" * 64), "source_kind": "memory_bank"})
+        con = connect(anchor)
+        con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','tombstone',?,'admin',?)", (self.RECORD, body))
+        con.close()
+        dest, result = scenario.restore(backup, anchor)
+        RestoreTests.assert_isolated(self, scenario, dest, result, "unknown trusted tombstone schema")
+
 
 class TrustedRevocationSourceTests(unittest.TestCase):
     """A0A-15: a control plane upgraded past this script stays a revocation source only.

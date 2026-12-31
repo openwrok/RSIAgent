@@ -9,6 +9,13 @@ fn derived(prefix: &str, preimage: &Value) -> Result<String> {
     Ok(format!("{prefix}{}", &digest[..32]))
 }
 
+/// Whether `id` has the form of every `record_id` derived here.
+pub(crate) fn is_record_id(id: &str) -> bool {
+    id.strip_prefix("rec_").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 pub fn lineage_id(bank_id: &str, scope_id: &str, signal_sha256: &str) -> Result<String> {
     derived(
         "lin_",

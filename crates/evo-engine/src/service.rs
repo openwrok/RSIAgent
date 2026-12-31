@@ -346,7 +346,7 @@ impl HostService {
             // refuse here, before the run snapshot is frozen, so a refused
             // prepare writes nothing at all.
             self.admit_new_run(&mut session).await?;
-            refuse_trusted_run_id(&mut session, caller, &run_id).await?;
+            refuse_taken_run_id(&mut session, caller, &run_id).await?;
             session.commit().await?;
         }
 
@@ -450,7 +450,7 @@ impl HostService {
             // the run, which is the authoritative count-then-insert.
             self.admit_new_run(&mut session).await?;
             // Likewise: a trace may have been stored since the first check.
-            refuse_trusted_run_id(&mut session, caller, &run_id).await?;
+            refuse_taken_run_id(&mut session, caller, &run_id).await?;
             session
                 .put(
                     caller,
@@ -1359,9 +1359,17 @@ impl OwnedRecord for Improvement {
     }
 }
 
-/// A service run and a trusted run are both revocation sources, whose tombstone
-/// is keyed by id alone: never create the second one under an id (plan2:D-104).
-async fn refuse_trusted_run_id(session: &mut Session, caller: &Context, id: &str) -> Result<()> {
+/// A revocation tombstone is keyed by id alone: never create a service run under
+/// the id of a trusted run or of a tombstone. A memory record has an id of
+/// another form (plan2:D-104).
+async fn refuse_taken_run_id(session: &mut Session, caller: &Context, id: &str) -> Result<()> {
+    if session
+        .get::<serde_json::Value>(caller, "tombstone", id)
+        .await?
+        .is_some()
+    {
+        return Err(Error::Forbidden);
+    }
     if session
         .registered_revocable_source(
             caller,

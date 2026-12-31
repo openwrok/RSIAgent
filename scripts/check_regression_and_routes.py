@@ -772,6 +772,142 @@ def _check_bridge_tools(repo_root: Path, res: Mt19Result) -> None:
             res.model_proxy_hits.append(f"crates/evo-bridge/src/bridge/server.rs:{pat}")
 
 
+BFF_ROUTE_FN_RE = re.compile(
+    r"\bfunction\s+route\s*\(\s*url(?P<views_param>\s*,\s*views\s*=\s*VIEWS)?\s*\)\s*\{"
+)
+BFF_CREATE_FN_RE = re.compile(
+    r"\bexport\s+function\s+createBff\s*\((?P<params>[^)]*)\)\s*\{"
+)
+BFF_ALLOWED_VIEWS_DEF_RE = re.compile(
+    r"\bconst\s+ALLOWED_VIEWS\s*=\s*new\s+Set\s*\(\s*VIEWS\s*\)\s*;"
+)
+BFF_VIEWS_GUARD_RE = re.compile(
+    r"\bif\s*\(\s*!Array\.isArray\s*\(\s*views\s*\)\s*\|\|\s*"
+    r"views\.some\s*\(\s*\(\s*(\w+)\s*\)\s*=>\s*"
+    r"typeof\s+\1\s*!==\s*['\"]string['\"]\s*\|\|\s*"
+    r"!ALLOWED_VIEWS\.has\s*\(\s*\1\s*\)\s*\)\s*\)\s*"
+    r"(?:\{\s*throw\s+[^;{}]+;\s*\}|throw\s+[^;{}]+;)"
+)
+BFF_ALLOWED_VIEWS_FREEZE_RE = re.compile(
+    r"\bconst\s+allowedViews\s*=\s*Object\.freeze\s*\(\s*\[\s*\.\.\.\s*new\s+Set\s*\(\s*views\s*\)\s*\]\s*\)\s*;"
+)
+BFF_STATE_VIEWS_RE = re.compile(
+    r"\bconst\s+state\s*=\s*\{[^}]*\bviews\s*:\s*allowedViews\b[^}]*\}\s*;"
+)
+_JS_REGEX_PREFIX_KEYWORDS = frozenset(
+    {"return", "throw", "case", "typeof", "void", "delete", "in", "of", "new", "yield", "await"}
+)
+
+
+def _prev_js_token_allows_regex(out: list[str]) -> bool:
+    idx = len(out) - 1
+    while idx >= 0 and out[idx].isspace():
+        idx -= 1
+    if idx < 0:
+        return True
+    ch = out[idx]
+    if ch in "(=[,;:!&|?{}+-~^*<>":
+        return True
+    if ch.isalnum() or ch in ("_", "$"):
+        end = idx + 1
+        while idx >= 0 and (out[idx].isalnum() or out[idx] in ("_", "$")):
+            idx -= 1
+        word = "".join(out[idx + 1 : end])
+        return word in _JS_REGEX_PREFIX_KEYWORDS
+    return False
+
+
+def _strip_js_comments(source: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = source[i + 1]
+            if nxt == "/":
+                out.append("  ")
+                i += 2
+                while i < n and source[i] != "\n":
+                    out.append(" ")
+                    i += 1
+                continue
+            if nxt == "*":
+                out.append("  ")
+                i += 2
+                while i < n:
+                    if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                        out.append("  ")
+                        i += 2
+                        break
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+                continue
+            if _prev_js_token_allows_regex(out):
+                out.append(ch)
+                i += 1
+                in_class = False
+                while i < n:
+                    c = source[i]
+                    out.append(c)
+                    if c == "\\" and i + 1 < n:
+                        out.append(source[i + 1])
+                        i += 2
+                        continue
+                    if c == "[":
+                        in_class = True
+                    elif c == "]" and in_class:
+                        in_class = False
+                    elif c == "/" and not in_class:
+                        i += 1
+                        break
+                    i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _brace_depth_at(source: str, offset: int) -> int:
+    depth = 0
+    in_quote: str | None = None
+    i = 0
+    limit = min(offset, len(source))
+    while i < limit:
+        ch = source[i]
+        if in_quote is not None:
+            if ch == "\\" and i + 1 < limit:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        i += 1
+    return depth
+
+
 def _extract_balanced_brace_body(source: str, open_brace_idx: int) -> str:
     depth = 0
     in_quote: str | None = None
@@ -798,6 +934,61 @@ def _extract_balanced_brace_body(source: str, open_brace_idx: int) -> str:
     raise ValueError("unbalanced braces in BFF route(url)")
 
 
+def _check_bff_create_views_filter(code: str, res: Mt19Result) -> None:
+    allowed_defs = list(BFF_ALLOWED_VIEWS_DEF_RE.finditer(code))
+    if len(allowed_defs) != 1 or len(re.findall(r"\bALLOWED_VIEWS\s*=", code)) != 1:
+        res.errors.append(
+            "frontend/hub/bff.mjs must define ALLOWED_VIEWS once as `const ALLOWED_VIEWS = new Set(VIEWS);`"
+        )
+        return
+    create_matches = list(BFF_CREATE_FN_RE.finditer(code))
+    if len(create_matches) != 1 or _brace_depth_at(code, create_matches[0].start()) != 0:
+        res.errors.append("unable to parse top-level createBff(...) in frontend/hub/bff.mjs")
+        return
+    m_create = create_matches[0]
+    if not re.search(r"\bviews\s*=\s*VIEWS\b", m_create.group("params")):
+        res.errors.append(
+            "createBff(...) in frontend/hub/bff.mjs must default `views = VIEWS`"
+        )
+        return
+    try:
+        create_body = _extract_balanced_brace_body(code, m_create.end() - 1)
+    except ValueError as exc:
+        res.errors.append(str(exc))
+        return
+
+    top_guards = [
+        m for m in BFF_VIEWS_GUARD_RE.finditer(create_body)
+        if _brace_depth_at(create_body, m.start()) == 0
+    ]
+    if not top_guards:
+        res.errors.append(
+            "createBff(...) in frontend/hub/bff.mjs must validate views against ALLOWED_VIEWS at top level"
+        )
+        return
+    guard_end = top_guards[0].end()
+
+    top_freezes = [
+        m for m in BFF_ALLOWED_VIEWS_FREEZE_RE.finditer(create_body)
+        if _brace_depth_at(create_body, m.start()) == 0 and m.start() > guard_end
+    ]
+    if not top_freezes:
+        res.errors.append(
+            "createBff(...) in frontend/hub/bff.mjs must freeze a deduplicated allowedViews copy after validation"
+        )
+        return
+    freeze_end = top_freezes[0].end()
+
+    top_states = [
+        m for m in BFF_STATE_VIEWS_RE.finditer(create_body)
+        if _brace_depth_at(create_body, m.start()) == 0 and m.start() > freeze_end
+    ]
+    if not top_states:
+        res.errors.append(
+            "createBff(...) in frontend/hub/bff.mjs must store `views: allowedViews` on state"
+        )
+
+
 def _check_bff_routes(repo_root: Path, res: Mt19Result) -> None:
     bff_path = repo_root / "frontend/hub/bff.mjs"
     if not bff_path.is_file():
@@ -807,12 +998,15 @@ def _check_bff_routes(repo_root: Path, res: Mt19Result) -> None:
     for pat in MODEL_PROXY_PATTERNS:
         if pat in text:
             res.model_proxy_hits.append(f"frontend/hub/bff.mjs:{pat}")
-    m_fn = re.search(r"function\s+route\s*\(\s*url\s*\)\s*\{", text)
-    if not m_fn:
+    code = _strip_js_comments(text)
+    all_route_decls = list(re.finditer(r"\bfunction\s+route\s*\(", code))
+    matched_routes = list(BFF_ROUTE_FN_RE.finditer(code))
+    if len(all_route_decls) != 1 or len(matched_routes) != 1 or _brace_depth_at(code, matched_routes[0].start()) != 0:
         res.errors.append("unable to parse route(url) in frontend/hub/bff.mjs")
         return
+    m_fn = matched_routes[0]
     try:
-        body = _extract_balanced_brace_body(text, m_fn.end() - 1)
+        body = _extract_balanced_brace_body(code, m_fn.end() - 1)
     except ValueError as exc:
         res.errors.append(str(exc))
         return
@@ -822,6 +1016,35 @@ def _check_bff_routes(repo_root: Path, res: Mt19Result) -> None:
         res.errors.append(
             f"BFF route groups mismatch: actual={sorted(kinds)} expected={sorted(EXPECTED_BFF_KINDS)}"
         )
+
+    has_views_param = m_fn.group("views_param") is not None
+    create_matches = list(BFF_CREATE_FN_RE.finditer(code))
+    create_accepts_views = any(
+        re.search(r"\bviews\b", m.group("params")) for m in create_matches
+    )
+    if has_views_param:
+        if not re.search(r"\bif\s*\(\s*views\.includes\s*\(\s*view\s*\)\s*\)", body):
+            res.errors.append(
+                "route(url, views = VIEWS) in frontend/hub/bff.mjs must gate view routes via `views.includes(view)`"
+            )
+        route_calls = [
+            m for m in re.finditer(r"(?<!function\s)\broute\s*\(([^()]*)\)", code)
+            if m.start() != m_fn.start() + len("function ")
+        ]
+        if not route_calls or any(
+            not re.fullmatch(r"\s*request\.url\s*,\s*state\.views\s*", m.group(1))
+            for m in route_calls
+        ):
+            res.errors.append(
+                "frontend/hub/bff.mjs must invoke route(request.url, state.views) with filtered state.views"
+            )
+    else:
+        if not re.search(r"\bif\s*\(\s*VIEWS\.includes\s*\(\s*view\s*\)\s*\)", body):
+            res.errors.append(
+                "route(url) in frontend/hub/bff.mjs must gate view routes via `VIEWS.includes(view)`"
+            )
+    if has_views_param or create_accepts_views:
+        _check_bff_create_views_filter(code, res)
 
 
 def check_mt19_route_surface(repo_root: Path, stage: str = "A-1") -> Mt19Result:
