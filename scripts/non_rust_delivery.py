@@ -106,6 +106,7 @@ PYTHON_PATHS = (
     'scripts/test_gen_ledger.py',
     'scripts/test_grader_bwrap_isolation.py',
     'scripts/test_kernel_fixture.py',
+    'scripts/test_lc02a_smoke.py',
     'scripts/test_lc02b_budget.py',
     'scripts/test_lc02b_registrations.py',
     'scripts/test_lc02b_sampling.py',
@@ -190,6 +191,12 @@ WORKFLOW = (
     "          grep -q '^Ran 1 test in ' \"$RUNNER_TEMP/sandbox-grader.txt\"\n"
     "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox-grader.txt\")\" = OK\n"
     "          test \"$(grep -c -E '^test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans \\(eval\\.tests\\.test_grader_bwrap_linux\\.LiveGraderBwrapIsolationTests\\.test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-grader.txt\")\" = 1\n"
+    "      - name: LC-02a live bwrap end-to-end smoke verified inside the sandbox\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_lc02a_bwrap_e2e_linux 2>&1 | tee \"$RUNNER_TEMP/sandbox-lc02a.txt\"\n"
+    "          grep -q '^Ran 1 test in ' \"$RUNNER_TEMP/sandbox-lc02a.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox-lc02a.txt\")\" = OK\n"
+    "          test \"$(grep -c -E '^test_live_bwrap_session_and_grader_end_to_end_loopback_smoke \\(eval\\.tests\\.test_lc02a_bwrap_e2e_linux\\.LiveLc02aBwrapEndToEndTests\\.test_live_bwrap_session_and_grader_end_to_end_loopback_smoke\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-lc02a.txt\")\" = 1\n"
     # Every pull request runs zsh on Linux; the macOS job only runs when started by hand.
     "  zsh-round-trip:\n"
     "    runs-on: ubuntu-24.04\n"

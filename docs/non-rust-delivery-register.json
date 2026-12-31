@@ -153,6 +153,7 @@
         "scripts/test_gen_ledger.py",
         "scripts/test_grader_bwrap_isolation.py",
         "scripts/test_kernel_fixture.py",
+        "scripts/test_lc02a_smoke.py",
         "scripts/test_lc02b_budget.py",
         "scripts/test_lc02b_registrations.py",
         "scripts/test_lc02b_sampling.py",
