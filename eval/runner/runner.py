@@ -143,13 +143,13 @@ _OUTCOME_REQUIRED_GATE0 = frozenset(
 _OUTCOME_REQUIRED_L1L2 = _OUTCOME_REQUIRED_GATE0 | frozenset({"candidate_id"})
 _SUBTASK_REQUIRED = frozenset({"subtask_id", "passed", "delivered_items", "delivered_bytes"})
 _FORBIDDEN_TRANSCRIPT_KEYS = frozenset({"transcript", "transcript_text", "raw_transcript"})
-_MEMORY_BLOCK_RE = re.compile(
-    r"<rsia_memory_context\b[^>]*>(.*?)</rsia_memory_context>", re.DOTALL
+WATERMARK_PREFIX = "rsia-derived:"
+_WATERMARK_ALLOWED_TAGS = frozenset(
+    {"rsia_memory_context", "rsia_skill_context", "rsia_notice"}
 )
-_SKILL_BLOCK_RE = re.compile(
-    r"<rsia_skills_context\b[^>]*>(.*?)</rsia_skills_context>", re.DOTALL
-)
+_LOWER_HEX_CHARS = frozenset("0123456789abcdef")
 _ITEM_TAG_RE = re.compile(r"<item\b[^>]*>.*?</item>", re.DOTALL)
+_NO_ENV_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _load_sibling(module_name: str, filename: str) -> Any:
@@ -867,25 +867,75 @@ def validate_outcome_table(
     return errors
 
 
-def count_transcript_deliveries(transcript: str) -> tuple[int, int, int]:
-    """Count (memory_items, memory_bytes, skill_items) strictly from executor transcript watermarks.
+def format_watermarked_block(tag_name: str, body: str) -> str:
+    """Wrap body in spec watermark block `<tag watermark="rsia-derived:<sha256>">\\n<body>\\n</tag>` (plan2:AM-32)."""
+    if tag_name not in _WATERMARK_ALLOWED_TAGS:
+        raise ValueError(f"unsupported watermark tag: {tag_name!r}")
+    inner = f"\n{body}\n"
+    digest = hashlib.sha256(inner.encode("utf-8")).hexdigest()
+    return f'<{tag_name} watermark="{WATERMARK_PREFIX}{digest}">{inner}</{tag_name}>'
 
-    Never trusts hook-local logs (plan2:D-85, plan2:G0-05).
+
+def iter_valid_watermarked_blocks(text: str, tag_name: str) -> list[tuple[str, str, str]]:
+    """Return `(full_block, sha256_hex, inner_text)` for strictly valid watermarked blocks.
+
+    A block is counted only when all three hold (plan2:AM-32, plan2:D-85, plan2:G0-05, plan2:LC-02a):
+      1. Opening tag matches `<tag_name watermark="rsia-derived:<64 lowercase hex>">` byte-for-byte.
+      2. A matching closing tag `</tag_name>` follows it.
+      3. SHA-256 of the exact UTF-8 bytes between `>` and `</tag_name>` equals `<64 lowercase hex>`.
+    Blocks failing any condition are ignored (counted as 0).
+    """
+    if tag_name not in _WATERMARK_ALLOWED_TAGS:
+        raise ValueError(f"unsupported watermark tag: {tag_name!r}")
+    open_prefix = f'<{tag_name} watermark="{WATERMARK_PREFIX}'
+    close_tag = f"</{tag_name}>"
+    prefix_len = len(open_prefix)
+    close_len = len(close_tag)
+    valid: list[tuple[str, str, str]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        idx = text.find(open_prefix, pos)
+        if idx < 0:
+            break
+        digest_start = idx + prefix_len
+        digest_end = digest_start + 64
+        if digest_end + 2 <= n and text[digest_end : digest_end + 2] == '">':
+            digest = text[digest_start:digest_end]
+            if all(ch in _LOWER_HEX_CHARS for ch in digest):
+                body_start = digest_end + 2
+                close_idx = text.find(close_tag, body_start)
+                if close_idx >= 0:
+                    inner = text[body_start:close_idx]
+                    actual = hashlib.sha256(inner.encode("utf-8")).hexdigest()
+                    if actual == digest:
+                        end_idx = close_idx + close_len
+                        valid.append((text[idx:end_idx], digest, inner))
+                        pos = end_idx
+                        continue
+        pos = idx + 1
+    return valid
+
+
+def count_transcript_deliveries(transcript: str) -> tuple[int, int, int]:
+    """Count (memory_items, memory_bytes, skill_items) strictly from valid transcript watermarks.
+
+    Only blocks with a byte-exact opening tag, matching closing tag, and matching SHA-256
+    over all bytes between the opening and closing tags are counted (plan2:AM-32, plan2:D-85,
+    plan2:G0-05, plan2:LC-02a). Never trusts hook-local logs.
     """
     mem_items = 0
     mem_bytes = 0
-    for match in _MEMORY_BLOCK_RE.finditer(transcript):
-        inner = match.group(1)
+    for _full, _digest, inner in iter_valid_watermarked_blocks(transcript, "rsia_memory_context"):
         items = _ITEM_TAG_RE.findall(inner)
         if items:
             mem_items += len(items)
         elif inner.strip():
             mem_items += 1
-        mem_bytes += len(match.group(0).encode("utf-8"))
+        mem_bytes += len(inner.encode("utf-8"))
 
     skill_items = 0
-    for match in _SKILL_BLOCK_RE.finditer(transcript):
-        inner = match.group(1)
+    for _full, _digest, inner in iter_valid_watermarked_blocks(transcript, "rsia_skill_context"):
         items = _ITEM_TAG_RE.findall(inner)
         if items:
             skill_items += len(items)
@@ -1302,7 +1352,7 @@ def run_canary_checkpoint(
                         method="POST",
                     )
                     try:
-                        with urllib.request.urlopen(req, timeout=60) as resp:
+                        with _NO_ENV_PROXY_OPENER.open(req, timeout=60) as resp:
                             resp_obj = json.loads(resp.read().decode("utf-8"))
                     except urllib.error.HTTPError as err:
                         try:
@@ -1459,8 +1509,8 @@ class ExposureLedger:
         run_index: int,
         arm_run_id: str,
     ) -> dict[str, Any]:
-        if level not in ("l1", "l2"):
-            raise ValueError("exposure ledger level must be 'l1' or 'l2'")
+        if level not in ("gate0", "l1", "l2"):
+            raise ValueError("exposure ledger level must be 'gate0', 'l1', or 'l2'")
         entries = self._load()
         entry = {
             "cluster_id": cluster_id,
@@ -2490,8 +2540,8 @@ class TwoArmRunner:
                 except sandbox_mod.SandboxSetupError as exc:
                     raise InfraFailureError(f"sandbox setup failed: {exc}") from exc
 
-                # Record L1/L2 exposure STRICTLY BEFORE launching executor.
-                if self.exposure_ledger is not None and self.level in ("l1", "l2"):
+                # Record Gate 0 / L1 / L2 exposure STRICTLY BEFORE launching executor (plan2:D-41, plan2:LC-02a).
+                if self.exposure_ledger is not None and self.level in ("gate0", "l1", "l2"):
                     self.exposure_ledger.record_before_launch(
                         cluster_id=spec.cluster_id,
                         registration_id=self.registration_id,
