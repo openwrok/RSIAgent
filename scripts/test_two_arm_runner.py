@@ -2359,8 +2359,8 @@ class RunnerAuditContractTests(unittest.TestCase):
                         registration_id="g0-curr",
                         level="gate0",
                         eval_root=tmp / "eval-root-bad",
-                        outcomes_path=tmp / "outcomes-bad.jsonl",
-                        transcript_manifest_path=tmp / "manifest-bad.json",
+                        outcomes_path=tmp / "out-bad" / "outcomes.jsonl",
+                        transcript_manifest_path=tmp / "out-bad" / "manifest.json",
                         registration_repo_root=repo,
                         registration_commit=_repo_head_sha(repo),
                         shared_host_config_dir=cfg_dir,
@@ -2454,8 +2454,8 @@ class RunnerAuditContractTests(unittest.TestCase):
                         registration_id="g0-curr-ok",
                         level="gate0",
                         eval_root=tmp / "eval-root-ok",
-                        outcomes_path=tmp / "outcomes-ok.jsonl",
-                        transcript_manifest_path=tmp / "manifest-ok.json",
+                        outcomes_path=tmp / "out-ok" / "outcomes.jsonl",
+                        transcript_manifest_path=tmp / "out-ok" / "manifest.json",
                         registration_repo_root=repo_ok,
                         registration_commit=_repo_head_sha(repo_ok),
                         shared_host_config_dir=cfg_dir,
@@ -3983,12 +3983,12 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
 
             # All 4 interlock violations -> proxy closed, PreDispatchCheckError, 0 executor calls!
             violations = [
-                ("1_non_loopback_no_bwrap", True, False, False, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
-                ("2_non_loopback_external_executor", True, False, True, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
-                ("3_non_loopback_unisolated_test_command", True, False, True, None, (test_cmd_task,)),
-                ("4_missing_upstream_is_loopback_attr", False, None, False, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
+                ("1_non_loopback_no_bwrap", True, False, False, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
+                ("2_non_loopback_external_executor", True, False, True, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
+                ("3_non_loopback_unisolated_test_command", True, False, True, False, None, (test_cmd_task,)),
+                ("4_missing_upstream_is_loopback_attr", False, None, False, None, lambda _c: self.fail("must not run"), (ans_tasks[0],)),
             ]
-            for idx, (label, has_attr, is_loop, req_bwrap, exec_fn, stasks) in enumerate(violations):
+            for idx, (label, has_attr, is_loop, req_bwrap, req_grader_bwrap, exec_fn, stasks) in enumerate(violations):
                 with self.subTest(violation=label):
                     proxies_made: list[_StubProxy] = []
 
@@ -4017,6 +4017,7 @@ class RunnerHardStopInterlockAndNoResumeTests(unittest.TestCase):
                         expected_model_version="syn-model-20260101",
                         executor_fn=exec_fn,
                         require_bwrap_isolation=req_bwrap,
+                        require_grader_bwrap_isolation=req_grader_bwrap,
                         bwrap_executor_argv=[sys.executable, "-c", "pass"] if req_bwrap else None,
                     )
                     plan = [self.runner.ArmRunSpec("syn/r", "c1", "Mem-Min", 0, repo_src, base_commit, stasks)]

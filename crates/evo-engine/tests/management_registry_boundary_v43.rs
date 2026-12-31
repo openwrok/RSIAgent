@@ -224,13 +224,21 @@ async fn submit_stays_fail_closed_with_zero_writes_for_registered_but_unimplemen
                 // session, with zero writes. Its real consumer is covered by
                 // the seed reset management controls.
                 ("seed.reset_stage", _) => "invalid management payload",
-                // development.probe_compose.{enable,disable} migrated from the
-                // unwired set to their strict wires (§6.7.5 Q-46, HS01): this
+                // development.{control.register,probe_compose.{enable,disable}}
+                // migrated from the unwired set to their strict wires: this
                 // boundary payload lacks required fields, so each is refused at
                 // the DTO before any session with zero writes.
-                ("development.probe_compose.enable" | "development.probe_compose.disable", _) => {
-                    "invalid management payload"
-                }
+                (
+                    "development.control.register"
+                    | "development.probe_compose.enable"
+                    | "development.probe_compose.disable",
+                    _,
+                ) => "invalid management payload",
+                // service.register migrated from the unwired set to its strict
+                // field parser (plan2:AM-38): this boundary payload carries an
+                // unknown schema_version key and misses required fields, so it
+                // is refused before any session with zero writes.
+                ("service.register", _) => "invalid_input",
                 // host_surface.register migrated from the unwired set to its
                 // strict rsia.host_surface_register.v1 wire (plan2:D-57,
                 // plan2:AM-41, plan2:H2-10): this boundary payload carries
@@ -697,7 +705,7 @@ async fn registered_unwired_async_rejects_before_payload_or_first_session() {
     let path = dir.path().join("boundary.sqlite3");
     let before = management_sql_snapshot(&path);
     let session = store.session().await.unwrap();
-    for name in ["development.control.register", "repair_template.register"] {
+    for name in ["repair_template.register"] {
         for payload in [Value::Null, json!(["not a business DTO"])] {
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -754,11 +762,7 @@ async fn management_submit_distinguishes_unknown_other_plane_and_unwired() {
             "{name}: {error:?}"
         );
     }
-    for name in [
-        "consolidation.run",
-        "development.control.register",
-        "repair_template.register",
-    ] {
+    for name in ["consolidation.run", "repair_template.register"] {
         let error = dispatcher
             .submit(&admin, name, Value::Null)
             .await

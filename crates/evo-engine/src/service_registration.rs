@@ -79,6 +79,61 @@ pub struct ServiceRetirement {
     service_id: String,
 }
 
+impl ServiceRegisterRequest {
+    pub fn request_key(&self) -> &str {
+        match self {
+            Self::Register(description) => &description.request_key,
+            Self::Retire(retirement) => &retirement.request_key,
+        }
+    }
+
+    pub fn request_sha256(&self) -> &str {
+        match self {
+            Self::Register(description) => &description.request_sha256,
+            Self::Retire(retirement) => &retirement.request_sha256,
+        }
+    }
+
+    pub fn service_id(&self) -> &str {
+        match self {
+            Self::Register(description) => &description.service_id,
+            Self::Retire(retirement) => &retirement.service_id,
+        }
+    }
+}
+
+impl ServiceDescription {
+    pub fn request_key(&self) -> &str {
+        &self.request_key
+    }
+
+    pub fn request_sha256(&self) -> &str {
+        &self.request_sha256
+    }
+
+    pub fn service_id(&self) -> &str {
+        &self.service_id
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.parent_billing_scope.is_some()
+    }
+}
+
+impl ServiceRetirement {
+    pub fn request_key(&self) -> &str {
+        &self.request_key
+    }
+
+    pub fn request_sha256(&self) -> &str {
+        &self.request_sha256
+    }
+
+    pub fn service_id(&self) -> &str {
+        &self.service_id
+    }
+}
+
 fn invalid() -> Error {
     Error::Invalid("invalid_input".into())
 }
@@ -163,9 +218,12 @@ pub(crate) fn loopback_endpoint(endpoint: &str) -> Result<bool> {
     }
 }
 
-/// The closing conditions between an endpoint and its credential (plan2:RV-135):
-/// loopback takes the loopback kind and names no variable, anything else takes
-/// another kind and names one.
+/// The closing conditions between an endpoint and its credential (plan2:RV-135,
+/// plan2:AM-38): loopback takes the loopback kind and names no variable; any
+/// non-loopback endpoint takes another kind and names one. Stricter than the
+/// clause's allowed variable-name format: refuses the server's own `RSIA_`
+/// environment variable prefix so registered services cannot reference process
+/// authentication secrets.
 pub(crate) fn check_endpoint_credential(
     loopback: bool,
     kind: &str,
@@ -177,7 +235,8 @@ pub(crate) fn check_endpoint_credential(
     }
     let name = bounded(environment_key, 64)?.as_bytes();
     require(
-        name[0].is_ascii_uppercase()
+        !name.starts_with(b"RSIA_")
+            && name[0].is_ascii_uppercase()
             && name
                 .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'),
@@ -408,6 +467,11 @@ pub fn smoke_billing_scope(
     Ok(format!("smoke:{service_id}:{}", &digest[..16]))
 }
 
+/// Deterministic budget call id for a one-off smoke billing scope.
+pub fn smoke_call_id(billing_scope: &str) -> String {
+    format!("smoke-call-{}", &hash(billing_scope.as_bytes())[..32])
+}
+
 /// The estimated cost of one smoke request, never below one (plan2:RV-130).
 pub fn smoke_cost_micros(input_micros_per_mtok: u64, output_micros_per_mtok: u64) -> u64 {
     let total = SMOKE_INPUT_TOKENS * u128::from(input_micros_per_mtok)
@@ -546,11 +610,15 @@ impl SmokeTransport for BoundedChatSmokeTransport {
             expected_model: &spec.model,
             input_micros_per_million_tokens: spec.input_micros_per_mtok,
             output_micros_per_million_tokens: spec.output_micros_per_mtok,
+            allow_empty_output: true,
         })
         .await
         else {
             return SmokeOutcome::Uncertain;
         };
+        if response.input_tokens == 0 {
+            return SmokeOutcome::Uncertain;
+        }
         let Ok(usage) = fingerprint(&(response.id.as_str(), &response.usage)) else {
             return SmokeOutcome::Uncertain;
         };
@@ -785,8 +853,7 @@ pub async fn run_remote_smoke_registration(
     request: &ServiceRegisterRequest,
     transport: &dyn SmokeTransport,
 ) -> Result<()> {
-    let (_, parent_billing_scope) = smoked(request)?;
-    let spec = smoke_request_spec(ctx.namespace(), request)?;
+    let _ = smoke_request_spec(ctx.namespace(), request)?;
     let start_now = store.now()?;
     let root = {
         let mut session = store.session().await?;
@@ -794,13 +861,31 @@ pub async fn run_remote_smoke_registration(
         session.commit().await?;
         root
     };
+    execute_opened_smoke_root(store, ctx, request, &root, transport)
+        .await
+        .map(|_| ())
+}
+
+/// Runs steps 2..5 of a remote smoke test after TX 1 has already committed
+/// `root` (plan2:AM-38, plan2:H2-09). Returns the derived registration record
+/// on success.
+pub(crate) async fn execute_opened_smoke_root(
+    store: &Store,
+    ctx: &Context,
+    request: &ServiceRegisterRequest,
+    root: &RootBudgetRecord,
+    transport: &dyn SmokeTransport,
+) -> Result<RegistrationRecord> {
+    let (description, parent_billing_scope) = smoked(request)?;
+    let record = registration_record(ctx.namespace(), description, &transport_code_digest())?;
+    let spec = smoke_request_spec(ctx.namespace(), request)?;
     if transport.prepare(&spec).is_err() {
         abort_unsent_smoke(store, ctx, request).await?;
         return Err(Error::Conflict("smoke_failed".into()));
     }
 
     let scope_digest = hash(root.billing_scope.as_bytes());
-    let call_id = format!("smoke-call-{}", &scope_digest[..32]);
+    let call_id = smoke_call_id(&root.billing_scope);
     let dispatch_group_id = format!("smoke-group-{}", &scope_digest[..32]);
     let lease_seconds = i64::try_from(spec.timeout_ms.div_ceil(1_000))
         .unwrap_or(600)
@@ -907,7 +992,7 @@ pub async fn run_remote_smoke_registration(
                 )
                 .await?;
             match finished {
-                SmokeFinishOutcome::Registered => Ok(()),
+                SmokeFinishOutcome::Registered => Ok(record),
                 SmokeFinishOutcome::Failed => Err(Error::Conflict("smoke_failed".into())),
                 SmokeFinishOutcome::Uncertain => Err(Error::Conflict("smoke_uncertain".into())),
             }
