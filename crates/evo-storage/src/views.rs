@@ -237,17 +237,17 @@ use crate::revocation::{
 };
 use crate::routing::check_registration;
 use crate::{
-    AuditChainCache, ManagementJobState, ObjectRowSnapshot, Store, VersionedManagementJob,
+    AuditChainCache, ManagementJobState, ObjectRowSnapshot, Session, Store, VersionedManagementJob,
     has_role_audit_witness_in_tx, internal, management_job_from_value,
 };
 use evo_core::capacity::{CapacityLimits, MAX_EVENTS, MAX_MEMORY_RECORDS, MAX_SKILLS};
 use evo_core::evaluation::{OptimizationStage, RootStageBudgetPlanV1, money_micros};
 use evo_core::routing::{RoutingPolicy, RoutingStage, ServicePrice, StageRoute, price_set_version};
-use evo_core::{Error, Result, identifier};
+use evo_core::{Context, Error, Result, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Read-only view handle derived from a [`Store`].
@@ -782,7 +782,13 @@ impl ReadOnlyTx {
         finding_key: &str,
         expected_kind: &str,
     ) -> Result<Option<FindingAckRecord>> {
-        read_finding_ack_in_tx(&mut self.tx, &self.namespace, finding_key, expected_kind).await
+        read_finding_ack_in_tx(
+            &mut self.tx,
+            &self.namespace,
+            finding_key,
+            Some(expected_kind),
+        )
+        .await
     }
 
     /// Inspect `EXPLAIN QUERY PLAN` for every SQL statement executed by
@@ -2257,7 +2263,7 @@ pub(crate) async fn read_finding_ack_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
     finding_key: &str,
-    expected_kind: &str,
+    expected_kind: Option<&str>,
 ) -> Result<Option<FindingAckRecord>> {
     if !is_lower_hex_len(finding_key, 32) {
         return Err(Error::Invalid("invalid_input".into()));
@@ -2284,7 +2290,7 @@ pub(crate) async fn read_finding_ack_in_tx(
         || record.id != expected_id
         || record.finding_key != finding_key
         || !is_ackable_finding_kind(&record.kind)
-        || record.kind != expected_kind
+        || expected_kind.is_some_and(|kind| record.kind != kind)
         || record.actor.is_empty()
         || !note_ok
     {
@@ -2562,6 +2568,148 @@ pub(crate) async fn collect_findings_inputs_in_tx(
         revoke_cleanup_pending,
         backup_status,
     })
+}
+
+const FINDING_ACK_PREFIX_START: &str = "fack-";
+/// ASCII '.' immediately follows '-' (45 -> 46), bounding the `fack-*` primary-key range.
+const FINDING_ACK_PREFIX_END: &str = "fack.";
+
+const FINDING_ACK_COUNT_INSTANCE_SQL: &str = concat!(
+    "SELECT COUNT(*) FROM objects ",
+    "WHERE kind = 'artifact' AND id >= ?1 AND id < ?2 ",
+    "AND json_extract(body, '$.schema_version') = ?3"
+);
+
+const FINDING_ACK_NAMESPACES_SQL: &str = concat!(
+    "SELECT DISTINCT namespace FROM objects ",
+    "WHERE kind = 'artifact' AND id >= ?1 AND id < ?2 ",
+    "AND json_extract(body, '$.schema_version') = ?3 ",
+    "ORDER BY namespace ASC"
+);
+
+const FINDING_ACK_RANGE_NS_SQL: &str = concat!(
+    "SELECT id, body FROM objects ",
+    "WHERE namespace = ?1 AND kind = 'artifact' AND id >= ?2 AND id < ?3 ",
+    "ORDER BY id ASC"
+);
+
+const FINDING_ACK_DELETE_PK_SQL: &str =
+    "DELETE FROM objects WHERE namespace = ?1 AND kind = 'artifact' AND id = ?2";
+
+impl Session {
+    /// Read one stored `rsia.finding_ack.v1` record in this write transaction
+    /// (`plan2:H3-04`).
+    pub async fn read_finding_ack(
+        &mut self,
+        ctx: &Context,
+        finding_key: &str,
+    ) -> Result<Option<FindingAckRecord>> {
+        read_finding_ack_in_tx(&mut self.tx, ctx.namespace(), finding_key, None).await
+    }
+
+    /// Collect watcher candidate inputs inside the caller's write transaction
+    /// using the exact same single-snapshot queries as `view.findings.list`
+    /// (`plan2:H3-04`).
+    pub async fn collect_findings_inputs(
+        &mut self,
+        ctx: &Context,
+        as_of_ms: i64,
+        operations: &[&str],
+    ) -> Result<FindingsInputs> {
+        collect_findings_inputs_in_tx(
+            &mut self.tx,
+            ctx.namespace(),
+            self.limits,
+            as_of_ms,
+            operations,
+        )
+        .await
+    }
+
+    /// Collect watcher candidate inputs for a named namespace inside the same
+    /// write transaction (used only when instance-wide `finding_acks` capacity
+    /// GC needs to inspect another namespace's active candidate keys).
+    pub async fn collect_findings_inputs_for_namespace(
+        &mut self,
+        namespace: &str,
+        as_of_ms: i64,
+        operations: &[&str],
+    ) -> Result<FindingsInputs> {
+        identifier(namespace)?;
+        collect_findings_inputs_in_tx(&mut self.tx, namespace, self.limits, as_of_ms, operations)
+            .await
+    }
+
+    /// Count stored `rsia.finding_ack.v1` records across the entire instance
+    /// (`plan2:AM-07`, `plan2:H3-04`).
+    pub async fn count_finding_acks_instance(&mut self) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(FINDING_ACK_COUNT_INSTANCE_SQL)
+            .bind(FINDING_ACK_PREFIX_START)
+            .bind(FINDING_ACK_PREFIX_END)
+            .bind(FINDING_ACK_SCHEMA)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        u64::try_from(count).map_err(internal)
+    }
+
+    /// List distinct namespaces currently holding at least one `rsia.finding_ack.v1`
+    /// record (`plan2:AM-07`, `plan2:H3-04`).
+    pub async fn finding_ack_namespaces(&mut self) -> Result<Vec<String>> {
+        sqlx::query_scalar(FINDING_ACK_NAMESPACES_SQL)
+            .bind(FINDING_ACK_PREFIX_START)
+            .bind(FINDING_ACK_PREFIX_END)
+            .bind(FINDING_ACK_SCHEMA)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(internal)
+    }
+
+    /// Delete stored `rsia.finding_ack.v1` records in `namespace` whose
+    /// `finding_key` is not in `active_keys`, scanning the `objects` primary-key
+    /// range `(namespace, kind='artifact', 'fack-'..'fack.')` (`plan2:H3-04`).
+    pub async fn delete_stale_finding_acks_in_namespace(
+        &mut self,
+        namespace: &str,
+        active_keys: &BTreeSet<String>,
+    ) -> Result<u64> {
+        identifier(namespace)?;
+        let rows = sqlx::query(FINDING_ACK_RANGE_NS_SQL)
+            .bind(namespace)
+            .bind(FINDING_ACK_PREFIX_START)
+            .bind(FINDING_ACK_PREFIX_END)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        let mut stale_ids = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id").map_err(internal)?;
+            let body: String = row.try_get("body").map_err(internal)?;
+            let Ok(parsed) = parse_strict_json(&body) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_value::<FindingAckRecord>(parsed) else {
+                continue;
+            };
+            if record.schema_version != FINDING_ACK_SCHEMA || record.id != id {
+                continue;
+            }
+            if !active_keys.contains(&record.finding_key) {
+                stale_ids.push(id);
+            }
+        }
+        let mut deleted: u64 = 0;
+        for id in stale_ids {
+            let res = sqlx::query(FINDING_ACK_DELETE_PK_SQL)
+                .bind(namespace)
+                .bind(&id)
+                .execute(&mut *self.tx)
+                .await
+                .map_err(internal)?;
+            deleted = deleted.saturating_add(res.rows_affected());
+        }
+        Ok(deleted)
+    }
 }
 
 #[cfg(test)]

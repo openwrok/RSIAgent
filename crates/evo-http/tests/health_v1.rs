@@ -854,6 +854,15 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
                 assert!(answer["next_cursor"].is_null(), "{}: {answer}", op.name);
                 assert!(answer["as_of_ms"].is_i64(), "{}: {answer}", op.name);
             }
+        } else if op.name == "findings.ack" {
+            wired_plane += 1;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", op.name);
+            assert_eq!(
+                answer,
+                json!({"error": {"code": "invalid_input"}}),
+                "{}",
+                op.name
+            );
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{}", op.name);
             let code = if op.plane == Plane::Dispatch {
