@@ -134,11 +134,13 @@ struct ActorOutcome {
     propose_requests: usize,
     inspect_requests: usize,
     distinct_runs: usize,
+    seen_run_ids: BTreeSet<String>,
     failures: usize,
     shape_violations: usize,
     response_size_violations: usize,
     attribution_mismatches: usize,
     replay_mismatches: usize,
+    duplicate_run_ids: usize,
     retries: usize,
     max_response_bytes: usize,
     prepare: ToolSamples,
@@ -161,6 +163,7 @@ struct MixedStats {
     response_size_violations: usize,
     attribution_mismatches: usize,
     replay_mismatches: usize,
+    duplicate_run_ids: usize,
     retries: usize,
     max_response_bytes: usize,
     elapsed_ms: f64,
@@ -356,6 +359,9 @@ struct ActorRunner {
     observed_single_owner: Option<String>,
     /// Key slot -> `(run_id, snapshot_id)`.
     key_cache: BTreeMap<usize, (String, String)>,
+    /// Observed `run_id` -> first key slot that produced it (for intra-actor
+    /// deduplication and collision detection).
+    run_id_to_slot: BTreeMap<String, usize>,
     /// Ordered list of `(run_id, snapshot_id)` created by this actor.
     prepared_runs: Vec<(String, String)>,
     prepare_seq: usize,
@@ -367,6 +373,7 @@ struct ActorRunner {
     response_size_violations: usize,
     attribution_mismatches: usize,
     replay_mismatches: usize,
+    duplicate_run_ids: usize,
     retries: usize,
     max_response_bytes: usize,
     prepare: ToolSamples,
@@ -384,6 +391,7 @@ impl ActorRunner {
             client,
             observed_single_owner: None,
             key_cache: BTreeMap::new(),
+            run_id_to_slot: BTreeMap::new(),
             prepared_runs: Vec::new(),
             prepare_seq: 0,
             feedback_seq: 0,
@@ -394,6 +402,7 @@ impl ActorRunner {
             response_size_violations: 0,
             attribution_mismatches: 0,
             replay_mismatches: 0,
+            duplicate_run_ids: 0,
             retries: 0,
             max_response_bytes: 0,
             prepare: ToolSamples::default(),
@@ -477,6 +486,14 @@ impl ActorRunner {
                     }
                     self.prepare.replays += 1;
                 } else {
+                    if self.run_id_to_slot.contains_key(&run_id) {
+                        self.duplicate_run_ids += 1;
+                        self.replay_mismatches += 1;
+                        self.failures += 1;
+                        self.prepare.failures += 1;
+                        return;
+                    }
+                    self.run_id_to_slot.insert(run_id.clone(), slot);
                     self.key_cache
                         .insert(slot, (run_id.clone(), snapshot_id.clone()));
                     self.prepared_runs.push((run_id, snapshot_id));
@@ -692,12 +709,14 @@ impl ActorRunner {
             feedback_requests: self.feedback.requests,
             propose_requests: self.propose.requests,
             inspect_requests: self.inspect.requests,
-            distinct_runs: self.prepared_runs.len(),
+            distinct_runs: self.run_id_to_slot.len(),
+            seen_run_ids: self.run_id_to_slot.into_keys().collect(),
             failures: self.failures,
             shape_violations: self.shape_violations,
             response_size_violations: self.response_size_violations,
             attribution_mismatches: self.attribution_mismatches,
             replay_mismatches: self.replay_mismatches,
+            duplicate_run_ids: self.duplicate_run_ids,
             retries: self.retries,
             max_response_bytes: self.max_response_bytes,
             prepare: self.prepare,
@@ -883,9 +902,10 @@ fn run_mixed_workload(args: &MixedArgs, resolved_actors: Vec<Option<String>>) ->
     let mut response_size_violations = 0usize;
     let mut attribution_mismatches = 0usize;
     let mut replay_mismatches = 0usize;
+    let mut duplicate_run_ids = 0usize;
     let mut retries = 0usize;
     let mut max_response_bytes = 0usize;
-    let mut distinct_runs_created = 0usize;
+    let mut global_distinct_runs: BTreeSet<String> = BTreeSet::new();
 
     for outcome in &mut outcomes {
         failures += outcome.failures;
@@ -893,14 +913,21 @@ fn run_mixed_workload(args: &MixedArgs, resolved_actors: Vec<Option<String>>) ->
         response_size_violations += outcome.response_size_violations;
         attribution_mismatches += outcome.attribution_mismatches;
         replay_mismatches += outcome.replay_mismatches;
+        duplicate_run_ids += outcome.duplicate_run_ids;
         retries += outcome.retries;
         max_response_bytes = max_response_bytes.max(outcome.max_response_bytes);
-        distinct_runs_created += outcome.distinct_runs;
+        for run_id in &outcome.seen_run_ids {
+            if !global_distinct_runs.insert(run_id.clone()) {
+                duplicate_run_ids += 1;
+                replay_mismatches += 1;
+            }
+        }
         prepare.extend_from(std::mem::take(&mut outcome.prepare));
         feedback.extend_from(std::mem::take(&mut outcome.feedback));
         propose.extend_from(std::mem::take(&mut outcome.propose));
         inspect.extend_from(std::mem::take(&mut outcome.inspect));
     }
+    let distinct_runs_created = global_distinct_runs.len();
 
     let mut all_latencies = Vec::with_capacity(
         prepare.latencies_ms.len()
@@ -938,6 +965,7 @@ fn run_mixed_workload(args: &MixedArgs, resolved_actors: Vec<Option<String>>) ->
         response_size_violations,
         attribution_mismatches,
         replay_mismatches,
+        duplicate_run_ids,
         retries,
         max_response_bytes,
         elapsed_ms,
@@ -957,8 +985,10 @@ fn run_mixed_workload(args: &MixedArgs, resolved_actors: Vec<Option<String>>) ->
 
 fn evaluate_mixed(stats: &MixedStats, prepare_p95_limit_ms: f64) -> MixedEvaluation {
     let insufficient_samples = stats.requests < MIN_MIXED_REQUESTS;
-    let prepare_p95_within_limit =
-        stats.prepare_p95_ms.is_finite() && stats.prepare_p95_ms <= prepare_p95_limit_ms;
+    let prepare_p95_within_limit = stats.prepare.failures == 0
+        && stats.prepare.successes > 0
+        && stats.prepare_p95_ms.is_finite()
+        && stats.prepare_p95_ms <= prepare_p95_limit_ms;
 
     let mut functional_reasons = Vec::new();
     if stats.failures > 0 {
@@ -975,6 +1005,9 @@ fn evaluate_mixed(stats: &MixedStats, prepare_p95_limit_ms: f64) -> MixedEvaluat
     }
     if stats.replay_mismatches > 0 {
         functional_reasons.push("replay_mismatches".to_owned());
+    }
+    if stats.duplicate_run_ids > 0 {
+        functional_reasons.push("duplicate_run_ids".to_owned());
     }
     let expected_sum = stats.prepare.requests
         + stats.feedback.requests
@@ -1145,6 +1178,7 @@ pub(crate) fn run_mixed_cmd(args: &[String]) -> Result<ExitCode, String> {
                 "failures": a.failures,
                 "attribution_mismatches": a.attribution_mismatches,
                 "replay_mismatches": a.replay_mismatches,
+                "duplicate_run_ids": a.duplicate_run_ids,
             })
         })
         .collect();
@@ -1170,6 +1204,7 @@ pub(crate) fn run_mixed_cmd(args: &[String]) -> Result<ExitCode, String> {
         "response_size_violations": stats.response_size_violations,
         "attribution_mismatches": stats.attribution_mismatches,
         "replay_mismatches": stats.replay_mismatches,
+        "duplicate_run_ids": stats.duplicate_run_ids,
         "retries": stats.retries,
         "max_response_bytes": stats.max_response_bytes,
         "elapsed_ms": finite_json_ms(stats.elapsed_ms),

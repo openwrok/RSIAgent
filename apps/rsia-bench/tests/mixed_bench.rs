@@ -361,6 +361,9 @@ struct MockMixedConfig {
     fail_status_on_path: Option<String>,
     cutoff_mid_body_on_path: Option<String>,
     corrupt_replay_run_id: bool,
+    collapse_all_keys_same_run_id: bool,
+    collapse_run_id_across_actors: bool,
+    fail_nth_prepare: Option<usize>,
     prepare_delay: Option<Duration>,
     drop_idle_before_reply_on_seq: Option<usize>,
 }
@@ -385,6 +388,7 @@ fn spawn_mock_mixed_server(
     let recorded = Arc::new(Mutex::new(MockRecorded::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let req_seq = Arc::new(AtomicUsize::new(0));
+    let prepare_seq = Arc::new(AtomicUsize::new(0));
     let idle_drop_fired = Arc::new(AtomicBool::new(false));
     let key_runs: KeyRunsMap = Arc::new(Mutex::new(BTreeMap::new()));
     let run_owners: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
@@ -400,12 +404,13 @@ fn spawn_mock_mixed_server(
                     let rec_c = Arc::clone(&rec_bg);
                     let cfg_c = config.clone();
                     let rseq = Arc::clone(&req_seq);
+                    let pseq = Arc::clone(&prepare_seq);
                     let dfired = Arc::clone(&idle_drop_fired);
                     let kr = Arc::clone(&key_runs);
                     let ro = Arc::clone(&run_owners);
                     let nid = Arc::clone(&next_id);
                     thread::spawn(move || {
-                        handle_mock_conn(stream, rec_c, cfg_c, rseq, dfired, kr, ro, nid);
+                        handle_mock_conn(stream, rec_c, cfg_c, rseq, pseq, dfired, kr, ro, nid);
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -425,6 +430,7 @@ fn handle_mock_conn(
     recorded: Arc<Mutex<MockRecorded>>,
     config: MockMixedConfig,
     req_seq: Arc<AtomicUsize>,
+    prepare_seq: Arc<AtomicUsize>,
     idle_drop_fired: Arc<AtomicBool>,
     key_runs: KeyRunsMap,
     run_owners: Arc<Mutex<BTreeMap<String, String>>>,
@@ -580,11 +586,31 @@ fn handle_mock_conn(
                 if let Some(delay) = config.prepare_delay {
                     thread::sleep(delay);
                 }
+                let p_num = prepare_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                if config.fail_nth_prepare == Some(p_num) {
+                    let err_body = r#"{"code":"internal_error"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    if stream.write_all(resp.as_bytes()).is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let rk = req_json["request_key"].as_str().unwrap_or("").to_owned();
                 recorded.lock().unwrap().prepare_keys.insert(rk.clone());
+                let (map_actor, map_rk) = if config.collapse_all_keys_same_run_id {
+                    (String::new(), String::new())
+                } else if config.collapse_run_id_across_actors {
+                    let slot_suffix = rk.rsplit('-').next().unwrap_or("").to_owned();
+                    (String::new(), slot_suffix)
+                } else {
+                    (actor_name.clone(), rk)
+                };
                 let mut map = key_runs.lock().unwrap();
                 let (run_id, snap_id) = if let Some((existing_run, existing_snap)) =
-                    map.get(&(actor_name.clone(), rk.clone()))
+                    map.get(&(map_actor.clone(), map_rk.clone()))
                 {
                     if config.corrupt_replay_run_id {
                         (format!("{existing_run}-mutated"), existing_snap.clone())
@@ -595,7 +621,7 @@ fn handle_mock_conn(
                     let id_num = next_id.fetch_add(1, Ordering::Relaxed);
                     let run_id = format!("run-{id_num}");
                     let snap_id = format!("snap-{id_num}");
-                    map.insert((actor_name.clone(), rk), (run_id.clone(), snap_id.clone()));
+                    map.insert((map_actor, map_rk), (run_id.clone(), snap_id.clone()));
                     run_owners
                         .lock()
                         .unwrap()
@@ -1225,4 +1251,186 @@ fn mixed_bench_mock_accept_and_reject_matrix() {
     assert_eq!(rep_slow_enforced["thresholds_met"], false);
     assert!(has_reason(&rep_slow_enforced, "prepare_p95_exceeded"));
     stop_slow.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn mixed_bench_rejects_duplicate_run_ids_across_keys_and_actors_and_failed_prepare_p95() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut token_map = BTreeMap::new();
+    let mut toks = Vec::new();
+    for (actor, tok) in LIVE_ACTORS {
+        let p = dir.path().join(format!("{actor}.tok"));
+        write_mode_0600(&p, format!("{tok}\n").as_bytes());
+        token_map.insert(tok.to_owned(), actor.to_owned());
+        toks.push(p);
+    }
+
+    // 1. Different keys returning the exact same run_id (all keys collapsed to 1 run) ->
+    //    must fail with exit 1, functional_ok=false, distinct_runs_created=1 (not 6),
+    //    duplicate_run_ids >= 1.
+    let (url_dup_key, _, stop_dup_key) = spawn_mock_mixed_server(MockMixedConfig {
+        token_to_actor: token_map.clone(),
+        collapse_all_keys_same_run_id: true,
+        ..Default::default()
+    });
+    let out_dup_key = Command::new(BIN)
+        .args([
+            "mixed",
+            "--endpoint",
+            &url_dup_key,
+            "--agent-token-file",
+            toks[0].to_str().unwrap(),
+            "--agent-token-file",
+            toks[1].to_str().unwrap(),
+            "--agent-token-file",
+            toks[2].to_str().unwrap(),
+            "--requests",
+            "48",
+            "--prepare-keys",
+            "6",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_dup_key.status.code(),
+        Some(1),
+        "duplicate run_id across distinct keys must exit non-zero: {}",
+        String::from_utf8_lossy(&out_dup_key.stdout)
+    );
+    let rep_dup_key = parse_stdout_json(&out_dup_key);
+    assert_eq!(rep_dup_key["functional_ok"], false, "{rep_dup_key}");
+    assert_eq!(rep_dup_key["thresholds_met"], false, "{rep_dup_key}");
+    assert_eq!(rep_dup_key["distinct_runs_created"], 1, "{rep_dup_key}");
+    assert!(
+        rep_dup_key["duplicate_run_ids"].as_u64().unwrap_or(0) >= 1,
+        "expected duplicate_run_ids >= 1: {rep_dup_key}"
+    );
+    assert!(
+        has_reason(&rep_dup_key, "duplicate_run_ids"),
+        "expected duplicate_run_ids failure reason: {rep_dup_key}"
+    );
+    // 1b. Single-actor case (2 distinct keys for 1 actor both returning the same run_id) ->
+    //     proves intra-actor deduplication catches duplicates without cross-actor overlap.
+    let out_dup_single = Command::new(BIN)
+        .args([
+            "mixed",
+            "--endpoint",
+            &url_dup_key,
+            "--agent-token-file",
+            toks[0].to_str().unwrap(),
+            "--requests",
+            "16",
+            "--prepare-keys",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_dup_single.status.code(),
+        Some(1),
+        "single-actor duplicate run_id across distinct keys must exit non-zero: {}",
+        String::from_utf8_lossy(&out_dup_single.stdout)
+    );
+    let rep_dup_single = parse_stdout_json(&out_dup_single);
+    assert_eq!(rep_dup_single["functional_ok"], false, "{rep_dup_single}");
+    assert_eq!(
+        rep_dup_single["distinct_runs_created"], 1,
+        "{rep_dup_single}"
+    );
+    assert!(
+        rep_dup_single["duplicate_run_ids"].as_u64().unwrap_or(0) >= 1,
+        "{rep_dup_single}"
+    );
+    assert!(
+        has_reason(&rep_dup_single, "duplicate_run_ids"),
+        "{rep_dup_single}"
+    );
+    stop_dup_key.store(true, Ordering::Relaxed);
+
+    // 2. Different actors receiving identical run_ids across distinct keys ->
+    //    must fail with exit 1, functional_ok=false, distinct_runs_created=2 (not 4),
+    //    duplicate_run_ids >= 2.
+    let (url_dup_actor, _, stop_dup_actor) = spawn_mock_mixed_server(MockMixedConfig {
+        token_to_actor: token_map.clone(),
+        collapse_run_id_across_actors: true,
+        ..Default::default()
+    });
+    let out_dup_actor = Command::new(BIN)
+        .args([
+            "mixed",
+            "--endpoint",
+            &url_dup_actor,
+            "--agent-token-file",
+            toks[0].to_str().unwrap(),
+            "--agent-token-file",
+            toks[1].to_str().unwrap(),
+            "--requests",
+            "32",
+            "--prepare-keys",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_dup_actor.status.code(),
+        Some(1),
+        "duplicate run_id across distinct actors must exit non-zero: {}",
+        String::from_utf8_lossy(&out_dup_actor.stdout)
+    );
+    let rep_dup_actor = parse_stdout_json(&out_dup_actor);
+    assert_eq!(rep_dup_actor["functional_ok"], false, "{rep_dup_actor}");
+    assert_eq!(rep_dup_actor["distinct_runs_created"], 2, "{rep_dup_actor}");
+    assert!(
+        rep_dup_actor["duplicate_run_ids"].as_u64().unwrap_or(0) >= 2,
+        "expected cross-actor duplicate_run_ids >= 2: {rep_dup_actor}"
+    );
+    assert!(
+        has_reason(&rep_dup_actor, "duplicate_run_ids"),
+        "expected duplicate_run_ids failure reason: {rep_dup_actor}"
+    );
+    stop_dup_actor.store(true, Ordering::Relaxed);
+
+    // 3. Single prepare failure (< 5% of prepares, 1/40) must NOT report
+    //    `prepare_p95_within_limit == true` even when all 39 successes are fast.
+    let (url_fail_one, _, stop_fail_one) = spawn_mock_mixed_server(MockMixedConfig {
+        token_to_actor: token_map,
+        fail_nth_prepare: Some(40),
+        ..Default::default()
+    });
+    let out_fail_one = Command::new(BIN)
+        .args([
+            "mixed",
+            "--endpoint",
+            &url_fail_one,
+            "--agent-token-file",
+            toks[0].to_str().unwrap(),
+            "--requests",
+            "80",
+            "--prepare-keys",
+            "4",
+            "--prepare-p95-limit-ms",
+            "500.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_fail_one.status.code(),
+        Some(1),
+        "failed prepare must exit non-zero: {}",
+        String::from_utf8_lossy(&out_fail_one.stdout)
+    );
+    let rep_fail_one = parse_stdout_json(&out_fail_one);
+    assert_eq!(rep_fail_one["functional_ok"], false, "{rep_fail_one}");
+    assert_eq!(rep_fail_one["by_tool"]["prepare"]["requests"], 40);
+    assert_eq!(rep_fail_one["by_tool"]["prepare"]["successes"], 39);
+    assert_eq!(rep_fail_one["by_tool"]["prepare"]["failures"], 1);
+    assert_eq!(
+        rep_fail_one["thresholds"]["prepare_p95_within_limit"], false,
+        "any prepare failure must disqualify prepare_p95_within_limit: {rep_fail_one}"
+    );
+    assert!(
+        has_reason(&rep_fail_one, "prepare_p95_exceeded"),
+        "expected prepare_p95_exceeded when prepare fails: {rep_fail_one}"
+    );
+    stop_fail_one.store(true, Ordering::Relaxed);
 }
