@@ -68,6 +68,12 @@ jobs:
           grep -q '^Ran 1 test in ' "$RUNNER_TEMP/sandbox-grader.txt"
           test "$(tail -n 1 "$RUNNER_TEMP/sandbox-grader.txt")" = OK
           test "$(grep -c -E '^test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans \(eval\.tests\.test_grader_bwrap_linux\.LiveGraderBwrapIsolationTests\.test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans\) \.\.\. ok$' "$RUNNER_TEMP/sandbox-grader.txt")" = 1
+      - name: LC-02a live bwrap end-to-end smoke verified inside the sandbox
+        run: |
+          /usr/bin/python3 -B -m unittest -v eval.tests.test_lc02a_bwrap_e2e_linux 2>&1 | tee "$RUNNER_TEMP/sandbox-lc02a.txt"
+          grep -q '^Ran 1 test in ' "$RUNNER_TEMP/sandbox-lc02a.txt"
+          test "$(tail -n 1 "$RUNNER_TEMP/sandbox-lc02a.txt")" = OK
+          test "$(grep -c -E '^test_live_bwrap_session_and_grader_end_to_end_loopback_smoke \(eval\.tests\.test_lc02a_bwrap_e2e_linux\.LiveLc02aBwrapEndToEndTests\.test_live_bwrap_session_and_grader_end_to_end_loopback_smoke\) \.\.\. ok$' "$RUNNER_TEMP/sandbox-lc02a.txt")" = 1
   zsh-round-trip:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

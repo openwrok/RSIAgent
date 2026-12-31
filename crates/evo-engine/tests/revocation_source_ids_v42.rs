@@ -35,6 +35,7 @@
 use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
 use evo_core::optimization::{OptimizationTrace, TraceOutcome};
 use evo_core::{Context, Error, Role, fingerprint, hash};
+use evo_engine::dispatch::{ManagementDispatcher, ManagementJobState};
 use evo_engine::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
 use evo_engine::import::{
     IMPORT_REGISTRATION_SCHEMA, ImportRegistrationRequest, ImportRetentionScope, ImportSourceSpec,
@@ -789,4 +790,81 @@ async fn q03_source_creation_checks_both_qualified_kinds_before_write() {
         "qualified import collision",
     );
     assert_eq!(snapshot(&store).await, before);
+}
+
+// ---------------------------------------------------------------------------
+// import.register job: the check inside its one write transaction
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_import_register_job_writes_nothing_under_a_taken_id() {
+    for (taker, refused) in [
+        (None, None),
+        (Some("run"), Some("conflict")),
+        (Some("tombstone"), Some("forbidden")),
+    ] {
+        let (_dir, store) = open().await;
+        let digest = store
+            .put_blob_bounded(&admin(), HISTORY, HISTORY.len())
+            .await
+            .unwrap();
+        // The request the job builds from the stored blob.
+        let blob = store
+            .verified_blob_input(&admin(), &digest, HISTORY.len())
+            .await
+            .unwrap();
+        let mut request = registration(Path::new(&blob.root), "job-taken-id", &["source-one"]);
+        request.purpose = Purpose::Inspection;
+        request.sources[0].path = blob.path;
+        let source_id = derived_source_id(&request, "source-one");
+        match taker {
+            Some("run") => store_run(&store, &source_id).await.unwrap(),
+            Some(kind) => raw_put(&store, kind, &source_id, &json!({})).await,
+            None => {}
+        }
+
+        let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin()]).unwrap();
+        let payload = json!({
+            "schema_version": "rsia.management.import_register.v1",
+            "request_key": "job-taken-id",
+            "sources": [{"source_id": "source-one", "blob_digest": digest, "reader": "claude_fixture"}],
+        });
+        let job = dispatcher
+            .submit(&admin(), "import.register", payload)
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let status = dispatcher
+                    .status_view(&admin(), job.identity().id)
+                    .await
+                    .unwrap();
+                if matches!(
+                    status.state,
+                    ManagementJobState::Succeeded
+                        | ManagementJobState::Failed
+                        | ManagementJobState::Cancelled
+                        | ManagementJobState::Blocked
+                ) {
+                    return status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            status.error_code.as_deref(),
+            refused,
+            "{taker:?}: {status:?}"
+        );
+        match refused {
+            None => assert!(raw(&store, "artifact", &source_id).await.is_some()),
+            Some(_) => {
+                let selection = format!("e16sel-{}", &fingerprint(&request).unwrap()[..24]);
+                assert!(raw(&store, "artifact", &source_id).await.is_none());
+                assert!(raw(&store, "artifact", &selection).await.is_none());
+            }
+        }
+    }
 }

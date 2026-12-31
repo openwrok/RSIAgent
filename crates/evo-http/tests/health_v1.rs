@@ -871,6 +871,9 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
                 match op.name {
                     "budget.root.amend"
                     | "service.routing.bind"
+                    | "development.edit_template.register"
+                    | "development.improver_patch.register"
+                    | "optimization.source_selection.grant"
                     | "memory.bank.create"
                     | "memory.bank.configure"
                     | "memory.bank.archive" => "invalid_input",

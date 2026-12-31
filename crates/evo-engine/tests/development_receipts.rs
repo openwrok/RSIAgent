@@ -3866,3 +3866,151 @@ async fn begin_stage_refusal_releases_the_reserved_micro_and_writes_one_event() 
     assert!(refusals[0].details.contains("development_execution"));
     fixture.store.close().await;
 }
+
+/// Stopping the root budget via `budget.root.amend` refuses both new
+/// development reservations (reserve gate) and dispatch of an already-reserved
+/// development execution (dispatch gate) with zero dispatches and zero receipts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_root_via_budget_amend_refuses_development_execution_with_zero_new_calls() {
+    use evo_engine::dispatch::{ManagementDispatcher, ManagementOutcome};
+    use serde_json::json;
+
+    // Part A: reserve gate after budget.root.amend stop -> 0 calls, 0 receipts.
+    {
+        let fixture = Fixture::new().await;
+        let dispatcher =
+            ManagementDispatcher::new(fixture.store.clone(), vec![fixture.admin.clone()]).unwrap();
+        let outcome = dispatcher
+            .execute(
+                &fixture.admin,
+                "budget.root.amend",
+                json!({
+                    "request_key": "stop-dev-reserve",
+                    "billing_scope": SCOPE,
+                    "stop": true,
+                    "reason": "halt-dev-reserve",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ManagementOutcome::Command(v) if v["stopped"] == true));
+
+        let err = fixture
+            .runner()
+            .run(fixture.request())
+            .await
+            .expect_err("development execution must fail after root stop");
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+
+        let mut session = fixture.store.session().await.unwrap();
+        let snapshot = session
+            .root_budget_monetary_snapshot(&fixture.admin, SCOPE)
+            .await
+            .unwrap();
+        let artifacts = session
+            .object_rows_page(&fixture.admin, "artifact", None)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        assert!(snapshot.root.stopped);
+        assert!(snapshot.calls.is_empty(), "{:?}", snapshot.calls);
+        assert_eq!(
+            (snapshot.root.spent_micros, snapshot.root.reserved_micros),
+            (0, 0)
+        );
+        assert!(
+            !artifacts
+                .iter()
+                .any(|row| row.body.contains(DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA)),
+            "stopped root must write zero development execution receipts"
+        );
+        fixture.store.close().await;
+    }
+
+    // Part B: dispatch gate when stop lands between reserve and begin_bound_execution ->
+    // Err(Error::Budget), dispatch_id stays None, 0 receipts.
+    {
+        let fixture = Fixture::new().await;
+        let request = fixture.request();
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let clock_paused = paused.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (resume, waiting) = std::sync::mpsc::channel();
+        let waiting = std::sync::Mutex::new(waiting);
+        let runner = RegisteredDevelopmentRunner::with_clock(
+            fixture.store.clone(),
+            fixture.executor.clone(),
+            fixture.grader.clone(),
+            CONTROL_ID,
+            600,
+            Arc::new(move || {
+                if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    clock_paused.notify_one();
+                    if tokio::task::block_in_place(|| {
+                        waiting
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(30))
+                    })
+                    .is_err()
+                    {
+                        return -1;
+                    }
+                }
+                100
+            }),
+        )
+        .unwrap();
+        let running = tokio::spawn(async move { runner.run(request).await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), paused.notified())
+            .await
+            .unwrap();
+
+        let dispatcher =
+            ManagementDispatcher::new(fixture.store.clone(), vec![fixture.admin.clone()]).unwrap();
+        let outcome = dispatcher
+            .execute(
+                &fixture.admin,
+                "budget.root.amend",
+                json!({
+                    "request_key": "stop-dev-dispatch",
+                    "billing_scope": SCOPE,
+                    "stop": true,
+                    "reason": "halt-dev-dispatch",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ManagementOutcome::Command(v) if v["stopped"] == true));
+        resume.send(()).unwrap();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), running)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+
+        let mut session = fixture.store.session().await.unwrap();
+        let snapshot = session
+            .root_budget_monetary_snapshot(&fixture.admin, SCOPE)
+            .await
+            .unwrap();
+        let artifacts = session
+            .object_rows_page(&fixture.admin, "artifact", None)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        assert!(snapshot.root.stopped);
+        assert_eq!(snapshot.calls.len(), 1, "{:?}", snapshot.calls);
+        assert_eq!(snapshot.calls[0].dispatch_id, None);
+        assert_ne!(snapshot.calls[0].state, BudgetCallState::Dispatched);
+        assert_eq!(snapshot.root.spent_micros, 0);
+        assert!(
+            !artifacts
+                .iter()
+                .any(|row| row.body.contains(DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA)),
+            "stopped root must write zero development execution receipts"
+        );
+        fixture.store.close().await;
+    }
+}
