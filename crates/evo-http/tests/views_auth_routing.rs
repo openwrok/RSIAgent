@@ -593,7 +593,7 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         })
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(unwired_views.len(), 4);
+    assert_eq!(unwired_views.len(), 3);
     for op in unwired_views {
         let uri = format!("/v1/manage/{op}");
         for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
@@ -609,13 +609,14 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         }
     }
 
-    // 4. Wired candidate, findings, and releases views succeed (or 404 on
-    // missing diff id) for Observer, Admin, and Evaluator over HTTP.
+    // 4. Wired candidate, findings, reports, and releases views succeed (or 404
+    // on missing diff id) for Observer, Admin, and Evaluator over HTTP.
     for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
         for op in [
             "view.findings.list",
             "view.candidates.list",
             "view.candidates.pending",
+            "view.reports.list",
         ] {
             let (status, answer) = send_raw(
                 &app,
