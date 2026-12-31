@@ -46,7 +46,8 @@ fn command(scratch: &Scratch) -> Command {
     command
         .current_dir(&scratch.0)
         .stdin(Stdio::null())
-        .env_remove("DBUS_SESSION_BUS_ADDRESS");
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR");
     for key in TOKEN_KEYS {
         command.env_remove(key);
     }

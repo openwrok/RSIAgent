@@ -143,6 +143,7 @@ def cli_manage(
 ) -> subprocess.CompletedProcess[str]:
     env = credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN)
     env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    env.pop("XDG_RUNTIME_DIR", None)
     args = [str(binary), "manage", operation, "--url", base]
     if "--namespace" not in extra:
         args.extend(["--namespace", SMOKE_KEYCHAIN_NAMESPACE])
@@ -1292,6 +1293,7 @@ def main(argv: list[str]) -> int:
     unusual_operation = 'unknown"\noperation'
     unusual_env = credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN)
     unusual_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    unusual_env.pop("XDG_RUNTIME_DIR", None)
     unusual = run_process(
         [str(binary), "manage", unusual_operation, "--namespace", SMOKE_KEYCHAIN_NAMESPACE],
         capture_output=True,

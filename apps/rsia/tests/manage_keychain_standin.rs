@@ -512,4 +512,119 @@ mod unix_standin_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn linux_lookup_and_search_share_single_timeout_budget() {
+        let dir = unique_temp_dir("shared-deadline");
+        let trace_file = dir.join("calls.log");
+        // `lookup` takes ~700ms (< 1200ms budget) and exits 1 with empty output so
+        // `read_linux_keychain_entry` must invoke `search`. `search` takes ~800ms
+        // (< 1200ms individually, but 700ms + 800ms = 1500ms > 1200ms shared budget).
+        // With a shared deadline across lookup and search, `search` MUST run and time
+        // out (AccessDenied); if `search` got a fresh timeout budget, it would finish
+        // with exit 0 and return NotFound.
+        let shared_script = write_executable_script(
+            &dir,
+            "shared-budget.sh",
+            &format!(
+                "#!/bin/sh\necho \"$1\" >> '{}'\nif [ -x /bin/sleep ]; then SLEEP=/bin/sleep; else SLEEP=/usr/bin/sleep; fi\nif [ \"$1\" = \"lookup\" ]; then\n  \"$SLEEP\" 0.7\n  exit 1\nfi\nexec \"$SLEEP\" 0.8\n",
+                trace_file.display()
+            ),
+        );
+        let started = Instant::now();
+        let outcome = read_linux_keychain_entry(
+            &shared_script,
+            "rsia-admin:ns_a",
+            true,
+            Duration::from_millis(1200),
+            None,
+        );
+        let elapsed = started.elapsed();
+        let trace = std::fs::read_to_string(&trace_file).expect("trace file must exist");
+        let calls: Vec<&str> = trace.lines().collect();
+        assert_eq!(
+            calls,
+            vec!["lookup", "search"],
+            "both lookup and search must execute so timeout tests the shared deadline"
+        );
+        assert_eq!(
+            outcome,
+            KeychainOutcome::AccessDenied,
+            "search must share the lookup deadline and time out instead of returning NotFound"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "shared-deadline timeout took too long: {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn keychain_standin_caps_oversize_stdout_without_deadlock() {
+        struct OversizeBackend {
+            program: PathBuf,
+        }
+        impl KeychainBackend for OversizeBackend {
+            fn read_entry(&self, entry: &str) -> KeychainOutcome {
+                read_macos_keychain_entry(&self.program, entry, Duration::from_secs(5), None)
+            }
+        }
+
+        let dir = unique_temp_dir("oversize-stdout");
+        // Emit 1.5 MiB (> MAX_KEYCHAIN_OUTPUT_BYTES = 1 MiB) to stdout without hanging the pipe.
+        let huge_script = write_executable_script(
+            &dir,
+            "huge-output.sh",
+            "#!/bin/sh\n/usr/bin/head -c 1572864 /dev/zero | /usr/bin/tr '\\0' 'A' 2>/dev/null || /bin/dd if=/dev/zero bs=65536 count=24 2>/dev/null | /usr/bin/tr '\\0' 'A'\nexit 0\n",
+        );
+
+        let raw_outcome = read_macos_keychain_entry(
+            &huge_script,
+            "rsia-admin:ns_a",
+            Duration::from_secs(5),
+            None,
+        );
+        match &raw_outcome {
+            KeychainOutcome::Found(text) => {
+                assert_eq!(text.len(), 1024 * 1024, "stdout must be capped at 1 MiB");
+            }
+            other => panic!("expected capped Found output, got {other:?}"),
+        }
+
+        // End-to-end provider rejects the >4096-byte keychain output without env fallback or leak.
+        let provider = KeychainWithEnvProvider::new(
+            OversizeBackend {
+                program: huge_script,
+            },
+            StubEnv::some(ENV_TOKEN),
+        );
+        let transport = CountingTransport::new();
+        let args = ManageArgs {
+            operation: "findings.ack".to_owned(),
+            url: "http://127.0.0.1:7788".to_owned(),
+            request_file: Some(PathBuf::from("-")),
+            expect_digest: Some(ACK_DIGEST.to_owned()),
+            namespace: "ns_a".to_owned(),
+            job_id: None,
+        };
+        let mut stdin = io::Cursor::new(ACK_BODY);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_with_deps(
+            args,
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert_eq!(provider.env.reads(), 0);
+        assert_eq!(transport.count(), 0);
+        assert!(!String::from_utf8_lossy(&stderr).contains("AAAAAAAAAAAA"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

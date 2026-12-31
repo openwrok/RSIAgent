@@ -77,6 +77,7 @@ impl Scratch {
             .current_dir(&self.root)
             .env("RSIA_MANAGEMENT_TOKEN", TOKEN)
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("XDG_RUNTIME_DIR")
             .env_remove("RSIA_HTTP_TOKEN")
             .env_remove("RSIA_HOST_TOKEN")
             .env_remove("RSIA_ADMIN_TOKEN")
@@ -102,7 +103,13 @@ fn run_with_stdin(mut command: Command, stdin_bytes: &[u8]) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+    if let Err(err) = child.stdin.take().unwrap().write_all(stdin_bytes) {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "unexpected stdin write error: {err}"
+        );
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -400,6 +407,12 @@ fn manage_rejects_invalid_json_and_duplicate_keys_before_credentials_and_network
             String::from_utf8_lossy(&output.stderr)
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if *label == "utf8_bom" {
+            assert!(
+                stderr.contains("UTF-8 BOM is not allowed"),
+                "{label}: expected explicit UTF-8 BOM error: {stderr}"
+            );
+        }
         assert!(
             !stderr.contains("invalid authentication environment"),
             "{label}: read env before parsing JSON: {stderr}"
@@ -542,6 +555,30 @@ fn manage_rejects_invalid_arguments_with_exit_2_before_io_credentials_or_network
             "findings.ack",
             "--url",
             "file:///etc/passwd",
+            "--request-file",
+            "-",
+        ],
+        vec![
+            "manage",
+            "findings.ack",
+            "--url",
+            "http://user:pass@127.0.0.1:7788",
+            "--request-file",
+            "-",
+        ],
+        vec![
+            "manage",
+            "findings.ack",
+            "--url",
+            "http://user@127.0.0.1:7788",
+            "--request-file",
+            "-",
+        ],
+        vec![
+            "manage",
+            "findings.ack",
+            "--url",
+            "http://:pass@127.0.0.1:7788",
             "--request-file",
             "-",
         ],
@@ -773,4 +810,198 @@ async fn manage_refuses_http_redirects_without_following() {
     assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
 
     server.abort();
+}
+
+#[tokio::test]
+async fn manage_ignores_http_proxy_environment_variables() {
+    let scratch = Scratch::new("no-proxy");
+    let requests = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let router = axum::Router::new()
+        .fallback(capture)
+        .with_state(requests.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    // Trap loopback proxy: must receive zero connections; replies 502 immediately
+    // if a regression routes traffic through HTTP_PROXY so failures never hang.
+    let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", trap_listener.local_addr().unwrap());
+    let proxy_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let proxy_hits_task = proxy_hits.clone();
+    let proxy_task = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut stream, _)) = trap_listener.accept().await {
+            proxy_hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+
+    let body = br#"{"finding_key":"00000000000000000000000000000000","note":"seen","request_key":"ack-1"}"#;
+    let digest = "508372fbc288444309ad560b775beb0e255207d477633163d73c72cc6d26bfed";
+    let mut command = scratch.command();
+    command
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .args([
+            "manage",
+            "findings.ack",
+            "--url",
+            &url,
+            "--namespace",
+            scratch.namespace(),
+            "--request-file",
+            "-",
+            "--expect-digest",
+            digest,
+        ]);
+
+    let output = tokio::task::spawn_blocking(move || run_with_stdin(command, body))
+        .await
+        .unwrap();
+    proxy_task.abort();
+    assert_token_hidden(&output);
+    assert!(
+        output.status.success(),
+        "must bypass HTTP_PROXY: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "client routed management request through HTTP_PROXY"
+    );
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manage_exits_nonzero_when_stdout_write_fails() {
+    let scratch = Scratch::new("stdout-fail");
+    let requests = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let router = axum::Router::new()
+        .fallback(capture)
+        .with_state(requests.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let body = br#"{"finding_key":"00000000000000000000000000000000","note":"seen","request_key":"ack-1"}"#;
+    let digest = "508372fbc288444309ad560b775beb0e255207d477633163d73c72cc6d26bfed";
+    std::fs::write(scratch.path().join("ack.json"), body).unwrap();
+
+    // Case 1: real /dev/full when present (Linux)
+    if Path::new("/dev/full").exists() {
+        let dev_full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut cmd = scratch.command();
+        cmd.stdout(Stdio::from(dev_full))
+            .stderr(Stdio::piped())
+            .args([
+                "manage",
+                "findings.ack",
+                "--url",
+                &url,
+                "--namespace",
+                scratch.namespace(),
+                "--request-file",
+                "ack.json",
+                "--expect-digest",
+                digest,
+            ]);
+        let output = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "stderr={stderr}");
+        assert!(
+            stderr.contains("received HTTP 200 response"),
+            "stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("failed to write response to stdout"),
+            "stderr={stderr}"
+        );
+        assert!(!stderr.contains(TOKEN));
+    }
+
+    // Case 2: closed stdout pipe on all Unix platforms
+    let mut cmd = scratch.command();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "manage",
+            "findings.ack",
+            "--url",
+            &url,
+            "--namespace",
+            scratch.namespace(),
+            "--request-file",
+            "ack.json",
+            "--expect-digest",
+            digest,
+        ]);
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = cmd.spawn().unwrap();
+        // Drop the stdout pipe read end immediately so child stdout write/flush fails with EPIPE.
+        drop(child.stdout.take());
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr={stderr}");
+    assert!(
+        stderr.contains("received HTTP 200 response")
+            && stderr.contains("failed to write response to stdout"),
+        "stderr={stderr}"
+    );
+    assert!(!stderr.contains(TOKEN));
+    server.abort();
+}
+
+#[test]
+fn manage_production_path_refuses_non_loopback_http_without_env_token() {
+    let scratch = Scratch::new("non-loopback-http");
+    let body = br#"{"finding_key":"00000000000000000000000000000000","note":"seen","request_key":"ack-1"}"#;
+    let digest = "508372fbc288444309ad560b775beb0e255207d477633163d73c72cc6d26bfed";
+    std::fs::write(scratch.path().join("ack.json"), body).unwrap();
+
+    let mut command = scratch.command();
+    command.env_remove("RSIA_MANAGEMENT_TOKEN").args([
+        "manage",
+        "findings.ack",
+        "--url",
+        "http://192.0.2.10:7788",
+        "--namespace",
+        scratch.namespace(),
+        "--request-file",
+        "ack.json",
+        "--expect-digest",
+        digest,
+    ]);
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr.contains("https://") && stderr.contains("loopback"),
+        "stderr={stderr}"
+    );
 }

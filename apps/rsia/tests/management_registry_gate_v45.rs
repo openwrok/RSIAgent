@@ -61,6 +61,7 @@ impl Scratch {
             .current_dir(&self.root)
             .env("RSIA_MANAGEMENT_TOKEN", TOKEN)
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("XDG_RUNTIME_DIR")
             .env_remove("RSIA_HTTP_TOKEN")
             .env_remove("RSIA_HOST_TOKEN")
             .env_remove("RSIA_ADMIN_TOKEN")

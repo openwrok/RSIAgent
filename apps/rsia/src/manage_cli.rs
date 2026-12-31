@@ -33,6 +33,8 @@ pub(crate) const EXIT_CREDENTIAL_ACCESS_DENIED: i32 = 6;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 128;
+/// RFC 8785 / ECMAScript safe integer bound (`2^53 - 1`), matching the Hub renderer.
+const MAX_SAFE_JCS_INTEGER: i64 = (1_i64 << 53) - 1;
 const KEYCHAIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_KEYCHAIN_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -129,6 +131,7 @@ pub(crate) enum CredentialError {
     InvalidEnvironment(&'static str),
     AccessDenied,
     InvalidKeychainValue,
+    PlaintextNonLoopbackDisallowed,
 }
 
 impl fmt::Display for CredentialError {
@@ -140,6 +143,9 @@ impl fmt::Display for CredentialError {
             }
             Self::AccessDenied => f.write_str("credential_access_denied"),
             Self::InvalidKeychainValue => f.write_str("invalid OS keychain credential"),
+            Self::PlaintextNonLoopbackDisallowed => f.write_str(
+                "refusing to read OS keychain credential for non-loopback http:// URL; use https:// or a loopback address",
+            ),
         }
     }
 }
@@ -177,7 +183,30 @@ impl<K, E> KeychainWithEnvProvider<K, E> {
 }
 
 impl<K: KeychainBackend, E: EnvTokenBackend> CredentialProvider for KeychainWithEnvProvider<K, E> {
-    fn load(&self, namespace: &str) -> Result<LoadedCredential, CredentialError> {
+    fn load(
+        &self,
+        namespace: &str,
+        allow_keychain: bool,
+    ) -> Result<LoadedCredential, CredentialError> {
+        const KEY: &str = "RSIA_MANAGEMENT_TOKEN";
+        if !allow_keychain {
+            // Non-loopback plaintext http:// URL: never read or prompt the OS keychain.
+            // Preserve legacy RSIA_MANAGEMENT_TOKEN environment usage; refuse with exit 2
+            // when no environment token is provided.
+            let Some(raw) = self
+                .env
+                .read_management_token()
+                .map_err(CredentialError::InvalidEnvironment)?
+            else {
+                return Err(CredentialError::PlaintextNonLoopbackDisallowed);
+            };
+            let token =
+                SecretToken::new(raw).map_err(|_| CredentialError::InvalidEnvironment(KEY))?;
+            return Ok(LoadedCredential {
+                token,
+                source: CredentialSource::Environment,
+            });
+        }
         let entry = keychain_entry_name(namespace);
         match self.keychain.read_entry(&entry) {
             KeychainOutcome::Found(raw) => {
@@ -191,7 +220,6 @@ impl<K: KeychainBackend, E: EnvTokenBackend> CredentialProvider for KeychainWith
             KeychainOutcome::AccessDenied => Err(CredentialError::AccessDenied),
             KeychainOutcome::InvalidValue => Err(CredentialError::InvalidKeychainValue),
             KeychainOutcome::NotFound | KeychainOutcome::BackendUnavailable => {
-                const KEY: &str = "RSIA_MANAGEMENT_TOKEN";
                 let Some(raw) = self
                     .env
                     .read_management_token()
@@ -223,6 +251,19 @@ impl EnvTokenBackend for ProcessEnvBackend {
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn has_linux_dbus_session(
+    dbus_addr: Option<&std::ffi::OsStr>,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+) -> bool {
+    if dbus_addr.is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    xdg_runtime_dir
+        .filter(|value| !value.is_empty())
+        .is_some_and(|dir| Path::new(dir).join("bus").exists())
+}
+
 pub(crate) struct OsKeychainBackend;
 
 impl KeychainBackend for OsKeychainBackend {
@@ -238,8 +279,9 @@ impl KeychainBackend for OsKeychainBackend {
         }
         #[cfg(target_os = "linux")]
         {
-            let has_bus =
-                std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
+            let dbus_addr = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+            let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+            let has_bus = has_linux_dbus_session(dbus_addr.as_deref(), xdg_runtime.as_deref());
             read_linux_keychain_entry(
                 Path::new(LINUX_SECRET_TOOL_BIN),
                 entry,
@@ -637,7 +679,11 @@ pub(crate) fn classify_linux_secret_tool_search_output(
 }
 
 pub(crate) trait CredentialProvider {
-    fn load(&self, namespace: &str) -> Result<LoadedCredential, CredentialError>;
+    fn load(
+        &self,
+        namespace: &str,
+        allow_keychain: bool,
+    ) -> Result<LoadedCredential, CredentialError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -703,11 +749,16 @@ impl ManageTransport for ReqwestTransport {
     }
 }
 
+pub(crate) fn production_credential_provider()
+-> KeychainWithEnvProvider<OsKeychainBackend, ProcessEnvBackend> {
+    KeychainWithEnvProvider::new(OsKeychainBackend, ProcessEnvBackend)
+}
+
 pub(crate) async fn run_manage(args: ManageArgs) -> i32 {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let provider = KeychainWithEnvProvider::new(OsKeychainBackend, ProcessEnvBackend);
+    let provider = production_credential_provider();
     let transport = ReqwestTransport;
     let code = run_with_deps(
         args,
@@ -732,8 +783,8 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
     stderr: &mut dyn Write,
 ) -> i32 {
     // Step 1: validate CLI arguments before reading files, stdin, credentials, or network.
-    let base_url = match validate_args(&args) {
-        Ok(base) => base,
+    let (base_url, allow_keychain) = match validate_args(&args) {
+        Ok(validated) => validated,
         Err(message) => {
             let _ = writeln!(stderr, "invalid_arguments: {message}");
             return EXIT_INVALID_ARGS;
@@ -746,7 +797,7 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
                 .job_id
                 .as_deref()
                 .expect("validated above that job.status requires --job-id");
-            let cred = match load_credentials(provider, &args.namespace, stderr) {
+            let cred = match load_credentials(provider, &args.namespace, allow_keychain, stderr) {
                 Ok(cred) => cred,
                 Err(code) => return code,
             };
@@ -762,7 +813,7 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
                 .job_id
                 .as_deref()
                 .expect("validated above that job.cancel requires --job-id");
-            let cred = match load_credentials(provider, &args.namespace, stderr) {
+            let cred = match load_credentials(provider, &args.namespace, allow_keychain, stderr) {
                 Ok(cred) => cred,
                 Err(code) => return code,
             };
@@ -800,10 +851,17 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
                     return EXIT_ERROR;
                 }
                 // Preserve missing-credential precedence when `--expect-digest` is absent.
-                if let Err(code) = load_credentials(provider, &args.namespace, stderr) {
-                    return code;
-                }
+                let cred = match load_credentials(provider, &args.namespace, allow_keychain, stderr)
+                {
+                    Ok(cred) => cred,
+                    Err(code) => return code,
+                };
+                let source = cred.source;
+                drop(cred);
                 emit_static_refusal(&args.operation, reason, stderr);
+                if source == CredentialSource::Environment {
+                    let _ = writeln!(stderr, "credential_source=env");
+                }
                 return EXIT_ERROR;
             }
 
@@ -820,7 +878,7 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
                 };
 
             // Step 4: load credentials only after Step 2 & 3 succeed.
-            let cred = match load_credentials(provider, &args.namespace, stderr) {
+            let cred = match load_credentials(provider, &args.namespace, allow_keychain, stderr) {
                 Ok(cred) => cred,
                 Err(code) => return code,
             };
@@ -836,7 +894,28 @@ pub(crate) async fn run_with_deps<P: CredentialProvider, T: ManageTransport>(
     }
 }
 
-fn validate_args(args: &ManageArgs) -> Result<String, &'static str> {
+fn allows_keychain_for_url(url: &reqwest::Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_args(args: &ManageArgs) -> Result<(String, bool), &'static str> {
     if args.operation.is_empty() {
         return Err("invalid management operation");
     }
@@ -875,7 +954,8 @@ fn validate_args(args: &ManageArgs) -> Result<String, &'static str> {
             return Err("--expect-digest requires --request-file for a dispatch operation");
         }
     }
-    Ok(args.url.trim_end_matches('/').to_owned())
+    let allow_keychain = allows_keychain_for_url(&parsed_url);
+    Ok((args.url.trim_end_matches('/').to_owned(), allow_keychain))
 }
 
 fn is_lower_hex_64(value: &str) -> bool {
@@ -947,18 +1027,25 @@ fn read_request_bytes(path: &Path, stdin: &mut dyn Read) -> Result<Vec<u8>, Stri
 fn load_credentials<P: CredentialProvider>(
     provider: &P,
     namespace: &str,
+    allow_keychain: bool,
     stderr: &mut dyn Write,
 ) -> Result<LoadedCredential, i32> {
-    provider.load(namespace).map_err(|error| match error {
-        CredentialError::AccessDenied => {
-            let _ = writeln!(stderr, "credential_access_denied");
-            EXIT_CREDENTIAL_ACCESS_DENIED
-        }
-        other => {
-            let _ = writeln!(stderr, "Error: {other}");
-            EXIT_ERROR
-        }
-    })
+    provider
+        .load(namespace, allow_keychain)
+        .map_err(|error| match error {
+            CredentialError::AccessDenied => {
+                let _ = writeln!(stderr, "credential_access_denied");
+                EXIT_CREDENTIAL_ACCESS_DENIED
+            }
+            CredentialError::PlaintextNonLoopbackDisallowed => {
+                let _ = writeln!(stderr, "Error: {error}");
+                EXIT_INVALID_ARGS
+            }
+            other => {
+                let _ = writeln!(stderr, "Error: {other}");
+                EXIT_ERROR
+            }
+        })
 }
 
 fn emit_static_refusal(operation: &str, reason: &str, stderr: &mut dyn Write) {
@@ -990,7 +1077,16 @@ async fn dispatch_http<T: ManageTransport>(
     drop(token);
     match response {
         Ok(response) => {
-            let _ = writeln!(stdout, "{}", response.body);
+            if let Err(error) = writeln!(stdout, "{}", response.body).and_then(|()| stdout.flush())
+            {
+                let _ = writeln!(
+                    stderr,
+                    "Error: management request received HTTP {} response, but failed to write response to stdout: {}",
+                    response.status,
+                    error.kind()
+                );
+                return EXIT_ERROR;
+            }
             if (200..300).contains(&response.status) {
                 EXIT_OK
             } else {
@@ -1159,14 +1255,15 @@ impl<'a> StrictJsonParser<'a> {
             }
             return Number::from_f64(parsed).ok_or("non-finite JSON number");
         }
-        let number = serde_json::from_str::<Number>(slice).map_err(|_| "invalid JSON number")?;
-        if number.as_i64().is_none()
-            && number.as_u64().is_none()
-            && number.as_f64().is_none_or(|f| !f.is_finite())
-        {
-            return Err("non-finite JSON number");
+        // Reject integer literals outside RFC 8785's IEEE-754 safe integer range
+        // (`-(2^53 - 1)..=2^53 - 1`), matching the Hub command renderer.
+        let int_val = slice
+            .parse::<i64>()
+            .map_err(|_| "integer exceeds RFC 8785 safe integer range")?;
+        if int_val.unsigned_abs() > (MAX_SAFE_JCS_INTEGER as u64) {
+            return Err("integer exceeds RFC 8785 safe integer range");
         }
-        Ok(number)
+        Ok(Number::from(int_val))
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Value, &'static str> {
@@ -1403,7 +1500,11 @@ mod tests {
     }
 
     impl CredentialProvider for CountingProvider {
-        fn load(&self, namespace: &str) -> Result<LoadedCredential, CredentialError> {
+        fn load(
+            &self,
+            namespace: &str,
+            _allow_keychain: bool,
+        ) -> Result<LoadedCredential, CredentialError> {
             self.calls.lock().unwrap().push(namespace.to_owned());
             match &self.response {
                 Ok(token) => Ok(LoadedCredential {
@@ -1964,7 +2065,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_with_deps(
-            args,
+            args.clone(),
             &provider,
             &transport,
             &mut stdin,
@@ -1976,7 +2077,34 @@ mod tests {
         let err_text = String::from_utf8_lossy(&stderr);
         let first_line: Value = serde_json::from_str(err_text.lines().next().unwrap()).unwrap();
         assert_eq!(first_line["reason"], "unknown_management_operation");
+        assert!(
+            err_text.contains("credential_source=env"),
+            "env fallback refusal must also emit credential_source=env: {err_text}"
+        );
+        assert!(!err_text.contains(ENV_TOKEN));
         assert_eq!(transport.count(), 0);
+
+        // When token came from OS keychain, unknown-op refusal does NOT emit credential_source=env.
+        let kc_provider = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+            StubEnv::some(ENV_TOKEN),
+        );
+        let mut stderr_kc = Vec::new();
+        let code_kc = run_with_deps(
+            args,
+            &kc_provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr_kc,
+        )
+        .await;
+        assert_eq!(code_kc, EXIT_ERROR);
+        let err_kc = String::from_utf8_lossy(&stderr_kc);
+        let first_kc: Value = serde_json::from_str(err_kc.lines().next().unwrap()).unwrap();
+        assert_eq!(first_kc["reason"], "unknown_management_operation");
+        assert!(!err_kc.contains("credential_source=env"));
+        assert!(!err_kc.contains(KEYCHAIN_TOKEN));
     }
 
     #[test]
@@ -2126,7 +2254,11 @@ mod tests {
         }
 
         impl CredentialProvider for MutatingProvider {
-            fn load(&self, _namespace: &str) -> Result<LoadedCredential, CredentialError> {
+            fn load(
+                &self,
+                _namespace: &str,
+                _allow_keychain: bool,
+            ) -> Result<LoadedCredential, CredentialError> {
                 if self.delete_instead {
                     std::fs::remove_file(&self.path).unwrap();
                 } else {
@@ -2241,5 +2373,418 @@ mod tests {
                 assert_ne!(key, "PATH", "allowlist must never forward PATH");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stdout_write_and_flush_failures_exit_nonzero_with_http_status_and_no_token() {
+        struct FailingWriter {
+            fail_on_write: bool,
+            fail_on_flush: bool,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_on_write {
+                    Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "simulated /dev/full write error",
+                    ))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail_on_flush {
+                    Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "simulated /dev/full flush error",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        for (fail_on_write, fail_on_flush, status) in [
+            (true, false, 200u16),
+            (false, true, 200u16),
+            (true, false, 500u16),
+        ] {
+            let provider = KeychainWithEnvProvider::new(
+                StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+                StubEnv::none(),
+            );
+            let transport = CountingTransport {
+                requests: Mutex::new(Vec::new()),
+                status,
+                body: r#"{"status":"accepted"}"#.to_owned(),
+            };
+            let mut stdin = io::Cursor::new(ACK_BODY);
+            let mut stdout = FailingWriter {
+                fail_on_write,
+                fail_on_flush,
+            };
+            let mut stderr = Vec::new();
+
+            let code = run_with_deps(
+                base_args(Some(ACK_DIGEST)),
+                &provider,
+                &transport,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+
+            let err_text = String::from_utf8_lossy(&stderr);
+            assert_eq!(
+                code, EXIT_ERROR,
+                "write={fail_on_write} flush={fail_on_flush} status={status} stderr={err_text}"
+            );
+            assert!(
+                err_text.contains(&format!("received HTTP {status} response"))
+                    && err_text.contains("failed to write response to stdout"),
+                "missing stdout-write failure notice: {err_text}"
+            );
+            assert!(!err_text.contains(KEYCHAIN_TOKEN));
+            assert_eq!(transport.count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn keychain_refuses_non_loopback_http_before_reading_keychain_while_env_remains() {
+        // 1. Non-loopback http:// without RSIA_MANAGEMENT_TOKEN: exit 2 BEFORE reading keychain.
+        for bad_url in [
+            "http://example.com:7788",
+            "http://192.0.2.10:7788",
+            "http://0.0.0.0:7788",
+            "http://localhost.example.com:7788",
+            "http://[2001:db8::1]:7788",
+        ] {
+            let provider = KeychainWithEnvProvider::new(
+                StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+                StubEnv::none(),
+            );
+            let transport = CountingTransport::ok(r#"{"acked":true}"#);
+            let mut args = base_args(Some(ACK_DIGEST));
+            args.url = bad_url.to_owned();
+            let mut stdin = io::Cursor::new(ACK_BODY);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            let code = run_with_deps(
+                args,
+                &provider,
+                &transport,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+
+            let err_text = String::from_utf8_lossy(&stderr);
+            assert_eq!(code, EXIT_INVALID_ARGS, "url={bad_url} stderr={err_text}");
+            assert!(
+                provider.keychain.reads().is_empty(),
+                "must refuse before reading keychain for {bad_url}"
+            );
+            assert!(
+                err_text.contains("https://") && err_text.contains("loopback"),
+                "url={bad_url} stderr={err_text}"
+            );
+            assert!(!err_text.contains(KEYCHAIN_TOKEN));
+            assert_eq!(transport.count(), 0);
+        }
+
+        // 2. Non-loopback http:// WITH RSIA_MANAGEMENT_TOKEN: legacy env usage still works
+        //    and STILL never reads the OS keychain.
+        let env_provider = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+            StubEnv::some(ENV_TOKEN),
+        );
+        let env_transport = CountingTransport::ok(r#"{"acked":true}"#);
+        let mut env_args = base_args(Some(ACK_DIGEST));
+        env_args.url = "http://192.0.2.10:7788".to_owned();
+        let mut stdin = io::Cursor::new(ACK_BODY);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_with_deps(
+            env_args,
+            &env_provider,
+            &env_transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "stderr={}", String::from_utf8_lossy(&stderr));
+        assert!(
+            env_provider.keychain.reads().is_empty(),
+            "keychain must never be read for non-loopback http://"
+        );
+        assert_eq!(env_provider.env.reads(), 1);
+        assert!(String::from_utf8_lossy(&stderr).contains("credential_source=env"));
+        assert_eq!(env_transport.requests.lock().unwrap()[0].token, ENV_TOKEN);
+
+        // 3. https:// and loopback http:// (127.0.0.1, localhost, [::1]) read OS keychain normally.
+        for ok_url in [
+            "https://example.com:7788",
+            "http://127.0.0.1:7788",
+            "http://127.0.0.2:7788",
+            "http://localhost:7788",
+            "http://[::1]:7788",
+        ] {
+            let provider = KeychainWithEnvProvider::new(
+                StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+                StubEnv::none(),
+            );
+            let transport = CountingTransport::ok(r#"{"acked":true}"#);
+            let mut args = base_args(Some(ACK_DIGEST));
+            args.url = ok_url.to_owned();
+            let mut stdin = io::Cursor::new(ACK_BODY);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run_with_deps(
+                args,
+                &provider,
+                &transport,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+            assert_eq!(
+                code,
+                EXIT_OK,
+                "url={ok_url} stderr={}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert_eq!(provider.keychain.reads(), vec!["rsia-admin:default"]);
+            assert_eq!(transport.requests.lock().unwrap()[0].token, KEYCHAIN_TOKEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn stdin_exceeding_max_request_bytes_is_rejected_before_credentials() {
+        const EXPECTED_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+        let exact = vec![b' '; EXPECTED_MAX_REQUEST_BYTES];
+        let mut cursor_ok = io::Cursor::new(exact);
+        assert_eq!(
+            read_request_bytes(Path::new("-"), &mut cursor_ok)
+                .unwrap()
+                .len(),
+            EXPECTED_MAX_REQUEST_BYTES
+        );
+
+        let oversized = vec![b'a'; EXPECTED_MAX_REQUEST_BYTES + 1];
+        let provider = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+            StubEnv::some(ENV_TOKEN),
+        );
+        let transport = CountingTransport::ok("{}");
+        let mut stdin = io::Cursor::new(oversized);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_with_deps(
+            base_args(Some(ACK_DIGEST)),
+            &provider,
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, EXIT_ERROR);
+        assert!(String::from_utf8_lossy(&stderr).contains("exceeds maximum size"));
+        assert!(provider.keychain.reads().is_empty());
+        assert_eq!(provider.env.reads(), 0);
+        assert_eq!(transport.count(), 0);
+    }
+
+    #[test]
+    fn json_array_and_object_depth_limit_accepts_max_and_rejects_excess() {
+        const EXPECTED_MAX_JSON_DEPTH: usize = 128;
+        let max_arr = format!(
+            "{}{}",
+            "[".repeat(EXPECTED_MAX_JSON_DEPTH),
+            "]".repeat(EXPECTED_MAX_JSON_DEPTH)
+        );
+        assert!(parse_strict_json(max_arr.as_bytes()).is_ok());
+
+        let deep_arr = format!(
+            "{}{}",
+            "[".repeat(EXPECTED_MAX_JSON_DEPTH + 1),
+            "]".repeat(EXPECTED_MAX_JSON_DEPTH + 1)
+        );
+        assert_eq!(
+            parse_strict_json(deep_arr.as_bytes()),
+            Err("JSON nesting depth exceeded")
+        );
+
+        let mut max_obj = String::new();
+        for _ in 0..EXPECTED_MAX_JSON_DEPTH - 1 {
+            max_obj.push_str("{\"a\":");
+        }
+        max_obj.push_str("{}");
+        max_obj.push_str(&"}".repeat(EXPECTED_MAX_JSON_DEPTH - 1));
+        assert!(parse_strict_json(max_obj.as_bytes()).is_ok());
+
+        let deep_obj = format!("{{\"outer\":{max_obj}}}");
+        assert_eq!(
+            parse_strict_json(deep_obj.as_bytes()),
+            Err("JSON nesting depth exceeded")
+        );
+    }
+
+    #[test]
+    fn parse_strict_json_rejects_utf8_bom_and_control_characters_explicitly() {
+        assert_eq!(
+            parse_strict_json(b"\xEF\xBB\xBF{\"a\":1}"),
+            Err("UTF-8 BOM is not allowed")
+        );
+        assert_eq!(
+            parse_strict_json(b"{\"a\":\"bad\x01\"}"),
+            Err("unescaped control character in JSON string")
+        );
+        assert_eq!(
+            parse_strict_json(b"{\"a\":\"line1\nline2\"}"),
+            Err("unescaped control character in JSON string")
+        );
+        for bad_tok in [
+            "valid-length-tok\x001234",
+            "valid-length-tok\n1234",
+            "valid-length-tok\r1234",
+            "valid-length-tok\x1f1234",
+            "valid-length-tok\x7f1234",
+        ] {
+            assert!(
+                SecretToken::new(bad_tok.to_owned()).is_err(),
+                "must reject control char in SecretToken"
+            );
+        }
+    }
+
+    #[test]
+    fn jcs_rejects_integers_outside_rfc8785_safe_range() {
+        for safe in ["9007199254740991", "-9007199254740991", "0", "42"] {
+            let v = parse_strict_json(safe.as_bytes()).unwrap();
+            assert_eq!(jcs_canonical(&v).unwrap(), safe);
+        }
+        for unsafe_int in [
+            "9007199254740992",
+            "-9007199254740992",
+            "9007199254740993",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "18446744073709551615",
+            "999999999999999999999999999999",
+        ] {
+            assert_eq!(
+                parse_strict_json(unsafe_int.as_bytes()),
+                Err("integer exceeds RFC 8785 safe integer range"),
+                "unsafe_int={unsafe_int}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_args_rejects_url_credentials() {
+        for url in [
+            "http://user:pass@127.0.0.1:7788",
+            "http://user@127.0.0.1:7788",
+            "http://:pass@127.0.0.1:7788",
+            "https://user:pass@example.com:7788",
+        ] {
+            let mut args = base_args(None);
+            args.url = url.to_owned();
+            assert_eq!(validate_args(&args), Err("invalid --url"), "url={url}");
+        }
+    }
+
+    #[test]
+    fn bounded_pipe_reader_caps_output_at_limit_and_drains_without_deadlock() {
+        const EXPECTED_MAX_KEYCHAIN_OUTPUT_BYTES: usize = 1024 * 1024;
+        let oversized = vec![b'x'; EXPECTED_MAX_KEYCHAIN_OUTPUT_BYTES + 128 * 1024];
+        let rx = spawn_bounded_pipe_reader(io::Cursor::new(oversized));
+        let received = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader thread must finish cleanly");
+        assert_eq!(received.0.len(), EXPECTED_MAX_KEYCHAIN_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn has_linux_dbus_session_checks_env_and_xdg_runtime_bus() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsia-xdg-bus-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dir_os = dir.as_os_str();
+
+        // Neither DBUS_SESSION_BUS_ADDRESS nor $XDG_RUNTIME_DIR/bus -> false.
+        assert!(!has_linux_dbus_session(None, None));
+        assert!(!has_linux_dbus_session(
+            Some(std::ffi::OsStr::new("")),
+            Some(dir_os)
+        ));
+
+        // Non-empty DBUS_SESSION_BUS_ADDRESS -> true.
+        assert!(has_linux_dbus_session(
+            Some(std::ffi::OsStr::new("unix:path=/tmp/fake")),
+            None
+        ));
+
+        // DBUS_SESSION_BUS_ADDRESS unset, but $XDG_RUNTIME_DIR/bus exists -> true.
+        std::fs::write(dir.join("bus"), b"").unwrap();
+        assert!(has_linux_dbus_session(None, Some(dir_os)));
+        assert!(has_linux_dbus_session(
+            Some(std::ffi::OsStr::new("")),
+            Some(dir_os)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn production_path_wires_os_keychain_backend() {
+        // Concrete return type enforces production_credential_provider wires OsKeychainBackend.
+        let provider: KeychainWithEnvProvider<OsKeychainBackend, ProcessEnvBackend> =
+            production_credential_provider();
+        let probe_entry = format!(
+            "rsia-admin:rsia-nonexistent-wiring-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let outcome = provider.keychain.read_entry(&probe_entry);
+        assert!(
+            matches!(
+                outcome,
+                KeychainOutcome::NotFound
+                    | KeychainOutcome::BackendUnavailable
+                    | KeychainOutcome::AccessDenied
+            ),
+            "unexpected probe outcome for nonexistent entry: {outcome:?}"
+        );
+        // Ensure run_manage itself invokes production_credential_provider rather than a stub.
+        let src = include_str!("manage_cli.rs");
+        let run_manage_start = src
+            .find("pub(crate) async fn run_manage(")
+            .expect("run_manage defined");
+        let run_manage_end = src[run_manage_start..]
+            .find("pub(crate) async fn run_with_deps")
+            .expect("run_with_deps follows run_manage");
+        let run_manage_body = &src[run_manage_start..run_manage_start + run_manage_end];
+        assert!(
+            run_manage_body.contains("production_credential_provider()"),
+            "run_manage must wire production_credential_provider()"
+        );
     }
 }
