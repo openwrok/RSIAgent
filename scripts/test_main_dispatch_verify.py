@@ -4086,6 +4086,231 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 shadow_file.unlink()
                 (wt / rel).write_text(full_dispatches, encoding="utf-8")
 
+    def test_packed_size_cap_compression_bomb_and_hash_crosscheck_negatives(self) -> None:
+        """Verifies packed size cap, 65 MiB compression bomb, sha1 format, header/eof/dup-tree/ls-tree guards."""
+        import hashlib
+        import zlib
+
+        env = _git_env()
+        rel = "reports/gate0/reg-cap/dispatches.jsonl"
+        auth_rel = "eval/gate0/budget-auth-reg-cap-seq1.json"
+        dispatches = "\n".join(self._three_prior_lines()) + "\n"
+        auth_doc = {
+            "schema": "rsia.budget_authorization.v1",
+            "budget_line": "B-01",
+            "attempt": 1,
+            "registration_id": "reg-cap",
+            "authorization_seq": 1,
+            "limit_usd_micros": 100_000,
+            "parts": [
+                {"part": "smoke", "limit_usd_micros": 10_000},
+                {"part": "pilot", "limit_usd_micros": 30_000},
+                {"part": "canary", "limit_usd_micros": 10_000},
+                {"part": "main", "limit_usd_micros": 50_000},
+            ],
+        }
+        auth_bytes = (json.dumps(auth_doc, sort_keys=True) + "\n").encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+
+            # 1) Non-sha1 repository (sha256 object format) MUST be refused fail-closed.
+            sha256_repo = tmp / "repo_sha256"
+            subprocess.run(
+                ["git", "init", "--object-format=sha256", "-q", str(sha256_repo)],
+                env=env,
+                check=True,
+            )
+            with self.assertRaisesRegex(self.mod.MainDispatchUnreadableError, "sha1"):
+                self.mod._verify_git_repo_integrity(sha256_repo)
+
+            # Build a normal sha1 repo and verify loose-object negative cases before packing.
+            repo = tmp / "repo_main"
+            head_sha = _init_repo_with_files(
+                repo,
+                {
+                    rel: dispatches,
+                    auth_rel: auth_bytes.decode("utf-8"),
+                },
+            )
+            objects_dir = (repo / ".git" / "objects").resolve()
+            blob_oid = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{head_sha}:{rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            auth_oid = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{head_sha}:{auth_rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            # 2) Loose object type mismatch (valid SHA-1 blob queried as tree) -> MismatchError.
+            with self.assertRaisesRegex(self.mod.MainDispatchMismatchError, "type mismatch"):
+                self.mod._read_loose_git_object(objects_dir, blob_oid, "tree")
+
+            # 3) Loose object size header mismatch & leading-zero size (with matching SHA-1!) -> MismatchError.
+            for bad_raw in (b"blob 999\x00hello", b"blob 05\x00hello"):
+                bad_oid = hashlib.sha1(bad_raw).hexdigest()
+                bad_path = objects_dir / bad_oid[:2] / bad_oid[2:]
+                bad_path.parent.mkdir(parents=True, exist_ok=True)
+                bad_path.write_bytes(zlib.compress(bad_raw))
+                try:
+                    with self.assertRaisesRegex(
+                        self.mod.MainDispatchMismatchError, "size header mismatch"
+                    ):
+                        self.mod._read_loose_git_object(objects_dir, bad_oid, "blob")
+                finally:
+                    bad_path.unlink()
+
+            # 4) Truncated zlib stream (missing Adler-32 trailer -> dobj.eof is False, bytes/hash valid) -> MismatchError.
+            eof_raw = b"blob 5\x00hello"
+            eof_oid = hashlib.sha1(eof_raw).hexdigest()
+            eof_path = objects_dir / eof_oid[:2] / eof_oid[2:]
+            eof_path.parent.mkdir(parents=True, exist_ok=True)
+            eof_path.write_bytes(zlib.compress(eof_raw)[:-4])
+            try:
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "incomplete or trailing"
+                ):
+                    self.mod._read_loose_git_object(objects_dir, eof_oid, "blob")
+            finally:
+                eof_path.unlink()
+
+            # 5) Real 65 MiB compression bomb (~66 KB on disk) against real unpatched 64 MiB limit -> UnreadableError.
+            bomb_payload_len = 65 * 1024 * 1024
+            bomb_raw = f"blob {bomb_payload_len}\x00".encode("ascii") + (b"\x00" * bomb_payload_len)
+            bomb_oid = hashlib.sha1(bomb_raw).hexdigest()
+            bomb_compressed = zlib.compress(bomb_raw)
+            self.assertLess(len(bomb_compressed), 256 * 1024)
+            bomb_path = objects_dir / bomb_oid[:2] / bomb_oid[2:]
+            bomb_path.parent.mkdir(parents=True, exist_ok=True)
+            bomb_path.write_bytes(bomb_compressed)
+            try:
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchUnreadableError, "exceeds size limit"
+                ):
+                    self.mod._read_loose_git_object(objects_dir, bomb_oid, "blob")
+            finally:
+                bomb_path.unlink()
+
+            # 6) Loose store vs cat-file divergence -> MismatchError.
+            with mock.patch.object(
+                self.mod, "_read_loose_git_object", return_value=b"divergent-loose-bytes"
+            ):
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "diverges between loose store and cat-file"
+                ):
+                    self.mod._read_verified_git_object(repo, (objects_dir,), "blob", blob_oid)
+
+            # 7) Duplicate git tree entry name -> MismatchError.
+            dup_oid_bytes = bytes.fromhex(blob_oid)
+            dup_tree = b"100644 dup.json\x00" + dup_oid_bytes + b"100644 dup.json\x00" + dup_oid_bytes
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError, "duplicate git tree entry name"
+            ):
+                self.mod._parse_git_tree_entries(dup_tree)
+
+            # 8) ls-tree cross-check 1: ls-tree omits entry present in verified Merkle tree -> MismatchError.
+            real_git = self.mod._run_git_readonly
+
+            def _omit_blob_ls_tree(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if args and args[0] == "ls-tree" and rel in args:
+                    return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+                return real_git(repo_root, args, text=text)
+
+            with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_omit_blob_ls_tree):
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "omitted entry"
+                ):
+                    self.mod._read_blob_from_main(repo, head_sha, rel, required=True)
+
+            # 9) ls-tree cross-check 2: ls-tree reports wrong OID vs verified Merkle tree -> MismatchError.
+            def _wrong_oid_ls_tree(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if args and args[0] == "ls-tree" and rel in args:
+                    fake = f"100644 blob {auth_oid}\t{rel}\x00".encode("utf-8")
+                    return subprocess.CompletedProcess(args=args, returncode=0, stdout=fake, stderr=b"")
+                return real_git(repo_root, args, text=text)
+
+            with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_wrong_oid_ls_tree):
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "diverges from hash-verified tree"
+                ):
+                    self.mod._read_blob_from_main(repo, head_sha, rel, required=True)
+
+            # 10) ls-tree cross-check 3: ls-tree -r authorization listing omits verified auth leaf -> MismatchError.
+            def _omit_auth_ls_tree(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if len(args) >= 2 and args[0] == "ls-tree" and args[1] == "-r":
+                    return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+                return real_git(repo_root, args, text=text)
+
+            with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_omit_auth_ls_tree):
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "diverges from hash-verified Git tree"
+                ):
+                    self.mod._read_and_parse_main_authorizations(repo, head_sha)
+
+            # 11) Packed object size cap: pack repo (0 loose objects), cap MAX_GIT_OBJECT_BYTES below blob size ->
+            #     cat-file -s rejects BEFORE spawning cat-file blob!
+            subprocess.run(
+                ["git", "-C", str(repo), "gc", "-q", "--aggressive", "--prune=now"],
+                env=env,
+                check=True,
+            )
+            loose_after_gc = [
+                p
+                for d in objects_dir.iterdir()
+                if d.is_dir() and len(d.name) == 2 and all(c in "0123456789abcdef" for c in d.name)
+                for p in d.iterdir()
+            ]
+            self.assertEqual(loose_after_gc, [])
+            cat_blob_calls = [0]
+
+            def _spy_cat_blob(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if len(args) >= 2 and args[0] == "cat-file" and args[1] == "blob":
+                    cat_blob_calls[0] += 1
+                return real_git(repo_root, args, text=text)
+
+            with mock.patch.object(self.mod, "MAX_GIT_OBJECT_BYTES", 32):
+                with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_spy_cat_blob):
+                    with self.assertRaisesRegex(
+                        self.mod.MainDispatchUnreadableError, "exceeds size limit"
+                    ):
+                        self.mod._read_verified_git_object(repo, (objects_dir,), "blob", blob_oid)
+            self.assertEqual(
+                cat_blob_calls[0], 0, "cat-file -s cap must reject before reading packed blob"
+            )
+
+            # 12) Streaming cap defense-in-depth: even if `git cat-file -s` lies with a small size,
+            #     bounded Popen stdout reader aborts mid-stream (calling proc.kill) and refuses!
+            def _lying_size_git(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if len(args) >= 3 and args[0] == "cat-file" and args[1] == "-s":
+                    return subprocess.CompletedProcess(args=args, returncode=0, stdout="10\n", stderr="")
+                return real_git(repo_root, args, text=text)
+
+            orig_popen = self.mod.subprocess.Popen
+            kill_calls = [0]
+
+            class _SpyPopen(orig_popen):
+                def kill(self) -> None:
+                    kill_calls[0] += 1
+                    super().kill()
+
+            with mock.patch.object(self.mod, "MAX_GIT_OBJECT_BYTES", 32):
+                with mock.patch.object(self.mod.subprocess, "Popen", _SpyPopen):
+                    with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_lying_size_git):
+                        with self.assertRaisesRegex(
+                            self.mod.MainDispatchUnreadableError, "exceeds size limit"
+                        ):
+                            self.mod._read_verified_git_object(repo, (objects_dir,), "blob", blob_oid)
+            self.assertGreaterEqual(
+                kill_calls[0], 1, "bounded streaming reader must kill oversized git cat-file process"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

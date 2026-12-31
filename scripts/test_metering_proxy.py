@@ -3915,6 +3915,7 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
         )
         with self.assertRaises(KeyboardInterrupt):
             p1.start()
+        self.assertEqual(g1.unreg_calls, 1)
         self.assertIsNone(p1._server)
         with self.assertRaises(RuntimeError):
             p1.start()
@@ -4015,6 +4016,381 @@ class FollowUpHardeningProxyTests(unittest.TestCase):
         p3.close()
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", port3), timeout=1.0).close()
+
+        # 4) Even if start() is interrupted right after setting _start_attempted (before _server
+        #    is bound and before rollback can set _closing), a subsequent start() MUST still raise!
+        p4 = self.mp.MeteringProxyServer(
+            self.mp.MeteringProxyConfig(
+                model_endpoint=f"{up.base_url}/v1/messages",
+                network_allowlist=(f"127.0.0.1:{up.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=2_000,
+                bound_context=_arm_context(self.mp),
+                dispatch_gate=g3,
+                expected_model_version=self.reg_model,
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
+            )
+        )
+        p4._start_attempted = True
+        with self.assertRaises(RuntimeError):
+            p4.start()
+        p4.close()
+
+    def test_settrace_every_line_interrupt_in_start_and_close_cleans_up_and_preserves_spend(
+        self,
+    ) -> None:
+        """Injecting KeyboardInterrupt on every executed line of start/rollback/close/finally cleans up fully."""
+        import inspect
+        import socket
+        import sys
+
+        dl_path = Path(__file__).resolve().parent.parent / "eval" / "runner" / "dispatch_ledger.py"
+        spec = importlib.util.spec_from_file_location("rsia_dispatch_ledger", dl_path)
+        assert spec is not None and spec.loader is not None
+        dl = importlib.util.module_from_spec(spec)
+        sys.modules["rsia_dispatch_ledger"] = dl
+        spec.loader.exec_module(dl)
+
+        up_fast = _FakeUpstream(
+            lambda h, r: _send_json_response(
+                h, 200, {"model": self.reg_model, "usage": {"input_tokens": 1000, "output_tokens": 500}}
+            )
+        )
+        self.addCleanup(up_fast.close)
+
+        def _make_ledger(base_dir: Path, reg_id: str) -> Any:
+            ledger_dir = base_dir / "reports" / "gate0" / reg_id
+            cfg_l = dl.HardStopConfig(
+                ledger_root=base_dir,
+                budget_line="B-01",
+                registration_id=reg_id,
+                authorization_seq=1,
+                limit_total_usd_micros=5_000_000,
+                dispatches_path=ledger_dir / "dispatches.jsonl",
+                inflight_log_path=ledger_dir / "inflight.jsonl",
+                part_limits_usd_micros={
+                    "smoke": 500_000,
+                    "pilot": 1_500_000,
+                    "canary": 500_000,
+                    "main": 2_500_000,
+                },
+            )
+            ledger = dl.HardStopDispatchLedger.initialize_new(cfg_l)
+            self.addCleanup(ledger.close)
+            return ledger
+
+        def _make_proxy(ledger: Any, reg_id: str, run_index: int) -> Any:
+            bound = self.mp.BoundDispatchContext(
+                budget_line="B-01",
+                registration_id=reg_id,
+                preimage=self.mp.ArmRunPreimage(
+                    registration_id=reg_id,
+                    cluster_id="c-01",
+                    arm="mem_min",
+                    candidate_id=None,
+                    run_index=run_index,
+                    attempt_no=0,
+                ),
+                part="main",
+                attempt_no=0,
+                c_cap_usd_micros=1_000_000,
+            )
+            pcfg = self.mp.MeteringProxyConfig(
+                model_endpoint=f"{up_fast.base_url}/v1/messages",
+                network_allowlist=(f"127.0.0.1:{up_fast.port}",),
+                prices=self.prices,
+                profile_max_output_tokens=2_000,
+                bound_context=bound,
+                dispatch_gate=ledger,
+                expected_model_version=self.reg_model,
+                allowed_request_body_keys=_TEST_BODY_KEYS,
+                allowed_request_headers=_TEST_REQ_HEADERS,
+            )
+            return self.mp.MeteringProxyServer(pcfg)
+
+        def _do_one_paid_call(proxy: Any) -> int:
+            body = json.dumps({"model": self.reg_model, "max_tokens": 100}).encode("utf-8")
+            conn = http.client.HTTPConnection(proxy.bind_host, proxy.port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/messages",
+                    body=body,
+                    headers={"Host": f"127.0.0.1:{up_fast.port}", "Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read()
+                self.assertEqual(resp.status, 200, raw.decode("utf-8", errors="replace"))
+            finally:
+                conn.close()
+            return proxy.arm_state().cost_usd_micros
+
+        def _seed_ledger_with_spend(base_dir: Path, reg_id: str) -> tuple[Any, int]:
+            ledger = _make_ledger(base_dir, reg_id)
+            p_seed = _make_proxy(ledger, reg_id, run_index=0)
+            p_seed.start()
+            try:
+                spend = _do_one_paid_call(p_seed)
+            finally:
+                p_seed.close()
+            self.assertGreater(spend, 0)
+            return ledger, spend
+
+        def _assert_four_invariants(
+            proxy: Any,
+            ledger: Any,
+            obs_port: int,
+            obs_thread: Any,
+            expected_spend: int,
+            label: str,
+        ) -> None:
+            # 1) Port is no longer listening and server ref is cleared.
+            if obs_port:
+                with self.assertRaises(OSError, msg=f"{label}: port {obs_port} still listening"):
+                    socket.create_connection(("127.0.0.1", obs_port), timeout=1.0).close()
+            self.assertIsNone(proxy._server, f"{label}: _server not cleared")
+            self.assertEqual(proxy.port, 0, f"{label}: port not reset to 0")
+            # 2) Thread has exited and thread ref is cleared.
+            if obs_thread is not None:
+                self.assertFalse(obs_thread.is_alive(), f"{label}: server thread still alive")
+            self.assertIsNone(proxy._thread, f"{label}: _thread not cleared")
+            # 3) Registration is cleared from gate active_proxies and proxy flag.
+            self.assertNotIn(
+                proxy._proxy_id,
+                ledger._active_proxies,
+                f"{label}: proxy_id still registered in ledger",
+            )
+            self.assertFalse(proxy._registered_with_gate, f"{label}: _registered_with_gate still True")
+            # 4) Ledger is queryable and settled spend matches pre-interrupt amount.
+            ledger.stop_dispatch(reason=f"verify_{label}")
+            summary = ledger.prior_sum()
+            self.assertEqual(
+                summary["prior_settled_usd_micros"],
+                expected_spend,
+                f"{label}: settled spend changed across interrupt",
+            )
+
+        cls = self.mp.MeteringProxyServer
+        target_funcs = [cls.start, cls.close]
+        cleanup_helper = getattr(cls, "_run_cleanup_locked", None)
+        if cleanup_helper is not None:
+            target_funcs.append(cleanup_helper)
+        target_codes = {fn.__code__ for fn in target_funcs}
+        code_names = {fn.__code__: fn.__name__ for fn in target_funcs}
+
+        def _record_line_events(fn: Any) -> list[tuple[Any, int, int]]:
+            counts: dict[tuple[Any, int], int] = {}
+            events: list[tuple[Any, int, int]] = []
+
+            def _tracer(frame: Any, event: str, _arg: Any) -> Any:
+                if frame.f_code in target_codes:
+                    if event == "line":
+                        key = (frame.f_code, frame.f_lineno)
+                        occ = counts.get(key, 0) + 1
+                        counts[key] = occ
+                        events.append((frame.f_code, frame.f_lineno, occ))
+                    return _tracer
+                return None
+
+            sys.settrace(_tracer)
+            try:
+                fn()
+            finally:
+                sys.settrace(None)
+            return events
+
+        def _run_with_interrupt_at(
+            fn: Any,
+            triggers: list[tuple[Any, int, int]],
+            fired_out: list[int],
+        ) -> None:
+            counts: dict[tuple[Any, int], int] = {}
+            trig_set = set(triggers)
+
+            def _tracer(frame: Any, event: str, _arg: Any) -> Any:
+                if frame.f_code in target_codes:
+                    if event == "line":
+                        key = (frame.f_code, frame.f_lineno)
+                        occ = counts.get(key, 0) + 1
+                        counts[key] = occ
+                        if (frame.f_code, frame.f_lineno, occ) in trig_set:
+                            fired_out[0] += 1
+                            raise KeyboardInterrupt(
+                                f"settrace interrupt {code_names[frame.f_code]}:{frame.f_lineno}#{occ}"
+                            )
+                    return _tracer
+                return None
+
+            sys.settrace(_tracer)
+            try:
+                fn()
+            finally:
+                sys.settrace(None)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+
+            # Dry-run 1: auto-enumerate every executed line in start() and close() (incl. finally).
+            l_dry, _ = _seed_ledger_with_spend(tmp / "dry", "reg-dry")
+            p_dry = _make_proxy(l_dry, "reg-dry", run_index=1)
+            start_events = _record_line_events(p_dry.start)
+            _do_one_paid_call(p_dry)
+            close_events = _record_line_events(p_dry.close)
+            self.assertGreaterEqual(len(start_events), 10)
+            self.assertGreaterEqual(len(close_events), 10)
+
+            # Verify finally block line(s) in close/cleanup are genuinely represented in close_events.
+            finally_lines: set[tuple[Any, int]] = set()
+            for fn in target_funcs:
+                if fn is cls.start:
+                    continue
+                src_lines, start_ln = inspect.getsourcelines(fn)
+                in_finally = False
+                for offset, text in enumerate(src_lines):
+                    stripped = text.strip()
+                    if stripped.startswith("finally:"):
+                        in_finally = True
+                        continue
+                    if in_finally and stripped and not stripped.startswith("#"):
+                        finally_lines.add((fn.__code__, start_ln + offset))
+            traced_close_pairs = {(c, ln) for c, ln, _ in close_events}
+            self.assertTrue(
+                finally_lines and finally_lines.issubset(traced_close_pairs),
+                f"expected finally lines {finally_lines} inside traced close lines {traced_close_pairs}",
+            )
+
+            # Pass 1: inject KeyboardInterrupt at every executed line of start().
+            for idx, ev in enumerate(start_events):
+                label = f"start_{idx}_{code_names[ev[0]]}_{ev[1]}_{ev[2]}"
+                ledger, spend = _seed_ledger_with_spend(tmp / label, f"reg-{label}")
+                proxy = _make_proxy(ledger, f"reg-{label}", run_index=1)
+                fired = [0]
+                with self.assertRaises(KeyboardInterrupt, msg=f"{label}: expected KeyboardInterrupt"):
+                    _run_with_interrupt_at(proxy.start, [ev], fired)
+                self.assertEqual(fired[0], 1, f"{label}: settrace hook did not fire")
+                obs_port = proxy.port or (
+                    int(proxy._server.server_address[1]) if proxy._server is not None else 0
+                )
+                obs_thread = proxy._thread
+                proxy.close()
+                _assert_four_invariants(proxy, ledger, obs_port, obs_thread, spend, label)
+
+            # Dry-run 2: trigger start() rollback with ALL 3 resources live (bound socket,
+            # registered gate, live server thread) via a Thread subclass that raises right after
+            # super().start(), keeping sys.settrace active through except BaseException + cleanup!
+            orig_thread_cls = self.mp.threading.Thread
+
+            class _InterruptAfterStartThread(orig_thread_cls):
+                def start(self) -> None:
+                    super().start()
+                    raise KeyboardInterrupt("interrupt right after thread.start()")
+
+            l_rb_dry, _ = _seed_ledger_with_spend(tmp / "rb_dry", "reg-rb-dry")
+            p_rb_dry = _make_proxy(l_rb_dry, "reg-rb-dry", run_index=1)
+            rb_counts: dict[tuple[Any, int], int] = {}
+            all_rb_dry_events: list[tuple[Any, int, int]] = []
+
+            def _rb_record_tracer(frame: Any, event: str, _arg: Any) -> Any:
+                if frame.f_code in target_codes:
+                    if event == "line":
+                        key = (frame.f_code, frame.f_lineno)
+                        occ = rb_counts.get(key, 0) + 1
+                        rb_counts[key] = occ
+                        all_rb_dry_events.append((frame.f_code, frame.f_lineno, occ))
+                    return _rb_record_tracer
+                return None
+
+            with mock.patch.object(self.mp.threading, "Thread", _InterruptAfterStartThread):
+                sys.settrace(_rb_record_tracer)
+                try:
+                    with self.assertRaises(KeyboardInterrupt):
+                        p_rb_dry.start()
+                finally:
+                    sys.settrace(None)
+            p_rb_dry.close()
+
+            # Select every event that occurs in the rollback (lines not in normal start_events
+            # or executing inside _run_cleanup_locked / except BaseException).
+            normal_start_set = set(start_events)
+            rb_events = [ev for ev in all_rb_dry_events if ev not in normal_start_set]
+            self.assertGreaterEqual(len(rb_events), 10, "expected rollback and cleanup lines to execute")
+
+            # Pass 2: inject a second KeyboardInterrupt at every executed rollback line of start().
+            for idx, rb_ev in enumerate(rb_events):
+                label = f"start_rb_{idx}_{code_names[rb_ev[0]]}_{rb_ev[1]}_{rb_ev[2]}"
+                ledger, spend = _seed_ledger_with_spend(tmp / label, f"reg-{label}")
+                proxy = _make_proxy(ledger, f"reg-{label}", run_index=1)
+                fired = [0]
+                with mock.patch.object(self.mp.threading, "Thread", _InterruptAfterStartThread):
+                    with self.assertRaises(KeyboardInterrupt, msg=f"{label}: expected KeyboardInterrupt"):
+                        _run_with_interrupt_at(proxy.start, [rb_ev], fired)
+                self.assertEqual(fired[0], 1, f"{label}: rollback settrace hook did not fire")
+                obs_port = proxy.port or (
+                    int(proxy._server.server_address[1]) if proxy._server is not None else 0
+                )
+                obs_thread = proxy._thread
+                proxy.close()
+                _assert_four_invariants(proxy, ledger, obs_port, obs_thread, spend, label)
+
+            # Pass 3: inject KeyboardInterrupt at every executed line of close() (including finally).
+            for idx, ev in enumerate(close_events):
+                label = f"close_{idx}_{code_names[ev[0]]}_{ev[1]}_{ev[2]}"
+                ledger = _make_ledger(tmp / label, f"reg-{label}")
+                proxy = _make_proxy(ledger, f"reg-{label}", run_index=0)
+                proxy.start()
+                spend = _do_one_paid_call(proxy)
+                self.assertGreater(spend, 0)
+                obs_port = proxy.port
+                obs_thread = proxy._thread
+                self.assertIsNotNone(obs_thread)
+                self.assertTrue(obs_thread.is_alive())
+                self.assertIn(proxy._proxy_id, ledger._active_proxies)
+                fired = [0]
+                with self.assertRaises(KeyboardInterrupt, msg=f"{label}: expected KeyboardInterrupt"):
+                    _run_with_interrupt_at(proxy.close, [ev], fired)
+                self.assertEqual(fired[0], 1, f"{label}: close settrace hook did not fire")
+                # Retry close() MUST clean up everything cleanly.
+                proxy.close()
+                _assert_four_invariants(proxy, ledger, obs_port, obs_thread, spend, label)
+                self.assertEqual(proxy.arm_state().cost_usd_micros, spend)
+                with self.assertRaises(RuntimeError):
+                    proxy.start()
+
+            # Pass 4: double-fault -- body fails mid-close (socket & gate still dirty) AND
+            # KeyboardInterrupt fires inside finally before _close_depth -= 1 -> retry close()
+            # MUST heal stale _close_depth and actually finish closing socket & unregistering gate!
+            for idx, (fin_code, fin_ln) in enumerate(sorted(finally_lines, key=lambda x: x[1])):
+                label = f"double_fault_finally_{idx}_{code_names[fin_code]}_{fin_ln}"
+                ledger = _make_ledger(tmp / label, f"reg-{label}")
+                proxy = _make_proxy(ledger, f"reg-{label}", run_index=0)
+                proxy.start()
+                spend = _do_one_paid_call(proxy)
+                obs_port = proxy.port
+                obs_thread = proxy._thread
+                assert proxy._server is not None
+                orig_sc = proxy._server.server_close
+                sc_calls = [0]
+
+                def _fail_once_sc(orig: Any = orig_sc, cnt: list[int] = sc_calls) -> None:
+                    cnt[0] += 1
+                    if cnt[0] == 1:
+                        raise RuntimeError("mid-close server_close failure")
+                    orig()
+
+                proxy._server.server_close = _fail_once_sc  # type: ignore[method-assign]
+                fired = [0]
+                with self.assertRaises(KeyboardInterrupt, msg=f"{label}: expected KeyboardInterrupt in finally"):
+                    _run_with_interrupt_at(proxy.close, [(fin_code, fin_ln, 1)], fired)
+                self.assertEqual(fired[0], 1, f"{label}: finally settrace hook did not fire")
+                self.assertGreater(proxy._close_depth, 0, f"{label}: expected stale _close_depth > 0")
+                self.assertIsNotNone(proxy._server, f"{label}: server should still be unclosed")
+                self.assertIn(proxy._proxy_id, ledger._active_proxies, f"{label}: gate still registered")
+                # Retry close() MUST heal stale _close_depth and finish closing everything!
+                proxy.close()
+                self.assertEqual(proxy._close_depth, 0)
+                _assert_four_invariants(proxy, ledger, obs_port, obs_thread, spend, label)
+                self.assertEqual(proxy.arm_state().cost_usd_micros, spend)
 
 
 if __name__ == "__main__":

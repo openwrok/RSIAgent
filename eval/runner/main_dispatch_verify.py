@@ -271,18 +271,72 @@ def _read_regular_file_bytes(
 def _run_git_readonly(
     repo_root: Path, args: Sequence[str], *, text: bool = False
 ) -> subprocess.CompletedProcess[Any]:
+    cmd = [
+        "git",
+        "-C",
+        str(repo_root),
+        "-c",
+        "core.hooksPath=" + os.devnull,
+        "-c",
+        "core.fsmonitor=false",
+        *args,
+    ]
+    if not text and len(args) == 3 and args[0] == "cat-file" and args[1] in ("blob", "tree", "commit"):
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                env=_safe_git_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
+        assert proc.stdout is not None and proc.stderr is not None
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                buf = proc.stdout.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > MAX_GIT_OBJECT_BYTES:
+                    proc.kill()
+                    raise MainDispatchUnreadableError(
+                        f"git {args[1]} object {args[2]} exceeds size limit"
+                    )
+                chunks.append(buf)
+            err_bytes = proc.stderr.read(65536)
+            rc = proc.wait(timeout=30)
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=rc,
+                stdout=b"".join(chunks),
+                stderr=err_bytes,
+            )
+        except MainDispatchUnreadableError:
+            raise
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            proc.kill()
+            raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
     try:
         return subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "-c",
-                "core.hooksPath=" + os.devnull,
-                "-c",
-                "core.fsmonitor=false",
-                *args,
-            ],
+            cmd,
             env=_safe_git_env(),
             capture_output=True,
             text=text,
@@ -493,6 +547,17 @@ def _read_verified_git_object(
                 )
             loose_payload = cand
 
+    size_res = _run_git_readonly(repo_root, ("cat-file", "-s", expected_oid), text=True)
+    size_text = size_res.stdout.strip() if size_res.returncode == 0 else ""
+    if size_res.returncode != 0 or not size_text.isdigit():
+        raise MainDispatchUnreadableError(
+            f"failed to inspect git {expected_type} object size {expected_oid}"
+        )
+    if int(size_text) > MAX_GIT_OBJECT_BYTES:
+        raise MainDispatchUnreadableError(
+            f"git {expected_type} object {expected_oid} exceeds size limit"
+        )
+
     cat_res = _run_git_readonly(
         repo_root, ("cat-file", expected_type, expected_oid), text=False
     )
@@ -501,6 +566,10 @@ def _read_verified_git_object(
             f"failed to read git {expected_type} object {expected_oid}"
         )
     payload = cat_res.stdout
+    if len(payload) > MAX_GIT_OBJECT_BYTES:
+        raise MainDispatchUnreadableError(
+            f"git {expected_type} object {expected_oid} exceeds size limit"
+        )
     header = f"{expected_type} {len(payload)}\x00".encode("ascii")
     computed_oid = hashlib.sha1(header + payload).hexdigest()
     if computed_oid != expected_oid:
