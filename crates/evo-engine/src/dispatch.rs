@@ -3925,7 +3925,19 @@ async fn run_evaluation_start(
             // issue_ticket commits its business writes only in its final
             // transaction; this business refusal rolled them back. The
             // existing-ticket fallback above only reads, never dispatches.
-            return execution_outcome(job, Err(error)).map(ObservedWorkerExit::BeforeCommitFailed);
+            // Preserve the closed `formal_registration_stale` error code for
+            // stale pinned formal profiles (plan2:UV-38, plan2:UV-39).
+            let stale_registration = matches!(
+                &error,
+                Error::Conflict(reason)
+                    if reason == crate::formal_authority::FORMAL_REGISTRATION_STALE_ERROR
+            );
+            let mut outcome = execution_outcome(job, Err(error))?;
+            if stale_registration {
+                outcome.error_code =
+                    Some(crate::formal_authority::FORMAL_REGISTRATION_STALE_ERROR.into());
+            }
+            return Ok(ObservedWorkerExit::BeforeCommitFailed(outcome));
         }
     };
     job.state = ManagementJobState::Blocked;

@@ -433,6 +433,18 @@ async fn async_main(command: Command) -> Result<()> {
                     budget.closed.len(),
                     budget.open_without_artifact.len()
                 );
+                // Walk each active profile pointer's formal registration
+                // version chain once at startup with zero writes; failing
+                // pointers log one stderr line and stay undeliverable until
+                // repaired and restarted without blocking startup
+                // (plan2:RV-180, plan2:UV-38).
+                let startup_admin = Context::new(&namespace, "service-admin", Role::Admin)?;
+                let (service, pointer_chain_report) = service
+                    .validate_startup_pointer_registration_chains(&startup_admin)
+                    .await?;
+                for failure in &pointer_chain_report.failures {
+                    eprintln!("{}", failure.stderr_line());
+                }
                 if !auth.is_configured() {
                     eprintln!("authentication is not configured; sensitive routes will return 503");
                 }

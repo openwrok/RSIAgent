@@ -22,6 +22,7 @@ use evo_core::{
 use evo_storage::{Session, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -103,6 +104,7 @@ pub struct HostService {
     store: Store,
     trusted_host: Context,
     application_lock: Arc<Mutex<()>>,
+    blocked_release_profiles: Arc<BTreeSet<String>>,
 }
 
 /// Store-owned RAII slot shared by all services of this deployment instance.
@@ -128,7 +130,31 @@ impl HostService {
             store,
             trusted_host,
             application_lock: Arc::new(Mutex::new(())),
+            blocked_release_profiles: Arc::new(BTreeSet::new()),
         })
+    }
+
+    /// Walks every active profile pointer's formal registration version chain
+    /// once at startup with zero writes and records failing `profile_id`s so
+    /// their active releases are refused on delivery until repaired and
+    /// restarted (plan2:RV-180, plan2:UV-38).
+    pub async fn validate_startup_pointer_registration_chains(
+        mut self,
+        ctx: &Context,
+    ) -> Result<(Self, crate::formal_authority::StartupPointerChainReport)> {
+        ctx.require(&[Role::Admin, Role::Host])?;
+        if ctx.namespace() != self.trusted_host.namespace() {
+            return Err(Error::Forbidden);
+        }
+        let report =
+            crate::formal_authority::validate_startup_pointer_registration_chains(&self.store, ctx)
+                .await?;
+        self.blocked_release_profiles = Arc::new(report.blocked_profile_ids());
+        Ok((self, report))
+    }
+
+    pub fn is_release_profile_blocked(&self, profile_id: &str) -> bool {
+        self.blocked_release_profiles.contains(profile_id)
     }
 
     pub fn store(&self) -> &Store {
@@ -258,6 +284,11 @@ impl HostService {
             &existing.run.id,
         )
         .await?;
+        if live.release_id.is_some() && self.is_release_profile_blocked(&live.profile_id) {
+            return Err(Error::Conflict(
+                "active release registration chain failed startup validation".into(),
+            ));
+        }
         config.matches(&live)?;
         let run: Run = session
             .need(caller, SERVICE_RUN_KIND, &existing.run.id)
@@ -319,6 +350,11 @@ impl HostService {
             self.admit_new_run(&mut session).await?;
             refuse_trusted_run_id(&mut session, caller, &run_id).await?;
             session.commit().await?;
+        }
+        if config.evolution_enabled && self.is_release_profile_blocked(&config.profile_id) {
+            return Err(Error::Conflict(
+                "active release registration chain failed startup validation".into(),
+            ));
         }
 
         let snapshot = match config.original {
