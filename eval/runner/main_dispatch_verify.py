@@ -1021,6 +1021,31 @@ class GuardedDispatchGate:
                     ids.add(val)
             return frozenset(ids)
 
+    def arm_spend_summary(self, arm_run_ids: Sequence[str]) -> dict[str, int]:
+        """Sum settled spend and request counts for matching arm_run_id values under the ledger lock."""
+        target = {str(x) for x in arm_run_ids if isinstance(x, str) and x}
+        inner = self._inner_gate
+        cost_usd_micros = 0
+        row_count = 0
+        usage_incomplete = 0
+        with inner._lock:
+            for row in (*inner._rows, *inner._prior_external_rows):
+                if not isinstance(row, Mapping):
+                    continue
+                if row.get("arm_run_id") not in target:
+                    continue
+                row_count += 1
+                settled = row.get("settled_usd_micros")
+                if type(settled) is int and settled >= 0:
+                    cost_usd_micros += settled
+                if row.get("terminal_reason") in ("usage_incomplete", "no_response"):
+                    usage_incomplete += 1
+        return {
+            "cost_usd_micros": cost_usd_micros,
+            "row_count": row_count,
+            "usage_incomplete_requests": usage_incomplete,
+        }
+
     def _verify_inner_ledger_matches_disk(
         self, proxy_rows_by_resolved: dict[Path, list[dict[str, Any]]]
     ) -> None:

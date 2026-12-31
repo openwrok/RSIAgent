@@ -115,7 +115,7 @@ async fn full_compiler_use_gate_and_effect_share_the_same_caller_transaction() {
     use evo_engine::model::{CompilerInputUse, CurrentCompilerInputUse};
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("db")).await.unwrap();
-    let f = trusted_compiler_inputs::inputs(
+    let f = trusted_compiler_inputs::complete_v2_inputs(
         "n",
         "profile",
         SkillSnapshot::empty(),
@@ -126,7 +126,9 @@ async fn full_compiler_use_gate_and_effect_share_the_same_caller_transaction() {
         },
         &hash(b"env"),
     );
-    trusted_compiler_inputs::install(&store, &f).await.unwrap();
+    trusted_compiler_inputs::install_complete_v2(&store, &f)
+        .await
+        .unwrap();
     let worker = Context::new("n", "worker", Role::Worker).unwrap();
     let r = CompilerInputRequest {
         profile: f.profile.clone(),
@@ -178,12 +180,11 @@ async fn full_compiler_use_gate_and_effect_share_the_same_caller_transaction() {
     );
     usage.verify_current(&mut s, &worker).await.unwrap();
     s.commit().await.unwrap();
-    let admin = Context::new("n", "fixture-admin", Role::Admin).unwrap();
     let mut updated = f.frozen.clone();
-    updated.id = format!("{}-next", updated.id);
     updated.version += 1;
-    updated.environment_digest = hash(b"new-environment");
-    evo_engine::formal_authority::FormalRegistry::freeze_profile(&admin, &store, updated)
+    updated.baseline_skill.content = "updated baseline".into();
+    updated.id = updated.recompute_id().unwrap();
+    trusted_compiler_inputs::advance_complete_v2_selection(&store, &f, updated)
         .await
         .unwrap();
     let mut s = store.session().await.unwrap();

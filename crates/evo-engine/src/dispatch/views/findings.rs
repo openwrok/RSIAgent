@@ -65,7 +65,7 @@ fn parse_kind(text: &str) -> Result<Kind> {
     }
 }
 
-fn kind_str(kind: Kind) -> &'static str {
+pub(crate) fn kind_str(kind: Kind) -> &'static str {
     match kind {
         Kind::HostCertExpiring => "host_cert_expiring",
         Kind::BudgetLow => "budget_low",

@@ -778,6 +778,64 @@ class SettlementResult:
     usage_by_category: dict[str, int]
 
 
+def _sse_has_first_token(raw_body: bytes) -> bool:
+    """Return True if an SSE response body contains at least one model output token/content delta."""
+    if not raw_body:
+        return False
+    text = raw_body.decode("utf-8", errors="replace")
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload_str = line[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            continue
+        try:
+            evt = json.loads(payload_str)
+        except ValueError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+        etype = evt.get("type")
+        if etype == "content_block_delta":
+            delta = evt.get("delta")
+            if isinstance(delta, dict):
+                for key in ("text", "thinking", "partial_json"):
+                    val = delta.get(key)
+                    if isinstance(val, str) and val:
+                        return True
+        if etype == "content_block_start":
+            cb = evt.get("content_block")
+            if isinstance(cb, dict):
+                if isinstance(cb.get("text"), str) and cb["text"]:
+                    return True
+                if cb.get("type") == "tool_use" and cb.get("name"):
+                    return True
+        usage = evt.get("usage")
+        if isinstance(usage, dict):
+            for ukey in ("output_tokens", "completion_tokens"):
+                uval = usage.get(ukey)
+                if type(uval) is int and uval > 0:
+                    return True
+        choices = evt.get("choices")
+        if isinstance(choices, list):
+            for ch in choices:
+                if not isinstance(ch, dict):
+                    continue
+                delta = ch.get("delta")
+                if isinstance(delta, dict):
+                    for key in ("content", "reasoning_content"):
+                        val = delta.get(key)
+                        if isinstance(val, str) and val:
+                            return True
+                    if delta.get("tool_calls"):
+                        return True
+                txt = ch.get("text")
+                if isinstance(txt, str) and txt:
+                    return True
+    return False
+
+
 def settle_response(
     prices: PriceSnapshot,
     status: int,
@@ -1466,6 +1524,7 @@ class ArmMeteringState:
     sse_delta_after_stop_requests: int = 0
     request_model_mismatch_requests: int = 0
     response_model_mismatch_requests: int = 0
+    upstream_pre_first_token_error_requests: int = 0
     disallowed_request_key_requests: int = 0
     disallowed_tool_type_requests: int = 0
     disallowed_request_header_requests: int = 0
@@ -1796,6 +1855,40 @@ class MeteringProxyServer:
                 return frozenset(ids)
         return frozenset()
 
+    def arm_spend_summary(self, arm_run_ids: Sequence[str]) -> dict[str, int]:
+        """Return settled spend summed across ledger rows matching arm_run_ids."""
+        gate = self.config.dispatch_gate
+        sum_fn = getattr(gate, "arm_spend_summary", None)
+        if callable(sum_fn):
+            return dict(sum_fn(arm_run_ids))
+        target = {str(x) for x in arm_run_ids if isinstance(x, str) and x}
+        inner = getattr(gate, "_inner_gate", gate)
+        inner_lock = getattr(inner, "_lock", None)
+        cost_usd_micros = 0
+        row_count = 0
+        usage_incomplete = 0
+        if inner_lock is not None and hasattr(inner, "_rows"):
+            with inner_lock:
+                for row in (
+                    *getattr(inner, "_rows", ()),
+                    *getattr(inner, "_prior_external_rows", ()),
+                ):
+                    if not isinstance(row, Mapping):
+                        continue
+                    if row.get("arm_run_id") not in target:
+                        continue
+                    row_count += 1
+                    settled = row.get("settled_usd_micros")
+                    if type(settled) is int and settled >= 0:
+                        cost_usd_micros += settled
+                    if row.get("terminal_reason") in ("usage_incomplete", "no_response"):
+                        usage_incomplete += 1
+        return {
+            "cost_usd_micros": cost_usd_micros,
+            "row_count": row_count,
+            "usage_incomplete_requests": usage_incomplete,
+        }
+
     def _resolve_arm_id_arg(self, arm_run_id: str | None) -> str:
         if arm_run_id is None:
             return self._bound_unit_id
@@ -1852,6 +1945,7 @@ class MeteringProxyServer:
                 sse_delta_after_stop_requests=state.sse_delta_after_stop_requests,
                 request_model_mismatch_requests=state.request_model_mismatch_requests,
                 response_model_mismatch_requests=state.response_model_mismatch_requests,
+                upstream_pre_first_token_error_requests=state.upstream_pre_first_token_error_requests,
                 disallowed_request_key_requests=state.disallowed_request_key_requests,
                 disallowed_tool_type_requests=state.disallowed_tool_type_requests,
                 disallowed_request_header_requests=state.disallowed_request_header_requests,
@@ -2694,6 +2788,20 @@ class MeteringProxyServer:
                         conn = None
 
                 response_compressed = _is_non_identity_encoding(content_encoding)
+                pre_first_token_error = False
+                if 500 <= status <= 599:
+                    pre_first_token_error = True
+                elif (
+                    200 <= status < 300
+                    and not stream_complete
+                    and not response_too_large
+                    and not response_compressed
+                ):
+                    if is_sse:
+                        if not _sse_has_first_token(resp_body):
+                            pre_first_token_error = True
+                    elif not resp_body:
+                        pre_first_token_error = True
                 usage: Mapping[str, Any] | None = None
                 models_seen_in_resp: list[Any] = []
                 broken_sse = False
@@ -2761,6 +2869,7 @@ class MeteringProxyServer:
                     sse_duplicate_message_start=sse_duplicate_message_start,
                     sse_delta_after_stop=sse_delta_after_stop,
                     sse_decreasing_usage_fields=sse_decreasing_usage_fields,
+                    pre_first_token_error=pre_first_token_error,
                 )
                 arm_recorded = True
 
@@ -2782,7 +2891,9 @@ class MeteringProxyServer:
                     with self._lock:
                         arm = self._get_or_create_arm_locked(arm_run_id)
                         arm.reserve_settled_usd_micros += reserve_u
-                        if not isinstance(exc, (http.client.HTTPException, OSError)):
+                        if isinstance(exc, (http.client.HTTPException, OSError)):
+                            arm.upstream_pre_first_token_error_requests += 1
+                        else:
                             arm.escalations.append(
                                 {"reason": "post_gate_dispatch_exception", "detail": str(exc)}
                             )
@@ -2826,9 +2937,12 @@ class MeteringProxyServer:
         sse_duplicate_message_start: bool = False,
         sse_delta_after_stop: bool = False,
         sse_decreasing_usage_fields: tuple[str, ...] = (),
+        pre_first_token_error: bool = False,
     ) -> None:
         with self._lock:
             arm = self._get_or_create_arm_locked(arm_run_id)
+            if pre_first_token_error:
+                arm.upstream_pre_first_token_error_requests += 1
             # Record usage and cost settlement FIRST so model-name checks can never
             # drop or downgrade usage-based accounting (even on lone surrogate strings).
             if settlement.usage_incomplete:
