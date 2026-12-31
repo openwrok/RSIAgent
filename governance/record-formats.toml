@@ -546,12 +546,12 @@ pattern = 'rsia\.development_step_control\.v1|\bSTEP_CONTROL_SCHEMA\b|\bDevelopm
 
 [[format]]
 schema = "rsia.model_projection_control.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.registered_formal_host.v3"
@@ -925,6 +925,7 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 "crates/evo-storage/src/lifecycle.rs::clears_run_content" = 1
 "crates/evo-storage/src/lifecycle.rs::validate_source" = 2
 "crates/evo-storage/src/memory/ingest.rs::require_untaken_record_id" = 2
+"crates/evo-storage/src/memory/scrub.rs::const PATCHED_RUNS" = 1
 "crates/evo-storage/src/revocation.rs::const MEMORY_RECORD_ID_CANDIDATES" = 1
 "crates/evo-storage/src/revocation.rs::namespace_collision_in_tx" = 1
 "crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 4

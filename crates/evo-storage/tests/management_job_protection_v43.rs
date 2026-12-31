@@ -150,6 +150,7 @@ async fn legacy_and_current_jobs_keep_restore_and_cleanup_protection() {
         .arg(&delta)
         .arg("--trusted-revocations-db")
         .arg(&path)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     assert!(

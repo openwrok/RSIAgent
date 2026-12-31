@@ -1999,6 +1999,7 @@ async fn restore_retains_judgment_versions_and_spent_facts_without_reopening_exe
         .arg(&delta)
         .arg("--trusted-revocations-db")
         .arg(&fx.path)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     assert!(
@@ -2007,6 +2008,20 @@ async fn restore_retains_judgment_versions_and_spent_facts_without_reopening_exe
         String::from_utf8_lossy(&output.stderr)
     );
     let path = restored.join("rsia.sqlite3");
+    assert!(Store::open(&path).await.is_err());
+    let pre_scrub_image = image(&path);
+    assert!(pre_scrub_image["calls"] == before["calls"]);
+    assert!(
+        restore_logical_tables(&pre_scrub_image) == restore_logical_tables(&before),
+        "actual restore changed stored column types/raw bytes/accounting/audit/sequence"
+    );
+    {
+        let scrub_store = Store::open_for_restore_scrub(&path).await.unwrap();
+        evo_storage::memory::scrub::restore_scrub(&scrub_store)
+            .await
+            .unwrap();
+        scrub_store.close().await;
+    }
     let store = Store::open(&path).await.unwrap();
     assert_eq!(store.integrity().await.unwrap(), "ok");
     let mut session = store.session().await.unwrap();
@@ -2032,10 +2047,6 @@ async fn restore_retains_judgment_versions_and_spent_facts_without_reopening_exe
     session.commit().await.unwrap();
     let restored_image = image(&path);
     assert!(restored_image["calls"] == before["calls"]);
-    assert!(
-        restore_logical_tables(&restored_image) == restore_logical_tables(&before),
-        "actual restore changed stored column types/raw bytes/accounting/audit/sequence"
-    );
     assert_eq!(
         IndependentEvaluationControl::recompute_judgment(&fx.evaluator, &store, &id)
             .await
