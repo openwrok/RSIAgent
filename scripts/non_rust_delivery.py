@@ -60,6 +60,7 @@ PYTHON_PATHS = (
     'scripts/check_private_refs.py',
     'scripts/check_production_store_open.py',
     'scripts/check_record_formats.py',
+    'scripts/check_regression_and_routes.py',
     'scripts/check_rustsec_gate.py',
     'scripts/check_support_scope.py',
     'scripts/check_target_decoupling.py',
@@ -73,6 +74,7 @@ PYTHON_PATHS = (
     'scripts/owner_approval.py',
     'scripts/plan2_independent_review.py',
     'scripts/plan2_manifest_lib.py',
+    'scripts/probe_credential_reachability.py',
     'scripts/restore_backup.py',
     'scripts/sampler_sha256_rank.py',
     'scripts/signflip_descriptive.py',
@@ -91,16 +93,20 @@ PYTHON_PATHS = (
     'scripts/test_check_private_refs.py',
     'scripts/test_check_production_store_open.py',
     'scripts/test_check_record_formats.py',
+    'scripts/test_check_regression_and_routes.py',
     'scripts/test_check_rustsec_gate.py',
     'scripts/test_check_support_scope.py',
     'scripts/test_check_target_decoupling.py',
     'scripts/test_conformance_vectors.py',
     'scripts/test_credential_scan.py',
     'scripts/test_error_codes.py',
+    'scripts/test_gate0_report.py',
     'scripts/test_gate0_validate.py',
     'scripts/test_gen_anchor_index.py',
     'scripts/test_gen_ledger.py',
+    'scripts/test_grader_bwrap_isolation.py',
     'scripts/test_kernel_fixture.py',
+    'scripts/test_lc02a_smoke.py',
     'scripts/test_lc02b_budget.py',
     'scripts/test_lc02b_registrations.py',
     'scripts/test_lc02b_sampling.py',
@@ -114,8 +120,10 @@ PYTHON_PATHS = (
     'scripts/test_owner_approval.py',
     'scripts/test_plan2_independent_review.py',
     'scripts/test_pool_digest.py',
+    'scripts/test_probe_credential_reachability.py',
     'scripts/test_restore_backup.py',
     'scripts/test_runner_contract.py',
+    'scripts/test_runner_resume_and_prod_entry.py',
     'scripts/test_runner_sandbox.py',
     'scripts/test_sampler_sha256_rank.py',
     'scripts/test_signflip_descriptive.py',
@@ -177,6 +185,18 @@ WORKFLOW = (
     "            test_unconfirmed_cleanup_raises_bwrap_cleanup_error_and_cleans_bridge_sockets; do\n"
     "            test \"$(grep -c -E \"^${name} \\(eval\\.tests\\.test_bwrap_isolation_linux\\.LiveBwrapIsolationRunnerTests\\.${name}\\) \\.\\.\\. ok$\" \"$RUNNER_TEMP/sandbox-runner.txt\")\" = 1\n"
     "          done\n"
+    "      - name: Grader bwrap isolation verified inside the sandbox\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_grader_bwrap_linux 2>&1 | tee \"$RUNNER_TEMP/sandbox-grader.txt\"\n"
+    "          grep -q '^Ran 1 test in ' \"$RUNNER_TEMP/sandbox-grader.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox-grader.txt\")\" = OK\n"
+    "          test \"$(grep -c -E '^test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans \\(eval\\.tests\\.test_grader_bwrap_linux\\.LiveGraderBwrapIsolationTests\\.test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-grader.txt\")\" = 1\n"
+    "      - name: LC-02a live bwrap end-to-end smoke verified inside the sandbox\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_lc02a_bwrap_e2e_linux 2>&1 | tee \"$RUNNER_TEMP/sandbox-lc02a.txt\"\n"
+    "          grep -q '^Ran 1 test in ' \"$RUNNER_TEMP/sandbox-lc02a.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox-lc02a.txt\")\" = OK\n"
+    "          test \"$(grep -c -E '^test_live_bwrap_session_and_grader_end_to_end_loopback_smoke \\(eval\\.tests\\.test_lc02a_bwrap_e2e_linux\\.LiveLc02aBwrapEndToEndTests\\.test_live_bwrap_session_and_grader_end_to_end_loopback_smoke\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-lc02a.txt\")\" = 1\n"
     # Every pull request runs zsh on Linux; the macOS job only runs when started by hand.
     "  zsh-round-trip:\n"
     "    runs-on: ubuntu-24.04\n"

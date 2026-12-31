@@ -3,5 +3,6 @@
 pub mod banks;
 pub mod error;
 pub mod ids;
+pub mod ingest;
 pub mod signal;
 pub mod tokens;

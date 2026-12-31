@@ -593,7 +593,7 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         })
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(unwired_views.len(), 4);
+    assert_eq!(unwired_views.len(), 3);
     for op in unwired_views {
         let uri = format!("/v1/manage/{op}");
         for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
@@ -609,13 +609,14 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         }
     }
 
-    // 4. Wired candidate, findings, and releases views succeed (or 404 on
-    // missing diff id) for Observer, Admin, and Evaluator over HTTP.
+    // 4. Wired candidate, findings, reports, and releases views succeed (or 404
+    // on missing diff id) for Observer, Admin, and Evaluator over HTTP.
     for token in [OBSERVER_A_TOKEN, ADMIN_TOKEN, EVALUATOR_TOKEN] {
         for op in [
             "view.findings.list",
             "view.candidates.list",
             "view.candidates.pending",
+            "view.reports.list",
         ] {
             let (status, answer) = send_raw(
                 &app,
@@ -663,6 +664,40 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         assert!(answer["uncertified"].is_null());
         assert!(answer["as_of_ms"].is_i64());
     }
+
+    // 5. Wired synchronous Admin command `findings.ack` refuses non-Admin
+    // principals with 403 forbidden before payload validation and routes Admin
+    // requests to its strict DTO / 404 boundary with zero writes (plan2:H3-04).
+    for token in [
+        OBSERVER_A_TOKEN,
+        AGENT_TOKEN,
+        HOST_TOKEN,
+        EVALUATOR_TOKEN,
+        WORKER_TOKEN,
+    ] {
+        let (status, answer) = send_raw(
+            &app,
+            "POST",
+            "/v1/manage/findings.ack",
+            Some(token),
+            &[],
+            "{malformed",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "findings.ack: {answer}");
+        assert_eq!(answer, json!({"error": {"code": "forbidden"}}));
+    }
+    let (status, answer) = send_raw(
+        &app,
+        "POST",
+        "/v1/manage/findings.ack",
+        Some(ADMIN_TOKEN),
+        &[],
+        r#"{"request_key":"rk-http","finding_key":"0123456789abcdef0123456789abcdef"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "findings.ack: {answer}");
+    assert_eq!(answer, json!({"error": {"code": "not_found"}}));
 
     assert_eq!(data_version(&mut watcher).await, version, "zero writes");
     assert_eq!(persistent_snapshot(&db_path).await, before, "zero writes");
