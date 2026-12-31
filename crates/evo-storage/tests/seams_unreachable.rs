@@ -82,20 +82,54 @@ fn the_manifest_check_refuses_every_way_of_enabling_them() {
 
 #[test]
 fn shipped_sources_do_not_open_a_store_with_seams() {
+    let repo = root();
+    let workspace_members = members();
+    let mut scanned_packages = std::collections::BTreeSet::new();
     let mut files = Vec::new();
-    for dir in [
-        "apps/rsia/src",
-        "crates/evo-engine/src",
-        "crates/evo-http/src",
-        "crates/evo-mcp/src",
+    for member in workspace_members {
+        let package = member.file_name().unwrap().to_str().unwrap().to_owned();
+        let src = member.join("src");
+        if src.is_dir() {
+            scanned_packages.insert(package);
+            sources(&src, &mut files);
+        }
+    }
+    for required in [
+        "rsia",
+        "evo-bridge",
+        "evo-core",
+        "evo-engine",
+        "evo-http",
+        "evo-mcp",
+        "evo-storage",
     ] {
-        sources(&root().join(dir), &mut files);
+        assert!(
+            scanned_packages.contains(required),
+            "expected workspace member {required} in {scanned_packages:?}"
+        );
     }
     assert!(!files.is_empty());
     for file in files {
+        let relative = file.strip_prefix(&repo).unwrap().to_string_lossy();
         let text = std::fs::read_to_string(&file).unwrap();
-        for name in ["open_with_seams", "Clock::injected"] {
-            assert!(!text.contains(name), "{} names {name}", file.display());
+        // Only the cfg-gated seam definitions themselves may name these symbols.
+        if relative != "crates/evo-storage/src/lib.rs" {
+            assert!(
+                !text.contains("open_with_seams"),
+                "{relative} names open_with_seams"
+            );
+        } else {
+            assert_eq!(
+                text.matches("open_with_seams").count(),
+                1,
+                "only the cfg-gated definition in {relative} may name open_with_seams"
+            );
+        }
+        if relative != "crates/evo-core/src/clock.rs" {
+            assert!(
+                !text.contains("Clock::injected"),
+                "{relative} names Clock::injected"
+            );
         }
     }
 }

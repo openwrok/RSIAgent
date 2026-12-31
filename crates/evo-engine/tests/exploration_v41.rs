@@ -1654,3 +1654,347 @@ async fn run_next_refuses_a_new_node_at_capacity_before_any_model_call() {
         } if action_seqs == &[1]
     ));
 }
+
+#[tokio::test]
+async fn a_stopped_root_via_budget_amend_refuses_exploration_dispatch_with_zero_new_calls() {
+    use evo_engine::broker::{
+        BrokerConfig, ModelTransport, PersistentModelBroker, TransportCompletion,
+    };
+    use evo_engine::dispatch::{ManagementDispatcher, ManagementOutcome};
+    use evo_storage::budget::RootBudgetAuthorization;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct CountingExplorationTransport(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ModelTransport for CountingExplorationTransport {
+        fn provenance(&self) -> Option<ModelExecutionProvenance> {
+            Some(ModelExecutionProvenance::Fixture)
+        }
+
+        async fn execute(
+            &self,
+            _request: &ModelRequest,
+            _dispatch_id: &str,
+        ) -> Result<TransportCompletion> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(TransportCompletion {
+                response_id: "unexpected-exp-resp".into(),
+                provider_request_id: "unexpected-exp-req".into(),
+                usage_record_id: "unexpected-exp-usage".into(),
+                actual_model_digest: hash(b"model"),
+                output: "[]".into(),
+                actual_cost_micros: 1,
+                currency: "USD".into(),
+                pricing_version: "price-v1".into(),
+            })
+        }
+    }
+
+    let (_dir, coordinator, store) = coordinator().await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let host = Context::new("n", "host", Role::Host).unwrap();
+    let worker = Context::new("n", "worker", Role::Worker).unwrap();
+
+    for (id, family, outcome) in [
+        ("run-failure", "family-a", TraceOutcome::TaskFailure),
+        ("run-success", "family-b", TraceOutcome::Success),
+    ] {
+        let trace_item = trace(id, family, outcome);
+        store_trace_authority(
+            &store,
+            &host,
+            &StoredTraceAuthority {
+                schema_version: "rsia.optimization.source.v1".into(),
+                record: StoredRunRecord {
+                    id: id.into(),
+                    body: id.as_bytes().to_vec(),
+                    parent_family: family.into(),
+                    task_origin: TaskOrigin::TrustedRun,
+                    execution_attestation: ExecutionAttestation::TrustedHost,
+                    purpose: Purpose::Development,
+                },
+                trace: trace_item,
+                excerpt_start: 0,
+                excerpt_end: id.len(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let selection = SourceSelection {
+        roots: vec![],
+        run_ids: vec!["run-failure".into(), "run-success".into()],
+        purpose: Purpose::Development,
+        allow_model_excerpts: true,
+    };
+    store_source_selection(&store, &admin, &selection)
+        .await
+        .unwrap();
+
+    let evidence = EvidenceSet::build(
+        "evidence",
+        vec![
+            EvidenceMember {
+                source_id: "run-failure".into(),
+                content_digest: hash(b"run-failure"),
+                task_origin: TaskOrigin::TrustedRun,
+                execution_attestation: ExecutionAttestation::TrustedHost,
+                purpose: Purpose::Development,
+            },
+            EvidenceMember {
+                source_id: "run-success".into(),
+                content_digest: hash(b"run-success"),
+                task_origin: TaskOrigin::TrustedRun,
+                execution_attestation: ExecutionAttestation::TrustedHost,
+                purpose: Purpose::Development,
+            },
+        ],
+        SourceCoverage {
+            discovery_exhausted: true,
+            files_known: true,
+            parsed_ok: 2,
+            bytes_read: 22,
+            ..SourceCoverage::default()
+        },
+        ["family-a".into(), "family-b".into()].into_iter().collect(),
+    )
+    .unwrap();
+    let parent = SkillSnapshot {
+        content: "Always check config precedence.".into(),
+        applicability: "config tasks".into(),
+        counterexample: "non-config".into(),
+        required_capabilities: vec![],
+        dependencies: vec![],
+    };
+    let compiler_fixture = trusted_compiler_inputs::inputs(
+        "n",
+        "profile",
+        parent.clone(),
+        Strategy::default(),
+        HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        },
+        &hash(b"environment"),
+    );
+    trusted_compiler_inputs::install(&store, &compiler_fixture)
+        .await
+        .unwrap();
+
+    let mut registered_world = world();
+    registered_world.approved_parent_digest = compiler_fixture.profile.parent_digest.clone();
+    registered_world.parent_skill_digest = skill_snapshot_digest(&parent).unwrap();
+    registered_world.context_signature = evo_core::fingerprint(&(
+        &registered_world.parent_skill_digest,
+        &registered_world.parent_bundle_digest,
+        &registered_world.environment_digest,
+        &registered_world.model_digest,
+        &registered_world.tools_digest,
+        &registered_world.grader_digest,
+        &registered_world.rules_digest,
+        registered_world.source_watermark,
+    ))
+    .unwrap();
+    coordinator.register_world(registered_world).await.unwrap();
+
+    store
+        .authorize_root_budget(
+            &admin,
+            &RootBudgetAuthorization {
+                root_budget_id: "exp-root".into(),
+                billing_scope: "exp-scope".into(),
+                allowed_namespaces: vec!["n".into()],
+                currency: "USD".into(),
+                pricing_version: "price-v1".into(),
+                payment_subject: "payer-exp".into(),
+                authorization_receipt_digest: hash(b"exp-receipt"),
+                per_call_cap_micros: 100,
+                total_limit_micros: 1_000,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+    let outcome = dispatcher
+        .execute(
+            &admin,
+            "budget.root.amend",
+            json!({
+                "request_key": "stop-exp-scope",
+                "billing_scope": "exp-scope",
+                "stop": true,
+                "reason": "halt-exploration",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ManagementOutcome::Command(v) if v["stopped"] == true));
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let broker = PersistentModelBroker::new(
+        store.clone(),
+        CountingExplorationTransport(hits.clone()),
+        BrokerConfig {
+            billing_scope: "exp-scope".into(),
+            actor: "worker".into(),
+            currency: "USD".into(),
+            pricing_version: "price-v1".into(),
+            max_cost_micros: 100,
+            lease_seconds: 600,
+        },
+    )
+    .unwrap();
+
+    let allowed = vec![
+        EvidenceRef {
+            id: "run-failure".into(),
+            digest: hash(b"run-failure"),
+        },
+        EvidenceRef {
+            id: "run-success".into(),
+            digest: hash(b"run-success"),
+        },
+    ];
+    let edit_context = TrustedEditContext::new(
+        "n",
+        "profile",
+        "skill",
+        "v1",
+        compiler_fixture.profile.parent_digest.clone(),
+        compiler_fixture.profile.baseline_digest.clone(),
+        &parent,
+        allowed.clone(),
+    )
+    .unwrap();
+    let bindings = vec![
+        TrustedSourceBinding {
+            source_id: "run-failure".into(),
+            source_digest: hash(b"run-failure"),
+            parent_family: "family-a".into(),
+        },
+        TrustedSourceBinding {
+            source_id: "run-success".into(),
+            source_digest: hash(b"run-success"),
+            parent_family: "family-b".into(),
+        },
+    ];
+    let baseline = parent.clone();
+    let parent_strategy = Strategy::default();
+    let baseline_strategy = Strategy::default();
+    let improver = ImproverPatch::default();
+    let caps = HostCapabilities {
+        available: BTreeSet::new(),
+        granted: BTreeSet::new(),
+    };
+    let revoked = BTreeSet::new();
+    let journal = StoreOptimizationJournal::new(store.clone(), worker.clone(), "worker").unwrap();
+    let parent_bundle = hash(b"parent-bundle");
+    let step_req = trusted_compiler_inputs::request(OptimizationStepRequest {
+        evidence: &evidence,
+        source_selection: &selection,
+        source_bindings: &bindings,
+        traces: vec![
+            trace("run-failure", "family-a", TraceOutcome::TaskFailure),
+            trace("run-success", "family-b", TraceOutcome::Success),
+        ],
+        model_context: ModelRequestContext {
+            request_id: "exp-stop-request-1".into(),
+            namespace: "n".into(),
+            purpose: Purpose::Development,
+            stage: ModelStage::ReflectFailure,
+            episode_id: "world-1".into(),
+            step: 1,
+            attempt: 1,
+            parent_skill_digest: skill_snapshot_digest(&parent).unwrap(),
+            bundle_digest: parent_bundle.clone(),
+            source_closure: allowed.clone(),
+            model_digest: hash(b"model"),
+            tools_digest: hash(b"tools"),
+            rules_digest: hash(b"rules"),
+            sampling_digest: hash(b"sampling"),
+            revoke_watermark: 1,
+            max_suggestions: 4,
+        },
+        parent_skill: &parent,
+        edit_context: &edit_context,
+        edit_batch_template: SkillEditBatch {
+            schema_version: SKILL_EDIT_SCHEMA.into(),
+            compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+            namespace: "n".into(),
+            profile_id: "profile".into(),
+            skill_id: "skill".into(),
+            skill_version: "v1".into(),
+            input_digest: skill_snapshot_digest(&parent).unwrap(),
+            approved_parent_digest: compiler_fixture.profile.parent_digest.clone(),
+            safe_baseline_digest: compiler_fixture.profile.baseline_digest.clone(),
+            evidence: EvidenceClosure {
+                support: vec![],
+                counterexamples: vec![],
+                dependencies: vec![],
+            },
+            edits: vec![],
+        },
+        protected_ranges: &[],
+        bundle_context: BundleCompileContext {
+            profile: &compiler_fixture.profile,
+            baseline: &baseline,
+            parent_strategy: &parent_strategy,
+            baseline_strategy: &baseline_strategy,
+            improver_patch: &improver,
+            caps: &caps,
+            revoked: &revoked,
+        },
+        development_request: DevelopmentRunRequest {
+            request_id: "exp-stop-dev-1".into(),
+            namespace: "n".into(),
+            purpose: Purpose::Development,
+            episode_id: "world-1".into(),
+            step: 1,
+            attempt: 1,
+            manifest: DevelopmentManifest::build(
+                "manifest-1".to_string(),
+                vec![DevelopmentTask {
+                    id: "task".into(),
+                    parent_family: "family-a".into(),
+                    input_digest: hash(b"task"),
+                }],
+            )
+            .unwrap(),
+            parent_bundle_digest: parent_bundle,
+            candidate_bundle_digest: hash(b"candidate-1"),
+            environment_digest: hash(b"environment"),
+            grader_digest: hash(b"grader"),
+            rules_digest: hash(b"rules"),
+            tools_digest: hash(b"tools"),
+            revoke_watermark: 1,
+            idempotency_key: "exp-stop-dev-idem-1".into(),
+        },
+        allow_rank_call: false,
+    });
+
+    let _step_outcome = coordinator
+        .run_next(Some(&broker), Some(&UnusedRunner), Some(&journal), step_req)
+        .await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "stopped root must never dispatch any exploration model call"
+    );
+    let mut session = store.session().await.unwrap();
+    let snapshot = session
+        .root_budget_monetary_snapshot(&admin, "exp-scope")
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    assert!(snapshot.root.stopped);
+    assert!(snapshot.calls.is_empty(), "{:?}", snapshot.calls);
+    assert_eq!(
+        (snapshot.root.spent_micros, snapshot.root.reserved_micros),
+        (0, 0)
+    );
+}
