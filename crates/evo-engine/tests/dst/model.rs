@@ -1,17 +1,21 @@
-//! Pure in-memory Deterministic Simulation Testing (DST) specification model,
-//! backend-state invariant checker, and generic lockstep driver for the `a1`
-//! memory profile (plan2:A2-01, plan2:AM-07, plan2:AM-16, plan2:AM-50,
-//! plan2:D-36, plan2:D-64, plan2:D-84, plan2:D-104, plan2:D-116, plan2:A1-05,
-//! plan2:A1-10, plan2:A1-13, plan2:A1-17).
+//! Deterministic Simulation Testing (DST) specification model, backend-state
+//! invariant checker, and generic lockstep driver for the `a1` memory profile
+//! (plan2:A2-01, plan2:AM-07, plan2:AM-16, plan2:AM-50, plan2:D-36, plan2:D-64,
+//! plan2:D-84, plan2:D-104, plan2:D-116, plan2:A1-05, plan2:A1-10, plan2:A1-13,
+//! plan2:A1-17, plan2:A1-19, plan2:P1-3).
 //!
 //! Explicit scope boundaries:
-//! - Both sides of default lockstep replay currently execute the same in-memory
-//!   specification model (`SpecModel` and `ReferenceStoreAdapter`). Therefore,
-//!   `plan2:A2-01` (`a1` tier) is NOT yet verified and this test slice proves
-//!   nothing about real SQLite storage until a real storage backend is wired.
-//! - Zero `ClockRegressed` errors hold trivially by construction under isolated
-//!   in-memory `SimClock` instances and do not count as verification evidence
-//!   before real storage clock injection is connected.
+//! - `DstProfile::A1Trunk` executes `SpecModel` in lockstep against real SQLite
+//!   storage (`RealSqliteBackend` via `Store::open_with_seams`, `Clock::injected`,
+//!   `CapacityLimits`, `HostService::prepare_complete_with_meta`,
+//!   `Session::{create,configure,archive}_memory_bank`,
+//!   `Session::ingest_memory_trace`, and `LifecycleStore::begin_revoke`) for all
+//!   nine operations currently wired on trunk.
+//! - Three `a1` operations are not yet wired on trunk (`memory.records.archive`,
+//!   `memory.cleanup.run`, and `memory_record` revocation cleanup), so full
+//!   `plan2:A2-01` `a1` sign-off against real SQLite awaits those operations;
+//!   `DstProfile::A1` continues to test full `a1` invariants and permanent
+//!   bad-backend faults against `ReferenceStoreAdapter`.
 //! - Human-origin records are test-seeded (`A1Operation::SeedHumanRecord`)
 //!   because the `a1` profile does not include `memory.records.correct`.
 
@@ -50,8 +54,29 @@ pub const A1_EXPECTED_SKIP_CODES: &[&str] = &[
     "code_round_skipped",
 ];
 
+/// Expected `a1_trunk` profile error codes exercised against real SQLite storage.
+pub const A1_TRUNK_EXPECTED_ERROR_CODES: &[&str] = &[
+    "bank_exists",
+    "extraction_disabled",
+    "epoch_mismatch",
+    "ingest_payload_mismatch",
+    "bank_archived",
+    "source_revoked",
+    "memory_capacity_exceeded",
+    "conflict",
+    "not_found",
+];
+
+/// Expected `a1_trunk` profile skip/warning codes exercised against real SQLite storage.
+pub const A1_TRUNK_EXPECTED_SKIP_CODES: &[&str] = &[
+    "human_record_protected",
+    "lineage_restarted",
+    "active_capacity_skipped",
+    "code_round_skipped",
+];
+
 pub const MS_PER_DAY: i64 = 86_400_000;
-const BASE_CLOCK_MS: i64 = 1_736_899_200_000; // 2025-01-15T00:00:00Z
+pub const BASE_CLOCK_MS: i64 = 1_736_899_200_000; // 2025-01-15T00:00:00Z
 const INITIAL_MODEL_EPOCH_ID: &str = "epoch_1";
 const WRONG_MODEL_EPOCH_ID: &str = "epoch_wrong";
 
@@ -60,6 +85,7 @@ const WRONG_MODEL_EPOCH_ID: &str = "epoch_wrong";
 #[serde(rename_all = "snake_case")]
 pub enum DstProfile {
     A1,
+    A1Trunk,
     Full,
 }
 
@@ -68,6 +94,7 @@ impl DstProfile {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::A1 => "a1",
+            Self::A1Trunk => "a1_trunk",
             Self::Full => "full",
         }
     }
@@ -331,8 +358,8 @@ pub enum RecordState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
-    Ingest,
-    Supersede,
+    Add,
+    Update,
     Archive,
     Cleanup,
     Revoke,
@@ -361,16 +388,20 @@ impl EventKind {
     /// Events that can create a record at its `commit_seq`.
     #[must_use]
     pub const fn is_creation(self) -> bool {
-        matches!(self, Self::Ingest | Self::Correct)
+        matches!(self, Self::Add | Self::Update | Self::Correct)
     }
 
-    /// Events that can deactivate an active record at its `ended_seq`.
+    /// Events that directly target the record being deactivated (`record_id == old_id`).
     #[must_use]
-    pub const fn is_deactivation(self) -> bool {
-        matches!(
-            self,
-            Self::Supersede | Self::Archive | Self::Cleanup | Self::Revoke | Self::Correct
-        )
+    pub const fn is_direct_deactivation(self) -> bool {
+        matches!(self, Self::Archive | Self::Cleanup | Self::Revoke)
+    }
+
+    /// Events that supersede the previous active record of the same lineage in a single
+    /// commit sequence (`record_id == new_id`, `old.ended_seq == new.commit_seq`).
+    #[must_use]
+    pub const fn is_lineage_supersede(self) -> bool {
+        matches!(self, Self::Update | Self::Correct)
     }
 }
 
@@ -667,6 +698,9 @@ impl CanonicalStateSnapshot {
     }
 
     /// Count upstream closure nodes reachable from `record_id` without heap clones.
+    /// Matches real SQLite `dependencies` topology for prepared service runs:
+    /// each record reaches its ancestor records plus each distinct service run,
+    /// that run's frozen `RunApplicationSnapshot`, and the shared host surface.
     #[must_use]
     pub fn upstream_closure_size(&self, record_id: &str) -> usize {
         let mut rec_visited: BTreeSet<&str> = BTreeSet::new();
@@ -685,7 +719,7 @@ impl CanonicalStateSnapshot {
                 break;
             }
         }
-        rec_visited.len() + run_visited.len()
+        rec_visited.len() + 2 * run_visited.len() + usize::from(!run_visited.is_empty())
     }
 
     /// Deterministic canonical digest of all durable tables in this snapshot.
@@ -754,8 +788,8 @@ impl CanonicalStateSnapshot {
                 h.u64_val(ev.commit_seq);
                 h.opt_str(ev.record_id.as_deref());
                 h.u64_val(match ev.kind {
-                    EventKind::Ingest => 0,
-                    EventKind::Supersede => 1,
+                    EventKind::Add => 0,
+                    EventKind::Update => 1,
                     EventKind::Archive => 2,
                     EventKind::Cleanup => 3,
                     EventKind::Revoke => 4,
@@ -822,7 +856,7 @@ pub trait DstBackend {
 
 /// Bidirectional creation-order ID mapping between deterministic `SpecModel` IDs
 /// and backend-generated IDs (e.g., SQLite UUID `bank_id`, `bank_epoch_id`,
-/// `run_id`, and `record_id`).
+/// `run_id`, `record_id`, `lineage_id`, `thread_id`, and ingest payload digest).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdMap {
     model_to_backend_bank: BTreeMap<String, String>,
@@ -833,7 +867,11 @@ pub struct IdMap {
     backend_to_model_record: BTreeMap<String, String>,
     model_to_backend_run: BTreeMap<String, String>,
     backend_to_model_run: BTreeMap<String, String>,
+    model_to_backend_lineage: BTreeMap<(String, String), String>,
+    backend_to_model_lineage: BTreeMap<String, String>,
+    model_to_backend_thread: BTreeMap<(String, String), String>,
     backend_to_model_thread: BTreeMap<String, String>,
+    backend_to_model_payload_fp: BTreeMap<String, String>,
 }
 
 impl IdMap {
@@ -868,6 +906,41 @@ impl IdMap {
             .insert(model_id.to_string(), backend_id.to_string());
         self.backend_to_model_run
             .insert(backend_id.to_string(), model_id.to_string());
+    }
+
+    pub fn bind_lineage_if_absent(
+        &mut self,
+        model_bank_id: &str,
+        model_id: &str,
+        backend_id: &str,
+    ) {
+        let key = (model_bank_id.to_string(), model_id.to_string());
+        if !self.model_to_backend_lineage.contains_key(&key)
+            && !self.backend_to_model_lineage.contains_key(backend_id)
+        {
+            self.model_to_backend_lineage
+                .insert(key, backend_id.to_string());
+            self.backend_to_model_lineage
+                .insert(backend_id.to_string(), model_id.to_string());
+        }
+    }
+
+    pub fn bind_thread_if_absent(&mut self, model_bank_id: &str, model_id: &str, backend_id: &str) {
+        let key = (model_bank_id.to_string(), model_id.to_string());
+        if !self.model_to_backend_thread.contains_key(&key)
+            && !self.backend_to_model_thread.contains_key(backend_id)
+        {
+            self.model_to_backend_thread
+                .insert(key, backend_id.to_string());
+            self.backend_to_model_thread
+                .insert(backend_id.to_string(), model_id.to_string());
+        }
+    }
+
+    pub fn bind_payload_fp_if_absent(&mut self, model_fp: &str, backend_fp: &str) {
+        self.backend_to_model_payload_fp
+            .entry(backend_fp.to_string())
+            .or_insert_with(|| model_fp.to_string());
     }
 
     #[must_use]
@@ -932,6 +1005,22 @@ impl IdMap {
             .get(id)
             .cloned()
             .unwrap_or_else(|| id.to_string())
+    }
+
+    #[must_use]
+    pub fn to_model_lineage(&self, id: &str) -> String {
+        self.backend_to_model_lineage
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    #[must_use]
+    pub fn to_model_payload_fp(&self, fp: &str) -> String {
+        self.backend_to_model_payload_fp
+            .get(fp)
+            .cloned()
+            .unwrap_or_else(|| fp.to_string())
     }
 
     #[must_use]
@@ -1104,9 +1193,96 @@ impl IdMap {
         }
     }
 
+    /// Record creation-order mappings for newly minted backend IDs on successful writes,
+    /// including derived `lineage_id`, `thread_id`, and ingest `payload_fingerprint`
+    /// observed strictly on first creation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_step_bindings(
+        &mut self,
+        op: &A1Operation,
+        backend_op: &A1Operation,
+        model_before_threads: &BTreeMap<String, BTreeSet<String>>,
+        model_after: &SpecModel,
+        backend_before_threads: &BTreeMap<String, BTreeSet<String>>,
+        backend_after: &CanonicalStateSnapshot,
+        model_resp: &OpResponse,
+        backend_resp: &OpResponse,
+    ) {
+        self.record_created_ids(op, model_resp, backend_resp);
+        if model_resp.status_code != 200 || backend_resp.status_code != 200 {
+            return;
+        }
+        match (op, backend_op) {
+            (A1Operation::SeedHumanRecord { .. }, A1Operation::SeedHumanRecord { .. })
+            | (A1Operation::IngestTrace { .. }, A1Operation::IngestTrace { .. })
+                if !model_resp.replayed && !backend_resp.replayed =>
+            {
+                if model_resp.returned_ids.len() == backend_resp.returned_ids.len() {
+                    for (m_id, b_id) in model_resp
+                        .returned_ids
+                        .iter()
+                        .zip(&backend_resp.returned_ids)
+                    {
+                        if let (Some(m_rec), Some(b_rec)) = (
+                            model_after.records.get(m_id),
+                            backend_after.records.get(b_id),
+                        ) {
+                            self.bind_lineage_if_absent(
+                                &m_rec.bank_id,
+                                &m_rec.lineage_id,
+                                &b_rec.lineage_id,
+                            );
+                        }
+                    }
+                }
+                if let (
+                    A1Operation::IngestTrace {
+                        bank_id: m_bid,
+                        bank_epoch_id: m_ep,
+                        ingest_id,
+                        ..
+                    },
+                    A1Operation::IngestTrace {
+                        bank_id: b_bid,
+                        bank_epoch_id: b_ep,
+                        ..
+                    },
+                ) = (op, backend_op)
+                {
+                    let m_key = ingest_storage_key(m_bid, m_ep, ingest_id);
+                    let b_key = ingest_storage_key(b_bid, b_ep, ingest_id);
+                    if let (Some(m_ing), Some(b_ing)) = (
+                        model_after.ingests.get(&m_key),
+                        backend_after.ingests.get(&b_key),
+                    ) {
+                        self.bind_payload_fp_if_absent(
+                            &m_ing.payload_fingerprint,
+                            &b_ing.payload_fingerprint,
+                        );
+                    }
+                    let m_empty = BTreeSet::new();
+                    let b_empty = BTreeSet::new();
+                    let m_prev = model_before_threads.get(m_bid).unwrap_or(&m_empty);
+                    let m_now = model_after.code_threads.get(m_bid).unwrap_or(&m_empty);
+                    let b_prev = backend_before_threads.get(b_bid).unwrap_or(&b_empty);
+                    let b_now = backend_after.code_threads.get(b_bid).unwrap_or(&b_empty);
+                    let m_added: Vec<&String> = m_now.difference(m_prev).collect();
+                    let b_added: Vec<&String> = b_now.difference(b_prev).collect();
+                    if m_added.len() == 1 && b_added.len() == 1 {
+                        self.bind_thread_if_absent(m_bid, m_added[0], b_added[0]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn normalize_skip_code(&self, skip: &str) -> String {
         if let Some(rec_id) = skip.strip_prefix("human_record_protected:") {
             return format!("human_record_protected:{}", self.to_model_record(rec_id));
+        }
+        if let Some(lin_id) = skip.strip_prefix("lineage_restarted:") {
+            return format!("lineage_restarted:{}", self.to_model_lineage(lin_id));
         }
         skip.to_string()
     }
@@ -1160,6 +1336,7 @@ impl IdMap {
             let mut nrec = rec.clone();
             nrec.record_id = self.to_model_record(&rec.record_id);
             nrec.bank_id = self.to_model_bank(&rec.bank_id);
+            nrec.lineage_id = self.to_model_lineage(&rec.lineage_id);
             nrec.run_id = rec.run_id.as_deref().map(|r| self.to_model_run(r));
             nrec.parent_record_id = rec
                 .parent_record_id
@@ -1195,7 +1372,7 @@ impl IdMap {
                 bank_id: mbid,
                 bank_epoch_id: mep,
                 ingest_id: ing.ingest_id.clone(),
-                payload_fingerprint: ing.payload_fingerprint.clone(),
+                payload_fingerprint: self.to_model_payload_fp(&ing.payload_fingerprint),
                 run_id: mrun,
                 status: ing.status.clone(),
                 created_ids: ing
@@ -1217,13 +1394,11 @@ impl IdMap {
         for row in snap.idempotency_rows.values() {
             let msubj = self.to_model_run(&row.subject_id);
             let mkey = format!("prepare:{msubj}");
-            let cached = row.cached_response_body.as_deref().map(|body| {
-                if body.contains(&row.subject_id) {
-                    body.replace(&row.subject_id, &msubj)
-                } else {
-                    body.to_string()
-                }
-            });
+            let cached = match (&row.cached_response_body, row.redacted) {
+                (Some(_), false) => Some(format!("{{\"run_id\":\"{msubj}\"}}")),
+                (Some(leaked), true) => Some(leaked.clone()),
+                (None, _) => None,
+            };
             idempotency_rows.insert(
                 mkey.clone(),
                 IdempotencyRow {
@@ -1281,6 +1456,7 @@ pub struct SpecModel {
     pub idempotency_rows: BTreeMap<String, IdempotencyRow>,
     pub code_threads: BTreeMap<String, BTreeSet<String>>,
     pub code_rounds: BTreeMap<String, usize>,
+    pub code_rounds_per_thread: BTreeMap<String, u64>,
 }
 
 struct StateHasher(u64);
@@ -1341,6 +1517,18 @@ pub fn is_session_scope(scope_id: &str) -> bool {
     scope_id.starts_with("sess:")
 }
 
+fn model_epoch_for_bank_num(bank_num: u64) -> String {
+    format!("epoch_{bank_num}")
+}
+
+fn model_epoch_for_bank_id(bank_id: &str) -> String {
+    bank_id
+        .strip_prefix("bnk_")
+        .and_then(|rest| rest.parse::<u64>().ok())
+        .map(model_epoch_for_bank_num)
+        .unwrap_or_else(|| INITIAL_MODEL_EPOCH_ID.to_string())
+}
+
 fn ingest_storage_key(bank_id: &str, bank_epoch_id: &str, ingest_id: &str) -> String {
     format!("{bank_id}\u{001f}{bank_epoch_id}\u{001f}{ingest_id}")
 }
@@ -1383,11 +1571,21 @@ struct IngestRequest<'a> {
 impl SpecModel {
     #[must_use]
     pub fn new(seed: u64, capacity: CapacityProfile, policy: MemoryPolicy) -> Self {
+        Self::new_with_base_clock(seed, capacity, policy, BASE_CLOCK_MS)
+    }
+
+    #[must_use]
+    pub fn new_with_base_clock(
+        seed: u64,
+        capacity: CapacityProfile,
+        policy: MemoryPolicy,
+        base_clock_ms: i64,
+    ) -> Self {
         Self {
             seed,
             capacity,
             policy,
-            clock: SimClock::new(BASE_CLOCK_MS),
+            clock: SimClock::new(base_clock_ms),
             revoke_watermark_seq: 0,
             clock_regressed_count: 0,
             next_bank_num: 1,
@@ -1400,6 +1598,7 @@ impl SpecModel {
             idempotency_rows: BTreeMap::new(),
             code_threads: BTreeMap::new(),
             code_rounds: BTreeMap::new(),
+            code_rounds_per_thread: BTreeMap::new(),
         }
     }
 
@@ -1451,11 +1650,11 @@ impl SpecModel {
             .map(|r| r.record_id.clone())
     }
 
-    #[must_use]
-    pub fn upstream_closure_size(&self, record_id: &str) -> usize {
+    fn prospective_closure_size(&self, parent_id: Option<&str>, new_run_id: &str) -> usize {
         let mut rec_visited: BTreeSet<&str> = BTreeSet::new();
         let mut run_visited: BTreeSet<&str> = BTreeSet::new();
-        let mut cur_opt: Option<&str> = Some(record_id);
+        run_visited.insert(new_run_id);
+        let mut cur_opt = parent_id;
         while let Some(cur) = cur_opt {
             if !rec_visited.insert(cur) {
                 break;
@@ -1469,15 +1668,30 @@ impl SpecModel {
                 break;
             }
         }
-        rec_visited.len() + run_visited.len()
+        1 + rec_visited.len() + 2 * run_visited.len() + usize::from(!run_visited.is_empty())
     }
 
-    fn prospective_closure_size(&self, parent_id: Option<&str>, has_run: bool) -> usize {
-        let mut base = usize::from(has_run) + 1;
-        if let Some(pid) = parent_id {
-            base += self.upstream_closure_size(pid);
+    fn is_record_upstream_revoked(&self, record_id: &str) -> bool {
+        let mut rec_visited: BTreeSet<&str> = BTreeSet::new();
+        let mut cur_opt = Some(record_id);
+        while let Some(cur) = cur_opt {
+            if !rec_visited.insert(cur) {
+                break;
+            }
+            let Some(rec) = self.records.get(cur) else {
+                break;
+            };
+            if rec.state == RecordState::Redacted {
+                return true;
+            }
+            if let Some(run_id) = rec.run_id.as_deref()
+                && self.runs.get(run_id).is_some_and(|r| r.revoked)
+            {
+                return true;
+            }
+            cur_opt = rec.parent_record_id.as_deref();
         }
-        base
+        false
     }
 
     fn allocate_seq(&mut self, bank_id: &str) -> u64 {
@@ -1537,7 +1751,8 @@ impl SpecModel {
             run_id.to_string(),
             RunEntry {
                 run_id: run_id.to_string(),
-                created_at_ms: self.clock.now_ms(),
+                // Service runs persist Unix-second `created_at` (evo_core::Run).
+                created_at_ms: (self.clock.now_ms() / 1_000) * 1_000,
                 archived: false,
                 revoked: false,
                 has_unfinished_revocation_cleanup: false,
@@ -1568,9 +1783,10 @@ impl SpecModel {
         if self.banks.len() >= self.capacity.banks {
             return OpResponse::capacity_err("bank_count");
         }
-        let bank_id = format!("bnk_{:04}", self.next_bank_num);
+        let bank_num = self.next_bank_num;
+        let bank_id = format!("bnk_{bank_num:04}");
         self.next_bank_num += 1;
-        let bank_epoch_id = INITIAL_MODEL_EPOCH_ID.to_string();
+        let bank_epoch_id = model_epoch_for_bank_num(bank_num);
         let now = self.clock.now_ms();
         self.banks.insert(
             bank_id.clone(),
@@ -1581,7 +1797,8 @@ impl SpecModel {
                 bank_epoch_id: bank_epoch_id.clone(),
                 state: BankState::Active,
                 allow_host_scope_promotion: false,
-                extraction_enabled: true,
+                // Matches memory_banks schema default (0) and Session::create_memory_bank.
+                extraction_enabled: false,
                 current_seq: 0,
                 record_count: 0,
                 active_count: 0,
@@ -1663,7 +1880,7 @@ impl SpecModel {
                 "active_records_shared"
             });
         }
-        let events_needed = 1 + usize::from(existing_active.is_some());
+        let events_needed = 1usize;
         if (bank.current_seq as usize) + events_needed > self.capacity.diff_events {
             return OpResponse::capacity_err("diff_events");
         }
@@ -1671,15 +1888,15 @@ impl SpecModel {
             return OpResponse::capacity_err("records_total");
         }
 
+        let rec_id = format!("mem_{:06}", self.next_record_num);
+        self.next_record_num += 1;
+        let seq = self.push_event(bank_id, Some(rec_id.clone()), EventKind::Correct);
+
         if let Some(old_id) = existing_active {
             let old_session = is_session_scope(&self.records[&old_id].scope_id);
-            // Replacement by test-seeded human record uses EventKind::Correct so
-            // EventKind::Supersede remains exclusively associated with ingest_trace
-            // and is rejected on human records by DST-3.
-            let cor_seq = self.push_event(bank_id, Some(old_id.clone()), EventKind::Correct);
             let old = self.records.get_mut(&old_id).expect("old active exists");
             old.state = RecordState::Superseded;
-            old.ended_seq = Some(cor_seq);
+            old.ended_seq = Some(seq);
             let b = self.banks.get_mut(bank_id).expect("bank exists");
             b.active_count -= 1;
             if old_session {
@@ -1687,9 +1904,6 @@ impl SpecModel {
             }
         }
 
-        let rec_id = format!("mem_{:06}", self.next_record_num);
-        self.next_record_num += 1;
-        let seq = self.push_event(bank_id, Some(rec_id.clone()), EventKind::Correct);
         self.records.insert(
             rec_id.clone(),
             MemoryRecord {
@@ -1836,16 +2050,18 @@ impl SpecModel {
                 {
                     continue;
                 }
-                let prospective = self.prospective_closure_size(Some(old_id), true);
-                let inherit_parent =
-                    if prospective > self.capacity.upstream_closure_nodes_per_record {
-                        skip_codes.push(format!("lineage_restarted:{}", cand.lineage_id));
-                        false
-                    } else {
-                        true
-                    };
+                let prospective = self.prospective_closure_size(Some(old_id), req.run_id);
+                let inherit_parent = if prospective
+                    > self.capacity.upstream_closure_nodes_per_record
+                    || self.is_record_upstream_revoked(old_id)
+                {
+                    skip_codes.push(format!("lineage_restarted:{}", cand.lineage_id));
+                    false
+                } else {
+                    true
+                };
                 planned_new_records += 1;
-                planned_events += 2; // supersede + ingest
+                planned_events += 1; // single update event atomically supersedes old & creates new
                 writes.push(PlannedWrite {
                     cand,
                     old_active_id: Some(old_id.clone()),
@@ -1891,38 +2107,53 @@ impl SpecModel {
             return OpResponse::capacity_err("diff_events");
         }
 
-        // Check code_threads / code_rounds capacity: if reached, omit patch and emit code_round_skipped.
+        // Check code_threads / code_rounds capacity: if reached, omit patch and emit
+        // code_round_skipped. Matches trunk ingest.rs: attaches even when writes is empty,
+        // and round_seq increments per thread_id.
         let mut attach_thread: Option<(String, u64)> = None;
-        if req.has_code_patch && !writes.is_empty() {
+        if req.has_code_patch {
             let thread_id = format!("thr_{}_{}", req.run_id, req.step_key);
             let threads = self
                 .code_threads
                 .entry(req.bank_id.to_string())
                 .or_default();
-            let rounds = *self.code_rounds.get(req.bank_id).unwrap_or(&0);
+            let bank_rounds = *self.code_rounds.get(req.bank_id).unwrap_or(&0);
             let needs_new_thread = !threads.contains(&thread_id);
             if (needs_new_thread && threads.len() >= self.capacity.code_threads)
-                || rounds >= self.capacity.code_rounds
+                || bank_rounds >= self.capacity.code_rounds
             {
                 skip_codes.push("code_round_skipped".to_string());
             } else {
                 threads.insert(thread_id.clone());
-                let next_round = rounds + 1;
-                self.code_rounds.insert(req.bank_id.to_string(), next_round);
-                attach_thread = Some((thread_id, next_round as u64));
+                self.code_rounds
+                    .insert(req.bank_id.to_string(), bank_rounds + 1);
+                let next_thread_round = self
+                    .code_rounds_per_thread
+                    .entry(format!("{}\u{001f}{thread_id}", req.bank_id))
+                    .and_modify(|n| *n += 1)
+                    .or_insert(1);
+                attach_thread = Some((thread_id, *next_thread_round));
             }
         }
 
-        // Step 8: commit writes atomically.
+        // Step 8: commit writes atomically (one diff event per written record, matching
+        // memory_diff_events schema and trunk ingest.rs).
         let mut created_ids: Vec<String> = Vec::with_capacity(writes.len());
-        for w in writes {
+        for (idx, w) in writes.into_iter().enumerate() {
+            let rec_id = format!("mem_{:06}", self.next_record_num);
+            self.next_record_num += 1;
+            let event_kind = if w.old_active_id.is_some() {
+                EventKind::Update
+            } else {
+                EventKind::Add
+            };
+            let seq = self.push_event(req.bank_id, Some(rec_id.clone()), event_kind);
+
             if let Some(old_id) = &w.old_active_id {
                 let old_session = is_session_scope(&self.records[old_id].scope_id);
-                let sup_seq =
-                    self.push_event(req.bank_id, Some(old_id.clone()), EventKind::Supersede);
                 let old = self.records.get_mut(old_id).expect("old active exists");
                 old.state = RecordState::Superseded;
-                old.ended_seq = Some(sup_seq);
+                old.ended_seq = Some(seq);
                 let b = self.banks.get_mut(req.bank_id).expect("bank exists");
                 b.active_count -= 1;
                 if old_session {
@@ -1930,9 +2161,11 @@ impl SpecModel {
                 }
             }
 
-            let rec_id = format!("mem_{:06}", self.next_record_num);
-            self.next_record_num += 1;
-            let seq = self.push_event(req.bank_id, Some(rec_id.clone()), EventKind::Ingest);
+            let record_attach = if idx == 0 {
+                attach_thread.as_ref()
+            } else {
+                None
+            };
             self.records.insert(
                 rec_id.clone(),
                 MemoryRecord {
@@ -1951,8 +2184,8 @@ impl SpecModel {
                     narrative_summary: w.cand.narrative_summary.clone(),
                     own_details: w.cand.own_details.clone(),
                     inherited_details_block: w.inherited_summary,
-                    thread_id: attach_thread.as_ref().map(|(t, _)| t.clone()),
-                    round_seq: attach_thread.as_ref().map(|(_, r)| *r),
+                    thread_id: record_attach.map(|(t, _)| t.clone()),
+                    round_seq: record_attach.map(|(_, r)| *r),
                     commit_seq: seq,
                     ended_seq: None,
                     created_at_ms: self.clock.now_ms(),
@@ -2179,10 +2412,14 @@ impl SpecModel {
             archived_ids.push(rid);
         }
 
-        // Service run archival (plan2:AM-50, plan2:D-84, plan2:A1-17):
-        // admission requires present non-archived run, age >= run_archive_after_days,
-        // and NO unfinished revocation cleanup job whose source is this run; archiving
-        // also redacts idempotency rows whose subject_id is the archived run.
+        // Service run archival (plan2:AM-50, plan2:D-84, plan2:D-104, plan2:A1-17,
+        // plan2:A1-19): admission requires `valid_service_run_source` to recognize the
+        // run in present form (`trusted_host_snapshot`), age >= run_archive_after_days,
+        // no unexpired anchor snapshot, and no unfinished revocation cleanup job.
+        // Once revocation cleanup finishes (`revoked && cleanup_complete`), trunk
+        // `LifecycleStore::cleanup_step` has replaced the run body with
+        // `rsia.redacted.v1`, which `valid_service_run_source` rejects as no longer in
+        // present form, so it is never rewritten into `rsia.service_run_archive.v1`.
         if let Some(days) = run_archive_after_days {
             let threshold = i64::from(days) * MS_PER_DAY;
             let mut eligible_runs: Vec<(i64, String)> = self
@@ -2237,10 +2474,14 @@ impl SpecModel {
 
     pub fn seed_active_bank_for_test(&mut self, repo_id: &str, bank_label: &str) -> String {
         let resp = self.apply_bank_create(repo_id, bank_label);
-        resp.returned_ids
+        let bank_id = resp
+            .returned_ids
             .into_iter()
             .next()
-            .expect("bank create returned id")
+            .expect("bank create returned id");
+        let cfg = self.apply_bank_configure(&bank_id, false, true);
+        assert_eq!(cfg.status_code, 200);
+        bank_id
     }
 
     pub fn corrupt_inject_event_seq_gap_for_test(&mut self, bank_id: &str) {
@@ -2259,7 +2500,7 @@ impl SpecModel {
         let _ = self.apply_seed_human_record(bank_id, "proj:a", "lin-dup", "s1", "d1");
         let rec_id = format!("mem_{:06}", self.next_record_num);
         self.next_record_num += 1;
-        let seq = self.push_event(bank_id, Some(rec_id.clone()), EventKind::Ingest);
+        let seq = self.push_event(bank_id, Some(rec_id.clone()), EventKind::Add);
         self.records.insert(
             rec_id.clone(),
             MemoryRecord {
@@ -2289,13 +2530,36 @@ impl SpecModel {
 
     pub fn corrupt_deactivate_human_by_ingest_for_test(&mut self, bank_id: &str) {
         let resp = self.apply_seed_human_record(bank_id, "proj:a", "lin-hum", "s1", "d1");
-        let rid = &resp.returned_ids[0];
-        let seq = self.push_event(bank_id, Some(rid.clone()), EventKind::Supersede);
-        let rec = self.records.get_mut(rid).expect("human record exists");
+        let rid = resp.returned_ids[0].clone();
+        let new_id = format!("mem_{:06}", self.next_record_num);
+        self.next_record_num += 1;
+        let seq = self.push_event(bank_id, Some(new_id.clone()), EventKind::Update);
+        let rec = self.records.get_mut(&rid).expect("human record exists");
         rec.state = RecordState::Superseded;
         rec.ended_seq = Some(seq);
+        self.records.insert(
+            new_id.clone(),
+            MemoryRecord {
+                record_id: new_id,
+                bank_id: bank_id.to_string(),
+                lineage_id: "lin-hum".to_string(),
+                scope_id: "proj:a".to_string(),
+                run_id: None,
+                origin: RecordOrigin::Extracted,
+                state: RecordState::Active,
+                parent_record_id: None,
+                narrative_summary: "s2".to_string(),
+                own_details: "d2".to_string(),
+                inherited_details_block: None,
+                thread_id: None,
+                round_seq: None,
+                commit_seq: seq,
+                ended_seq: None,
+                created_at_ms: self.clock.now_ms(),
+            },
+        );
         let bank = self.banks.get_mut(bank_id).expect("bank exists");
-        bank.active_count -= 1;
+        bank.record_count += 1;
     }
 
     pub fn corrupt_skew_bank_active_count_for_test(&mut self, bank_id: &str) {
@@ -2433,6 +2697,12 @@ pub enum BadBackendFault {
     CleanupSkipsSessionArchive,
     /// 8) Restart drops `revoke_watermark_seq` back to 0.
     RestartDropsRevokeWatermark,
+    /// 9) Revocation cleanup transitions records to `Redacted` without clearing plaintext fields.
+    RevokeLeavesPlaintextFields,
+    /// 10a) Cleanup ignores the `idle_archive_after_days` day threshold (archives young non-session records).
+    CleanupIgnoresIdleDaysThreshold,
+    /// 10b) Cleanup skips `idle_archive_after_days` entirely (leaves expired non-session records active).
+    CleanupSkipsIdleArchive,
 }
 
 /// Deliberately defective `DstBackend` wrapper for permanent negative tests.
@@ -2636,6 +2906,80 @@ impl DstBackend for FaultyBackend {
                 self.inner.revoke_watermark_seq = 0;
                 Ok(resp)
             }
+            (
+                BadBackendFault::RevokeLeavesPlaintextFields,
+                A1Operation::SourceRevokeCleanupPage { .. },
+            ) => {
+                let resp = self.inner.apply(op)?;
+                if resp.status_code == 200 {
+                    for rid in &resp.returned_ids {
+                        if let Some(rec) = self.inner.records.get_mut(rid)
+                            && rec.state == RecordState::Redacted
+                        {
+                            rec.narrative_summary = "leaked-summary".to_string();
+                            rec.own_details = "leaked-details".to_string();
+                            rec.inherited_details_block = Some("previous: leaked".to_string());
+                        }
+                    }
+                }
+                Ok(resp)
+            }
+            (
+                BadBackendFault::CleanupIgnoresIdleDaysThreshold,
+                A1Operation::CleanupRun {
+                    bank_id,
+                    idle_archive_after_days: Some(_),
+                    session_archive_after_days,
+                    run_archive_after_days,
+                },
+            ) => {
+                let mut resp = self.inner.apply(&A1Operation::CleanupRun {
+                    bank_id: bank_id.clone(),
+                    idle_archive_after_days: None,
+                    session_archive_after_days: *session_archive_after_days,
+                    run_archive_after_days: *run_archive_after_days,
+                })?;
+                if resp.status_code == 200 {
+                    let young_idle: Vec<String> = self
+                        .inner
+                        .records
+                        .values()
+                        .filter(|r| {
+                            r.bank_id == *bank_id
+                                && r.state == RecordState::Active
+                                && r.origin != RecordOrigin::Human
+                                && !is_session_scope(&r.scope_id)
+                        })
+                        .map(|r| r.record_id.clone())
+                        .collect();
+                    for rid in young_idle {
+                        let seq =
+                            self.inner
+                                .push_event(bank_id, Some(rid.clone()), EventKind::Cleanup);
+                        let rec = self.inner.records.get_mut(&rid).expect("record exists");
+                        rec.state = RecordState::Archived;
+                        rec.ended_seq = Some(seq);
+                        let bank = self.inner.banks.get_mut(bank_id).expect("bank exists");
+                        bank.active_count -= 1;
+                        resp.returned_ids.push(rid);
+                    }
+                }
+                Ok(resp)
+            }
+            (
+                BadBackendFault::CleanupSkipsIdleArchive,
+                A1Operation::CleanupRun {
+                    bank_id,
+                    idle_archive_after_days: Some(_),
+                    session_archive_after_days,
+                    run_archive_after_days,
+                },
+            ) => self.inner.apply(&A1Operation::CleanupRun {
+                bank_id: bank_id.clone(),
+                idle_archive_after_days: None,
+                session_archive_after_days: *session_archive_after_days,
+                run_archive_after_days: *run_archive_after_days,
+            }),
             _ => self.inner.apply(op),
         }
     }
@@ -2657,6 +3001,7 @@ pub enum InvariantCode {
     Dst6,
     RevocationClosure,
     SessionRetention,
+    IdleRetention,
     WatermarkDurability,
 }
 
@@ -2670,6 +3015,7 @@ impl InvariantCode {
             Self::Dst6 => "DST-6",
             Self::RevocationClosure => "REVOCATION-CLOSURE",
             Self::SessionRetention => "SESSION-RETENTION",
+            Self::IdleRetention => "IDLE-RETENTION",
             Self::WatermarkDurability => "WATERMARK-DURABILITY",
         }
     }
@@ -2841,6 +3187,7 @@ pub fn check_a1_invariants_on_snapshot(
         }
         let mut event_by_seq: BTreeMap<u64, &DiffEvent> = BTreeMap::new();
         let mut events_by_record: BTreeMap<&str, Vec<&DiffEvent>> = BTreeMap::new();
+        let mut supersede_events_by_lineage: BTreeMap<&str, Vec<&DiffEvent>> = BTreeMap::new();
         for (idx, ev) in events.iter().enumerate() {
             let expected_seq = (idx as u64) + 1;
             if ev.commit_seq != expected_seq {
@@ -2863,6 +3210,15 @@ pub fn check_a1_invariants_on_snapshot(
             }
             if let Some(rid) = ev.record_id.as_deref() {
                 events_by_record.entry(rid).or_default().push(ev);
+                if ev.kind.is_lineage_supersede()
+                    && let Some(target_rec) = snapshot.records.get(rid)
+                    && target_rec.bank_id == bank.bank_id
+                {
+                    supersede_events_by_lineage
+                        .entry(target_rec.lineage_id.as_str())
+                        .or_default()
+                        .push(ev);
+                }
             }
             // DST-6: non-exempt events may never exceed the effective diff_events cap.
             if !ev.kind.is_diff_events_exempt() && ev.commit_seq > capacity.diff_events as u64 {
@@ -2933,22 +3289,52 @@ pub fn check_a1_invariants_on_snapshot(
                     );
                 }
             } else {
+                // Revocation redaction completeness: redacted records must clear all
+                // plaintext body fields (`narrative_summary`, `own_details`,
+                // `inherited_details_block`).
+                if rec.state == RecordState::Redacted
+                    && (!rec.narrative_summary.is_empty()
+                        || !rec.own_details.is_empty()
+                        || rec.inherited_details_block.is_some())
+                {
+                    push(
+                        InvariantCode::RevocationClosure,
+                        format!(
+                            "redacted record {} retains non-empty plaintext fields (summary_len={}, details_len={}, inherited={})",
+                            rec.record_id,
+                            rec.narrative_summary.len(),
+                            rec.own_details.len(),
+                            rec.inherited_details_block.is_some()
+                        ),
+                    );
+                }
+
                 // DST-1: ended_seq must equal the commit_seq of the FIRST deactivation
-                // event for this record after its creation commit_seq.
-                let first_deact_ev = events_by_record
+                // event for this record after its creation commit_seq -- either a direct
+                // Archive/Cleanup/Revoke targeting this record_id, or a lineage-superseding
+                // Update/Correct creating a newer version in the same (bank_id, lineage_id).
+                let direct_ev = events_by_record
                     .get(rec.record_id.as_str())
-                    .and_then(|evs| {
-                        evs.iter()
-                            .copied()
-                            .filter(|ev| {
-                                ev.commit_seq > rec.commit_seq && ev.kind.is_deactivation()
-                            })
-                            .min_by_key(|ev| ev.commit_seq)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|ev| {
+                        ev.commit_seq > rec.commit_seq && ev.kind.is_direct_deactivation()
                     });
+                let supersede_ev = supersede_events_by_lineage
+                    .get(rec.lineage_id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|ev| {
+                        ev.commit_seq > rec.commit_seq
+                            && ev.record_id.as_deref() != Some(rec.record_id.as_str())
+                    });
+                let first_deact_ev = direct_ev.chain(supersede_ev).min_by_key(|ev| ev.commit_seq);
                 match (rec.ended_seq, first_deact_ev) {
                     (Some(end_seq), Some(ev)) if end_seq == ev.commit_seq => {
                         // DST-3: human-origin active records may only leave active via
-                        // Archive, Revoke, or Correct -- never ingest_trace (Supersede)
+                        // Archive, Revoke, or Correct -- never ingest_trace (Update)
                         // or memory.cleanup.run (Cleanup).
                         if rec.origin == RecordOrigin::Human
                             && !ev.kind.may_deactivate_human_record()
@@ -3366,9 +3752,12 @@ impl StepInvariantMonitor {
             );
         }
 
-        // 7) Cleanup session retention enforcement on backend state.
+        // 7) Cleanup retention enforcement on backend state for BOTH session records
+        //    (`session_archive_after_days`) and non-session idle records
+        //    (`idle_archive_after_days`, plan2:AM-07, plan2:D-84).
         if let A1Operation::CleanupRun {
             bank_id,
+            idle_archive_after_days,
             session_archive_after_days,
             ..
         } = backend_op
@@ -3379,31 +3768,53 @@ impl StepInvariantMonitor {
                 if rec.bank_id != *bank_id
                     || rec.state != RecordState::Active
                     || rec.origin == RecordOrigin::Human
-                    || !is_session_scope(&rec.scope_id)
                 {
                     continue;
                 }
                 let age_ms = now.saturating_sub(rec.created_at_ms);
-                let should_archive =
-                    session_archive_after_days.is_some_and(|d| age_ms >= i64::from(d) * MS_PER_DAY);
                 let after_state = after.records.get(&rec.record_id).map(|r| r.state);
-                if should_archive && after_state != Some(RecordState::Archived) {
-                    push(
-                        InvariantCode::SessionRetention,
-                        format!(
-                            "CleanupRun left aged session record {} (age_ms={age_ms}) in state {after_state:?} despite session_archive_after_days={session_archive_after_days:?}",
-                            rec.record_id
-                        ),
-                    );
-                }
-                if !should_archive && after_state == Some(RecordState::Archived) {
-                    push(
-                        InvariantCode::SessionRetention,
-                        format!(
-                            "CleanupRun prematurely archived young session record {} (age_ms={age_ms}) with session_archive_after_days={session_archive_after_days:?}",
-                            rec.record_id
-                        ),
-                    );
+                if is_session_scope(&rec.scope_id) {
+                    let should_archive = session_archive_after_days
+                        .is_some_and(|d| age_ms >= i64::from(d) * MS_PER_DAY);
+                    if should_archive && after_state != Some(RecordState::Archived) {
+                        push(
+                            InvariantCode::SessionRetention,
+                            format!(
+                                "CleanupRun left aged session record {} (age_ms={age_ms}) in state {after_state:?} despite session_archive_after_days={session_archive_after_days:?}",
+                                rec.record_id
+                            ),
+                        );
+                    }
+                    if !should_archive && after_state == Some(RecordState::Archived) {
+                        push(
+                            InvariantCode::SessionRetention,
+                            format!(
+                                "CleanupRun prematurely archived young session record {} (age_ms={age_ms}) with session_archive_after_days={session_archive_after_days:?}",
+                                rec.record_id
+                            ),
+                        );
+                    }
+                } else {
+                    let should_archive = idle_archive_after_days
+                        .is_some_and(|d| age_ms >= i64::from(d) * MS_PER_DAY);
+                    if should_archive && after_state != Some(RecordState::Archived) {
+                        push(
+                            InvariantCode::IdleRetention,
+                            format!(
+                                "CleanupRun left aged idle record {} (age_ms={age_ms}) in state {after_state:?} despite idle_archive_after_days={idle_archive_after_days:?}",
+                                rec.record_id
+                            ),
+                        );
+                    }
+                    if !should_archive && after_state == Some(RecordState::Archived) {
+                        push(
+                            InvariantCode::IdleRetention,
+                            format!(
+                                "CleanupRun prematurely archived young idle record {} (age_ms={age_ms}) with idle_archive_after_days={idle_archive_after_days:?}",
+                                rec.record_id
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -3476,6 +3887,22 @@ impl CoverageCounter {
         }
         missing
     }
+
+    #[must_use]
+    pub fn uncovered_a1_trunk_codes(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        for &code in A1_TRUNK_EXPECTED_ERROR_CODES {
+            if self.error_count(code) == 0 {
+                missing.push(format!("error:{code}"));
+            }
+        }
+        for &code in A1_TRUNK_EXPECTED_SKIP_CODES {
+            if self.skip_count(code) == 0 {
+                missing.push(format!("skip:{code}"));
+            }
+        }
+        missing
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3535,6 +3962,10 @@ impl DstReceipt {
         summary: &RangeRunSummary,
         commit_sha: &str,
     ) -> Self {
+        let uncovered_codes = match profile {
+            DstProfile::A1Trunk => summary.coverage.uncovered_a1_trunk_codes(),
+            DstProfile::A1 | DstProfile::Full => summary.coverage.uncovered_a1_codes(),
+        };
         Self {
             gate: gate.to_string(),
             profile: profile.as_str().to_string(),
@@ -3542,7 +3973,7 @@ impl DstReceipt {
             steps,
             violations: summary.violations.clone(),
             replay_mismatches: summary.replay_mismatches.clone(),
-            uncovered_codes: summary.coverage.uncovered_a1_codes(),
+            uncovered_codes,
             commit_sha: commit_sha.to_string(),
         }
     }
@@ -3579,7 +4010,8 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
     let mut next_bank_hint = 1u64;
     let mut next_rec_hint = 1u64;
 
-    // Seed initial bank + two runs so cross-run parent chains can form immediately.
+    // Seed initial bank, enable extraction (schema default is false), and create
+    // two runs so cross-run parent chains can form immediately.
     if steps >= 1 {
         ops.push(A1Operation::BankCreate {
             repo_id: "repo-0".to_string(),
@@ -3589,12 +4021,19 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
         next_bank_hint += 1;
     }
     if steps >= 2 {
+        ops.push(A1Operation::BankConfigure {
+            bank_id: bank_ids[0].clone(),
+            allow_host_scope_promotion: false,
+            extraction_enabled: true,
+        });
+    }
+    if steps >= 3 {
         let rid = format!("run_{next_run_seq:04}");
         next_run_seq += 1;
         run_ids.push(rid.clone());
         ops.push(A1Operation::CreateRun { run_id: rid });
     }
-    if steps >= 3 {
+    if steps >= 4 {
         let rid = format!("run_{next_run_seq:04}");
         next_run_seq += 1;
         run_ids.push(rid.clone());
@@ -3688,12 +4127,12 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
             });
             continue;
         }
-        if reduced_stress_mode == 11 && ops.len() < steps.min(58) {
-            // Update 4 shared lineages per step (8 events/step after creation) to saturate
-            // reduced diff_events=400 around step 53 and trigger diff_events refusal.
+        if reduced_stress_mode == 11 && ops.len() < steps.min(60) {
+            // Update 8 shared lineages per step (8 single-seq update events/step) to
+            // saturate reduced diff_events=400 around step 54 and trigger diff_events refusal.
             let scope_id = "proj:main".to_string();
-            let mut cands = Vec::with_capacity(4);
-            for j in 0..4 {
+            let mut cands = Vec::with_capacity(8);
+            for j in 0..8 {
                 cands.push(IngestCandidate {
                     lineage_id: format!("{scope_id}:lin-de-{j}"),
                     narrative_summary: format!("de-sum-{next_ingest_seq}-{j}"),
@@ -3716,15 +4155,15 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
             });
             continue;
         }
-        if reduced_stress_mode == 15 && ops.len() < steps.min(65) {
+        if reduced_stress_mode == 15 && ops.len() < steps.min(67) {
             // Saturate reduced runs=60, then advance 35 days and archive runs.
             let step = ops.len();
-            if step < 63 {
+            if step < 65 {
                 let rid = format!("run_{next_run_seq:04}");
                 next_run_seq += 1;
                 run_ids.push(rid.clone());
                 ops.push(A1Operation::CreateRun { run_id: rid });
-            } else if step == 63 {
+            } else if step == 65 {
                 ops.push(A1Operation::AdvanceClock {
                     delta_ms: 35 * MS_PER_DAY,
                 });
@@ -3841,10 +4280,11 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
                 } else {
                     let bid = bank_ids[rng.range_usize(0, bank_ids.len() - 1)].clone();
                     let rid = run_ids[rng.range_usize(0, run_ids.len() - 1)].clone();
+                    let expected_epoch = model_epoch_for_bank_id(&bid);
                     let epoch = if rng.chance(1, 14) {
                         WRONG_MODEL_EPOCH_ID.to_string()
                     } else {
-                        INITIAL_MODEL_EPOCH_ID.to_string()
+                        expected_epoch.clone()
                     };
                     let session = rng.chance(2, 5);
                     let scope_id = if session {
@@ -3854,8 +4294,9 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
                     };
                     let cand_count = rng.range_usize(1, 3);
                     let mut cands = Vec::with_capacity(cand_count);
+                    let mut used_lin: BTreeSet<String> = BTreeSet::new();
                     for j in 0..cand_count {
-                        let lin = if !session && rng.chance(1, 5) {
+                        let mut lin = if !session && rng.chance(1, 5) {
                             format!("{scope_id}:lin-h-{}", rng.range_u64(0, 3))
                         } else if !session && rng.chance(1, 3) {
                             // Small shared lineage pool so different runs chain via parent_record_id.
@@ -3869,6 +4310,10 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
                         } else {
                             format!("{scope_id}:lin-{}", rng.range_u64(0, 12))
                         };
+                        if !used_lin.insert(lin.clone()) {
+                            lin = format!("{scope_id}:lin-uniq-{next_ingest_seq}-{j}");
+                            used_lin.insert(lin.clone());
+                        }
                         cands.push(IngestCandidate {
                             lineage_id: lin,
                             narrative_summary: format!("sum-{next_ingest_seq}-{j}"),
@@ -3880,7 +4325,7 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
                     let step_key = format!("step_{}", rng.range_u64(0, 16));
                     let has_code_patch = rng.chance(1, 2);
                     next_ingest_seq += 1;
-                    if epoch == INITIAL_MODEL_EPOCH_ID && prior_ingests.len() < 32 {
+                    if epoch == expected_epoch && prior_ingests.len() < 32 {
                         prior_ingests.push(RecordedIngest {
                             bank_id: bid.clone(),
                             bank_epoch_id: epoch.clone(),
@@ -3974,6 +4419,392 @@ pub fn generate_a1_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
     ops
 }
 
+/// Generate a deterministic sequence restricted strictly to the nine operations
+/// wired against real SQLite storage on trunk (`DstProfile::A1Trunk`):
+/// `BankCreate`, `BankConfigure`, `BankArchive`, `CreateRun`, `SeedHumanRecord`,
+/// `IngestTrace`, `SourceRevokeMark`, `AdvanceClock`, and `RestartProcess`.
+#[must_use]
+pub fn generate_trunk_sqlite_workload(seed: u64, steps: usize) -> Vec<A1Operation> {
+    let mut rng = SplitMix64::new(seed ^ 0xA17B_5EED_CAFE_BABEu64);
+    let mut ops = Vec::with_capacity(steps);
+
+    let mut bank_ids: Vec<String> = Vec::new();
+    let mut run_ids: Vec<String> = Vec::new();
+    let mut prior_ingests: Vec<RecordedIngest> = Vec::new();
+    let mut next_run_seq = 1u64;
+    let mut next_ingest_seq = 1u64;
+    let mut next_bank_hint = 1u64;
+    let mut next_rec_hint = 1u64;
+
+    if steps >= 1 {
+        ops.push(A1Operation::BankCreate {
+            repo_id: "repo-0".to_string(),
+            bank_label: "lbl-0".to_string(),
+        });
+        bank_ids.push(format!("bnk_{next_bank_hint:04}"));
+        next_bank_hint += 1;
+    }
+    if steps >= 2 {
+        ops.push(A1Operation::BankConfigure {
+            bank_id: bank_ids[0].clone(),
+            allow_host_scope_promotion: false,
+            extraction_enabled: true,
+        });
+    }
+    if steps >= 3 {
+        let rid = format!("run_{next_run_seq:04}");
+        next_run_seq += 1;
+        run_ids.push(rid.clone());
+        ops.push(A1Operation::CreateRun { run_id: rid });
+    }
+    if steps >= 4 {
+        let rid = format!("run_{next_run_seq:04}");
+        next_run_seq += 1;
+        run_ids.push(rid.clone());
+        ops.push(A1Operation::CreateRun { run_id: rid });
+    }
+
+    let reduced_seed = seed % 4 == 3;
+    // Four deterministic stress profiles across reduced seeds (seed % 4 == 3):
+    //  3: code_threads (10) + active_records_session (20) + active_records_shared (40)
+    //  7: record_upstream_nodes (30) -> real SQL recursive CTE lineage_restarted
+    // 11: diff_events (400) saturation -> real advance_bank memory_capacity_exceeded
+    // 15: runs (60) saturation -> real HostService admit_new_run cap + clock + restart
+    let reduced_stress_mode = seed % 16;
+
+    while ops.len() < steps {
+        if reduced_stress_mode == 3 && ops.len() < steps.min(18) {
+            let scope_id = "proj:main".to_string();
+            let ingest_id = format!("ing_{next_ingest_seq:05}");
+            let step_key = format!("ct_{next_ingest_seq}");
+            let cand = IngestCandidate {
+                lineage_id: format!("{scope_id}:lin-ct-{next_ingest_seq}"),
+                narrative_summary: format!("ct-sum-{next_ingest_seq}"),
+                own_details: format!("ct-det-{next_ingest_seq}"),
+            };
+            next_ingest_seq += 1;
+            next_rec_hint += 1;
+            ops.push(A1Operation::IngestTrace {
+                bank_id: bank_ids[0].clone(),
+                bank_epoch_id: INITIAL_MODEL_EPOCH_ID.to_string(),
+                ingest_id,
+                run_id: run_ids[0].clone(),
+                scope_id,
+                candidates: vec![cand],
+                has_code_patch: true,
+                step_key,
+            });
+            continue;
+        }
+        if reduced_stress_mode == 3 && ops.len() < steps.min(28) {
+            let scope_id = "sess:burst".to_string();
+            let mut cands = Vec::with_capacity(3);
+            for j in 0..3 {
+                cands.push(IngestCandidate {
+                    lineage_id: format!("{scope_id}:lin-cap-{next_ingest_seq}-{j}"),
+                    narrative_summary: format!("cap-sum-{next_ingest_seq}-{j}"),
+                    own_details: format!("cap-det-{next_ingest_seq}-{j}"),
+                });
+                next_rec_hint += 1;
+            }
+            let ingest_id = format!("ing_{next_ingest_seq:05}");
+            let step_key = format!("cap_{next_ingest_seq}");
+            next_ingest_seq += 1;
+            ops.push(A1Operation::IngestTrace {
+                bank_id: bank_ids[0].clone(),
+                bank_epoch_id: INITIAL_MODEL_EPOCH_ID.to_string(),
+                ingest_id,
+                run_id: run_ids[0].clone(),
+                scope_id,
+                candidates: cands,
+                has_code_patch: false,
+                step_key,
+            });
+            continue;
+        }
+        if reduced_stress_mode == 3 && ops.len() < steps.min(39) {
+            // Also saturate active_records_shared=40 (14 existing + 11 * 3 = 47 > 40).
+            let scope_id = "proj:main".to_string();
+            let mut cands = Vec::with_capacity(3);
+            for j in 0..3 {
+                cands.push(IngestCandidate {
+                    lineage_id: format!("{scope_id}:lin-shcap-{next_ingest_seq}-{j}"),
+                    narrative_summary: format!("shcap-sum-{next_ingest_seq}-{j}"),
+                    own_details: format!("shcap-det-{next_ingest_seq}-{j}"),
+                });
+                next_rec_hint += 1;
+            }
+            let ingest_id = format!("ing_{next_ingest_seq:05}");
+            let step_key = format!("shcap_{next_ingest_seq}");
+            next_ingest_seq += 1;
+            ops.push(A1Operation::IngestTrace {
+                bank_id: bank_ids[0].clone(),
+                bank_epoch_id: INITIAL_MODEL_EPOCH_ID.to_string(),
+                ingest_id,
+                run_id: run_ids[0].clone(),
+                scope_id,
+                candidates: cands,
+                has_code_patch: false,
+                step_key,
+            });
+            continue;
+        }
+        if reduced_stress_mode == 7 && ops.len() < steps.min(40) {
+            let scope_id = "proj:main".to_string();
+            let ingest_id = format!("ing_{next_ingest_seq:05}");
+            let step_key = format!("hot_{next_ingest_seq}");
+            let cand = IngestCandidate {
+                lineage_id: format!("{scope_id}:lin-hot-0"),
+                narrative_summary: format!("hot-sum-{next_ingest_seq}"),
+                own_details: format!("hot-det-{next_ingest_seq}"),
+            };
+            let run_idx = (ops.len() % run_ids.len()).min(run_ids.len() - 1);
+            next_ingest_seq += 1;
+            next_rec_hint += 1;
+            ops.push(A1Operation::IngestTrace {
+                bank_id: bank_ids[0].clone(),
+                bank_epoch_id: INITIAL_MODEL_EPOCH_ID.to_string(),
+                ingest_id,
+                run_id: run_ids[run_idx].clone(),
+                scope_id,
+                candidates: vec![cand],
+                has_code_patch: false,
+                step_key,
+            });
+            continue;
+        }
+        if reduced_stress_mode == 11 && ops.len() < steps.min(60) {
+            let scope_id = "proj:main".to_string();
+            let mut cands = Vec::with_capacity(8);
+            for j in 0..8 {
+                cands.push(IngestCandidate {
+                    lineage_id: format!("{scope_id}:lin-de-{j}"),
+                    narrative_summary: format!("de-sum-{next_ingest_seq}-{j}"),
+                    own_details: format!("de-det-{next_ingest_seq}-{j}"),
+                });
+                next_rec_hint += 1;
+            }
+            let ingest_id = format!("ing_{next_ingest_seq:05}");
+            let step_key = format!("de_{next_ingest_seq}");
+            next_ingest_seq += 1;
+            ops.push(A1Operation::IngestTrace {
+                bank_id: bank_ids[0].clone(),
+                bank_epoch_id: INITIAL_MODEL_EPOCH_ID.to_string(),
+                ingest_id,
+                run_id: run_ids[0].clone(),
+                scope_id,
+                candidates: cands,
+                has_code_patch: false,
+                step_key,
+            });
+            continue;
+        }
+        if reduced_stress_mode == 15 && ops.len() < steps.min(67) {
+            let step = ops.len();
+            if step < 65 {
+                let rid = format!("run_{next_run_seq:04}");
+                next_run_seq += 1;
+                run_ids.push(rid.clone());
+                ops.push(A1Operation::CreateRun { run_id: rid });
+            } else if step == 65 {
+                ops.push(A1Operation::AdvanceClock {
+                    delta_ms: 35 * MS_PER_DAY,
+                });
+            } else {
+                ops.push(A1Operation::RestartProcess);
+            }
+            continue;
+        }
+
+        let roll = rng.range_u64(0, 99);
+        let op = match roll {
+            0..=11 => {
+                let rid = if !run_ids.is_empty() && rng.chance(1, 4) {
+                    run_ids[rng.range_usize(0, run_ids.len() - 1)].clone()
+                } else {
+                    let id = format!("run_{next_run_seq:04}");
+                    next_run_seq += 1;
+                    run_ids.push(id.clone());
+                    id
+                };
+                A1Operation::CreateRun { run_id: rid }
+            }
+            12..=16 => {
+                let label_idx = if bank_ids.len() < 3 {
+                    bank_ids.len()
+                } else {
+                    rng.range_usize(0, 2)
+                };
+                let bank_label = format!("lbl-{label_idx}");
+                if label_idx >= bank_ids.len() {
+                    bank_ids.push(format!("bnk_{next_bank_hint:04}"));
+                    next_bank_hint += 1;
+                }
+                A1Operation::BankCreate {
+                    repo_id: "repo-0".to_string(),
+                    bank_label,
+                }
+            }
+            17..=22 => {
+                let bid = if rng.chance(1, 5) {
+                    "bnk_9999".to_string()
+                } else {
+                    bank_ids[rng.range_usize(0, bank_ids.len() - 1)].clone()
+                };
+                A1Operation::BankConfigure {
+                    bank_id: bid,
+                    allow_host_scope_promotion: rng.chance(1, 2),
+                    extraction_enabled: rng.chance(3, 5),
+                }
+            }
+            23..=25 => {
+                let bid = if bank_ids.len() > 1 && rng.chance(9, 10) {
+                    bank_ids[rng.range_usize(1, bank_ids.len() - 1)].clone()
+                } else {
+                    bank_ids[0].clone()
+                };
+                A1Operation::BankArchive { bank_id: bid }
+            }
+            26..=30 => {
+                let bid = bank_ids[rng.range_usize(0, bank_ids.len() - 1)].clone();
+                let scope_id = "proj:main".to_string();
+                let lin = format!("{scope_id}:lin-h-{}", rng.range_u64(0, 3));
+                next_rec_hint += 1;
+                A1Operation::SeedHumanRecord {
+                    bank_id: bid,
+                    scope_id,
+                    lineage_id: lin,
+                    summary: format!("human note {next_rec_hint}"),
+                    details: "human-authored detail".to_string(),
+                }
+            }
+            31..=79 => {
+                if !prior_ingests.is_empty() && rng.chance(1, 5) {
+                    let prev = &prior_ingests[rng.range_usize(0, prior_ingests.len() - 1)];
+                    if rng.chance(2, 3) {
+                        A1Operation::IngestTrace {
+                            bank_id: prev.bank_id.clone(),
+                            bank_epoch_id: prev.bank_epoch_id.clone(),
+                            ingest_id: prev.ingest_id.clone(),
+                            run_id: prev.run_id.clone(),
+                            scope_id: prev.scope_id.clone(),
+                            candidates: prev.candidates.clone(),
+                            has_code_patch: prev.has_code_patch,
+                            step_key: prev.step_key.clone(),
+                        }
+                    } else {
+                        let mut mutated = prev.candidates.clone();
+                        if let Some(first) = mutated.first_mut() {
+                            first.own_details.push_str(":mut");
+                        }
+                        A1Operation::IngestTrace {
+                            bank_id: prev.bank_id.clone(),
+                            bank_epoch_id: prev.bank_epoch_id.clone(),
+                            ingest_id: prev.ingest_id.clone(),
+                            run_id: prev.run_id.clone(),
+                            scope_id: prev.scope_id.clone(),
+                            candidates: mutated,
+                            has_code_patch: prev.has_code_patch,
+                            step_key: prev.step_key.clone(),
+                        }
+                    }
+                } else {
+                    let bid = bank_ids[rng.range_usize(0, bank_ids.len() - 1)].clone();
+                    let rid = run_ids[rng.range_usize(0, run_ids.len() - 1)].clone();
+                    let expected_epoch = model_epoch_for_bank_id(&bid);
+                    let epoch = if rng.chance(1, 12) {
+                        WRONG_MODEL_EPOCH_ID.to_string()
+                    } else {
+                        expected_epoch.clone()
+                    };
+                    let session = rng.chance(2, 5);
+                    let scope_id = if session {
+                        format!("sess:s{}", rng.range_u64(0, 2))
+                    } else {
+                        "proj:main".to_string()
+                    };
+                    let cand_count = rng.range_usize(1, 3);
+                    let mut cands = Vec::with_capacity(cand_count);
+                    let mut used_lin: BTreeSet<String> = BTreeSet::new();
+                    for j in 0..cand_count {
+                        let mut lin = if !session && rng.chance(1, 5) {
+                            format!("{scope_id}:lin-h-{}", rng.range_u64(0, 3))
+                        } else if !session && rng.chance(1, 3) {
+                            format!("{scope_id}:lin-shared-{}", rng.range_u64(0, 2))
+                        } else if reduced_seed && rng.chance(1, 2) {
+                            if rng.chance(1, 2) {
+                                format!("{scope_id}:lin-hot-0")
+                            } else {
+                                format!("{scope_id}:lin-new-{next_ingest_seq}-{j}")
+                            }
+                        } else {
+                            format!("{scope_id}:lin-{}", rng.range_u64(0, 12))
+                        };
+                        if !used_lin.insert(lin.clone()) {
+                            lin = format!("{scope_id}:lin-uniq-{next_ingest_seq}-{j}");
+                            used_lin.insert(lin.clone());
+                        }
+                        cands.push(IngestCandidate {
+                            lineage_id: lin,
+                            narrative_summary: format!("sum-{next_ingest_seq}-{j}"),
+                            own_details: format!("det-{next_ingest_seq}-{j}"),
+                        });
+                        next_rec_hint += 1;
+                    }
+                    let ingest_id = format!("ing_{next_ingest_seq:05}");
+                    let step_key = format!("step_{}", rng.range_u64(0, 16));
+                    let has_code_patch = rng.chance(1, 2);
+                    next_ingest_seq += 1;
+                    if epoch == expected_epoch && prior_ingests.len() < 32 {
+                        prior_ingests.push(RecordedIngest {
+                            bank_id: bid.clone(),
+                            bank_epoch_id: epoch.clone(),
+                            ingest_id: ingest_id.clone(),
+                            run_id: rid.clone(),
+                            scope_id: scope_id.clone(),
+                            candidates: cands.clone(),
+                            has_code_patch,
+                            step_key: step_key.clone(),
+                        });
+                    }
+                    A1Operation::IngestTrace {
+                        bank_id: bid,
+                        bank_epoch_id: epoch,
+                        ingest_id,
+                        run_id: rid,
+                        scope_id,
+                        candidates: cands,
+                        has_code_patch,
+                        step_key,
+                    }
+                }
+            }
+            80..=85 => {
+                // Keep run_0001 unrevoked most of the time so ingest continues smoothly;
+                // revoking secondary runs exercises source_revoked + lineage_restarted.
+                let rid = if run_ids.len() > 1 && rng.chance(4, 5) {
+                    run_ids[rng.range_usize(1, run_ids.len() - 1)].clone()
+                } else {
+                    run_ids[0].clone()
+                };
+                A1Operation::SourceRevokeMark { run_id: rid }
+            }
+            86..=93 => {
+                let delta_ms = if rng.chance(1, 50) {
+                    (rng.range_u64(1, 45) as i64) * MS_PER_DAY
+                } else {
+                    rng.range_u64(0, 600_000) as i64
+                };
+                A1Operation::AdvanceClock { delta_ms }
+            }
+            _ => A1Operation::RestartProcess,
+        };
+        ops.push(op);
+    }
+
+    ops
+}
+
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -3984,17 +4815,14 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Generic lockstep DST driver over any `B: DstBackend` (plan2:A2-01).
-///
-/// Translates model IDs to backend IDs via `IdMap`, executes each step on both
-/// `SpecModel` and `B`, runs all `a1` invariants directly on `B`'s exported
-/// `CanonicalStateSnapshot`, writes the first violation to `violation_seeds_dir`
-/// (`<seed>.json`) if provided, and prints `seed` + `step` on any panic.
+/// Generic lockstep DST driver over any `B: DstBackend` with an explicit initial
+/// simulated clock timestamp (plan2:A2-01, plan2:P1-3).
 #[must_use]
-pub fn run_lockstep_seed_with_backend<B, F>(
+pub fn run_lockstep_seed_with_clock_and_backend<B, F>(
     seed: u64,
     steps: usize,
     profile: DstProfile,
+    base_clock_ms: i64,
     make_backend: F,
     violation_seeds_dir: Option<&Path>,
 ) -> SeedRunResult
@@ -4002,16 +4830,15 @@ where
     B: DstBackend,
     F: FnOnce(u64, CapacityProfile, MemoryPolicy) -> Result<B, BackendError>,
 {
-    assert_eq!(
-        profile,
-        DstProfile::A1,
-        "only the a1 profile is implemented in this crate test slice"
+    assert!(
+        matches!(profile, DstProfile::A1 | DstProfile::A1Trunk),
+        "only the a1 and a1_trunk profiles are implemented in this crate test slice"
     );
     let cap = CapacityProfile::for_seed(seed);
     let mut policy_rng = SplitMix64::new(seed);
     let (policy, _) = MemoryPolicy::for_seed(seed, &mut policy_rng);
 
-    let mut model = SpecModel::new(seed, cap, policy);
+    let mut model = SpecModel::new_with_base_clock(seed, cap, policy, base_clock_ms);
     let mut backend = match make_backend(seed, cap, policy) {
         Ok(b) => b,
         Err(err) => {
@@ -4042,7 +4869,11 @@ where
         }
     };
 
-    let ops = generate_a1_workload(seed, steps);
+    let ops = match profile {
+        DstProfile::A1 => generate_a1_workload(seed, steps),
+        DstProfile::A1Trunk => generate_trunk_sqlite_workload(seed, steps),
+        DstProfile::Full => unreachable!("guarded by assert above"),
+    };
     let mut id_map = IdMap::new();
     let mut monitor = StepInvariantMonitor::new(seed, cap);
     let mut violations: Vec<InvariantViolation> = Vec::new();
@@ -4093,12 +4924,14 @@ where
         after_backend_snap: CanonicalStateSnapshot,
         after_backend_digest: String,
         backend_op: A1Operation,
+        model_before_threads: BTreeMap<String, BTreeSet<String>>,
     }
 
     for (step_idx, op) in ops.iter().enumerate() {
         let step_outcome =
             catch_unwind(AssertUnwindSafe(|| -> Result<StepOutcome, BackendError> {
                 let backend_op = id_map.translate_op_to_backend(op);
+                let model_before_threads = model.code_threads.clone();
                 let model_resp = model.apply(op)?;
                 let backend_resp_raw = backend.apply(&backend_op)?;
                 let after_backend_snap = backend.export_state()?;
@@ -4110,6 +4943,7 @@ where
                     after_backend_snap,
                     after_backend_digest,
                     backend_op,
+                    model_before_threads,
                 })
             }));
 
@@ -4119,6 +4953,7 @@ where
             after_backend_snap,
             after_backend_digest,
             backend_op,
+            model_before_threads,
         } = match step_outcome {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(err)) => {
@@ -4156,8 +4991,18 @@ where
             }
         };
 
-        // Bind newly minted IDs before normalizing responses & snapshots.
-        id_map.record_created_ids(op, &model_resp, &backend_resp_raw);
+        // Bind newly minted IDs (bank, epoch, run, record, lineage, thread, payload digest)
+        // strictly on first creation before normalizing responses & snapshots.
+        id_map.record_step_bindings(
+            op,
+            &backend_op,
+            &model_before_threads,
+            &model,
+            &prev_backend_snap.code_threads,
+            &after_backend_snap,
+            &model_resp,
+            &backend_resp_raw,
+        );
 
         coverage.record(&model_resp);
         if matches!(
@@ -4257,6 +5102,29 @@ where
     }
 }
 
+/// Generic lockstep DST driver over any `B: DstBackend` using default `BASE_CLOCK_MS`.
+#[must_use]
+pub fn run_lockstep_seed_with_backend<B, F>(
+    seed: u64,
+    steps: usize,
+    profile: DstProfile,
+    make_backend: F,
+    violation_seeds_dir: Option<&Path>,
+) -> SeedRunResult
+where
+    B: DstBackend,
+    F: FnOnce(u64, CapacityProfile, MemoryPolicy) -> Result<B, BackendError>,
+{
+    run_lockstep_seed_with_clock_and_backend(
+        seed,
+        steps,
+        profile,
+        BASE_CLOCK_MS,
+        make_backend,
+        violation_seeds_dir,
+    )
+}
+
 /// Convenience wrapper running one seed against `ReferenceStoreAdapter`.
 #[must_use]
 pub fn run_lockstep_seed(
@@ -4274,13 +5142,14 @@ pub fn run_lockstep_seed(
     )
 }
 
-/// Run the generic lockstep driver across `seed_start..seed_end`.
+/// Run the generic lockstep driver across `seed_start..seed_end` with an explicit base clock.
 #[must_use]
-pub fn run_seed_range_with_backend<B, F>(
+pub fn run_seed_range_with_clock_and_backend<B, F>(
     seed_start: u64,
     seed_end: u64,
     steps: usize,
     profile: DstProfile,
+    base_clock_ms: i64,
     mut make_backend: F,
     violation_seeds_dir: Option<&Path>,
 ) -> RangeRunSummary
@@ -4298,10 +5167,11 @@ where
     let mut invalid_run_archive_days_rejected = 0usize;
 
     for seed in seed_start..seed_end {
-        let res = run_lockstep_seed_with_backend(
+        let res = run_lockstep_seed_with_clock_and_backend(
             seed,
             steps,
             profile,
+            base_clock_ms,
             &mut make_backend,
             violation_seeds_dir,
         );
@@ -4325,6 +5195,31 @@ where
         max_code_threads_observed,
         invalid_run_archive_days_rejected,
     }
+}
+
+/// Run the generic lockstep driver across `seed_start..seed_end`.
+#[must_use]
+pub fn run_seed_range_with_backend<B, F>(
+    seed_start: u64,
+    seed_end: u64,
+    steps: usize,
+    profile: DstProfile,
+    make_backend: F,
+    violation_seeds_dir: Option<&Path>,
+) -> RangeRunSummary
+where
+    B: DstBackend,
+    F: FnMut(u64, CapacityProfile, MemoryPolicy) -> Result<B, BackendError>,
+{
+    run_seed_range_with_clock_and_backend(
+        seed_start,
+        seed_end,
+        steps,
+        profile,
+        BASE_CLOCK_MS,
+        make_backend,
+        violation_seeds_dir,
+    )
 }
 
 /// Convenience wrapper running `seed_start..seed_end` against `ReferenceStoreAdapter`.
