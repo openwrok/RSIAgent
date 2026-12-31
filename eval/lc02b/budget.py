@@ -1088,6 +1088,18 @@ def verify_reauthorization_and_remaining_values() -> dict[str, Any]:
         if rep["valid"] or "renewal_used_amounts_unavailable" not in missing_records_codes:
             raise AssertionError(f"missing dispatch records were not refused: {missing_records_codes}")
 
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-b01-negrem-") as tmp:
+        rep = build_b01_renewal(
+            Path(tmp),
+            parts={"smoke": 0, "pilot": 0, "canary": 3_360_000, "main": 0},
+            rows=[],
+            prior_settled=0,
+            limit=3_360_000,
+        ).validate()
+        negative_remainder_codes = sorted(_report_error_codes(rep))
+        if rep["valid"] or "renewal_remainder_negative" not in negative_remainder_codes:
+            raise AssertionError(f"negative renewal remainder was not refused: {negative_remainder_codes}")
+
     with tempfile.TemporaryDirectory(prefix="rsia-lc02b-b01-started-") as tmp:
         started_rows = [
             _dispatch_row(1, 15_000_000, part="smoke"),
@@ -1112,6 +1124,15 @@ def verify_reauthorization_and_remaining_values() -> dict[str, Any]:
         main_started_status = s2_entry.get("c_cap_check")
         if main_started_status != "not_checked_main_started":
             raise AssertionError(f"expected not_checked_main_started, got {main_started_status!r}")
+
+    # First authorization carrying a zero part MUST be refused (plan2:D-121 item 41).
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-b02-first-zero-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        repo.put_auth(_make_doc("B-02", tier="balanced", parts=_parts_of(a0b=150_000_000, m2=0)))
+        first_zero_rep = repo.validate()
+        first_zero_codes = sorted(_report_error_codes(first_zero_rep))
+        if first_zero_rep["valid"] or "part_limit_non_positive" not in first_zero_codes:
+            raise AssertionError(f"first authorization with zero part not refused: {first_zero_codes}")
 
     # B-02 seq 2 remaining values & counterexamples.
     def run_b02_case(
@@ -1221,10 +1242,12 @@ def verify_reauthorization_and_remaining_values() -> dict[str, Any]:
             "b01_fixed_part_delta_codes": delta_codes,
             "b01_missing_reserve_codes": missing_reserve_codes,
             "b01_missing_records_codes": missing_records_codes,
+            "b01_negative_remainder_codes": negative_remainder_codes,
             "b01_main_started_accepted": True,
             "b01_main_started_c_cap_status": main_started_status,
         },
         "b02_renewal": {
+            "first_auth_zero_part_codes": first_zero_codes,
             "remaining_70_50_accepted": True,
             "stale_100_50_codes": b02_stale_codes,
             "delta_1_micro_codes": b02_delta_codes,
@@ -1324,6 +1347,182 @@ def verify_bc4_series_scoped_cumulative_cap() -> dict[str, Any]:
     }
 
 
+def verify_exact_budget_boundaries() -> dict[str, Any]:
+    """Verify exact 1-micro-USD line cap, canary ceiling rounding, and 480*C_cap == main boundaries."""
+    # 1) Line cap exact vs +1 micro-USD (parted B-01 and non-parted B-03).
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-cap-b01-ok-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        repo.put_auth(_make_doc("B-01", tier="balanced", limit_usd_micros=720_000_000))
+        b01_ok = repo.validate()
+        if not b01_ok["valid"]:
+            raise AssertionError(f"B-01 exact line cap rejected: {b01_ok}")
+
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-cap-b01-plus1-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        over_limit = 720_000_001
+        repo.put_auth(
+            _make_doc(
+                "B-01",
+                tier="balanced",
+                limit_usd_micros=over_limit,
+                parts=_gate0_formula_parts(over_limit, BALANCED_PRICES),
+            )
+        )
+        b01_plus1 = repo.validate()
+        b01_plus1_codes = sorted(_report_error_codes(b01_plus1))
+        if b01_plus1["valid"] or "limit_exceeds_line_cap" not in b01_plus1_codes:
+            raise AssertionError(f"B-01 +1 micro over line cap not refused: {b01_plus1_codes}")
+
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-cap-b03-ok-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        repo.put_auth(_make_doc("B-03", tier="balanced", limit_usd_micros=100_000_000))
+        b03_ok = repo.validate()
+        if not b03_ok["valid"]:
+            raise AssertionError(f"B-03 exact line cap rejected: {b03_ok}")
+
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-cap-b03-plus1-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        repo.put_auth(_make_doc("B-03", tier="balanced", limit_usd_micros=100_000_001))
+        b03_plus1 = repo.validate()
+        b03_plus1_codes = sorted(_report_error_codes(b03_plus1))
+        if b03_plus1["valid"] or "limit_exceeds_line_cap" not in b03_plus1_codes:
+            raise AssertionError(f"B-03 +1 micro over line cap not refused: {b03_plus1_codes}")
+
+    # 2) Canary ceiling rounding (non-divisible < .5 strictly rounds UP; exact divisibility stays exact).
+    ceil_1_1 = vba.compute_canary_limit_usd_micros(1, 1)
+    exact_125_250 = vba.compute_canary_limit_usd_micros(125, 250)
+    ceil_2m_10m_plus1 = vba.compute_canary_limit_usd_micros(2_000_000, 10_000_001)
+    if ceil_1_1 != 2 or exact_125_250 != 240 or ceil_2m_10m_plus1 != 6_720_001:
+        raise AssertionError(
+            f"unexpected canary ceiling outputs: {(ceil_1_1, exact_125_250, ceil_2m_10m_plus1)!r}"
+        )
+
+    custom_prices = (2_000_000, 10_000_001)
+    custom_snap = _price_snapshot_obj(*custom_prices)
+    custom_sha = _sha256_jcs(custom_snap)
+    doc_ceil = _make_doc(
+        "B-01",
+        tier="balanced",
+        price_snapshot_sha256=custom_sha,
+        parts=_parts_of(
+            smoke=15_000_000,
+            pilot=120_000_000,
+            canary=ceil_2m_10m_plus1,
+            main=720_000_000 - 135_000_000 - ceil_2m_10m_plus1,
+        ),
+    )
+    doc_ceil_codes = {
+        err["code"]
+        for err in vba.validate_authorization_document(
+            doc_ceil, price_snapshots={custom_sha: custom_prices}
+        )
+    }
+    if "canary_part_mismatch" in doc_ceil_codes or "part_formula_mismatch" in doc_ceil_codes:
+        raise AssertionError(f"canary ceiling value unexpectedly triggered canary fault: {sorted(doc_ceil_codes)}")
+
+    doc_floor = _make_doc(
+        "B-01",
+        tier="balanced",
+        price_snapshot_sha256=custom_sha,
+        parts=_parts_of(
+            smoke=15_000_000,
+            pilot=120_000_000,
+            canary=ceil_2m_10m_plus1 - 1,
+            main=720_000_000 - 135_000_000 - (ceil_2m_10m_plus1 - 1),
+        ),
+    )
+    doc_floor_codes = sorted(
+        {
+            err["code"]
+            for err in vba.validate_authorization_document(
+                doc_floor, price_snapshots={custom_sha: custom_prices}
+            )
+        }
+    )
+    if "canary_part_mismatch" not in doc_floor_codes or "part_formula_mismatch" not in doc_floor_codes:
+        raise AssertionError(f"canary floor value was not refused: {doc_floor_codes}")
+
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-canary-exp-ok-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        repo.put_auth(_make_doc("B-01", tier="balanced"))
+        exp_ok = repo.validate(expected_canary_micros=6_720_000)
+        if not exp_ok["valid"]:
+            raise AssertionError(f"exact expected_canary_micros rejected: {exp_ok}")
+
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-canary-exp-plus1-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        repo.put_auth(_make_doc("B-01", tier="balanced"))
+        exp_bad = repo.validate(expected_canary_micros=6_720_001)
+        exp_bad_codes = sorted(_report_error_codes(exp_bad))
+        if exp_bad["valid"] or "canary_part_mismatch" not in exp_bad_codes:
+            raise AssertionError(f"expected_canary_micros +1 not refused: {exp_bad_codes}")
+
+    # 3) 480 * C_cap == main (exact accepted) vs 480 * C_cap == main + 1 (rejected by 1 micro-USD).
+    c_cap_exact = 1_200_000
+    main_exact = 480 * c_cap_exact  # 576_000_000
+    limit_exact = vba.SMOKE_PART_USD_MICROS + vba.PILOT_PART_USD_MICROS + 6_720_000 + main_exact  # 717_720_000
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-main-eq-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        reg_id = "g0-20270115-eq"
+        repo.put_auth(
+            _make_doc(
+                "B-01",
+                tier="balanced",
+                registration_id=reg_id,
+                limit_usd_micros=limit_exact,
+                parts=_gate0_formula_parts(limit_exact, BALANCED_PRICES),
+            )
+        )
+        repo.write_caps(reg_id, c_cap_exact)
+        main_eq_rep = repo.validate(require_caps=(reg_id,))
+        if not main_eq_rep["valid"]:
+            raise AssertionError(f"480*C_cap == main unexpectedly rejected: {main_eq_rep}")
+
+    with tempfile.TemporaryDirectory(prefix="rsia-lc02b-main-short1-") as tmp:
+        repo = _SyntheticBudgetRepo(Path(tmp) / "repo")
+        reg_id = "g0-20270115-short1"
+        short_limit = limit_exact - 1  # 717_719_999 -> main == 575_999_999 == 480*C_cap - 1
+        repo.put_auth(
+            _make_doc(
+                "B-01",
+                tier="balanced",
+                registration_id=reg_id,
+                limit_usd_micros=short_limit,
+                parts=_gate0_formula_parts(short_limit, BALANCED_PRICES),
+            )
+        )
+        repo.write_caps(reg_id, c_cap_exact)
+        main_short_rep = repo.validate(require_caps=(reg_id,))
+        main_short_codes = sorted(_report_error_codes(main_short_rep))
+        if main_short_rep["valid"] or "c_cap_exceeds_main" not in main_short_codes:
+            raise AssertionError(f"480*C_cap == main + 1 not refused: {main_short_codes}")
+
+    return {
+        "status": "ok",
+        "line_cap": {
+            "b01_exact_accepted": True,
+            "b01_plus1_codes": b01_plus1_codes,
+            "b03_exact_accepted": True,
+            "b03_plus1_codes": b03_plus1_codes,
+        },
+        "canary_ceiling": {
+            "ceil_1_1": ceil_1_1,
+            "exact_125_250": exact_125_250,
+            "ceil_2m_10m_plus1": ceil_2m_10m_plus1,
+            "doc_ceil_no_canary_fault": True,
+            "doc_floor_codes": doc_floor_codes,
+            "expected_canary_exact_accepted": True,
+            "expected_canary_plus1_codes": exp_bad_codes,
+        },
+        "main_vs_480_c_cap": {
+            "c_cap_usd_micros": c_cap_exact,
+            "main_exact_usd_micros": main_exact,
+            "exact_equal_accepted": True,
+            "short_by_1_micro_codes": main_short_codes,
+        },
+    }
+
+
 def run_all_budget_checks() -> dict[str, Any]:
     """Run the full offline synthetic budget verification suite (plan2:LC-02b)."""
     return {
@@ -1334,5 +1533,6 @@ def run_all_budget_checks() -> dict[str, Any]:
             "f2b_g007_assertions": verify_f2b_g007_assertions(),
             "reauthorization_and_remaining_values": verify_reauthorization_and_remaining_values(),
             "bc4_series_scoped_cumulative_cap": verify_bc4_series_scoped_cumulative_cap(),
+            "exact_budget_boundaries": verify_exact_budget_boundaries(),
         },
     }

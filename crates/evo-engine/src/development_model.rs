@@ -15,10 +15,10 @@ use super::{
     DevelopmentRunReceiptV1, DevelopmentSide, EXECUTION_OUTPUT_KIND, EXECUTION_RECEIPT_KIND,
     GRADER_RECEIPT_KIND, JOB_STOPPED_RELEASE, REGISTERED_EXECUTION_REQUEST_SCHEMA,
     RUN_RECEIPT_KIND, VerifiedDevelopmentTaskOutcome, admit_dispatch, admit_reservation,
-    budget_call_ref_id, claim_refused, cost_state_from_call, digest, execution_budget_call_id,
-    execution_output_id, get_record, grader_receipt_id, need_record, pair_source_changed,
-    put_record, require_live_sources, run_receipt_id, side_bundle_digest, storage_id,
-    typed_receipt_closure, valid_time, validate_output_artifact,
+    budget_call_ref_id, claim_refused, cost_state_from_call, digest, execution_output_id,
+    get_record, grader_receipt_id, need_record, pair_source_changed, put_record,
+    require_live_sources, run_receipt_id, side_bundle_digest, storage_id, typed_receipt_closure,
+    valid_time, validate_output_artifact,
 };
 use crate::compiler::{LoadedAuthenticatedBundleRecord, ReadBundle};
 use crate::evidence::load_stored_source;
@@ -29,6 +29,7 @@ use crate::optimization::{
     validate_development_request,
 };
 use crate::routed_transport::{DevelopmentChatPayload, RoutedServiceTransport};
+use crate::service_registration::verify_stored_registration;
 use async_trait::async_trait;
 use evo_core::contract::RunProjection;
 use evo_core::evaluation::DataUse;
@@ -37,6 +38,8 @@ use evo_core::evaluation::config_precedence_generator::{
 };
 use evo_core::evaluation::config_precedence_oracle::oracle_answer;
 use evo_core::evidence::Purpose;
+use evo_core::model_protocol::{ModelProtocolId, routed_sampling_digest_v1};
+use evo_core::routing::{RoutingStage, ServicePrice, StageRoute, price_set_version};
 use evo_core::{Context, Error, Result, Role, fingerprint, hash, identifier, text};
 use evo_storage::budget::{
     BudgetArtifact, BudgetCallFence, BudgetCallRecord, BudgetCallRef, BudgetCallReservation,
@@ -49,7 +52,7 @@ use evo_storage::routing::ServiceState;
 use evo_storage::{Session, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const MODEL_PROJECTION_CONTROL_SCHEMA: &str = "rsia.model_projection_control.v1";
@@ -64,10 +67,12 @@ const MAX_MODEL_PROJECTION_TASKS: usize = 64;
 const MAX_ANSWER_FILE_LINES: usize = 8;
 const MAX_ANSWER_LINE_BYTES: usize = 256;
 const MODEL_PROJECTION_SYSTEM_CONTRACT_V1: &str = "You are solving a development evaluation task. \
-Follow the provided skill projection when applicable and end your response with a final line of \
-the exact form `ANSWER: <answer>`.";
+Follow the provided skill projection when applicable and follow the exact output format rules in \
+the user prompt. End your response with a final line of the exact form \
+`ANSWER: <compact JSON object>` with no trailing text or code fences.";
 
 pub(crate) const MODEL_EXECUTION_RECEIPT_PREFIX: &str = "devmexec-";
+const MODEL_BUDGET_CALL_PREFIX: &str = "devmcall-";
 
 /// Fixed model-projection runner contract declaring `projection_consumed`
 /// (plan2:D-97, plan2:D-123).
@@ -160,8 +165,31 @@ fn render_selector_task_prompt(case: &GeneratedConfigCase) -> Result<String> {
     Ok(format!(
         "Resolve the configuration precedence task below.\n\
          Task material JSON:\n{material}\n\
-         End your response with a final line of the exact form:\n\
-         ANSWER: <compact six-field JSON answer>"
+         Output format rules (exact byte match on the final ANSWER line):\n\
+         1. Emit a single compact JSON object (no whitespace after `:` or `,`, no code fences) on \
+         the final line prefixed by `ANSWER: `.\n\
+         2. Include all six fields in this exact fixed key order: \
+         `key`, `present`, `value`, `source_layer`, `source_path`, `json_pointer`.\n\
+         3. Field rules:\n\
+            - `key`: RFC 6901 JSON Pointer string built from `query_segments` (prefix each segment \
+         with `/`, escaping `~` as `~0` and `/` as `~1`).\n\
+            - `present`: boolean `true` when an effective value is found across `layers` (ordered \
+         highest precedence first; for `key_type` `\"text_null_inherits\"`, a `null` value inherits \
+         from lower layers, whereas for `\"nullable_text\"`, `null` is a present explicit value), \
+         otherwise `false`.\n\
+            - `value`: the winning JSON value when `present` is `true` (may be `null` for \
+         `\"nullable_text\"`), or `null` when `present` is `false`.\n\
+            - `source_layer`: winning file's `logical_id` string when `present` is `true`, or \
+         `null` when `present` is `false`.\n\
+            - `source_path`: winning file's `source_path` string when `present` is `true`, or \
+         `null` when `present` is `false`.\n\
+            - `json_pointer`: identical string to `key` when `present` is `true`, or `null` when \
+         `present` is `false`.\n\
+         4. Nested value ordering: if `value` is a JSON object, sort its keys recursively in \
+         lexicographical (UTF-8 / Unicode code-point) order; if `value` is a JSON array, preserve \
+         element order.\n\
+         Final line skeleton:\n\
+         ANSWER: {{\"key\":<string>,\"present\":<bool>,\"value\":<json>,\"source_layer\":<string|null>,\"source_path\":<string|null>,\"json_pointer\":<string|null>}}"
     ))
 }
 
@@ -816,24 +844,50 @@ pub(super) fn validate_control_envelope(
     Ok(())
 }
 
-/// Receipt id keyed by `(scope_id, task_id, bundle_digest)` so receipts are
-/// reused within one step/control scope and never across distinct jobs or
-/// worlds (plan2:D-97, plan2:D-123).
+/// Receipt id keyed by `(step_scope, task_id, bundle_digest)` so receipts are
+/// reused within one step scope and never across distinct jobs or worlds
+/// (plan2:D-97, plan2:D-123).
 pub fn model_projection_execution_receipt_id(
-    scope_id: &str,
+    step_scope: &str,
     task_id: &str,
     bundle_digest: &str,
 ) -> Result<String> {
-    identifier(scope_id)?;
+    identifier(step_scope)?;
     identifier(task_id)?;
     digest(bundle_digest, "bundle_digest")?;
     Ok(format!(
         "{MODEL_EXECUTION_RECEIPT_PREFIX}{}",
         fingerprint(&(
             MODEL_PROJECTION_CONTROL_SCHEMA,
-            scope_id,
+            step_scope,
             task_id,
             bundle_digest
+        ))?
+    ))
+}
+
+/// Independent budget call id keyed by `(step_scope, job_id, task_id, side)`
+/// so a job's retries/recovery address the same reservation while execution
+/// receipts remain keyed independently by `(step_scope, task_id, bundle_digest)`
+/// (plan2:D-97, plan2:D-123).
+pub fn model_projection_budget_call_id(
+    step_scope: &str,
+    job_id: &str,
+    task_id: &str,
+    side: DevelopmentSide,
+) -> Result<String> {
+    identifier(step_scope)?;
+    identifier(job_id)?;
+    identifier(task_id)?;
+    Ok(format!(
+        "{MODEL_BUDGET_CALL_PREFIX}{}",
+        fingerprint(&(
+            MODEL_PROJECTION_CONTROL_SCHEMA,
+            "budget_call",
+            step_scope,
+            job_id,
+            task_id,
+            side
         ))?
     ))
 }
@@ -1204,7 +1258,12 @@ pub(super) async fn verify_management_budget_call(
         || call.billing_scope != c.record.billing_scope
         || call.actual_input_digest != fingerprint(&original)?
         || call.call_id
-            != execution_budget_call_id(&request.request_id, &task.task_id, original.side)?
+            != model_projection_budget_call_id(
+                &request.request_id,
+                &request.episode_id,
+                &task.task_id,
+                original.side,
+            )?
         || call.stage != BudgetStage::DevelopmentExecution
     {
         return Err(unknown());
@@ -1250,7 +1309,12 @@ async fn verify_side(
         || receipt.bundle_digest != bundle_digest
         || receipt.environment_digest != request.environment_digest
         || receipt.budget_call_id
-            != execution_budget_call_id(&receipt.request_id, &task.task_id, receipt.side)?
+            != model_projection_budget_call_id(
+                &receipt.request_id,
+                &receipt.episode_id,
+                &task.task_id,
+                receipt.side,
+            )?
         || receipt.output_artifact_id
             != execution_output_id(&receipt.request_id, &task.task_id, receipt.side)?
         || receipt.execution_provenance != DevelopmentExecutionProvenance::RegisteredPureFunction
@@ -1558,6 +1622,276 @@ impl ModelProjectionDevelopmentRunner {
     }
 }
 
+#[derive(Deserialize)]
+struct RoutingServicePriceFields {
+    input_micros_per_mtok: u64,
+    output_micros_per_mtok: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreconditionMode {
+    Reserve,
+    Reuse,
+}
+
+fn live_root_available_micros(root: &RootBudgetRecord) -> Result<u128> {
+    let used = root
+        .spent_micros
+        .checked_add(root.reserved_micros)
+        .ok_or(Error::Budget)?;
+    if used < 0 || root.total_limit_micros < used {
+        return Ok(0);
+    }
+    u128::try_from(root.total_limit_micros - used).map_err(|_| Error::Budget)
+}
+
+async fn check_active_routing_binding(
+    s: &mut Session,
+    ctx: &Context,
+    wire: &DevelopmentChatPayload,
+    transport: &RoutedServiceTransport,
+) -> Result<Option<&'static str>> {
+    let Some(binding) = s.current_routing_binding(ctx).await? else {
+        return Ok(None);
+    };
+    let StageRoute::Service { service_id } =
+        binding.policy.route(RoutingStage::DevelopmentExecution)
+    else {
+        return Ok(Some("configuration_mismatch"));
+    };
+    if service_id != transport.service_id() {
+        return Ok(Some("configuration_mismatch"));
+    }
+    let Some(reg) = binding.services.get(service_id) else {
+        return Ok(Some("configuration_mismatch"));
+    };
+    if reg.retired {
+        return Ok(Some("routing_service_retired"));
+    }
+    let verified = verify_stored_registration(ctx.namespace(), reg)?;
+    if !verified.transport_is_current() {
+        return Ok(Some("routing_service_code_changed"));
+    }
+    if reg.model_digest != transport.model_digest() {
+        return Ok(Some("configuration_mismatch"));
+    }
+    let bound_sampling = routed_sampling_digest_v1(
+        ModelProtocolId::ChatCompletionsNonstreamV1,
+        binding.policy.sampling_profile(),
+    )?;
+    if bound_sampling != wire.sampling_digest {
+        return Ok(Some("configuration_mismatch"));
+    }
+    let mut prices = BTreeMap::new();
+    for id in binding.policy.service_ids() {
+        let Some(srv) = binding.services.get(id) else {
+            return Ok(Some("configuration_mismatch"));
+        };
+        let stored = verify_stored_registration(ctx.namespace(), srv)?.0;
+        let price: RoutingServicePriceFields =
+            serde_json::from_value(stored.price).map_err(|_| Error::Internal)?;
+        prices.insert(
+            id.to_owned(),
+            ServicePrice {
+                input_micros_per_mtok: price.input_micros_per_mtok,
+                output_micros_per_mtok: price.output_micros_per_mtok,
+            },
+        );
+    }
+    if price_set_version(&binding.policy, &prices)? != transport.pricing_version() {
+        return Ok(Some("configuration_mismatch"));
+    }
+    Ok(None)
+}
+
+/// Shared live precondition check run before a new budget reservation AND
+/// before reusing an existing execution receipt (plan2:D-97, plan2:D-123).
+async fn verify_live_execution_preconditions(
+    s: &mut Session,
+    ctx: &Context,
+    c: &ModelControl,
+    wire: &DevelopmentChatPayload,
+    transport: &RoutedServiceTransport,
+    mode: PreconditionMode,
+) -> Result<i64> {
+    match s.service_state(ctx, transport.service_id()).await? {
+        ServiceState::Active => {}
+        ServiceState::Retired => return Err(Error::Conflict("routing_service_retired".into())),
+        ServiceState::Unregistered => {
+            return Err(Error::Conflict("configuration_mismatch".into()));
+        }
+    }
+    if let Some(code) = check_active_routing_binding(s, ctx, wire, transport).await? {
+        return Err(Error::Conflict(code.into()));
+    }
+    let live_root = s
+        .root_budget(ctx, &c.record.billing_scope)
+        .await?
+        .ok_or(Error::Budget)?;
+    if live_root.root_budget_id != c.record.root_budget_id {
+        return Err(Error::Budget);
+    }
+    if live_root.currency != transport.currency()
+        || live_root.pricing_version != transport.pricing_version()
+    {
+        return Err(Error::Conflict("configuration_mismatch".into()));
+    }
+    if live_root.stopped {
+        return Err(Error::Cancelled);
+    }
+    let live = live_root.per_call_cap_micros;
+    let stage_limit = s
+        .root_stage_per_call_limit(
+            ctx,
+            &c.record.billing_scope,
+            BudgetStage::DevelopmentExecution,
+        )
+        .await?;
+    let max_cost_micros = match stage_limit {
+        StagePerCallLimit::Allocated(limit) if limit > 0 => limit.min(live),
+        StagePerCallLimit::NoPlan => live,
+        StagePerCallLimit::Unallocated | StagePerCallLimit::Allocated(_) => match mode {
+            PreconditionMode::Reuse => return Err(Error::Budget),
+            PreconditionMode::Reserve => live,
+        },
+    };
+    if max_cost_micros <= 0 {
+        return Err(Error::Budget);
+    }
+    if transport
+        .worst_case_micros_for_wire(&wire.wire_utf8)
+        .map_or(true, |bound| bound > max_cost_micros)
+    {
+        return Err(Error::Conflict("configuration_mismatch".into()));
+    }
+    if mode == PreconditionMode::Reuse {
+        let available = live_root_available_micros(&live_root)?;
+        let needed = u128::try_from(max_cost_micros).map_err(|_| Error::Budget)?;
+        if available < needed {
+            return Err(Error::Budget);
+        }
+        if let Some(active_plan) = s
+            .active_root_stage_plan(ctx, &c.record.billing_scope)
+            .await?
+        {
+            let Some(control_ref) = s
+                .root_stage_plan_control_ref(ctx, CONTROL_KIND, &c.record.id)
+                .await?
+            else {
+                return Err(Error::Budget);
+            };
+            if control_ref.billing_scope != c.record.billing_scope
+                || control_ref.binding_seq != active_plan.seq
+                || control_ref.plan_digest != active_plan.plan_digest
+            {
+                return Err(Error::Budget);
+            }
+        }
+    }
+    Ok(max_cost_micros)
+}
+
+/// Checks upfront that the live root budget has enough remaining balance for
+/// every un-reused, un-reserved `(task, side)` pair (`2 * tasks * per_call_reserve`
+/// on a fresh run) before any dispatch occurs.
+async fn verify_upfront_budget_balance(
+    s: &mut Session,
+    ctx: &Context,
+    c: &ModelControl,
+    request: &DevelopmentRunRequest,
+) -> Result<()> {
+    let mut pending_new_calls: u128 = 0;
+    for task in &c.record.tasks {
+        for side in [DevelopmentSide::Parent, DevelopmentSide::Candidate] {
+            let bundle_digest = side_bundle_digest(request, side);
+            let receipt_id = model_projection_execution_receipt_id(
+                receipt_scope_id(c, request),
+                &task.task_id,
+                bundle_digest,
+            )?;
+            if get_record::<serde_json::Value>(s, ctx, EXECUTION_RECEIPT_KIND, &receipt_id)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            let call_id = model_projection_budget_call_id(
+                &request.request_id,
+                &request.episode_id,
+                &task.task_id,
+                side,
+            )?;
+            if s.budget_call(ctx, &c.record.billing_scope, &call_id)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            pending_new_calls = pending_new_calls.checked_add(1).ok_or(Error::Budget)?;
+        }
+    }
+    if pending_new_calls == 0 {
+        return Ok(());
+    }
+    let live_root = s
+        .root_budget(ctx, &c.record.billing_scope)
+        .await?
+        .ok_or(Error::Budget)?;
+    if live_root.root_budget_id != c.record.root_budget_id {
+        return Err(Error::Budget);
+    }
+    if live_root.stopped {
+        return Err(Error::Cancelled);
+    }
+    let live = live_root.per_call_cap_micros;
+    let per_call_reserve = match s
+        .root_stage_per_call_limit(
+            ctx,
+            &c.record.billing_scope,
+            BudgetStage::DevelopmentExecution,
+        )
+        .await?
+    {
+        StagePerCallLimit::Allocated(limit) if limit > 0 => limit.min(live),
+        _ => live,
+    };
+    if per_call_reserve <= 0 {
+        return Err(Error::Budget);
+    }
+    let required = pending_new_calls
+        .checked_mul(u128::try_from(per_call_reserve).map_err(|_| Error::Budget)?)
+        .ok_or(Error::Budget)?;
+    let available = live_root_available_micros(&live_root)?;
+    if available < required {
+        return Err(Error::Budget);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_dispatched_side(
+    store: &Store,
+    ctx: &Context,
+    request: &DevelopmentRunRequest,
+    task: &ModelProjectionTaskV1,
+    side: DevelopmentSide,
+    decision: &BudgetDispatchDecision,
+    fence: &BudgetCallFence,
+    wire: &DevelopmentChatPayload,
+    transport: &RoutedServiceTransport,
+    now: i64,
+    authority: DispatchAuthority<'_>,
+) -> Result<String> {
+    if !decision.new_dispatch {
+        extract_settled_output(store, ctx, &decision.call, now).await
+    } else {
+        send_and_settle(
+            store, ctx, request, task, side, decision, fence, wire, transport, authority,
+        )
+        .await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_side(
     store: &Store,
@@ -1576,7 +1910,7 @@ async fn execute_side(
 ) -> Result<DevelopmentExecutionReceiptV1> {
     let side_case = (task, case, side);
     if let Some(receipt) =
-        crate::boxed(|| adopt_side(store, ctx, c, request, side_case, authority)).await?
+        crate::boxed(|| adopt_side(store, ctx, c, request, side_case, transport, authority)).await?
     {
         return Ok(receipt);
     }
@@ -1620,23 +1954,20 @@ async fn execute_side(
                 )
             })
             .await?;
-            if !decision.new_dispatch {
-                extract_settled_output(store, ctx, &decision.call, now).await?
-            } else {
-                send_and_settle(
-                    store,
-                    ctx,
-                    request,
-                    task,
-                    side,
-                    &decision,
-                    &dispatch_fence,
-                    &wire,
-                    transport,
-                    authority,
-                )
-                .await?
-            }
+            complete_dispatched_side(
+                store,
+                ctx,
+                request,
+                task,
+                side,
+                &decision,
+                &dispatch_fence,
+                &wire,
+                transport,
+                now,
+                authority,
+            )
+            .await?
         }
         BudgetCallState::Finalized => extract_settled_output(store, ctx, &call, now).await?,
         BudgetCallState::Dispatched | BudgetCallState::Uncertain => {
@@ -1710,6 +2041,7 @@ async fn adopt_side(
         &GeneratedConfigCase,
         DevelopmentSide,
     ),
+    transport: &RoutedServiceTransport,
     authority: DispatchAuthority<'_>,
 ) -> Result<Option<DevelopmentExecutionReceiptV1>> {
     let (task, case, side) = side_case;
@@ -1727,15 +2059,51 @@ async fn adopt_side(
     .is_some()
     {
         let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
+        let (_, wire) = freeze_request(c, request, &current, task, case, side, transport)?;
+        crate::boxed(|| {
+            verify_live_execution_preconditions(
+                &mut s,
+                ctx,
+                c,
+                &wire,
+                transport,
+                PreconditionMode::Reuse,
+            )
+        })
+        .await?;
         let verified =
             crate::boxed(|| verify_side(&mut s, ctx, c, request, &current, (task, case), side))
                 .await?;
+        let call = crate::boxed(|| {
+            s.budget_call(
+                ctx,
+                &c.record.billing_scope,
+                &verified.receipt.budget_call_id,
+            )
+        })
+        .await?
+        .ok_or(Error::NotFound)?;
+        let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
+        let stored: ModelProjectionExecutionRequestV1 =
+            serde_json::from_str(&artifact.body).map_err(|_| Error::Forbidden)?;
+        if stored.service_id != transport.service_id()
+            || stored.model_digest != transport.model_digest()
+            || stored.sampling_digest != wire.sampling_digest
+            || stored.wire_payload_digest != wire.payload_digest
+            || call.actual_model_digest.as_deref() != Some(transport.model_digest())
+        {
+            return Err(Error::Conflict("configuration_mismatch".into()));
+        }
+        match &verified.receipt.cost_state {
+            DevelopmentCostState::Known {
+                currency,
+                pricing_version,
+                ..
+            } if currency == transport.currency()
+                && pricing_version == transport.pricing_version() => {}
+            _ => return Err(Error::Conflict("configuration_mismatch".into())),
+        }
         if let Some(claim) = authority.claim {
-            let id = &verified.receipt.budget_call_id;
-            let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, id))
-                .await?
-                .ok_or(Error::NotFound)?;
-            let artifact = call.request_artifact.as_ref().ok_or(Error::NotFound)?;
             crate::boxed(|| claim.require_call(&mut s, &call, artifact)).await?;
             crate::boxed(|| claim.admit_new(&mut s)).await?;
         }
@@ -1767,7 +2135,12 @@ async fn reserve_side(
     let (task, case, side) = side_case;
     let mut s = crate::boxed(|| store.session()).await?;
     let request_digest = fingerprint(frozen)?;
-    let call_id = execution_budget_call_id(&request.request_id, &task.task_id, side)?;
+    let call_id = model_projection_budget_call_id(
+        &request.request_id,
+        &request.episode_id,
+        &task.task_id,
+        side,
+    )?;
     let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
     let (recomputed, _) = freeze_request(c, request, &current, task, case, side, transport)?;
     if fingerprint(&recomputed)? != request_digest {
@@ -1775,34 +2148,20 @@ async fn reserve_side(
     }
     let existing = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id)).await?;
     let new_call = existing.is_none();
-    if new_call {
-        match s.service_state(ctx, transport.service_id()).await? {
-            ServiceState::Active => {}
-            ServiceState::Retired => return Err(Error::Conflict("routing_service_retired".into())),
-            ServiceState::Unregistered => {
-                return Err(Error::Conflict("configuration_mismatch".into()));
-            }
-        }
-    }
     let max_cost_micros = if let Some(existing_call) = &existing {
         existing_call.reserved_micros
     } else {
-        let live_root = s
-            .root_budget(ctx, &c.record.billing_scope)
-            .await?
-            .ok_or(Error::Budget)?;
-        let live = live_root.per_call_cap_micros;
-        match s
-            .root_stage_per_call_limit(
+        crate::boxed(|| {
+            verify_live_execution_preconditions(
+                &mut s,
                 ctx,
-                &c.record.billing_scope,
-                BudgetStage::DevelopmentExecution,
+                c,
+                wire,
+                transport,
+                PreconditionMode::Reserve,
             )
-            .await?
-        {
-            StagePerCallLimit::Allocated(limit) if limit > 0 => limit.min(live),
-            _ => live,
-        }
+        })
+        .await?
     };
     let reservation = BudgetCallReservation {
         billing_scope: c.record.billing_scope.clone(),
@@ -1861,18 +2220,6 @@ async fn reserve_side(
             return Err(refusal.into_reservation_error());
         }
     };
-    // Refuse before commit if the live cap cannot cover worst-case cost.
-    if new_call
-        && transport
-            .worst_case_micros_for_wire(&wire.wire_utf8)
-            .is_ok_and(|bound| bound > max_cost_micros)
-        || (new_call
-            && transport
-                .worst_case_micros_for_wire(&wire.wire_utf8)
-                .is_err())
-    {
-        return Err(Error::Conflict("configuration_mismatch".into()));
-    }
     crate::boxed(|| require_call_sources(&mut s, ctx, c, &call, new_call)).await?;
     if let Some(claim) = authority.claim {
         let artifact = reservation
@@ -1969,14 +2316,20 @@ async fn begin_model_dispatch(
             ServiceState::Retired => Some("routing_service_retired"),
             ServiceState::Unregistered => Some("configuration_mismatch"),
         };
-        let cap_refusal = (live_root.currency != transport.currency()
+        let binding_refusal = if service_refusal.is_none() {
+            crate::boxed(|| check_active_routing_binding(&mut s, ctx, wire, transport)).await?
+        } else {
+            None
+        };
+        let cap_refusal = (live_root.root_budget_id != c.record.root_budget_id
+            || live_root.currency != transport.currency()
             || live_root.pricing_version != transport.pricing_version()
             || call.reserved_micros > live_root.per_call_cap_micros
             || transport
                 .worst_case_micros_for_wire(&wire.wire_utf8)
                 .map_or(true, |bound| bound > call.reserved_micros))
         .then_some("configuration_mismatch");
-        if let Some(code) = service_refusal.or(cap_refusal) {
+        if let Some(code) = service_refusal.or(binding_refusal).or(cap_refusal) {
             let reason = format!("development_pre_dispatch_v1.{code}");
             crate::boxed(|| s.release_undispatched_budget_call(ctx, fence, &reason)).await?;
             s.commit().await?;
@@ -2233,7 +2586,12 @@ async fn record_side(
     let (task, _, side) = side_case;
     let output_digest = hash(output_utf8.as_bytes());
     let request_digest = fingerprint(frozen)?;
-    let call_id = execution_budget_call_id(&request.request_id, &task.task_id, side)?;
+    let call_id = model_projection_budget_call_id(
+        &request.request_id,
+        &request.episode_id,
+        &task.task_id,
+        side,
+    )?;
     let bundle_digest = side_bundle_digest(request, side);
     let receipt_id = model_projection_execution_receipt_id(
         receipt_scope_id(c, request),
@@ -2468,6 +2826,8 @@ impl DevRunner for ModelProjectionDevelopmentRunner {
         let (c, root) = crate::boxed(|| self.control()).await?;
         let mut s = crate::boxed(|| self.store.session()).await?;
         let bundles = crate::boxed(|| load_bundles(&mut s, &self.executor, &c, &request)).await?;
+        crate::boxed(|| verify_upfront_budget_balance(&mut s, &self.executor, &c, &request))
+            .await?;
         s.commit().await?;
         let mut results = Vec::with_capacity(c.record.tasks.len());
         let mut executions = BTreeSet::new();
@@ -2882,4 +3242,1050 @@ pub async fn verify_model_projection_run(
     verify_current_run_in_session(&mut s, ctx, &run).await?;
     s.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::{compile_current_in_session, persist_current_authenticated_bundle};
+    use crate::evidence::{StoredRunRecord, StoredTraceAuthority, store_trace_authority};
+    use crate::formal_authority::{
+        CompilerInputRequest, EmptyRootAuthorization, FormalRegistry, FrozenCompilerProfile,
+        HOST_SCHEMA, PROFILE_SCHEMA, PROVIDER_SCHEMA, ROOT_SCHEMA, RegisteredExternalProvider,
+        RegisteredFormalHost, empty_root_strategy,
+    };
+    use crate::optimization::StageDependency;
+    use crate::service_registration::{
+        ServiceRegisterRequest, parse_service_register_request, registration_record,
+        transport_code_digest,
+    };
+    use evo_core::Strategy;
+    use evo_core::contract::{
+        HostCapabilities, ImproverPatch, PatchOp, Profile, SkillPatch, SkillSnapshot,
+        SystemSnapshot,
+    };
+    use evo_core::evaluation::config_precedence_generator::build_descriptive_catalog;
+    use evo_core::evidence::{ExecutionAttestation, TaskOrigin};
+    use evo_core::optimization::{OptimizationTrace, TraceOutcome};
+    use evo_core::routing::SamplingProfile;
+    use evo_storage::budget::{RootBudgetAuthorization, parse_root_budget_amend};
+    use evo_storage::routing::ServiceRegistration;
+    use evo_storage::sqlx;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct UnitLoopback {
+        endpoint: String,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl UnitLoopback {
+        fn spawn(reply: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let raw = loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        bytes.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&bytes[..pos]);
+                            let len = head
+                                .lines()
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let start = pos + 4;
+                            if bytes.len() >= start + len {
+                                break bytes[start..start + len].to_vec();
+                            }
+                        }
+                        if n == 0 {
+                            return;
+                        }
+                    };
+                    let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                    let count = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let model = parsed["model"].as_str().unwrap();
+                    let body = json!({
+                        "id": format!("unit-dev-{count}"),
+                        "model": model,
+                        "choices": [{"message": {"content": &reply}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+                    })
+                    .to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Self { endpoint, hits }
+        }
+
+        fn count(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    struct UnitWorld {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        store: Store,
+        admin: Context,
+        executor: Context,
+        control: ModelControl,
+        root: RootBudgetRecord,
+        request: DevelopmentRunRequest,
+        bundles: Box<ModelBundles>,
+        transport: RoutedServiceTransport,
+    }
+
+    fn make_service_registration(
+        service_id: &str,
+        endpoint: &str,
+        model: &str,
+        sampling: &str,
+    ) -> ServiceRegistration {
+        let ServiceRegisterRequest::Register(desc) = parse_service_register_request(&json!({
+            "request_key": format!("reg-{service_id}"),
+            "service_id": service_id,
+            "protocol": "chat_completions_nonstream_v1",
+            "endpoint": endpoint,
+            "model": model,
+            "credential_kind": "local_loopback",
+            "credential_environment_key": null,
+            "credential_principal": "fixture-account",
+            "max_output_tokens": 128,
+            "timeout_ms": 5_000,
+            "price": {
+                "currency": "USD",
+                "input_micros_per_mtok": 1_500_000,
+                "output_micros_per_mtok": 2_000_000,
+            },
+            "sampling_support": [sampling],
+            "declared_default_effort": null,
+        }))
+        .unwrap() else {
+            panic!("registration expected")
+        };
+        let rec = registration_record("n", &desc, &transport_code_digest()).unwrap();
+        ServiceRegistration {
+            registration_json: rec.registration_json,
+            registration_digest: rec.registration_digest,
+            model_digest: rec.model_digest,
+            retired: false,
+        }
+    }
+
+    impl UnitWorld {
+        async fn open(endpoint: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("unit-model.sqlite3");
+            let store = Store::open(&path).await.unwrap();
+            let admin = Context::new("n", "fixture-admin", Role::Admin).unwrap();
+            let host_ctx = Context::new("n", "host", Role::Host).unwrap();
+            let executor = Context::new("n", "dev-executor", Role::Worker).unwrap();
+            let env = hash(b"unit-env");
+            let caps = HostCapabilities {
+                available: BTreeSet::new(),
+                granted: BTreeSet::new(),
+            };
+            let snapshot = SystemSnapshot {
+                schema_version: "rsia.system_snapshot.v1".into(),
+                profile_id: "unit-profile".into(),
+                host_id: "unit-host".into(),
+                host_version: "v1".into(),
+                model_id: "unit-model".into(),
+                tools: vec![],
+                mandatory_context_digest: hash(b"ctx"),
+            };
+            let host_reg = RegisteredFormalHost {
+                id: "unit-host-reg".into(),
+                schema_version: HOST_SCHEMA.into(),
+                namespace: "n".into(),
+                host_id: snapshot.host_id.clone(),
+                host_version: snapshot.host_version.clone(),
+                code_digest: hash(b"code"),
+                grader_code_digest: hash(b"grader"),
+                host_uid: 10001,
+                grader_uid: 10002,
+                administrator_uid: 10003,
+                host_workspace: "/unavailable/host".into(),
+                grader_workspace: "/unavailable/grader".into(),
+                grader_credential_environment_key: "RSIA_FIXTURE_UNAVAILABLE_KEY".into(),
+                host_principal: hash(b"hp"),
+                grader_principal: hash(b"gp"),
+                administrator_principal: hash(b"ap"),
+                worker_principal: hash(b"wp"),
+                credential_binding_digest: hash(b"cb"),
+                isolated_workspace_digest: hash(b"hw"),
+                grader_workspace_digest: hash(b"gw"),
+                snapshot: snapshot.clone(),
+                capabilities: caps.clone(),
+                host_surface_digest: hash(b"hs"),
+                adapter_digest: hash(b"ad"),
+                authorized_by: "fixture-admin".into(),
+            };
+            let provider = RegisteredExternalProvider {
+                id: "unit-provider".into(),
+                schema_version: PROVIDER_SCHEMA.into(),
+                namespace: "n".into(),
+                host_registration_id: host_reg.id.clone(),
+                endpoint: "https://fixture.invalid/v1/chat/completions".into(),
+                provider_model: "unit-model".into(),
+                model_digest: hash(b"unit-model"),
+                transport_code_digest: host_reg.code_digest.clone(),
+                credential_environment_key: "RSIA_FIXTURE_UNAVAILABLE_KEY".into(),
+                credential_principal: host_reg.host_principal.clone(),
+                currency: "USD".into(),
+                pricing_version: "unit-price-v1".into(),
+                input_micros_per_million_tokens: 1,
+                output_micros_per_million_tokens: 1,
+                max_output_tokens: 256,
+                authorized_by: "fixture-admin".into(),
+            };
+            let baseline = SkillSnapshot {
+                content: "old".into(),
+                applicability: "applies".into(),
+                counterexample: "counter".into(),
+                required_capabilities: vec![],
+                dependencies: vec![],
+            };
+            let frozen = FrozenCompilerProfile {
+                id: "unit-profile-reg".into(),
+                schema_version: PROFILE_SCHEMA.into(),
+                namespace: "n".into(),
+                profile_id: "unit-profile".into(),
+                version: 1,
+                host_registration_id: host_reg.id.clone(),
+                provider_registration_id: provider.id.clone(),
+                resource_instrumentation_id: None,
+                system_snapshot: snapshot,
+                capabilities: caps.clone(),
+                environment_digest: env.clone(),
+                baseline_skill: baseline.clone(),
+                baseline_strategy: Strategy::default(),
+                dependencies: vec![],
+                purpose: Purpose::Development,
+                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+                authorized_by: "fixture-admin".into(),
+            };
+            let empty_root = EmptyRootAuthorization {
+                id: "unit-empty-root".into(),
+                schema_version: ROOT_SCHEMA.into(),
+                namespace: "n".into(),
+                profile_registration_id: frozen.id.clone(),
+                profile_digest: fingerprint(&frozen).unwrap(),
+                host_registration_id: host_reg.id.clone(),
+                skill: SkillSnapshot::empty(),
+                strategy: empty_root_strategy(),
+                authorized_by: "fixture-admin".into(),
+            };
+            FormalRegistry::register_host(&admin, &store, host_reg)
+                .await
+                .unwrap();
+            FormalRegistry::register_provider(&admin, &store, provider)
+                .await
+                .unwrap();
+            FormalRegistry::freeze_profile(&admin, &store, frozen.clone())
+                .await
+                .unwrap();
+            FormalRegistry::authorize_empty_root(&admin, &store, empty_root.clone())
+                .await
+                .unwrap();
+
+            let profile = Profile {
+                id: "unit-profile".into(),
+                evolution_enabled: true,
+                parent_digest: empty_root.digest().unwrap(),
+                baseline_digest: frozen.baseline_digest().unwrap(),
+            };
+            let compiler = CompilerInputRequest {
+                profile,
+                search_parent: empty_root.skill.clone(),
+                baseline,
+                search_parent_strategy: empty_root.strategy.clone(),
+                expected_parent_strategy_digest: None,
+                baseline_strategy: Strategy::default(),
+                capabilities: caps,
+                environment_digest: env.clone(),
+                purpose: Purpose::Development,
+                revoke_watermark: 1,
+            };
+            store_trace_authority(
+                &store,
+                &host_ctx,
+                &StoredTraceAuthority {
+                    schema_version: "rsia.optimization.source.v1".into(),
+                    record: StoredRunRecord {
+                        id: "run-unit-1".into(),
+                        body: b"run-unit-1".to_vec(),
+                        parent_family: "family-a".into(),
+                        task_origin: TaskOrigin::TrustedRun,
+                        execution_attestation: ExecutionAttestation::TrustedHost,
+                        purpose: Purpose::Development,
+                    },
+                    trace: OptimizationTrace {
+                        run_id: "run-unit-1".into(),
+                        parent_family: "family-a".into(),
+                        source_digest: hash(b"run-unit-1"),
+                        purpose: Purpose::Development,
+                        outcome: TraceOutcome::Success,
+                        diagnosis: None,
+                        excerpt: "run-unit-1".into(),
+                        seed: 1,
+                    },
+                    excerpt_start: 0,
+                    excerpt_end: 10,
+                },
+            )
+            .await
+            .unwrap();
+            let mut s = store.session().await.unwrap();
+            s.bump_watermark(&admin, &hash(b"wm-1")).await.unwrap();
+            let parent_bundle = compile_current_in_session(
+                &mut s,
+                &admin,
+                &compiler,
+                &SkillPatch::default(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            persist_current_authenticated_bundle(&mut s, &admin, &compiler, &parent_bundle)
+                .await
+                .unwrap();
+            let candidate_bundle = compile_current_in_session(
+                &mut s,
+                &admin,
+                &compiler,
+                &SkillPatch {
+                    content: PatchOp::Set {
+                        value: "config_precedence.v1: highest_layer_first".into(),
+                    },
+                    dependencies: PatchOp::Set {
+                        value: vec!["run-unit-1".into()],
+                    },
+                    ..Default::default()
+                },
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            persist_current_authenticated_bundle(&mut s, &admin, &compiler, &candidate_bundle)
+                .await
+                .unwrap();
+
+            let dev_reg = make_service_registration(
+                "svc-dev",
+                endpoint,
+                "unit-dev-model",
+                "temperature_zero_v1",
+            );
+            s.insert_service_registration(
+                &admin,
+                "svc-dev",
+                &dev_reg.registration_json,
+                &dev_reg.registration_digest,
+                "reg-svc-dev",
+                &hash(b"reg-svc-dev"),
+                1,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+
+            store
+                .authorize_root_budget(
+                    &admin,
+                    &RootBudgetAuthorization {
+                        root_budget_id: "unit-root".into(),
+                        billing_scope: "unit-scope".into(),
+                        allowed_namespaces: vec!["n".into()],
+                        currency: "USD".into(),
+                        pricing_version: "unit-price-v1".into(),
+                        payment_subject: "fixture-only".into(),
+                        authorization_receipt_digest: hash(b"auth"),
+                        per_call_cap_micros: 100_000,
+                        total_limit_micros: 1_000_000,
+                        created_at: 1,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let selector = json!({
+                "template": "F",
+                "layer_count": 2,
+                "key_type": "B",
+                "placement": "E",
+                "seed": 1,
+            });
+            let (desc_profile, materials) = build_descriptive_catalog().unwrap();
+            let case = generate_case(parse_case_selector(&selector).unwrap()).unwrap();
+            let cluster_id = desc_profile
+                .registered_cluster_id_against(&materials, case.task_id())
+                .unwrap();
+            let control_rec = ModelProjectionControlV1::registered(
+                "unit-control",
+                "n",
+                "unit-scope",
+                "unit-root",
+                "dev-executor",
+                "dev-grader",
+                "optimizer",
+                "unit-manifest",
+                vec![ModelProjectionTaskV1::registered(cluster_id, selector).unwrap()],
+                env.clone(),
+                hash(b"rules"),
+                hash(b"tools"),
+                vec!["run-unit-1".into()],
+                1,
+            )
+            .unwrap();
+            register_model_projection_control(&admin, &store, control_rec.clone())
+                .await
+                .unwrap();
+
+            let request = DevelopmentRunRequest {
+                request_id: "unit-req-1".into(),
+                namespace: "n".into(),
+                purpose: Purpose::Development,
+                episode_id: "unit-episode-1".into(),
+                step: 1,
+                attempt: 1,
+                manifest: control_rec.manifest().unwrap(),
+                parent_bundle_digest: parent_bundle.digest,
+                candidate_bundle_digest: candidate_bundle.digest,
+                environment_digest: env,
+                grader_digest: model_projection_grader_digest().unwrap(),
+                rules_digest: hash(b"rules"),
+                tools_digest: hash(b"tools"),
+                revoke_watermark: 1,
+                idempotency_key: "unit-req-1".into(),
+            };
+            let prepared = StageFact {
+                schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+                artifact_id: String::new(),
+                namespace: request.namespace.clone(),
+                episode_id: request.episode_id.clone(),
+                step: request.step,
+                attempt: request.attempt,
+                stage: OptimizationJournalStage::Development,
+                kind: StageFactKind::DevelopmentRequestPrepared,
+                request_id: request.request_id.clone(),
+                input_digest: request.manifest.digest.clone(),
+                output_digest: None,
+                dependencies: vec![
+                    StageDependency {
+                        kind: "bundle".into(),
+                        id: request.parent_bundle_digest.clone(),
+                    },
+                    StageDependency {
+                        kind: "bundle".into(),
+                        id: request.candidate_bundle_digest.clone(),
+                    },
+                    StageDependency {
+                        kind: "environment".into(),
+                        id: request.environment_digest.clone(),
+                    },
+                    StageDependency {
+                        kind: "grader".into(),
+                        id: request.grader_digest.clone(),
+                    },
+                ],
+                payload: serde_json::to_value(&request).unwrap(),
+            }
+            .seal()
+            .unwrap();
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &prepared.artifact_id,
+                admin.actor(),
+                &prepared,
+            )
+            .await
+            .unwrap();
+            let control = need_model_control(&mut s, &executor, "unit-control")
+                .await
+                .unwrap();
+            let root = s
+                .root_budget(&executor, "unit-scope")
+                .await
+                .unwrap()
+                .unwrap();
+            let bundles = load_bundles(&mut s, &executor, &control, &request)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+
+            let transport = RoutedServiceTransport::new(
+                "n",
+                &dev_reg,
+                SamplingProfile::TemperatureZeroV1,
+                "unit-price-v1",
+            )
+            .unwrap();
+            Self {
+                _dir: dir,
+                path,
+                store,
+                admin,
+                executor,
+                control,
+                root,
+                request,
+                bundles,
+                transport,
+            }
+        }
+
+        async fn reserve_parent(
+            &self,
+        ) -> (
+            Box<ModelProjectionExecutionRequestV1>,
+            DevelopmentChatPayload,
+            BudgetCallRecord,
+            BudgetCallFence,
+        ) {
+            let task = &self.control.record.tasks[0];
+            let case = &self.control.cases[0];
+            let (frozen, wire) = freeze_request(
+                &self.control,
+                &self.request,
+                &self.bundles,
+                task,
+                case,
+                DevelopmentSide::Parent,
+                &self.transport,
+            )
+            .unwrap();
+            let now = evo_core::now().unwrap();
+            let call = reserve_side(
+                &self.store,
+                &self.executor,
+                &self.control,
+                &self.root,
+                &self.request,
+                (task, case, DevelopmentSide::Parent),
+                &frozen,
+                &wire,
+                &self.transport,
+                180,
+                now,
+                DispatchAuthority::default(),
+            )
+            .await
+            .unwrap();
+            let fence = BudgetCallFence {
+                billing_scope: call.billing_scope.clone(),
+                call_id: call.call_id.clone(),
+                actual_input_digest: call.actual_input_digest.clone(),
+                lease_token: call.lease_token.clone(),
+                lease_epoch: call.lease_epoch,
+                now,
+            };
+            (frozen, wire, call, fence)
+        }
+
+        async fn snapshot(&self) -> (i64, i64, i64) {
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.path.display()))
+                .await
+                .unwrap();
+            let calls: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM root_budget_calls WHERE billing_scope = 'unit-scope'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let (spent, reserved): (i64, i64) = sqlx::query_as(
+                "SELECT spent_micros, reserved_micros FROM root_budgets WHERE billing_scope = 'unit-scope'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            (calls, spent, reserved)
+        }
+
+        async fn call_state(&self, call_id: &str) -> (String, Option<String>) {
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.path.display()))
+                .await
+                .unwrap();
+            let row: (String, Option<String>) = sqlx::query_as(
+                "SELECT state, terminal_reason FROM root_budget_calls \
+                 WHERE billing_scope = 'unit-scope' AND call_id = ?",
+            )
+            .bind(call_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            row
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_worst_case_exceeds_reserved_releases_cleanly() {
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let (_frozen, wire, call, fence) = w.reserve_parent().await;
+        // Shrink only the call's reserved_micros below worst-case while root cap stays 100_000.
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", w.path.display()))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE root_budget_calls SET reserved_micros = 500 WHERE call_id = ?")
+            .bind(&call.call_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE root_budgets SET reserved_micros = 500 WHERE billing_scope = 'unit-scope'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let err = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (
+                &w.control.record.tasks[0],
+                &w.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &call,
+            &fence,
+            &wire,
+            &w.transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+            "{err:?}"
+        );
+        assert_eq!(srv.count(), 0);
+        assert_eq!(w.snapshot().await, (1, 0, 0));
+        assert_eq!(
+            w.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.configuration_mismatch".into())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_per_call_cap_shrunk_releases_cleanly() {
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let (_frozen, wire, call, fence) = w.reserve_parent().await;
+
+        // Shrink per_call_cap to 50_000 (still > worst-case, but < reserved_micros 100_000).
+        let amend = parse_root_budget_amend(&json!({
+            "request_key": "shrink-cap-unit",
+            "billing_scope": "unit-scope",
+            "reason": "tighten",
+            "new_per_call_cap_micros": 50_000,
+        }))
+        .unwrap();
+        let mut s = w.store.session().await.unwrap();
+        s.amend_root_budget(&w.admin, &amend, 2).await.unwrap();
+        s.commit().await.unwrap();
+
+        let err = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (
+                &w.control.record.tasks[0],
+                &w.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &call,
+            &fence,
+            &wire,
+            &w.transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+            "{err:?}"
+        );
+        assert_eq!(srv.count(), 0);
+        assert_eq!(w.snapshot().await, (1, 0, 0));
+        assert_eq!(
+            w.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.configuration_mismatch".into())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_service_retired_after_reservation_releases_cleanly() {
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let (_frozen, wire, call, fence) = w.reserve_parent().await;
+
+        let mut s = w.store.session().await.unwrap();
+        s.retire_service_registration(
+            &w.admin,
+            "svc-dev",
+            "retire-after-reserve",
+            &hash(b"retire-after-reserve"),
+            2,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+
+        let err = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (
+                &w.control.record.tasks[0],
+                &w.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &call,
+            &fence,
+            &wire,
+            &w.transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "routing_service_retired"),
+            "{err:?}"
+        );
+        assert_eq!(srv.count(), 0);
+        assert_eq!(w.snapshot().await, (1, 0, 0));
+        assert_eq!(
+            w.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.routing_service_retired".into())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_source_revoked_and_tampered_call_ref_releases_cleanly() {
+        // 1. Source tombstone written after reservation before dispatch -> released cleanly.
+        let srv1 = UnitLoopback::spawn("ANSWER: unused".into());
+        let w1 = UnitWorld::open(&srv1.endpoint).await;
+        let (_frozen, wire, call, fence) = w1.reserve_parent().await;
+        let mut s = w1.store.session().await.unwrap();
+        s.put(
+            &w1.admin,
+            "tombstone",
+            "run-unit-1",
+            w1.admin.actor(),
+            &json!({"revoked": true}),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+
+        let err1 = begin_model_dispatch(
+            &w1.store,
+            &w1.executor,
+            &w1.control,
+            &w1.request,
+            (
+                &w1.control.record.tasks[0],
+                &w1.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &call,
+            &fence,
+            &wire,
+            &w1.transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err1, Error::Forbidden), "{err1:?}");
+        assert_eq!(srv1.count(), 0);
+        assert_eq!(w1.snapshot().await, (1, 0, 0));
+        assert_eq!(
+            w1.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.compiler_inputs_changed".into())
+            )
+        );
+
+        // 2. BudgetCallRef missing/tampered -> require_call_sources releases reservation cleanly.
+        let srv2 = UnitLoopback::spawn("ANSWER: unused".into());
+        let w2 = UnitWorld::open(&srv2.endpoint).await;
+        let (_frozen2, wire2, call2, fence2) = w2.reserve_parent().await;
+        let ref_id = budget_call_ref_id(&w2.executor, "unit-scope", &call2.call_id).unwrap();
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", w2.path.display()))
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM objects WHERE kind = 'artifact' AND id = ?")
+            .bind(&ref_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let err2 = begin_model_dispatch(
+            &w2.store,
+            &w2.executor,
+            &w2.control,
+            &w2.request,
+            (
+                &w2.control.record.tasks[0],
+                &w2.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &call2,
+            &fence2,
+            &wire2,
+            &w2.transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err2, Error::Conflict(ref msg) if msg == "development source closure mismatch"),
+            "{err2:?}"
+        );
+        assert_eq!(srv2.count(), 0);
+        assert_eq!(w2.snapshot().await, (1, 0, 0));
+        assert_eq!(w2.call_state(&call2.call_id).await.0, "released");
+    }
+
+    #[tokio::test]
+    async fn frozen_digest_changed_refuses_reserve_and_releases_pre_dispatch() {
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let task = &w.control.record.tasks[0];
+        let case = &w.control.cases[0];
+
+        // 1. Tampered frozen request refused at reserve_side -> 0 reservations, 0 sends.
+        let (mut tampered, wire) = freeze_request(
+            &w.control,
+            &w.request,
+            &w.bundles,
+            task,
+            case,
+            DevelopmentSide::Parent,
+            &w.transport,
+        )
+        .unwrap();
+        tampered.wire_payload_digest = hash(b"tampered-wire-digest");
+        let err_res = reserve_side(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.root,
+            &w.request,
+            (task, case, DevelopmentSide::Parent),
+            &tampered,
+            &wire,
+            &w.transport,
+            180,
+            evo_core::now().unwrap(),
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_res, Error::Conflict(ref code) if code == "development_projection_mismatch"),
+            "{err_res:?}"
+        );
+        assert_eq!(srv.count(), 0);
+        assert_eq!(w.snapshot().await, (0, 0, 0));
+
+        // 2. Valid reservation, then recomputed frozen digest differs at begin_model_dispatch ->
+        // releases reservation cleanly with 0 sends.
+        let (_frozen, wire, call, fence) = w.reserve_parent().await;
+        let alt_reg = make_service_registration(
+            "svc-dev",
+            &srv.endpoint,
+            "unit-dev-model",
+            "vendor_default_v1",
+        );
+        let alt_transport = RoutedServiceTransport::new(
+            "n",
+            &alt_reg,
+            SamplingProfile::VendorDefaultV1,
+            "unit-price-v1",
+        )
+        .unwrap();
+        let err_disp = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (task, case, DevelopmentSide::Parent),
+            &call,
+            &fence,
+            &wire,
+            &alt_transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_disp, Error::Conflict(ref code) if code == "development_projection_mismatch"),
+            "{err_disp:?}"
+        );
+        assert_eq!(srv.count(), 0);
+        assert_eq!(w.snapshot().await, (1, 0, 0));
+        assert_eq!(
+            w.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.compiler_inputs_changed".into())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn not_new_dispatch_extracts_settled_output_without_second_send() {
+        let srv = UnitLoopback::spawn("ANSWER: unit-ok".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let task = &w.control.record.tasks[0];
+        let case = &w.control.cases[0];
+        let (_frozen, wire, call, fence) = w.reserve_parent().await;
+        let now = evo_core::now().unwrap();
+
+        // First dispatch: new_dispatch == true -> sends once and settles to Finalized.
+        let (d1, f1) = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (task, case, DevelopmentSide::Parent),
+            &call,
+            &fence,
+            &wire,
+            &w.transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap();
+        assert!(d1.new_dispatch);
+        let out1 = complete_dispatched_side(
+            &w.store,
+            &w.executor,
+            &w.request,
+            task,
+            DevelopmentSide::Parent,
+            &d1,
+            &f1,
+            &wire,
+            &w.transport,
+            now,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1, "ANSWER: unit-ok");
+        assert_eq!(srv.count(), 1);
+        let snap_after_first = w.snapshot().await;
+
+        // Second call using the pre-dispatch `Reserved` snapshot -> begin_budget_dispatch_typed
+        // returns new_dispatch == false, and complete_dispatched_side MUST extract settled output
+        // without sending a second HTTP request.
+        let (d2, f2) = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (task, case, DevelopmentSide::Parent),
+            &call,
+            &fence,
+            &wire,
+            &w.transport,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!d2.new_dispatch);
+        let out2 = complete_dispatched_side(
+            &w.store,
+            &w.executor,
+            &w.request,
+            task,
+            DevelopmentSide::Parent,
+            &d2,
+            &f2,
+            &wire,
+            &w.transport,
+            now,
+            DispatchAuthority::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2, "ANSWER: unit-ok");
+        assert_eq!(
+            srv.count(),
+            1,
+            "!new_dispatch must never send a second time"
+        );
+        assert_eq!(w.snapshot().await, snap_after_first);
+    }
+
+    #[tokio::test]
+    async fn verify_management_budget_call_rejects_control_digest_mismatch() {
+        let srv = UnitLoopback::spawn("ANSWER: unit-ok".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let (_frozen, _wire, mut call, _fence) = w.reserve_parent().await;
+
+        // Valid call passes verify_management_budget_call.
+        let mut s = w.store.session().await.unwrap();
+        verify_management_budget_call(&mut s, &w.executor, &call, &w.request)
+            .await
+            .unwrap();
+
+        // Tampering control_digest inside the request artifact is rejected.
+        let mut original: ModelProjectionExecutionRequestV1 =
+            serde_json::from_str(&call.request_artifact.as_ref().unwrap().body).unwrap();
+        original.control_digest = hash(b"tampered-control-digest");
+        let new_art =
+            BudgetArtifact::from_serializable(REGISTERED_EXECUTION_REQUEST_SCHEMA, &original)
+                .unwrap();
+        call.actual_input_digest = fingerprint(&original).unwrap();
+        call.request_artifact = Some(new_art);
+        let err = verify_management_budget_call(&mut s, &w.executor, &call, &w.request)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "management_optimization_origin_unknown"),
+            "{err:?}"
+        );
+        s.commit().await.unwrap();
+    }
 }

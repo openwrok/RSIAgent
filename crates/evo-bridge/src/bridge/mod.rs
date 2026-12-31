@@ -9,6 +9,7 @@ pub use server::{
     BridgeRunError, BridgeServer, MCP_MAX_FRAME_BYTES, StderrSink, run_bridge_stdio,
     serve_bridge_strict,
 };
+pub(crate) use startup::reject_duplicate_json_keys;
 pub use startup::{
     BearerToken, BridgeConfig, BridgeError, EXIT_AUTH_OR_CALLER_REJECTED, EXIT_BANK_UNAVAILABLE,
     EXIT_INVALID_ARGUMENT_OR_TOKEN, EXIT_NON_LOOPBACK_ENDPOINT, EXIT_OK, EXIT_SERVE_UNREACHABLE,

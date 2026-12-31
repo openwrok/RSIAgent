@@ -630,6 +630,36 @@ impl RunningMock {
         cand.state = new_state;
     }
 
+    /// Pre-seeds synthetic service runs in the mock store so high-bound
+    /// capacity parity tests (`MAX_RUNS = 10,000`) start one below the limit
+    /// instead of issuing thousands of sequential HTTP requests (plan2:A1-13).
+    pub fn seed_runs(&self, actor: &str, count: usize) {
+        let mut store = self.store.lock().expect("mock store lock");
+        for i in 0..count {
+            let run_id = format!("seed-cap-run-{i:05}");
+            let run = Run {
+                id: run_id.clone(),
+                owner: actor.into(),
+                goal: "seeded capacity run".into(),
+                snapshot_id: format!("run-snapshot-v3-{run_id}"),
+                improver_version: IMPROVER_VERSION.into(),
+                capabilities: Vec::new(),
+                status: "prepared".into(),
+                source: BASELINE_SOURCE.into(),
+                created_at: 1,
+                host_class: None,
+                ingress: None,
+                host_registration: None,
+                session_id: None,
+                host_model: None,
+                eval_arm_sha256: None,
+            };
+            let run_val = serde_json::to_value(&run).unwrap();
+            let prev = store.runs.insert(run_id.clone(), (actor.into(), run_val));
+            assert!(prev.is_none(), "duplicate seeded mock run id {run_id}");
+        }
+    }
+
     pub async fn spawn(config: MockConfig) -> Self {
         let mut tokens = BTreeMap::new();
         for id in &config.identities {
@@ -910,6 +940,12 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
         status: "prepared".into(),
         source: BASELINE_SOURCE.into(),
         created_at: unix_now_secs(),
+        host_class: None,
+        ingress: None,
+        host_registration: None,
+        session_id: None,
+        host_model: None,
+        eval_arm_sha256: None,
     };
     let prepared = Prepared {
         run: run.clone(),

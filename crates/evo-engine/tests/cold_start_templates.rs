@@ -548,3 +548,56 @@ async fn malformed_envelopes_semantic_errors_roles_and_already_exists_refuse_cle
     );
     assert_eq!(data_version(&mut watcher).await, after_corrupt_v);
 }
+
+#[tokio::test]
+async fn digest_format_rejects_uppercase_63_65_and_non_hex_with_zero_writes() {
+    let world = world().await;
+    let (mut watcher, before_v) = watch(&world.path).await;
+    let two_edits = vector_group("edit_template")["cases"][1]["input"].clone();
+
+    let bad_digests = [
+        (
+            "uppercase",
+            "C96C6D5BE8D08A12E7B5CDC1B207FA6B2430974C86803D8891675E76FD992C20".to_owned(),
+        ),
+        ("len_63", "a".repeat(63)),
+        ("len_65", "a".repeat(65)),
+        ("non_hex_64", format!("{}g", "a".repeat(63))),
+    ];
+
+    for (tag, bad) in &bad_digests {
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        for field in [
+            "input_digest",
+            "approved_parent_digest",
+            "safe_baseline_digest",
+        ] {
+            let mut template = two_edits.clone();
+            template[field] = json!(bad);
+            cases.push((field, template));
+        }
+        let mut bad_evidence = two_edits.clone();
+        bad_evidence["evidence"]["support"][0]["digest"] = json!(bad);
+        cases.push(("evidence.support[0].digest", bad_evidence));
+
+        let mut bad_edit = two_edits.clone();
+        bad_edit["edits"][0]["expected_text_digest"] = json!(bad);
+        cases.push(("edits[0].expected_text_digest", bad_edit));
+
+        for (field, template) in cases {
+            assert_eq!(
+                exec_refusal(
+                    &world,
+                    EDIT_OP,
+                    json!({"request_key": format!("k-digest-{tag}"), "template": template}),
+                )
+                .await,
+                (400, "invalid_input"),
+                "digest format {tag} on {field} must be refused"
+            );
+        }
+    }
+
+    assert_eq!(data_version(&mut watcher).await, before_v);
+    assert_eq!(counts(&world.path).await, [0, 0, 0, 0, 0]);
+}
