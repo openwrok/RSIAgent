@@ -3007,3 +3007,60 @@ async fn historical_formal_review_discloses_legacy_without_hiding_material_error
         "material-error review repaired or rewrote original history"
     );
 }
+
+#[tokio::test]
+async fn step_prepared_review_accepts_max_suggestions_up_to_constant_and_refuses_zero_or_above() {
+    let fixture = material_fixture_current(parent()).await;
+    let stored = seed_current_edit(&fixture, head_replace(&fixture.parent)).await;
+
+    for (max_suggestions, should_accept) in
+        [(0usize, false), (4, true), (5, true), (8, true), (9, false)]
+    {
+        let mut prepared = stored.prepared.clone();
+        prepared.payload["context"]["max_suggestions"] = json!(max_suggestions);
+        let mut stripped = prepared.payload.clone();
+        let fields = stripped.as_object_mut().unwrap();
+        fields.remove("compiler_request");
+        fields.remove("compiler_binding");
+        prepared.input_digest =
+            fingerprint(&(fingerprint(&stripped).unwrap(), &stored.binding)).unwrap();
+        let prepared = prepared.seal().unwrap();
+        replace_fact(&fixture, &prepared).await;
+
+        let before = catalog(&fixture.db_path);
+        let response = review(
+            &fixture,
+            ReviewKind::StageFact,
+            &prepared.artifact_id,
+            ReviewDetail::Exact,
+        )
+        .await;
+        assert_eq!(
+            catalog(&fixture.db_path),
+            before,
+            "review changed the catalog for max_suggestions={max_suggestions}"
+        );
+        if should_accept {
+            assert!(
+                !response.gaps.contains(&ReviewGap::MaterialInvalid),
+                "max_suggestions={max_suggestions} should be accepted, got gaps {:?}",
+                response.gaps
+            );
+            assert!(
+                response.payload.is_some(),
+                "max_suggestions={max_suggestions} returned no payload: {:?}",
+                response.gaps
+            );
+        } else {
+            assert!(
+                response.gaps.contains(&ReviewGap::MaterialInvalid),
+                "max_suggestions={max_suggestions} must fail with MaterialInvalid, got {:?}",
+                response.gaps
+            );
+            assert!(
+                response.payload.is_none(),
+                "max_suggestions={max_suggestions} must return no payload"
+            );
+        }
+    }
+}
