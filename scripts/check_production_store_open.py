@@ -15,6 +15,7 @@ CHAR_START = re.compile("'(?:\\\\(?:u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|.)|[^'\\
 SITES = {
     ("apps/rsia/src/main.rs", "bootstrap"): 1,
     ("apps/rsia/src/main.rs", "upgrade_snapshot"): 1,
+    ("apps/rsia/src/main.rs", "restore_scrub"): 1,
     ("crates/evo-engine/src/bin/formal_local_host.rs", "run"): 1,
     ("crates/evo-engine/src/formal_authority.rs", "serve_owned"): 1,
     # The benchmark's own temporary database, never a data directory.
@@ -222,7 +223,7 @@ def check_tree(root: Path) -> list[str]:
             owners = [(name, start, end) for name, start, end in spans if start < match.start() < end]
             owner = min(owners, key=lambda x: x[2]-x[1]) if owners else ("<outside function>", 0, len(code))
             key = (relative, owner[0])
-            if match.group(1) != "open_upgrade_database" or key != ("apps/rsia/src/main.rs", "upgrade_snapshot") or not re.match(r"\s*\(", code[match.end():]):
+            if match.group(1) != "open_upgrade_database" or key != ("apps/rsia/src/main.rs", "upgrade_snapshot") or key not in SITES or not re.match(r"\s*\(", code[match.end():]):
                 errors.append(f"{relative}:{owner[0]}: unregistered or aliased open_upgrade_database")
                 continue
             counts[key] += 1
@@ -246,6 +247,31 @@ def check_tree(root: Path) -> list[str]:
             counts[key] += 1
             body = code[owner[1]:owner[2]]
             offset = match.start() - owner[1]
+            if relative == "apps/rsia/src/main.rs" and owner[0] == "restore_scrub":
+                gate = re.search(r"\bmount_gate\s*\(", body)
+                if gate is None or gate.start() >= offset:
+                    errors.append(f"{relative}:{owner[0]}: open precedes shared gate/lock")
+                normalized = re.sub(r"\s+", "", body)
+                guarded = "let(_data_lock,gate)=mount_gate(&data,trusted_revocations_db).await?;"
+                facts = "evo_storage::lifecycle::read_control_plane_facts(&data).await"
+                opening = "letstore=Store::open(&data).await?;"
+                close = "store.close().await;"
+                if guarded not in normalized or opening not in normalized:
+                    errors.append(f"{relative}:{owner[0]}: gate and open must use the same database")
+                gate_idx = normalized.find(guarded)
+                open_idx = normalized.find(opening)
+                facts_under_lock = normalized.find(facts, gate_idx + len(guarded)) if gate_idx >= 0 else -1
+                if facts_under_lock < 0 or (open_idx >= 0 and facts_under_lock >= open_idx):
+                    errors.append(f"{relative}:{owner[0]}: migration-set check must run under lock before Store::open")
+                if len(re.findall(r"\b_data_lock\b", body)) != 1:
+                    errors.append(f"{relative}:{owner[0]}: guard must remain held to function return")
+                if gate is not None and body[:gate.start()].count("{") - body[:gate.start()].count("}") != 1:
+                    errors.append(f"{relative}:{owner[0]}: guard must be owned by the function scope")
+                close_idx = normalized.find(close, open_idx + len(opening)) if open_idx >= 0 else -1
+                if close_idx < 0:
+                    errors.append(f"{relative}:{owner[0]}: missing close before guard release")
+                elif "return" in normalized[open_idx + len(opening):close_idx] or "?" in normalized[open_idx + len(opening):close_idx]:
+                    errors.append(f"{relative}:{owner[0]}: restore_scrub open can escape close before guard release")
             if relative == "apps/rsia-bench/src/capacity.rs":
                 uncommented = strip_comments(text_of(root / relative))
                 normalized_code = re.sub(r"\s+", "", code)
@@ -324,6 +350,8 @@ def check_tree(root: Path) -> list[str]:
     if len(mounts) != 2: errors.append("CLI serve/stdio must both mount before bootstrap")
     if len(re.findall(r"\bbootstrap\s*\(", cli)) != 3:
         errors.append("CLI bootstrap must have only the two registered callers and its definition")
+    if len(re.findall(r"(?<!::)\brestore_scrub\s*\(", cli)) != 2:
+        errors.append("CLI restore_scrub must have only its single registered caller and its definition")
     if "evo_engine::data_directory_lock::mount_gate" not in cli:
         errors.append("CLI must use the shared mount gate")
     shared = contents.get("crates/evo-engine/src/data_directory_lock.rs", "")

@@ -2397,5 +2397,113 @@ class UncomparedStoredSchemasTests(unittest.TestCase):
         self.assertTrue(uncompared.isdisjoint(protected), f"overlap: {uncompared & protected}")
 
 
+class RestoreScrubInvocationTests(unittest.TestCase):
+    """scripts/restore_backup.py invokes `rsia restore-scrub` before publishing when --rsia-bin / RSIA_BIN is set."""
+
+    def write_stub(self, base, name, body):
+        path = base / name
+        path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        path.chmod(0o700)
+        return path
+
+    def run_restore(self, scenario, backup, anchor, dest_name, *, rsia_bin=None, env_rsia_bin=None):
+        dest = scenario.base / dest_name
+        argv = [
+            sys.executable,
+            str(SCRIPT),
+            "--backup", str(backup),
+            "--dest", str(dest),
+            "--revoke-delta", str(scenario.delta(backup)),
+            "--trusted-revocations-db", str(anchor),
+        ]
+        if rsia_bin is not None:
+            argv.extend(["--rsia-bin", str(rsia_bin)])
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop("RSIA_BIN", None)
+        if env_rsia_bin is not None:
+            env["RSIA_BIN"] = str(env_rsia_bin)
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=env)
+        return dest, result
+
+    def test_rsia_bin_flag_and_env_invoke_restore_scrub_before_publish(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        log_file = scenario.base / "scrub-calls.json"
+        stub = self.write_stub(
+            scenario.base,
+            "stub-rsia",
+            f"""
+import hashlib, json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[0] == "restore-scrub", args
+data_dir = Path(args[args.index("--data-dir") + 1])
+anchor = Path(args[args.index("--trusted-revocations-db") + 1])
+assert (data_dir / "rsia.sqlite3").is_file()
+assert (data_dir / "restore.json").is_file()
+(data_dir / ".rsia.lock").write_bytes(b"")
+receipt_sha = hashlib.sha256((data_dir / "restore.json").read_bytes()).hexdigest()
+scrub = data_dir / "restore.scrub.json"
+with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
+    h.write(json.dumps({{"format": "restore_scrub_v1", "receipt_sha256": receipt_sha, "scrubbed_at": 1, "scope": "local_only_not_for_export"}}) + "\\n")
+Path({str(log_file)!r}).write_text(json.dumps({{"args": args, "anchor": str(anchor)}}))
+print(json.dumps({{"epochs_rotated": 0}}))
+""",
+        )
+        for mode, kwargs in (
+            ("flag", {"rsia_bin": stub}),
+            ("env", {"env_rsia_bin": stub}),
+        ):
+            with self.subTest(mode=mode):
+                log_file.unlink(missing_ok=True)
+                dest, result = self.run_restore(scenario, backup, anchor, f"dest-{mode}", **kwargs)
+                RestoreTests.assert_restored(self, dest, result, 0, "none")
+                self.assertTrue((dest / "restore.scrub.json").is_file())
+                self.assertFalse((dest / ".rsia.lock").exists())
+                recorded = json.loads(log_file.read_text())
+                self.assertEqual(recorded["args"][0], "restore-scrub")
+                self.assertIn("--data-dir", recorded["args"])
+                self.assertEqual(recorded["anchor"], str(anchor.resolve()))
+
+    def test_failed_or_incomplete_or_missing_rsia_bin_isolates_restore(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        failing = self.write_stub(scenario.base, "fail-rsia", "import sys; sys.stderr.write('boom\\n'); raise SystemExit(1)\n")
+        no_receipt = self.write_stub(scenario.base, "noop-rsia", "print('{}')\n")
+        bad_receipt = self.write_stub(
+            scenario.base,
+            "bad-receipt-rsia",
+            """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+data_dir = Path(args[args.index("--data-dir") + 1])
+scrub = data_dir / "restore.scrub.json"
+with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
+    h.write(json.dumps({"format": "restore_scrub_v1", "receipt_sha256": "0" * 64, "scrubbed_at": 1, "scope": "local_only_not_for_export"}) + "\\n")
+print("{}")
+""",
+        )
+        non_exec = scenario.base / "non-exec-rsia"
+        non_exec.write_text("#!/bin/sh\nexit 0\n")
+        non_exec.chmod(0o600)
+        for label, binary, expected in (
+            ("failing", failing, "restore-scrub failed"),
+            ("no-receipt", no_receipt, "restore.scrub.json"),
+            ("bad-receipt", bad_receipt, "malformed or mismatched restore.scrub.json"),
+            ("empty", "", "rsia binary path is empty"),
+            ("missing", scenario.base / "absent-rsia", "rsia binary"),
+            ("non-exec", non_exec, "not executable"),
+        ):
+            with self.subTest(label=label):
+                dest, result = self.run_restore(scenario, backup, anchor, f"iso-{label}", rsia_bin=binary)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertFalse(dest.exists())
+                self.assertIn("ISOLATE", result.stderr)
+                self.assertIn(expected, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

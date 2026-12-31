@@ -873,8 +873,10 @@ def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
     return live, backup, delta
 
 
-def restore_into(base: Path, name: str, live: Path, backup: Path, delta: Path) -> Path:
-    """Run the real restore script; returns the new data directory."""
+def restore_into(
+    base: Path, name: str, live: Path, backup: Path, delta: Path, binary: Path
+) -> Path:
+    """Run the real restore script with `rsia restore-scrub`; returns the new data directory."""
     destination = base / name
     restored = run_process(
         [
@@ -884,6 +886,7 @@ def restore_into(base: Path, name: str, live: Path, backup: Path, delta: Path) -
             "--dest", str(destination),
             "--revoke-delta", str(delta),
             "--trusted-revocations-db", str(live),
+            "--rsia-bin", str(binary),
         ],
         capture_output=True, text=True, timeout=60,
     )
@@ -917,9 +920,9 @@ def smoke_restore_admission(binary: Path, root: Path) -> None:
     base.mkdir(mode=0o700)
     base = base.resolve()  # restore_backup.py refuses symlinks in a supplied path
     live, backup, delta = restore_inputs(base, source)
-    serve_dir = restore_into(base, "restored-serve", live, backup, delta)
-    mcp_dir = restore_into(base, "restored-mcp", live, backup, delta)
-    stale_dir = restore_into(base, "restored-stale", live, backup, delta)
+    serve_dir = restore_into(base, "restored-serve", live, backup, delta, binary)
+    mcp_dir = restore_into(base, "restored-mcp", live, backup, delta, binary)
+    stale_dir = restore_into(base, "restored-stale", live, backup, delta, binary)
     port = free_port() + 3
     url = f"http://127.0.0.1:{port}"
 

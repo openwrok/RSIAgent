@@ -311,17 +311,18 @@ pub fn check_local_permissions(
                     "restore.json",
                     "restore.admission.json",
                     "restore.migrations.json",
+                    "restore.scrub.json",
                 ] {
                     permission_optional_file(&directory.join(name), euid)?;
                 }
-                // Only this controlled root prefix is a software admission record.
+                // Only these controlled root prefixes are software restore records.
                 // Unknown root names, including sockets, are not treated as files.
                 for entry in std::fs::read_dir(&directory)? {
                     let entry = entry?;
-                    if entry
-                        .file_name()
-                        .as_encoded_bytes()
-                        .starts_with(b".restore.admission.json.tmp-")
+                    let name = entry.file_name();
+                    let bytes = name.as_encoded_bytes();
+                    if bytes.starts_with(b".restore.admission.json.tmp-")
+                        || bytes.starts_with(b".restore.scrub.json.tmp-")
                     {
                         permission_optional_file(&entry.path(), euid)?;
                     }
