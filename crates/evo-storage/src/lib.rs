@@ -311,17 +311,18 @@ pub fn check_local_permissions(
                     "restore.json",
                     "restore.admission.json",
                     "restore.migrations.json",
+                    "restore.scrub.json",
                 ] {
                     permission_optional_file(&directory.join(name), euid)?;
                 }
-                // Only this controlled root prefix is a software admission record.
+                // Only these controlled root prefixes are software restore records.
                 // Unknown root names, including sockets, are not treated as files.
                 for entry in std::fs::read_dir(&directory)? {
                     let entry = entry?;
-                    if entry
-                        .file_name()
-                        .as_encoded_bytes()
-                        .starts_with(b".restore.admission.json.tmp-")
+                    let name = entry.file_name();
+                    let bytes = name.as_encoded_bytes();
+                    if bytes.starts_with(b".restore.admission.json.tmp-")
+                        || bytes.starts_with(b".restore.scrub.json.tmp-")
                     {
                         permission_optional_file(&entry.path(), euid)?;
                     }
@@ -707,13 +708,14 @@ pub enum ManagementRevocationResultV2 {
     },
 }
 
-/// The two registered revocable source kinds (§11.3.1): a trusted run or a
-/// strict E16 `import_source` artifact, named by their physical object kind.
+/// The registered revocable source kinds, named by their physical
+/// kind: a trusted run, a source artifact or a memory record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagementRevocationSourceKind {
     Run,
     Artifact,
+    MemoryRecord,
 }
 
 /// Closed management results of the seed operations. `seed.install` reports
@@ -2449,11 +2451,11 @@ const CLOSURE_FROM_ROOTS: &str = "WITH RECURSIVE closure(kind, id) AS (
        LIMIT ?3
      )";
 
-/// A `run` or `artifact` node of an upstream closure ([`Session::upstream_closure`])
-/// with what a revocation gate needs to judge it.
+/// A `run`, `artifact` or `memory_record` node of an upstream closure
+/// ([`Session::upstream_closure`]) with what a revocation gate needs to judge it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpstreamNode {
-    /// `run` or `artifact`.
+    /// `run`, `artifact` or `memory_record`.
     pub kind: String,
     pub id: String,
     /// The body stored under the `tombstone` kind and this id, as stored (the
@@ -2463,7 +2465,8 @@ pub struct UpstreamNode {
     pub tombstone: Option<Value>,
     /// Whether the node is an artifact whose stored body carries the
     /// `rsia.redacted.v1` schema, that is, one the revocation cleanup already
-    /// replaced. Always `false` for a run: the cleanup deletes a run instead of
+    /// replaced, or a memory record whose state is `revoked`. Always `false` for
+    /// a run: the cleanup deletes a run instead of
     /// redacting it, and a run body can be large, so it is never read here.
     pub redacted: bool,
 }
@@ -3857,7 +3860,9 @@ fn has_exact_fields(value: &Value, fields: &[&str]) -> bool {
 }
 
 /// Private raw walk. `None` is a measured node-limit excess, never a SQL error.
-/// All node kinds count toward the bound; only run/artifact facts are returned.
+/// All node kinds count toward the bound; only run, artifact and memory record
+/// facts are returned. A memory record is read from its own table: it exists when
+/// its bank is in the namespace and is redacted when its state is `revoked`.
 /// Artifact redaction is always read; run-body redaction only for the typed E16
 /// snapshot (`revocation::status_in_tx` with `typed_e16`). The direct gates and
 /// Session::upstream_closure, which keeps its historical decode, ordering and
@@ -3886,17 +3891,23 @@ pub(crate) async fn upstream_rows_in_tx(
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{CLOSURE_FROM_ROOTS}
          SELECT c.kind AS kind, c.id AS id, t.body AS tombstone,
-                CASE WHEN c.kind = 'artifact' OR (?5 AND c.kind = 'run')
+                CASE WHEN c.kind = 'memory_record'
+                     THEN b.bank_id IS NOT NULL AND m.state = 'revoked'
+                     WHEN c.kind = 'artifact' OR (?5 AND c.kind = 'run')
                      THEN COALESCE(json_extract(o.body, '$.schema_version') = ?4, 0)
                      ELSE 0 END AS redacted,
-                o.id IS NOT NULL AS present
+                CASE WHEN c.kind = 'memory_record' THEN b.bank_id IS NOT NULL
+                     ELSE o.id IS NOT NULL END AS present
            FROM closure AS c
            LEFT JOIN objects AS t
-             ON c.kind IN ('run', 'artifact')
+             ON c.kind IN ('run', 'artifact', 'memory_record')
             AND t.namespace = ?2 AND t.kind = 'tombstone' AND t.id = c.id
            LEFT JOIN objects AS o
              ON c.kind IN ('run', 'artifact')
-            AND o.namespace = ?2 AND o.kind = c.kind AND o.id = c.id"
+            AND o.namespace = ?2 AND o.kind = c.kind AND o.id = c.id
+           LEFT JOIN memory_records AS m
+             ON c.kind = 'memory_record' AND m.record_id = c.id
+           LEFT JOIN memory_banks AS b ON b.bank_id = m.bank_id AND b.namespace = ?2"
     )))
     .bind(seeds)
     .bind(namespace)
@@ -3912,7 +3923,7 @@ pub(crate) async fn upstream_rows_in_tx(
     let mut nodes = Vec::new();
     for row in rows {
         let kind: String = row.try_get("kind").map_err(internal)?;
-        if !matches!(kind.as_str(), "run" | "artifact") {
+        if !matches!(kind.as_str(), "run" | "artifact" | "memory_record") {
             continue;
         }
         nodes.push(RawUpstreamNode {
@@ -4091,11 +4102,214 @@ async fn check_pre_migration_watermarks(conn: &mut sqlx::SqliteConnection) -> Re
     Ok(())
 }
 
+/// SQLite `PRAGMA user_version` value written inside a restored database before
+/// publication and cleared atomically inside the final post-scrub verification
+/// transaction (`plan2:AM-47`, `plan2:A1-03`).
+///
+/// Using the built-in 4-byte SQLite header field avoids adding any new schema
+/// migration, travels with the SQLite file regardless of sidecar files or
+/// renames, participates in SQLite transactions, and cannot be removed by
+/// revocation cleanup, archiving, or capacity limits.
+pub const RESTORE_SCRUB_PENDING_USER_VERSION: i32 = 1;
+
+const RESTORE_SCRUB_REQUIRED_MSG: &str =
+    "restore_scrub_required: restored database has not been scrubbed; run rsia restore-scrub";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreOpenMode {
+    Normal,
+    RestoreScrub,
+}
+
+fn check_user_version_value(version: i64, allow_pending: bool) -> Result<()> {
+    if version == 0 {
+        return Ok(());
+    }
+    if version == i64::from(RESTORE_SCRUB_PENDING_USER_VERSION) {
+        if allow_pending {
+            return Ok(());
+        }
+        return Err(Error::Conflict(RESTORE_SCRUB_REQUIRED_MSG.into()));
+    }
+    Err(Error::Conflict(format!(
+        "unsupported database user_version {version}; refusing to open"
+    )))
+}
+
+fn wal_checksum(bytes: &[u8], big_endian: bool, mut s0: u32, mut s1: u32) -> (u32, u32) {
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let x0 = if big_endian {
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        };
+        let x1 = if big_endian {
+            u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+        } else {
+            u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])
+        };
+        s0 = s0.wrapping_add(x0).wrapping_add(s1);
+        s1 = s1.wrapping_add(x1).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+fn read_all_or_short(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut read = 0;
+    while read < buf.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(read)
+}
+
+/// Pure file-I/O scan of a SQLite `-wal` file for the latest committed page-1
+/// `PRAGMA user_version` (bytes 60..64 of page 1). Opens zero SQLite
+/// connections and never touches `-shm`, preserving strict zero-write
+/// semantics even while another process holds the data-directory lock.
+fn read_wal_committed_user_version(path: &Path) -> Result<Option<i32>> {
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let mut file = match File::open(&wal_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(internal(error)),
+    };
+    let mut hdr = [0u8; 32];
+    if read_all_or_short(&mut file, &mut hdr).map_err(internal)? < hdr.len() {
+        return Ok(None);
+    }
+    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let big_endian = match magic {
+        0x377f_0682 => false,
+        0x377f_0683 => true,
+        _ => return Ok(None),
+    };
+    let format = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if format != 3_007_000 {
+        return Ok(None);
+    }
+    let page_size = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Ok(None);
+    }
+    let salt1 = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let salt2 = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    let hdr_cksum1 = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let hdr_cksum2 = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+    if wal_checksum(&hdr[..24], big_endian, 0, 0) != (hdr_cksum1, hdr_cksum2) {
+        return Ok(None);
+    }
+
+    let mut s0 = hdr_cksum1;
+    let mut s1 = hdr_cksum2;
+    let mut frame = vec![0u8; 24 + page_size];
+    let mut pending_tx_version: Option<i32> = None;
+    let mut committed_version: Option<i32> = None;
+
+    loop {
+        let got = read_all_or_short(&mut file, &mut frame).map_err(internal)?;
+        if got < frame.len() {
+            break;
+        }
+        let page_no = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        let commit_db_pages = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        let f_salt1 = u32::from_be_bytes([frame[8], frame[9], frame[10], frame[11]]);
+        let f_salt2 = u32::from_be_bytes([frame[12], frame[13], frame[14], frame[15]]);
+        let f_cksum1 = u32::from_be_bytes([frame[16], frame[17], frame[18], frame[19]]);
+        let f_cksum2 = u32::from_be_bytes([frame[20], frame[21], frame[22], frame[23]]);
+        if f_salt1 != salt1 || f_salt2 != salt2 {
+            break;
+        }
+        let (mid_s0, mid_s1) = wal_checksum(&frame[..8], big_endian, s0, s1);
+        let (next_s0, next_s1) = wal_checksum(&frame[24..], big_endian, mid_s0, mid_s1);
+        if (next_s0, next_s1) != (f_cksum1, f_cksum2) {
+            break;
+        }
+        s0 = next_s0;
+        s1 = next_s1;
+        if page_no == 1 && &frame[24..40] == b"SQLite format 3\0" {
+            let v = i32::from_be_bytes([
+                frame[24 + 60],
+                frame[24 + 61],
+                frame[24 + 62],
+                frame[24 + 63],
+            ]);
+            pending_tx_version = Some(v);
+        }
+        if commit_db_pages != 0
+            && let Some(v) = pending_tx_version.take()
+        {
+            committed_version = Some(v);
+        }
+    }
+    Ok(committed_version)
+}
+
+/// Pure file-header + WAL preflight for `PRAGMA user_version` (bytes 60..64 of
+/// page 1). Performs zero SQLite opens and writes zero bytes (never touches
+/// `-shm`) even when `-wal` / `-shm` sidecars exist or another writer holds
+/// the lock.
+pub(crate) fn check_restore_scrub_header_user_version(
+    path: &Path,
+    allow_pending: bool,
+) -> Result<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(internal(error)),
+    };
+    let mut header = [0u8; 100];
+    let read = read_all_or_short(&mut file, &mut header).map_err(internal)?;
+    if read == 0 {
+        // Freshly created 0-byte placeholder before SQLite initializes page 1.
+        return Ok(());
+    }
+    if read < 100 || &header[..16] != b"SQLite format 3\0" {
+        // Let SQLite's own read-only / integrity checks diagnose malformed files.
+        return Ok(());
+    }
+    let version = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    check_user_version_value(i64::from(version), allow_pending)?;
+    if let Some(wal_version) = read_wal_committed_user_version(path)? {
+        check_user_version_value(i64::from(wal_version), allow_pending)?;
+    }
+    Ok(())
+}
+
+/// Shared connection-level check for the in-database pending-scrub marker
+/// (`PRAGMA user_version`, `plan2:AM-47`).
+pub(crate) async fn check_restore_scrub_marker_conn(
+    conn: &mut sqlx::SqliteConnection,
+    allow_pending: bool,
+) -> Result<()> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(internal)?;
+    check_user_version_value(version, allow_pending)
+}
+
+/// Strictly read-only, zero-write check that an existing database file (and any
+/// uncheckpointed `-wal` frames) does not carry the in-database pending-scrub
+/// marker (`PRAGMA user_version`, `plan2:AM-47`). Uses pure file I/O with zero
+/// SQLite opens so it never touches `-shm` even when a live writer holds the
+/// data-directory lock. Missing or empty files pass.
+pub async fn check_restore_scrub_not_pending_readonly(path: &Path) -> Result<()> {
+    check_restore_scrub_header_user_version(path, false)
+}
+
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let clock = Clock::process();
         let limits = CapacityLimits::default();
-        let (root, opts) = Self::prepare_open(path, &clock).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal).await?;
         // One connection serializes state transitions, including read/modify/write budget transactions.
         // Production entry points hold a shared data-directory OS lock until close.
         let pool = SqlitePoolOptions::new()
@@ -4111,14 +4325,14 @@ impl Store {
         Self::finish_open(pool, root, clock, limits).await
     }
 
-    /// A store with its own time source and bounds (plan2:P1-3, plan2:D-77).
-    #[cfg(feature = "test-seams")]
-    pub async fn open_with_seams(
-        path: &Path,
-        clock: Clock,
-        limits: CapacityLimits,
-    ) -> Result<Self> {
-        let (root, opts) = Self::prepare_open(path, &clock).await?;
+    /// Privileged opener exclusively for `rsia restore-scrub` (`plan2:AM-47`,
+    /// `plan2:LC-05`). Permits opening a restored database whose in-database
+    /// pending-scrub marker (`PRAGMA user_version = 1`) is still set; unknown
+    /// non-zero `user_version` values are still refused fail-closed.
+    pub async fn open_for_restore_scrub(path: &Path) -> Result<Self> {
+        let clock = Clock::process();
+        let limits = CapacityLimits::default();
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::RestoreScrub).await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(opts);
@@ -4129,14 +4343,39 @@ impl Store {
         Self::finish_open(pool, root, clock, limits).await
     }
 
-    /// Everything that precedes the pool: the floor check, the data files and
-    /// the connect options.
-    async fn prepare_open(path: &Path, clock: &Clock) -> Result<(PathBuf, SqliteConnectOptions)> {
+    /// A store with its own time source and bounds (plan2:P1-3, plan2:D-77).
+    #[cfg(feature = "test-seams")]
+    pub async fn open_with_seams(
+        path: &Path,
+        clock: Clock,
+        limits: CapacityLimits,
+    ) -> Result<Self> {
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts);
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(internal(error));
+        }
+        Self::finish_open(pool, root, clock, limits).await
+    }
+
+    /// Everything that precedes the pool: the pending-scrub check, the floor
+    /// check, the data files and the connect options.
+    async fn prepare_open(
+        path: &Path,
+        clock: &Clock,
+        mode: StoreOpenMode,
+    ) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
-        // V110.d & plan2:D-119: an existing database is checked against the
-        // clock floor and the revoke_watermark invariant read-only before
-        // mkdir, staging cleanup or migration may write anything.
+        let allow_pending = mode == StoreOpenMode::RestoreScrub;
+        // V110.d, plan2:D-119, plan2:AM-47: an existing database is checked
+        // against the pending-scrub marker, clock floor, and revoke_watermark
+        // invariant read-only before mkdir, staging cleanup or migration may
+        // write anything.
         if path.try_exists().map_err(internal)? {
+            check_restore_scrub_header_user_version(path, allow_pending)?;
             let mut conn = SqliteConnectOptions::new()
                 .filename(path)
                 .read_only(true)
@@ -4144,9 +4383,11 @@ impl Store {
                 .connect()
                 .await
                 .map_err(internal)?;
+            let marker_check = check_restore_scrub_marker_conn(&mut conn, allow_pending).await;
             let floor = occurrence::occurrence_floor_millis(&mut conn).await;
             let watermark_check = check_pre_migration_watermarks(&mut conn).await;
             sqlx::Connection::close(conn).await.map_err(internal)?;
+            marker_check?;
             if let Some(floor) = floor? {
                 clock.admit_floor(floor)?;
             }
@@ -6705,7 +6946,8 @@ impl Session {
         Ok(out)
     }
 
-    /// The `run` and `artifact` nodes of the upstream closure of `roots`: the
+    /// The `run`, `artifact` and `memory_record` nodes of the upstream closure
+    /// of `roots`: the
     /// roots themselves and everything they depend on, directly or transitively.
     /// The walk follows every dependency edge from its dependent to what it
     /// depends on (the direction `dependents` reads backwards), inside this
@@ -6749,9 +6991,9 @@ impl Session {
             )))?;
         let mut nodes = Vec::new();
         for row in rows {
-            // The public legacy API has always reported redaction only for
-            // artifacts; the private facts also cover runs for typed gates.
-            let redacted = row.kind == "artifact" && row.redacted;
+            // The public API never reports a run as redacted; the private facts
+            // also cover runs for typed gates.
+            let redacted = row.kind != "run" && row.redacted;
             nodes.push(UpstreamNode {
                 kind: row.kind,
                 id: row.id,

@@ -596,7 +596,7 @@ async fn a_control_of_another_type_is_blocked_before_any_reservation() {
                 "schema_version": "rsia.typed_artifact_envelope.v1",
                 "id": id,
                 "record_kind": CONTROL_KIND,
-                "payload": {"schema_version": "rsia.model_projection_control.v1"},
+                "payload": {"schema_version": "rsia.unknown_control.v1"},
             }),
         )
         .await

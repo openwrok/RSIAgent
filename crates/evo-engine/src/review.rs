@@ -29,7 +29,9 @@ use evo_core::contract::{
 };
 use evo_core::evaluation::{ProfileKind, Verdict};
 use evo_core::evidence::{EvidenceSet, LegacySourceCoverageV2, Purpose, SourceSelection};
-use evo_core::optimization::{MergeRecord, ModelRequestContext, OptimizationTrace};
+use evo_core::optimization::{
+    MAX_SUGGESTIONS, MergeRecord, ModelRequestContext, OptimizationTrace,
+};
 use evo_core::skill_edit::{
     EditApplyReport, EditApplyStatus, EvidenceClosure, MAX_CHANGED_BYTES, MAX_EDITS_PER_BATCH,
     SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_REPORT_SCHEMA, SKILL_EDIT_SCHEMA, SkillEditBatch,
@@ -444,11 +446,19 @@ async fn capture(
     {
         return Err(ReadFailure::Gap(ReviewGap::SupportLimit));
     }
-    let value: Value = session
-        .get(ctx, kind, id)
-        .await
-        .map_err(storage_error)?
-        .ok_or(ReadFailure::Gap(ReviewGap::ReferenceUnavailable))?;
+    // A memory record is a row of its own table, never an object.
+    let value: Option<Value> = if kind == "memory_record" {
+        session
+            .memory_record_witness(ctx, id)
+            .await
+            .map_err(storage_error)?
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| ReadFailure::Internal)?
+    } else {
+        session.get(ctx, kind, id).await.map_err(storage_error)?
+    };
+    let value = value.ok_or(ReadFailure::Gap(ReviewGap::ReferenceUnavailable))?;
     set.objects
         .insert(key, fingerprint(&value).map_err(material_error)?);
     Ok(value)
@@ -1579,10 +1589,10 @@ async fn read_stage(
         for dependency in &fact.dependencies {
             // Match the producer's content-edge registry. Watermarks and E03
             // ledger ids are scalar values validated by their existing gates.
-            if matches!(
-                dependency.kind.as_str(),
-                "run" | "artifact" | "release" | "formal_parent" | "pointer" | "receipt"
-            ) {
+            let kind = dependency.kind.as_str();
+            if matches!(kind, "run" | "artifact" | "memory_record")
+                || matches!(kind, "release" | "formal_parent" | "pointer" | "receipt")
+            {
                 check_edge(
                     ctx,
                     session,
@@ -1611,7 +1621,7 @@ async fn read_stage(
                         queue.push_back(dependency.id.clone());
                     }
                 }
-                "release" | "formal_parent" | "pointer" | "receipt" => {
+                "memory_record" | "release" | "formal_parent" | "pointer" | "receipt" => {
                     capture(ctx, session, set, &dependency.kind, &dependency.id).await?;
                 }
                 "revoke_watermark" => {
@@ -1952,7 +1962,7 @@ async fn read_prepared(
     material.selection.validate().map_err(material_error)?;
     if material.selection.purpose != Purpose::Development
         || context.max_suggestions == 0
-        || context.max_suggestions > 4
+        || context.max_suggestions > MAX_SUGGESTIONS
     {
         return Err(ReadFailure::Gap(ReviewGap::MaterialInvalid));
     }

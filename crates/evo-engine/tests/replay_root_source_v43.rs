@@ -784,6 +784,7 @@ async fn actual_current_world_backup_restore_reuses_the_full_loader_in_a_new_sto
         .arg(&delta)
         .arg("--trusted-revocations-db")
         .arg(&source_path)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     assert!(
@@ -794,6 +795,14 @@ async fn actual_current_world_backup_restore_reuses_the_full_loader_in_a_new_sto
         String::from_utf8_lossy(&result.stderr)
     );
     let restored_path = destination.join("rsia.sqlite3");
+    {
+        let scrub_store = Store::open_for_restore_scrub(&restored_path).await.unwrap();
+        evo_storage::memory::scrub::restore_scrub(&scrub_store)
+            .await
+            .unwrap();
+        scrub_store.close().await;
+        evo_engine::startup_gate::write_restore_scrub_receipt(&restored_path).unwrap();
+    }
     let decision = evo_engine::startup_gate::StartupGate::new(&restored_path, Some(&source_path))
         .evaluate()
         .await

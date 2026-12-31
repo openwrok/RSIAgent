@@ -522,6 +522,20 @@ pub(crate) async fn store_trace_authority_in_session(
                 authority.record.id
             )));
         }
+        if session
+            .registered_revocable_source(
+                context,
+                evo_core::evidence::RevocableSourceKind::MemoryRecord,
+                &authority.record.id,
+            )
+            .await?
+        {
+            return Err(Error::Conflict(format!(
+                "run {} cannot be stored: a memory record already has this id \
+                 (a revocation tombstone is keyed by id)",
+                authority.record.id
+            )));
+        }
         session.ensure_revocation_namespace_live(context).await?;
         // Cache tombstones prevent a deleted source from being silently reintroduced.
         if session

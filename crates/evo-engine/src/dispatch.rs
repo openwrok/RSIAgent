@@ -3540,20 +3540,29 @@ async fn run_optimization_management(
         },
         _ => None,
     };
-    let (runtime, evaluator, inputs, budget) = match crate::boxed(|| {
-        prepare_optimization(ctx, store, &job.id, &request, runtime)
-    })
-    .await?
-    {
-        Ok(prepared) => prepared,
-        // Nothing has been reserved or sent.
-        Err(code) => {
-            job.state = ManagementJobState::Blocked;
-            job.step = code.into();
-            job.error_code = Some(code.into());
-            return Ok(());
-        }
-    };
+    let (runtime, evaluator, inputs, budget) =
+        match crate::boxed(|| prepare_optimization(ctx, store, &job.id, &request, runtime)).await {
+            Ok(Ok(prepared)) => prepared,
+            // Nothing has been reserved or sent.
+            Ok(Err(code)) => {
+                job.state = ManagementJobState::Blocked;
+                job.step = code.into();
+                job.error_code = Some(code.into());
+                return Ok(());
+            }
+            Err(Error::Conflict(code))
+                if matches!(
+                    code.as_str(),
+                    "routing_service_retired" | "routing_service_code_changed"
+                ) =>
+            {
+                job.state = ManagementJobState::Failed;
+                job.step = "failed".into();
+                job.error_code = Some(code);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
     let claim = Arc::new(ManagementOptimizationClaim {
         caller: ctx.clone(),
         job: job.clone(),
@@ -5808,6 +5817,10 @@ async fn run_development_control_register(
     request: DevelopmentControlRegisterRequest,
     control: &WorkerControl,
 ) -> Result<ObservedWorkerExit> {
+    use crate::development::model_projection::{
+        MODEL_PROJECTION_TARGET, ModelProjectionControlV1, ModelProjectionTaskV1,
+        register_model_projection_control_from_management_in_session,
+    };
     use crate::development::projection::{
         CONFIG_PROJECTION_TARGET, ConfigProjectionControlV1, ConfigProjectionTaskV1,
         register_config_projection_control_from_management_in_session,
@@ -5831,9 +5844,6 @@ async fn run_development_control_register(
                 CommandError::Engine(e) => e,
             })?;
         let spec = &request.control;
-        if spec.evaluator != CONFIG_PROJECTION_TARGET {
-            return Err(Error::Invalid("unsupported development evaluator".into()));
-        }
         let selectors = spec
             .task_selectors
             .as_ref()
@@ -5841,38 +5851,77 @@ async fn run_development_control_register(
         let parsed_selectors =
             validate_development_control_selectors(selectors).map_err(command_error_to_engine)?;
         let (profile, materials) = build_descriptive_catalog()?;
-        let mut tasks = Vec::with_capacity(parsed_selectors.len());
-        for (parsed, canonical_selector) in parsed_selectors {
-            let case = generate_case(parsed)?;
-            let cluster_id = profile.registered_cluster_id_against(&materials, case.task_id())?;
-            tasks.push(ConfigProjectionTaskV1::registered(
-                cluster_id,
-                canonical_selector,
-            )?);
-        }
-        let record = ConfigProjectionControlV1::registered(
-            spec.id.clone(),
-            ctx.namespace().to_owned(),
-            spec.billing_scope.clone(),
-            spec.root_budget_id.clone(),
-            spec.executor_actor.clone(),
-            spec.grader_actor.clone(),
-            spec.proposer_actor.clone(),
-            spec.manifest_id.clone(),
-            tasks,
-            spec.environment_digest.clone(),
-            spec.rules_digest.clone(),
-            spec.tools_digest.clone(),
-            Vec::new(),
-            now()?,
-        )?;
-        let (control_digest, already_registered) =
-            register_config_projection_control_from_management_in_session(
-                &mut session,
-                ctx,
-                record,
-            )
-            .await?;
+        let (control_digest, already_registered) = match spec.evaluator.as_str() {
+            CONFIG_PROJECTION_TARGET => {
+                let mut tasks = Vec::with_capacity(parsed_selectors.len());
+                for (parsed, canonical_selector) in parsed_selectors {
+                    let case = generate_case(parsed)?;
+                    let cluster_id =
+                        profile.registered_cluster_id_against(&materials, case.task_id())?;
+                    tasks.push(ConfigProjectionTaskV1::registered(
+                        cluster_id,
+                        canonical_selector,
+                    )?);
+                }
+                let record = ConfigProjectionControlV1::registered(
+                    spec.id.clone(),
+                    ctx.namespace().to_owned(),
+                    spec.billing_scope.clone(),
+                    spec.root_budget_id.clone(),
+                    spec.executor_actor.clone(),
+                    spec.grader_actor.clone(),
+                    spec.proposer_actor.clone(),
+                    spec.manifest_id.clone(),
+                    tasks,
+                    spec.environment_digest.clone(),
+                    spec.rules_digest.clone(),
+                    spec.tools_digest.clone(),
+                    Vec::new(),
+                    now()?,
+                )?;
+                register_config_projection_control_from_management_in_session(
+                    &mut session,
+                    ctx,
+                    record,
+                )
+                .await?
+            }
+            MODEL_PROJECTION_TARGET => {
+                let mut tasks = Vec::with_capacity(parsed_selectors.len());
+                for (parsed, canonical_selector) in parsed_selectors {
+                    let case = generate_case(parsed)?;
+                    let cluster_id =
+                        profile.registered_cluster_id_against(&materials, case.task_id())?;
+                    tasks.push(ModelProjectionTaskV1::registered(
+                        cluster_id,
+                        canonical_selector,
+                    )?);
+                }
+                let record = ModelProjectionControlV1::registered(
+                    spec.id.clone(),
+                    ctx.namespace().to_owned(),
+                    spec.billing_scope.clone(),
+                    spec.root_budget_id.clone(),
+                    spec.executor_actor.clone(),
+                    spec.grader_actor.clone(),
+                    spec.proposer_actor.clone(),
+                    spec.manifest_id.clone(),
+                    tasks,
+                    spec.environment_digest.clone(),
+                    spec.rules_digest.clone(),
+                    spec.tools_digest.clone(),
+                    Vec::new(),
+                    now()?,
+                )?;
+                register_model_projection_control_from_management_in_session(
+                    &mut session,
+                    ctx,
+                    record,
+                )
+                .await?
+            }
+            _ => return Err(Error::Invalid("unsupported development evaluator".into())),
+        };
         let step = if already_registered {
             "development_control_already_registered"
         } else {
@@ -6013,6 +6062,7 @@ async fn run_source_revoke(
             kind: match request.source_kind {
                 ManagementRevocationSourceKind::Run => "run",
                 ManagementRevocationSourceKind::Artifact => "artifact",
+                ManagementRevocationSourceKind::MemoryRecord => "memory_record",
             }
             .into(),
             id: request.source_id,
@@ -6076,10 +6126,11 @@ async fn run_cleanup_continue(
             now()?,
         )
         .await?;
-        // The stored cleanup row names one of the two revocable kinds.
+        // The stored cleanup row names one of the revocable kinds.
         let source_kind = match status.source.kind.as_str() {
             "run" => ManagementRevocationSourceKind::Run,
             "artifact" => ManagementRevocationSourceKind::Artifact,
+            "memory_record" => ManagementRevocationSourceKind::MemoryRecord,
             _ => return Err(Error::Internal),
         };
         // A page that met an unknown scope commits the kernel's `failed`

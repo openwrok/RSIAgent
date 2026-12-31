@@ -330,3 +330,96 @@ async fn a_staged_package_of_another_kind_is_no_skill() {
     .await;
     assert_eq!(used(&store, I::Skill).await, 0);
 }
+
+#[tokio::test]
+async fn a_candidate_and_artifact_sharing_one_id_in_one_namespace_are_two_skills() {
+    let (_dir, store) = database().await;
+    put(
+        &store,
+        "candidate",
+        "shared-id",
+        &json!({"id":"shared-id","proposal":{"kind":"skill"}}),
+    )
+    .await;
+    put(
+        &store,
+        "artifact",
+        "shared-id",
+        &json!({"id":"shared-id","schema_version":"rsia.release_candidate.v2"}),
+    )
+    .await;
+    assert_eq!(used(&store, I::Skill).await, 2);
+
+    // Fill to the Skill limit (200) using 198 more distinct skills so the index
+    // bound must also count both rows for `shared-id` (200) instead of
+    // deduplicating by `(namespace, id)` (199) and wrongly admitting one more.
+    let fill = (I::Skill.limit() - 2) as usize;
+    let ctx = admin();
+    let mut session = store.session().await.unwrap();
+    for i in 0..fill {
+        let id = format!("fill-skill-{i}");
+        session
+            .put(
+                &ctx,
+                "artifact",
+                &id,
+                ctx.actor(),
+                &json!({"id": id, "schema_version": "rsia.release_candidate.v2"}),
+            )
+            .await
+            .unwrap();
+    }
+    let refused = session.admit_capacity(&[(I::Skill, 1)]).await;
+    assert!(
+        matches!(
+            refused,
+            Err(evo_core::Error::Capacity(ref conflict))
+                if conflict.item == I::Skill && conflict.used == I::Skill.limit()
+        ),
+        "skill bound must refuse at limit when candidate and artifact share an id: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_null_schema_service_run_is_not_freed_by_non_content_redacted_events() {
+    let (dir, store) = database().await;
+    source_run(&store, "source").await;
+    put(&store, "artifact", "service", &service_run("service")).await;
+    edge(&store, "service", "run", "source").await;
+    revoke(&store, "source").await;
+    assert_eq!(used(&store, I::Run).await, 0);
+
+    // Replacing the proving `content_redacted` event with another proving event
+    // kind (even with valid JSON details) must not prove a null-schema artifact.
+    let db_path = dir.path().join("rsia.sqlite3");
+    store.close().await;
+    let mut conn = sqlx::ConnectOptions::connect(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path),
+    )
+    .await
+    .unwrap();
+    for (event_kind, details) in [
+        ("e16_content_redacted", r#"{"record_kind":"artifact"}"#),
+        (
+            "world_content_redacted",
+            r#"{"original_digest":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        ),
+    ] {
+        sqlx::query(
+            "UPDATE revoke_cleanup_events SET event_kind=?, details=? WHERE node_id='service'",
+        )
+        .bind(event_kind)
+        .bind(details)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let reopened = Store::open(&db_path).await.unwrap();
+        assert_eq!(
+            used(&reopened, I::Run).await,
+            1,
+            "null-schema service run must keep occupying under {event_kind}"
+        );
+        reopened.close().await;
+    }
+    sqlx::Connection::close(conn).await.unwrap();
+}

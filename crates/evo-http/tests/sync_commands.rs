@@ -155,6 +155,7 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
             | "service.routing.bind"
             | "development.edit_template.register"
             | "development.improver_patch.register"
+            | "optimization.source_selection.grant"
             | "memory.bank.create"
             | "memory.bank.configure"
             | "memory.bank.archive" => "invalid_input",
