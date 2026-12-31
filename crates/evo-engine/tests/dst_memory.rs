@@ -1,31 +1,36 @@
 //! Deterministic Simulation Testing (DST) driver for the `a1` memory profile
 //! (plan2:A2-01, plan2:AM-07, plan2:AM-16, plan2:AM-50, plan2:D-36, plan2:D-64,
 //! plan2:D-84, plan2:D-104, plan2:D-116, plan2:A1-05, plan2:A1-10, plan2:A1-13,
-//! plan2:A1-17).
+//! plan2:A1-17, plan2:A1-19, plan2:P1-3).
 //!
 //! Explicit scope boundaries:
-//! - Default lockstep replay in this test binary runs the same pure in-memory
-//!   specification model on both sides (`SpecModel` and `ReferenceStoreAdapter`).
-//!   Therefore, `plan2:A2-01` (`a1` tier) is NOT verified against real SQLite
-//!   storage here, and this suite proves nothing about real storage until a real
-//!   `Store` adapter is plugged into the generic `DstBackend` seam.
-//! - Reporting zero `ClockRegressed` holds trivially by construction under
-//!   isolated in-memory `SimClock` instances and does not count as verification
-//!   evidence before real storage clock injection is wired.
+//! - Real SQLite lockstep tests (`real_sqlite_*`) wire `RealSqliteBackend`
+//!   (`Store::open_with_seams`, `Clock::injected`, `CapacityLimits`,
+//!   `HostService::prepare_complete_with_meta`, `Session`, and `LifecycleStore`)
+//!   into the generic `DstBackend` driver across all nine `a1` operations wired
+//!   on trunk (`DstProfile::A1Trunk`).
+//! - Three `a1` operations are not yet wired on trunk (`memory.records.archive`,
+//!   `memory.cleanup.run`, and `memory_record` revocation cleanup), so full
+//!   `plan2:A2-01` `a1` sign-off against real SQLite awaits those operations;
+//!   `DstProfile::A1` tests continue exercising full `a1` invariants and
+//!   permanent bad-backend faults against `ReferenceStoreAdapter`.
 //! - Human-origin records are test-seeded via `A1Operation::SeedHumanRecord`
 //!   because the `a1` profile does not include `memory.records.correct`.
 
 mod dst;
 
 use dst::model::{
-    A1_EXPECTED_ERROR_CODES, A1_EXPECTED_SKIP_CODES, A1Operation, BackendError, BadBackendFault,
-    BankState, CanonicalStateSnapshot, CapacityKind, CapacityProfile, ClockError, DstBackend,
-    DstProfile, DstReceipt, FaultyBackend, IngestCandidate, InvariantCode,
+    A1_EXPECTED_ERROR_CODES, A1_EXPECTED_SKIP_CODES, A1_TRUNK_EXPECTED_ERROR_CODES,
+    A1_TRUNK_EXPECTED_SKIP_CODES, A1Operation, BackendError, BadBackendFault, BankState,
+    CanonicalStateSnapshot, CapacityKind, CapacityProfile, ClockError, DstBackend, DstProfile,
+    DstReceipt, FaultyBackend, IngestCandidate, InvariantCode, MAX_UPSTREAM_CLOSURE_NODES,
     MIN_RUN_ARCHIVE_AFTER_DAYS, MS_PER_DAY, MemoryPolicy, OpResponse, PolicySelection,
     RecordOrigin, RecordState, ReferenceStoreAdapter, SimClock, SpecModel, SplitMix64,
     check_a1_invariants, check_a1_invariants_on_snapshot, load_violation_seed_files,
-    run_lockstep_seed, run_lockstep_seed_with_backend, run_seed_range,
+    run_lockstep_seed, run_lockstep_seed_with_backend, run_lockstep_seed_with_clock_and_backend,
+    run_seed_range, run_seed_range_with_clock_and_backend,
 };
+use dst::sqlite_backend::{RealSqliteBackend, real_sqlite_base_clock_ms};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -419,6 +424,41 @@ fn spec_model_rules_match_plan2_contracts_and_check_ordering() {
         );
     }
 
+    // Fresh bank defaults to extraction_enabled=false (schema default), refusing ingest_trace
+    // with 409 extraction_disabled until explicitly enabled via bank.configure.
+    assert!(!m.banks[&bank_id].extraction_enabled);
+    let r_default_dis = m
+        .apply(&A1Operation::IngestTrace {
+            bank_id: bank_id.clone(),
+            bank_epoch_id: epoch.clone(),
+            ingest_id: "ing_before_enable".to_string(),
+            run_id: "run_arch".to_string(),
+            scope_id: "proj:main".to_string(),
+            candidates: vec![IngestCandidate {
+                lineage_id: "proj:main:l0".to_string(),
+                narrative_summary: "s0".to_string(),
+                own_details: "d0".to_string(),
+            }],
+            has_code_patch: false,
+            step_key: "st0".to_string(),
+        })
+        .expect("ingest before enable");
+    assert_eq!(r_default_dis.status_code, 409);
+    assert_eq!(
+        r_default_dis.error_code.as_deref(),
+        Some("extraction_disabled")
+    );
+    assert_eq!(
+        m.apply(&A1Operation::BankConfigure {
+            bank_id: bank_id.clone(),
+            allow_host_scope_promotion: false,
+            extraction_enabled: true,
+        })
+        .expect("enable extraction")
+        .status_code,
+        200
+    );
+
     // Commit one ingest on run_arch so we can verify idempotent replay AFTER run + bank archive.
     let first_ingest_op = A1Operation::IngestTrace {
         bank_id: bank_id.clone(),
@@ -773,8 +813,9 @@ fn invariant_checker_catches_injected_dst1_dst3_dst5_dst6_violations() {
 }
 
 // ---------------------------------------------------------------------------
-// Permanent "bad backend" tests (all 8 fault classes must FAIL the checker
-// and generic lockstep driver on real generated seeds).
+// Permanent "bad backend" tests (10 fault suites covering 12 BadBackendFault
+// modes must FAIL the invariant checker and generic lockstep driver on real
+// generated seeds).
 // ---------------------------------------------------------------------------
 
 fn assert_bad_backend_caught(
@@ -885,6 +926,135 @@ fn bad_backend_8_restart_drops_revoke_watermark_must_fail() {
         0..32,
         InvariantCode::WatermarkDurability,
     );
+}
+
+#[test]
+fn bad_backend_9_revoke_leaves_plaintext_must_fail() {
+    assert_bad_backend_caught(
+        BadBackendFault::RevokeLeavesPlaintextFields,
+        0..32,
+        InvariantCode::RevocationClosure,
+    );
+}
+
+#[test]
+fn bad_backend_10_cleanup_ignores_idle_days_must_fail() {
+    assert_bad_backend_caught(
+        BadBackendFault::CleanupIgnoresIdleDaysThreshold,
+        0..32,
+        InvariantCode::IdleRetention,
+    );
+    assert_bad_backend_caught(
+        BadBackendFault::CleanupSkipsIdleArchive,
+        0..32,
+        InvariantCode::IdleRetention,
+    );
+}
+
+#[test]
+fn revoked_run_excluded_from_archival_before_and_after_cleanup_complete() {
+    // plan2:AM-50, plan2:D-84, plan2:D-104, plan2:A1-19:
+    // Revoked service runs are excluded from archival while revocation cleanup is
+    // unfinished, AND remain excluded once cleanup completes (when trunk replaces
+    // the run body with rsia.redacted.v1, which valid_service_run_source rejects).
+    let mut m = SpecModel::new(1, CapacityProfile::standard(), MemoryPolicy::initial());
+    let bank_id = m.seed_active_bank_for_test("repo-a", "main");
+    for rid in ["run_normal", "run_revoked"] {
+        assert_eq!(
+            m.apply(&A1Operation::CreateRun {
+                run_id: rid.to_string(),
+            })
+            .expect("create run")
+            .status_code,
+            200
+        );
+    }
+    let ing = m
+        .apply(&A1Operation::IngestTrace {
+            bank_id: bank_id.clone(),
+            bank_epoch_id: "epoch_1".to_string(),
+            ingest_id: "ing_rev_1".to_string(),
+            run_id: "run_revoked".to_string(),
+            scope_id: "proj:main".to_string(),
+            candidates: vec![IngestCandidate {
+                lineage_id: "proj:main:lrev".to_string(),
+                narrative_summary: "secret summary".to_string(),
+                own_details: "secret details".to_string(),
+            }],
+            has_code_patch: false,
+            step_key: "s1".to_string(),
+        })
+        .expect("ingest");
+    assert_eq!(ing.status_code, 200);
+    let rec_id = ing.returned_ids[0].clone();
+
+    assert_eq!(
+        m.apply(&A1Operation::SourceRevokeMark {
+            run_id: "run_revoked".to_string(),
+        })
+        .expect("revoke mark")
+        .status_code,
+        200
+    );
+    assert_eq!(
+        m.apply(&A1Operation::AdvanceClock {
+            delta_ms: 35 * MS_PER_DAY,
+        })
+        .expect("advance 35 days")
+        .status_code,
+        200
+    );
+
+    // 1) While revocation cleanup is unfinished, only run_normal is archived.
+    let c1 = m
+        .apply(&A1Operation::CleanupRun {
+            bank_id: bank_id.clone(),
+            idle_archive_after_days: None,
+            session_archive_after_days: None,
+            run_archive_after_days: Some(30),
+        })
+        .expect("cleanup while unfinished");
+    assert_eq!(c1.status_code, 200);
+    assert!(m.runs["run_normal"].archived);
+    assert!(!m.runs["run_revoked"].archived);
+    assert!(m.runs["run_revoked"].has_unfinished_revocation_cleanup);
+
+    // 2) Complete revocation cleanup: record redacted with empty plaintext fields.
+    let p1 = m
+        .apply(&A1Operation::SourceRevokeCleanupPage {
+            run_id: "run_revoked".to_string(),
+            page_size: 4,
+        })
+        .expect("cleanup page");
+    assert_eq!(p1.status_code, 200);
+    assert!(m.runs["run_revoked"].cleanup_complete);
+    assert!(!m.runs["run_revoked"].has_unfinished_revocation_cleanup);
+    assert_eq!(m.records[&rec_id].state, RecordState::Redacted);
+    assert!(m.records[&rec_id].narrative_summary.is_empty());
+    assert!(m.records[&rec_id].own_details.is_empty());
+    assert!(m.records[&rec_id].inherited_details_block.is_none());
+
+    // 3) CleanupRun after revocation cleanup completes STILL excludes run_revoked
+    //    because its body is rsia.redacted.v1 (not present form); CreateRun replay
+    //    continues returning 409 source_revoked, never 410 run_archived.
+    let c2 = m
+        .apply(&A1Operation::CleanupRun {
+            bank_id: bank_id.clone(),
+            idle_archive_after_days: None,
+            session_archive_after_days: None,
+            run_archive_after_days: Some(30),
+        })
+        .expect("cleanup after revoke complete");
+    assert_eq!(c2.status_code, 200);
+    assert!(!m.runs["run_revoked"].archived);
+    let replay_rev = m
+        .apply(&A1Operation::CreateRun {
+            run_id: "run_revoked".to_string(),
+        })
+        .expect("replay prepare on revoked run");
+    assert_eq!(replay_rev.status_code, 409);
+    assert_eq!(replay_rev.error_code.as_deref(), Some("source_revoked"));
+    assert!(check_a1_invariants(&m).is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,4 +1540,450 @@ fn generic_driver_supports_remapped_backend_ids_and_fallible_errors() {
     assert_eq!(loaded[0].1.invariant, "BACKEND_ERROR");
     assert_eq!(loaded[0].1.step_index, 5);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Real SQLite storage lockstep DST tests (`DstProfile::A1Trunk`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn real_sqlite_seed_zero_is_strictly_deterministic() {
+    let base_clock = real_sqlite_base_clock_ms();
+    let run_a = run_lockstep_seed_with_clock_and_backend(
+        0,
+        150,
+        DstProfile::A1Trunk,
+        base_clock,
+        |s, cap, pol| RealSqliteBackend::new(s, cap, pol, base_clock),
+        None,
+    );
+    let run_b = run_lockstep_seed_with_clock_and_backend(
+        0,
+        150,
+        DstProfile::A1Trunk,
+        base_clock,
+        |s, cap, pol| RealSqliteBackend::new(s, cap, pol, base_clock),
+        None,
+    );
+
+    assert!(
+        run_a.violations.is_empty(),
+        "real SQLite seed 0 violations: {:?}",
+        run_a.violations
+    );
+    assert!(
+        run_a.replay_mismatches.is_empty(),
+        "real SQLite seed 0 replay mismatches: {:?}",
+        run_a.replay_mismatches
+    );
+    assert!(
+        run_a.backend_errors.is_empty(),
+        "real SQLite seed 0 backend errors: {:?}",
+        run_a.backend_errors
+    );
+    assert_eq!(run_a.clock_regressed_errors, 0);
+    assert_eq!(
+        run_a.step_trace, run_b.step_trace,
+        "real SQLite seed 0 trace must match byte-for-byte across independent runs"
+    );
+    assert_eq!(
+        run_a.final_state_digest, run_b.final_state_digest,
+        "real SQLite seed 0 canonical state digest must match across independent runs"
+    );
+}
+
+/// Runs `RealSqliteBackend` in lockstep against `SpecModel` across seeds `0..16`
+/// (200 steps each by default; covers all 4 reduced stress modes: `3`, `7`, `11`, `15`).
+/// Set `RSIA_DST_REAL_SEED_END` (e.g. `100`) to run wider real-SQLite seed sweeps.
+#[test]
+fn real_sqlite_a1_trunk_lockstep_covers_all_wired_codes_and_reduced_caps() {
+    let base_clock = real_sqlite_base_clock_ms();
+    let seed_start: u64 = std::env::var("RSIA_DST_REAL_SEED_START")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let seed_end: u64 = std::env::var("RSIA_DST_REAL_SEED_END")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let steps: usize = std::env::var("RSIA_DST_REAL_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+
+    let summary = run_seed_range_with_clock_and_backend(
+        seed_start,
+        seed_end,
+        steps,
+        DstProfile::A1Trunk,
+        base_clock,
+        |s, cap, pol| RealSqliteBackend::new(s, cap, pol, base_clock),
+        None,
+    );
+
+    assert_eq!(
+        summary.seeds_executed as u64,
+        seed_end.saturating_sub(seed_start)
+    );
+    assert!(
+        summary.violations.is_empty(),
+        "real SQLite DST violations in {seed_start}..{seed_end}: {:?}",
+        summary.violations
+    );
+    assert!(
+        summary.replay_mismatches.is_empty(),
+        "real SQLite DST replay mismatches in {seed_start}..{seed_end}: {:?}",
+        summary.replay_mismatches
+    );
+    assert!(
+        summary.backend_errors.is_empty(),
+        "real SQLite DST backend errors in {seed_start}..{seed_end}: {:?}",
+        summary.backend_errors
+    );
+    assert_eq!(
+        summary.clock_regressed_errors, 0,
+        "monotonically advancing seeds must observe zero ClockRegressed errors"
+    );
+
+    if seed_end.saturating_sub(seed_start) >= 16 {
+        let uncovered = summary.coverage.uncovered_a1_trunk_codes();
+        assert!(
+            uncovered.is_empty(),
+            "real SQLite a1_trunk uncovered codes: {uncovered:?}; coverage={:?}",
+            summary.coverage
+        );
+        for code in A1_TRUNK_EXPECTED_ERROR_CODES {
+            assert!(
+                summary.coverage.error_count(code) >= 1,
+                "real SQLite never hit expected error code {code}"
+            );
+        }
+        for code in A1_TRUNK_EXPECTED_SKIP_CODES {
+            assert!(
+                summary.coverage.skip_count(code) >= 1,
+                "real SQLite never hit expected skip code {code}"
+            );
+        }
+        assert!(
+            summary.max_code_threads_observed >= CapacityProfile::reduced().code_threads,
+            "real SQLite must hit reduced code_threads cap ({}), got {}",
+            CapacityProfile::reduced().code_threads,
+            summary.max_code_threads_observed
+        );
+        for limit in [
+            "active_records_session",
+            "active_records_shared",
+            "diff_events",
+        ] {
+            assert!(
+                summary.coverage.limit_name_count(limit) >= 1,
+                "real SQLite never hit reduced capacity limit {limit}; limits={:?}",
+                summary.coverage.limit_name_counts
+            );
+        }
+    }
+}
+
+#[test]
+fn real_sqlite_clock_isolation_regression_refusal_and_restart_durability() {
+    let base_a = real_sqlite_base_clock_ms();
+    let base_b = base_a + 400 * MS_PER_DAY;
+    let mut store_a = RealSqliteBackend::new(
+        1,
+        CapacityProfile::standard(),
+        MemoryPolicy::initial(),
+        base_a,
+    )
+    .expect("open store A");
+    let mut store_b = RealSqliteBackend::new(
+        2,
+        CapacityProfile::standard(),
+        MemoryPolicy::initial(),
+        base_b,
+    )
+    .expect("open store B");
+
+    // 1) Isolated injected clocks 400 days apart never interfere with each other.
+    let bank_b = store_b
+        .apply(&A1Operation::BankCreate {
+            repo_id: "r".into(),
+            bank_label: "b".into(),
+        })
+        .expect("bank B");
+    assert_eq!(bank_b.status_code, 200);
+    let bank_a = store_a
+        .apply(&A1Operation::BankCreate {
+            repo_id: "r".into(),
+            bank_label: "a".into(),
+        })
+        .expect("bank A");
+    assert_eq!(bank_a.status_code, 200);
+    assert_eq!(store_a.clock_regressed_errors(), 0);
+    assert_eq!(store_b.clock_regressed_errors(), 0);
+
+    // 2) Live backward step triggers real Error::ClockRegressed from Clock::injected.
+    let regressed = store_a
+        .apply(&A1Operation::AdvanceClock { delta_ms: -1 })
+        .expect("backward clock returns 500 clock_regressed");
+    assert_eq!(regressed.status_code, 500);
+    assert_eq!(regressed.error_code.as_deref(), Some("clock_regressed"));
+    assert_eq!(store_a.clock_regressed_errors(), 1);
+
+    // 3) Advance 10 days, create + revoke a run (bumping revoke_watermark_seq), then
+    //    verify reopen with a regressed clock is refused by Store::open_with_seams
+    //    while normal RestartProcess preserves byte-identical SQLite state & watermark.
+    assert_eq!(
+        store_a
+            .apply(&A1Operation::AdvanceClock {
+                delta_ms: 10 * MS_PER_DAY,
+            })
+            .expect("advance 10d")
+            .status_code,
+        200
+    );
+    let run = store_a
+        .apply(&A1Operation::CreateRun {
+            run_id: "run_clock".into(),
+        })
+        .expect("create run");
+    assert_eq!(run.status_code, 200);
+    let real_run_id = run.returned_ids[0].clone();
+    let rev = store_a
+        .apply(&A1Operation::SourceRevokeMark {
+            run_id: real_run_id,
+        })
+        .expect("revoke mark");
+    assert_eq!(rev.status_code, 200);
+
+    let before_restart = store_a.export_state().expect("export before restart");
+    assert_eq!(before_restart.revoke_watermark_seq, 1);
+
+    let reopen_err = store_a
+        .probe_reopen_with_regressed_clock(1_000)
+        .expect_err("Store::open_with_seams must refuse clock behind occurrence floor");
+    assert!(
+        matches!(reopen_err, evo_core::Error::ClockRegressed),
+        "expected Error::ClockRegressed, got {reopen_err:?}"
+    );
+
+    assert_eq!(
+        store_a
+            .apply(&A1Operation::RestartProcess)
+            .expect("healthy restart")
+            .status_code,
+        200
+    );
+    let after_restart = store_a.export_state().expect("export after restart");
+    assert_eq!(
+        before_restart.canonical_digest(),
+        after_restart.canonical_digest(),
+        "RestartProcess must preserve exact durable SQLite state"
+    );
+    assert_eq!(after_restart.revoke_watermark_seq, 1);
+}
+
+#[test]
+fn real_sqlite_actual_sql_closure_matches_model_and_refusals_write_zero_rows() {
+    let base_clock = real_sqlite_base_clock_ms();
+    let cap = CapacityProfile::reduced();
+    let mut backend = RealSqliteBackend::new(7, cap, MemoryPolicy::initial(), base_clock)
+        .expect("open reduced SQLite backend");
+
+    let bank = backend
+        .apply(&A1Operation::BankCreate {
+            repo_id: "repo-cl".into(),
+            bank_label: "main".into(),
+        })
+        .expect("create bank");
+    let bank_id = bank.returned_ids[0].clone();
+    let epoch_id = bank.bank_epoch_id.clone().expect("epoch");
+
+    let run1 = backend
+        .apply(&A1Operation::CreateRun {
+            run_id: "r1".into(),
+        })
+        .expect("r1")
+        .returned_ids[0]
+        .clone();
+    let run2 = backend
+        .apply(&A1Operation::CreateRun {
+            run_id: "r2".into(),
+        })
+        .expect("r2")
+        .returned_ids[0]
+        .clone();
+
+    // 1) Refusal before extraction enabled writes zero SQLite rows.
+    let counts_before_dis = backend.sqlite_table_counts().expect("counts");
+    let r_dis = backend
+        .apply(&A1Operation::IngestTrace {
+            bank_id: bank_id.clone(),
+            bank_epoch_id: epoch_id.clone(),
+            ingest_id: "ing_dis".into(),
+            run_id: run1.clone(),
+            scope_id: "proj:main".into(),
+            candidates: vec![IngestCandidate {
+                lineage_id: "proj:main:lin-0".into(),
+                narrative_summary: "s0".into(),
+                own_details: "d0".into(),
+            }],
+            has_code_patch: false,
+            step_key: "k0".into(),
+        })
+        .expect("disabled ingest");
+    assert_eq!(r_dis.status_code, 409);
+    assert_eq!(r_dis.error_code.as_deref(), Some("extraction_disabled"));
+    assert_eq!(
+        backend.sqlite_table_counts().expect("counts after"),
+        counts_before_dis,
+        "extraction_disabled refusal must leave all SQLite table row counts unchanged"
+    );
+
+    assert_eq!(
+        backend
+            .apply(&A1Operation::BankConfigure {
+                bank_id: bank_id.clone(),
+                allow_host_scope_promotion: false,
+                extraction_enabled: true,
+            })
+            .expect("enable extraction")
+            .status_code,
+        200
+    );
+
+    // 2) Build a 32-version chain alternating r1/r2 under reduced record_upstream_nodes=30.
+    //    Verify real SQLite `dependencies` closure equals snapshot.upstream_closure_size
+    //    for every single record and triggers `lineage_restarted` at the exact boundary.
+    let mut saw_restart = false;
+    let mut first_op: Option<A1Operation> = None;
+    for i in 0..32u32 {
+        let rid = if i % 2 == 0 { &run1 } else { &run2 };
+        let op = A1Operation::IngestTrace {
+            bank_id: bank_id.clone(),
+            bank_epoch_id: epoch_id.clone(),
+            ingest_id: format!("ing_cl_{i:03}"),
+            run_id: rid.clone(),
+            scope_id: "proj:main".into(),
+            candidates: vec![IngestCandidate {
+                lineage_id: "proj:main:lin-hot".into(),
+                narrative_summary: format!("sum-{i}"),
+                own_details: format!("det-{i}"),
+            }],
+            has_code_patch: false,
+            step_key: format!("k{i}"),
+        };
+        if i == 0 {
+            first_op = Some(op.clone());
+        }
+        let resp = backend.apply(&op).expect("ingest chain");
+        assert_eq!(resp.status_code, 200);
+        if resp
+            .skip_codes
+            .iter()
+            .any(|s| s.starts_with("lineage_restarted:"))
+        {
+            saw_restart = true;
+        }
+    }
+    assert!(
+        saw_restart,
+        "32 alternating updates must hit reduced record_upstream_nodes=30 and emit lineage_restarted"
+    );
+
+    let snap = backend.export_state().expect("export snap");
+    assert_eq!(snap.records.len(), 32);
+    for rec_id in snap.records.keys() {
+        let sql_closure = backend
+            .actual_sql_upstream_closure_size(rec_id)
+            .expect("sql closure");
+        let model_closure = snap.upstream_closure_size(rec_id);
+        assert_eq!(
+            sql_closure, model_closure,
+            "SQLite dependencies closure ({sql_closure}) must equal model closure ({model_closure}) for {rec_id}"
+        );
+        assert!(sql_closure <= cap.upstream_closure_nodes_per_record);
+        assert!(sql_closure < MAX_UPSTREAM_CLOSURE_NODES);
+    }
+
+    // 3) Verify idempotent replay, epoch_mismatch, and ingest_payload_mismatch leave ALL
+    //    SQLite table counts completely unchanged.
+    let counts_before = backend.sqlite_table_counts().expect("counts before");
+    let first_op = first_op.expect("first_op recorded");
+    let replay = backend.apply(&first_op).expect("idempotent replay");
+    assert_eq!(replay.status_code, 200);
+    assert!(replay.replayed);
+    assert_eq!(
+        backend.sqlite_table_counts().expect("counts after replay"),
+        counts_before
+    );
+
+    let mut wrong_epoch = first_op.clone();
+    if let A1Operation::IngestTrace {
+        ref mut bank_epoch_id,
+        ..
+    } = wrong_epoch
+    {
+        *bank_epoch_id = "epoch_bad".into();
+    }
+    let r_ep = backend.apply(&wrong_epoch).expect("wrong epoch");
+    assert_eq!(r_ep.status_code, 409);
+    assert_eq!(r_ep.error_code.as_deref(), Some("epoch_mismatch"));
+    assert_eq!(
+        backend.sqlite_table_counts().expect("counts after epoch"),
+        counts_before
+    );
+
+    let mut diff_payload = first_op;
+    if let A1Operation::IngestTrace {
+        ref mut candidates, ..
+    } = diff_payload
+    {
+        candidates[0].own_details.push_str(":tampered");
+    }
+    let r_mis = backend.apply(&diff_payload).expect("payload mismatch");
+    assert_eq!(r_mis.status_code, 409);
+    assert_eq!(r_mis.error_code.as_deref(), Some("ingest_payload_mismatch"));
+    assert_eq!(
+        backend
+            .sqlite_table_counts()
+            .expect("counts after mismatch"),
+        counts_before
+    );
+}
+
+#[test]
+fn real_sqlite_fails_closed_on_unwired_trunk_operations() {
+    let base_clock = real_sqlite_base_clock_ms();
+    let mut backend = RealSqliteBackend::new(
+        0,
+        CapacityProfile::standard(),
+        MemoryPolicy::initial(),
+        base_clock,
+    )
+    .expect("open SQLite backend");
+
+    for op in [
+        A1Operation::RecordsArchive {
+            bank_id: "b1".into(),
+            record_id: "r1".into(),
+        },
+        A1Operation::CleanupRun {
+            bank_id: "b1".into(),
+            idle_archive_after_days: Some(1),
+            session_archive_after_days: None,
+            run_archive_after_days: None,
+        },
+        A1Operation::SourceRevokeCleanupPage {
+            run_id: "run1".into(),
+            page_size: 4,
+        },
+    ] {
+        let err = backend
+            .apply(&op)
+            .expect_err("unwired trunk operation must fail closed, never silently fake");
+        assert!(
+            err.to_string().contains("not yet wired on trunk"),
+            "unexpected error for {op:?}: {err}"
+        );
+    }
 }

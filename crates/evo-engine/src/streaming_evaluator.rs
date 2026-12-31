@@ -45,6 +45,7 @@ const GRADER_RECEIPT_KIND: &str = "independent_grader_receipt_v2";
 const FORMAL_KIND: &str = "formal_evaluation_v2";
 const OUTPUT_KIND: &str = "evaluation_execution_output_v1";
 const RESOURCE_KIND: &str = "evaluation_resource_evidence_v1";
+const MEMORY_RECORD_SCHEMA: &str = "rsia.memory_record_content.v1";
 const ENVELOPE_SCHEMA: &str = "rsia.typed_artifact_envelope.v1";
 const STATISTICS_CHANGED: &str = "formal_complete_batch_statistics_changed";
 
@@ -3170,28 +3171,34 @@ impl IndependentEvaluationControl {
         store: &Store,
         request: StartExecutionRequest,
     ) -> Result<BudgetDispatchDecision> {
-        ctx.require(&[Role::Worker, Role::Host])?;
         let mut session = store.session().await?;
+        let decision = Self::start_execution_in_session(&mut session, ctx, request).await?;
+        session.commit().await?;
+        Ok(decision)
+    }
+
+    pub(crate) async fn start_execution_in_session(
+        session: &mut Session,
+        ctx: &Context,
+        request: StartExecutionRequest,
+    ) -> Result<BudgetDispatchDecision> {
+        ctx.require(&[Role::Worker, Role::Host])?;
         let mut ticket: ReadEvaluationTicket =
-            need_record(&mut session, ctx, TICKET_KIND, &request.ticket_id).await?;
+            need_record(session, ctx, TICKET_KIND, &request.ticket_id).await?;
         let control: ReadRegisteredEvaluationControl =
-            need_record(&mut session, ctx, CONTROL_KIND, &ticket.registration_id).await?;
+            need_record(session, ctx, CONTROL_KIND, &ticket.registration_id).await?;
         if ticket.executor_actor != ctx.actor() || is_stopping(ticket.lifecycle) {
             return Err(Error::Forbidden);
         }
-        validate_status_closure(&mut session, ctx, &ticket, None).await?;
+        validate_status_closure(session, ctx, &ticket, None).await?;
         ticket.require_current_new_use()?;
         // Dispatch spends holdout exposure, as ticket issue does.
         if let Some(binding) = &ticket.candidate_dependency_binding {
-            crate::formal_authority::require_current_provider_sources(
-                &mut session,
-                ctx,
-                &binding.nodes,
-            )
-            .await?;
+            crate::formal_authority::require_current_provider_sources(session, ctx, &binding.nodes)
+                .await?;
         }
         let view = broker_view(&ticket, &request.target_id, request.side)?;
-        live_task_candidate_in_session(ctx, &mut session, &view).await?;
+        live_task_candidate_in_session(ctx, session, &view).await?;
         if request.fence.billing_scope != control.billing_scope
             || request.fence.actual_input_digest != view.request_digest
         {
@@ -3223,7 +3230,7 @@ impl IndependentEvaluationControl {
             },
         )?;
         put_record(
-            &mut session,
+            session,
             ctx,
             TICKET_KIND,
             &ticket.id,
@@ -3244,9 +3251,9 @@ impl IndependentEvaluationControl {
             request.fence.now,
         )?;
         ticket.lifecycle = TicketLifecycle::Running;
-        mark_exposure_dispatched_if_needed(&mut session, ctx, &ticket, request.fence.now).await?;
+        mark_exposure_dispatched_if_needed(session, ctx, &ticket, request.fence.now).await?;
         put_record(
-            &mut session,
+            session,
             ctx,
             TICKET_KIND,
             &ticket.id,
@@ -3254,7 +3261,6 @@ impl IndependentEvaluationControl {
             &ticket,
         )
         .await?;
-        session.commit().await?;
         Ok(decision)
     }
 
@@ -6135,15 +6141,16 @@ fn validate_node_shape(nodes: &[FormalDependencyNode]) -> Result<()> {
         identifier(&node.schema_version)?;
         digest(&node.content_digest, "dependency content_digest")?;
         digest(&node.outgoing_edge_digest, "outgoing_edge_digest")?;
-        if !matches!(
-            node.kind.as_str(),
-            "run" | "artifact" | "formal_parent" | "release" | "pointer" | "receipt"
-        ) || node.outgoing_edge_count > MAX_UPSTREAM_CLOSURE_NODES
+        let kind = node.kind.as_str();
+        let source_kind = matches!(kind, "run" | "artifact" | "memory_record");
+        if !(source_kind || matches!(kind, "formal_parent" | "release" | "pointer" | "receipt"))
+            || node.outgoing_edge_count > MAX_UPSTREAM_CLOSURE_NODES
         {
             return Err(Error::Invalid("invalid formal dependency identity".into()));
         }
         match (&node.record_kind, node.schema_version.as_str()) {
             (None, "rsia.optimization.source.v1") if node.kind == "run" => {}
+            (None, MEMORY_RECORD_SCHEMA) if node.kind == "memory_record" => {}
             (
                 None,
                 RELEASE_CANDIDATE_SCHEMA | crate::release_store::RELEASE_CANDIDATE_SCHEMA_V2,
@@ -6459,6 +6466,18 @@ async fn dependency_node_identity(
             None,
             id.into(),
             fingerprint(&authority)?,
+        ));
+    }
+    if kind == "memory_record" {
+        let record = session
+            .memory_record_witness(ctx, id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        return Ok((
+            MEMORY_RECORD_SCHEMA.into(),
+            None,
+            id.into(),
+            record.content_sha256,
         ));
     }
     if !matches!(
@@ -11485,4 +11504,70 @@ pub(crate) async fn verify_current_report_authority_in_session(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod memory_record_dependency_tests {
+    use super::*;
+    use crate::memory_record_fixture::{memory_record, revoke_record};
+
+    #[test]
+    fn a_memory_record_node_is_accepted_only_with_its_content_schema() {
+        let empty = fingerprint(&Vec::<(String, String)>::new()).unwrap();
+        let node = |kind: &str, schema: &str| FormalDependencyNode {
+            kind: kind.into(),
+            id: "node".into(),
+            schema_version: schema.into(),
+            record_kind: None,
+            logical_id: "node".into(),
+            content_digest: empty.clone(),
+            outgoing_edge_digest: empty.clone(),
+            outgoing_edge_count: 0,
+        };
+        let content = "rsia.memory_record_content.v1";
+        validate_node_shape(&[node("memory_record", content)]).unwrap();
+        assert!(validate_node_shape(&[node("memory_record", "rsia.other.v1")]).is_err());
+        assert!(validate_node_shape(&[node("artifact", content)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_memory_record_node_is_identified_by_its_stored_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("memory-node.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let id = memory_record(&store, "n").await;
+        let mut session = store.session().await.unwrap();
+        let (schema, record_kind, logical_id, content) =
+            dependency_node_identity(&mut session, &admin, "memory_record", &id)
+                .await
+                .unwrap();
+        assert_eq!(schema, "rsia.memory_record_content.v1");
+        assert_eq!(record_kind, None);
+        assert_eq!(logical_id, id);
+        let witness = session
+            .memory_record_witness(&admin, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(content, witness.content_sha256);
+        let missing = format!("memrec_{}", "0".repeat(32));
+        assert!(matches!(
+            dependency_node_identity(&mut session, &admin, "memory_record", &missing).await,
+            Err(Error::NotFound)
+        ));
+        let other = Context::new("other", "admin", Role::Admin).unwrap();
+        assert!(matches!(
+            dependency_node_identity(&mut session, &other, "memory_record", &id).await,
+            Err(Error::NotFound)
+        ));
+        session.commit().await.unwrap();
+        revoke_record(&store, "n", &id).await;
+        let mut session = store.session().await.unwrap();
+        assert!(matches!(
+            dependency_node_identity(&mut session, &admin, "memory_record", &id).await,
+            Err(Error::Forbidden)
+        ));
+    }
 }
