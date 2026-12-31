@@ -118,6 +118,15 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
             self.assertEqual(clean.hits, [], clean.hits)
             self.assertEqual(clean.errors, [], clean.errors)
 
+            # `out/` is NOT excluded by plan2:MT-17 (only target/, eval/, and .git are excluded).
+            (repo / "out").mkdir()
+            (repo / "out/leaked.py").write_text(f'P = "{dot_mcp}"\n', encoding="utf-8")
+            out_hit = checker.check_mt17_regression_scan(repo)
+            self.assertEqual(len(out_hit.hits), 1, out_hit.hits)
+            self.assertEqual(out_hit.hits[0].path, "out/leaked.py")
+            self.assertNotEqual(out_hit.errors, [])
+            (repo / "out/leaked.py").unlink()
+
             # Real dotfile path inside scanned .rs MUST fail.
             (repo / "crates/sample/src/cfg.rs").write_text(
                 f'pub const P: &str = "{dot_mcp}";\n',
@@ -285,6 +294,82 @@ class RegressionScanAndRouteSurfaceTests(unittest.TestCase):
                     (repo / missing_rel).unlink()
                     res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
                     self.assertTrue(any(missing_rel in e for e in res.errors), res.errors)
+
+    def test_mt19_rejects_router_mount_bypasses_and_routes_in_other_rs_files(self):
+        checker = self._import_checker()
+        target = '.route("/v1/host/application", post(record_application))'
+        for label, snippet in (
+            ("route_service", '.route_service("/v1/messages", proxy_service)'),
+            ("nest_service", '.nest_service("/v1/messages", proxy_service)'),
+            ("nest", '.nest("/v1/messages", proxy_router)'),
+            ("merge", '.merge(proxy_router)'),
+            ("fallback", '.fallback(proxy_handler)'),
+            ("fallback_service", '.fallback_service(proxy_service)'),
+        ):
+            with self.subTest(bypass=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt19_repo(Path(tmp))
+                    http_lib = repo / "crates/evo-http/src/lib.rs"
+                    src = http_lib.read_text(encoding="utf-8")
+                    self.assertIn(target, src)
+                    http_lib.write_text(src.replace(target, f"{target}\n        {snippet}", 1), encoding="utf-8")
+                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    self.assertNotEqual(res.errors, [], f"{label} must fail MT-19")
+                    self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
+
+        # Adding .route("/v1/messages", ...) in another production .rs file under crates/ or apps/ must fail.
+        for other_rel in ("crates/evo-http/src/other_router.rs", "apps/rsia/src/other_router.rs"):
+            with self.subTest(other_file=other_rel):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = self._minimal_mt19_repo(Path(tmp))
+                    p = repo / other_rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(
+                        'pub fn hidden(r: axum::Router) -> axum::Router {\n'
+                        '    r.route("/v1/messages", axum::routing::post(proxy))\n'
+                        '}\n',
+                        encoding="utf-8",
+                    )
+                    res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+                    self.assertNotEqual(res.errors, [], f"{other_rel} route must fail MT-19")
+                    self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
+
+    def test_mt19_does_not_truncate_production_code_after_cfg_test_item(self):
+        checker = self._import_checker()
+        # Production route after an earlier #[cfg(test)] helper item MUST still be caught.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            other = repo / "crates/evo-http/src/mixed.rs"
+            other.write_text(
+                "#[cfg(test)]\n"
+                "fn test_only_helper() {\n"
+                "    let _ = 1;\n"
+                "}\n\n"
+                "pub fn prod_after_test_item(r: axum::Router) -> axum::Router {\n"
+                '    r.route("/v1/messages", axum::routing::post(proxy))\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertNotEqual(res.errors, [], "route after #[cfg(test)] item must fail MT-19")
+            self.assertNotEqual(checker.main(["--repo-root", str(repo), "--only-mt19"]), 0)
+
+        # Conversely, a route ONLY inside #[cfg(test)] mod tests { ... } must be ignored.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._minimal_mt19_repo(Path(tmp))
+            other = repo / "crates/evo-http/src/test_only_mount.rs"
+            other.write_text(
+                "pub fn prod_ok() -> u32 { 1 }\n\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    fn dummy_router(r: axum::Router) -> axum::Router {\n"
+                '        r.route("/v1/messages", axum::routing::post(proxy))\n'
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = checker.check_mt19_route_surface(repo, stage="A-0a-Bind")
+            self.assertEqual(res.errors, [], res.errors)
 
     def test_mt17_registered_host_path_exceptions_are_per_file_bounded_and_never_exempt_training_terms(self):
         checker = self._import_checker()
