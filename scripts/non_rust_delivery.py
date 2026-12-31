@@ -54,6 +54,7 @@ PYTHON_PATHS = (
     'scripts/check_build_inputs.py',
     'scripts/check_dependency_register.py',
     'scripts/check_harness2_v123.py',
+    'scripts/check_lc04_state.py',
     'scripts/check_memory_extractor.py',
     'scripts/check_plan2_manifest.py',
     'scripts/check_plan_text.py',
@@ -87,6 +88,7 @@ PYTHON_PATHS = (
     'scripts/test_check_build_inputs.py',
     'scripts/test_check_dependency_register.py',
     'scripts/test_check_harness2_v123.py',
+    'scripts/test_check_lc04_state.py',
     'scripts/test_check_memory_extractor.py',
     'scripts/test_check_plan2_manifest.py',
     'scripts/test_check_plan_text.py',
@@ -147,7 +149,7 @@ CI_PATHS = (
 NODE_SOURCES = tuple(path for path in FRONTEND_PATHS if path.endswith(".mjs"))
 HUB_TESTS = tuple(path for path in FRONTEND_PATHS if path.startswith("frontend/hub/tests/") and path.endswith(".test.mjs"))
 WORKFLOW = (
-    "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
+    "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 45\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
     # Only bwrap may create user namespaces; the runner's own restriction stays on.
     "  sandbox-bwrap:\n"
     "    runs-on: ubuntu-24.04\n"

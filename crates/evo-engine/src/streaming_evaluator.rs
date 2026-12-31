@@ -3186,28 +3186,34 @@ impl IndependentEvaluationControl {
         store: &Store,
         request: StartExecutionRequest,
     ) -> Result<BudgetDispatchDecision> {
-        ctx.require(&[Role::Worker, Role::Host])?;
         let mut session = store.session().await?;
+        let decision = Self::start_execution_in_session(&mut session, ctx, request).await?;
+        session.commit().await?;
+        Ok(decision)
+    }
+
+    pub(crate) async fn start_execution_in_session(
+        session: &mut Session,
+        ctx: &Context,
+        request: StartExecutionRequest,
+    ) -> Result<BudgetDispatchDecision> {
+        ctx.require(&[Role::Worker, Role::Host])?;
         let mut ticket: ReadEvaluationTicket =
-            need_record(&mut session, ctx, TICKET_KIND, &request.ticket_id).await?;
+            need_record(session, ctx, TICKET_KIND, &request.ticket_id).await?;
         let control: ReadRegisteredEvaluationControl =
-            need_record(&mut session, ctx, CONTROL_KIND, &ticket.registration_id).await?;
+            need_record(session, ctx, CONTROL_KIND, &ticket.registration_id).await?;
         if ticket.executor_actor != ctx.actor() || is_stopping(ticket.lifecycle) {
             return Err(Error::Forbidden);
         }
-        validate_status_closure(&mut session, ctx, &ticket, None).await?;
+        validate_status_closure(session, ctx, &ticket, None).await?;
         ticket.require_current_new_use()?;
         // Dispatch spends holdout exposure, as ticket issue does.
         if let Some(binding) = &ticket.candidate_dependency_binding {
-            crate::formal_authority::require_current_provider_sources(
-                &mut session,
-                ctx,
-                &binding.nodes,
-            )
-            .await?;
+            crate::formal_authority::require_current_provider_sources(session, ctx, &binding.nodes)
+                .await?;
         }
         let view = broker_view(&ticket, &request.target_id, request.side)?;
-        live_task_candidate_in_session(ctx, &mut session, &view).await?;
+        live_task_candidate_in_session(ctx, session, &view).await?;
         if request.fence.billing_scope != control.billing_scope
             || request.fence.actual_input_digest != view.request_digest
         {
@@ -3239,7 +3245,7 @@ impl IndependentEvaluationControl {
             },
         )?;
         put_record(
-            &mut session,
+            session,
             ctx,
             TICKET_KIND,
             &ticket.id,
@@ -3260,9 +3266,9 @@ impl IndependentEvaluationControl {
             request.fence.now,
         )?;
         ticket.lifecycle = TicketLifecycle::Running;
-        mark_exposure_dispatched_if_needed(&mut session, ctx, &ticket, request.fence.now).await?;
+        mark_exposure_dispatched_if_needed(session, ctx, &ticket, request.fence.now).await?;
         put_record(
-            &mut session,
+            session,
             ctx,
             TICKET_KIND,
             &ticket.id,
@@ -3270,7 +3276,6 @@ impl IndependentEvaluationControl {
             &ticket,
         )
         .await?;
-        session.commit().await?;
         Ok(decision)
     }
 
