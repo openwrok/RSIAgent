@@ -435,6 +435,10 @@ pub use evo_core::capacity::{
     MAX_RUNS as MVP_MAX_RUNS,
 };
 pub const TRACE_EXPORT_SCHEMA: &str = "rsia.trace_export.v1";
+/// The record that makes a database an evaluation instance, and its only id
+/// (plan2:D-36).
+pub const INSTANCE_KIND_SCHEMA: &str = "rsia.instance_kind.v1";
+pub const INSTANCE_KIND_RECORD_ID: &str = "rsia-instance-kind";
 /// The exact `Conflict` reason [`Store::verify_trace_export_tree`] returns for
 /// a published trace export tree that is missing or no longer the frozen
 /// member set. The engine string-matches this one reason so crash recovery can
@@ -6750,7 +6754,37 @@ impl Session {
         .transpose()
     }
 
+    /// The instance kind record and its id are reserved: one of them anywhere
+    /// else would make every later start and every formal command refuse
+    /// (plan2:D-36). Only `put_instance_kind_record` writes them.
     pub async fn put<T: Serialize>(
+        &mut self,
+        ctx: &Context,
+        kind: &str,
+        id: &str,
+        owner: &str,
+        body: &T,
+    ) -> Result<()> {
+        let value = serde_json::to_value(body).map_err(internal)?;
+        if kind == "artifact"
+            && (id == INSTANCE_KIND_RECORD_ID || value["schema_version"] == INSTANCE_KIND_SCHEMA)
+        {
+            return Err(Error::Invalid(
+                "the instance kind record is reserved".into(),
+            ));
+        }
+        self.put_unreserved(ctx, kind, id, owner, body).await
+    }
+    /// Write the instance kind record (plan2:D-36).
+    pub async fn put_instance_kind_record<T: Serialize>(
+        &mut self,
+        ctx: &Context,
+        body: &T,
+    ) -> Result<()> {
+        self.put_unreserved(ctx, "artifact", INSTANCE_KIND_RECORD_ID, ctx.actor(), body)
+            .await
+    }
+    async fn put_unreserved<T: Serialize>(
         &mut self,
         ctx: &Context,
         kind: &str,

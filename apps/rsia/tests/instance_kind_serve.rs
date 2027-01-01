@@ -6,7 +6,8 @@ use evo_core::{Context, Role};
 use evo_storage::Store;
 use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
 use evo_storage::sqlx::{self, Connection};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,6 +15,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+const AGENT_TOKEN: &str = "instance-kind-agent-token-0123456789";
+const ADMIN_TOKEN: &str = "instance-kind-admin-token-0123456789";
 const EVALUATION: &[&str] = &["--instance-kind", "ephemeral_eval"];
 const PERSISTENT: &[&str] = &["--instance-kind", "persistent_dev"];
 
@@ -49,8 +52,15 @@ enum Start {
 
 /// Run `rsia serve` until it listens or exits.
 fn serve(database: &Path, extra: &[&str]) -> Start {
+    serve_with(database, extra, |_| ())
+}
+
+/// The same, and call `during` with the address while it listens.
+fn serve_with(database: &Path, extra: &[&str], during: impl FnOnce(&str)) -> Start {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rsia"))
         .env_clear()
+        .env("RSIA_HTTP_TOKEN", AGENT_TOKEN)
+        .env("RSIA_ADMIN_TOKEN", ADMIN_TOKEN)
         .args(["serve", "--bind", "127.0.0.1:0", "--data"])
         .arg(database)
         .args(extra)
@@ -65,8 +75,8 @@ fn serve(database: &Path, extra: &[&str]) -> Start {
         let mut text = String::new();
         let mut line = String::new();
         while stderr.read_line(&mut line).unwrap() > 0 {
-            if line.starts_with("rsia http listening on ") {
-                let _ = sender.send(());
+            if let Some(address) = line.strip_prefix("rsia http listening on ") {
+                let _ = sender.send(address.trim().to_owned());
             }
             text.push_str(&line);
             line.clear();
@@ -76,13 +86,16 @@ fn serve(database: &Path, extra: &[&str]) -> Start {
     });
     // An error means the process closed its stderr without listening.
     let listened = receiver.recv_timeout(Duration::from_secs(120));
+    if let Ok(address) = &listened {
+        during(address);
+    }
     if listened != Err(mpsc::RecvTimeoutError::Disconnected) {
         child.kill().unwrap();
     }
     let status = child.wait().unwrap();
     let stderr = reader.join().unwrap();
     match listened {
-        Ok(()) => Start::Served,
+        Ok(_) => Start::Served,
         Err(mpsc::RecvTimeoutError::Disconnected) => Start::Refused(status.code(), stderr),
         Err(mpsc::RecvTimeoutError::Timeout) => panic!("neither listened nor exited: {stderr}"),
     }
@@ -222,5 +235,54 @@ async fn a_bank_with_another_data_use_refuses_the_start() {
         let before = rows(&database).await;
         assert_refuses(&database, start, "data_use_instance_mismatch");
         assert_eq!(rows(&database).await, before);
+    }
+}
+
+/// Create a bank over HTTP; the status code and the body.
+fn create_bank(address: &str, data_use: &str) -> (u16, String) {
+    let body = format!(
+        r#"{{"request_key":"k-{data_use}","repo_id":"repo","bank_label":"{}","data_use":"{data_use}"}}"#,
+        data_use.replace('_', "-")
+    );
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /v1/manage/memory.bank.create HTTP/1.1\r\nhost: {address}\r\n\
+         authorization: Bearer {ADMIN_TOKEN}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, answer)
+}
+
+/// The running program creates only banks its own kind allows, and the next
+/// start accepts what it created.
+#[test]
+fn a_running_instance_creates_only_banks_of_its_kind() {
+    let root = Scratch::new();
+    for (name, arguments, allowed, refused) in [
+        ("persistent", PERSISTENT, "development", "ephemeral_eval"),
+        ("evaluation", EVALUATION, "ephemeral_eval", "development"),
+    ] {
+        let database = root.0.join(name);
+        let start = serve_with(&database, arguments, |address| {
+            let (status, answer) = create_bank(address, refused);
+            assert_eq!(status, 409, "{name}: {answer}");
+            assert!(
+                answer.contains(r#""data_use_instance_mismatch""#),
+                "{name}: {answer}"
+            );
+            let (status, answer) = create_bank(address, allowed);
+            assert_eq!(status, 200, "{name}: {answer}");
+        });
+        assert!(matches!(start, Start::Served), "{name}");
+        assert_serves(&database, arguments);
     }
 }

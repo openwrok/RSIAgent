@@ -7975,6 +7975,9 @@ fn validate_request_authority(ctx: &Context, request: &ParsedRequest) -> Result<
         ParsedRequest::HostSurfaceRegister(request) => {
             ctx.require(&[Role::Admin])?;
             identifier(&request.surface_id)?;
+            if request.surface_id == evo_storage::INSTANCE_KIND_RECORD_ID {
+                return Err(Error::Invalid("surface_id is reserved".into()));
+            }
             if let Some(predecessor) = &request.predecessor_surface_id {
                 identifier(predecessor)?;
             }

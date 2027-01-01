@@ -4,11 +4,12 @@
 //! `rsia.instance_kind.v1` record. A database without that record is
 //! `persistent_dev`. The kind never changes afterwards.
 use evo_core::{Context, Role};
-use evo_storage::{Store, lifecycle::parse_strict_json, memory::banks::InstanceKind};
+use evo_storage::{
+    INSTANCE_KIND_RECORD_ID, INSTANCE_KIND_SCHEMA, Store, lifecycle::parse_strict_json,
+    memory::banks::InstanceKind,
+};
 use serde::{Deserialize, Serialize};
 
-pub const INSTANCE_KIND_SCHEMA: &str = "rsia.instance_kind.v1";
-pub const INSTANCE_KIND_RECORD_ID: &str = "rsia-instance-kind";
 /// The actor that also registers the host surfaces at startup.
 const INSTANCE_KIND_OWNER: &str = "service-admin";
 const EPHEMERAL_EVAL: &str = "ephemeral_eval";
@@ -115,15 +116,7 @@ pub async fn establish_instance_kind(
             instance_kind: EPHEMERAL_EVAL.into(),
             created_at_ms: session.now_millis()?,
         };
-        session
-            .put(
-                &admin,
-                "artifact",
-                INSTANCE_KIND_RECORD_ID,
-                INSTANCE_KIND_OWNER,
-                &record,
-            )
-            .await?;
+        session.put_instance_kind_record(&admin, &record).await?;
         session
             .audit(&admin, "instance_kind.record", INSTANCE_KIND_RECORD_ID)
             .await?;
@@ -135,9 +128,17 @@ pub async fn establish_instance_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evo_storage::sqlx;
 
     const EPHEMERAL: InstanceKind = InstanceKind::EphemeralEval;
     const PERSISTENT: InstanceKind = InstanceKind::PersistentDev;
+
+    async fn raw(path: &std::path::Path) -> sqlx::SqliteConnection {
+        use sqlx::Connection;
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap()
+    }
 
     async fn records(store: &Store) -> Vec<(String, String)> {
         let mut session = store.session().await.unwrap();
@@ -179,6 +180,85 @@ mod tests {
         establish_instance_kind(&store, "default", PERSISTENT, true)
             .await
             .unwrap();
+        assert!(records(&store).await.is_empty());
+        store.close().await;
+    }
+
+    /// Nothing but a clean read of no record lets the formal authority work.
+    #[tokio::test]
+    async fn a_strange_or_unreadable_record_forbids_formal_work() {
+        for (id, body) in [
+            (INSTANCE_KIND_RECORD_ID, r#"{"x":1}"#),
+            (
+                "elsewhere",
+                r#"{"schema_version":"rsia.instance_kind.v1","instance_kind":"ephemeral_eval","created_at_ms":1}"#,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("db");
+            let store = Store::open(&path).await.unwrap();
+            assert!(!forbids_formal(&store).await);
+            let mut raw = raw(&path).await;
+            sqlx::query(
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact',?,'o',?)",
+            )
+            .bind(id)
+            .bind(body)
+            .execute(&mut raw)
+            .await
+            .unwrap();
+            assert!(forbids_formal(&store).await, "{id}");
+            for kind in [EPHEMERAL, PERSISTENT] {
+                let started = establish_instance_kind(&store, "default", kind, true).await;
+                assert!(
+                    matches!(started, Err(InstanceKindError::Mismatch)),
+                    "{id}: {started:?}"
+                );
+            }
+            store.close().await;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("db");
+        let store = Store::open(&path).await.unwrap();
+        let mut raw = raw(&path).await;
+        sqlx::query("ALTER TABLE objects RENAME TO objects_away")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        assert!(forbids_formal(&store).await);
+        store.close().await;
+    }
+
+    /// The fixed id and the record format cannot be taken by another write.
+    #[tokio::test]
+    async fn no_other_write_takes_the_reserved_record() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(&root.path().join("db")).await.unwrap();
+        let admin = Context::new("default", "admin", Role::Admin).unwrap();
+        let mut session = store.write_session().await.unwrap();
+        for (id, body) in [
+            (INSTANCE_KIND_RECORD_ID, serde_json::json!({"x": 1})),
+            (
+                "elsewhere",
+                serde_json::json!({"schema_version": INSTANCE_KIND_SCHEMA}),
+            ),
+        ] {
+            assert!(matches!(
+                session.put(&admin, "artifact", id, "admin", &body).await,
+                Err(evo_core::Error::Invalid(_))
+            ));
+        }
+        session
+            .put(
+                &admin,
+                "artifact",
+                "elsewhere",
+                "admin",
+                &serde_json::json!({"x": 1}),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
         assert!(records(&store).await.is_empty());
         store.close().await;
     }
