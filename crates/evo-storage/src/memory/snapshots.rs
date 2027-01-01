@@ -557,6 +557,12 @@ mod tests {
         assert_eq!(refused.code, "memory_capacity_exceeded");
         assert_eq!(refused.details.unwrap()["limit_name"], "snapshots_live");
         assert_eq!(env.snapshot_of_tables().await, before);
+        // Bank state before capacity: the bank is still full here.
+        env.sql("UPDATE memory_banks SET state='archived'").await;
+        assert_eq!(
+            refusal(create(&env, &request(&env, "late", None, &["proj"])).await),
+            "bank_archived"
+        );
 
         let env = Env::new().await;
         env.seed_snapshots(9_999, false).await;
@@ -624,6 +630,8 @@ mod tests {
             refusal(renew(&env, id, &env.epoch, 1).await),
             "bank_archived"
         );
+        // Epoch before the archived bank.
+        assert_eq!(refusal(renew(&env, id, "stale", 1).await), "epoch_mismatch");
         // Another host class does not learn that the snapshot exists.
         env.sql("UPDATE objects SET body=json_set(body,'$.host_class','codex') WHERE id='run-a'")
             .await;

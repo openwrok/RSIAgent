@@ -71,7 +71,7 @@ fn exact_keys<'a>(value: &'a Value, expected: &[&str]) -> Parsed<&'a Map<String,
 }
 
 /// A string of 1 to 128 characters without NUL.
-fn bounded<'a>(value: &'a Value) -> Parsed<&'a str> {
+fn bounded(value: &Value) -> Parsed<&str> {
     value
         .as_str()
         .filter(|s| !s.is_empty() && s.chars().count() <= 128 && !s.contains('\0'))
@@ -352,7 +352,7 @@ mod tests {
             .await
             .unwrap();
         session.commit().await.unwrap();
-        let service = HostService::new(store, host.clone()).unwrap();
+        let service = HostService::new(store.clone(), host.clone()).unwrap();
         let attribution = HostAttribution {
             actor_host: "h".into(),
             actor_host_class: "claude-code".into(),
@@ -388,5 +388,26 @@ mod tests {
             .await
             .unwrap();
         assert!(renewed.expires_at_ms > first.expires_at_ms);
+
+        // Another writer holds the database past the deadline.
+        let mut late = snapshot(json!(["proj"]));
+        late["bank_id"] = json!(bank.bank_id);
+        late["bank_epoch_id"] = json!(bank.bank_epoch_id);
+        late["freeze_request_id"] = json!("late");
+        let late = parse_snapshot_request(&late).unwrap();
+        let held = store.write_session().await.unwrap();
+        assert!(matches!(
+            service
+                .memory_snapshot(&host, &attribution, late.clone())
+                .await,
+            Err(MemoryHostError::DeadlineExceeded)
+        ));
+        drop(held);
+        // Nothing was written: the same request is a first one, not a replay.
+        let written = service
+            .memory_snapshot(&host, &attribution, late)
+            .await
+            .unwrap();
+        assert!(!written.replayed);
     }
 }
