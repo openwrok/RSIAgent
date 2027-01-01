@@ -28,6 +28,12 @@ COMPILER_DERIVATION = f"{VECTORS}/compiler-derivation"
 COMPILER_DERIVATION_SHA256 = {
     "formal-empty-root.json": "827f514c21d3d93eba544dc31a5c6424fd1f2a081209753e2810f766f2840992",
 }
+AUTHENTICATED_BUNDLE_V4 = f"{VECTORS}/authenticated-bundle-v4"
+AUTHENTICATED_BUNDLE_V4_SHA256 = {
+    "empty-root-zero-skill-v4.json": "a38912860b2130d1aa01b20491910c436ede96fbfefe9538e9b8ad14d3c5b5ee",
+    "v3-parent-v4-child-candidate.json": "050fb36eb777f9823550ec7ed3ee319e892daf7ed13e19cd84854744f1583528",
+    "v4-parent-v4-child-candidate.json": "b47ef56cf0f8e7f40ec2de61f8f076faf2869e4ee3d3acff41a5450b31c22946",
+}
 
 
 def _canonical(document):
@@ -396,6 +402,162 @@ class CompilerDerivationVectorTests(unittest.TestCase):
         self.assertEqual(expected["compiler"], compiler)
         self.assertEqual(expected["derived"], derived)
         self.assertEqual(expected["private_input_v2"], private_input_v2)
+
+
+class AuthenticatedBundleV4VectorTests(unittest.TestCase):
+    """Independent pure-Python verification for conformance-vectors/authenticated-bundle-v4/ (plan2:A1-18)."""
+
+    def _bytes(self, name):
+        return (ROOT / AUTHENTICATED_BUNDLE_V4 / name).read_bytes()
+
+    @staticmethod
+    def _compact(obj):
+        return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _jcs(obj):
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _sha256(data):
+        return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
+    def _unsigned_bundle_digest(bundle):
+        unsigned = dict(bundle)
+        unsigned["digest"] = ""
+        return hashlib.sha256(
+            json.dumps(unsigned, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    def test_the_directory_holds_exactly_the_pinned_files(self):
+        found = {path.name for path in (ROOT / AUTHENTICATED_BUNDLE_V4).iterdir()}
+        self.assertEqual(found, set(AUTHENTICATED_BUNDLE_V4_SHA256))
+        for name, digest in AUTHENTICATED_BUNDLE_V4_SHA256.items():
+            with self.subTest(name=name):
+                self.assertEqual(self._sha256(self._bytes(name)), digest)
+
+    def test_every_v4_credential_vector_recomputes_independently(self):
+        for name in sorted(AUTHENTICATED_BUNDLE_V4_SHA256):
+            with self.subTest(name=name):
+                raw = self._bytes(name)
+                vector = json.loads(raw)
+                self.assertEqual(raw, _canonical(vector))
+                self.assertEqual(vector["anchor"], "plan2:A1-18")
+
+                cred = vector["credential"]
+                expected = vector["expected"]
+                self.assertEqual(
+                    list(cred.keys()),
+                    [
+                        "id",
+                        "schema_version",
+                        "bundle",
+                        "input",
+                        "binding",
+                        "original_baseline",
+                        "original_parent",
+                    ],
+                )
+                self.assertEqual(cred["schema_version"], "rsia.authenticated_bundle.v4")
+
+                baseline = cred["original_baseline"]
+                self.assertEqual(baseline["schema_version"], "rsia.frozen_compiler_profile.v2")
+                baseline_digest = self._sha256(self._compact(baseline))
+                self.assertEqual(baseline_digest, expected["baseline_digest"])
+
+                parent = cred["original_parent"]
+                if parent["authority"] == "empty_root":
+                    root = parent["root"]
+                    self.assertEqual(root["schema_version"], "rsia.empty_root_authorization.v1")
+                    self.assertEqual(root["profile_digest"], baseline_digest)
+                    parent_digest = self._sha256(self._compact(root))
+                else:
+                    self.assertEqual(parent["authority"], "approved_release")
+                    parent_bundle = parent["bundle"]
+                    self.assertIn(
+                        parent_bundle["schema_version"],
+                        ("rsia.resolved_bundle.v3", "rsia.resolved_bundle.v4"),
+                    )
+                    expected_parent_origins = (
+                        8 if parent_bundle["schema_version"] == "rsia.resolved_bundle.v3" else 9
+                    )
+                    self.assertEqual(len(parent_bundle["origins"]), expected_parent_origins)
+                    recomputed_parent = self._unsigned_bundle_digest(parent_bundle)
+                    self.assertEqual(recomputed_parent, parent_bundle["digest"])
+                    parent_digest = parent_bundle["digest"]
+                self.assertEqual(parent_digest, expected["parent_digest"])
+
+                bundle = cred["bundle"]
+                self.assertEqual(
+                    list(bundle.keys()),
+                    [
+                        "schema_version",
+                        "compiler_version",
+                        "profile_id",
+                        "parent_digest",
+                        "baseline_digest",
+                        "skill",
+                        "improver",
+                        "memory_policy",
+                        "origins",
+                        "digest",
+                    ],
+                )
+                self.assertEqual(bundle["schema_version"], "rsia.resolved_bundle.v4")
+                self.assertEqual(bundle["compiler_version"], "rsia.bundle_compiler.v4")
+                self.assertEqual(bundle["baseline_digest"], baseline_digest)
+                self.assertEqual(bundle["parent_digest"], parent_digest)
+                self.assertEqual(len(bundle["origins"]), 9)
+                self.assertEqual(bundle["origins"][-1]["field"], "memory_policy")
+                if bundle["memory_policy"] is None:
+                    policy_digest = None
+                    ninth_value_digest = self._sha256(b"null")
+                else:
+                    policy_digest = self._sha256(self._jcs(bundle["memory_policy"]))
+                    ninth_value_digest = policy_digest
+                self.assertEqual(policy_digest, expected["memory_policy_digest"])
+                self.assertEqual(bundle["origins"][-1]["value_digest"], ninth_value_digest)
+
+                bundle_digest = self._unsigned_bundle_digest(bundle)
+                self.assertEqual(bundle_digest, bundle["digest"])
+                self.assertEqual(bundle_digest, expected["bundle_digest"])
+
+                candidate_id = vector["candidate_id"]
+                if candidate_id is None:
+                    expected_id = f"formal-bundle-{bundle_digest}"
+                else:
+                    suffix = self._sha256(candidate_id.encode("utf-8"))[:32]
+                    expected_id = f"formal-bundle-{bundle_digest}-{suffix}"
+                self.assertEqual(cred["id"], expected_id)
+                self.assertEqual(cred["id"], expected["credential_id"])
+                self.assertLessEqual(len(cred["id"]), 111)
+                self.assertRegex(
+                    cred["id"],
+                    r"^formal-bundle-[0-9a-f]{64}(-[0-9a-f]{32})?\Z",
+                )
+
+                binding = cred["binding"]
+                self.assertEqual(binding["schema_version"], "rsia.formal_compiler_input_binding.v3")
+                closure = binding["closure"]
+                closure_digest = self._sha256(self._compact([closure["nodes"], closure["edges"]]))
+                self.assertEqual(closure_digest, closure["digest"])
+                self.assertEqual(closure_digest, expected["closure_digest"])
+
+                unsigned_binding = dict(binding)
+                unsigned_binding["binding_digest"] = ""
+                binding_digest = self._sha256(self._compact(unsigned_binding))
+                self.assertEqual(binding_digest, binding["binding_digest"])
+                self.assertEqual(binding_digest, expected["binding_digest"])
+
+                comp_input = cred["input"]
+                self.assertEqual(comp_input["profile"]["id"], bundle["profile_id"])
+                self.assertEqual(comp_input["profile"]["baseline_digest"], baseline_digest)
+                self.assertEqual(comp_input["profile"]["parent_digest"], parent_digest)
+                self.assertEqual(comp_input["environment_digest"], baseline["environment_digest"])
+                self.assertEqual(comp_input["revoke_watermark"], binding["watermark"][0])
+                self.assertEqual(comp_input["search_parent"], bundle["skill"])
+                self.assertEqual(comp_input["search_parent_strategy"], bundle["improver"])
 
 
 if __name__ == "__main__":

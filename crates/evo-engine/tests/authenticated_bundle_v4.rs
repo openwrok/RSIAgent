@@ -1,0 +1,919 @@
+//! Conformance, serialization, parent-version branching, and replay tests for
+//! `rsia.authenticated_bundle.v4` (plan2:A1-18, plan2:AM-48, plan2:D-56,
+//! plan2:D-81, plan2:D-107, plan2:D-122).
+
+use evo_core::contract::{
+    BUNDLE_COMPILER_VERSION_V4, BUNDLE_SCHEMA_V3, BUNDLE_SCHEMA_V4, CompleteCompilePartsV3,
+    CompleteProfileContentProofV3, EmptyRootContentV1, HostCapabilities, ImproverPatch,
+    ParentContentV3, PatchOp, Profile, ResolvedBundleV3, SkillPatch, SkillSnapshot,
+    SystemSnapshotV3, ToolSourceV1, compile_complete_bundle_v3,
+};
+use evo_core::evidence::Purpose;
+use evo_core::memory_policy::{Bm25PlusV1, MemoryPolicyPatch, MemoryPolicyV1};
+use evo_core::{Error, Strategy, fingerprint, hash};
+use evo_engine::candidate_id::{bundle_credential_id, derive_candidate_id};
+use evo_engine::compiler::{
+    AUTHENTICATED_BUNDLE_SCHEMA_V3, AUTHENTICATED_BUNDLE_SCHEMA_V4, ApprovedReleaseParentBundle,
+    AuthenticatedBundleRecordV3, AuthenticatedBundleRecordV4, CredentialIdScope, ParentMaterialV4,
+    compile_authenticated_bundle_v4_from_material, credential_id_for_scope,
+    validate_credential_id_for_scope, validate_credential_id_shape,
+};
+use evo_engine::formal_authority::{
+    CURRENT_BINDING_SCHEMA, CurrentFormalCompilerInputBinding, CurrentParentMaterial,
+    EmptyRootAuthorization, FrozenCompilerProfileV2, PROFILE_SCHEMA_V2, ROOT_SCHEMA,
+    TypedContentClosure, TypedContentEdge, TypedContentRef, empty_root_strategy,
+    project_complete_frozen_profile,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+fn sample_policy(max_delivered: u32, max_context_bytes: u32) -> MemoryPolicyV1 {
+    MemoryPolicyV1 {
+        schema: evo_core::memory_policy::MEMORY_POLICY_SCHEMA.into(),
+        bm25plus: Bm25PlusV1 {
+            k1_milli: 1200,
+            b_milli: 750,
+            delta_milli: 1000,
+        },
+        max_delivered,
+        max_context_bytes,
+    }
+}
+
+fn fixture_baseline() -> FrozenCompilerProfileV2 {
+    let snapshot = SystemSnapshotV3 {
+        schema_version: "rsia.system_snapshot.v3".into(),
+        profile_id: "profile-v4-fixture".into(),
+        host_id: "reference".into(),
+        host_version: "0.1.0".into(),
+        model_id: "fixture-model".into(),
+        tools: vec![],
+        mandatory_context_digest: hash(b"v4-authenticated-bundle-fixture-mandatory-context"),
+        tool_source: ToolSourceV1 {
+            schema_version: "rsia.tool_source.v1".into(),
+            domain: "registered_chat_wire_v1_adapter".into(),
+            producer_id: "evo-engine.RegisteredExternalTransport".into(),
+            producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+            definitions: vec![],
+        },
+    };
+    let capabilities = HostCapabilities {
+        available: ["cap.read".into(), "cap.write".into()]
+            .into_iter()
+            .collect(),
+        granted: ["cap.read".into()].into_iter().collect(),
+    };
+    let environment_digest = snapshot.environment_digest(&capabilities).unwrap();
+    let mut profile = FrozenCompilerProfileV2 {
+        id: String::new(),
+        schema_version: PROFILE_SCHEMA_V2.into(),
+        namespace: "v4-fixture-ns".into(),
+        profile_id: "profile-v4-fixture".into(),
+        version: 1,
+        host_registration_id: "formal-host-v2-fixture".into(),
+        provider_registration_id: "provider-v3-fixture".into(),
+        resource_instrumentation_id: Some("meter-v1-fixture".into()),
+        system_snapshot: snapshot,
+        capabilities,
+        environment_digest,
+        baseline_skill: SkillSnapshot {
+            content: "Baseline skill text.".into(),
+            applicability: "Baseline applicability.".into(),
+            counterexample: "Baseline counterexample.".into(),
+            required_capabilities: vec![],
+            dependencies: vec![],
+        },
+        baseline_strategy: Strategy::default(),
+        dependencies: vec![],
+        purpose: Purpose::Development,
+        application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+        authorized_by: "admin-fixture".into(),
+    };
+    profile.id = profile.recompute_id().unwrap();
+    profile
+}
+
+fn fixture_empty_root(baseline: &FrozenCompilerProfileV2) -> EmptyRootAuthorization {
+    EmptyRootAuthorization {
+        id: "empty-root-v4-fixture".into(),
+        schema_version: ROOT_SCHEMA.into(),
+        namespace: baseline.namespace.clone(),
+        profile_registration_id: baseline.id.clone(),
+        profile_digest: fingerprint(baseline).unwrap(),
+        host_registration_id: baseline.host_registration_id.clone(),
+        skill: SkillSnapshot::empty(),
+        strategy: empty_root_strategy(),
+        authorized_by: "admin-fixture".into(),
+    }
+}
+
+fn fixture_binding(
+    baseline: &FrozenCompilerProfileV2,
+    parent: &ParentMaterialV4,
+    watermark_seq: i64,
+) -> CurrentFormalCompilerInputBinding {
+    let baseline_digest = fingerprint(baseline).unwrap();
+    let parent_digest = parent.digest().unwrap();
+    let parent_skill_digest = fingerprint(parent.skill()).unwrap();
+    let parent_strategy_digest = fingerprint(parent.strategy()).unwrap();
+
+    let mut nodes = vec![
+        TypedContentRef {
+            kind: "artifact".into(),
+            id: baseline.id.clone(),
+            schema_version: PROFILE_SCHEMA_V2.into(),
+            content_digest: baseline_digest.clone(),
+        },
+        TypedContentRef {
+            kind: "formal_parent".into(),
+            id: parent_digest.clone(),
+            schema_version: "rsia.formal_parent_selection.v1".into(),
+            content_digest: hash(format!("parent-selection:{parent_digest}").as_bytes()),
+        },
+    ];
+    let mut edges = Vec::new();
+    match parent {
+        ParentMaterialV4::EmptyRoot { root } => {
+            nodes.push(TypedContentRef {
+                kind: "artifact".into(),
+                id: root.id.clone(),
+                schema_version: ROOT_SCHEMA.into(),
+                content_digest: parent_digest.clone(),
+            });
+            edges.push(TypedContentEdge {
+                from_kind: "formal_parent".into(),
+                from_id: parent_digest.clone(),
+                to_kind: "artifact".into(),
+                to_id: root.id.clone(),
+            });
+            edges.push(TypedContentEdge {
+                from_kind: "artifact".into(),
+                from_id: root.id.clone(),
+                to_kind: "artifact".into(),
+                to_id: baseline.id.clone(),
+            });
+        }
+        ParentMaterialV4::ApprovedRelease { release_id, bundle } => {
+            nodes.push(TypedContentRef {
+                kind: "release".into(),
+                id: release_id.clone(),
+                schema_version: "rsia.persistent_release.v1".into(),
+                content_digest: hash(
+                    format!("release:{release_id}:{}", bundle.digest()).as_bytes(),
+                ),
+            });
+            edges.push(TypedContentEdge {
+                from_kind: "formal_parent".into(),
+                from_id: parent_digest.clone(),
+                to_kind: "release".into(),
+                to_id: release_id.clone(),
+            });
+        }
+    }
+    nodes.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+    edges.sort();
+    let closure_digest = fingerprint(&(&nodes, &edges)).unwrap();
+    let mut binding = CurrentFormalCompilerInputBinding {
+        schema_version: CURRENT_BINDING_SCHEMA.into(),
+        namespace: baseline.namespace.clone(),
+        profile_registration_id: baseline.id.clone(),
+        profile_digest: baseline_digest.clone(),
+        parent_digest,
+        baseline_digest,
+        parent_skill_digest: parent_skill_digest.clone(),
+        parent_strategy_digest: parent_strategy_digest.clone(),
+        search_parent_skill_digest: parent_skill_digest,
+        search_parent_strategy_digest: parent_strategy_digest,
+        baseline_skill_digest: fingerprint(&baseline.baseline_skill).unwrap(),
+        baseline_strategy_digest: fingerprint(&baseline.baseline_strategy).unwrap(),
+        environment_digest: baseline.environment_digest.clone(),
+        capabilities_digest: fingerprint(&baseline.capabilities).unwrap(),
+        purpose: baseline.purpose,
+        application_order: baseline.application_order.clone(),
+        watermark: Some((
+            watermark_seq,
+            hash(format!("wm:{watermark_seq}").as_bytes()),
+        )),
+        live_profile_pointer_digest: None,
+        closure: TypedContentClosure {
+            nodes,
+            edges,
+            digest: closure_digest,
+        },
+        binding_digest: String::new(),
+    };
+    binding.binding_digest = fingerprint(&binding).unwrap();
+    binding
+}
+
+fn fixture_v3_parent_bundle(
+    baseline: &FrozenCompilerProfileV2,
+    root: &EmptyRootAuthorization,
+) -> ResolvedBundleV3 {
+    let profile = Profile {
+        id: baseline.profile_id.clone(),
+        evolution_enabled: true,
+        parent_digest: fingerprint(root).unwrap(),
+        baseline_digest: fingerprint(baseline).unwrap(),
+    };
+    let proof = CompleteProfileContentProofV3::from_content(
+        profile,
+        ParentContentV3::EmptyRoot(EmptyRootContentV1 {
+            id: root.id.clone(),
+            schema_version: root.schema_version.clone(),
+            namespace: root.namespace.clone(),
+            profile_registration_id: root.profile_registration_id.clone(),
+            profile_digest: root.profile_digest.clone(),
+            host_registration_id: root.host_registration_id.clone(),
+            skill: root.skill.clone(),
+            strategy: root.strategy.clone(),
+            authorized_by: root.authorized_by.clone(),
+        }),
+        project_complete_frozen_profile(baseline).unwrap(),
+    )
+    .unwrap();
+    let skill_patch = SkillPatch {
+        content: PatchOp::Set {
+            value: "Approved V3 parent skill guidance.".into(),
+        },
+        applicability: PatchOp::Set {
+            value: "Applies when upgrading from a V3 parent release.".into(),
+        },
+        counterexample: PatchOp::Set {
+            value: "Do not apply outside matching tool invocations.".into(),
+        },
+        required_capabilities: PatchOp::Set {
+            value: vec!["cap.read".into()],
+        },
+        dependencies: PatchOp::Inherit,
+    };
+    let improver_patch = ImproverPatch {
+        instruction: PatchOp::ResetToBaseline,
+        max_candidates: PatchOp::ResetToBaseline,
+        max_rounds: PatchOp::ResetToBaseline,
+    };
+    compile_complete_bundle_v3(CompleteCompilePartsV3 {
+        content: &proof,
+        skill_patch: &skill_patch,
+        improver_patch: &improver_patch,
+        revoked: &BTreeSet::new(),
+    })
+    .unwrap()
+}
+
+fn assert_record_matches_v4_schema_shape(value: &Value, expected_scope: CredentialIdScope<'_>) {
+    let obj = value.as_object().expect("credential must be JSON object");
+    let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys.len(),
+        7,
+        "authenticated_bundle.v4 must have exactly 7 top-level keys"
+    );
+    for required in [
+        "id",
+        "schema_version",
+        "bundle",
+        "input",
+        "binding",
+        "original_baseline",
+        "original_parent",
+    ] {
+        assert!(obj.contains_key(required), "missing key {required}");
+    }
+    assert_eq!(obj["schema_version"], AUTHENTICATED_BUNDLE_SCHEMA_V4);
+    let bundle = obj["bundle"].as_object().unwrap();
+    assert_eq!(bundle.len(), 10);
+    assert!(
+        bundle.contains_key("memory_policy"),
+        "memory_policy key is mandatory even when null"
+    );
+    assert_eq!(bundle["schema_version"], BUNDLE_SCHEMA_V4);
+    assert_eq!(bundle["compiler_version"], BUNDLE_COMPILER_VERSION_V4);
+    assert_eq!(bundle["origins"].as_array().unwrap().len(), 9);
+    let digest = bundle["digest"].as_str().unwrap();
+    let expected_id = credential_id_for_scope(digest, expected_scope).unwrap();
+    assert_eq!(obj["id"].as_str().unwrap(), expected_id);
+    assert!(obj["id"].as_str().unwrap().len() <= 111);
+}
+
+#[test]
+fn empty_root_v3_parent_and_v4_parent_compile_serialize_and_replay() {
+    let baseline = fixture_baseline();
+    let root = fixture_empty_root(&baseline);
+
+    // 1) EmptyRoot -> zero-skill V4 bundle (memory_policy: null, no id suffix).
+    let empty_parent = ParentMaterialV4::EmptyRoot { root: root.clone() };
+    let empty_binding = fixture_binding(&baseline, &empty_parent, 7);
+    let zero_record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        empty_parent,
+        &empty_binding,
+        &SkillPatch::default(),
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::ZeroSkill,
+    )
+    .unwrap();
+    assert_eq!(
+        zero_record.id,
+        bundle_credential_id(&zero_record.bundle.digest, None).unwrap()
+    );
+    assert!(zero_record.bundle.memory_policy.is_none());
+    let zero_json = serde_json::to_value(&zero_record).unwrap();
+    assert_record_matches_v4_schema_shape(&zero_json, CredentialIdScope::ZeroSkill);
+    let zero_roundtrip: AuthenticatedBundleRecordV4 =
+        serde_json::from_str(&serde_json::to_string(&zero_record).unwrap()).unwrap();
+    zero_roundtrip
+        .validate_and_replay(CredentialIdScope::ZeroSkill)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&zero_roundtrip).unwrap(),
+        serde_json::to_vec(&zero_record).unwrap()
+    );
+
+    // 2) V3 ApprovedRelease parent -> V4 candidate child with non-null memory_policy.
+    let v3_parent_bundle = fixture_v3_parent_bundle(&baseline, &root);
+    let v3_parent = ParentMaterialV4::ApprovedRelease {
+        release_id: "release-v3-parent-1".into(),
+        bundle: ApprovedReleaseParentBundle::V3(v3_parent_bundle.clone()),
+    };
+    let v3_binding = fixture_binding(&baseline, &v3_parent, 8);
+    let v3_child_policy = sample_policy(5, 4096);
+    let v3_child_skill = SkillPatch {
+        content: PatchOp::Set {
+            value: "V4 child refined from approved V3 parent.".into(),
+        },
+        ..SkillPatch::default()
+    };
+    let v3_child_cand_id = derive_candidate_id(
+        &baseline.namespace,
+        "episode-v3-to-v4",
+        0,
+        &v3_parent_bundle.digest,
+    )
+    .unwrap();
+    let v3_child_record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        v3_parent,
+        &v3_binding,
+        &v3_child_skill,
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Set {
+            value: Some(v3_child_policy.clone()),
+        }),
+        CredentialIdScope::Candidate(&v3_child_cand_id),
+    )
+    .unwrap();
+    assert_eq!(
+        v3_child_record.id,
+        bundle_credential_id(&v3_child_record.bundle.digest, Some(&v3_child_cand_id)).unwrap()
+    );
+    assert_eq!(
+        v3_child_record.bundle.memory_policy.as_ref(),
+        Some(&v3_child_policy)
+    );
+    match &v3_child_record.original_parent {
+        ParentMaterialV4::ApprovedRelease { release_id, bundle } => {
+            assert_eq!(release_id, "release-v3-parent-1");
+            assert_eq!(bundle.schema_version(), BUNDLE_SCHEMA_V3);
+            assert!(bundle.v3().is_some());
+            assert!(bundle.v4().is_none());
+        }
+        other => panic!("expected ApprovedRelease V3 parent, got {other:?}"),
+    }
+    let v3_child_json = serde_json::to_value(&v3_child_record).unwrap();
+    assert_record_matches_v4_schema_shape(
+        &v3_child_json,
+        CredentialIdScope::Candidate(&v3_child_cand_id),
+    );
+    let v3_child_rt: AuthenticatedBundleRecordV4 =
+        serde_json::from_str(&serde_json::to_string(&v3_child_record).unwrap()).unwrap();
+    v3_child_rt
+        .validate_and_replay(CredentialIdScope::Candidate(&v3_child_cand_id))
+        .unwrap();
+
+    // 3) V4 ApprovedRelease parent -> V4 candidate child inheriting memory_policy.
+    let v4_parent = ParentMaterialV4::ApprovedRelease {
+        release_id: "release-v4-parent-2".into(),
+        bundle: ApprovedReleaseParentBundle::V4(v3_child_record.bundle.clone()),
+    };
+    let v4_binding = fixture_binding(&baseline, &v4_parent, 9);
+    let v4_child_skill = SkillPatch {
+        applicability: PatchOp::Set {
+            value: "Applies to V4-parent-to-V4-child lineage.".into(),
+        },
+        ..SkillPatch::default()
+    };
+    let v4_child_cand_id = derive_candidate_id(
+        &baseline.namespace,
+        "episode-v4-to-v4",
+        1,
+        &v3_child_record.bundle.digest,
+    )
+    .unwrap();
+    let v4_child_record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        v4_parent,
+        &v4_binding,
+        &v4_child_skill,
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::Candidate(&v4_child_cand_id),
+    )
+    .unwrap();
+    assert_eq!(
+        v4_child_record.bundle.memory_policy.as_ref(),
+        Some(&v3_child_policy)
+    );
+    match &v4_child_record.original_parent {
+        ParentMaterialV4::ApprovedRelease { release_id, bundle } => {
+            assert_eq!(release_id, "release-v4-parent-2");
+            assert_eq!(bundle.schema_version(), BUNDLE_SCHEMA_V4);
+            assert!(bundle.v4().is_some());
+            assert!(bundle.v3().is_none());
+        }
+        other => panic!("expected ApprovedRelease V4 parent, got {other:?}"),
+    }
+    let v4_child_json = serde_json::to_value(&v4_child_record).unwrap();
+    assert_record_matches_v4_schema_shape(
+        &v4_child_json,
+        CredentialIdScope::Candidate(&v4_child_cand_id),
+    );
+    let v4_child_rt: AuthenticatedBundleRecordV4 =
+        serde_json::from_str(&serde_json::to_string(&v4_child_record).unwrap()).unwrap();
+    v4_child_rt
+        .validate_and_replay(CredentialIdScope::Candidate(&v4_child_cand_id))
+        .unwrap();
+}
+
+#[test]
+fn v3_authenticated_bundle_record_keeps_v3_bundle_and_v3_parent_only() {
+    let baseline = fixture_baseline();
+    let root = fixture_empty_root(&baseline);
+    let empty_parent = ParentMaterialV4::EmptyRoot { root: root.clone() };
+    let binding = fixture_binding(&baseline, &empty_parent, 7);
+    let v4_record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        empty_parent,
+        &binding,
+        &SkillPatch::default(),
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::ZeroSkill,
+    )
+    .unwrap();
+
+    // A V3 credential record cannot carry a V4 bundle.
+    let mut disguised_v3 = serde_json::to_value(&v4_record).unwrap();
+    disguised_v3["schema_version"] = json!(AUTHENTICATED_BUNDLE_SCHEMA_V3);
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV3>(disguised_v3).is_err());
+
+    // CurrentParentMaterial::ApprovedRelease remains fixed to ResolvedBundleV3 and rejects V4.
+    let v4_parent_json = json!({
+        "authority": "approved_release",
+        "release_id": "release-v4-1",
+        "bundle": serde_json::to_value(&v4_record.bundle).unwrap(),
+    });
+    assert!(serde_json::from_value::<CurrentParentMaterial>(v4_parent_json).is_err());
+}
+
+#[test]
+fn negative_tamper_schema_id_scope_and_strict_json_checks_are_rejected() {
+    let baseline = fixture_baseline();
+    let root = fixture_empty_root(&baseline);
+    let v3_parent_bundle = fixture_v3_parent_bundle(&baseline, &root);
+    let v3_parent = ParentMaterialV4::ApprovedRelease {
+        release_id: "release-v3-neg".into(),
+        bundle: ApprovedReleaseParentBundle::V3(v3_parent_bundle.clone()),
+    };
+    let binding = fixture_binding(&baseline, &v3_parent, 12);
+    let cand_id = "cand_0123456789abcdef0123456789abcdef";
+    let record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        v3_parent,
+        &binding,
+        &SkillPatch {
+            content: PatchOp::Set {
+                value: "Negative test child.".into(),
+            },
+            ..SkillPatch::default()
+        },
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Set {
+            value: Some(sample_policy(3, 2048)),
+        }),
+        CredentialIdScope::Candidate(cand_id),
+    )
+    .unwrap();
+    let good = serde_json::to_value(&record).unwrap();
+
+    // Wrong credential scope must return Conflict, never source_revoked.
+    assert!(matches!(
+        record.validate_and_replay(CredentialIdScope::ZeroSkill),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        record.validate_and_replay(CredentialIdScope::Candidate(
+            "cand_ffffffffffffffffffffffffffffffff"
+        )),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        validate_credential_id_for_scope(
+            &record.bundle.digest,
+            CredentialIdScope::ZeroSkill,
+            &record.id,
+        ),
+        Err(Error::Conflict(_))
+    ));
+
+    // Credential ID shape rejections.
+    assert!(validate_credential_id_shape(&record.bundle.digest, &record.id).is_ok());
+    assert!(
+        validate_credential_id_shape(
+            &record.bundle.digest,
+            &format!("formal-bundle-{}", record.bundle.digest),
+        )
+        .is_ok()
+    );
+    for bad_id in [
+        format!(
+            "formal-bundle-{}-ABCDEF01234567890123456789abcdef",
+            record.bundle.digest
+        ),
+        format!(
+            "formal-bundle-{}-0123456789abcdef0123456789abcde",
+            record.bundle.digest
+        ),
+        format!(
+            "formal-bundle-{}-0123456789abcdef0123456789abcdef0",
+            record.bundle.digest
+        ),
+        format!("formal-bundle-{}\n", record.bundle.digest),
+        format!("formal-bundle-{}", "0".repeat(64)),
+    ] {
+        assert!(
+            matches!(
+                validate_credential_id_shape(&record.bundle.digest, &bad_id),
+                Err(Error::Conflict(_))
+            ),
+            "expected Conflict for bad id {bad_id:?}"
+        );
+    }
+
+    // Wrong schema_version (including dev credential schema & v3 schema).
+    for bad_schema in [
+        "rsia.authenticated_bundle.v3",
+        "rsia.authenticated_bundle.v2",
+        "rsia.dev_authenticated_bundle.v1",
+        "rsia.authenticated_bundle.v99",
+    ] {
+        let mut tampered = good.clone();
+        tampered["schema_version"] = json!(bad_schema);
+        assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(tampered).is_err());
+    }
+
+    // Duplicate top-level key rejected.
+    let raw = serde_json::to_string(&record).unwrap();
+    let dup = format!(
+        "{},\"schema_version\":\"{AUTHENTICATED_BUNDLE_SCHEMA_V4}\"}}",
+        &raw[..raw.len() - 1]
+    );
+    assert!(serde_json::from_str::<AuthenticatedBundleRecordV4>(&dup).is_err());
+
+    // Extra unknown fields at top-level, bundle, parent, baseline, binding.
+    for path in [
+        vec!["extra"],
+        vec!["bundle", "extra"],
+        vec!["original_parent", "extra"],
+        vec!["original_parent", "bundle", "extra"],
+        vec!["original_baseline", "extra"],
+        vec!["binding", "extra"],
+        vec!["input", "extra"],
+    ] {
+        let mut tampered = good.clone();
+        let mut cursor = &mut tampered;
+        for seg in &path[..path.len() - 1] {
+            cursor = &mut cursor[*seg];
+        }
+        cursor[path[path.len() - 1]] = json!("unexpected");
+        assert!(
+            serde_json::from_value::<AuthenticatedBundleRecordV4>(tampered).is_err(),
+            "expected extra field at {path:?} to be rejected"
+        );
+    }
+
+    // Missing memory_policy key, missing 9th origin, tampered binding / input / parent / baseline.
+    let mut no_policy_key = good.clone();
+    no_policy_key["bundle"]
+        .as_object_mut()
+        .unwrap()
+        .remove("memory_policy");
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(no_policy_key).is_err());
+
+    let mut missing_origin = good.clone();
+    missing_origin["bundle"]["origins"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(missing_origin).is_err());
+
+    let mut bad_binding_digest = good.clone();
+    bad_binding_digest["binding"]["binding_digest"] = json!("0".repeat(64));
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_binding_digest).is_err());
+
+    let mut bad_closure_digest = good.clone();
+    bad_closure_digest["binding"]["closure"]["digest"] = json!("0".repeat(64));
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_closure_digest).is_err());
+
+    let mut bad_watermark = good.clone();
+    bad_watermark["input"]["revoke_watermark"] = json!(999);
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_watermark).is_err());
+
+    let mut bad_env = good.clone();
+    bad_env["input"]["environment_digest"] = json!("f".repeat(64));
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_env).is_err());
+
+    let mut bad_caps = good.clone();
+    bad_caps["input"]["capabilities"]["granted"] = json!(["cap.read", "cap.write"]);
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_caps).is_err());
+
+    let mut bad_expected_strategy = good.clone();
+    bad_expected_strategy["input"]["expected_parent_strategy_digest"] = Value::Null;
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_expected_strategy).is_err());
+
+    let mut bad_baseline_schema = good.clone();
+    bad_baseline_schema["original_baseline"]["schema_version"] =
+        json!("rsia.frozen_compiler_profile.v1");
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_baseline_schema).is_err());
+
+    let mut bad_parent_schema = good.clone();
+    bad_parent_schema["original_parent"]["bundle"]["schema_version"] =
+        json!("rsia.resolved_bundle.v1");
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_parent_schema).is_err());
+
+    let mut bad_parent_digest = good.clone();
+    bad_parent_digest["original_parent"]["bundle"]["digest"] = json!("a".repeat(64));
+    assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_parent_digest).is_err());
+
+    // Custom non-builtin improver strategy rejected with Error::Forbidden.
+    let bad_improver_patch = ImproverPatch {
+        instruction: PatchOp::Set {
+            value: "Arbitrary custom non-builtin improver strategy.".into(),
+        },
+        ..Default::default()
+    };
+    let custom_err = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        ParentMaterialV4::ApprovedRelease {
+            release_id: "release-v3-neg".into(),
+            bundle: ApprovedReleaseParentBundle::V3(v3_parent_bundle),
+        },
+        &binding,
+        &SkillPatch::default(),
+        &bad_improver_patch,
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::Candidate(cand_id),
+    );
+    assert!(matches!(custom_err, Err(Error::Forbidden)));
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthenticatedBundleVectorExpected {
+    baseline_digest: String,
+    parent_digest: String,
+    bundle_digest: String,
+    memory_policy_digest: Option<String>,
+    credential_id: String,
+    closure_digest: String,
+    binding_digest: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthenticatedBundleVectorPatches {
+    skill_patch: SkillPatch,
+    improver_patch: ImproverPatch,
+    memory_policy_patch: MemoryPolicyPatch,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthenticatedBundleVectorFile {
+    anchor: String,
+    case: String,
+    candidate_id: Option<String>,
+    credential: AuthenticatedBundleRecordV4,
+    patches: AuthenticatedBundleVectorPatches,
+    expected: AuthenticatedBundleVectorExpected,
+}
+
+fn build_conformance_vector_files() -> Vec<(&'static str, AuthenticatedBundleVectorFile)> {
+    let baseline = fixture_baseline();
+    let root = fixture_empty_root(&baseline);
+    let baseline_digest = fingerprint(&baseline).unwrap();
+
+    // 1) EmptyRoot -> zero-skill V4 bundle (memory_policy = null, no suffix).
+    let empty_parent = ParentMaterialV4::EmptyRoot { root: root.clone() };
+    let empty_parent_digest = empty_parent.digest().unwrap();
+    let empty_binding = fixture_binding(&baseline, &empty_parent, 7);
+    let zero_skill_patch = SkillPatch::default();
+    let zero_improver_patch = ImproverPatch::default();
+    let zero_policy_patch = MemoryPolicyPatch::new(PatchOp::Inherit);
+    let zero_record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        empty_parent,
+        &empty_binding,
+        &zero_skill_patch,
+        &zero_improver_patch,
+        &zero_policy_patch,
+        CredentialIdScope::ZeroSkill,
+    )
+    .unwrap();
+    let v1 = AuthenticatedBundleVectorFile {
+        anchor: "plan2:A1-18".into(),
+        case: "empty_root_zero_skill_v4".into(),
+        candidate_id: None,
+        expected: AuthenticatedBundleVectorExpected {
+            baseline_digest: baseline_digest.clone(),
+            parent_digest: empty_parent_digest,
+            bundle_digest: zero_record.bundle.digest.clone(),
+            memory_policy_digest: None,
+            credential_id: zero_record.id.clone(),
+            closure_digest: zero_record.binding.closure.digest.clone(),
+            binding_digest: zero_record.binding.binding_digest.clone(),
+        },
+        credential: zero_record,
+        patches: AuthenticatedBundleVectorPatches {
+            skill_patch: zero_skill_patch,
+            improver_patch: zero_improver_patch,
+            memory_policy_patch: zero_policy_patch,
+        },
+    };
+
+    // 2) Approved V3 parent -> V4 candidate child with non-null memory_policy.
+    let v3_parent_bundle = fixture_v3_parent_bundle(&baseline, &root);
+    let v3_parent = ParentMaterialV4::ApprovedRelease {
+        release_id: "release-v3-parent-1".into(),
+        bundle: ApprovedReleaseParentBundle::V3(v3_parent_bundle.clone()),
+    };
+    let v3_parent_digest = v3_parent.digest().unwrap();
+    let v3_binding = fixture_binding(&baseline, &v3_parent, 8);
+    let v3_child_skill = SkillPatch {
+        content: PatchOp::Set {
+            value: "V4 child refined from approved V3 parent.".into(),
+        },
+        ..SkillPatch::default()
+    };
+    let v3_child_improver = ImproverPatch::default();
+    let v3_child_policy = sample_policy(5, 4096);
+    let v3_child_policy_patch = MemoryPolicyPatch::new(PatchOp::Set {
+        value: Some(v3_child_policy.clone()),
+    });
+    let v3_cand_id = derive_candidate_id(
+        &baseline.namespace,
+        "episode-v3-to-v4",
+        0,
+        &v3_parent_bundle.digest,
+    )
+    .unwrap();
+    let v3_child_record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        v3_parent,
+        &v3_binding,
+        &v3_child_skill,
+        &v3_child_improver,
+        &v3_child_policy_patch,
+        CredentialIdScope::Candidate(&v3_cand_id),
+    )
+    .unwrap();
+    let v4_parent_bundle = v3_child_record.bundle.clone();
+    let v2 = AuthenticatedBundleVectorFile {
+        anchor: "plan2:A1-18".into(),
+        case: "v3_parent_v4_child_candidate".into(),
+        candidate_id: Some(v3_cand_id),
+        expected: AuthenticatedBundleVectorExpected {
+            baseline_digest: baseline_digest.clone(),
+            parent_digest: v3_parent_digest,
+            bundle_digest: v3_child_record.bundle.digest.clone(),
+            memory_policy_digest: Some(v3_child_policy.digest().unwrap()),
+            credential_id: v3_child_record.id.clone(),
+            closure_digest: v3_child_record.binding.closure.digest.clone(),
+            binding_digest: v3_child_record.binding.binding_digest.clone(),
+        },
+        credential: v3_child_record,
+        patches: AuthenticatedBundleVectorPatches {
+            skill_patch: v3_child_skill,
+            improver_patch: v3_child_improver,
+            memory_policy_patch: v3_child_policy_patch,
+        },
+    };
+
+    // 3) Approved V4 parent (with policy) -> V4 candidate child inheriting policy.
+    let v4_parent = ParentMaterialV4::ApprovedRelease {
+        release_id: "release-v4-parent-2".into(),
+        bundle: ApprovedReleaseParentBundle::V4(v4_parent_bundle.clone()),
+    };
+    let v4_parent_digest = v4_parent.digest().unwrap();
+    let v4_binding = fixture_binding(&baseline, &v4_parent, 9);
+    let v4_child_skill = SkillPatch {
+        applicability: PatchOp::Set {
+            value: "Applies to V4-parent-to-V4-child lineage.".into(),
+        },
+        ..SkillPatch::default()
+    };
+    let v4_child_improver = ImproverPatch::default();
+    let v4_child_policy_patch = MemoryPolicyPatch::new(PatchOp::Inherit);
+    let v4_cand_id = derive_candidate_id(
+        &baseline.namespace,
+        "episode-v4-to-v4",
+        1,
+        &v4_parent_bundle.digest,
+    )
+    .unwrap();
+    let v4_child_record = compile_authenticated_bundle_v4_from_material(
+        &baseline,
+        v4_parent,
+        &v4_binding,
+        &v4_child_skill,
+        &v4_child_improver,
+        &v4_child_policy_patch,
+        CredentialIdScope::Candidate(&v4_cand_id),
+    )
+    .unwrap();
+    let v3 = AuthenticatedBundleVectorFile {
+        anchor: "plan2:A1-18".into(),
+        case: "v4_parent_v4_child_candidate".into(),
+        candidate_id: Some(v4_cand_id),
+        expected: AuthenticatedBundleVectorExpected {
+            baseline_digest,
+            parent_digest: v4_parent_digest,
+            bundle_digest: v4_child_record.bundle.digest.clone(),
+            memory_policy_digest: Some(v3_child_policy.digest().unwrap()),
+            credential_id: v4_child_record.id.clone(),
+            closure_digest: v4_child_record.binding.closure.digest.clone(),
+            binding_digest: v4_child_record.binding.binding_digest.clone(),
+        },
+        credential: v4_child_record,
+        patches: AuthenticatedBundleVectorPatches {
+            skill_patch: v4_child_skill,
+            improver_patch: v4_child_improver,
+            memory_policy_patch: v4_child_policy_patch,
+        },
+    };
+
+    vec![
+        ("empty-root-zero-skill-v4.json", v1),
+        ("v3-parent-v4-child-candidate.json", v2),
+        ("v4-parent-v4-child-candidate.json", v3),
+    ]
+}
+
+#[test]
+fn checked_in_vectors_deserialize_replay_and_match_compiler_output() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance-vectors/authenticated-bundle-v4");
+    let built = build_conformance_vector_files();
+    if std::env::var_os("RSIA_WRITE_AUTH_V4_VECTORS").is_some() {
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, vector) in &built {
+            let text = format!("{}\n", serde_json::to_string_pretty(vector).unwrap());
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+    }
+    for (name, expected_built) in built {
+        let path = dir.join(name);
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed reading {}: {err}", path.display()));
+        let parsed: AuthenticatedBundleVectorFile = serde_json::from_str(&raw).unwrap();
+        let scope = match parsed.candidate_id.as_deref() {
+            Some(id) => CredentialIdScope::Candidate(id),
+            None => CredentialIdScope::ZeroSkill,
+        };
+        parsed.credential.validate_and_replay(scope).unwrap();
+        let credential_value = serde_json::to_value(&parsed.credential).unwrap();
+        assert_record_matches_v4_schema_shape(&credential_value, scope);
+
+        let rebuilt = compile_authenticated_bundle_v4_from_material(
+            &parsed.credential.original_baseline,
+            parsed.credential.original_parent.clone(),
+            &parsed.credential.binding,
+            &parsed.patches.skill_patch,
+            &parsed.patches.improver_patch,
+            &parsed.patches.memory_policy_patch,
+            scope,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&rebuilt).unwrap(),
+            serde_json::to_vec(&parsed.credential).unwrap(),
+            "rebuilt bytes differed for {name}"
+        );
+        let expected_text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&expected_built).unwrap()
+        );
+        assert_eq!(raw, expected_text, "checked-in JSON drifted for {name}");
+    }
+}
