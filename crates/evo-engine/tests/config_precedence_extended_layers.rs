@@ -41,8 +41,10 @@ fn target_matches_oracle_and_observes_layer_order() {
                             grade_exact(&expected, &serde_json::to_value(actual.answer).unwrap())
                         };
                         assert_eq!(grade(&highest), 1, "{}", case.task_id());
-                        // Only a key set in several layers distinguishes the orders.
-                        let order_visible = placement == Placement::E;
+                        // The orders differ only when two layers supply a value: an
+                        // inherited null leaves a two-layer set with one, as in L2.
+                        let order_visible = placement == Placement::E
+                            && (key_type != KeyType::H || layer_count.names().len() > 2);
                         assert_eq!(
                             grade(&lowest),
                             u8::from(!order_visible),
