@@ -6,9 +6,9 @@
 use evo_core::{Context, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{
-    ControlPlaneFacts, LifecycleStore, PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS,
-    PROTECTED_SCHEMA_VERSIONS, ROOT_BUDGET_TABLE_QUERY, TypedObjectRef, parse_strict_json,
-    read_control_plane_facts,
+    ControlPlaneFacts, LifecycleStore, PROTECTED_ACTION_SCHEMA_VERSIONS,
+    PROTECTED_ARCHIVE_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS,
+    ROOT_BUDGET_TABLE_QUERY, TypedObjectRef, parse_strict_json, read_control_plane_facts,
 };
 use serde_json::json;
 use sqlx::{ConnectOptions, Connection};
@@ -490,6 +490,10 @@ fn the_exported_selectors_are_the_restore_scripts() {
     assert_eq!(
         PROTECTED_ACTION_SCHEMA_VERSIONS[12],
         "rsia.management_job.v2"
+    );
+    assert_eq!(
+        PROTECTED_ARCHIVE_SCHEMA_VERSIONS,
+        ["rsia.service_run_archive.v1"]
     );
     // E16 budget refs preserve the original source snapshots through recovery.
     assert!(PROTECTED_SCHEMA_VERSIONS.contains(&"rsia.budget_call_e16_ref.v1"));
