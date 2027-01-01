@@ -2895,6 +2895,7 @@ impl RegisteredDevelopmentRunner {
         self
     }
 
+    #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn with_process_uids(mut self, process_uids: fn() -> (u32, u32)) -> Self {
         self.process_uids = process_uids;

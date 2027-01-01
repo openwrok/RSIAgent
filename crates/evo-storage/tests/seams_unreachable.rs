@@ -24,6 +24,7 @@ fn violations(package: &str, manifest: &str) -> Vec<String> {
             && match package {
                 "evo-core" => line == "test-seams = []",
                 "evo-storage" => line == "test-seams = [\"evo-core/test-seams\"]",
+                "evo-engine" => line == "test-seams = [\"evo-storage/test-seams\"]",
                 _ => false,
             };
         if !dev && !definition {
@@ -133,6 +134,12 @@ fn shipped_sources_do_not_open_a_store_with_seams() {
             assert!(
                 !text.contains("Clock::injected"),
                 "{relative} names Clock::injected"
+            );
+        }
+        if relative != "crates/evo-engine/src/development.rs" {
+            assert!(
+                !text.contains("with_process_uids"),
+                "{relative} names with_process_uids"
             );
         }
     }
