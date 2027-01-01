@@ -369,6 +369,10 @@ struct MockMixedConfig {
     /// sequence number. Only a connection that already answered a request qualifies: the
     /// client retries a dropped reused connection, never a dropped fresh one.
     drop_idle_before_reply_on_seq: Option<usize>,
+    /// Close one brand-new tool connection (`answered_on_conn == 0`), once, before
+    /// answering its first `/v1/tools/*` request. Used to verify the client never
+    /// retries a fresh-connection disconnect and records exactly one failure.
+    drop_fresh_tool_before_reply_once: bool,
 }
 
 #[derive(Default)]
@@ -393,6 +397,7 @@ fn spawn_mock_mixed_server(
     let req_seq = Arc::new(AtomicUsize::new(0));
     let prepare_seq = Arc::new(AtomicUsize::new(0));
     let idle_drop_fired = Arc::new(AtomicBool::new(false));
+    let fresh_drop_fired = Arc::new(AtomicBool::new(false));
     let key_runs: KeyRunsMap = Arc::new(Mutex::new(BTreeMap::new()));
     let run_owners: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let next_id = Arc::new(AtomicUsize::new(1));
@@ -409,11 +414,14 @@ fn spawn_mock_mixed_server(
                     let rseq = Arc::clone(&req_seq);
                     let pseq = Arc::clone(&prepare_seq);
                     let dfired = Arc::clone(&idle_drop_fired);
+                    let ffired = Arc::clone(&fresh_drop_fired);
                     let kr = Arc::clone(&key_runs);
                     let ro = Arc::clone(&run_owners);
                     let nid = Arc::clone(&next_id);
                     thread::spawn(move || {
-                        handle_mock_conn(stream, rec_c, cfg_c, rseq, pseq, dfired, kr, ro, nid);
+                        handle_mock_conn(
+                            stream, rec_c, cfg_c, rseq, pseq, dfired, ffired, kr, ro, nid,
+                        );
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -435,6 +443,7 @@ fn handle_mock_conn(
     req_seq: Arc<AtomicUsize>,
     prepare_seq: Arc<AtomicUsize>,
     idle_drop_fired: Arc<AtomicBool>,
+    fresh_drop_fired: Arc<AtomicBool>,
     key_runs: KeyRunsMap,
     run_owners: Arc<Mutex<BTreeMap<String, String>>>,
     next_id: Arc<AtomicUsize>,
@@ -484,6 +493,7 @@ fn handle_mock_conn(
         drop(reader);
 
         let seq = req_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let was_fresh_conn = answered_on_conn == 0;
         if let Some(target_seq) = config.drop_idle_before_reply_on_seq
             && seq >= target_seq
             && answered_on_conn > 0
@@ -527,6 +537,13 @@ fn handle_mock_conn(
             let mut rec = recorded.lock().unwrap();
             *rec.paths.entry(path.clone()).or_default() += 1;
             rec.tool_requests += 1;
+        }
+
+        if config.drop_fresh_tool_before_reply_once
+            && was_fresh_conn
+            && !fresh_drop_fired.swap(true, Ordering::Relaxed)
+        {
+            return;
         }
 
         let Some(actor_name) = actor else {
@@ -1439,4 +1456,58 @@ fn mixed_bench_rejects_duplicate_run_ids_across_keys_and_actors_and_failed_prepa
         "expected prepare_p95_exceeded when prepare fails: {rep_fail_one}"
     );
     stop_fail_one.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn mixed_bench_fresh_connection_disconnect_does_not_retry_and_records_one_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut token_map = BTreeMap::new();
+    let (actor, tok) = LIVE_ACTORS[0];
+    let tok_path = dir.path().join(format!("{actor}.tok"));
+    write_mode_0600(&tok_path, format!("{tok}\n").as_bytes());
+    token_map.insert(tok.to_owned(), actor.to_owned());
+
+    let (url, recorded, stop) = spawn_mock_mixed_server(MockMixedConfig {
+        token_to_actor: token_map,
+        drop_fresh_tool_before_reply_once: true,
+        ..Default::default()
+    });
+    let out = Command::new(BIN)
+        .args([
+            "mixed",
+            "--endpoint",
+            &url,
+            "--agent-token-file",
+            tok_path.to_str().unwrap(),
+            "--requests",
+            "16",
+            "--prepare-keys",
+            "2",
+            "--concurrency",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::Relaxed);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "fresh-connection disconnect must fail with exit 1: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let rep = parse_stdout_json(&out);
+    assert_eq!(rep["functional_ok"], false, "{rep}");
+    assert_eq!(rep["requests"], 16, "{rep}");
+    assert_eq!(rep["successes"], 15, "{rep}");
+    assert_eq!(rep["failures"], 1, "{rep}");
+    assert_eq!(
+        rep["retries"], 0,
+        "client must never retry a disconnect on a fresh connection: {rep}"
+    );
+    assert_eq!(
+        recorded.lock().unwrap().tool_requests,
+        16,
+        "server must observe exactly 16 tool attempts (zero retries)"
+    );
 }
