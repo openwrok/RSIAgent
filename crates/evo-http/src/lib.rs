@@ -6,8 +6,9 @@
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{ConnectInfo, FromRef, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path, Request, State},
     http::{Extensions, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -39,6 +40,7 @@ use std::{
 use tower_http::limit::RequestBodyLimitLayer;
 
 mod identities;
+mod memory_ingest;
 mod reachability;
 pub use identities::{
     AuthCredential, AuthRole, GATEWAY_HOST_ACTOR, IDENTITIES_SCHEMA_V1, IdentitiesDocument,
@@ -62,6 +64,7 @@ pub use reachability::{
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7788";
 pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_INGEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const GUARANTEE_TIER: &str = "default_local_single_tenant";
 pub const HOST_CLAIMS: &str = "none (reference_host_structural_only)";
 const IDENTITY_HEADERS: [&str; 3] = ["x-role", "x-namespace", "x-actor"];
@@ -704,13 +707,12 @@ pub fn router_with_health_and_prepare_configs(
     let router = register_host_memory_routes(router);
     let router = register_management_routes(router);
     // Apply the 64 KiB body cap only to matched routes so unknown paths still
-    // answer 404 before body limits, and normalize any 413 to normative JSON
-    // `{"error":{"code":"payload_too_large"}}` (`plan2:A0A-08`).
-    let router = router
-        .route_layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
-        .route_layer(axum::middleware::map_response(normalize_payload_too_large));
-    // Registered after the shared body limit: this group sets its own.
+    // answer 404 before body limits; register the 2 MiB memory ingest route
+    // after the shared limit and normalize every 413 to normative JSON
+    // `{"error":{"code":"payload_too_large"}}` (`plan2:A0A-08`, `plan2:A1-15`).
+    let router = router.route_layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES));
     let router = register_memory_ingest_routes(router);
+    let router = router.layer(middleware::from_fn(normalize_payload_too_large));
     router.with_state(AppState {
         http: state,
         health,
@@ -772,12 +774,16 @@ fn register_management_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/v1/manage/jobs/{job_id}/cancel", post(management_cancel))
 }
 
-/// Trace ingest route group, outside the shared body limit; no route yet.
+/// Trace ingest route group, outside the shared 64 KiB route-level body limit (plan2:A1-15).
 fn register_memory_ingest_routes(router: Router<AppState>) -> Router<AppState> {
-    router
+    router.route(
+        "/v1/host/memory/ingest_trace",
+        post(memory_ingest::ingest_trace).layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES)),
+    )
 }
 
-async fn normalize_payload_too_large(response: Response) -> Response {
+async fn normalize_payload_too_large(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
         return HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large").into_response();
     }
@@ -1569,13 +1575,13 @@ fn to_json<T: Serialize>(value: T) -> std::result::Result<Json<Value>, HttpError
 
 #[derive(Debug)]
 pub(crate) struct HttpError {
-    status: StatusCode,
-    code: &'static str,
-    details: Option<Value>,
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) details: Option<Value>,
 }
 
 impl HttpError {
-    fn new(status: StatusCode, code: &'static str) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str) -> Self {
         Self {
             status,
             code,
@@ -1590,7 +1596,16 @@ impl From<Error> for HttpError {
             Error::Invalid(_) => Self::new(StatusCode::BAD_REQUEST, "invalid_input"),
             Error::Forbidden => Self::new(StatusCode::FORBIDDEN, "forbidden"),
             Error::NotFound => Self::new(StatusCode::NOT_FOUND, "not_found"),
-            Error::Conflict(_) => Self::new(StatusCode::CONFLICT, "conflict"),
+            Error::Conflict(message) => {
+                match evo_core::error_codes::classify_conflict_message(&message) {
+                    evo_core::error_codes::ConflictClassification::Conflict(code) => {
+                        Self::new(StatusCode::CONFLICT, code)
+                    }
+                    evo_core::error_codes::ConflictClassification::Gone(code) => {
+                        Self::new(StatusCode::GONE, code)
+                    }
+                }
+            }
             Error::Capacity(details) => Self {
                 status: StatusCode::CONFLICT,
                 code: "conflict",
@@ -1774,5 +1789,46 @@ mod tests {
                 (status, json!({"error": {"code": code}}))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn http_error_preserves_registered_409_and_410_domain_codes() {
+        for (code, expected_status) in [
+            ("epoch_mismatch", 409u16),
+            ("memory_lineage_conflict", 409),
+            ("bank_archived", 409),
+            ("ingest_payload_mismatch", 409),
+            ("extraction_disabled", 409),
+            ("session_scope_unavailable", 409),
+            ("run_archived", 410),
+            ("recall_receipt_expired", 410),
+        ] {
+            assert_eq!(
+                answered(HttpError::from(Error::Conflict(code.into()))).await,
+                (expected_status, json!({"error": {"code": code}}))
+            );
+        }
+        assert_eq!(
+            answered(memory_ingest::ingest_error_to_http(
+                evo_engine::memory_ingest::IngestError::BudgetExceeded
+            ))
+            .await,
+            (
+                503,
+                json!({"error": {"code": "extraction_budget_exceeded"}})
+            )
+        );
+        assert_eq!(
+            answered(memory_ingest::ingest_error_to_http(
+                evo_engine::memory_ingest::IngestError::Refused(
+                    evo_storage::memory::error::MemoryRefusal {
+                        code: "run_archived",
+                        details: None,
+                    }
+                )
+            ))
+            .await,
+            (410, json!({"error": {"code": "run_archived"}}))
+        );
     }
 }
