@@ -16,7 +16,7 @@ license_blob = "fbcfb3ce24c5eed11aebe84a37f4480bb9834c4e"
 license_sha256 = "cb0bf7a8bfb3d8ad32ef3f4223820ca977fa78b78828459ec30af335fb2b60dd"
 notice_file = ""
 code_copied = false
-used_in = ["crates/evo-storage/migrations/", "crates/evo-storage/src/memory/"]
+used_in = ["crates/evo-storage/migrations/", "crates/evo-storage/src/memory/", "crates/evo-engine/src/memory_extract/", "crates/evo-core/src/memory_policy.rs"]
 anchor = "plan2:AM-18"
 
 [[source.mechanism]]
