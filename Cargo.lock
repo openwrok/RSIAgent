@@ -541,7 +541,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "unicode-normalization",
 ]
 
 [[package]]
@@ -554,6 +553,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "unicode-normalization",
  "uuid",
 ]
 
