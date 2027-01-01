@@ -39,7 +39,7 @@
 //! (T6, T8).
 //!
 //! That step passes over a dispatched formal task execution whose lease has not
-//! ended, and for at most 86400 seconds ahead (T9-T11, plan2:H2-12).
+//! ended, and for at most 86400 seconds ahead (T9-T12, plan2:H2-12).
 //!
 //! Real SQLite store and real budget APIs; no model, no provider, and the only
 //! money is the fixture charge of a settlement.
@@ -52,6 +52,7 @@ use evo_storage::budget::{
     ModelCallSettlementEvidence, RootBudgetAuthorization, RootBudgetRecord,
     RootBudgetUnresolvedReason, SettledOpenRecovery, UsageCharge,
 };
+use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -1480,4 +1481,225 @@ async fn t11_a_page_of_calls_with_passed_over_calls_among_them_is_recovered_whol
     for call in &ended {
         assert_recovered(&store, &path, call, NOW).await;
     }
+}
+
+/// Reserves and dispatches a call in its own root that depends on `source_run` so
+/// real revocation cleanup redacts its request artifact into `rsia.redacted.v1`.
+async fn dispatched_with_revocable_source(
+    store: &Store,
+    call_id: &str,
+    stage: BudgetStage,
+    schema: &str,
+    source_run: &str,
+    lease_until: i64,
+    now: i64,
+) -> BudgetCallRecord {
+    let scope = format!("scope-{call_id}");
+    authorize(store, &scope, &[NS_A]).await;
+    let mut request = reservation(&scope, call_id, now);
+    request.stage = stage;
+    request.lease_until = lease_until;
+    let call = if schema == FORMAL_SCHEMA {
+        request.request_artifact = Some(
+            BudgetArtifact::from_serializable(
+                schema,
+                &json!({"request_id": call_id, "source_closure": []}),
+            )
+            .unwrap(),
+        );
+        let sources = [source_run.to_string()];
+        store
+            .reserve_budget_call_with_sources(&host(NS_A), &request, &sources)
+            .await
+            .unwrap()
+    } else {
+        request.request_artifact = Some(
+            BudgetArtifact::from_serializable(
+                schema,
+                &json!({
+                    "request_id": call_id,
+                    "source_closure": [{"id": source_run, "digest": hash(source_run.as_bytes())}],
+                    "input": format!("input of {call_id}"),
+                }),
+            )
+            .unwrap(),
+        );
+        store
+            .reserve_budget_call(&host(NS_A), &request)
+            .await
+            .unwrap()
+    };
+    assert_eq!(begin(store, &call, now).await, Ok(true), "{call_id}");
+    call_of(store, &scope, call_id).await
+}
+
+/// T12. Revocation cleanup rewrites a dispatched formal task execution's request
+/// artifact schema to `rsia.redacted.v1` while recording `original_schema:
+/// "rsia.formal_task_request.v1"` in the redacted body. Startup dispatch recovery
+/// still passes over those calls inside `[now, now + 86400]`, while recovering
+/// expired, past-day, non-formal-origin, non-`task_execution`, and malformed
+/// redacted rows (plan2:H2-12).
+#[tokio::test]
+async fn t12_redacted_formal_task_executions_inside_their_lease_are_passed_over() {
+    const NOW: i64 = 1_000;
+    const REVOKED_RUN: &str = "run-revoked-t12";
+    let (_dir, path, store) = database().await;
+    {
+        let mut session = store.session().await.unwrap();
+        let run = json!({"id": REVOKED_RUN, "schema_version": "rsia.optimization.source.v1"});
+        session
+            .put(&admin(), "run", REVOKED_RUN, admin().actor(), &run)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let task = BudgetStage::TaskExecution;
+    let kept_specs = [
+        ("a-redacted-now", NOW),
+        ("b-redacted-next", NOW + 1),
+        ("c-redacted-day", NOW + 86_400),
+    ];
+    for (call_id, lease) in kept_specs {
+        dispatched_with_revocable_source(
+            &store,
+            call_id,
+            task,
+            FORMAL_SCHEMA,
+            REVOKED_RUN,
+            lease,
+            10,
+        )
+        .await;
+    }
+    let recovered_specs = [
+        ("d-redacted-ended", task, FORMAL_SCHEMA, NOW - 1),
+        ("e-redacted-past-day", task, FORMAL_SCHEMA, NOW + 86_401),
+        ("f-redacted-model", task, MODEL_REQUEST_SCHEMA, NOW + 1),
+        (
+            "g-redacted-reflection",
+            BudgetStage::Reflection,
+            FORMAL_SCHEMA,
+            NOW + 1,
+        ),
+        ("h-missing-orig-redacted", task, FORMAL_SCHEMA, NOW + 1),
+        ("i-wrong-body-schema-redacted", task, FORMAL_SCHEMA, NOW + 1),
+    ];
+    for (call_id, stage, schema, lease) in recovered_specs {
+        dispatched_with_revocable_source(&store, call_id, stage, schema, REVOKED_RUN, lease, 10)
+            .await;
+    }
+
+    let started = LifecycleStore::begin_revoke(
+        &admin(),
+        &store,
+        TypedObjectRef {
+            kind: "run".into(),
+            id: REVOKED_RUN.into(),
+        },
+        "source revoked",
+        30,
+    )
+    .await
+    .unwrap();
+    let mut clock = 30_i64;
+    let mut finished = None;
+    for _ in 0..200 {
+        clock += 1;
+        let status = LifecycleStore::cleanup_step(&admin(), &store, &started.job_id, 64, clock)
+            .await
+            .unwrap();
+        if matches!(status.state, CleanupState::Complete | CleanupState::Failed) {
+            finished = Some(status);
+            break;
+        }
+    }
+    let status = finished.expect("revocation cleanup did not finish");
+    assert_eq!(status.state, CleanupState::Complete, "{status:?}");
+
+    // Corrupt two redacted rows to prove malformed or incomplete redacted JSON
+    // fails closed and is recovered rather than passed over.
+    {
+        let options = SqliteConnectOptions::new().filename(&path);
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let missing_orig = r#"{"schema_version":"rsia.redacted.v1"}"#;
+        sqlx::query(
+            "UPDATE root_budget_calls SET request_artifact_body = ?, request_artifact_digest = ? WHERE call_id = ?",
+        )
+        .bind(missing_orig)
+        .bind(hash(missing_orig.as_bytes()))
+        .bind("h-missing-orig-redacted")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let wrong_body_schema =
+            r#"{"schema_version":"rsia.other.v1","original_schema":"rsia.formal_task_request.v1"}"#;
+        sqlx::query(
+            "UPDATE root_budget_calls SET request_artifact_body = ?, request_artifact_digest = ? WHERE call_id = ?",
+        )
+        .bind(wrong_body_schema)
+        .bind(hash(wrong_body_schema.as_bytes()))
+        .bind("i-wrong-body-schema-redacted")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    let mut kept = Vec::new();
+    for (call_id, _) in kept_specs {
+        let call = call_of(&store, &format!("scope-{call_id}"), call_id).await;
+        assert_eq!(
+            call.request_artifact
+                .as_ref()
+                .map(|artifact| artifact.schema_version.as_str()),
+            Some(REDACTED_SCHEMA),
+            "{call_id} must be redacted before recovery"
+        );
+        kept.push(call);
+    }
+    let mut recovered_calls = Vec::new();
+    for (call_id, _, _, _) in recovered_specs {
+        let call = call_of(&store, &format!("scope-{call_id}"), call_id).await;
+        assert_eq!(
+            call.request_artifact
+                .as_ref()
+                .map(|artifact| artifact.schema_version.as_str()),
+            Some(REDACTED_SCHEMA),
+            "{call_id} must be redacted before recovery"
+        );
+        recovered_calls.push(call);
+    }
+    let before = all_rows(&path).await;
+
+    let recovered = store.recover_interrupted_dispatches(NOW).await.unwrap();
+
+    assert_eq!(
+        recovered,
+        recovered_calls.iter().map(key_of).collect::<Vec<_>>()
+    );
+    let after = all_rows(&path).await;
+    for call in &kept {
+        assert_eq!(row_of(&after, call), row_of(&before, call));
+        for kind in ["usage_uncertain", "execution_closed"] {
+            assert!(events_of(&path, &call.call_id, kind).await.is_empty());
+        }
+    }
+    for call in &recovered_calls {
+        assert_recovered(&store, &path, call, NOW).await;
+    }
+
+    // Once their leases have ended the next start recovers them.
+    assert_eq!(
+        store.recover_interrupted_dispatches(NOW + 2).await.unwrap(),
+        [key_of(&kept[0]), key_of(&kept[1])]
+    );
+    assert_recovered(&store, &path, &kept[0], NOW + 2).await;
+    assert_recovered(&store, &path, &kept[1], NOW + 2).await;
+    assert_eq!(
+        row_of(&all_rows(&path).await, &kept[2]),
+        row_of(&before, &kept[2])
+    );
 }

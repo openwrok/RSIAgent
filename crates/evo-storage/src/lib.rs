@@ -2005,6 +2005,12 @@ pub struct Store {
     /// rows appended after this prefix instead of re-hashing the whole chain;
     /// see `verified_audit_selection`.
     audit_chain: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<AuditWalkState>>>>,
+    /// Process-local `(namespace -> profile_id)` registry of active pointers
+    /// whose formal registration version chain failed startup verification.
+    /// Never persisted to SQLite (plan2:RV-180, plan2:UV-38).
+    blocked_release_profiles: Arc<
+        std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+    >,
     clock: Clock,
     limits: CapacityLimits,
 }
@@ -2024,6 +2030,9 @@ pub struct Session {
     tx: Transaction<'static, Sqlite>,
     blob_write: Option<(PathBuf, OwnedRwLockWriteGuard<()>)>,
     audit_chain: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<AuditWalkState>>>>,
+    blocked_release_profiles: Arc<
+        std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+    >,
     host_surface_audit_scans: Arc<std::sync::atomic::AtomicU64>,
     clock: Clock,
     limits: CapacityLimits,
@@ -4446,9 +4455,42 @@ impl Store {
             inflight_prepare: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host_surface_audit_scans: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             audit_chain: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            blocked_release_profiles: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
             clock,
             limits,
         })
+    }
+    /// Replaces the process-local set of `profile_id`s whose active release
+    /// registration chain failed startup verification in `namespace`. Never
+    /// persists to disk or touches SQLite (plan2:RV-180, plan2:UV-38).
+    pub fn set_blocked_release_profiles(
+        &self,
+        namespace: &str,
+        profile_ids: std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        let mut guard = self
+            .blocked_release_profiles
+            .lock()
+            .map_err(|_| Error::Internal)?;
+        if profile_ids.is_empty() {
+            guard.remove(namespace);
+        } else {
+            guard.insert(namespace.to_owned(), profile_ids);
+        }
+        Ok(())
+    }
+    /// Reports whether `(namespace, profile_id)` is currently blocked from
+    /// active-release delivery in this process (plan2:RV-180, plan2:UV-38).
+    pub fn is_release_profile_blocked(&self, namespace: &str, profile_id: &str) -> Result<bool> {
+        let guard = self
+            .blocked_release_profiles
+            .lock()
+            .map_err(|_| Error::Internal)?;
+        Ok(guard
+            .get(namespace)
+            .is_some_and(|profiles| profiles.contains(profile_id)))
     }
     /// Number of `host_surface.register` audit table scans executed on this
     /// store (plan2:D-59, plan2:MT-21).
@@ -4471,6 +4513,7 @@ impl Store {
             tx: self.pool.begin().await.map_err(internal)?,
             blob_write: None,
             audit_chain: self.audit_chain.clone(),
+            blocked_release_profiles: self.blocked_release_profiles.clone(),
             host_surface_audit_scans: self.host_surface_audit_scans.clone(),
             clock: self.clock.clone(),
             limits: self.limits,
@@ -4490,6 +4533,7 @@ impl Store {
                 .map_err(internal)?,
             blob_write: Some((self.root.clone(), guard)),
             audit_chain: self.audit_chain.clone(),
+            blocked_release_profiles: self.blocked_release_profiles.clone(),
             host_surface_audit_scans: self.host_surface_audit_scans.clone(),
             clock: self.clock.clone(),
             limits: self.limits,
@@ -5703,6 +5747,17 @@ impl Session {
     }
     pub fn limits(&self) -> CapacityLimits {
         self.limits
+    }
+    /// Reports whether `(namespace, profile_id)` is currently blocked from
+    /// active-release delivery in this process (plan2:RV-180, plan2:UV-38).
+    pub fn is_release_profile_blocked(&self, namespace: &str, profile_id: &str) -> Result<bool> {
+        let guard = self
+            .blocked_release_profiles
+            .lock()
+            .map_err(|_| Error::Internal)?;
+        Ok(guard
+            .get(namespace)
+            .is_some_and(|profiles| profiles.contains(profile_id)))
     }
     fn require_request_publication(&self, what: &str) -> Result<()> {
         if self.blob_write.is_none() {
@@ -12856,5 +12911,60 @@ mod q03_publication_tests {
             Some(0)
         );
         check_restore_scrub_header_user_version(&one_then_zero, false).unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_release_profiles_are_process_local_per_namespace_and_visible_to_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("blocked-profiles.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+        assert!(!store.is_release_profile_blocked("ns-a", "default").unwrap());
+        {
+            let s = store.session().await.unwrap();
+            assert!(!s.is_release_profile_blocked("ns-a", "default").unwrap());
+            drop(s);
+        }
+
+        store
+            .set_blocked_release_profiles("ns-a", ["default".into(), "prof-1".into()].into())
+            .unwrap();
+        store
+            .set_blocked_release_profiles("ns-b", ["prof-2".into()].into())
+            .unwrap();
+        assert!(store.is_release_profile_blocked("ns-a", "default").unwrap());
+        assert!(store.is_release_profile_blocked("ns-a", "prof-1").unwrap());
+        assert!(!store.is_release_profile_blocked("ns-a", "prof-2").unwrap());
+        assert!(!store.is_release_profile_blocked("ns-b", "default").unwrap());
+        assert!(store.is_release_profile_blocked("ns-b", "prof-2").unwrap());
+
+        {
+            let s = store.session().await.unwrap();
+            assert!(s.is_release_profile_blocked("ns-a", "default").unwrap());
+            assert!(!s.is_release_profile_blocked("ns-a", "prof-2").unwrap());
+            assert!(s.is_release_profile_blocked("ns-b", "prof-2").unwrap());
+            drop(s);
+        }
+        {
+            let s = store.registered_blob_write_session().await.unwrap();
+            assert!(s.is_release_profile_blocked("ns-a", "prof-1").unwrap());
+            drop(s);
+        }
+
+        // Replacing ns-a clears prior entries without touching ns-b.
+        store
+            .set_blocked_release_profiles("ns-a", std::collections::BTreeSet::new())
+            .unwrap();
+        assert!(!store.is_release_profile_blocked("ns-a", "default").unwrap());
+        assert!(store.is_release_profile_blocked("ns-b", "prof-2").unwrap());
+        store.close().await;
+
+        // Reopening the database starts with an empty process-local set (never persisted).
+        let reopened = Store::open(&db).await.unwrap();
+        assert!(
+            !reopened
+                .is_release_profile_blocked("ns-b", "prof-2")
+                .unwrap()
+        );
+        reopened.close().await;
     }
 }

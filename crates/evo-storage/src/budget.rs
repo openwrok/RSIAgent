@@ -2471,7 +2471,11 @@ impl Store {
                  FROM root_budget_calls
                  WHERE ((state='dispatched'
                        AND NOT (stage='task_execution'
-                         AND COALESCE(request_artifact_schema,'')='rsia.formal_task_request.v1'
+                         AND (COALESCE(request_artifact_schema,'')='rsia.formal_task_request.v1'
+                           OR (COALESCE(request_artifact_schema,'')='rsia.redacted.v1'
+                             AND COALESCE(json_valid(request_artifact_body),0)=1
+                             AND COALESCE(json_extract(request_artifact_body,'$.schema_version'),'')='rsia.redacted.v1'
+                             AND COALESCE(json_extract(request_artifact_body,'$.original_schema'),'')='rsia.formal_task_request.v1'))
                          AND lease_until>=? AND lease_until<=?))
                      OR (state='uncertain' AND dispatch_id IS NOT NULL AND execution_closed=0)
                      OR (state='finalized' AND dispatch_id IS NOT NULL AND execution_closed=0

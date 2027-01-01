@@ -4311,6 +4311,166 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 kill_calls[0], 1, "bounded streaming reader must kill oversized git cat-file process"
             )
 
+    def test_streaming_cat_file_enforces_wall_clock_timeout(self) -> None:
+        """Streaming git cat-file enforces cumulative 30s timeout across stall, slow-drip, and post-EOF hang."""
+        import sys
+        import time
+
+        self.assertEqual(getattr(self.mod, "_GIT_COMMAND_TIMEOUT_SECS", None), 30.0)
+        orig_popen = self.mod.subprocess.Popen
+        scripts = (
+            ("silent_stall", "import time; time.sleep(10)"),
+            (
+                "slow_drip",
+                "import sys, time\n"
+                "for _ in range(200):\n"
+                "    sys.stdout.buffer.write(b'x')\n"
+                "    sys.stdout.buffer.flush()\n"
+                "    time.sleep(0.05)\n",
+            ),
+            (
+                "post_eof_hang",
+                "import os, time\n"
+                "os.close(1)\n"
+                "os.close(2)\n"
+                "time.sleep(10)\n",
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td).resolve()
+            for label, py_code in scripts:
+                kill_calls = [0]
+
+                class _StallingPopen(orig_popen):
+                    def __init__(self, _cmd: Any, **kwargs: Any) -> None:
+                        super().__init__(
+                            [sys.executable, "-c", py_code],
+                            stdout=kwargs.get("stdout"),
+                            stderr=kwargs.get("stderr"),
+                        )
+
+                    def kill(self) -> None:
+                        kill_calls[0] += 1
+                        super().kill()
+
+                t0 = time.monotonic()
+                with mock.patch.object(self.mod, "_GIT_COMMAND_TIMEOUT_SECS", 0.25):
+                    with mock.patch.object(self.mod.subprocess, "Popen", _StallingPopen):
+                        with self.assertRaisesRegex(
+                            self.mod.MainDispatchUnreadableError,
+                            "timed out",
+                            msg=f"{label}: expected timeout error",
+                        ):
+                            self.mod._run_git_readonly(
+                                repo, ("cat-file", "blob", "a" * 40), text=False
+                            )
+                elapsed = time.monotonic() - t0
+                self.assertLess(
+                    elapsed,
+                    3.0,
+                    f"{label}: streaming cat-file did not enforce timeout ({elapsed:.2f}s)",
+                )
+                self.assertGreaterEqual(
+                    kill_calls[0],
+                    1,
+                    f"{label}: timed-out git cat-file subprocess must be killed",
+                )
+
+            # Continuous-ready pipe past cumulative deadline (loop must kill and abort before reading).
+            ready_kills = [0]
+
+            class _ReadyPipePopen(orig_popen):
+                def __init__(self, _cmd: Any, **kwargs: Any) -> None:
+                    super().__init__(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import sys; sys.stdout.buffer.write(b'a' * 16384); sys.stdout.buffer.flush()",
+                        ],
+                        stdout=kwargs.get("stdout"),
+                        stderr=kwargs.get("stderr"),
+                    )
+                    # Wait for child to finish writing so kernel pipe buffer is 100% readable before read.
+                    self.wait(timeout=5.0)
+
+                def kill(self) -> None:
+                    ready_kills[0] += 1
+                    super().kill()
+
+            ticks = iter([100.0, 101.0, 102.0, 103.0])
+            with mock.patch.object(self.mod, "_GIT_COMMAND_TIMEOUT_SECS", 0.5):
+                with mock.patch.object(self.mod.time, "monotonic", side_effect=lambda: next(ticks, 200.0)):
+                    with mock.patch.object(self.mod.subprocess, "Popen", _ReadyPipePopen):
+                        with self.assertRaisesRegex(
+                            self.mod.MainDispatchUnreadableError,
+                            "timed out",
+                            msg="continuous_ready_past_deadline: expected cumulative timeout",
+                        ):
+                            self.mod._run_git_readonly(
+                                repo, ("cat-file", "blob", "a" * 40), text=False
+                            )
+            self.assertGreaterEqual(
+                ready_kills[0], 1, "loop deadline check must kill before draining stdout"
+            )
+
+    def test_streaming_cat_file_finally_kills_subprocess_on_interrupt(self) -> None:
+        """If interrupted mid-read, streaming git cat-file finally MUST kill and reap the live subprocess."""
+        import sys
+
+        orig_popen = self.mod.subprocess.Popen
+        spawned: list[Any] = []
+        kill_calls = [0]
+
+        class _InterruptOnReadStream:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def read(self, _n: int = -1) -> bytes:
+                raise KeyboardInterrupt("simulated interrupt mid-read")
+
+            def close(self) -> None:
+                self._inner.close()
+
+        class _TrackedStallingPopen(orig_popen):
+            def __init__(self, _cmd: Any, **kwargs: Any) -> None:
+                super().__init__(
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    stdout=kwargs.get("stdout"),
+                    stderr=kwargs.get("stderr"),
+                )
+                assert self.stdout is not None
+                self.stdout = _InterruptOnReadStream(self.stdout)  # type: ignore[assignment]
+                spawned.append(self)
+
+            def kill(self) -> None:
+                kill_calls[0] += 1
+                super().kill()
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td).resolve()
+            try:
+                with mock.patch.object(self.mod.subprocess, "Popen", _TrackedStallingPopen):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.mod._run_git_readonly(
+                            repo, ("cat-file", "blob", "a" * 40), text=False
+                        )
+                self.assertEqual(len(spawned), 1)
+                self.assertGreaterEqual(
+                    kill_calls[0],
+                    1,
+                    "finally block must kill live subprocess after non-timeout interrupt",
+                )
+                self.assertIsNotNone(
+                    spawned[0].poll(),
+                    "finally block must kill and reap subprocess before returning",
+                )
+            finally:
+                for p in spawned:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

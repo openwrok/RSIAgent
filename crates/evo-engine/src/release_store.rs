@@ -1744,6 +1744,13 @@ impl ReleaseStore {
         )?;
         let environment_digest = requested_environment_digest;
         let caps_digest = requested_caps_digest;
+        if request.evolution_enabled
+            && session.is_release_profile_blocked(ctx.namespace(), &request.profile_id)?
+        {
+            return Err(Error::Conflict(
+                "active release registration chain failed startup validation".into(),
+            ));
+        }
         let pointer = load_pointer(&mut session, ctx, &request.profile_id).await?;
         let (release_id, bundle_digest, projection) = if request.evolution_enabled {
             if let Some(release_id) = &pointer.active_release_id {
@@ -2015,6 +2022,11 @@ impl ReleaseStore {
             }
         };
         if let Some(release_id) = &snapshot.release_id {
+            if session.is_release_profile_blocked(ctx.namespace(), &snapshot.profile_id)? {
+                return Err(Error::Conflict(
+                    "active release registration chain failed startup validation".into(),
+                ));
+            }
             let release: PersistentRelease = session.need(ctx, "release", release_id).await?;
             if !matches!(
                 release.state,
@@ -4617,7 +4629,10 @@ impl<'de> Deserialize<'de> for ReadCandidate {
 #[derive(Clone, Copy)]
 enum StageCurrentMode<'a> {
     Direct,
-    StepTerminal { job_id: &'a str },
+    StepTerminal {
+        job_id: &'a str,
+    },
+    #[cfg(test)]
     SkipPrincipalForTerminalTx,
 }
 
@@ -4743,8 +4758,8 @@ impl ReleaseStore {
     /// formal instances: persists the candidate, authenticated bundle, compiler
     /// binding, `job -> candidate` dependency edge, and `view_candidate_index`
     /// `pending` row without binding a formal-socket Worker principal action
-    /// (plan2:RV-32, plan2:D-107).
-    #[allow(dead_code)]
+    /// (plan2:D-122, plan2:H2-11).
+    #[cfg(test)]
     pub(crate) async fn stage_current_bundle_for_terminal_tx_in_session(
         ctx: &Context,
         session: &mut Session,
@@ -4793,8 +4808,9 @@ impl ReleaseStore {
         ctx.require(&[Role::Worker, Role::Admin])?;
         let principal_mode = match mode {
             StageCurrentMode::Direct => StagePrincipalMode::BindWorkerPrincipal,
-            StageCurrentMode::StepTerminal { .. }
-            | StageCurrentMode::SkipPrincipalForTerminalTx => StagePrincipalMode::SkipForTerminalTx,
+            StageCurrentMode::StepTerminal { .. } => StagePrincipalMode::SkipForTerminalTx,
+            #[cfg(test)]
+            StageCurrentMode::SkipPrincipalForTerminalTx => StagePrincipalMode::SkipForTerminalTx,
         };
         validate_current_stage_request_with_mode(ctx, &request, principal_mode)?;
         if matches!(mode, StageCurrentMode::StepTerminal { .. })
@@ -4855,6 +4871,7 @@ impl ReleaseStore {
                 }
                 verify_step_producing_job_in_session(session, ctx, job_id).await?;
             }
+            #[cfg(test)]
             StageCurrentMode::SkipPrincipalForTerminalTx => {}
         }
         let binding = crate::formal_authority::resolve_current_bundle_in_session(
@@ -4955,6 +4972,7 @@ impl ReleaseStore {
                         )
                         .await?;
                 }
+                #[cfg(test)]
                 StageCurrentMode::SkipPrincipalForTerminalTx => {}
             }
             return Ok(existing);
@@ -5026,6 +5044,7 @@ impl ReleaseStore {
                     .put_edge(ctx, "job", job_id, "artifact", &candidate.id)
                     .await?;
             }
+            #[cfg(test)]
             StageCurrentMode::SkipPrincipalForTerminalTx => {}
         }
         let edit_manifest_digest = evo_storage::projection::candidate_edit_manifest_digest(
