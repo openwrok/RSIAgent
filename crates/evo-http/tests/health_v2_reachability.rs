@@ -644,7 +644,7 @@ async fn v2_health_live_clock_rollover_cached_startup_read_strict_schemas_and_v1
     assert!(v2_val.as_object().unwrap().contains_key("eval_arm_sha256"));
     assert!(v2_val["eval_arm_sha256"].is_null());
     assert!(v2_val.as_object().unwrap().contains_key("memory_banks"));
-    assert!(v2_val["memory_banks"].is_null());
+    assert_eq!(v2_val["memory_banks"], json!([]));
     assert!(
         v2_val
             .as_object()

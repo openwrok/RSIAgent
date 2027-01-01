@@ -631,7 +631,7 @@ pub struct HealthResponseV2 {
     pub self_approval_prevented: bool,
     pub credential_reachability: CredentialReachability,
     pub eval_arm_sha256: Option<String>,
-    pub memory_banks: Option<Vec<Value>>,
+    pub memory_banks: Option<Vec<evo_storage::memory::banks::MemoryBankSummary>>,
     pub delivery_mismatch: Option<Vec<Value>>,
 }
 
@@ -882,6 +882,19 @@ async fn v2_health(
     let (credential_reachability, _item2_ok) = health.evaluate_reachability(&identity_host_classes);
     let self_approval_prevented = state.management.current_approval_presence()
         == evo_engine::host_certification::ApprovalPresence::Enforced;
+    let memory_banks = match caller.role() {
+        AuthRole::Core(Role::Agent | Role::Host) => {
+            let ctx = caller.context()?;
+            Some(
+                state
+                    .service
+                    .store()
+                    .list_memory_banks_readonly(&ctx)
+                    .await?,
+            )
+        }
+        AuthRole::Core(Role::Admin | Role::Evaluator | Role::Worker) | AuthRole::Observer => None,
+    };
     Ok(Json(HealthResponseV2 {
         version: v1.version,
         git_sha: v1.git_sha,
@@ -901,7 +914,7 @@ async fn v2_health(
         self_approval_prevented,
         credential_reachability,
         eval_arm_sha256: None,
-        memory_banks: None,
+        memory_banks,
         delivery_mismatch: None,
     }))
 }

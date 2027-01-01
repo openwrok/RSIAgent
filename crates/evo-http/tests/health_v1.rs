@@ -773,6 +773,10 @@ async fn v2_health_serves_every_field_to_the_four_roles_without_writing() {
         assert_eq!(status, StatusCode::OK);
         let mut expected = v1.as_object().unwrap().clone();
         assert_eq!(expected.len(), 8);
+        let expected_banks = match role {
+            "agent" | "host" => json!([]),
+            _ => Value::Null,
+        };
         for (key, value) in [
             (
                 "caller",
@@ -782,7 +786,7 @@ async fn v2_health_serves_every_field_to_the_four_roles_without_writing() {
             ("self_approval_prevented", json!(false)),
             ("credential_reachability", json!({"status": "unmeasured"})),
             ("eval_arm_sha256", Value::Null),
-            ("memory_banks", Value::Null),
+            ("memory_banks", expected_banks),
             ("delivery_mismatch", Value::Null),
         ] {
             expected.insert(key.to_string(), value);
