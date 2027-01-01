@@ -649,6 +649,7 @@ NOT_PROTECTED_SCHEMAS = (
     "rsia.delivery_surface_selection.v1",
 )
 # These formats are restored with the database and are not compared item-by-item against the trusted store.
+# The instance kind is written once, on the first start, before any backup can exist (plan2:D-36).
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
     "rsia.formal_principal_set_observation.v2",
