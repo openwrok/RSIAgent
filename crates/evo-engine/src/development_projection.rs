@@ -3189,7 +3189,7 @@ mod contract_source_pins {
                 include_str!("../../evo-core/src/evaluation/config_precedence_generator.rs")
                     .as_bytes()
             ),
-            "5944d8243d02061d427169e85bf52a141a9250dbfc73f63e9d1afaabc84ddcb5"
+            "1232bc293b120f2e9746c8a29b4070a213eb4536f9928f7820bfc5c850395bbd"
         );
         assert_eq!(
             oracle_digest(),

@@ -737,6 +737,8 @@ async fn submit_refuses_invalid_payloads_evaluators_selectors_and_actors_with_ze
         json!([{"anchor": "false"}]),
         json!([{"generator": "config_precedence_a4_generator.v1", "cluster_id": "a".repeat(64)}]),
         json!([{"template": "Z", "layer_count": 2, "key_type": "B", "placement": "E", "seed": 0}]),
+        // A layer set outside the current catalog.
+        json!([{"template": "F", "layers": ["local", "defaults"], "key_type": "B", "placement": "E", "seed": 0}]),
         // ReplayTrain partition (F2/I)
         json!([dev_selector("F", 2, "I", "E", 0)]),
         // AcceptanceEpoch partition (F2/N0)

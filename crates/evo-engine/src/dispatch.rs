@@ -6868,6 +6868,8 @@ fn validate_development_control_selectors(
         let layers_num: u64 = match layer_count {
             Layers::L2 => 2,
             Layers::L3 => 3,
+            // Registration takes only the current catalog's two layer sets.
+            Layers::Extended(_) => return Err(invalid_field("task_selectors")),
         };
         let canonical = serde_json::json!({
             "template": template.code(),
