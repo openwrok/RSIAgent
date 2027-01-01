@@ -468,7 +468,17 @@ async fn async_main(command: Command) -> Result<()> {
                     }
                     AuthRegistry::from_plaintext(entries)?
                 };
-                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let admin_digest_only = auth.is_admin_digest_only();
+                let keychain_selfcheck = manage_cli::run_startup_keychain_selfcheck(
+                    &manage_cli::OsKeychainBackend::new_for_startup_selfcheck(),
+                    &namespace,
+                );
+                eprintln!(
+                    "{}",
+                    keychain_selfcheck.to_stderr_json_line(admin_digest_only)
+                );
+                let reachability = evo_http::ReachabilityState::load_from_env(&namespace)
+                    .with_presence_posture(admin_digest_only, keychain_selfcheck.passed);
                 let approval_reachability = reachability.clone();
                 let approval_host_classes = auth.identity_host_classes();
                 // Assemble routed optimization per claimed job from the bound

@@ -36,6 +36,7 @@ const MAX_JSON_DEPTH: usize = 128;
 /// RFC 8785 / ECMAScript safe integer bound (`2^53 - 1`), matching the Hub renderer.
 const MAX_SAFE_JCS_INTEGER: i64 = (1_i64 << 53) - 1;
 const KEYCHAIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const STARTUP_SELFCHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_KEYCHAIN_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[allow(dead_code)]
@@ -58,6 +59,10 @@ const LINUX_KEYCHAIN_ALLOWED_ENV: &[&str] = &[
     "XAUTHORITY",
     "XDG_SESSION_TYPE",
 ];
+
+#[allow(dead_code)]
+const LINUX_NON_INTERACTIVE_ALLOWED_ENV: &[&str] =
+    &["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "HOME"];
 
 #[derive(Debug, Clone)]
 pub(crate) struct ManageArgs {
@@ -171,6 +176,102 @@ pub(crate) fn keychain_entry_name(namespace: &str) -> String {
     format!("rsia-admin:{namespace}")
 }
 
+pub(crate) fn formal_keychain_entry_name(namespace: &str) -> String {
+    format!("rsia-formal:{namespace}")
+}
+
+/// Non-interactive startup OS keychain probe classification carrying zero
+/// secret bytes (plan2:D-49, plan2:MT-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfcheckEntryOutcome {
+    /// Non-interactive read failed specifically because OS user interaction
+    /// or unlock confirmation is required.
+    InteractionRequired,
+    /// Entry was silently readable without user interaction (bytes scrubbed).
+    SilentlyReadable,
+    /// Entry does not exist in the OS credential store (plan2:MT-13).
+    NotFound,
+    /// OS credential backend binary or D-Bus session is unavailable.
+    BackendUnavailable,
+    /// Keychain helper did not return before the non-interactive deadline.
+    TimedOut,
+    /// Helper failed to spawn, crashed, or exited with an unrecognized error.
+    ProbeError,
+}
+
+impl SelfcheckEntryOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InteractionRequired => "interaction_required",
+            Self::SilentlyReadable => "silently_readable",
+            Self::NotFound => "not_found",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::TimedOut => "timed_out",
+            Self::ProbeError => "probe_error",
+        }
+    }
+}
+
+pub(crate) trait NonInteractiveKeychainProbe {
+    fn probe_entry_non_interactive(&self, entry: &str) -> SelfcheckEntryOutcome;
+}
+
+/// Result of `rsia serve` startup non-interactive OS keychain self-test across
+/// `rsia-admin:<namespace>` and `rsia-formal:<namespace>` (plan2:D-49,
+/// plan2:MT-13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartupKeychainSelfcheck {
+    pub namespace: String,
+    pub admin_entry: String,
+    pub admin_outcome: SelfcheckEntryOutcome,
+    pub formal_entry: String,
+    pub formal_outcome: SelfcheckEntryOutcome,
+    pub passed: bool,
+}
+
+impl StartupKeychainSelfcheck {
+    /// Formats a structured single-line JSON startup registration record for
+    /// stderr containing only fixed classification strings and zero secret bytes.
+    pub(crate) fn to_stderr_json_line(&self, admin_digest_only: bool) -> String {
+        serde_json::json!({
+            "event": "startup_keychain_selfcheck",
+            "namespace": self.namespace,
+            "admin_entry": self.admin_entry,
+            "admin_outcome": self.admin_outcome.as_str(),
+            "formal_entry": self.formal_entry,
+            "formal_outcome": self.formal_outcome.as_str(),
+            "startup_selfcheck_passed": self.passed,
+            "admin_digest_only": admin_digest_only,
+            "presence_verified_platforms": evo_http::PRESENCE_VERIFIED_PLATFORMS,
+        })
+        .to_string()
+    }
+}
+
+/// Runs the non-interactive startup self-test for both `rsia-admin:<namespace>`
+/// and `rsia-formal:<namespace>`. Passes if and only if both entries fail
+/// non-interactively with [`SelfcheckEntryOutcome::InteractionRequired`]
+/// (plan2:D-49, plan2:MT-13).
+pub(crate) fn run_startup_keychain_selfcheck<P: NonInteractiveKeychainProbe>(
+    probe: &P,
+    namespace: &str,
+) -> StartupKeychainSelfcheck {
+    let admin_entry = keychain_entry_name(namespace);
+    let formal_entry = formal_keychain_entry_name(namespace);
+    let admin_outcome = probe.probe_entry_non_interactive(&admin_entry);
+    let formal_outcome = probe.probe_entry_non_interactive(&formal_entry);
+    let passed = admin_outcome == SelfcheckEntryOutcome::InteractionRequired
+        && formal_outcome == SelfcheckEntryOutcome::InteractionRequired;
+    StartupKeychainSelfcheck {
+        namespace: namespace.to_owned(),
+        admin_entry,
+        admin_outcome,
+        formal_entry,
+        formal_outcome,
+        passed,
+    }
+}
+
 pub(crate) struct KeychainWithEnvProvider<K, E> {
     pub(crate) keychain: K,
     pub(crate) env: E,
@@ -282,6 +383,14 @@ impl OsKeychainBackend {
         }
     }
 
+    pub(crate) fn new_for_startup_selfcheck() -> Self {
+        Self {
+            macos_program: PathBuf::from(MACOS_SECURITY_BIN),
+            linux_program: PathBuf::from(LINUX_SECRET_TOOL_BIN),
+            timeout: STARTUP_SELFCHECK_TIMEOUT,
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn with_programs(
         macos_program: PathBuf,
@@ -306,6 +415,49 @@ impl OsKeychainBackend {
         let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR");
         let has_bus = has_linux_dbus_session(dbus_addr.as_deref(), xdg_runtime.as_deref());
         read_linux_keychain_entry(&self.linux_program, entry, has_bus, self.timeout, None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn probe_macos_non_interactive_with_process_env(
+        &self,
+        entry: &str,
+    ) -> SelfcheckEntryOutcome {
+        probe_macos_keychain_entry_non_interactive(&self.macos_program, entry, self.timeout, None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn probe_linux_non_interactive_with_process_env(
+        &self,
+        entry: &str,
+    ) -> SelfcheckEntryOutcome {
+        let dbus_addr = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let has_bus = has_linux_dbus_session(dbus_addr.as_deref(), xdg_runtime.as_deref());
+        probe_linux_keychain_entry_non_interactive(
+            &self.linux_program,
+            entry,
+            has_bus,
+            self.timeout,
+            None,
+        )
+    }
+}
+
+impl NonInteractiveKeychainProbe for OsKeychainBackend {
+    fn probe_entry_non_interactive(&self, entry: &str) -> SelfcheckEntryOutcome {
+        #[cfg(target_os = "macos")]
+        {
+            self.probe_macos_non_interactive_with_process_env(entry)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.probe_linux_non_interactive_with_process_env(entry)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = entry;
+            SelfcheckEntryOutcome::BackendUnavailable
+        }
     }
 }
 
@@ -705,6 +857,164 @@ pub(crate) fn classify_linux_secret_tool_search_output(
         return KeychainOutcome::NotFound;
     }
     KeychainOutcome::AccessDenied
+}
+
+#[allow(dead_code)]
+fn classify_macos_selfcheck_output(code: Option<i32>, stderr: &[u8]) -> SelfcheckEntryOutcome {
+    if code == Some(0) {
+        return SelfcheckEntryOutcome::SilentlyReadable;
+    }
+    let err_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    match code {
+        Some(44) => SelfcheckEntryOutcome::NotFound,
+        Some(50) => SelfcheckEntryOutcome::BackendUnavailable,
+        Some(36) | Some(128) | Some(51) => SelfcheckEntryOutcome::InteractionRequired,
+        _ if err_lower.contains("could not be found") => SelfcheckEntryOutcome::NotFound,
+        _ if err_lower.contains("no such keychain") => SelfcheckEntryOutcome::BackendUnavailable,
+        _ if err_lower.contains("interaction is not allowed")
+            || err_lower.contains("user interaction")
+            || err_lower.contains("user canceled")
+            || err_lower.contains("auth failed") =>
+        {
+            SelfcheckEntryOutcome::InteractionRequired
+        }
+        _ => SelfcheckEntryOutcome::ProbeError,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn probe_macos_keychain_entry_non_interactive(
+    program: &Path,
+    entry: &str,
+    timeout: Duration,
+    parent_env: Option<&[(OsString, OsString)]>,
+) -> SelfcheckEntryOutcome {
+    let deadline = Instant::now() + timeout;
+    match run_keychain_command(
+        program,
+        &["find-generic-password", "-s", entry, "-w"],
+        MACOS_KEYCHAIN_ALLOWED_ENV,
+        deadline,
+        parent_env,
+    ) {
+        KeychainCommandResult::Exited {
+            code,
+            mut stdout,
+            mut stderr,
+        } => {
+            // Immediately scrub any bytes returned on stdout or stderr (plan2:D-49).
+            scrub_bytes(&mut stdout);
+            let outcome = classify_macos_selfcheck_output(code, &stderr);
+            scrub_bytes(&mut stderr);
+            outcome
+        }
+        KeychainCommandResult::NotFound => SelfcheckEntryOutcome::BackendUnavailable,
+        KeychainCommandResult::TimedOut => SelfcheckEntryOutcome::TimedOut,
+        KeychainCommandResult::SpawnFailed => SelfcheckEntryOutcome::ProbeError,
+    }
+}
+
+#[allow(dead_code)]
+fn classify_linux_selfcheck_search_output(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> SelfcheckEntryOutcome {
+    if stdout.iter().any(|b| !b.is_ascii_whitespace()) {
+        return SelfcheckEntryOutcome::InteractionRequired;
+    }
+    let err_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if code == Some(0) && err_lower.contains("attribute.") {
+        return SelfcheckEntryOutcome::InteractionRequired;
+    }
+    if is_linux_access_denied_stderr(&err_lower) {
+        return SelfcheckEntryOutcome::InteractionRequired;
+    }
+    if is_linux_backend_unavailable_stderr(&err_lower) {
+        return SelfcheckEntryOutcome::BackendUnavailable;
+    }
+    if matches!(code, Some(0) | Some(1)) && err_lower.trim().is_empty() {
+        return SelfcheckEntryOutcome::NotFound;
+    }
+    SelfcheckEntryOutcome::ProbeError
+}
+
+#[allow(dead_code)]
+pub(crate) fn probe_linux_keychain_entry_non_interactive(
+    program: &Path,
+    entry: &str,
+    has_dbus_session: bool,
+    timeout: Duration,
+    parent_env: Option<&[(OsString, OsString)]>,
+) -> SelfcheckEntryOutcome {
+    if !has_dbus_session {
+        return SelfcheckEntryOutcome::BackendUnavailable;
+    }
+    let deadline = Instant::now() + timeout;
+    match run_keychain_command(
+        program,
+        &["lookup", "service", entry],
+        LINUX_NON_INTERACTIVE_ALLOWED_ENV,
+        deadline,
+        parent_env,
+    ) {
+        KeychainCommandResult::Exited {
+            code,
+            mut stdout,
+            mut stderr,
+        } => {
+            let stdout_empty = stdout.is_empty();
+            // Immediately scrub any secret material before classifying (plan2:D-49).
+            scrub_bytes(&mut stdout);
+            if code == Some(0) {
+                scrub_bytes(&mut stderr);
+                return if stdout_empty {
+                    SelfcheckEntryOutcome::NotFound
+                } else {
+                    SelfcheckEntryOutcome::SilentlyReadable
+                };
+            }
+            let err_lower = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+            scrub_bytes(&mut stderr);
+            if is_linux_access_denied_stderr(&err_lower) {
+                return SelfcheckEntryOutcome::InteractionRequired;
+            }
+            if is_linux_backend_unavailable_stderr(&err_lower) {
+                return SelfcheckEntryOutcome::BackendUnavailable;
+            }
+            if code == Some(1) && stdout_empty && err_lower.trim().is_empty() {
+                return match run_keychain_command(
+                    program,
+                    &["search", "service", entry],
+                    LINUX_NON_INTERACTIVE_ALLOWED_ENV,
+                    deadline,
+                    parent_env,
+                ) {
+                    KeychainCommandResult::Exited {
+                        code: search_code,
+                        stdout: mut search_stdout,
+                        stderr: mut search_stderr,
+                    } => {
+                        let outcome = classify_linux_selfcheck_search_output(
+                            search_code,
+                            &search_stdout,
+                            &search_stderr,
+                        );
+                        scrub_bytes(&mut search_stdout);
+                        scrub_bytes(&mut search_stderr);
+                        outcome
+                    }
+                    KeychainCommandResult::NotFound => SelfcheckEntryOutcome::BackendUnavailable,
+                    KeychainCommandResult::TimedOut => SelfcheckEntryOutcome::TimedOut,
+                    KeychainCommandResult::SpawnFailed => SelfcheckEntryOutcome::ProbeError,
+                };
+            }
+            SelfcheckEntryOutcome::ProbeError
+        }
+        KeychainCommandResult::NotFound => SelfcheckEntryOutcome::BackendUnavailable,
+        KeychainCommandResult::TimedOut => SelfcheckEntryOutcome::TimedOut,
+        KeychainCommandResult::SpawnFailed => SelfcheckEntryOutcome::ProbeError,
+    }
 }
 
 pub(crate) trait CredentialProvider {
