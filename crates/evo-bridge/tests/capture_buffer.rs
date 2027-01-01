@@ -415,6 +415,65 @@ fn g1_redacts_before_truncating_keeps_error_head_tail_and_uses_compiled_rules() 
         "error last line lost: {content}"
     );
     assert!(content.contains("[REDACTED:github_token]"));
+
+    // 3. Item 8 (kills M14): secrets physically straddling the exact truncation
+    //    boundary on BOTH Outcome::Ok and Outcome::Error. If truncation ran
+    //    before redaction, only a short prefix/suffix would survive, failing
+    //    regex length minimums and leaking raw secret bytes.
+    let ok_prefix = "ok-pad-".repeat(6); // 42 bytes
+    let ok_event = BufferEvent {
+        call_id: Some("c-straddle-ok".into()),
+        command: None,
+        content: Some(format!("{ok_prefix}{gh} trailing text after cut")),
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    // Cap at 60 bytes so the 40-byte `ghp_...` token (bytes 42..82) straddles byte 60.
+    let ok_proc = redact_and_truncate_event(&ok_event, None, &rules, 60);
+    let ok_out = ok_proc.content.as_deref().unwrap();
+    assert!(ok_out.len() <= 60, "len={}", ok_out.len());
+    assert!(
+        !ok_out.contains(&gh[..16]),
+        "raw secret prefix leaked across Ok truncation cut: {ok_out}"
+    );
+    assert!(
+        ok_out.contains("[REDACTED:github_"),
+        "expected redaction marker in Ok truncated output: {ok_out}"
+    );
+
+    // Error head+tail truncation: place `gh` straddling the head cut (~byte 60)
+    // and `stripe` straddling the tail cut inside a long multi-line error body.
+    let err_head_prefix = "FIRST_ERR_HEAD:".to_owned() + &"x".repeat(45); // 60 bytes
+    let err_tail_suffix = "y".repeat(40) + ":END";
+    let err_straddle = BufferEvent {
+        call_id: Some("c-straddle-err".into()),
+        command: None,
+        content: Some(format!(
+            "{err_head_prefix}{gh}\n{}\n{stripe}{err_tail_suffix}",
+            "middle-noise-line\n".repeat(30)
+        )),
+        exit_code: Some(1),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Error),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let err_proc = redact_and_truncate_event(&err_straddle, None, &rules, 140);
+    let err_out = err_proc.content.as_deref().unwrap();
+    assert!(err_out.len() <= 140, "len={}", err_out.len());
+    assert!(
+        !err_out.contains(&gh[..12]),
+        "raw github secret prefix leaked across Error head cut: {err_out}"
+    );
+    assert!(
+        !err_out.contains(&stripe[stripe.len() - 12..]),
+        "raw stripe secret suffix leaked across Error tail cut: {err_out}"
+    );
 }
 
 #[test]
