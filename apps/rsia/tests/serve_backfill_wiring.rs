@@ -298,13 +298,12 @@ async fn serve_empty_db_backfills_zero_and_starts_cleanly() {
         .unwrap();
     assert_eq!(finish["status"], "ok");
     assert_eq!(finish["scanned_object_rows"], 0);
-    // Bootstrap writes 2 initial audit rows before startup backfill runs.
+    // Bootstrap writes 2 initial audit rows before startup backfill runs;
+    // delivery-surface sync runs after backfill and adds 2 attested records
+    // (2 objects + 2 audit rows -> 4 audit rows total after startup).
     let audit_rows = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM audit").await;
-    assert_eq!(
-        finish["scanned_audit_rows"].as_u64(),
-        Some(audit_rows[0].parse::<u64>().unwrap())
-    );
     assert_eq!(finish["scanned_audit_rows"], 2);
+    assert_eq!(audit_rows[0].parse::<u64>().unwrap(), 4);
     assert_eq!(finish["candidates_source"], 0);
     assert_eq!(finish["candidates_projected"], 0);
     assert_eq!(finish["reports_source"], 0);
@@ -464,13 +463,21 @@ async fn serve_legacy_db_backfills_prints_all_three_diagnostics_and_is_idempoten
         .unwrap();
     assert_eq!(finish_1["status"], "ok");
     assert_eq!(finish_1["scanned_object_rows"], 7);
-    // 3 seeded audit rows + 2 bootstrap audit rows.
-    let audit_rows_1 = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM audit").await;
-    assert_eq!(
-        finish_1["scanned_audit_rows"].as_u64(),
-        Some(audit_rows_1[0].parse::<u64>().unwrap())
-    );
+    // 3 seeded audit rows + 2 bootstrap audit rows exist before startup backfill;
+    // bootstrap also writes 1 structural host surface object and post-backfill
+    // delivery-surface sync adds 2 attested objects + 2 audit rows (10 objects,
+    // 7 audit rows total after Run 1).
+    let object_rows_1: u64 = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM objects")
+        .await[0]
+        .parse()
+        .unwrap();
+    let audit_rows_1: u64 = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM audit").await
+        [0]
+    .parse()
+    .unwrap();
     assert_eq!(finish_1["scanned_audit_rows"], 5);
+    assert_eq!(object_rows_1, 10);
+    assert_eq!(audit_rows_1, 7);
     assert_eq!(finish_1["candidates_source"], 2);
     assert_eq!(finish_1["candidates_projected"], 2);
     assert_eq!(finish_1["reports_source"], 2);
@@ -532,12 +539,17 @@ async fn serve_legacy_db_backfills_prints_all_three_diagnostics_and_is_idempoten
         .unwrap();
     assert_eq!(finish_2["status"], "ok");
     assert_eq!(finish_2["scanned_object_rows"], 7);
-    let audit_rows_2 = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM audit").await;
-    assert_eq!(
-        finish_2["scanned_audit_rows"].as_u64(),
-        Some(audit_rows_2[0].parse::<u64>().unwrap())
-    );
-    assert_eq!(finish_2["scanned_audit_rows"], 5);
+    let object_rows_2: u64 = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM objects")
+        .await[0]
+        .parse()
+        .unwrap();
+    let audit_rows_2: u64 = query_lines(&db_path, "SELECT CAST(COUNT(*) AS TEXT) FROM audit").await
+        [0]
+    .parse()
+    .unwrap();
+    assert_eq!(finish_2["scanned_audit_rows"].as_u64(), Some(audit_rows_1));
+    assert_eq!(object_rows_2, object_rows_1);
+    assert_eq!(audit_rows_2, audit_rows_1);
     assert_eq!(finish_2["candidates_source"], 2);
     assert_eq!(finish_2["candidates_projected"], 0);
     assert_eq!(finish_2["reports_source"], 2);
