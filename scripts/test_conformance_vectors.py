@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import shlex
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -18,11 +19,24 @@ PACKS = {
 }
 # No interface pack registers these files, so their digests are pinned here.
 MCP_CONFIG = f"{VECTORS}/mcp-config"
+FROZEN_CLAUDE_MCP_CONFIG_FILES = frozenset({
+    "args.json",
+    "claude-code.mcp.json",
+    "claude-code.hooks.json",
+    "claude-code.hooks.read-only.json",
+})
 MCP_CONFIG_SHA256 = {
     "args.json": "796400844a2d4afb2bda460b5d3e33027c777b173242fd3d2e182bd923e526a5",
     "claude-code.mcp.json": "2dcc4f0f943aaacd6a006c11120ef053b8719453f210404a4f6a5b20c37d0a43",
     "claude-code.hooks.json": "68a010889c2e6c9138427c20b0a93855955be803b5bfc3d5418e83c719bec0d1",
     "claude-code.hooks.read-only.json": "3d658878012863136c16ab5f4d1a67aeb88279f3d694160f1490f2dfcb6c4172",
+    "codex.mcp.toml": "acdb35d11b743067c1ba0384059be83714464c6bf79c4dfa18ea09ac2ea3cfa4",
+    "gemini-cli.mcp.json": "40da311aef5d379c36459af75b654e807b49bc500207f6acfe06fb53a4f298fa",
+    "antigravity.mcp.json": "b1d0ea5eff7864004ed33615229664d76ff8db90b8c77e0fba98ffa751720665",
+    "cursor.mcp.json": "55ec0399fb6d97a10cf4b2b33369382ef6131319bc3111c135413036aaf4edd0",
+    "opencode.mcp.json": "8a00393fbf60bcf534f99750921579ec86b9a444628da1e63be5ff26a2bc66df",
+    "opencode.v2.mcp.json": "debe17b7c519b66c184485ec53595235103349bdfac11250910b85b1b6f6b5b5",
+    "pi.mcp.json": "e1bc311f127d0cdbae988e2d0703bb390c6bd91c510589e8740000742981fad7",
 }
 COMPILER_DERIVATION = f"{VECTORS}/compiler-derivation"
 COMPILER_DERIVATION_SHA256 = {
@@ -43,11 +57,26 @@ def _command(values, *words):
     return " ".join(line)
 
 
+def _bridge_args(tool, values):
+    args = ["mcp-bridge", "--tool", tool]
+    for flag in ("endpoint", "token-file"):
+        args += [f"--{flag}", values[flag]]
+    return args
+
+
 def _mcp_fragment(values):
-    args = ["mcp-bridge", "--tool", "claude-code"]
-    for flag, value in values.items():
-        args += [f"--{flag}", value]
-    return {"mcpServers": {"rsiagent": {"command": "rsia", "args": args, "alwaysLoad": True}}}
+    return {"mcpServers": {"rsiagent": {"command": "rsia", "args": _bridge_args("claude-code", values), "alwaysLoad": True}}}
+
+
+def _standard_mcp_fragment(tool, values):
+    return {"mcpServers": {"rsiagent": {"command": "rsia", "args": _bridge_args(tool, values)}}}
+
+
+def _opencode_mcp_fragment(values, generation):
+    entry = {"rsiagent": {"type": "local", "command": ["rsia", *_bridge_args("opencode", values)]}}
+    if generation == "v1":
+        return {"mcp": entry}
+    return {"mcp": {"servers": entry}}
 
 
 def _hooks_fragment(values):
@@ -132,13 +161,43 @@ class McpConfigVectorTests(unittest.TestCase):
         arguments = json.loads(self._bytes("args.json"))
         self.assertEqual(self._bytes("args.json"), _canonical(arguments))
         listed = [vector["file"] for vector in arguments["vectors"]]
-        self.assertEqual(sorted(listed), sorted(set(MCP_CONFIG_SHA256) - {"args.json"}))
+        self.assertEqual(sorted(listed), sorted(FROZEN_CLAUDE_MCP_CONFIG_FILES - {"args.json"}))
         build = {"mcp": _mcp_fragment, "hooks": _hooks_fragment}
         for vector in arguments["vectors"]:
             with self.subTest(name=vector["file"]):
                 self.assertEqual(vector["tool"], "claude-code")
                 values = {flag: arguments["values"][flag] for flag in vector["flags"]}
                 self.assertEqual(self._bytes(vector["file"]), _canonical(build[vector["part"]](values)))
+
+    def test_six_tool_mcp_vectors_match_canonical_json_and_parsed_toml(self):
+        values = json.loads(self._bytes("args.json"))["values"]
+        json_vectors = {
+            "gemini-cli.mcp.json": _standard_mcp_fragment("gemini-cli", values),
+            "antigravity.mcp.json": _standard_mcp_fragment("antigravity", values),
+            "cursor.mcp.json": _standard_mcp_fragment("cursor", values),
+            "pi.mcp.json": _standard_mcp_fragment("pi", values),
+            "opencode.mcp.json": _opencode_mcp_fragment(values, "v1"),
+            "opencode.v2.mcp.json": _opencode_mcp_fragment(values, "v2"),
+        }
+        for fname, expected_doc in json_vectors.items():
+            with self.subTest(name=fname):
+                raw = self._bytes(fname)
+                self.assertEqual(raw, _canonical(expected_doc))
+                self.assertEqual(json.loads(raw.decode("utf-8")), expected_doc)
+
+        codex_raw = self._bytes("codex.mcp.toml").decode("utf-8")
+        parsed_codex = tomllib.loads(codex_raw)
+        self.assertEqual(
+            parsed_codex,
+            {
+                "mcp_servers": {
+                    "rsiagent": {
+                        "command": "rsia",
+                        "args": _bridge_args("codex", values),
+                    }
+                }
+            },
+        )
 
     def test_every_hook_command_splits_back_into_its_arguments(self):
         values = json.loads(self._bytes("args.json"))["values"]
