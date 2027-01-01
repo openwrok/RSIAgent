@@ -960,6 +960,7 @@ pub(crate) fn compiler_dependency_schema(kind: &str, schema: &str) -> bool {
                 | "rsia.trusted_resource_meter.v1"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
+                | "rsia.delivery_surface.v1"
                 | "rsia.run_application.v1"
                 | "rsia.run_application.v2"
                 | "rsia.run_application.v3"
@@ -1051,6 +1052,8 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.release_candidate.v2"
                 | "rsia.host_surface_record.v1"
                 | "rsia.host_surface_record.v2"
+                | "rsia.delivery_surface.v1"
+                | "rsia.delivery_surface_selection.v1"
                 | "rsia.run_application.v1"
                 | "rsia.run_application.v2"
                 | "rsia.run_application.v3"
@@ -1221,6 +1224,12 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
         "rsia.host_surface_record.v2" => {
             let record: crate::release_store::HostSurfaceRecordV2 = decode(body.clone())?;
             crate::release_store::validate_host_record_v2_source(&record)?;
+        }
+        "rsia.delivery_surface.v1" => {
+            crate::delivery_surface::validate_delivery_surface_body(id, body)?;
+        }
+        "rsia.delivery_surface_selection.v1" => {
+            crate::delivery_surface::validate_delivery_surface_selection_body(id, body)?;
         }
         "rsia.run_application.v1" => {
             let _: crate::release_store::RunApplicationSnapshot = decode(body.clone())?;
@@ -1396,6 +1405,8 @@ pub async fn read_typed_closure(
             | "rsia.profile_pointer.v1"
             | "rsia.host_surface_record.v1"
             | "rsia.host_surface_record.v2"
+            | "rsia.delivery_surface.v1"
+            | "rsia.delivery_surface_selection.v1"
             | crate::host_certification::HOST_CERTIFICATION_SCHEMA => Some(Role::Admin),
             FORMAL_SCHEMA | CURRENT_FORMAL_SCHEMA | "rsia.independent_grade_capture.v1" => {
                 Some(Role::Evaluator)
@@ -1421,6 +1432,13 @@ pub async fn read_typed_closure(
                 crate::release_store::validate_host_surface_v2_live_in_session(s, ctx, &id)
             })
             .await?;
+        }
+        if schema == "rsia.delivery_surface.v1"
+            && body.get("namespace").and_then(Value::as_str) != Some(ctx.namespace())
+        {
+            return Err(Error::Conflict(
+                "delivery surface namespace mismatch".into(),
+            ));
         }
         if matches!(
             schema.as_str(),
@@ -3852,13 +3870,13 @@ impl ApproveResponse {
             approval_presence: None,
             canary_presence: None,
             activate_presence: None,
-            delivery_environment_digest: None,
+            delivery_environment_digest: release.delivery_environment_digest,
             lineage_parent,
         }
     }
 
     #[cfg(test)]
-    fn into_release(self) -> crate::release_store::PersistentRelease {
+    pub(crate) fn into_release(self) -> crate::release_store::PersistentRelease {
         crate::release_store::PersistentRelease {
             id: self.id,
             schema_version: self.schema_version,
@@ -3876,6 +3894,7 @@ impl ApproveResponse {
             expected_parent_release_id: self.expected_parent_release_id,
             expected_pointer_epoch: self.expected_pointer_epoch,
             state: self.state,
+            delivery_environment_digest: self.delivery_environment_digest,
         }
     }
 }
@@ -6766,6 +6785,19 @@ impl PrincipalAuthorityService {
         }
         Ok(())
     }
+    fn map_release_transition_outcome(result: Result<Value>) -> OperatorOutcome {
+        match result {
+            Ok(value) => OperatorOutcome::Complete(value),
+            Err(Error::Conflict(ref message))
+                if message == crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE =>
+            {
+                OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+                    FormalRefusalCode::DeliverySurfaceChanged,
+                ))
+            }
+            Err(err) => OperatorOutcome::Error(err),
+        }
+    }
     async fn execute_canary(
         &self,
         store: &Store,
@@ -6778,7 +6810,7 @@ impl PrincipalAuthorityService {
         {
             return refusal;
         }
-        OperatorOutcome::from(
+        Self::map_release_transition_outcome(
             crate::release_store::ReleaseStore::advance_canary(ctx, store, &release_id)
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|_| Error::Internal)),
@@ -6797,7 +6829,7 @@ impl PrincipalAuthorityService {
         {
             return refusal;
         }
-        OperatorOutcome::from(
+        Self::map_release_transition_outcome(
             crate::release_store::ReleaseStore::activate(
                 ctx,
                 store,
@@ -6910,7 +6942,7 @@ impl PrincipalAuthorityService {
                 }
             }
         }
-        OperatorOutcome::from(
+        Self::map_release_transition_outcome(
             crate::release_store::ReleaseStore::rollback(
                 ctx,
                 store,
@@ -21718,6 +21750,145 @@ mod serving_principal_tests {
         let (host, mut set) = paired();
         set.host_registration_id = "formal-host-v3-other".into();
         assert!(set.validate_serving_host(&host).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_socket_authority {
+    use super::*;
+    use crate::executor::ObservedPeerIdentity;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Reusable test authority handle that performs `PrincipalAuthorityService::new`
+    /// (including `current_exe` digest verification) once per host registration
+    /// while still executing every command over a real framed `UnixStream::pair()`
+    /// with fresh data-directory lock and store open/close (plan2:MT-10).
+    pub(crate) struct SocketAuthoritySession {
+        host: LoadedRegisteredFormalHost,
+        principals: RegisteredPrincipalSet,
+        grader: Context,
+        observed: crate::executor::ObservedProcessIdentity,
+    }
+
+    impl SocketAuthoritySession {
+        pub(crate) fn new(
+            host: LoadedRegisteredFormalHost,
+            principals: RegisteredPrincipalSet,
+        ) -> Result<Self> {
+            let service = PrincipalAuthorityService::new(host, principals)?;
+            Ok(Self {
+                host: service.host,
+                principals: service.principals,
+                grader: service.grader,
+                observed: service.observed,
+            })
+        }
+
+        pub(crate) async fn send_wire(
+            &self,
+            database: &std::path::Path,
+            peer: ObservedPeerIdentity,
+            credential: &str,
+            command: FormalOperatorCommand,
+        ) -> (Result<Value>, Option<Value>) {
+            let (data_lock, gate) = match crate::data_directory_lock::mount_gate(database, None)
+                .await
+                .map_err(|e| Error::Conflict(e.to_string()))
+            {
+                Ok(v) => v,
+                Err(err) => return (Err(err), None),
+            };
+            let store = match Store::open(database).await {
+                Ok(store) => store,
+                Err(err) => return (Err(err), None),
+            };
+            let service = PrincipalAuthorityService {
+                host: self.host.clone(),
+                principals: self.principals.clone(),
+                grader: self.grader.clone(),
+                observed: self.observed.clone(),
+            };
+            let owner = OwnedPrincipalAuthority {
+                service,
+                store,
+                _data_lock: data_lock,
+            };
+            if let Err(err) = gate.admit().map_err(|e| Error::Conflict(e.to_string())) {
+                owner.store.close().await;
+                return (Err(err), None);
+            }
+
+            let (mut server, mut client) = match tokio::net::UnixStream::pair() {
+                Ok(pair) => pair,
+                Err(_) => {
+                    owner.store.close().await;
+                    return (Err(Error::Internal), None);
+                }
+            };
+            let request = match serde_json::to_vec(&serde_json::json!({
+                "credential": credential,
+                "command": command,
+            })) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    owner.store.close().await;
+                    return (Err(Error::Internal), None);
+                }
+            };
+
+            let serve_fut = owner.serve_connection_with_peer(&mut server, peer);
+            let client_fut = async {
+                client
+                    .write_u32(u32::try_from(request.len()).unwrap())
+                    .await
+                    .unwrap();
+                client.write_all(&request).await.unwrap();
+                let Ok(size) = client.read_u32().await else {
+                    return None;
+                };
+                let mut resp = vec![0; size as usize];
+                if client.read_exact(&mut resp).await.is_err() {
+                    return None;
+                }
+                serde_json::from_slice::<Value>(&resp).ok()
+            };
+            let (served, wire_resp) = tokio::join!(serve_fut, client_fut);
+            owner.store.close().await;
+            drop(owner);
+            if served.is_ok() {
+                assert_eq!(
+                    wire_resp.as_ref().and_then(|v| v.get("status")),
+                    Some(&serde_json::json!("complete"))
+                );
+            }
+            (served, wire_resp)
+        }
+
+        pub(crate) async fn send(
+            &self,
+            database: &std::path::Path,
+            peer: ObservedPeerIdentity,
+            credential: &str,
+            command: FormalOperatorCommand,
+        ) -> Result<Value> {
+            self.send_wire(database, peer, credential, command).await.0
+        }
+    }
+
+    /// Drives an authenticated [`FormalOperatorCommand`] over a real framed
+    /// Unix socket pair against [`OwnedPrincipalAuthority`] with a test peer
+    /// identity (plan2:MT-10). Compiled only in `#[cfg(test)]`.
+    pub(crate) async fn send_owned_socket_command(
+        database: &std::path::Path,
+        host: LoadedRegisteredFormalHost,
+        principals: RegisteredPrincipalSet,
+        peer: ObservedPeerIdentity,
+        credential: &str,
+        command: FormalOperatorCommand,
+    ) -> Result<Value> {
+        SocketAuthoritySession::new(host, principals)?
+            .send(database, peer, credential, command)
+            .await
     }
 }
 
@@ -55150,6 +55321,7 @@ mod prepare_execution_preflight_tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: crate::release_store::PersistentReleaseState::Approved,
+            delivery_environment_digest: None,
         };
         {
             let serving_ctx =

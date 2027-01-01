@@ -4291,6 +4291,9 @@ async fn cleanup_node_content(
         ("release", "rsia.persistent_release.v1", _)
         | ("pointer", "rsia.profile_pointer.v1", _)
         | ("tombstone", "rsia.revoke_tombstone.v1", _) => true,
+        // Delivery surface records and current-pointer selections record serve
+        // configuration identity, not source-derived content; keep across revocations.
+        ("artifact", "rsia.delivery_surface.v1" | "rsia.delivery_surface_selection.v1", _) => true,
         // Monitoring facts that are scope management, accounting or results: the
         // consolidation scope index, the terminal run record (outcome and the
         // budget call ids it reconciles) and an environment-drift invalidation

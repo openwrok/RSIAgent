@@ -23,6 +23,14 @@ mod manage_cli;
 mod mcp_config_cli;
 
 const GATEWAY_HOST_ACTOR: &str = "reference-host-gateway";
+const DEFAULT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MIN_SHUTDOWN_TIMEOUT_MS: u64 = 100;
+const MAX_SHUTDOWN_TIMEOUT_MS: u64 = 300_000;
+const STORE_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const FORCED_STORE_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const EXIT_CODE_SHUTDOWN_TIMEOUT: i32 = 124;
+const EXIT_CODE_SECOND_SIGINT: i32 = 130;
+const EXIT_CODE_SECOND_SIGTERM: i32 = 143;
 #[derive(Debug, Clone, Copy)]
 enum StructuralProtocol {
     Mcp,
@@ -333,6 +341,7 @@ async fn async_main(command: Command) -> Result<()> {
             evaluator_actor,
             trusted_revocations_db,
         } => {
+            let drain_timeout = shutdown_timeout()?;
             let auth_env = evo_http::ServeAuthEnv::from_process_env();
             let preloaded_auth = if auth_env.uses_phase2_auth() {
                 match evo_http::load_serve_auth_registry(
@@ -373,19 +382,52 @@ async fn async_main(command: Command) -> Result<()> {
             )
             .await?;
             let mounted_store = service.store().clone();
-            let serving: Result<()> = async {
+            let mut signals: Option<ShutdownSignals> = None;
+            let serving: Result<ServeExit> = async {
                 gate.admit()?;
                 // Backfill projection tables before recovering or binding the HTTP port
                 // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
-                let backfill = evo_storage::projection::backfill_projections(service.store())
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                let backfill_started = std::time::Instant::now();
+                eprintln!(r#"{{"event":"projection_backfill_start"}}"#);
+                let backfill =
+                    match evo_storage::projection::backfill_projections(service.store()).await {
+                        Ok(report) => report,
+                        Err(error) => {
+                            let elapsed_ms = u64::try_from(backfill_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX);
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({
+                                    "event": "projection_backfill_finish",
+                                    "status": "error",
+                                    "elapsed_ms": elapsed_ms,
+                                })
+                            );
+                            return Err(anyhow::anyhow!(error.to_string()));
+                        }
+                    };
+                let backfill_elapsed_ms =
+                    u64::try_from(backfill_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 for line in backfill
                     .log_lines()
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?
                 {
                     eprintln!("{line}");
                 }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "projection_backfill_finish",
+                        "status": "ok",
+                        "scanned_object_rows": backfill.scanned_object_rows,
+                        "scanned_audit_rows": backfill.scanned_audit_rows,
+                        "candidates_source": backfill.candidates.source,
+                        "candidates_projected": backfill.candidates.projected,
+                        "reports_source": backfill.reports.source,
+                        "reports_projected": backfill.reports.projected,
+                        "elapsed_ms": backfill_elapsed_ms,
+                    })
+                );
                 // The lock proves the previous process and its executions ended; only
                 // here, before anything dispatches, may its calls be closed as such.
                 // Formal task executions run in the Host process, so those still
@@ -426,6 +468,9 @@ async fn async_main(command: Command) -> Result<()> {
                     }
                     AuthRegistry::from_plaintext(entries)?
                 };
+                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let approval_reachability = reachability.clone();
+                let approval_host_classes = auth.identity_host_classes();
                 // Assemble routed optimization per claimed job from the bound
                 // routing policy, control record, and built-in serve actors
                 // (plan2:D-97, plan2:H2-09). Without a binding or matching
@@ -435,28 +480,15 @@ async fn async_main(command: Command) -> Result<()> {
                         service.store().clone(),
                         auth.management_contexts()?,
                         false,
-                    )?;
-                management.recover_pending().await?;
-                // Settled model calls whose execution close a crash lost and that carry
-                // their persisted response; those without one were closed above, through
-                // the lock's evidence, so none is left open here.
-                let budget = service
-                    .store()
-                    .recover_settled_open_executions(
-                        &Context::new(&namespace, "service-admin", Role::Admin)?,
-                        evo_core::now()?,
-                    )
-                    .await?;
-                eprintln!(
-                    "rsia startup budget recovery: closed={} open_without_artifact={}",
-                    budget.closed.len(),
-                    budget.open_without_artifact.len()
-                );
+                    )?
+                    .with_approval_presence_provider(move || {
+                        approval_reachability.evaluate_approval_presence(&approval_host_classes)
+                    });
                 if !auth.is_configured() {
                     eprintln!("authentication is not configured; sensitive routes will return 503");
                 }
+                let admin = Context::new(&namespace, "service-admin", Role::Admin)?;
                 let prepare_configs = if auth.is_multi_identity() {
-                    let admin = Context::new(&namespace, "service-admin", Role::Admin)?;
                     register_structural_gateway_surface(
                         &admin,
                         service.store(),
@@ -476,38 +508,85 @@ async fn async_main(command: Command) -> Result<()> {
                 } else {
                     None
                 };
-                let listener = tokio::net::TcpListener::bind(bind)
-                    .await
-                    .with_context(|| format!("failed to bind {bind}"))?;
-                eprintln!("rsia http listening on {}", listener.local_addr()?);
-                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
-                let approval_reachability = reachability.clone();
-                let approval_host_classes = auth.identity_host_classes();
-                let management = management.with_approval_presence_provider(move || {
-                    approval_reachability.evaluate_approval_presence(&approval_host_classes)
-                });
-                let health = evo_http::HealthControl::with_reachability(reachability);
-                axum::serve(
-                    listener,
-                    evo_http::router_with_health_and_prepare_configs(
-                        HttpState {
-                            service,
-                            prepare_config,
-                            auth,
-                            management,
-                        },
-                        health.clone(),
-                        prepare_configs,
+                let delivery_configs: Vec<CompleteHostPrepareConfig> = match &prepare_configs {
+                    Some(table) => table.entries_snapshot().into_values().collect(),
+                    None => vec![prepare_config.clone()],
+                };
+                let delivery_sync =
+                    evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+                        &admin,
+                        service.store(),
+                        &delivery_configs,
                     )
-                    .into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(shutdown_signal(health))
+                    .await?;
+                management.set_live_delivery_digests(delivery_sync.current_digests.clone());
+                let delivery_mismatches =
+                    evo_engine::delivery_surface::compute_delivery_mismatches(
+                        &admin,
+                        service.store(),
+                        &delivery_sync.current_digests,
+                    )
+                    .await?;
+                let health = evo_http::HealthControl::with_reachability_and_delivery_mismatches(
+                    reachability,
+                    delivery_mismatches,
+                );
+                let recovery_management = management.clone();
+                let recovery_store = service.store().clone();
+                // Wire router hooks (including post-commit host_surface.register
+                // refresh) before recovering pending workers so no recovered job
+                // can observe uninitialized digests or callbacks (plan2:MT-10).
+                let router = evo_http::router_with_health_and_prepare_configs(
+                    HttpState {
+                        service,
+                        prepare_config,
+                        auth,
+                        management,
+                    },
+                    health.clone(),
+                    prepare_configs,
+                );
+                recovery_management.recover_pending().await?;
+                // Settled model calls whose execution close a crash lost and that carry
+                // their persisted response; those without one were closed above, through
+                // the lock's evidence, so none is left open here.
+                let budget = recovery_store
+                    .recover_settled_open_executions(&admin, evo_core::now()?)
+                    .await?;
+                eprintln!(
+                    "rsia startup budget recovery: closed={} open_without_artifact={}",
+                    budget.closed.len(),
+                    budget.open_without_artifact.len()
+                );
+                let (registered_signals, listener) = register_signals_then_bind(|| async {
+                    tokio::net::TcpListener::bind(bind)
+                        .await
+                        .with_context(|| format!("failed to bind {bind}"))
+                })
                 .await?;
-                Ok(())
+                let signals_ref = signals.insert(registered_signals);
+                eprintln!("rsia http listening on {}", listener.local_addr()?);
+                serve_with_graceful_shutdown(listener, router, health, signals_ref, drain_timeout)
+                    .await
             }
             .await;
-            mounted_store.close().await;
-            serving?;
+            let exit_code = finalize_serve_shutdown(
+                serving,
+                mounted_store.close(),
+                async {
+                    match signals.as_mut() {
+                        Some(sigs) => sigs.recv().await,
+                        None => std::future::pending().await,
+                    }
+                },
+                STORE_CLOSE_TIMEOUT,
+                FORCED_STORE_CLOSE_TIMEOUT,
+            )
+            .await?;
+            if let Some(code) = exit_code {
+                drop(_data_lock);
+                std::process::exit(code);
+            }
         }
         Command::Mcp {
             data,
@@ -790,27 +869,273 @@ async fn upgrade_snapshot(
     }
 }
 
-async fn shutdown_signal(health: evo_http::HealthControl) {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+fn shutdown_timeout() -> Result<std::time::Duration> {
+    let raw = match std::env::var("RSIA_SHUTDOWN_TIMEOUT_MS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("invalid RSIA_SHUTDOWN_TIMEOUT_MS: not valid UTF-8")
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+    parse_shutdown_timeout_ms(raw.as_deref())
+}
+
+fn parse_shutdown_timeout_ms(raw: Option<&str>) -> Result<std::time::Duration> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SHUTDOWN_TIMEOUT);
+    };
+    let ms: u64 = raw.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid RSIA_SHUTDOWN_TIMEOUT_MS: expected integer in {MIN_SHUTDOWN_TIMEOUT_MS}..={MAX_SHUTDOWN_TIMEOUT_MS}"
+        )
+    })?;
+    if !(MIN_SHUTDOWN_TIMEOUT_MS..=MAX_SHUTDOWN_TIMEOUT_MS).contains(&ms) {
+        bail!(
+            "invalid RSIA_SHUTDOWN_TIMEOUT_MS: expected integer in {MIN_SHUTDOWN_TIMEOUT_MS}..={MAX_SHUTDOWN_TIMEOUT_MS}"
+        );
     }
+    Ok(std::time::Duration::from_millis(ms))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownTrigger {
+    Interrupt,
+    Terminate,
+}
+
+impl ShutdownTrigger {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Interrupt => "SIGINT",
+            Self::Terminate => "SIGTERM",
+        }
+    }
+
+    fn force_exit_code(self) -> i32 {
+        match self {
+            Self::Interrupt => EXIT_CODE_SECOND_SIGINT,
+            Self::Terminate => EXIT_CODE_SECOND_SIGTERM,
+        }
+    }
+}
+
+struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn register() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                interrupt:
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                        .context("failed to install SIGINT handler")?,
+                terminate:
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .context("failed to install SIGTERM handler")?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn recv(&mut self) -> ShutdownTrigger {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => ShutdownTrigger::Interrupt,
+                _ = self.terminate.recv() => ShutdownTrigger::Terminate,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            ShutdownTrigger::Interrupt
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServeExit {
+    NaturalEnd,
+    DrainedAfterSignal,
+    DrainTimedOut,
+    SecondSignal(i32),
+}
+
+async fn register_signals_then_bind<B, Fut>(
+    bind_fn: B,
+) -> Result<(ShutdownSignals, tokio::net::TcpListener)>
+where
+    B: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<tokio::net::TcpListener>>,
+{
+    let signals = ShutdownSignals::register()?;
+    eprintln!("rsia shutdown signals registered");
+    let listener = bind_fn().await?;
+    Ok((signals, listener))
+}
+
+async fn close_store_bounded<C, S>(
+    close_fut: C,
+    recv_second_signal: S,
+    close_timeout: std::time::Duration,
+) -> Option<i32>
+where
+    C: std::future::Future<Output = ()>,
+    S: std::future::Future<Output = ShutdownTrigger>,
+{
+    let deadline = tokio::time::sleep(close_timeout);
+    tokio::pin!(close_fut);
+    tokio::pin!(recv_second_signal);
+    tokio::pin!(deadline);
+    tokio::select! {
+        biased;
+        () = &mut close_fut => None,
+        second = &mut recv_second_signal => {
+            let code = second.force_exit_code();
+            eprintln!(
+                "rsia http received second shutdown signal ({}) during store close; forcing immediate exit (code {code})",
+                second.label()
+            );
+            Some(code)
+        }
+        () = &mut deadline => {
+            eprintln!(
+                "rsia http store close timed out after {}ms; forcing exit (code {EXIT_CODE_SHUTDOWN_TIMEOUT})",
+                close_timeout.as_millis()
+            );
+            Some(EXIT_CODE_SHUTDOWN_TIMEOUT)
+        }
+    }
+}
+
+async fn finalize_serve_shutdown<C, S>(
+    serving: Result<ServeExit>,
+    close_store: C,
+    recv_second_signal: S,
+    close_timeout: std::time::Duration,
+    forced_close_timeout: std::time::Duration,
+) -> Result<Option<i32>>
+where
+    C: std::future::Future<Output = ()>,
+    S: std::future::Future<Output = ShutdownTrigger>,
+{
+    match serving {
+        Ok(ServeExit::NaturalEnd) => {
+            if tokio::time::timeout(close_timeout, close_store)
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "rsia http store close timed out after {}ms; forcing exit (code {EXIT_CODE_SHUTDOWN_TIMEOUT})",
+                    close_timeout.as_millis()
+                );
+                return Ok(Some(EXIT_CODE_SHUTDOWN_TIMEOUT));
+            }
+            Ok(None)
+        }
+        Ok(ServeExit::DrainedAfterSignal) => {
+            Ok(close_store_bounded(close_store, recv_second_signal, close_timeout).await)
+        }
+        Ok(ServeExit::DrainTimedOut) => {
+            let code = close_store_bounded(close_store, recv_second_signal, forced_close_timeout)
+                .await
+                .unwrap_or(EXIT_CODE_SHUTDOWN_TIMEOUT);
+            Ok(Some(code))
+        }
+        Ok(ServeExit::SecondSignal(code)) => {
+            if tokio::time::timeout(forced_close_timeout, close_store)
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "rsia http forced shutdown: store close timed out after {}ms; WAL checkpoint may be incomplete",
+                    forced_close_timeout.as_millis()
+                );
+            }
+            Ok(Some(code))
+        }
+        Err(error) => {
+            let _ = tokio::time::timeout(close_timeout, close_store).await;
+            Err(error)
+        }
+    }
+}
+
+/// Maintenance-window bounded graceful shutdown (`plan2:RV-39`, `plan2:A0A-08`):
+/// - 1st signal: `/healthz` flips to 503 `shutting_down`, listener stops accepting
+///   new connections, in-flight requests drain up to `timeout` (default 30s).
+/// - Clean drain within `timeout`: returns `Ok(ServeExit::DrainedAfterSignal)` (caller
+///   closes the store with a 5s bound while still honoring a 2nd signal, exiting 0 on
+///   clean close).
+/// - Timeout elapsed: returns `Ok(ServeExit::DrainTimedOut)` (code 124).
+/// - 2nd signal during drain: returns `Ok(ServeExit::SecondSignal(130 | 143))`.
+async fn serve_with_graceful_shutdown(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    health: evo_http::HealthControl,
+    signals: &mut ShutdownSignals,
+    timeout: std::time::Duration,
+) -> Result<ServeExit> {
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = graceful_rx.await;
+        }),
+    );
+    tokio::pin!(server);
+
+    let first_signal = tokio::select! {
+        result = &mut server => {
+            result?;
+            return Ok(ServeExit::NaturalEnd);
+        }
+        signal = signals.recv() => signal,
+    };
+
     health.start_shutdown();
+    eprintln!(
+        "rsia http shutdown requested ({}); draining in-flight requests for up to {}ms",
+        first_signal.label(),
+        timeout.as_millis()
+    );
+    let _ = graceful_tx.send(());
+
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    tokio::select! {
+        biased;
+        result = &mut server => {
+            result?;
+            Ok(ServeExit::DrainedAfterSignal)
+        }
+        second = signals.recv() => {
+            let code = second.force_exit_code();
+            eprintln!(
+                "rsia http received second shutdown signal ({}); forcing immediate exit (code {code})",
+                second.label()
+            );
+            Ok(ServeExit::SecondSignal(code))
+        }
+        _ = &mut deadline => {
+            eprintln!(
+                "rsia http shutdown timed out after {}ms; forcing exit (code {EXIT_CODE_SHUTDOWN_TIMEOUT})",
+                timeout.as_millis()
+            );
+            Ok(ServeExit::DrainTimedOut)
+        }
+    }
 }
 
 /// E16.5 startup recovery gate, then the data-directory lock.
@@ -1313,6 +1638,174 @@ mod tests {
         assert!(!restored.join(DATA_LOCK_FILE).exists());
         assert!(!restored.join(RESTORE_ADMISSION_FILE).exists());
     }
+
+    #[tokio::test]
+    async fn store_close_after_drain_times_out_to_124_when_pool_connection_held() {
+        assert_eq!(STORE_CLOSE_TIMEOUT, std::time::Duration::from_secs(5));
+        let scratch = Scratch::new("store-close-timeout");
+        let data = scratch.0.join("rsia.sqlite3");
+        let store = Store::open(&data).await.unwrap();
+        // Hold the sole SQLite pool connection so `store.close()` genuinely blocks.
+        let held = store.session().await.unwrap();
+
+        let started = std::time::Instant::now();
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            finalize_serve_shutdown(
+                Ok(ServeExit::DrainedAfterSignal),
+                store.close(),
+                std::future::pending(),
+                std::time::Duration::from_millis(120),
+                FORCED_STORE_CLOSE_TIMEOUT,
+            ),
+        )
+        .await
+        .expect("bounded store close must not hang past timeout")
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            code,
+            Some(EXIT_CODE_SHUTDOWN_TIMEOUT),
+            "stalled store close after drain must time out with exit code 124"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(90)
+                && elapsed < std::time::Duration::from_secs(2),
+            "unexpected store close timeout duration: {elapsed:?}"
+        );
+
+        drop(held);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn store_close_after_drain_honors_second_signal_immediately() {
+        for (trigger, expected_code) in [
+            (ShutdownTrigger::Terminate, EXIT_CODE_SECOND_SIGTERM),
+            (ShutdownTrigger::Interrupt, EXIT_CODE_SECOND_SIGINT),
+        ] {
+            let scratch = Scratch::new(&format!("store-close-sig-{}", trigger.label()));
+            let data = scratch.0.join("rsia.sqlite3");
+            let store = Store::open(&data).await.unwrap();
+            let held = store.session().await.unwrap();
+
+            let (tx, rx) = tokio::sync::oneshot::channel::<ShutdownTrigger>();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                let _ = tx.send(trigger);
+            });
+
+            let started = std::time::Instant::now();
+            let code = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                finalize_serve_shutdown(
+                    Ok(ServeExit::DrainedAfterSignal),
+                    store.close(),
+                    async move { rx.await.expect("second signal sent") },
+                    STORE_CLOSE_TIMEOUT,
+                    FORCED_STORE_CLOSE_TIMEOUT,
+                ),
+            )
+            .await
+            .expect("second signal during store close must not hang")
+            .unwrap();
+            let elapsed = started.elapsed();
+
+            assert_eq!(
+                code,
+                Some(expected_code),
+                "second {} during store close must exit immediately with {}",
+                trigger.label(),
+                expected_code
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(1),
+                "second {} during store close was delayed ({elapsed:?})",
+                trigger.label()
+            );
+
+            drop(held);
+            store.close().await;
+        }
+
+        // Fast unblocked close after normal drain returns None (clean exit 0).
+        let scratch = Scratch::new("store-close-fast");
+        let data = scratch.0.join("rsia.sqlite3");
+        let store = Store::open(&data).await.unwrap();
+        let code = finalize_serve_shutdown(
+            Ok(ServeExit::DrainedAfterSignal),
+            store.close(),
+            std::future::pending(),
+            STORE_CLOSE_TIMEOUT,
+            FORCED_STORE_CLOSE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_delivered_during_bind_is_captured_because_signals_register_before_bind() {
+        const CHILD_ENV: &str = "RSIA_TEST_SIGNAL_DURING_BIND_CHILD";
+        if std::env::var(CHILD_ENV).as_deref() == Ok("1") {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (mut signals, listener) = register_signals_then_bind(|| async {
+                    let status = std::process::Command::new("kill")
+                        .args(["-TERM", &std::process::id().to_string()])
+                        .status()
+                        .expect("send SIGTERM to self during bind");
+                    assert!(status.success(), "kill -TERM self failed");
+                    // Yield briefly so the kernel delivers SIGTERM before bind returns.
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(anyhow::Error::from)
+                })
+                .await
+                .expect("register_signals_then_bind");
+
+                let health = evo_http::HealthControl::new();
+                let outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    serve_with_graceful_shutdown(
+                        listener,
+                        axum::Router::new(),
+                        health,
+                        &mut signals,
+                        std::time::Duration::from_secs(2),
+                    ),
+                )
+                .await
+                .expect("SIGTERM delivered during bind must trigger graceful shutdown immediately")
+                .expect("graceful shutdown result");
+                assert_eq!(outcome, ServeExit::DrainedAfterSignal);
+            });
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::signal_delivered_during_bind_is_captured_because_signals_register_before_bind",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn isolated child test process");
+        assert!(
+            output.status.success(),
+            "SIGTERM during bind killed child instead of being captured by pre-registered handler: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1518,6 +2011,28 @@ mod ag168_complete_binding_tests {
             Err(evo_core::Error::Conflict("mcp source broken".into()))
         });
         assert!(err_mcp.is_err(), "MCP tool source failure must refuse");
+    }
+
+    #[test]
+    fn default_shutdown_timeout_is_30_seconds_and_bounds_are_enforced() {
+        assert_eq!(
+            parse_shutdown_timeout_ms(None).unwrap(),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_shutdown_timeout_ms(Some("100")).unwrap(),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            parse_shutdown_timeout_ms(Some("300000")).unwrap(),
+            std::time::Duration::from_secs(300)
+        );
+        for bad in ["", "0", "99", "300001", "-1", "abc"] {
+            assert!(
+                parse_shutdown_timeout_ms(Some(bad)).is_err(),
+                "expected invalid timeout {bad:?} to fail"
+            );
+        }
     }
 
     #[tokio::test]
