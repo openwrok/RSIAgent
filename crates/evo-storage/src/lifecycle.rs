@@ -19,6 +19,12 @@ use tokio::sync::OwnedRwLockWriteGuard;
 pub const REVOKE_TOMBSTONE_SCHEMA: &str = "rsia.revoke_tombstone.v1";
 pub const MAX_CLEANUP_EDGE_PAGE: usize = 1_000;
 pub const BACKUP_SCHEMA: &str = "rsia.backup.v2";
+/// Monotonic cleanup rules version recorded in `cleanup_rules_applied` events
+/// at the start of every full cleanup sweep (plan2:D-124, plan2:AM-58, plan2:LC-07).
+/// Initial Phase-2 build is 1; jobs without a `cleanup_rules_applied` event
+/// (Phase-1 jobs) have version 0. Increment by 1 whenever cleanup expands to
+/// clear an additional content class.
+pub const CLEANUP_RULES_VERSION: u64 = 1;
 
 /// A single validated component beneath this Store's fixed backup root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -798,6 +804,35 @@ impl CleanupState {
             _ => Err(Error::Internal),
         }
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenedCleanupJob {
+    pub namespace: String,
+    pub job_id: String,
+    pub source_kind: String,
+    pub source_id: String,
+    pub from_version: u64,
+    pub to_version: u64,
+    pub previous_state: CleanupState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupReopenReport {
+    pub current_rules_version: u64,
+    pub jobs_scanned: u64,
+    pub reopened: Vec<ReopenedCleanupJob>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1147,6 +1182,16 @@ impl LifecycleStore {
             json!({"watermark_seq":watermark_seq,"watermark_digest":watermark_digest}),
         )
         .await?;
+        insert_cleanup_event(
+            &mut session.tx,
+            ctx.namespace(),
+            &job_id,
+            Some(&source),
+            "cleanup_rules_applied",
+            now,
+            json!({"rules_version": CLEANUP_RULES_VERSION}),
+        )
+        .await?;
         load_status(&mut session.tx, ctx.namespace(), &job_id)
             .await?
             .ok_or(Error::Internal)
@@ -1319,6 +1364,192 @@ impl LifecycleStore {
         tx.commit().await.map_err(internal)?;
         Ok(status)
     }
+
+    /// Startup scan before binding the serving port: reopens every cleanup job
+    /// across all namespaces whose latest `cleanup_rules_applied` event version
+    /// is below [`CLEANUP_RULES_VERSION`], resetting it to `pending` with
+    /// `processed_nodes = 0`, `last_error = NULL`, and every frontier row
+    /// unexpanded with cleared cursors (plan2:D-124, plan2:LC-07).
+    ///
+    /// Performs zero writes when all existing jobs are already at or above the
+    /// current rules version. Never writes audit rows, never modifies tombstones,
+    /// watermarks, objects, or protected control-plane facts, and never
+    /// auto-resumes cleanup steps.
+    pub async fn reopen_outdated_cleanup_jobs(
+        store: &Store,
+        now: i64,
+    ) -> Result<CleanupReopenReport> {
+        Self::reopen_outdated_cleanup_jobs_to_version(store, CLEANUP_RULES_VERSION, now).await
+    }
+
+    /// Version-parameterized companion to [`Self::reopen_outdated_cleanup_jobs`]
+    /// for deterministic multi-version upgrade verification.
+    pub async fn reopen_outdated_cleanup_jobs_to_version(
+        store: &Store,
+        target_version: u64,
+        now: i64,
+    ) -> Result<CleanupReopenReport> {
+        valid_time(now)?;
+        if target_version == 0 {
+            return Err(Error::Invalid("cleanup rules version must be >= 1".into()));
+        }
+        // Read-only pre-check: guarantee zero SQLite writes when nothing is outdated.
+        let mut read_conn = store.pool.acquire().await.map_err(internal)?;
+        let (jobs_scanned, outdated) =
+            find_outdated_cleanup_jobs(&mut read_conn, target_version).await?;
+        drop(read_conn);
+        if outdated.is_empty() {
+            return Ok(CleanupReopenReport {
+                current_rules_version: target_version,
+                jobs_scanned,
+                reopened: Vec::new(),
+            });
+        }
+
+        let mut tx = store
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(internal)?;
+        let (jobs_scanned, outdated) = find_outdated_cleanup_jobs(&mut tx, target_version).await?;
+        let mut reopened = Vec::with_capacity(outdated.len());
+        for job in outdated {
+            sqlx::query(
+                "UPDATE revoke_cleanup_jobs
+                 SET state='pending', processed_nodes=0, last_error=NULL, updated_at=?
+                 WHERE namespace=? AND job_id=?",
+            )
+            .bind(now)
+            .bind(&job.namespace)
+            .bind(&job.job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+            sqlx::query(
+                "UPDATE revoke_cleanup_frontier
+                 SET expanded=0, cursor_src_kind=NULL, cursor_src_id=NULL
+                 WHERE namespace=? AND job_id=?",
+            )
+            .bind(&job.namespace)
+            .bind(&job.job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+            insert_cleanup_event(
+                &mut tx,
+                &job.namespace,
+                &job.job_id,
+                Some(&job.source),
+                "cleanup_resweep_reopened",
+                now,
+                json!({
+                    "from_version": job.from_version,
+                    "to_version": target_version,
+                    "previous_state": job.previous_state.as_str(),
+                }),
+            )
+            .await?;
+            insert_cleanup_event(
+                &mut tx,
+                &job.namespace,
+                &job.job_id,
+                Some(&job.source),
+                "cleanup_rules_applied",
+                now,
+                json!({"rules_version": target_version}),
+            )
+            .await?;
+            reopened.push(ReopenedCleanupJob {
+                namespace: job.namespace,
+                job_id: job.job_id,
+                source_kind: job.source.kind,
+                source_id: job.source.id,
+                from_version: job.from_version,
+                to_version: target_version,
+                previous_state: job.previous_state,
+            });
+        }
+        tx.commit().await.map_err(internal)?;
+        Ok(CleanupReopenReport {
+            current_rules_version: target_version,
+            jobs_scanned,
+            reopened,
+        })
+    }
+}
+
+struct OutdatedCleanupJob {
+    namespace: String,
+    job_id: String,
+    source: TypedObjectRef,
+    previous_state: CleanupState,
+    from_version: u64,
+}
+
+fn parse_cleanup_rules_applied_version(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw else {
+        return 0;
+    };
+    let Ok(value) = parse_strict_json(raw) else {
+        return 0;
+    };
+    let Some(obj) = value.as_object() else {
+        return 0;
+    };
+    if obj.len() != 1 {
+        return 0;
+    }
+    obj.get("rules_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+async fn find_outdated_cleanup_jobs(
+    conn: &mut sqlx::SqliteConnection,
+    target_version: u64,
+) -> Result<(u64, Vec<OutdatedCleanupJob>)> {
+    let rows = sqlx::query(
+        "SELECT namespace, job_id, source_kind, source_id, state
+         FROM revoke_cleanup_jobs
+         ORDER BY namespace, job_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(internal)?;
+    let scanned = u64::try_from(rows.len()).map_err(|_| Error::Internal)?;
+    let mut outdated = Vec::new();
+    for row in rows {
+        let namespace: String = row.try_get("namespace").map_err(internal)?;
+        let job_id: String = row.try_get("job_id").map_err(internal)?;
+        let source_kind: String = row.try_get("source_kind").map_err(internal)?;
+        let source_id: String = row.try_get("source_id").map_err(internal)?;
+        let state_raw: String = row.try_get("state").map_err(internal)?;
+        let previous_state = CleanupState::parse(&state_raw)?;
+        let latest_details: Option<String> = sqlx::query_scalar(
+            "SELECT details FROM revoke_cleanup_events
+             WHERE namespace=? AND job_id=? AND event_kind='cleanup_rules_applied'
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&namespace)
+        .bind(&job_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(internal)?;
+        let from_version = parse_cleanup_rules_applied_version(latest_details.as_deref());
+        if from_version < target_version {
+            outdated.push(OutdatedCleanupJob {
+                namespace,
+                job_id,
+                source: TypedObjectRef {
+                    kind: source_kind,
+                    id: source_id,
+                },
+                previous_state,
+                from_version,
+            });
+        }
+    }
+    Ok((scanned, outdated))
 }
 
 /// An explicit Admin retry is a new verification round over the same frontier.
@@ -1340,6 +1571,16 @@ async fn prepare_failed_cleanup_retry(
         now,
         json!({"previous_processed_nodes":status.processed_nodes,
             "previous_pending_nodes":status.pending_nodes,"previous_last_error":status.last_error}),
+    )
+    .await?;
+    insert_cleanup_event(
+        tx,
+        ctx.namespace(),
+        &status.job_id,
+        Some(&status.source),
+        "cleanup_rules_applied",
+        now,
+        json!({"rules_version": CLEANUP_RULES_VERSION}),
     )
     .await?;
     sqlx::query(
@@ -4390,21 +4631,45 @@ async fn cleanup_node_content(
     };
     let redact = match schema {
         "rsia.redacted.v1" => {
-            // A candidate cleared by an earlier build can still have its bundle.
-            if matches!(
-                value["original_schema"].as_str(),
-                Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
-            ) {
-                crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id)
+            // A candidate cleared by an earlier build can still have its bundle
+            // (plan2:AM-58, plan2:D-124). Unrecognized candidate schema versions
+            // fail closed instead of silently reporting complete.
+            match value["original_schema"].as_str() {
+                Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2") => {
+                    crate::projection::mark_candidate_projection_revoked(
+                        tx,
+                        ctx.namespace(),
+                        &node.id,
+                    )
                     .await?;
-                let digest = value["metadata"]["bundle_digest"].as_str();
-                Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
-            } else if value["original_schema"].as_str() == Some("rsia.typed_artifact_envelope.v1")
-                && value["metadata"]["record_kind"].as_str() == Some("formal_evaluation_v2")
-                && let Some(report_id) = value["metadata"]["report_id"].as_str()
-            {
-                crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), report_id)
-                    .await?;
+                    let digest = value["metadata"]["bundle_digest"].as_str();
+                    Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+                }
+                Some(other) if other.starts_with("rsia.release_candidate.") => {
+                    return mark_unknown_scope(
+                        tx,
+                        ctx,
+                        job_id,
+                        node,
+                        &format!("blocked_unknown_scope:redacted_candidate_schema:{other}"),
+                        now,
+                    )
+                    .await;
+                }
+                Some("rsia.typed_artifact_envelope.v1")
+                    if value["metadata"]["record_kind"].as_str()
+                        == Some("formal_evaluation_v2") =>
+                {
+                    if let Some(report_id) = value["metadata"]["report_id"].as_str() {
+                        crate::projection::mark_report_projection_revoked(
+                            tx,
+                            ctx.namespace(),
+                            report_id,
+                        )
+                        .await?;
+                    }
+                }
+                _ => {}
             }
             return Ok(());
         }
