@@ -21510,25 +21510,106 @@ struct OwnedPrincipalAuthority {
     store: Store,
     _data_lock: crate::data_directory_lock::DataDirectoryLock,
 }
+fn serving_socket_ancestor_permitted(owner: u32, mode: u32, serving_uid: u32) -> bool {
+    (owner == 0 || owner == serving_uid)
+        && (mode & 0o022 == 0 || (owner == 0 && mode & 0o1000 != 0))
+}
+
+fn validate_serving_socket_ancestors(abs_parent: &std::path::Path, serving_uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    if !abs_parent.is_absolute()
+        || abs_parent
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(Error::Forbidden);
+    }
+    let components: Vec<Component<'_>> = abs_parent
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    if components.len() < 2 {
+        return Err(Error::Forbidden);
+    }
+    // Walk every lexical prefix strictly above abs_parent up to '/'.
+    for len in 1..components.len() {
+        let prefix: std::path::PathBuf = components[..len].iter().collect();
+        let anc_meta = std::fs::symlink_metadata(&prefix).map_err(|_| Error::Forbidden)?;
+        if anc_meta.file_type().is_symlink() {
+            // Only root-owned OS directory symlinks (e.g., /var -> private/var or /var/run -> /run)
+            // are allowed; every non-root symlink along the path is refused.
+            if anc_meta.uid() != 0 {
+                return Err(Error::Forbidden);
+            }
+            let target_meta = std::fs::metadata(&prefix).map_err(|_| Error::Forbidden)?;
+            if !target_meta.is_dir()
+                || !serving_socket_ancestor_permitted(
+                    target_meta.uid(),
+                    target_meta.mode(),
+                    serving_uid,
+                )
+            {
+                return Err(Error::Forbidden);
+            }
+        } else if !anc_meta.is_dir()
+            || !serving_socket_ancestor_permitted(anc_meta.uid(), anc_meta.mode(), serving_uid)
+        {
+            return Err(Error::Forbidden);
+        }
+    }
+    // Canonicalize once and verify the real parent and every real ancestor up to '/'.
+    let real_parent = std::fs::canonicalize(abs_parent).map_err(|_| Error::Forbidden)?;
+    let real_parent_meta = std::fs::symlink_metadata(&real_parent).map_err(|_| Error::Forbidden)?;
+    if !real_parent_meta.is_dir()
+        || real_parent_meta.uid() != serving_uid
+        || (real_parent_meta.mode() & 0o7777) != 0o750
+    {
+        return Err(Error::Forbidden);
+    }
+    for anc in real_parent.ancestors().skip(1) {
+        let anc_meta = std::fs::symlink_metadata(anc).map_err(|_| Error::Forbidden)?;
+        if !anc_meta.is_dir()
+            || !serving_socket_ancestor_permitted(anc_meta.uid(), anc_meta.mode(), serving_uid)
+        {
+            return Err(Error::Forbidden);
+        }
+    }
+    Ok(())
+}
+
 fn validate_serving_socket_parent(
     host: &LoadedRegisteredFormalHost,
     socket: &std::path::Path,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     if let Some(serving_host) = host.serving() {
+        let serving_uid = serving_host.serving_principal.uid;
+        let raw_socket = socket.as_os_str().as_encoded_bytes();
+        if raw_socket.ends_with(b"/") || raw_socket.ends_with(b"/.") {
+            return Err(Error::Forbidden);
+        }
         let parent = socket.parent().ok_or(Error::Forbidden)?;
         if parent.as_os_str().is_empty() {
             return Err(Error::Forbidden);
         }
-        let metadata = std::fs::symlink_metadata(parent).map_err(|_| Error::Forbidden)?;
+        let abs_parent = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|_| Error::Forbidden)?
+                .join(parent)
+        };
+        let metadata = std::fs::symlink_metadata(&abs_parent).map_err(|_| Error::Forbidden)?;
         if !metadata.is_dir()
-            || metadata.uid() != serving_host.serving_principal.uid
+            || metadata.uid() != serving_uid
             || (metadata.mode() & 0o7777) != 0o750
             || socket.exists()
             || std::fs::symlink_metadata(socket).is_ok()
         {
             return Err(Error::Forbidden);
         }
+        validate_serving_socket_ancestors(&abs_parent, serving_uid)?;
         return Ok(());
     }
     let parent = socket.parent().ok_or(Error::Forbidden)?;
@@ -72480,6 +72561,428 @@ print(json.dumps(None if row is None else row[0]))
         }
 
         store.close().await;
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+mod socket_ancestor_validation_tests {
+    use super::*;
+    use crate::formal_authority::serving_witness_observation_tests::{
+        valid_v2_host_and_set, valid_v3_host_and_set,
+    };
+    use serde_json::json;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[tokio::test]
+    async fn v3_serve_owned_ancestor_chain_validation_and_v2_unchanged() {
+        const CHILD: &str = "RSIA_V3_SOCKET_ANCESTOR_CHILD";
+        const SERVING_KEY: &str = "RSIA_TEST_V3_ANCESTOR_SERVING_KEY";
+        const SERVING_SECRET: &str = "serving-v3-ancestor-secret-32-bytes!!";
+        const GRADER_KEY: &str = "RSIA_TEST_V3_ANCESTOR_GRADER_KEY";
+        const GRADER_SECRET: &str = "grader-v3-ancestor-secret-32-bytes!!!";
+        const DONE: &str = "V3-SOCKET-ANCESTOR-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::socket_ancestor_validation_tests::v3_serve_owned_ancestor_chain_validation_and_v2_unchanged",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY, SERVING_SECRET)
+                .env(GRADER_KEY, GRADER_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_peer = crate::executor::observe_kernel_peer(&left).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+
+        let (v3_host, v3_set) = valid_v3_host_and_set(
+            self_peer.uid(),
+            exe_digest.clone(),
+            cwd.to_string_lossy().into_owned(),
+            SERVING_KEY,
+            SERVING_SECRET,
+        );
+        let loaded_v3: LoadedRegisteredFormalHost =
+            serde_json::from_value(serde_json::to_value(&v3_host).unwrap()).unwrap();
+
+        let data_dir = cwd.join("data-anc-v3");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db_v3 = data_dir.join("db.sqlite3");
+
+        // 1) Clean 3-level ancestor hierarchy passes validation (compact segments for sun_path <= 104B).
+        let clean_gp = cwd.join("g");
+        let clean_mid = clean_gp.join("m");
+        let clean_sock_dir = clean_mid.join("s");
+        std::fs::create_dir(&clean_gp).unwrap();
+        std::fs::set_permissions(&clean_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(&clean_mid).unwrap();
+        std::fs::set_permissions(&clean_mid, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::create_dir(&clean_sock_dir).unwrap();
+        std::fs::set_permissions(&clean_sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        validate_serving_socket_parent(&loaded_v3, &clean_sock_dir.join("f.sock")).unwrap();
+
+        // 1b) Exhaustive ancestor ownership and mode policy matrix (covers simulated root,
+        //     serving UID, and foreign UIDs that unprivileged tests cannot chown) + direct
+        //     validate_serving_socket_ancestors boundary checks (plan2:LC-05).
+        let sim_serving_uid = 1001u32;
+        let sim_foreign_uid = 1002u32;
+        for mode in [0o0700u32, 0o0750, 0o0755, 0o1755, 0o1777] {
+            assert!(
+                serving_socket_ancestor_permitted(0, mode, sim_serving_uid),
+                "root ancestor mode {mode:o} should be permitted"
+            );
+        }
+        for mode in [0o0770u32, 0o0775, 0o0752, 0o0757, 0o0777] {
+            assert!(
+                !serving_socket_ancestor_permitted(0, mode, sim_serving_uid),
+                "root non-sticky writable ancestor mode {mode:o} must be refused"
+            );
+        }
+        for mode in [0o0700u32, 0o0750, 0o0755, 0o1755] {
+            assert!(
+                serving_socket_ancestor_permitted(sim_serving_uid, mode, sim_serving_uid),
+                "serving-owned ancestor mode {mode:o} should be permitted"
+            );
+        }
+        for mode in [0o0770u32, 0o0775, 0o0752, 0o0757, 0o0777, 0o1777] {
+            assert!(
+                !serving_socket_ancestor_permitted(sim_serving_uid, mode, sim_serving_uid),
+                "serving-owned writable ancestor mode {mode:o} must be refused"
+            );
+        }
+        for mode in [0o0700u32, 0o0750, 0o0755, 0o1755, 0o1777] {
+            assert!(
+                !serving_socket_ancestor_permitted(sim_foreign_uid, mode, sim_serving_uid),
+                "foreign-owned ancestor mode {mode:o} must be refused"
+            );
+        }
+        validate_serving_socket_ancestors(&clean_sock_dir, self_peer.uid()).unwrap();
+        assert!(matches!(
+            validate_serving_socket_ancestors(std::path::Path::new("g/m/s"), self_peer.uid()),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            validate_serving_socket_ancestors(
+                &clean_mid.join("..").join("m").join("s"),
+                self_peer.uid()
+            ),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            validate_serving_socket_ancestors(std::path::Path::new("/"), self_peer.uid()),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            validate_serving_socket_ancestors(&clean_sock_dir, self_peer.uid().wrapping_add(1)),
+            Err(Error::Forbidden)
+        ));
+        // Under /tmp, every ancestor up to '/' is root-owned (uid 0) and passes the lexical
+        // prefix loop, isolating real_parent_meta.uid() != serving_uid as the sole guard.
+        let tmp_root_dir = tempfile::Builder::new()
+            .prefix("rsia-v3-anc-")
+            .permissions(std::fs::Permissions::from_mode(0o750))
+            .tempdir_in("/tmp")
+            .unwrap();
+        validate_serving_socket_ancestors(tmp_root_dir.path(), self_peer.uid()).unwrap();
+        assert!(matches!(
+            validate_serving_socket_ancestors(tmp_root_dir.path(), self_peer.uid().wrapping_add(1)),
+            Err(Error::Forbidden)
+        ));
+        drop(tmp_root_dir);
+        assert!(matches!(
+            validate_serving_socket_ancestors(&cwd.join("does-not-exist"), self_peer.uid()),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            validate_serving_socket_ancestors(&clean_mid, self_peer.uid()),
+            Ok(())
+        ));
+        let direct_bad_mode = cwd.join("direct-parent-0700");
+        std::fs::create_dir(&direct_bad_mode).unwrap();
+        std::fs::set_permissions(&direct_bad_mode, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            validate_serving_socket_ancestors(&direct_bad_mode, self_peer.uid()),
+            Err(Error::Forbidden)
+        ));
+        let direct_file_anc = cwd.join("direct-file-anc");
+        std::fs::write(&direct_file_anc, b"f").unwrap();
+        assert!(matches!(
+            validate_serving_socket_ancestors(&direct_file_anc.join("child"), self_peer.uid()),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            validate_serving_socket_ancestors(&direct_file_anc, self_peer.uid()),
+            Err(Error::Forbidden)
+        ));
+
+        // 2) Grandparent (1 level above parent) group/other-writable or non-root sticky
+        //    is refused before opening DB or acquiring .rsia.lock (plan2:LC-05).
+        for (label, mode) in [
+            ("0752", 0o752u32),
+            ("0757", 0o757u32),
+            ("0777", 0o777u32),
+            ("0770", 0o770u32),
+            ("0775", 0o775u32),
+            ("1777", 0o1777u32),
+        ] {
+            let bad_gp = cwd.join(format!("bad-gp-{label}"));
+            std::fs::create_dir(&bad_gp).unwrap();
+            let ok_parent = bad_gp.join("sock-0750");
+            std::fs::create_dir(&ok_parent).unwrap();
+            std::fs::set_permissions(&ok_parent, std::fs::Permissions::from_mode(0o750)).unwrap();
+            std::fs::set_permissions(&bad_gp, std::fs::Permissions::from_mode(mode)).unwrap();
+            let sock = ok_parent.join("formal.sock");
+            assert!(
+                matches!(
+                    validate_serving_socket_parent(&loaded_v3, &sock),
+                    Err(Error::Forbidden)
+                ),
+                "V3 must refuse grandparent mode {label}"
+            );
+            let err = PrincipalAuthorityService::serve_owned(
+                db_v3.clone(),
+                loaded_v3.clone(),
+                v3_set.clone(),
+                sock.clone(),
+                1,
+            )
+            .await;
+            assert!(
+                matches!(err, Err(Error::Forbidden)),
+                "V3 serve_owned must refuse grandparent mode {label}, got {err:?}"
+            );
+            assert!(!sock.exists());
+            assert!(
+                !db_v3.exists(),
+                "serve_owned must not create DB on bad grandparent {label}"
+            );
+            assert!(
+                !data_dir.join(".rsia.lock").exists(),
+                "serve_owned must not acquire lock on bad grandparent {label}"
+            );
+            std::fs::set_permissions(&bad_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 3) Great-grandparent (2 levels above parent) with bad mode is refused even when
+        //    grandparent is 0700 and immediate parent is 0750.
+        for (label, mode) in [("0752", 0o752u32), ("0770", 0o770u32), ("1777", 0o1777u32)] {
+            let bad_ggp = cwd.join(format!("bad-ggp-{label}"));
+            std::fs::create_dir(&bad_ggp).unwrap();
+            let ok_gp = bad_ggp.join("gp-0700");
+            std::fs::create_dir(&ok_gp).unwrap();
+            std::fs::set_permissions(&ok_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let ok_parent = ok_gp.join("sock-0750");
+            std::fs::create_dir(&ok_parent).unwrap();
+            std::fs::set_permissions(&ok_parent, std::fs::Permissions::from_mode(0o750)).unwrap();
+            std::fs::set_permissions(&bad_ggp, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    validate_serving_socket_parent(&loaded_v3, &ok_parent.join("formal.sock")),
+                    Err(Error::Forbidden)
+                ),
+                "V3 must refuse great-grandparent mode {label}"
+            );
+            std::fs::set_permissions(&bad_ggp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 4) Non-root symlink at an intermediate ancestor is refused even if target tree is clean.
+        let link_gp = cwd.join("link-gp");
+        std::os::unix::fs::symlink(&clean_mid, &link_gp).unwrap();
+        assert!(
+            matches!(
+                validate_serving_socket_parent(&loaded_v3, &link_gp.join("s/f.sock")),
+                Err(Error::Forbidden)
+            ),
+            "V3 must refuse non-root symlink ancestor"
+        );
+
+        // 5) Path traversal ('..'), trailing '/' and '/.' on non-existent socket paths,
+        //    bare/empty/dot filenames, non-directory parent, symlink parent, existing socket
+        //    file, and dangling symlink at socket path.
+        let traversal_sock = clean_mid.join("..").join("m").join("s").join("f.sock");
+        assert!(matches!(
+            validate_serving_socket_parent(&loaded_v3, &traversal_sock),
+            Err(Error::Forbidden)
+        ));
+        for (label, bad_trailing) in [
+            (
+                "trailing-slash",
+                std::path::PathBuf::from(format!("{}/new.sock/", clean_sock_dir.display())),
+            ),
+            (
+                "trailing-dot",
+                std::path::PathBuf::from(format!("{}/new.sock/.", clean_sock_dir.display())),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    validate_serving_socket_parent(&loaded_v3, &bad_trailing),
+                    Err(Error::Forbidden)
+                ),
+                "V3 must refuse non-existent {label} socket path"
+            );
+            let err = PrincipalAuthorityService::serve_owned(
+                db_v3.clone(),
+                loaded_v3.clone(),
+                v3_set.clone(),
+                bad_trailing,
+                1,
+            )
+            .await;
+            assert!(
+                matches!(err, Err(Error::Forbidden)),
+                "V3 serve_owned must refuse non-existent {label} socket path before DB/lock, got {err:?}"
+            );
+            assert!(
+                !db_v3.exists(),
+                "serve_owned must not create DB on {label} socket path"
+            );
+            assert!(
+                !data_dir.join(".rsia.lock").exists(),
+                "serve_owned must not acquire lock on {label} socket path"
+            );
+        }
+        for bad_path in [
+            std::path::PathBuf::from(""),
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from(".."),
+            std::path::PathBuf::from("formal.sock"),
+            std::path::PathBuf::from("/"),
+            clean_sock_dir.join("."),
+            clean_sock_dir.join(".."),
+            clean_sock_dir.join("nonexistent").join(".."),
+        ] {
+            assert!(
+                matches!(
+                    validate_serving_socket_parent(&loaded_v3, &bad_path),
+                    Err(Error::Forbidden)
+                ),
+                "V3 must refuse degenerate socket path {}",
+                bad_path.display()
+            );
+        }
+        let file_parent = cwd.join("not-a-dir");
+        std::fs::write(&file_parent, b"x").unwrap();
+        assert!(matches!(
+            validate_serving_socket_parent(&loaded_v3, &file_parent.join("f.sock")),
+            Err(Error::Forbidden)
+        ));
+        let symlink_parent = cwd.join("sym-parent");
+        std::os::unix::fs::symlink(&clean_sock_dir, &symlink_parent).unwrap();
+        assert!(matches!(
+            validate_serving_socket_parent(&loaded_v3, &symlink_parent.join("f.sock")),
+            Err(Error::Forbidden)
+        ));
+        let bad_mode_parent = cwd.join("parent-0700");
+        std::fs::create_dir(&bad_mode_parent).unwrap();
+        std::fs::set_permissions(&bad_mode_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            validate_serving_socket_parent(&loaded_v3, &bad_mode_parent.join("f.sock")),
+            Err(Error::Forbidden)
+        ));
+        let existing_sock = clean_sock_dir.join("exists.sock");
+        std::fs::write(&existing_sock, b"").unwrap();
+        assert!(matches!(
+            validate_serving_socket_parent(&loaded_v3, &existing_sock),
+            Err(Error::Forbidden)
+        ));
+        std::fs::remove_file(&existing_sock).unwrap();
+        let dangling_sock = clean_sock_dir.join("dangling.sock");
+        std::os::unix::fs::symlink(cwd.join("no-such-target"), &dangling_sock).unwrap();
+        assert!(matches!(
+            validate_serving_socket_parent(&loaded_v3, &dangling_sock),
+            Err(Error::Forbidden)
+        ));
+        std::fs::remove_file(&dangling_sock).unwrap();
+
+        // 6) Relative socket path checks cwd ancestors too: unsafe cwd refuses, clean cwd passes.
+        validate_serving_socket_parent(&loaded_v3, std::path::Path::new("g/m/s/rel.sock")).unwrap();
+        let unsafe_cwd = cwd.join("unsafe-cwd-0777");
+        std::fs::create_dir(&unsafe_cwd).unwrap();
+        let rel_sock_dir = unsafe_cwd.join("rel-sock-0750");
+        std::fs::create_dir(&rel_sock_dir).unwrap();
+        std::fs::set_permissions(&rel_sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::set_permissions(&unsafe_cwd, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::env::set_current_dir(&unsafe_cwd).unwrap();
+        let rel_res = validate_serving_socket_parent(
+            &loaded_v3,
+            std::path::Path::new("rel-sock-0750/formal.sock"),
+        );
+        std::env::set_current_dir(&cwd).unwrap();
+        std::fs::set_permissions(&unsafe_cwd, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(rel_res, Err(Error::Forbidden)),
+            "V3 must refuse relative socket path under unsafe cwd"
+        );
+
+        // 7) Live serve_owned succeeds on clean 3-level hierarchy, binds 0660, cleans up socket.
+        let live_sock = clean_sock_dir.join("l.sock");
+        let sock_client = live_sock.clone();
+        let expected_serving_uid = self_peer.uid();
+        let client_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Ok(stream) = tokio::net::UnixStream::connect(&sock_client).await {
+                    let meta = std::fs::metadata(&sock_client).unwrap();
+                    assert_eq!(meta.mode() & 0o777, 0o660);
+                    let peer = stream.peer_cred().unwrap();
+                    assert_eq!(peer.uid(), expected_serving_uid);
+                    drop(stream);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("timed out connecting to clean-ancestor V3 serve_owned socket");
+        });
+        let run = PrincipalAuthorityService::serve_owned(
+            db_v3.clone(),
+            loaded_v3.clone(),
+            v3_set.clone(),
+            live_sock.clone(),
+            1,
+        )
+        .await
+        .unwrap();
+        client_task.await.unwrap();
+        assert_eq!(run["refused"], json!(1));
+        assert!(!live_sock.exists());
+
+        // 8) V2 control: remains byte-for-byte unchanged (0700 parent under 0777 grandparent still allowed).
+        let (v2_host, _v2_set) = valid_v2_host_and_set(
+            self_peer.uid(),
+            exe_digest,
+            cwd.to_string_lossy().into_owned(),
+            GRADER_KEY,
+            GRADER_SECRET,
+        );
+        let loaded_v2: LoadedRegisteredFormalHost = v2_host.into();
+        let v2_gp = cwd.join("v2-gp-0777");
+        std::fs::create_dir(&v2_gp).unwrap();
+        let v2_parent = v2_gp.join("v2-sock-0700");
+        std::fs::create_dir(&v2_parent).unwrap();
+        std::fs::set_permissions(&v2_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&v2_gp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        validate_serving_socket_parent(&loaded_v2, &v2_parent.join("v2.sock")).unwrap();
+        std::fs::set_permissions(&v2_gp, std::fs::Permissions::from_mode(0o700)).unwrap();
+
         println!("{DONE}");
     }
 }
