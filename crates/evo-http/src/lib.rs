@@ -1710,6 +1710,11 @@ fn management_response(
         Err(Error::Invalid(message)) if message == "management_operation_not_wired" => {
             HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
         }
+        Err(Error::Conflict(code))
+            if operation == "memory.records.archive" && code == "bank_archived" =>
+        {
+            HttpError::new(StatusCode::CONFLICT, "bank_archived")
+        }
         Err(Error::Invalid(message))
             if operation == "service.register" && message == "credential_kind_forbidden" =>
         {

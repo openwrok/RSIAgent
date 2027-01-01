@@ -193,7 +193,7 @@ async fn other_names_keep_their_order() {
             "invalid_management_payload",
         ),
         (
-            "memory.records.archive",
+            "memory.taint.trace",
             "{not json",
             "invalid_management_payload",
         ),
@@ -204,11 +204,9 @@ async fn other_names_keep_their_order() {
         ),
         ("unknown.management", "{}", "unknown_management_operation"),
         ("restore", "{}", "management_operation_plane_mismatch"),
-        (
-            "memory.records.archive",
-            "{}",
-            "management_operation_not_wired",
-        ),
+        ("memory.taint.trace", "{}", "management_operation_not_wired"),
+        ("memory.records.archive", "{}", "invalid_input"),
+        ("memory.cleanup.run", "{}", "invalid_input"),
     ] {
         let uri = format!("/v1/manage/{name}");
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), body).await;
@@ -430,4 +428,183 @@ async fn memory_bank_commands_roundtrip_over_http() {
         })
     );
     assert_eq!(version(&mut watcher).await, after_fill);
+}
+
+async fn poll_http_job_terminal(app: &axum::Router, job_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let uri = format!("/v1/manage/jobs/{job_id}");
+    loop {
+        let req = Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if matches!(
+            body["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled" | "blocked")
+        ) {
+            return body;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "HTTP job {job_id} timed out: {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn memory_archive_and_cleanup_async_jobs_roundtrip_over_http() {
+    let (_dir, path, _store, app) = app_with_store().await;
+    let (mut watcher, before) = watch(&path).await;
+
+    // Non-Admin tokens get 403 forbidden even on malformed JSON, zero writes.
+    for op in ["memory.records.archive", "memory.cleanup.run"] {
+        let uri = format!("/v1/manage/{op}");
+        for token in [AGENT_TOKEN, HOST_TOKEN, EVALUATOR_TOKEN, WORKER_TOKEN] {
+            for body in ["{}", "{not json"] {
+                let (status, answer) = send(&app, &uri, Some(token), body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{op} {body}");
+                assert_eq!(answer, json!({"error": {"code": "forbidden"}}));
+            }
+        }
+    }
+    assert_eq!(version(&mut watcher).await, before);
+
+    // Create a bank over HTTP.
+    let (status, created) = send(
+        &app,
+        "/v1/manage/memory.bank.create",
+        Some(ADMIN_TOKEN),
+        r#"{"request_key":"http-async-bank","repo_id":"repo","bank_label":"main","data_use":"development"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bank_id = created["bank_id"].as_str().unwrap().to_owned();
+
+    // Service-run archiving stays explicitly unwired until its dedicated engine wiring lands.
+    let before_unwired = version(&mut watcher).await;
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.cleanup.run",
+        Some(ADMIN_TOKEN),
+        &json!({
+            "request_key": "http-run-arch-blocked",
+            "bank_id": bank_id,
+            "receipt_retention_days": 30,
+            "run_archive_after_days": 30,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({"error": {"code": "management_operation_not_wired"}})
+    );
+    assert_eq!(version(&mut watcher).await, before_unwired);
+
+    // Submit memory.records.archive over HTTP and poll to completion.
+    let (status, accepted) = send(
+        &app,
+        "/v1/manage/memory.records.archive",
+        Some(ADMIN_TOKEN),
+        &json!({
+            "request_key": "http-mra-1",
+            "bank_id": bank_id,
+            "record_ids": ["rec-missing-http"],
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mra_done = poll_http_job_terminal(&app, accepted["id"].as_str().unwrap()).await;
+    assert_eq!(mra_done["state"], "succeeded");
+    assert_eq!(
+        mra_done["result"],
+        json!({
+            "result": "memory_records_archived",
+            "archived": 0,
+            "not_active": ["rec-missing-http"],
+        })
+    );
+
+    // Submit memory.cleanup.run over HTTP and poll to completion.
+    let (status, accepted) = send(
+        &app,
+        "/v1/manage/memory.cleanup.run",
+        Some(ADMIN_TOKEN),
+        &json!({
+            "request_key": "http-clean-1",
+            "bank_id": bank_id,
+            "receipt_retention_days": 30,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let clean_done = poll_http_job_terminal(&app, accepted["id"].as_str().unwrap()).await;
+    assert_eq!(clean_done["state"], "succeeded");
+    assert_eq!(
+        clean_done["result"],
+        json!({
+            "result": "memory_cleanup_completed",
+            "snapshots_deleted": 0,
+            "receipts_deleted": 0,
+            "postings_deleted": 0,
+            "runs_archived": 0,
+            "records_archived": 0,
+            "export_file": null,
+        })
+    );
+
+    // Archiving the bank makes memory.records.archive refuse with 409 bank_archived,
+    // while memory.cleanup.run still succeeds on an archived bank.
+    let (status, _) = send(
+        &app,
+        "/v1/manage/memory.bank.archive",
+        Some(ADMIN_TOKEN),
+        &json!({"request_key": "http-bank-arch", "bank_id": bank_id}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let after_bank_arch = version(&mut watcher).await;
+    let (status, body) = send(
+        &app,
+        "/v1/manage/memory.records.archive",
+        Some(ADMIN_TOKEN),
+        &json!({
+            "request_key": "http-mra-archived",
+            "bank_id": bank_id,
+            "record_ids": ["rec-1"],
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body, json!({"error": {"code": "bank_archived"}}));
+    assert_eq!(version(&mut watcher).await, after_bank_arch);
+
+    let (status, accepted) = send(
+        &app,
+        "/v1/manage/memory.cleanup.run",
+        Some(ADMIN_TOKEN),
+        &json!({
+            "request_key": "http-clean-archived",
+            "bank_id": bank_id,
+            "receipt_retention_days": 30,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let clean_arch = poll_http_job_terminal(&app, accepted["id"].as_str().unwrap()).await;
+    assert_eq!(clean_arch["state"], "succeeded");
 }

@@ -147,8 +147,8 @@ pub use evo_storage::{
     ManagementDiagnostic, ManagementDiagnosticLedger, ManagementForeignLedgerCall,
     ManagementHostSurfaceResultV2, ManagementImportResultState, ManagementImportResultV2,
     ManagementImportStatusCounts, ManagementJob, ManagementJobState, ManagementJobV2,
-    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMissingLedgerCall,
-    ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
+    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMemoryResultV2,
+    ManagementMissingLedgerCall, ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
     ManagementOptimizationCallRef, ManagementOptimizationProgressV2,
     ManagementOptimizationResultV2, ManagementOptimizationStageRef, ManagementPartialResultV2,
     ManagementPendingTerminalState, ManagementProbeComposeResultV2, ManagementResult,
@@ -827,6 +827,8 @@ enum ParsedRequest {
     ServiceRegister(Box<ServiceRegisterManagementRequest>),
     DevelopmentControlRegister(Box<DevelopmentControlRegisterRequest>),
     HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
+    MemoryRecordsArchive(Box<memory_records_archive::MemoryRecordsArchiveRequest>),
+    MemoryCleanupRun(Box<memory_cleanup::MemoryCleanupRunRequest>),
 }
 
 impl<'de> Deserialize<'de> for ParsedRequest {
@@ -884,6 +886,8 @@ impl<'de> Deserialize<'de> for ParsedRequest {
             ServiceRegister(Box<ServiceRegisterManagementRequest>),
             DevelopmentControlRegister(Box<DevelopmentControlRegisterRequest>),
             HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
+            MemoryRecordsArchive(Box<memory_records_archive::MemoryRecordsArchiveRequest>),
+            MemoryCleanupRun(Box<memory_cleanup::MemoryCleanupRunRequest>),
         }
         Ok(
             match serde_json::from_value::<Other>(value).map_err(serde::de::Error::custom)? {
@@ -934,6 +938,8 @@ impl<'de> Deserialize<'de> for ParsedRequest {
                 }
                 Other::DevelopmentControlRegister(value) => Self::DevelopmentControlRegister(value),
                 Other::HostSurfaceRegister(value) => Self::HostSurfaceRegister(value),
+                Other::MemoryRecordsArchive(value) => Self::MemoryRecordsArchive(value),
+                Other::MemoryCleanupRun(value) => Self::MemoryCleanupRun(value),
             },
         )
     }
@@ -2276,6 +2282,8 @@ impl ParsedRequest {
             Self::ServiceRegister(request) => &request.request_key,
             Self::DevelopmentControlRegister(request) => &request.request_key,
             Self::HostSurfaceRegister(request) => &request.request_key,
+            Self::MemoryRecordsArchive(request) => &request.request_key,
+            Self::MemoryCleanupRun(request) => &request.request_key,
         }
     }
 }
@@ -2332,7 +2340,9 @@ async fn persist_management_with_approval_presence(
     // before payload parsing or any write. The views check the role first, so
     // that Agent and Host get `forbidden` (plan2:AM-27); wired views require
     // the synchronous read-only entry rather than async job submission.
-    if entry.plan2_clause.is_some() {
+    let wired_phase2_async = memory_records_archive::OPERATIONS.contains(&entry.name)
+        || memory_cleanup::OPERATIONS.contains(&entry.name);
+    if entry.plan2_clause.is_some() && !wired_phase2_async {
         if entry.role == evo_core::management_registry::RoleRequirement::ViewReader {
             ctx.require(&[Role::Admin, Role::Evaluator])?;
             if views::is_view_wired(entry.name) {
@@ -2455,6 +2465,12 @@ async fn persist_management_with_approval_presence(
             approval_presence,
         )
         .await?;
+    }
+    if let ParsedRequest::MemoryRecordsArchive(archive) = &request {
+        memory_records_archive::precheck_submit(ctx, &mut session, archive).await?;
+    }
+    if let ParsedRequest::MemoryCleanupRun(cleanup) = &request {
+        memory_cleanup::precheck_submit(ctx, &mut session, cleanup).await?;
     }
     session
         .admit_capacity(&[(evo_core::capacity::CapacityItem::ManagementJobRecord, 1)])
@@ -3297,6 +3313,9 @@ impl JobOutcome {
             // Probe-compose enable/disable facts commit the persisted
             // terminal management job state and audit record in one transaction.
             Some(ManagementResultV2::ProbeCompose(_)) => true,
+            // Memory record archival and cleanup commit paged memory updates
+            // and their terminal management job state and audit record.
+            Some(ManagementResultV2::Memory(_)) => true,
             // Service registration/retirement commits a registration row and audit.
             Some(ManagementResultV2::ServiceRegistration(_)) => true,
             Some(ManagementResultV2::DevelopmentControl(_)) => true,
@@ -4474,6 +4493,18 @@ async fn execute_request_with_runtime(
                     control,
                     approval_presence_provider,
                 )
+            })
+            .await;
+        }
+        ParsedRequest::MemoryRecordsArchive(request) => {
+            return crate::boxed(|| {
+                memory_records_archive::execute(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
+        }
+        ParsedRequest::MemoryCleanupRun(request) => {
+            return crate::boxed(|| {
+                memory_cleanup::execute(ctx, store, claimed.clone(), *request, control)
             })
             .await;
         }
@@ -7954,6 +7985,12 @@ fn validate_request_authority(ctx: &Context, request: &ParsedRequest) -> Result<
                 &request.registration,
             )?;
         }
+        ParsedRequest::MemoryRecordsArchive(request) => {
+            memory_records_archive::validate(ctx, request)?;
+        }
+        ParsedRequest::MemoryCleanupRun(request) => {
+            memory_cleanup::validate(ctx, request)?;
+        }
         ParsedRequest::SeedInstall(request) => {
             ctx.require(&[Role::Admin])?;
             identifier(&request.request_key)?;
@@ -8375,6 +8412,21 @@ async fn begin_management_step(
         return Err(Error::Conflict("management job lease fence changed".into()));
     }
     let current = record.into_unfinished_v2()?;
+    // Multi-page memory maintenance jobs record committed pages atomically in
+    // `current.result`; when `cancel_job_atomic` moves such a running job to
+    // `Draining` with `cancel_requested = true`, surface `Error::Cancelled`
+    // before `ensure_fence` rejects `state != Running` so the worker closes on
+    // `Cancelled` with its partial result intact.
+    if current.cancel_requested
+        && matches!(
+            current.operation.as_str(),
+            "memory.cleanup.run" | "memory.records.archive"
+        )
+        && current.state == ManagementJobState::Draining
+        && same_claim_fields(&current, claimed)
+    {
+        return Err(Error::Cancelled);
+    }
     ensure_fence(&current, claimed)?;
     control.admit_step()?;
     if current.cancel_requested {
@@ -9666,6 +9718,62 @@ async fn consumer_progress(
     }
     if matches!(
         record.identity().operation,
+        "memory.records.archive" | "memory.cleanup.run"
+    ) {
+        if is_terminal(record.identity().state)
+            && matches!(record.result(), Some(ManagementResultV2::Memory(_)))
+        {
+            return Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                state: record.identity().state,
+                step: record.step().into(),
+                result: record.result(),
+                error_code: record.error_code().map(str::to_owned),
+            })));
+        }
+        if matches!(
+            record.result(),
+            Some(ManagementResultV2::Memory(
+                ManagementMemoryResultV2::MemoryCleanupPartial { .. }
+                    | ManagementMemoryResultV2::MemoryRecordsArchivePartial { .. }
+            ))
+        ) {
+            // Every page commits its SQLite changes and cumulative partial
+            // counts atomically in the same transaction (with JSONL fsynced
+            // before commit for receipts), so the persisted partial result is
+            // the authoritative committed state for crash/failure recovery.
+            let is_cleanup = record.identity().operation == "memory.cleanup.run";
+            let (state, step, code) = if record.cancel_requested() {
+                (
+                    ManagementJobState::Cancelled,
+                    if is_cleanup {
+                        "memory_cleanup_cancelled_partial"
+                    } else {
+                        "memory_records_archive_cancelled_partial"
+                    },
+                    "cancelled",
+                )
+            } else {
+                (
+                    ManagementJobState::Failed,
+                    if is_cleanup {
+                        "memory_cleanup_failed_partial"
+                    } else {
+                        "memory_records_archive_failed_partial"
+                    },
+                    "management_worker_exited",
+                )
+            };
+            return Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                state,
+                step: step.into(),
+                result: record.result(),
+                error_code: Some(code.into()),
+            })));
+        }
+        return Ok(ConsumerProgress::NotCommitted);
+    }
+    if matches!(
+        record.identity().operation,
         "source.revoke" | "cleanup.continue"
     ) {
         // Each handler writes the revocation (watermark, tombstone, cleanup
@@ -10340,7 +10448,9 @@ async fn consumer_progress(
         | ParsedRequest::CleanupContinue(_)
         | ParsedRequest::DevelopmentProbeComposeEnable(_)
         | ParsedRequest::DevelopmentProbeComposeDisable(_)
-        | ParsedRequest::HostSurfaceRegister(_) => Ok(ConsumerProgress::NotCommitted),
+        | ParsedRequest::HostSurfaceRegister(_)
+        | ParsedRequest::MemoryRecordsArchive(_)
+        | ParsedRequest::MemoryCleanupRun(_) => Ok(ConsumerProgress::NotCommitted),
         ParsedRequest::ExportComplete(request) => {
             // A published tree whose SQL completion did not commit is an
             // exact-effect question, never an empty-failure guess: only the
@@ -10520,6 +10630,57 @@ fn committed_result_is_preserved(
                 ..
             }),
         ) => Ok(control_id == actual_id && control_digest == actual_digest),
+        (
+            ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryCleanupPartial {
+                snapshots_deleted: s_snaps,
+                receipts_deleted: s_rcpts,
+                postings_deleted: s_postings,
+                runs_archived: s_runs,
+                records_archived: s_recs,
+                export_file: s_export,
+            }),
+            ManagementResultV2::Memory(
+                ManagementMemoryResultV2::MemoryCleanupPartial {
+                    snapshots_deleted: a_snaps,
+                    receipts_deleted: a_rcpts,
+                    postings_deleted: a_postings,
+                    runs_archived: a_runs,
+                    records_archived: a_recs,
+                    export_file: a_export,
+                }
+                | ManagementMemoryResultV2::MemoryCleanupCompleted {
+                    snapshots_deleted: a_snaps,
+                    receipts_deleted: a_rcpts,
+                    postings_deleted: a_postings,
+                    runs_archived: a_runs,
+                    records_archived: a_recs,
+                    export_file: a_export,
+                },
+            ),
+        ) => Ok(a_snaps >= s_snaps
+            && a_rcpts >= s_rcpts
+            && a_postings >= s_postings
+            && a_runs >= s_runs
+            && a_recs >= s_recs
+            && (s_export.is_none() || a_export == s_export)),
+        (
+            ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryRecordsArchivePartial {
+                archived: s_archived,
+                not_active: s_not_active,
+            }),
+            ManagementResultV2::Memory(
+                ManagementMemoryResultV2::MemoryRecordsArchivePartial {
+                    archived: a_archived,
+                    not_active: a_not_active,
+                }
+                | ManagementMemoryResultV2::MemoryRecordsArchived {
+                    archived: a_archived,
+                    not_active: a_not_active,
+                },
+            ),
+        ) => Ok(a_archived >= s_archived
+            && a_not_active.len() >= s_not_active.len()
+            && a_not_active.starts_with(s_not_active)),
         _ => Ok(false),
     }
 }
@@ -11528,6 +11689,16 @@ impl ManagementDispatcher {
                         outcome.step = current.step.clone();
                         outcome.result = current.result.clone();
                         outcome.error_code = current.error_code.clone();
+                    } else if matches!(
+                        outcome.result.as_ref(),
+                        Some(ManagementResultV2::Memory(
+                            ManagementMemoryResultV2::MemoryCleanupPartial { .. }
+                                | ManagementMemoryResultV2::MemoryRecordsArchivePartial { .. }
+                        ))
+                    ) && !current.cancel_requested
+                        && let ObservedWorkerExit::Failed(code) = observed
+                    {
+                        outcome.error_code = Some(code.clone());
                     }
                     apply_completed_outcome(&mut current, &outcome)?;
                 }
@@ -11902,7 +12073,11 @@ async fn cancel_job_atomic(
                 && matches!(
                     saved.result,
                     Some(ManagementResultV2::DevelopmentControl(_))
-                )))
+                ))
+            || (matches!(
+                saved.operation.as_str(),
+                "memory.records.archive" | "memory.cleanup.run"
+            ) && matches!(saved.result, Some(ManagementResultV2::Memory(_)))))
     {
         let mut job = saved.clone();
         now()?;
@@ -12023,6 +12198,7 @@ fn stored_result_has_side_effect(result: Option<&ManagementResultV2>) -> bool {
         Some(ManagementResultV2::ServiceRegistration(_)) => true,
         Some(ManagementResultV2::DevelopmentControl(_)) => true,
         Some(ManagementResultV2::HostSurface(_)) => true,
+        Some(ManagementResultV2::Memory(_)) => true,
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -12372,6 +12548,18 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         "meta.start" => {
             ParsedRequest::Blocked(serde_json::from_value(payload).map_err(|_| invalid())?)
         }
+        "memory.records.archive" => {
+            return Ok(ParsedRequest::MemoryRecordsArchive(Box::new(
+                serde_json::from_value(payload)
+                    .map_err(|_| Error::Invalid("invalid_input".into()))?,
+            )));
+        }
+        "memory.cleanup.run" => {
+            return Ok(ParsedRequest::MemoryCleanupRun(Box::new(
+                serde_json::from_value(payload)
+                    .map_err(|_| Error::Invalid("invalid_input".into()))?,
+            )));
+        }
         _ => return Err(Error::Invalid("unknown management operation".into())),
     };
     let expected = match &parsed {
@@ -12423,6 +12611,9 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         ParsedRequest::ServiceRegister(_) => unreachable!("service.register returns early"),
         ParsedRequest::DevelopmentControlRegister(request) => &request.schema_version,
         ParsedRequest::HostSurfaceRegister(request) => &request.schema,
+        ParsedRequest::MemoryRecordsArchive(_) | ParsedRequest::MemoryCleanupRun(_) => {
+            return Ok(parsed);
+        }
     };
     if actual != &expected {
         return Err(Error::Invalid(
@@ -12647,7 +12838,9 @@ async fn private_dependencies(
         | ParsedRequest::CleanupContinue(_)
         | ParsedRequest::DevelopmentProbeComposeEnable(_)
         | ParsedRequest::DevelopmentProbeComposeDisable(_)
-        | ParsedRequest::HostSurfaceRegister(_) => {}
+        | ParsedRequest::HostSurfaceRegister(_)
+        | ParsedRequest::MemoryRecordsArchive(_)
+        | ParsedRequest::MemoryCleanupRun(_) => {}
         ParsedRequest::AssetHandoff(request) => {
             dependencies.push(("artifact".into(), request.staged_asset_id.clone()));
             dependencies.push(("artifact".into(), request.candidate_id.clone()));
@@ -13090,6 +13283,30 @@ pub enum ManagementCommittedEffect {
         manifest_digest: String,
         certification_id: Option<String>,
     },
+    MemoryRecordsArchived {
+        archived: u64,
+        not_active_count: u64,
+    },
+    MemoryRecordsArchivePartial {
+        archived: u64,
+        not_active_count: u64,
+    },
+    MemoryCleanupCompleted {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
+    MemoryCleanupPartial {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -13468,6 +13685,52 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             manifest_digest: manifest_digest.clone(),
             certification_id: certification_id.clone(),
         }],
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryRecordsArchived {
+            archived,
+            not_active,
+        })) => vec![ManagementCommittedEffect::MemoryRecordsArchived {
+            archived: *archived,
+            not_active_count: not_active.len() as u64,
+        }],
+        Some(ManagementResultV2::Memory(
+            ManagementMemoryResultV2::MemoryRecordsArchivePartial {
+                archived,
+                not_active,
+            },
+        )) => vec![ManagementCommittedEffect::MemoryRecordsArchivePartial {
+            archived: *archived,
+            not_active_count: not_active.len() as u64,
+        }],
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryCleanupCompleted {
+            snapshots_deleted,
+            receipts_deleted,
+            postings_deleted,
+            runs_archived,
+            records_archived,
+            export_file,
+        })) => vec![ManagementCommittedEffect::MemoryCleanupCompleted {
+            snapshots_deleted: *snapshots_deleted,
+            receipts_deleted: *receipts_deleted,
+            postings_deleted: *postings_deleted,
+            runs_archived: *runs_archived,
+            records_archived: *records_archived,
+            export_file: export_file.clone(),
+        }],
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryCleanupPartial {
+            snapshots_deleted,
+            receipts_deleted,
+            postings_deleted,
+            runs_archived,
+            records_archived,
+            export_file,
+        })) => vec![ManagementCommittedEffect::MemoryCleanupPartial {
+            snapshots_deleted: *snapshots_deleted,
+            receipts_deleted: *receipts_deleted,
+            postings_deleted: *postings_deleted,
+            runs_archived: *runs_archived,
+            records_archived: *records_archived,
+            export_file: export_file.clone(),
+        }],
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -13802,11 +14065,27 @@ mod tests {
         assert_eq!(names.len(), 30);
         assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 30);
         let admin = Context::new("admin", "namespace", Role::Admin).unwrap();
+        let wired_async = [
+            memory_records_archive::OPERATIONS[0],
+            memory_cleanup::OPERATIONS[0],
+        ];
         for name in names {
-            assert!(matches!(
-                required_management_role(&admin, name),
-                Err(Error::Invalid(code)) if code == "management_operation_not_wired"
-            ));
+            if wired_async.contains(&name) {
+                assert!(required_management_role(&admin, name).is_ok(), "{name}");
+                let agent = Context::new("agent", "namespace", Role::Agent).unwrap();
+                assert!(matches!(
+                    required_management_role(&agent, name),
+                    Err(Error::Forbidden)
+                ));
+            } else {
+                assert!(
+                    matches!(
+                        required_management_role(&admin, name),
+                        Err(Error::Invalid(code)) if code == "management_operation_not_wired"
+                    ),
+                    "{name}"
+                );
+            }
         }
     }
 

@@ -191,6 +191,16 @@ Running `scripts/restore_backup.py`:
   `scripts/restore_backup.py` warn on `stderr` when `.dest.restore-*` directories exist next to
   `--dest`; remove them once you confirm no restore is active.
 
+## Memory cleanup (`memory.cleanup.run`)
+
+- **Idle archiving and prior receipt cleanup (`plan2:AM-16`, `plan2:D-84`):** Within a single `memory.cleanup.run`, `idle_archive_after_days` may not exceed `receipt_retention_days` and idle archiving runs before old recall receipts are deleted. However, if an earlier cleanup ran with a shorter `receipt_retention_days`, idle archiving only sees the recall receipts that still remain.
+- **Exported receipts and backups (`exports/cleanup-<job_id>.jsonl`):** Before deleting old recall receipts from SQLite, `memory.cleanup.run` appends them as JSONL to `<data_dir>/exports/cleanup-<job_id>.jsonl` (regular file, mode `0600`, single hard link, owned by the service user) and fsyncs the file, `exports/`, and the data root directory. `backup.create` (`Store::backup`) backs up only `rsia.sqlite3` and `blobs/` and excludes `exports/` (including `exports/cleanup-<job_id>.jsonl`); `scripts/restore_backup.py` refuses backup directories containing `exports/` as unlisted files or directories. Copy `exports/cleanup-*.jsonl` out of the data directory separately if you need deleted recall receipts preserved alongside backups.
+- **Export completeness and database authority:** Export files contain at least every deleted recall receipt and may also contain receipts that remain in the database if the process exited before commit; whether a receipt is still in the database is authoritative.
+- **Cross-job duplicate receipts:** The same recall receipt may appear across export files from different jobs; deduplicate exported records by `receipt_id`.
+- **Incomplete trailing line:** The last line of an export file may be incomplete; discard a trailing line that fails to parse.
+- **Leftover export file on failed job:** When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`.
+- **Unwired service-run archiving parameter:** Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.
