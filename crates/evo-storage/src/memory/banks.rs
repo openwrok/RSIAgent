@@ -167,6 +167,15 @@ pub struct CountDelta {
     pub session_active: i64,
 }
 
+pub(super) fn new_epoch_id() -> String {
+    format!("epoch_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// A resolved session scope reads `sess:…`.
+pub(super) fn is_session_scope(scope_id: &str) -> bool {
+    scope_id.starts_with("sess:")
+}
+
 /// The request schemas bound these strings in characters.
 fn bounded(value: &str, name: &str) -> Result<()> {
     if value.is_empty() || value.chars().count() > 128 || value.contains('\0') {
@@ -232,7 +241,7 @@ impl Session {
         admit(MemoryLimit::BankCount, count_to_u64(banks)?, bound, 1)?;
         let response = CreateBankResponse {
             bank_id: format!("bank_{}", uuid::Uuid::new_v4().simple()),
-            bank_epoch_id: format!("epoch_{}", uuid::Uuid::new_v4().simple()),
+            bank_epoch_id: new_epoch_id(),
             replayed: false,
         };
         let now = self.now_millis()?;

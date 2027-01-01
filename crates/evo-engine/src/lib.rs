@@ -3,9 +3,11 @@ pub const DEFAULT_WORKER_CONCURRENCY: usize = 1;
 
 mod bounded_chat;
 pub mod broker;
+pub mod candidate_id;
 pub mod capacity;
 pub mod closed_loop;
 pub mod compiler;
+pub mod compiler_derivation;
 mod config_precedence_target;
 pub mod curriculum;
 pub mod curriculum_profiles;
@@ -26,6 +28,9 @@ pub mod hosts;
 pub mod import;
 pub mod lifecycle;
 pub mod memory_extract;
+#[cfg(test)]
+#[path = "../tests/support/memory_record.rs"]
+mod memory_record_fixture;
 pub mod meta;
 pub mod meta_experiment;
 pub mod model;

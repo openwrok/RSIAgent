@@ -16,7 +16,7 @@ use evo_core::{
 };
 use evo_engine::dispatch::{
     CommandError, CommandRefusal, ManagementOutcome, VIEW_REQUEST_MAX_BYTES, ViewContext,
-    authorize_command, command_refusal, is_view_wired,
+    command_refusal, is_view_wired,
 };
 use evo_engine::evidence::StoredTraceAuthority;
 use evo_engine::release_store::{AppliedRequestMaterial, TrustedHostExecutionEvidence};
@@ -352,7 +352,7 @@ impl PrepareConfigTable {
     }
 
     /// Builds a validated table from pre-constructed `(host_class, ingress)`
-    /// prepare configurations. Every entry must satisfy D-59/MT-20 invariants
+    /// prepare configurations. Every entry must satisfy plan2:D-59/MT-20 invariants
     /// (`ToolOnly`, `{fs_read}`, `model_id = "disabled"`, no `uncertified-` prefix).
     pub fn from_map(
         entries: BTreeMap<(String, String), CompleteHostPrepareConfig>,
@@ -723,6 +723,13 @@ enum RefreshFailurePoint {
     AfterDbWrite,
 }
 
+#[cfg(test)]
+type BeforeCompleteRefreshHook = Arc<
+    dyn Fn(u64, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 struct HostSurfaceDeliverySync {
     http: HttpState,
@@ -730,6 +737,8 @@ struct HostSurfaceDeliverySync {
     prepare_configs: Option<PrepareConfigTable>,
     #[cfg(test)]
     inject_failure: Arc<std::sync::Mutex<Option<RefreshFailurePoint>>>,
+    #[cfg(test)]
+    before_complete_hook: Arc<std::sync::Mutex<Option<BeforeCompleteRefreshHook>>>,
 }
 
 impl HostSurfaceDeliverySync {
@@ -744,6 +753,8 @@ impl HostSurfaceDeliverySync {
             prepare_configs,
             #[cfg(test)]
             inject_failure: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            before_complete_hook: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -759,7 +770,22 @@ impl HostSurfaceDeliverySync {
             health,
             prepare_configs,
             inject_failure,
+            before_complete_hook: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    fn set_before_complete_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(u64, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: BeforeCompleteRefreshHook =
+            Arc::new(move |generation, job_id| Box::pin(hook(generation, job_id)));
+        *self
+            .before_complete_hook
+            .lock()
+            .expect("before complete refresh hook lock poisoned") = Some(wrapped);
     }
 
     #[cfg(test)]
@@ -780,15 +806,15 @@ impl HostSurfaceDeliverySync {
     /// Runs prepare-table refresh, delivery-surface persistence, immediate
     /// dispatcher live-digest sync (before mismatch computation), and
     /// `/v2/health` mismatch update when an in-process `host_surface.register`
-    /// job commits in `Succeeded` state (plan2:D-59, plan2:MT-10). On any
-    /// failure at any step, marks the dispatcher's live delivery digest table
-    /// unavailable (closing the `evaluation.start` gate until a subsequent
-    /// refresh succeeds or the process restarts) and reports the error to
-    /// stderr.
+    /// job commits in `Succeeded` state (plan2:D-59, plan2:MT-10). Allocates a
+    /// monotonically increasing refresh generation so only the latest
+    /// generation can open or update the live delivery gate; on any failure at
+    /// any step, marks the gate unavailable and reports the error to stderr.
     async fn refresh_after_register(&self, caller: &Context, job_id: &str) {
         if caller.role() != Role::Admin {
             return;
         }
+        let refresh_generation = self.http.management.begin_live_delivery_refresh();
         let result: evo_core::Result<()> = async {
             let configs = if let Some(table) = &self.prepare_configs {
                 let pairs = self.http.auth.agent_host_ingress_pairs();
@@ -815,12 +841,25 @@ impl HostSurfaceDeliverySync {
                 &configs,
             )
             .await?;
+            #[cfg(test)]
+            {
+                let hook = self
+                    .before_complete_hook
+                    .lock()
+                    .expect("before complete refresh hook lock poisoned")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook(refresh_generation, job_id.to_owned()).await;
+                }
+            }
             // Update the live in-memory table immediately after DB sync
-            // succeeds and BEFORE computing `/v2/health` mismatches so
-            // `evaluation.start` observes the new surface as early as possible.
-            self.http
+            // succeeds and BEFORE computing `/v2/health` mismatches, fenced by
+            // `refresh_generation` so an earlier interleaved refresh cannot
+            // re-open a gate closed by a newer failed refresh.
+            let is_latest = self
+                .http
                 .management
-                .set_live_delivery_digests(sync.current_digests.clone());
+                .complete_live_delivery_refresh(refresh_generation, sync.current_digests.clone());
             #[cfg(test)]
             self.maybe_inject_failure(RefreshFailurePoint::AfterDbWrite)?;
             let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
@@ -829,14 +868,16 @@ impl HostSurfaceDeliverySync {
                 &sync.current_digests,
             )
             .await?;
-            self.health.set_delivery_mismatches(mismatches);
+            if is_latest {
+                self.health.set_delivery_mismatches(mismatches);
+            }
             Ok(())
         }
         .await;
         if let Err(error) = result {
             self.http
                 .management
-                .mark_live_delivery_digests_unavailable();
+                .fail_live_delivery_refresh(refresh_generation);
             eprintln!("delivery_surface_sync_error job_id={job_id} error={error}");
         }
     }
@@ -914,7 +955,12 @@ fn build_router_with_sync(
     let router = register_host_routes(router);
     let router = register_host_memory_routes(router);
     let router = register_management_routes(router);
-    let router = router.layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES));
+    // Apply the 64 KiB body cap only to matched routes so unknown paths still
+    // answer 404 before body limits, and normalize any 413 to normative JSON
+    // `{"error":{"code":"payload_too_large"}}` (`plan2:A0A-08`).
+    let router = router
+        .route_layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
+        .route_layer(axum::middleware::map_response(normalize_payload_too_large));
     // Registered after the shared body limit: this group sets its own.
     let router = register_memory_ingest_routes(router);
     state
@@ -989,6 +1035,13 @@ fn register_management_routes(router: Router<AppState>) -> Router<AppState> {
 /// Trace ingest route group, outside the shared body limit; no route yet.
 fn register_memory_ingest_routes(router: Router<AppState>) -> Router<AppState> {
     router
+}
+
+async fn normalize_payload_too_large(response: Response) -> Response {
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large").into_response();
+    }
+    response
 }
 
 fn reject_identity_headers(headers: &HeaderMap) -> std::result::Result<(), HttpError> {
@@ -1479,21 +1532,45 @@ async fn management(
         return management_view(&state, identity, entry.name, body).await;
     }
     let caller = identity.context()?;
-    if matches!(
-        operation.as_str(),
-        "backup.create"
-            | "budget.root.authorize"
-            | "budget.stage_plan.bind"
-            | "budget.calls.list_open"
-            | "budget.call.reconcile"
-    ) {
-        caller.require(&[Role::Admin])?;
-    }
-    authorize_command(&caller, &operation)?;
+    authorize_management_operation(&caller, &operation)?;
     let body = parse_unique_value(&body, "invalid_management_payload")?;
     reject_body_identity(&body)?;
     let outcome = state.management.execute(&caller, &operation, body).await;
     management_response(&operation, outcome)
+}
+
+/// Enforces the catalog-declared role for every Dispatch-plane management
+/// operation before JSON body parsing or wiring lookup (`plan2:AM-27`,
+/// `plan2:H1-02`). Non-Dispatch planes and unknown names fall through so their
+/// existing `management_operation_plane_mismatch` /
+/// `unknown_management_operation` order is preserved.
+fn authorize_management_operation(
+    caller: &Context,
+    operation: &str,
+) -> std::result::Result<(), HttpError> {
+    let Some(entry) = evo_core::management_registry::lookup(operation) else {
+        return Ok(());
+    };
+    if entry.plane != evo_core::management_registry::Plane::Dispatch {
+        return Ok(());
+    }
+    use evo_core::management_registry::RoleRequirement;
+    match entry.role {
+        RoleRequirement::Admin
+        | RoleRequirement::AdminNotExecutorOrGrader
+        | RoleRequirement::AdminWithApprovalSubjectSeparation
+        | RoleRequirement::TrustedGatewayAdmin => caller.require(&[Role::Admin])?,
+        RoleRequirement::Evaluator => caller.require(&[Role::Evaluator])?,
+        RoleRequirement::HostOrAdmin => caller.require(&[Role::Host, Role::Admin])?,
+        RoleRequirement::ViewReader => caller.require(&[Role::Admin, Role::Evaluator])?,
+        RoleRequirement::JobOwner => {}
+        RoleRequirement::FixedFormalHost
+        | RoleRequirement::FixedFormalEvaluator
+        | RoleRequirement::OperatingSystemOperator
+        | RoleRequirement::HealthReader
+        | RoleRequirement::FormalPeer => return Err(Error::Forbidden.into()),
+    }
+    Ok(())
 }
 
 async fn management_view(
@@ -1600,6 +1677,7 @@ async fn management_status(
     State(state): State<HttpState>,
     Path(job_id): Path<String>,
     headers: HeaderMap,
+    _body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let caller = state.auth.authenticate(&headers)?;
     let view = state.management.status_view(&caller, &job_id).await?;

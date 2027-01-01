@@ -681,9 +681,7 @@ async fn a_stopped_root_sends_nothing_more_for_optimization_steps() {
     assert_eq!(after[3], before[3], "{job:?}");
     assert_eq!(root(&world.store, "management-scope").await.3, spent);
 
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap();
+    let environment = world.compiler.environment_digest.as_str();
     authorize(
         &world.store,
         &world.admin,

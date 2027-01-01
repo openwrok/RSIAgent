@@ -62,6 +62,132 @@ pub enum LiveDeliveryDigests {
     Unavailable,
 }
 
+#[derive(Debug)]
+struct LiveDeliveryDigestInner {
+    latest_generation: u64,
+    state: LiveDeliveryDigests,
+}
+
+/// Shared, generation-fenced in-memory table of `rsia serve`'s current
+/// delivery environment digests (plan2:MT-10).
+///
+/// Readers (`evaluation.start` inside its final ticket-issuance write session)
+/// call [`Self::snapshot`] at the exact moment of checking instead of holding a
+/// snapshot captured when the management job started. Writers allocate a
+/// monotonically increasing generation via [`Self::begin_refresh`] and may open
+/// or update the gate via [`Self::complete_refresh`] only if no newer refresh
+/// generation has started in the meantime.
+#[derive(Debug, Clone)]
+pub struct LiveDeliveryDigestTable {
+    inner: std::sync::Arc<std::sync::RwLock<LiveDeliveryDigestInner>>,
+}
+
+impl Default for LiveDeliveryDigestTable {
+    fn default() -> Self {
+        Self::unconfigured()
+    }
+}
+
+impl LiveDeliveryDigestTable {
+    /// Creates an unconfigured table for standalone/non-`serve` callers.
+    #[must_use]
+    pub fn unconfigured() -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::RwLock::new(LiveDeliveryDigestInner {
+                latest_generation: 0,
+                state: LiveDeliveryDigests::Unconfigured,
+            })),
+        }
+    }
+
+    /// Installs an initial or explicit digest map, advancing the generation.
+    pub fn set_all(&self, digests: BTreeMap<String, String>) {
+        let mut guard = self
+            .inner
+            .write()
+            .expect("live delivery digests lock poisoned");
+        guard.latest_generation = guard
+            .latest_generation
+            .checked_add(1)
+            .expect("live delivery digest generation overflow");
+        guard.state = LiveDeliveryDigests::Available(digests);
+    }
+
+    /// Allocates and returns a monotonically increasing generation number at
+    /// the start of a post-`host_surface.register` refresh.
+    #[must_use]
+    pub fn begin_refresh(&self) -> u64 {
+        let mut guard = self
+            .inner
+            .write()
+            .expect("live delivery digests lock poisoned");
+        guard.latest_generation = guard
+            .latest_generation
+            .checked_add(1)
+            .expect("live delivery digest generation overflow");
+        guard.latest_generation
+    }
+
+    /// Opens or updates the live delivery digest gate only if `generation` is
+    /// still the latest started refresh generation. Returns `true` when applied
+    /// and `false` when superseded by a newer refresh.
+    pub fn complete_refresh(&self, generation: u64, digests: BTreeMap<String, String>) -> bool {
+        let mut guard = self
+            .inner
+            .write()
+            .expect("live delivery digests lock poisoned");
+        if guard.latest_generation == generation {
+            guard.state = LiveDeliveryDigests::Available(digests);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks the gate unavailable after a refresh failure without bumping
+    /// `latest_generation`, so any older refresh (`< latest_generation`) remains
+    /// fenced out while a newer already-started refresh can still complete.
+    pub fn fail_refresh(&self, _generation: u64) {
+        let mut guard = self
+            .inner
+            .write()
+            .expect("live delivery digests lock poisoned");
+        guard.state = LiveDeliveryDigests::Unavailable;
+    }
+
+    /// Explicitly marks the gate unavailable and advances the generation so no
+    /// prior refresh can re-open it.
+    pub fn mark_unavailable(&self) {
+        let mut guard = self
+            .inner
+            .write()
+            .expect("live delivery digests lock poisoned");
+        guard.latest_generation = guard
+            .latest_generation
+            .checked_add(1)
+            .expect("live delivery digest generation overflow");
+        guard.state = LiveDeliveryDigests::Unavailable;
+    }
+
+    /// Returns a cloned snapshot of the current gate state at the moment of
+    /// checking.
+    #[must_use]
+    pub fn snapshot(&self) -> LiveDeliveryDigests {
+        self.inner
+            .read()
+            .expect("live delivery digests lock poisoned")
+            .state
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_available(digests: BTreeMap<String, String>) -> Self {
+        let table = Self::unconfigured();
+        table.set_all(digests);
+        table
+    }
+}
+
 /// Insert-only delivery surface record written by `rsia serve` at startup and
 /// after successful `host_surface.register` (plan2:MT-10, plan2:AM-07).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,7 +618,6 @@ pub async fn compute_delivery_mismatches(
     session.commit().await?;
     Ok(mismatches)
 }
-
 /// Registered host kind relevant to `FreezeProfile` delivery-surface checks
 /// (plan2:UV-42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5080,7 +5205,7 @@ con.close()
                     holdout_id: eval_d1.holdout_id.clone(),
                     issued_at_unix_seconds: 100,
                 },
-                &LiveDeliveryDigests::Available(capped.current_digests),
+                &LiveDeliveryDigestTable::from_available(capped.current_digests),
             )
             .await
             .unwrap_err();
@@ -5124,7 +5249,7 @@ con.close()
                     holdout_id: eval_d1.holdout_id.clone(),
                     issued_at_unix_seconds: 101,
                 },
-                &LiveDeliveryDigests::Available(stale_live),
+                &LiveDeliveryDigestTable::from_available(stale_live),
             )
             .await
             .unwrap_err();
@@ -5143,7 +5268,7 @@ con.close()
                         holdout_id: eval_d1.holdout_id.clone(),
                         issued_at_unix_seconds: 102,
                     },
-                    &LiveDeliveryDigests::Available(BTreeMap::new()),
+                    &LiveDeliveryDigestTable::from_available(BTreeMap::new()),
                 )
                 .await
                 .unwrap_err();
@@ -6126,6 +6251,186 @@ con.close()
             snap_before_freeze,
             "refused FreezeProfileComplete must perform zero writes"
         );
+    }
+
+    /// Replaying an existing prepare snapshot via `ReleaseStore` must compare
+    /// the release's `delivery_environment_digest` against the snapshot's
+    /// recomputed delivery environment digest and fail with
+    /// `delivery_environment_mismatch` when they differ (plan2:MT-10).
+    #[test]
+    fn prepare_replay_refuses_when_release_delivery_environment_digest_mismatches_run_snapshot() {
+        run_isolated_child_test(
+            "delivery_surface::tests::prepare_replay_refuses_when_release_delivery_environment_digest_mismatches_run_snapshot",
+            "RSIA_REPLAY_MISMATCH_CHILD",
+            prepare_replay_mismatch_child_async(),
+        );
+    }
+
+    async fn prepare_replay_mismatch_child_async() {
+        let h = Mt10ServeHarness::new(27_001, "rm");
+        let admin_c = ctx(Role::Admin, ADMIN_ACTOR);
+        let agent_c = ctx(Role::Agent, "agent-a");
+        let host_c = ctx(Role::Host, "reference-host-gateway");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let surface_a_v1 = {
+            let store = Store::open(&h.db_path).await.unwrap();
+            let s1 =
+                register_surface(&admin_c, &store, "hc-a-rm-v1", "hc-a", "1.0.0", "disabled").await;
+            register_surface(&admin_c, &store, "hc-b-rm-v1", "hc-b", "1.0.0", "disabled").await;
+            store.close().await;
+            s1
+        };
+
+        let bind1 = free_bind_addr();
+        let stderr1 = h.root_dir.join("serve1.stderr");
+        {
+            let _serve = spawn_serve(
+                &h.db_path,
+                &bind1,
+                &h.identities_path,
+                &h.admin_tok,
+                &h.eval_tok,
+                &stderr1,
+            );
+            wait_healthz(&client, &bind1, &stderr1).await;
+        }
+        let (delivery_ref_v1, digest_v1) = h.load_selected_ref_and_digest().await;
+        let cfg_a_v1 = h.exact_prepare_config(&digest_v1, &surface_a_v1).await;
+
+        let (_, rel1) = run_formal_promotion_over_socket(
+            &h.db_path,
+            &h.profile_a,
+            Some(delivery_ref_v1),
+            "skill content v1 for replay mismatch test",
+            &h.workspace,
+            h.grader_uid,
+            h.host_uid,
+            h.admin_uid,
+            h.worker_uid,
+            &h.grader_code,
+            "rm1",
+            None,
+            0,
+            None,
+        )
+        .await;
+        assert_eq!(
+            rel1.delivery_environment_digest.as_deref(),
+            Some(digest_v1.as_str())
+        );
+
+        let store = Store::open(&h.db_path).await.unwrap();
+        let svc = HostService::new(store.clone(), host_c.clone()).unwrap();
+        let prep_req = evo_core::Prepare {
+            request_key: "replay-mismatch-seed".into(),
+            goal: "seed run snapshot for replay digest comparison".into(),
+            capabilities: vec!["fs_read".into()],
+        };
+        let first = svc
+            .prepare_complete(&agent_c, prep_req.clone(), &cfg_a_v1)
+            .await
+            .unwrap();
+        assert!(
+            first
+                .limitations
+                .iter()
+                .any(|l| l == EVIDENCE_ENVIRONMENT_DIFFERS_LIMITATION)
+        );
+
+        let task_input_digest = hash(prep_req.goal.as_bytes());
+        // Sanity check: exact matching replay succeeds.
+        let ok_replay = crate::release_store::ReleaseStore::prepare_complete_run_with_mode(
+            &host_c,
+            &store,
+            crate::release_store::CompletePrepareRunRequest {
+                run_id: first.run.id.clone(),
+                profile_id: cfg_a_v1.profile_id.clone(),
+                system_snapshot: cfg_a_v1.system_snapshot.clone(),
+                host_surface_id: cfg_a_v1.host_surface_id.clone(),
+                host_capabilities: cfg_a_v1.host_capabilities.clone(),
+                task_input_digest: task_input_digest.clone(),
+                evolution_enabled: cfg_a_v1.evolution_enabled,
+                capability_level: cfg_a_v1.capability_level,
+            },
+            DeliveryMode::Serve,
+        )
+        .await
+        .expect("matching prepare replay must succeed");
+        assert!(ok_replay.delivery_environment_differs());
+
+        // Persist a Host-attested RunApplicationSnapshotV3 bound to the exact
+        // untouched active release (`rel1`, which still passes
+        // `revalidate_current_release`), but with a different `model_id` so its
+        // recomputed delivery environment digest differs from
+        // `rel1.delivery_environment_digest`.
+        let orig_snap_id = crate::release_store::run_snapshot_storage_id(&first.run.id, true);
+        let drifted_run_id = "run-replay-delivery-mismatch-1".to_owned();
+        let mut drifted_snap: crate::release_store::RunApplicationSnapshotV3 = {
+            let mut s = store.session().await.unwrap();
+            let snap = s.need(&host_c, "artifact", &orig_snap_id).await.unwrap();
+            s.commit().await.unwrap();
+            snap
+        };
+        drifted_snap.run_id = drifted_run_id.clone();
+        drifted_snap.id = crate::release_store::run_snapshot_storage_id(&drifted_run_id, true);
+        drifted_snap.system_snapshot.model_id = "drifted-replay-model".into();
+        drifted_snap.environment_digest = drifted_snap
+            .system_snapshot
+            .environment_digest(&drifted_snap.host_capabilities)
+            .unwrap();
+        drifted_snap.request_digest = crate::release_store::complete_applied_request_digest(
+            &drifted_snap.request_material,
+            &drifted_snap.environment_digest,
+            &drifted_snap.host_surface_digest,
+            &drifted_snap.host_capabilities,
+        )
+        .unwrap();
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &host_c,
+                "artifact",
+                &drifted_snap.id,
+                host_c.actor(),
+                &drifted_snap,
+            )
+            .await
+            .unwrap();
+            attest_content(&mut s, &host_c, "artifact", &drifted_snap.id, &drifted_snap)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        let snap_before_replay = full_sqlite_export(&h.db_path);
+        let replay_err = crate::release_store::ReleaseStore::prepare_complete_run_with_mode(
+            &host_c,
+            &store,
+            crate::release_store::CompletePrepareRunRequest {
+                run_id: drifted_run_id,
+                profile_id: drifted_snap.profile_id.clone(),
+                system_snapshot: drifted_snap.system_snapshot.clone(),
+                host_surface_id: drifted_snap.host_surface_id.clone(),
+                host_capabilities: drifted_snap.host_capabilities.clone(),
+                task_input_digest,
+                evolution_enabled: drifted_snap.evolution_enabled,
+                capability_level: drifted_snap.capability_level,
+            },
+            DeliveryMode::Serve,
+        )
+        .await
+        .expect_err("replay with mismatched delivery_environment_digest must fail");
+        assert!(
+            matches!(&replay_err, Error::Conflict(m) if m == DELIVERY_ENVIRONMENT_MISMATCH_CODE),
+            "expected delivery_environment_mismatch on replay, got {replay_err:?}"
+        );
+        assert_eq!(
+            full_sqlite_export(&h.db_path),
+            snap_before_replay,
+            "refused prepare replay must perform zero writes"
+        );
+        store.close().await;
     }
 
     fn eval_test_tool_source() -> ToolSourceV1 {

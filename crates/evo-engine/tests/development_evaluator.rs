@@ -227,7 +227,13 @@ fn a_name_finds_only_a_registered_evaluator() {
         entry.contract_digest().unwrap(),
         config_projection_runner_digest().unwrap()
     );
-    assert!(evaluator_by_name("model_projection.v1").is_none());
+    let model = evaluator_by_name("model_projection.v1").unwrap();
+    assert_eq!(model.consumption, CandidateConsumption::ProjectionConsumed);
+    assert_eq!(
+        model.contract_digest().unwrap(),
+        evo_engine::development::model_projection::model_projection_runner_digest().unwrap()
+    );
+    assert!(evaluator_by_name("unknown.v1").is_none());
     assert!(evaluator_by_name("identity_only").is_none());
 }
 

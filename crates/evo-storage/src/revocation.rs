@@ -5,10 +5,11 @@ use crate::lifecycle::{
     REVOKE_TOMBSTONE_SCHEMA, RevokeTombstone, TypedObjectRef, parse_strict_json,
     registered_import_source, valid_native_trace_authority,
 };
+use crate::memory::ids::{content_sha256, is_record_id};
 use crate::{REDACTED_SCHEMA, Session, internal, upstream_rows_in_tx};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, identifier, text};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, Transaction};
 
 pub const MAX_UPSTREAM_CLOSURE_NODES: usize = 10_000;
@@ -58,7 +59,7 @@ fn valid_digest(digest: &str) -> bool {
 }
 
 /// A tombstone written for this node's own kind revokes it; a valid tombstone of
-/// the other kind belongs to another object; an invalid one fails closed.
+/// another kind belongs to another object; an invalid one fails closed.
 fn judge(
     kind: String,
     id: String,
@@ -152,15 +153,92 @@ pub(crate) async fn valid_service_run_source(
     .map_err(internal)
 }
 
-/// One registered-source definition for both physical kinds: a run carrying the
-/// complete trusted-host trace authority, or an artifact that is a strict E16
-/// import_source envelope or a service run (plan2:D-63).
+/// A memory record is registered when its id has the derived form and its bank
+/// belongs to the namespace.
+pub(crate) async fn registered_memory_record_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    id: &str,
+) -> Result<bool> {
+    if !is_record_id(id) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
+           WHERE m.record_id=? AND b.namespace=?)",
+    )
+    .bind(id)
+    .bind(namespace)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)
+}
+
+/// What pins a memory record where it is read as a dependency: it is a row of
+/// `memory_records`, not an object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryRecordWitness {
+    pub record_id: String,
+    pub bank_id: String,
+    pub state: String,
+    pub content_sha256: String,
+}
+
+impl Session {
+    /// `None` when the namespace holds no such record. The stored text has to
+    /// match its digest, except in a revoked record, whose text is gone.
+    #[doc(hidden)]
+    pub async fn memory_record_witness(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+    ) -> Result<Option<MemoryRecordWitness>> {
+        identifier(id)?;
+        let Some(row) = sqlx::query(
+            "SELECT m.bank_id,m.state,m.content_sha256,m.narrative_summary,m.own_details,m.inherited_details_block
+               FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
+              WHERE m.record_id=? AND b.namespace=?",
+        )
+        .bind(id)
+        .bind(ctx.namespace())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(internal)?
+        else {
+            return Ok(None);
+        };
+        let text = |column: &str| row.try_get::<Option<String>, _>(column).map_err(internal);
+        let witness = MemoryRecordWitness {
+            record_id: id.into(),
+            bank_id: row.try_get("bank_id").map_err(internal)?,
+            state: row.try_get("state").map_err(internal)?,
+            content_sha256: row.try_get("content_sha256").map_err(internal)?,
+        };
+        if witness.state != "revoked"
+            && content_sha256(
+                text("narrative_summary")?.as_deref(),
+                text("own_details")?.as_deref(),
+                text("inherited_details_block")?.as_deref(),
+            )? != witness.content_sha256
+        {
+            return Err(Error::Conflict("memory record content differs".into()));
+        }
+        Ok(Some(witness))
+    }
+}
+
+/// One registered-source definition for every kind: a run carrying the complete
+/// trusted-host trace authority, an artifact that is a strict E16 import_source
+/// envelope or a service run, or a memory record of this namespace (plan2:D-63).
 pub(crate) async fn registered_source_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
     kind: RevocableSourceKind,
     id: &str,
 ) -> Result<bool> {
+    if kind == RevocableSourceKind::MemoryRecord {
+        return registered_memory_record_in_tx(tx, namespace, id).await;
+    }
     let body: Option<String> =
         sqlx::query_scalar("SELECT body FROM objects WHERE namespace=? AND kind=? AND id=?")
             .bind(namespace)
@@ -182,17 +260,29 @@ pub(crate) async fn registered_source_in_tx(
             registered_import_source(namespace, &node, &value)
                 || valid_service_run_source(tx, namespace, id, &value).await?
         }
+        RevocableSourceKind::MemoryRecord => unreachable!("judged above"),
     })
 }
 
-/// The id of a stored pair of registered sources (a trusted run and a source
-/// artifact) that share one tombstone key. Only such a pair isolates the
-/// namespace; an ordinary artifact or an unqualified run never does. The
-/// artifact side is read first, so a run body is read only for a source artifact.
+// The cross joins fix the outer side: the runs and artifacts of one namespace
+// whose id starts like a record id ('`' is the character after '_'), a range of
+// the primary key. `memory_records` can be large and is only looked up by its
+// primary key.
+const MEMORY_RECORD_ID_CANDIDATES: &str = "SELECT o.id FROM objects o
+     CROSS JOIN memory_records m ON m.record_id=o.id
+     WHERE o.namespace=? AND o.kind IN ('run','artifact')
+       AND o.id>='rec_' AND o.id<'rec`' ORDER BY o.id";
+
+/// The id of a stored pair of registered sources of two kinds (a trusted run, a
+/// source artifact, a memory record) that share one tombstone key. Only such a
+/// pair isolates the namespace; an ordinary artifact or an unqualified run never
+/// does. The artifact side is read first, so a run body is read only for a source
+/// artifact or a memory record.
 pub(crate) async fn namespace_collision_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
 ) -> Result<Option<String>> {
+    use RevocableSourceKind::{ImportSource, MemoryRecord, TrustedRun};
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT r.id FROM objects r JOIN objects a
            ON a.namespace=r.namespace AND a.kind='artifact' AND a.id=r.id
@@ -203,8 +293,21 @@ pub(crate) async fn namespace_collision_in_tx(
     .await
     .map_err(internal)?;
     for id in ids {
-        if registered_source_in_tx(tx, namespace, RevocableSourceKind::ImportSource, &id).await?
-            && registered_source_in_tx(tx, namespace, RevocableSourceKind::TrustedRun, &id).await?
+        if registered_source_in_tx(tx, namespace, ImportSource, &id).await?
+            && registered_source_in_tx(tx, namespace, TrustedRun, &id).await?
+        {
+            return Ok(Some(id));
+        }
+    }
+    let ids: Vec<String> = sqlx::query_scalar(MEMORY_RECORD_ID_CANDIDATES)
+        .bind(namespace)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    for id in ids {
+        if registered_source_in_tx(tx, namespace, MemoryRecord, &id).await?
+            && (registered_source_in_tx(tx, namespace, ImportSource, &id).await?
+                || registered_source_in_tx(tx, namespace, TrustedRun, &id).await?)
         {
             return Ok(Some(id));
         }
@@ -316,8 +419,9 @@ impl Session {
         }
     }
 
-    /// The node itself: a tombstone of its own kind (run or artifact), or a
-    /// redacted body for any kind but a run. A run body is never read here.
+    /// The node itself: a tombstone of its own kind (run, artifact or memory
+    /// record), a revoked memory record row, or a redacted body for any other
+    /// kind but a run. A run body is never read here.
     #[doc(hidden)]
     pub async fn revocation_dependency(
         &mut self,
@@ -350,10 +454,16 @@ pub(crate) async fn revocation_dependency(
     identifier(id)?;
     let row = sqlx::query(
         "SELECT t.body AS tombstone,
-                COALESCE(json_extract(o.body,'$.schema_version')=?4,0) AS redacted
+                CASE WHEN ?1='memory_record' THEN EXISTS(
+                       SELECT 1 FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id
+                        WHERE m.record_id=?3 AND b.namespace=?2 AND m.state='revoked')
+                     ELSE COALESCE(json_extract(o.body,'$.schema_version')=?4,0)
+                END AS redacted
          FROM (SELECT 1) LEFT JOIN objects t
-           ON ?1 IN ('run','artifact') AND t.namespace=?2 AND t.kind='tombstone' AND t.id=?3
-         LEFT JOIN objects o ON ?1<>'run' AND o.namespace=?2 AND o.kind=?1 AND o.id=?3",
+           ON ?1 IN ('run','artifact','memory_record')
+          AND t.namespace=?2 AND t.kind='tombstone' AND t.id=?3
+         LEFT JOIN objects o
+           ON ?1 NOT IN ('run','memory_record') AND o.namespace=?2 AND o.kind=?1 AND o.id=?3",
     )
     .bind(kind)
     .bind(namespace)
@@ -407,6 +517,35 @@ mod tests {
     fn tombstone(id: &str, kind: &str) -> Value {
         json!({"id":id,"schema_version":REVOKE_TOMBSTONE_SCHEMA,"source_kind":kind,
             "reason":"fixture","watermark_seq":1,"watermark_digest":hash(b"watermark"),"created_at":1})
+    }
+
+    #[tokio::test]
+    async fn memory_record_collision_candidates_never_scan_the_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("q03.sqlite3")).await.unwrap();
+        let mut session = store.session().await.unwrap();
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {MEMORY_RECORD_ID_CANDIDATES}"
+        )))
+        .bind("n")
+        .fetch_all(&mut *session.tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        println!("{plan:?}");
+        assert!(plan[0].starts_with("SEARCH o "), "{plan:?}");
+        assert!(plan[0].contains("id>? AND id<?"), "{plan:?}");
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH m ") && step.contains("(record_id=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN")),
+            "{plan:?}"
+        );
     }
 
     #[test]

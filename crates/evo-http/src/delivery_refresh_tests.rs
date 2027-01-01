@@ -1150,4 +1150,453 @@ with tempfile.TemporaryDirectory() as td:
 
         store.close().await;
     }
+
+    struct RefreshTestEnv {
+        _dir: TempDir,
+        db_path: std::path::PathBuf,
+        store: Store,
+        admin: Context,
+        profile_a: String,
+        digest_v1: String,
+        management: ManagementDispatcher,
+        fault: Arc<std::sync::Mutex<Option<RefreshFailurePoint>>>,
+        sync_hook: HostSurfaceDeliverySync,
+        app: axum::Router,
+        cand_v1: FormalCandidateSetup,
+    }
+
+    async fn build_refresh_test_env(tag: &str) -> RefreshTestEnv {
+        let dir = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db_path = root.join(format!("refresh-{tag}.sqlite3"));
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+
+        register_surface(
+            &admin,
+            &store,
+            HTTP_GATEWAY_SURFACE_ID,
+            HTTP_GATEWAY_HOST_ID,
+            "1.0.0",
+            "disabled",
+        )
+        .await;
+        register_surface(
+            &admin,
+            &store,
+            MCP_GATEWAY_SURFACE_ID,
+            MCP_GATEWAY_HOST_ID,
+            "1.0.0",
+            "disabled",
+        )
+        .await;
+        register_surface(
+            &admin,
+            &store,
+            &format!("hc-a-{tag}-v1"),
+            "hc-a",
+            "1.0.0",
+            "disabled",
+        )
+        .await;
+
+        let tok_a = root.join("tok-a");
+        std::fs::write(&tok_a, format!("{AGENT_A_TOKEN}\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&tok_a, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ids_path = root.join("identities.json");
+        std::fs::write(
+            &ids_path,
+            serde_json::to_string(&json!({
+                "schema": IDENTITIES_SCHEMA_V1,
+                "namespace": NS,
+                "identities": [
+                    {"actor": "agent-a", "role": "agent", "host_class": "hc-a", "ingress": "http", "token_file": tok_a.to_str().unwrap()}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&ids_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let auth = load_serve_auth_registry(
+            &ServeAuthEnv {
+                identities_file: Some(ids_path.into_os_string()),
+                admin_token: Some(ADMIN_TOKEN.into()),
+                evaluator_token: Some(EVAL_TOKEN.into()),
+                ..ServeAuthEnv::default()
+            },
+            NS,
+            "agent",
+            GRADER_ACTOR,
+        )
+        .unwrap();
+
+        let pairs = auth.agent_host_ingress_pairs();
+        let table = PrepareConfigTable::build_from_store(&admin, &store, BASE_PROFILE, &pairs)
+            .await
+            .unwrap();
+        let initial_configs: Vec<_> = table.entries_snapshot().into_values().collect();
+        let sync = sync_delivery_surfaces_for_configs(&admin, &store, &initial_configs)
+            .await
+            .unwrap();
+        let profile_a = format!("{BASE_PROFILE}:hc-a:http");
+        let digest_v1 = sync.current_digests[&profile_a].clone();
+        let mismatches = compute_delivery_mismatches(&admin, &store, &sync.current_digests)
+            .await
+            .unwrap();
+        let health = HealthControl::new();
+        health.set_delivery_mismatches(mismatches);
+
+        let service =
+            HostService::new(store.clone(), ctx(Role::Host, "reference-host-gateway")).unwrap();
+        let management = ManagementDispatcher::with_optimization_runtime(
+            store.clone(),
+            auth.management_contexts().unwrap(),
+            None,
+        )
+        .unwrap();
+        management.set_live_delivery_digests(sync.current_digests);
+
+        let mut base_cfg = table.get("hc-a", "http").unwrap();
+        base_cfg.profile_id = BASE_PROFILE.into();
+        let http_state = HttpState {
+            service,
+            prepare_config: base_cfg,
+            auth,
+            management: management.clone(),
+        };
+        let fault = Arc::new(std::sync::Mutex::new(None));
+        let sync_hook = HostSurfaceDeliverySync::with_failure_hook(
+            http_state.clone(),
+            health.clone(),
+            Some(table.clone()),
+            Arc::clone(&fault),
+        );
+        let app = build_router_with_sync(http_state, health, Some(table), sync_hook.clone());
+        let cand_v1 =
+            setup_formal_candidate_pinned_to_surface(&store, &profile_a, &digest_v1, tag).await;
+        RefreshTestEnv {
+            _dir: dir,
+            db_path,
+            store,
+            admin,
+            profile_a,
+            digest_v1,
+            management,
+            fault,
+            sync_hook,
+            app,
+            cand_v1,
+        }
+    }
+
+    /// `evaluation.start` must sample the live in-memory delivery table at the
+    /// exact moment of ticket verification rather than using a snapshot taken
+    /// when the job started (plan2:MT-10).
+    #[tokio::test]
+    async fn evaluation_start_reads_live_delivery_table_at_check_time_not_job_start() {
+        let env = build_refresh_test_env("live-read").await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        env.management.set_before_ticket_issue_hook(move |_job_id| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            async move {
+                let tx = entered_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                let rx = release_rx.lock().await.take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+            }
+        });
+
+        let (tickets_before, calls_before, dump_before) = sqlite_eval_invariants(&env.db_path);
+        let app_for_eval = env.app.clone();
+        let setup_for_eval = FormalCandidateSetup {
+            control_id: env.cand_v1.control_id.clone(),
+            holdout_id: env.cand_v1.holdout_id.clone(),
+        };
+        let eval_task = tokio::spawn(async move {
+            submit_eval_start_and_wait(
+                &app_for_eval,
+                "live-read-eval-1",
+                "live-read-ticket-1",
+                &setup_for_eval,
+                100,
+            )
+            .await
+        });
+
+        // Wait until `evaluation.start` has already passed `run_job` startup
+        // while the live table was `Available({profile_a: d1})`.
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("evaluation.start must reach before_ticket_issue")
+            .unwrap();
+
+        // While paused (strictly after `dispatch.rs:1593` and strictly before
+        // `issue_ticket_with_live_delivery_digests`), simulate an in-flight
+        // post-commit `host_surface.register` refresh failing BEFORE DB write:
+        // DB selection stays `d1` (matching `cand_v1`), and ONLY the live table
+        // closes to `Unavailable`. A stale job-start snapshot would wrongly
+        // issue a ticket.
+        *env.fault.lock().unwrap() = Some(RefreshFailurePoint::BeforeDbWrite);
+        env.sync_hook
+            .refresh_after_register(&env.admin, "concurrent-post-commit-hsr")
+            .await;
+        assert_eq!(
+            env.management.live_delivery_digests_snapshot(),
+            LiveDeliveryDigests::Unavailable
+        );
+        {
+            let mut s = env.store.session().await.unwrap();
+            let db_sel = load_selected_delivery_surface_digest_in_session(
+                &mut s,
+                &env.admin,
+                &env.profile_a,
+            )
+            .await
+            .unwrap();
+            assert_eq!(db_sel.as_deref(), Some(env.digest_v1.as_str()));
+            s.commit().await.unwrap();
+        }
+        let (_, _, dump_after_refresh) = sqlite_eval_invariants(&env.db_path);
+
+        env.management.clear_before_ticket_issue_hook();
+        release_tx.send(()).unwrap();
+        let term = eval_task.await.unwrap();
+        assert_eq!(term["state"], "failed", "got {term}");
+        assert_eq!(
+            term["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
+            "evaluation.start must observe live gate closure at check time: {term}"
+        );
+        let (tickets_after, calls_after, dump_after) = sqlite_eval_invariants(&env.db_path);
+        assert_eq!(tickets_after, tickets_before);
+        assert_eq!(calls_after, calls_before);
+        assert_eq!(dump_after, dump_after_refresh);
+        assert_eq!(dump_after_refresh, dump_before);
+
+        env.store.close().await;
+    }
+
+    /// When two post-`host_surface.register` refreshes interleave, an older
+    /// refresh finishing successfully after a newer refresh failed must NOT
+    /// re-open the closed live delivery gate; only a newer generation refresh
+    /// may re-open it (plan2:MT-10).
+    #[tokio::test]
+    async fn interleaved_older_refresh_cannot_reopen_gate_closed_by_newer_failed_refresh() {
+        let env = build_refresh_test_env("interleave").await;
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<u64>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let paused_tx = Arc::new(std::sync::Mutex::new(Some(paused_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        env.sync_hook
+            .set_before_complete_hook(move |generation, _job_id| {
+                let paused_tx = Arc::clone(&paused_tx);
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    let tx = paused_tx.lock().unwrap().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(generation);
+                        let rx = release_rx.lock().await.take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                }
+            });
+
+        // 1. Start older refresh #1 (keeps "disabled" -> d1) and pause it right
+        //    before `complete_live_delivery_refresh`.
+        let app_for_r1 = env.app.clone();
+        let r1_task = tokio::spawn(async move {
+            submit_hsr_and_wait(
+                &app_for_r1,
+                "interleave-hsr-1",
+                "hc-a-interleave-v1-r1",
+                "1.0.1",
+                "disabled",
+            )
+            .await;
+        });
+        let gen1 = tokio::time::timeout(Duration::from_secs(5), paused_rx)
+            .await
+            .expect("older refresh must pause before complete_live_delivery_refresh")
+            .unwrap();
+        assert!(
+            gen1 >= 2,
+            "expected generation >= 2 after startup, got {gen1}"
+        );
+
+        // 2. While older refresh #1 is paused, run newer refresh #2 that fails
+        //    before DB write (DB stays d1, live table becomes Unavailable).
+        *env.fault.lock().unwrap() = Some(RefreshFailurePoint::BeforeDbWrite);
+        submit_hsr_and_wait(
+            &env.app,
+            "interleave-hsr-2-fail",
+            "hc-a-interleave-v2-fail",
+            "1.0.2",
+            "changed-v2",
+        )
+        .await;
+        assert_eq!(
+            env.management.live_delivery_digests_snapshot(),
+            LiveDeliveryDigests::Unavailable,
+            "newer failed refresh must close gate"
+        );
+
+        // 3. Resume older refresh #1; it completes without error, yet because
+        //    gen1 < latest_generation the gate MUST stay Unavailable!
+        release_tx.send(()).unwrap();
+        r1_task.await.unwrap();
+        assert_eq!(
+            env.management.live_delivery_digests_snapshot(),
+            LiveDeliveryDigests::Unavailable,
+            "stale older refresh must not re-open gate closed by newer failure"
+        );
+
+        let (tickets_before, calls_before, dump_before) = sqlite_eval_invariants(&env.db_path);
+        let term = submit_eval_start_and_wait(
+            &env.app,
+            "interleave-eval-blocked",
+            "interleave-ticket-blocked",
+            &env.cand_v1,
+            100,
+        )
+        .await;
+        assert_eq!(term["state"], "failed", "got {term}");
+        assert_eq!(
+            term["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
+            "evaluation.start must stay refused after stale refresh finishes: {term}"
+        );
+        let (tickets_after, calls_after, dump_after) = sqlite_eval_invariants(&env.db_path);
+        assert_eq!(tickets_after, tickets_before);
+        assert_eq!(calls_after, calls_before);
+        assert_eq!(dump_after, dump_before);
+
+        // 4. A subsequent newer clean refresh (#3) DOES re-open the gate and
+        //    allows evaluation.start to issue a ticket.
+        submit_hsr_and_wait(
+            &env.app,
+            "interleave-hsr-3-ok",
+            "hc-a-interleave-v1-r3",
+            "1.0.3",
+            "disabled",
+        )
+        .await;
+        assert!(matches!(
+            env.management.live_delivery_digests_snapshot(),
+            LiveDeliveryDigests::Available(_)
+        ));
+        let term_ok = submit_eval_start_and_wait(
+            &env.app,
+            "interleave-eval-ok",
+            "interleave-ticket-ok",
+            &env.cand_v1,
+            101,
+        )
+        .await;
+        assert_eq!(term_ok["state"], "blocked", "got {term_ok}");
+        assert_eq!(term_ok["error_code"], "execution_provider_unconfigured");
+        assert!(term_ok["result"]["ticket_id"].as_str().is_some());
+
+        env.store.close().await;
+    }
+
+    /// Ticket issuance must fail with `delivery_surface_changed` (zero tickets,
+    /// zero budget calls, unchanged non-job DB) when persisted
+    /// `delivery-current-<profile_id>` is missing from the DB even if the live
+    /// in-memory table still holds the matching digest (plan2:MT-10).
+    #[tokio::test]
+    async fn eval_start_refuses_when_db_selection_absent_even_if_live_table_matches() {
+        let env = build_refresh_test_env("db-sel-missing").await;
+        assert!(matches!(
+            env.management.live_delivery_digests_snapshot(),
+            LiveDeliveryDigests::Available(ref m) if m.get(&env.profile_a) == Some(&env.digest_v1)
+        ));
+
+        let sel_id = evo_engine::delivery_surface::delivery_surface_selection_id(&env.profile_a);
+        let out = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                "import sqlite3, sys; con = sqlite3.connect(sys.argv[1]); \
+                 cur = con.execute(\"DELETE FROM objects WHERE kind='artifact' AND id=?\", (sys.argv[2],)); \
+                 assert cur.rowcount == 1, cur.rowcount; con.commit(); con.close()",
+                env.db_path.to_str().unwrap(),
+                &sel_id,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "delete selection failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let (tickets_before, calls_before, dump_before) = sqlite_eval_invariants(&env.db_path);
+        let term = submit_eval_start_and_wait(
+            &env.app,
+            "db-sel-missing-eval",
+            "db-sel-missing-ticket",
+            &env.cand_v1,
+            100,
+        )
+        .await;
+        assert_eq!(term["state"], "failed", "got {term}");
+        assert_eq!(
+            term["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
+            "missing DB delivery-current selection must refuse evaluation.start: {term}"
+        );
+        let (tickets_after, calls_after, dump_after) = sqlite_eval_invariants(&env.db_path);
+        assert_eq!(tickets_after, tickets_before);
+        assert_eq!(calls_after, calls_before);
+        assert_eq!(dump_after, dump_before);
+
+        env.store.close().await;
+    }
+
+    /// Ticket issuance must fail with `delivery_surface_changed` (zero tickets,
+    /// zero budget calls, unchanged non-job DB) when the live in-memory table
+    /// is `Available` but omits the candidate's `profile_id`, even if persisted
+    /// `delivery-current-<profile_id>` matches (plan2:MT-10).
+    #[tokio::test]
+    async fn eval_start_refuses_when_live_table_lacks_pointer_even_if_db_selection_matches() {
+        let env = build_refresh_test_env("live-ptr-missing").await;
+        // Replace live table with an Available map lacking `profile_a` while DB
+        // selection still equals `digest_v1`.
+        let mut other_map = std::collections::BTreeMap::new();
+        other_map.insert("default:other-host:http".to_owned(), env.digest_v1.clone());
+        env.management.set_live_delivery_digests(other_map);
+
+        let (tickets_before, calls_before, dump_before) = sqlite_eval_invariants(&env.db_path);
+        let term = submit_eval_start_and_wait(
+            &env.app,
+            "live-ptr-missing-eval",
+            "live-ptr-missing-ticket",
+            &env.cand_v1,
+            100,
+        )
+        .await;
+        assert_eq!(term["state"], "failed", "got {term}");
+        assert_eq!(
+            term["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
+            "missing pointer in live delivery table must refuse evaluation.start: {term}"
+        );
+        let (tickets_after, calls_after, dump_after) = sqlite_eval_invariants(&env.db_path);
+        assert_eq!(tickets_after, tickets_before);
+        assert_eq!(calls_after, calls_before);
+        assert_eq!(dump_after, dump_before);
+
+        env.store.close().await;
+    }
 }

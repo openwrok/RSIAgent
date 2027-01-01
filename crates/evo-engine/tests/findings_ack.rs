@@ -619,6 +619,7 @@ async fn findings_ack_writes_record_audit_replays_zero_write_and_reflects_in_vie
         .arg(&delta_path)
         .arg("--trusted-revocations-db")
         .arg(&db_path)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     assert!(
@@ -629,6 +630,13 @@ async fn findings_ack_writes_record_audit_replays_zero_write_and_reflects_in_vie
     );
 
     let restored_db = restored_dir.join("rsia.sqlite3");
+    {
+        let scrub_store = Store::open_for_restore_scrub(&restored_db).await.unwrap();
+        evo_storage::memory::scrub::restore_scrub(&scrub_store)
+            .await
+            .unwrap();
+        scrub_store.close().await;
+    }
     let restored_store = Store::open(&restored_db).await.unwrap();
     let restored_disp = ManagementDispatcher::new(restored_store.clone(), vec![admin]).unwrap();
     let restored_list = call_findings_view(&restored_disp, json!({"page_size": 50})).await;

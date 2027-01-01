@@ -33,11 +33,17 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
             "the private-input fault of a claimed step is an outcome; finish_observed_worker applies it",
         ),
     ),
-    ("dispatch.rs", "claim_or_close", 2, ChecksGroup),
+    ("dispatch.rs", "claim_or_close", 4, ChecksGroup),
     ("dispatch.rs", "record_background_error", 1, ChecksGroup),
     (
         "dispatch.rs",
         "persist_management_with_approval_presence",
+        1,
+        Unrelated("creates the job Queued"),
+    ),
+    (
+        "dispatch.rs",
+        "admit_optimization_step_v2",
         1,
         Unrelated("creates the job Queued"),
     ),
@@ -49,14 +55,14 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
-        "execute_request_with_smoke_and_approval",
-        1,
+        "execute_request_with_runtime",
+        2,
         AfterClosing("worker outcome, persisted only by finish_observed_worker"),
     ),
     (
         "dispatch.rs",
         "run_optimization_management",
-        3,
+        6,
         AfterClosing(
             "worker outcome, persisted only by finish_observed_worker; a route that cannot be \
              built ends here",

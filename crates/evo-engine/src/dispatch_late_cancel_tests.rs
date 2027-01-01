@@ -1010,7 +1010,7 @@ async fn execute_claimed(
 ) -> (Context, ManagementJobV2, JobOutcome) {
     let (ctx, claimed) = dispatcher.claim(id).await.unwrap();
     let claimed = claimed.expect("real management claim");
-    let request = load_private_request(&ctx, store, &claimed)
+    let request = load_private_input(&ctx, store, &claimed)
         .await
         .map_err(InputFault::into_error)
         .unwrap();
