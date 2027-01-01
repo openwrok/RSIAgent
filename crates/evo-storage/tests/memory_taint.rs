@@ -164,7 +164,9 @@ async fn counts(f: &Fixture) -> Vec<String> {
 async fn record(f: &Fixture, ingest_id: &str, signal: &str, summary: &str) -> String {
     let mut input = input(f, ingest_id, summary);
     input.candidates[0].signal_sha256 = hash(signal.as_bytes());
-    ingest(f, &input).await.unwrap().records[0].record_id.clone()
+    ingest(f, &input).await.unwrap().records[0]
+        .record_id
+        .clone()
 }
 
 async fn sql(f: &Fixture, statement: String) {
@@ -219,7 +221,10 @@ async fn row(f: &Fixture, id: &str, state: &str, promoted_from: Option<&str>, se
 
 async fn receipt(f: &Fixture, id: &str, run: &str, snapshot: Option<&str>, items: &[(&str, &str)]) {
     let snapshot = snapshot.map_or("NULL".into(), |s| format!("'{s}'"));
-    let delivered = items.iter().filter(|(role, _)| *role == "delivered").count();
+    let delivered = items
+        .iter()
+        .filter(|(role, _)| *role == "delivered")
+        .count();
     let context = if delivered == 0 { "NULL" } else { "'x'" };
     sql(
         f,
@@ -288,7 +293,14 @@ async fn graph() -> Graph {
         ),
     )
     .await;
-    receipt(&f, "rc1", "run2", Some("snap1"), &[("offered", &r2), ("delivered", &r2)]).await;
+    receipt(
+        &f,
+        "rc1",
+        "run2",
+        Some("snap1"),
+        &[("offered", &r2), ("delivered", &r2)],
+    )
+    .await;
     receipt(&f, "rc2", "run3", None, &[("offered", &r1)]).await;
     Graph { f, r1, r2, r3 }
 }
@@ -312,7 +324,9 @@ async fn trace(
 }
 
 async fn full(f: &Fixture, source: &TaintSource) -> Vec<TaintItem> {
-    let page = trace(f, source, None, TaintLimits::default()).await.unwrap();
+    let page = trace(f, source, None, TaintLimits::default())
+        .await
+        .unwrap();
     assert!(!page.truncated && page.next_cursor.is_none());
     page.items
 }
@@ -351,13 +365,23 @@ async fn the_closure_follows_six_edges_and_lists_eight_roles() {
     let digests: Vec<bool> = items.iter().map(|i| i.digest.is_some()).collect();
     assert_eq!(
         digests,
-        [true, true, false, false, true, true, false, false, true, true]
+        [
+            true, true, false, false, true, true, false, false, true, true
+        ]
     );
     assert_eq!(items[8].digest.as_deref(), Some("e".repeat(64).as_str()));
     for item in &items {
         let value = serde_json::to_value(item).unwrap();
-        let keys: BTreeSet<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, BTreeSet::from(["digest", "id", "kind", "role", "state"]));
+        let keys: BTreeSet<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["digest", "id", "kind", "role", "state"])
+        );
         assert!(!value.to_string().contains("secret text"));
     }
     assert_eq!(before, counts(&g.f).await);
@@ -380,7 +404,12 @@ async fn a_run_and_an_ingest_expand_to_what_they_wrote() {
         lines(&ingested),
         [
             (TaintKind::Ingest, "i3", TaintRole::Root, Some("committed")),
-            (TaintKind::Record, g.r3.as_str(), TaintRole::Root, Some("active")),
+            (
+                TaintKind::Record,
+                g.r3.as_str(),
+                TaintRole::Root,
+                Some("active")
+            ),
         ]
     );
     assert_eq!(ingested[0].digest.as_deref(), Some("a".repeat(64).as_str()));
@@ -418,18 +447,16 @@ async fn other_namespaces_banks_and_roles_see_nothing() {
     let r1 = source(TaintSourceKind::Record, &g.r1);
     let limits = TaintLimits::default();
     let other = admin("m");
-    let refused = g
-        .f
-        .store
-        .trace_memory_taint(&other, &g.f.bank, &r1, None, limits)
-        .await;
+    let refused =
+        g.f.store
+            .trace_memory_taint(&other, &g.f.bank, &r1, None, limits)
+            .await;
     assert!(matches!(refused, Err(Error::NotFound)), "{refused:?}");
     let agent = Context::new("n", "agent", Role::Agent).unwrap();
-    let refused = g
-        .f
-        .store
-        .trace_memory_taint(&agent, &g.f.bank, &r1, None, limits)
-        .await;
+    let refused =
+        g.f.store
+            .trace_memory_taint(&agent, &g.f.bank, &r1, None, limits)
+            .await;
     assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
     for missing in [
         source(TaintSourceKind::Record, &rec(9)),
@@ -439,11 +466,10 @@ async fn other_namespaces_banks_and_roles_see_nothing() {
         let refused = trace(&g.f, &missing, None, limits).await;
         assert!(matches!(refused, Err(Error::NotFound)), "{refused:?}");
     }
-    let refused = g
-        .f
-        .store
-        .trace_memory_taint(&admin("n"), "bank_absent", &r1, None, limits)
-        .await;
+    let refused =
+        g.f.store
+            .trace_memory_taint(&admin("n"), "bank_absent", &r1, None, limits)
+            .await;
     assert!(matches!(refused, Err(Error::NotFound)), "{refused:?}");
 
     // A record of another namespace named by an edge of this one.
@@ -480,7 +506,10 @@ async fn a_broken_edge_refuses_the_whole_report() {
         assert!(trace(&g.f, &r1, None, TaintLimits::default()).await.is_ok());
         sql(&g.f, case.replace("R1", &g.r1)).await;
         let refused = trace(&g.f, &r1, None, TaintLimits::default()).await;
-        assert!(matches!(refused, Err(Error::Conflict(_))), "{case}: {refused:?}");
+        assert!(
+            matches!(refused, Err(Error::Conflict(_))),
+            "{case}: {refused:?}"
+        );
     }
 }
 
@@ -533,10 +562,17 @@ async fn pages_join_to_the_whole_report_and_a_cursor_is_bound() {
         (&other_source, first.as_str()),
     ] {
         let refused = trace(&g.f, source, Some(cursor), three).await;
-        assert!(matches!(refused, Err(Error::Invalid(_))), "{cursor}: {refused:?}");
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "{cursor}: {refused:?}"
+        );
     }
     // The served items changed: continuing would skip or repeat.
-    sql(&g.f, "DELETE FROM memory_recall_receipt_items WHERE receipt_id='rc2'".into()).await;
+    sql(
+        &g.f,
+        "DELETE FROM memory_recall_receipt_items WHERE receipt_id='rc2'".into(),
+    )
+    .await;
     let refused = trace(&g.f, &r1, Some(&cursors[1]), three).await;
     assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
 }
@@ -550,7 +586,10 @@ async fn the_walk_has_a_node_limit() {
         walk_nodes: items,
         ..TaintLimits::default()
     };
-    assert_eq!(trace(&g.f, &r1, None, exact).await.unwrap().items.len(), items);
+    assert_eq!(
+        trace(&g.f, &r1, None, exact).await.unwrap().items.len(),
+        items
+    );
     let short = TaintLimits {
         walk_nodes: items - 1,
         ..TaintLimits::default()

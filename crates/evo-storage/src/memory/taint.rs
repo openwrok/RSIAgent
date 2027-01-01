@@ -114,7 +114,10 @@ impl Cursor {
             return Err(refused());
         };
         let hex = |value: &str| {
-            value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         };
         let number: usize = offset.parse().map_err(|_| refused())?;
         if number == 0 || number.to_string() != offset || !hex(binding) || !hex(prefix) {
@@ -133,6 +136,19 @@ fn binding(ctx: &Context, bank_id: &str, source: &TaintSource) -> Result<String>
         "namespace": ctx.namespace(), "bank_id": bank_id, "source": source}))
 }
 
+/// Refuses a cursor that cannot belong to this request, before any read.
+pub fn check_taint_cursor(
+    ctx: &Context,
+    bank_id: &str,
+    source: &TaintSource,
+    cursor: &str,
+) -> Result<()> {
+    if Cursor::parse(cursor)?.binding != binding(ctx, bank_id, source)? {
+        return Err(Error::Invalid("invalid_input".into()));
+    }
+    Ok(())
+}
+
 /// The chain of digests over the identity of the items already served.
 fn chain(previous: &str, item: &TaintItem) -> Result<String> {
     canonical_fingerprint(&json!([previous, item.kind, item.id, item.role]))
@@ -144,10 +160,18 @@ fn broken(what: &str) -> Error {
 
 /// A node still to be expanded.
 enum Node {
-    Record { bank_id: String, id: String },
-    Run { id: String },
+    Record {
+        bank_id: String,
+        id: String,
+    },
+    Run {
+        id: String,
+    },
     /// A dependency node the report has no kind for; only walked through.
-    Other { kind: String, id: String },
+    Other {
+        kind: String,
+        id: String,
+    },
 }
 
 struct Walk<'a, 't> {
@@ -458,7 +482,13 @@ impl Walk<'_, '_> {
                     return Err(Error::NotFound);
                 };
                 self.visit("run", &source.id)?;
-                self.list(TaintKind::Run, &source.id, None, Some(state), TaintRole::Root);
+                self.list(
+                    TaintKind::Run,
+                    &source.id,
+                    None,
+                    Some(state),
+                    TaintRole::Root,
+                );
                 self.queue.push_back(Node::Run {
                     id: source.id.clone(),
                 });

@@ -667,6 +667,12 @@ pub enum ManagementMemoryResultV2 {
         records_archived: u64,
         export_file: Option<String>,
     },
+    /// One page of `memory.taint.trace`, which reads only.
+    MemoryTaintTraced {
+        items: Vec<memory::taint::TaintItem>,
+        truncated: bool,
+        next_cursor: Option<String>,
+    },
 }
 
 /// Closed management results of `service.register` (plan2:AM-38, plan2:H2-09).
@@ -1877,6 +1883,11 @@ fn memory_result_binding_is_valid(job: &ManagementJobV2) -> bool {
                     .as_deref()
                     .is_none_or(|path| !path.is_empty() && !path.contains('\0'))
         }
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryTaintTraced {
+            truncated,
+            next_cursor,
+            ..
+        })) => job.operation == "memory.taint.trace" && *truncated == next_cursor.is_some(),
         _ => true,
     }
 }

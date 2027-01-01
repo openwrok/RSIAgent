@@ -829,6 +829,7 @@ enum ParsedRequest {
     HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
     MemoryRecordsArchive(Box<memory_records_archive::MemoryRecordsArchiveRequest>),
     MemoryCleanupRun(Box<memory_cleanup::MemoryCleanupRunRequest>),
+    MemoryTaintTrace(Box<memory_taint::MemoryTaintTraceRequest>),
 }
 
 impl<'de> Deserialize<'de> for ParsedRequest {
@@ -888,6 +889,7 @@ impl<'de> Deserialize<'de> for ParsedRequest {
             HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
             MemoryRecordsArchive(Box<memory_records_archive::MemoryRecordsArchiveRequest>),
             MemoryCleanupRun(Box<memory_cleanup::MemoryCleanupRunRequest>),
+            MemoryTaintTrace(Box<memory_taint::MemoryTaintTraceRequest>),
         }
         Ok(
             match serde_json::from_value::<Other>(value).map_err(serde::de::Error::custom)? {
@@ -940,6 +942,7 @@ impl<'de> Deserialize<'de> for ParsedRequest {
                 Other::HostSurfaceRegister(value) => Self::HostSurfaceRegister(value),
                 Other::MemoryRecordsArchive(value) => Self::MemoryRecordsArchive(value),
                 Other::MemoryCleanupRun(value) => Self::MemoryCleanupRun(value),
+                Other::MemoryTaintTrace(value) => Self::MemoryTaintTrace(value),
             },
         )
     }
@@ -2132,6 +2135,7 @@ impl ParsedRequest {
             Self::HostSurfaceRegister(request) => &request.request_key,
             Self::MemoryRecordsArchive(request) => &request.request_key,
             Self::MemoryCleanupRun(request) => &request.request_key,
+            Self::MemoryTaintTrace(request) => &request.request_key,
         }
     }
 }
@@ -2189,7 +2193,8 @@ async fn persist_management_with_approval_presence(
     // that Agent and Host get `forbidden` (plan2:AM-27); wired views require
     // the synchronous read-only entry rather than async job submission.
     let wired_phase2_async = memory_records_archive::OPERATIONS.contains(&entry.name)
-        || memory_cleanup::OPERATIONS.contains(&entry.name);
+        || memory_cleanup::OPERATIONS.contains(&entry.name)
+        || memory_taint::OPERATIONS.contains(&entry.name);
     if entry.plan2_clause.is_some() && !wired_phase2_async {
         if entry.role == evo_core::management_registry::RoleRequirement::ViewReader {
             ctx.require(&[Role::Admin, Role::Evaluator])?;
@@ -2319,6 +2324,9 @@ async fn persist_management_with_approval_presence(
     }
     if let ParsedRequest::MemoryCleanupRun(cleanup) = &request {
         memory_cleanup::precheck_submit(ctx, &mut session, cleanup).await?;
+    }
+    if let ParsedRequest::MemoryTaintTrace(trace) = &request {
+        memory_taint::precheck_submit(ctx, &mut session, trace).await?;
     }
     session
         .admit_capacity(&[(evo_core::capacity::CapacityItem::ManagementJobRecord, 1)])
@@ -3161,6 +3169,10 @@ impl JobOutcome {
             // Probe-compose enable/disable facts commit the persisted
             // terminal management job state and audit record in one transaction.
             Some(ManagementResultV2::ProbeCompose(_)) => true,
+            // A taint trace reads only.
+            Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryTaintTraced {
+                ..
+            })) => false,
             // Memory record archival and cleanup commit paged memory updates
             // and their terminal management job state and audit record.
             Some(ManagementResultV2::Memory(_)) => true,
@@ -4331,6 +4343,9 @@ async fn execute_request_with_smoke_and_approval(
                 memory_records_archive::execute(ctx, store, claimed.clone(), *request, control)
             })
             .await;
+        }
+        ParsedRequest::MemoryTaintTrace(request) => {
+            memory_taint::execute(ctx, store, claimed.clone(), *request, control).await
         }
         ParsedRequest::MemoryCleanupRun(request) => {
             return crate::boxed(|| {
@@ -7817,6 +7832,9 @@ fn validate_request_authority(ctx: &Context, request: &ParsedRequest) -> Result<
         ParsedRequest::MemoryRecordsArchive(request) => {
             memory_records_archive::validate(ctx, request)?;
         }
+        ParsedRequest::MemoryTaintTrace(request) => {
+            memory_taint::validate(ctx, request)?;
+        }
         ParsedRequest::MemoryCleanupRun(request) => {
             memory_cleanup::validate(ctx, request)?;
         }
@@ -9547,7 +9565,7 @@ async fn consumer_progress(
     }
     if matches!(
         record.identity().operation,
-        "memory.records.archive" | "memory.cleanup.run"
+        "memory.records.archive" | "memory.cleanup.run" | "memory.taint.trace"
     ) {
         if is_terminal(record.identity().state)
             && matches!(record.result(), Some(ManagementResultV2::Memory(_)))
@@ -10279,7 +10297,8 @@ async fn consumer_progress(
         | ParsedRequest::DevelopmentProbeComposeDisable(_)
         | ParsedRequest::HostSurfaceRegister(_)
         | ParsedRequest::MemoryRecordsArchive(_)
-        | ParsedRequest::MemoryCleanupRun(_) => Ok(ConsumerProgress::NotCommitted),
+        | ParsedRequest::MemoryCleanupRun(_)
+        | ParsedRequest::MemoryTaintTrace(_) => Ok(ConsumerProgress::NotCommitted),
         ParsedRequest::ExportComplete(request) => {
             // A published tree whose SQL completion did not commit is an
             // exact-effect question, never an empty-failure guess: only the
@@ -12027,6 +12046,9 @@ fn stored_result_has_side_effect(result: Option<&ManagementResultV2>) -> bool {
         Some(ManagementResultV2::ServiceRegistration(_)) => true,
         Some(ManagementResultV2::DevelopmentControl(_)) => true,
         Some(ManagementResultV2::HostSurface(_)) => true,
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryTaintTraced {
+            ..
+        })) => false,
         Some(ManagementResultV2::Memory(_)) => true,
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
@@ -12383,6 +12405,11 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
                     .map_err(|_| Error::Invalid("invalid_input".into()))?,
             )));
         }
+        "memory.taint.trace" => {
+            return Ok(ParsedRequest::MemoryTaintTrace(Box::new(
+                serde_json::from_value(payload).map_err(|_| invalid())?,
+            )));
+        }
         "memory.cleanup.run" => {
             return Ok(ParsedRequest::MemoryCleanupRun(Box::new(
                 serde_json::from_value(payload)
@@ -12440,7 +12467,9 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         ParsedRequest::ServiceRegister(_) => unreachable!("service.register returns early"),
         ParsedRequest::DevelopmentControlRegister(request) => &request.schema_version,
         ParsedRequest::HostSurfaceRegister(request) => &request.schema,
-        ParsedRequest::MemoryRecordsArchive(_) | ParsedRequest::MemoryCleanupRun(_) => {
+        ParsedRequest::MemoryRecordsArchive(_)
+        | ParsedRequest::MemoryCleanupRun(_)
+        | ParsedRequest::MemoryTaintTrace(_) => {
             return Ok(parsed);
         }
     };
@@ -12669,7 +12698,9 @@ async fn private_dependencies(
         | ParsedRequest::DevelopmentProbeComposeDisable(_)
         | ParsedRequest::HostSurfaceRegister(_)
         | ParsedRequest::MemoryRecordsArchive(_)
-        | ParsedRequest::MemoryCleanupRun(_) => {}
+        | ParsedRequest::MemoryCleanupRun(_)
+        // A trace has to stay possible after its source is revoked.
+        | ParsedRequest::MemoryTaintTrace(_) => {}
         ParsedRequest::AssetHandoff(request) => {
             dependencies.push(("artifact".into(), request.staged_asset_id.clone()));
             dependencies.push(("artifact".into(), request.candidate_id.clone()));
@@ -13555,7 +13586,10 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             records_archived: *records_archived,
             export_file: export_file.clone(),
         }],
-        Some(ManagementResultV2::Original(
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryTaintTraced {
+            ..
+        }))
+        | Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
         ))
@@ -13892,6 +13926,7 @@ mod tests {
         let wired_async = [
             memory_records_archive::OPERATIONS[0],
             memory_cleanup::OPERATIONS[0],
+            memory_taint::OPERATIONS[0],
         ];
         for name in names {
             if wired_async.contains(&name) {
