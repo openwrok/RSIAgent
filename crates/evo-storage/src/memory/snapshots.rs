@@ -93,7 +93,6 @@ struct ArchivedRun {
 pub(super) struct HostRun {
     pub owner: String,
     pub session_id: Option<String>,
-    pub ingress: Option<&'static str>,
     pub archived: bool,
 }
 
@@ -106,14 +105,6 @@ impl HostRun {
             .filter(|s| !s.is_empty() && !self.owner.is_empty())
             .ok_or_else(|| MemoryError::refused("session_scope_unavailable"))?;
         Ok(session_scope_id(ctx.namespace(), &self.owner, session)?)
-    }
-}
-
-fn ingress_name(value: &str) -> Result<&'static str> {
-    match value {
-        "http" => Ok("http"),
-        "mcp_bridge" => Ok("mcp_bridge"),
-        _ => Err(Error::Internal),
     }
 }
 
@@ -148,17 +139,11 @@ impl Session {
             if run.id != run_id {
                 return Err(Error::NotFound.into());
             }
-            let ingress = run
-                .ingress
-                .as_ref()
-                .map(|v| ingress_name(v.as_str().ok_or(Error::Internal)?))
-                .transpose()?;
             (
                 run.host_class,
                 HostRun {
                     owner: run.owner,
                     session_id: run.session_id,
-                    ingress,
                     archived: true,
                 },
             )
@@ -167,13 +152,11 @@ impl Session {
                 return Err(Error::NotFound.into());
             }
             let run = service_run_body(&value).ok_or(Error::NotFound)?;
-            let ingress = value["ingress"].as_str().map(ingress_name).transpose()?;
             (
                 run.host_class,
                 HostRun {
                     owner: run.owner,
                     session_id: run.session_id,
-                    ingress,
                     archived: false,
                 },
             )

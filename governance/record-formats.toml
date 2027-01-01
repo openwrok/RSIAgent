@@ -410,6 +410,11 @@ reason = "registration file committed to the repository; not a stored record"
 anchor = "plan2:P2-1"
 
 [[not_a_format_added]]
+name = "rsia.memory_snapshot_request.v1"
+reason = "wire request of the host memory snapshot route and preimage of its request digest; not a stored record"
+anchor = "plan2:RV-61"
+
+[[not_a_format_added]]
 name = "rsia.model_routing_policy.v1"
 reason = "content of model_routing_policies table rows and preimage of the policy digest, not an object node; the migration guard and the time column registration cover the table"
 anchor = "plan2:AM-29"
@@ -582,6 +587,16 @@ class = "stored"
 capacity = ""
 cleanup = "keep_metadata"
 occurrence_time = "archived_at_ms:ms"
+
+[format.named_only]
+reason = "the host memory routes only recognise the archived form in order to refuse or scope it; nothing writes it yet"
+anchor = "plan2:D-84"
+pattern = '"rsia\.service_run_archive\.v1"|ARCHIVED_RUN_SCHEMA'
+
+[format.named_only.sites]
+"crates/evo-storage/src/memory/host_fixture.rs::archived_run" = 1
+"crates/evo-storage/src/memory/snapshots.rs::const ARCHIVED_RUN_SCHEMA" = 1
+"crates/evo-storage/src/memory/snapshots.rs::host_run" = 1
 
 [[format]]
 schema = "rsia.memory_acceptance.v1"

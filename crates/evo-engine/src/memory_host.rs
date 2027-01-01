@@ -326,4 +326,67 @@ mod tests {
             assert!(parse_renew_request(&raw).is_err(), "{key}");
         }
     }
+
+    #[tokio::test]
+    async fn the_service_commits_once_and_refuses_another_host() {
+        use crate::service::HostService;
+        use evo_core::Role;
+        use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("host.sqlite3")).await.unwrap();
+        let host = Context::new("n", "reference-host-gateway", Role::Host).unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        let bank = session
+            .create_memory_bank(
+                &admin,
+                InstanceKind::PersistentDev,
+                &CreateBankRequest {
+                    request_key: "create".into(),
+                    repo_id: "repo".into(),
+                    bank_label: "main".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        let service = HostService::new(store, host.clone()).unwrap();
+        let attribution = HostAttribution {
+            actor_host: "h".into(),
+            actor_host_class: "claude-code".into(),
+        };
+        let mut raw = snapshot(json!(["proj"]));
+        raw["bank_id"] = json!(bank.bank_id);
+        raw["bank_epoch_id"] = json!(bank.bank_epoch_id);
+        let request = parse_snapshot_request(&raw).unwrap();
+
+        let other = Context::new("n", "someone", Role::Host).unwrap();
+        assert!(matches!(
+            service
+                .memory_snapshot(&other, &attribution, request.clone())
+                .await,
+            Err(MemoryHostError::Store(Error::Forbidden))
+        ));
+        let first = service
+            .memory_snapshot(&host, &attribution, request.clone())
+            .await
+            .unwrap();
+        assert!(!first.replayed);
+        let again = service
+            .memory_snapshot(&host, &attribution, request)
+            .await
+            .unwrap();
+        assert!(again.replayed);
+        assert_eq!(again.snapshot_id, first.snapshot_id);
+        let renew = parse_renew_request(&json!({"snapshot_id": first.snapshot_id,
+            "bank_epoch_id": bank.bank_epoch_id, "extend_secs": 86_400}))
+        .unwrap();
+        let renewed = service
+            .memory_snapshot_renew(&host, &attribution, renew)
+            .await
+            .unwrap();
+        assert!(renewed.expires_at_ms > first.expires_at_ms);
+    }
 }
