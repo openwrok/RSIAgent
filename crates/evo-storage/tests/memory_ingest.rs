@@ -13,7 +13,8 @@ use evo_storage::memory::banks::{
 use evo_storage::memory::error::MemoryError;
 use evo_storage::memory::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
 use evo_storage::memory::ingest::{
-    CodeRoundInput, IngestCandidate, IngestInput, IngestResponse, IngestStatus,
+    CodeRoundInput, IngestCandidate, IngestInput, IngestPreflight, IngestPreflightRequest,
+    IngestResponse, IngestStatus,
 };
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
 use serde_json::{Value, json};
@@ -1408,4 +1409,80 @@ async fn a_replay_answers_the_first_response_after_a_tombstone_of_its_record() {
     assert!(replay.replayed);
     assert_eq!(replay.records, first.records);
     assert_eq!(state(&f).await, before);
+}
+
+#[tokio::test]
+async fn preflight_directly_enforces_bank_extraction_switch_and_service_run_snapshot_edge() {
+    let f = fixture().await;
+
+    // 1. Bank extraction_enabled = false must be rejected directly by read-only preflight
+    //    before any off-lock extraction or write transaction begins.
+    extraction(&f, "off-preflight", false).await;
+    let req = IngestPreflightRequest {
+        bank_id: f.bank.clone(),
+        bank_epoch_id: f.epoch.clone(),
+        ingest_id: "preflight-ext-switch".into(),
+        run_id: "run1".into(),
+        scope_id: "project".into(),
+        payload_sha256: "a".repeat(64),
+        actor_host_class: "claude".into(),
+    };
+    let err = f
+        .store
+        .preflight_memory_ingest(&host("n"), &req)
+        .await
+        .unwrap_err();
+    match err {
+        MemoryError::Refused(refusal) => assert_eq!(refusal.code, "extraction_disabled"),
+        other => panic!("expected extraction_disabled refusal from preflight, got {other:?}"),
+    }
+
+    extraction(&f, "on-preflight", true).await;
+    let proceed = f
+        .store
+        .preflight_memory_ingest(&host("n"), &req)
+        .await
+        .unwrap();
+    assert_eq!(
+        proceed,
+        IngestPreflight::Proceed {
+            resolved_scope_id: "project".into(),
+        }
+    );
+
+    // 2. A ServiceRun artifact missing its `run -> snapshot` dependency edge must be rejected
+    //    directly by read-only preflight with NotFound, and accepted once the edge exists.
+    let unlinked = service_run_body("run-preflight-unlinked", Some("claude"), Some("http"));
+    put(&f, "n", "artifact", "run-preflight-unlinked", &unlinked).await;
+    let unlinked_req = IngestPreflightRequest {
+        bank_id: f.bank.clone(),
+        bank_epoch_id: f.epoch.clone(),
+        ingest_id: "preflight-edge".into(),
+        run_id: "run-preflight-unlinked".into(),
+        scope_id: "project".into(),
+        payload_sha256: "b".repeat(64),
+        actor_host_class: "claude".into(),
+    };
+    let err = f
+        .store
+        .preflight_memory_ingest(&host("n"), &unlinked_req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MemoryError::Store(Error::NotFound)),
+        "expected NotFound from preflight for unlinked run, got {err:?}"
+    );
+
+    chain(&f, &["run-preflight-unlinked", "snap-shared"]).await;
+    let proceed = f
+        .store
+        .preflight_memory_ingest(&host("n"), &unlinked_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        proceed,
+        IngestPreflight::Proceed {
+            resolved_scope_id: "project".into(),
+        }
+    );
 }

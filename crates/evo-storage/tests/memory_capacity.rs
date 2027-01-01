@@ -50,7 +50,7 @@ const MEMORY_TABLES: [&str; 11] = [
 
 // ---------------------------------------------------------------------------
 // Global sqlx::query recorder used by the write-transaction query-log test.
-// Only stores opened with `Store::open_with_seams_and_query_log` emit events.
+// Only stores opened with `Store::open_for_query_log_test` emit events.
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -244,7 +244,7 @@ async fn empty_store(
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rsia.sqlite3");
     let store = if log_queries {
-        Store::open_with_seams_and_query_log(&path, fixed_clock(), limits)
+        Store::open_for_query_log_test(&path, fixed_clock(), limits)
             .await
             .unwrap()
     } else {
@@ -322,7 +322,7 @@ fn service_run_body(id: &str, session_id: Option<&str>) -> Value {
         "status": "prepared",
         "source": "trusted_host_snapshot",
         "created_at": 1,
-        "host_class": "claude",
+        "host_class": "host-class",
         "ingress": "http"
     });
     if let Some(sid) = session_id {
@@ -341,6 +341,10 @@ async fn put_run(f: &Fixture, id: &str, session_id: Option<&str>) {
             "admin",
             &service_run_body(id, session_id),
         )
+        .await
+        .unwrap();
+    session
+        .put_edge(&admin("n"), "artifact", id, "artifact", "snap_root")
         .await
         .unwrap();
     session.commit().await.unwrap();
@@ -465,7 +469,7 @@ fn ingest_input(f: &Fixture, ingest_id: &str, candidates: Vec<IngestCandidate>) 
         role_tag: "coder".into(),
         payload_sha256: digest(),
         actor_host: "host-1".into(),
-        actor_host_class: "claude".into(),
+        actor_host_class: "host-class".into(),
         echo_spans_json: "[]".into(),
         echo_spans_truncated: false,
         redactions: BTreeMap::new(),
@@ -492,7 +496,13 @@ fn sample_round(step_key: &str, patch: String) -> CodeRoundInput {
 
 async fn try_ingest(f: &Fixture, input: &IngestInput) -> Result<IngestResponse, MemoryError> {
     let mut session = f.store.session().await.unwrap();
-    let out = session.ingest_memory_trace(&host("n"), input).await;
+    let out = session
+        .ingest_memory_trace(
+            evo_core::extraction_permit::ExtractionPermit::test_only_bypass_kill_switch(),
+            &host("n"),
+            input,
+        )
+        .await;
     // Commit even after refusal so any leak inside the transaction would stick.
     session.commit().await.unwrap();
     out
@@ -584,7 +594,7 @@ async fn seed_ingests(f: &Fixture, count: u64) {
         &format!(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{count})
              INSERT INTO memory_ingests(bank_id,bank_epoch_id,ingest_id,actor_host,actor_host_class,run_id,scope_id,role_tag,payload_sha256,candidate_ids_json,status,first_response_json,recorded_at_ms)
-             SELECT '{bank}','{epoch}','seed_ing_'||i,'host-1','claude','run1','project','coder','{d}','[]','no_candidates','{{}}',0 FROM n",
+             SELECT '{bank}','{epoch}','seed_ing_'||i,'host-1','host-class','run1','project','coder','{d}','[]','no_candidates','{{}}',0 FROM n",
             bank = f.bank,
             epoch = f.epoch,
             d = digest()
@@ -1938,7 +1948,7 @@ async fn memory_bank_counters_equal_the_row_counts() {
             "INSERT INTO memory_snapshots(snapshot_id,bank_id,bank_epoch_id,freeze_request_id,allowed_scopes_json,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,index_version,initial_lease_secs,request_digest,first_response_digest,created_at_ms,expires_at_ms)
              VALUES('snap_q','{bank}','{epoch}','fr_q','[\"project\"]',1,0,'x','v',60,'{d}','{d}',{old},{exp});
              INSERT INTO memory_recall_receipts(receipt_id,bank_id,bank_epoch_id,snapshot_id,actor,actor_host_class,request_key,request_payload_sha256,run_id,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,memory_context_sha256,policy_digest,offered_count,delivered_count,recorded_at_ms)
-             VALUES('rcpt_q','{bank}','{epoch}','snap_q','h','claude','rk_q','{d}','run1',1,0,'x',NULL,'p',1,0,{very_old});
+             VALUES('rcpt_q','{bank}','{epoch}','snap_q','h','host-class','rk_q','{d}','run1',1,0,'x',NULL,'p',1,0,{very_old});
              INSERT INTO memory_recall_receipt_items(receipt_id,bank_id,role,rank,record_id)
              VALUES('rcpt_q','{bank}','offered',1,'{sess_rec_id}');",
             bank = f.bank,

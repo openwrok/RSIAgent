@@ -531,6 +531,7 @@ async fn observer_is_refused_403_on_every_non_view_route_and_operation_even_with
         ("POST", "/v1/host/trace"),
         ("POST", "/v1/host/snapshot"),
         ("POST", "/v1/host/application"),
+        ("POST", "/v1/host/memory/ingest_trace"),
         ("POST", "/v1/manage/control.review"),
         ("GET", "/v1/manage/jobs/job-a-00"),
         ("POST", "/v1/manage/jobs/job-a-00/cancel"),
