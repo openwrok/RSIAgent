@@ -4568,7 +4568,7 @@ async fn run_optimization_management(
         _ => None,
     };
     let (runtime, evaluator, inputs, budget) =
-        match crate::boxed(|| prepare_optimization(ctx, store, &job, &request, runtime)).await {
+        match crate::boxed(|| prepare_optimization(ctx, store, job, &request, runtime)).await {
             Ok(Ok(prepared)) => prepared,
             // Nothing has been reserved or sent.
             Ok(Err(code)) => {
