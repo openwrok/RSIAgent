@@ -55,7 +55,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
-        "execute_request_with_smoke_and_approval",
+        "execute_request_with_runtime",
         2,
         AfterClosing("worker outcome, persisted only by finish_observed_worker"),
     ),

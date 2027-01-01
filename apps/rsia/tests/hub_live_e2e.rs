@@ -428,6 +428,7 @@ async fn seed_live_database(db_path: &Path, ns: &str) {
         expected_parent_release_id: None,
         expected_pointer_epoch: 1,
         state: PersistentReleaseState::Active,
+        delivery_environment_digest: None,
     };
     let ptr = PersistentProfilePointer {
         id: "profile-pointer-views-profile".into(),

@@ -574,6 +574,7 @@ mod tests {
                 expected_parent_release_id: None,
                 expected_pointer_epoch: ep,
                 state: PersistentReleaseState::RolledBack,
+                delivery_environment_digest: None,
             };
             session
                 .put(&admin, "release", &rid, "admin-1", &rel)
