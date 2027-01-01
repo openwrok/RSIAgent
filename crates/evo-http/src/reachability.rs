@@ -367,7 +367,7 @@ pub fn evaluate_freshness(
     Ok(())
 }
 
-/// Checks D-49 condition 2: every registered `host_class` in `identity_host_classes`
+/// Checks plan2:D-49 condition 2: every registered `host_class` in `identity_host_classes`
 /// has all 6 `(admin|formal, env|file|os_entry)` entries with `reachable == false`
 /// (plan2:D-49, plan2:MT-11).
 #[must_use]
@@ -424,7 +424,7 @@ pub const fn current_supported_platform() -> Option<&'static str> {
     }
 }
 
-/// Evaluates all four D-49 conditions for `self_approval_prevented`.
+/// Evaluates all four plan2:D-49 conditions for `self_approval_prevented`.
 /// Always returns `false` while [`PRESENCE_VERIFIED_PLATFORMS`] is empty.
 #[must_use]
 pub fn evaluate_self_approval_prevented(
@@ -654,7 +654,7 @@ impl ReachabilityState {
     }
 
     /// Evaluates the live `/v2/health` `credential_reachability` payload and
-    /// D-49 condition-2 result against the current clock without re-reading disk.
+    /// plan2:D-49 condition-2 result against the current clock without re-reading disk.
     #[must_use]
     pub fn evaluate(
         &self,
