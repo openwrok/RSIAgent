@@ -796,11 +796,11 @@ async fn loopback_requests_bypass_configured_proxies_and_deliver_zero_proxy_requ
 
         let smoke =
             BoundedChatSmokeTransport::with_credential_lookup(|_| Some("smoke-secret".into()));
-        let localhost_endpoint = v4_endpoint.replace("127.0.0.1", "localhost");
-        let localhost_outcome = smoke.send(&smoke_spec_for(&localhost_endpoint)).await;
+        let shorthand_endpoint = v4_endpoint.replace("127.0.0.1", "127.1");
+        let shorthand_outcome = smoke.send(&smoke_spec_for(&shorthand_endpoint)).await;
         assert!(
-            matches!(localhost_outcome, SmokeOutcome::Passed(_)),
-            "localhost bounded chat call must bypass HTTP_PROXY: {localhost_outcome:?}"
+            matches!(shorthand_outcome, SmokeOutcome::Passed(_)),
+            "127.1 normalized loopback bounded chat call must bypass HTTP_PROXY: {shorthand_outcome:?}"
         );
 
         let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -889,6 +889,18 @@ async fn external_endpoints_continue_using_configured_proxies() {
             matches!(https_outcome, SmokeOutcome::Uncertain),
             "proxied external HTTPS 502 must resolve as Uncertain: {https_outcome:?}"
         );
+        for non_loopback in [
+            "http://0.0.0.0:1/v1/chat/completions",
+            "http://[::]:1/v1/chat/completions",
+            "http://localhost:18080/v1/chat/completions",
+            "http://model.localhost:18080/v1/chat/completions",
+        ] {
+            let outcome = smoke.send(&smoke_spec_for(non_loopback)).await;
+            assert!(
+                matches!(outcome, SmokeOutcome::Uncertain),
+                "proxied non-loopback endpoint {non_loopback} must resolve as Uncertain: {outcome:?}"
+            );
+        }
         return;
     }
 
@@ -925,8 +937,8 @@ async fn external_endpoints_continue_using_configured_proxies() {
     let seen = proxy.requests();
     assert_eq!(
         seen.len(),
-        2,
-        "external HTTP and HTTPS endpoints must continue honoring configured proxies, saw: {seen:?}"
+        6,
+        "external, unspecified, and localhost endpoints must continue honoring configured proxies, saw: {seen:?}"
     );
     assert!(
         seen[0].starts_with("POST http://198.51.100.1:18080/v1/chat/completions "),
@@ -937,5 +949,25 @@ async fn external_endpoints_continue_using_configured_proxies() {
         seen[1].starts_with("CONNECT provider.example.invalid:8443 "),
         "unexpected external HTTPS proxy request line: {:?}",
         seen[1]
+    );
+    assert!(
+        seen[2].starts_with("POST http://0.0.0.0:1/v1/chat/completions "),
+        "unexpected 0.0.0.0 proxy request line: {:?}",
+        seen[2]
+    );
+    assert!(
+        seen[3].starts_with("POST http://[::]:1/v1/chat/completions "),
+        "unexpected [::] proxy request line: {:?}",
+        seen[3]
+    );
+    assert!(
+        seen[4].starts_with("POST http://localhost:18080/v1/chat/completions "),
+        "unexpected localhost proxy request line: {:?}",
+        seen[4]
+    );
+    assert!(
+        seen[5].starts_with("POST http://model.localhost:18080/v1/chat/completions "),
+        "unexpected model.localhost proxy request line: {:?}",
+        seen[5]
     );
 }

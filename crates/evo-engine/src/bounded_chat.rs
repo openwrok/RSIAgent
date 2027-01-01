@@ -76,17 +76,12 @@ pub(crate) fn is_loopback_url(url: &reqwest::Url) -> bool {
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         return ip.is_loopback();
     }
-    let ipv6_candidate = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = ipv6_candidate.parse::<std::net::Ipv6Addr>() {
+    if let Some(ipv6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = ipv6.parse::<std::net::Ipv6Addr>()
+    {
         return ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
     }
-    let domain = host.strip_suffix('.').unwrap_or(host);
-    domain.eq_ignore_ascii_case("localhost")
-        || (domain.len() > ".localhost".len()
-            && domain[domain.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+    false
 }
 
 pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<BoundedChatResponse> {
