@@ -132,6 +132,8 @@ class WorkspacePublishAndDenylistTests(unittest.TestCase):
             ("mig_0009_orca", "crates/evo-storage/migrations/0009_memory_substrate.sql", "-- orca table\n", "orca"),
             ("mig_0010_orca_snake", "crates/evo-storage/migrations/0010_model_routing.sql", "-- ORCA_POLICY\n", "orca"),
             ("bridge_filename_orca", "crates/evo-bridge/src/orca.rs", "pub fn clean() {}\n", "orca"),
+            ("checkpoint_toml_orca", "crates/rsia-checkpoint/notes.toml", 'engine = "orca"\n', "orca"),
+            ("bridge_extensionless_dispatch_id", "crates/evo-bridge/README", "legacy key dispatchId\n", "dispatchId"),
         ]
         for label, rel_path, content, expected_term in cases:
             with self.subTest(hit=label):
@@ -200,18 +202,76 @@ class WorkspacePublishAndDenylistTests(unittest.TestCase):
             (r3 / "governance" / "orchestrator-denylist.txt").write_text("orca\nORCA\n", encoding="utf-8")
             self.assertFalse(mod.check_orchestrator_denylist(r3)["ok"])
 
-            # Missing required scope directory
+            # Missing required migration file
             r4 = _make_clean_denylist_repo(base / "missing-scope")
             for p in list((r4 / "crates" / "evo-storage" / "migrations").glob("0010_*.sql")):
                 p.unlink()
             self.assertFalse(mod.check_orchestrator_denylist(r4)["ok"])
 
-            # Symlink inside scan scope
+            # Missing required scan scope directory
+            r4b = _make_clean_denylist_repo(base / "missing-dir")
+            for root_dir, subdirs, fnames in os.walk(r4b / "crates" / "rsia-checkpoint", topdown=False):
+                for fn in fnames:
+                    (Path(root_dir) / fn).unlink()
+                for sd in subdirs:
+                    (Path(root_dir) / sd).rmdir()
+            (r4b / "crates" / "rsia-checkpoint").rmdir()
+            res_missing_dir = mod.check_orchestrator_denylist(r4b)
+            self.assertFalse(res_missing_dir["ok"])
+            self.assertTrue(
+                any("missing" in err and "rsia-checkpoint" in err for err in res_missing_dir["errors"]),
+                res_missing_dir["errors"],
+            )
+
+            # Empty required scan scope directory (zero files)
+            r4c = _make_clean_denylist_repo(base / "empty-dir")
+            for root_dir, subdirs, fnames in os.walk(r4c / "crates" / "evo-bridge", topdown=False):
+                for fn in fnames:
+                    (Path(root_dir) / fn).unlink()
+                for sd in subdirs:
+                    (Path(root_dir) / sd).rmdir()
+            res_empty_dir = mod.check_orchestrator_denylist(r4c)
+            self.assertFalse(res_empty_dir["ok"])
+            self.assertTrue(
+                any("zero files" in err and "evo-bridge" in err for err in res_empty_dir["errors"]),
+                res_empty_dir["errors"],
+            )
+
+            # Symlink file inside scan scope
             r5 = _make_clean_denylist_repo(base / "sym-scope")
             ext = base / "external.rs"
             ext.write_text("pub fn x() {}\n", encoding="utf-8")
             (r5 / "crates" / "evo-bridge" / "src" / "link.rs").symlink_to(ext)
             self.assertFalse(mod.check_orchestrator_denylist(r5)["ok"])
+
+            # Symlink subdirectory inside scan scope (must fail, never silently skip)
+            r5b = _make_clean_denylist_repo(base / "sym-subdir")
+            ext_dir = base / "external-dir"
+            ext_dir.mkdir()
+            (ext_dir / "clean.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            (r5b / "crates" / "evo-bridge" / "src" / "linked_sub").symlink_to(ext_dir, target_is_directory=True)
+            res_sym_sub = mod.check_orchestrator_denylist(r5b)
+            self.assertFalse(res_sym_sub["ok"])
+            self.assertTrue(
+                any("symlink" in err and "linked_sub" in err for err in res_sym_sub["errors"]),
+                res_sym_sub["errors"],
+            )
+
+            # Top-level scan scope directory replaced by a symlink (must fail)
+            r5c = _make_clean_denylist_repo(base / "sym-top-dir")
+            for root_dir, subdirs, fnames in os.walk(r5c / "crates" / "evo-bridge", topdown=False):
+                for fn in fnames:
+                    (Path(root_dir) / fn).unlink()
+                for sd in subdirs:
+                    (Path(root_dir) / sd).rmdir()
+            (r5c / "crates" / "evo-bridge").rmdir()
+            (r5c / "crates" / "evo-bridge").symlink_to(ext_dir, target_is_directory=True)
+            res_sym_top = mod.check_orchestrator_denylist(r5c)
+            self.assertFalse(res_sym_top["ok"])
+            self.assertTrue(
+                any("symlink" in err and "evo-bridge" in err for err in res_sym_top["errors"]),
+                res_sym_top["errors"],
+            )
 
             # Non-UTF-8 bytes in scanned source file
             r6 = _make_clean_denylist_repo(base / "non-utf8")
@@ -248,6 +308,18 @@ class WorkspacePublishAndDenylistTests(unittest.TestCase):
 
             # Negative cases: second/third member violates publish == [], missing member, wrong type, bad JSON, nonzero exit
             bad_payloads = [
+                (
+                    "member_missing_publish_field",
+                    json.dumps({
+                        "workspace_members": ["id-a", "id-b"],
+                        "packages": [
+                            {"id": "id-a", "name": "rsia-checkpoint", "manifest_path": "/r/a/Cargo.toml", "publish": []},
+                            {"id": "id-b", "name": "evo-bridge", "manifest_path": "/r/b/Cargo.toml"},
+                        ],
+                    }),
+                    0,
+                    "evo-bridge",
+                ),
                 (
                     "third_member_publish_null",
                     json.dumps({
@@ -332,6 +404,99 @@ class WorkspacePublishAndDenylistTests(unittest.TestCase):
                     self.assertFalse(res_bad["ok"], f"{label} must fail publish check")
                     joined = " | ".join(res_bad["errors"]).lower()
                     self.assertIn(expected_substr.lower(), joined)
+
+    def test_cli_subprocess_exit_codes_for_publish_and_default_no_flag_mode(self) -> None:
+        script_path = str(SCRIPTS_DIR / "check_workspace_publish_and_denylist.py")
+        with tempfile.TemporaryDirectory(prefix="rsia-a104-cli-") as td:
+            base = Path(td)
+            repo = _make_clean_denylist_repo(base / "repo")
+            (repo / "Cargo.toml").write_text('[workspace]\nmembers = ["a", "b"]\n', encoding="utf-8")
+
+            ok_meta = json.dumps({
+                "workspace_members": ["id-a", "id-b"],
+                "packages": [
+                    {"id": "id-a", "name": "rsia-checkpoint", "manifest_path": "/r/a/Cargo.toml", "publish": []},
+                    {"id": "id-b", "name": "evo-bridge", "manifest_path": "/r/b/Cargo.toml", "publish": []},
+                ],
+            })
+            bad_meta = json.dumps({
+                "workspace_members": ["id-a", "id-b"],
+                "packages": [
+                    {"id": "id-a", "name": "rsia-checkpoint", "manifest_path": "/r/a/Cargo.toml", "publish": []},
+                    {"id": "id-b", "name": "evo-bridge", "manifest_path": "/r/b/Cargo.toml", "publish": None},
+                ],
+            })
+            fake_ok = _make_fake_cargo(base / "bin-ok", stdout_text=ok_meta)
+            fake_bad = _make_fake_cargo(base / "bin-bad", stdout_text=bad_meta)
+
+            # 1) --check-publish positive subprocess -> exit 0
+            p_ok = subprocess.run(
+                [sys.executable, script_path, "--repo-root", str(repo), "--check-publish", "--cargo", str(fake_ok)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            self.assertIn("WORKSPACE_PUBLISH_OK", p_ok.stdout)
+
+            # 2) --check-publish negative subprocess -> MUST exit non-zero (CI relies on exit code)
+            p_bad = subprocess.run(
+                [sys.executable, script_path, "--repo-root", str(repo), "--check-publish", "--cargo", str(fake_bad)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_bad.returncode, 0)
+            self.assertIn("A1_04_CHECK_FAIL", p_bad.stderr)
+            self.assertIn("evo-bridge", p_bad.stderr)
+
+            # 3) No check-mode flags on clean repo -> runs BOTH checks and prints both OK lines
+            p_both_ok = subprocess.run(
+                [sys.executable, script_path, "--repo-root", str(repo), "--cargo", str(fake_ok)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_both_ok.returncode, 0, p_both_ok.stderr)
+            self.assertIn("WORKSPACE_PUBLISH_OK", p_both_ok.stdout)
+            self.assertIn("ORCHESTRATOR_DENYLIST_OK", p_both_ok.stdout)
+
+            # 4) No check-mode flags when publish fails (denylist clean) -> MUST exit non-zero
+            p_default_bad_pub = subprocess.run(
+                [sys.executable, script_path, "--repo-root", str(repo), "--cargo", str(fake_bad)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_default_bad_pub.returncode, 0)
+            self.assertIn("evo-bridge", p_default_bad_pub.stderr)
+
+            # 5) No check-mode flags when denylist fails (publish clean) -> MUST exit non-zero
+            bad_deny_repo = _make_clean_denylist_repo(base / "repo-bad-deny")
+            (bad_deny_repo / "Cargo.toml").write_text('[workspace]\nmembers = ["a", "b"]\n', encoding="utf-8")
+            (bad_deny_repo / "crates" / "rsia-checkpoint" / "src" / "lib.rs").write_text(
+                'pub const BAD: &str = "orca";\n',
+                encoding="utf-8",
+            )
+            p_default_bad_deny = subprocess.run(
+                [sys.executable, script_path, "--repo-root", str(bad_deny_repo), "--cargo", str(fake_ok)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_default_bad_deny.returncode, 0)
+            self.assertIn("orca", p_default_bad_deny.stderr)
+
+            # 6) --json on failure still exits non-zero and emits ok=false
+            p_json_bad = subprocess.run(
+                [sys.executable, script_path, "--repo-root", str(repo), "--check-publish", "--cargo", str(fake_bad), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_json_bad.returncode, 0)
+            parsed = json.loads(p_json_bad.stdout)
+            self.assertFalse(parsed["ok"])
 
     def test_live_cargo_metadata_real_repo_and_synthetic_workspaces(self) -> None:
         cargo_exe = mod.find_cargo_binary()
