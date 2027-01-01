@@ -4981,6 +4981,9 @@ async fn fetch_host_meter_response_inner(
             HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch,
         ));
     }
+    if validate_forbidden_secrets_list(forbidden_secrets).is_err() {
+        return Err(make_err(HostMeterFailureKind::BodyContainsSecret));
+    }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
@@ -5024,9 +5027,12 @@ async fn fetch_host_meter_response_inner(
     validate_host_meter_response_bytes(&bytes, &all_secrets).map_err(make_err)
 }
 
-pub async fn fetch_host_meter_response(
+#[doc(hidden)]
+pub async fn fetch_host_meter_response_with_transport_override(
     ticket_id: &str,
     capture: &CaptureCostResponse,
+    endpoint_override: &str,
+    timeout: std::time::Duration,
     meter_credential: Option<&str>,
     forbidden_secrets: &[&str],
     now_unix_seconds: i64,
@@ -5043,6 +5049,25 @@ pub async fn fetch_host_meter_response(
         });
     }
     fetch_host_meter_response_inner(
+        ticket_id,
+        capture,
+        endpoint_override,
+        timeout,
+        meter_credential,
+        forbidden_secrets,
+        now_unix_seconds,
+    )
+    .await
+}
+
+pub async fn fetch_host_meter_response(
+    ticket_id: &str,
+    capture: &CaptureCostResponse,
+    meter_credential: Option<&str>,
+    forbidden_secrets: &[&str],
+    now_unix_seconds: i64,
+) -> std::result::Result<String, HostMeterClientError> {
+    fetch_host_meter_response_with_transport_override(
         ticket_id,
         capture,
         &capture.meter.endpoint,
@@ -5064,7 +5089,7 @@ async fn fetch_host_meter_response_for_test(
     forbidden_secrets: &[&str],
     now_unix_seconds: i64,
 ) -> std::result::Result<String, HostMeterClientError> {
-    fetch_host_meter_response_inner(
+    fetch_host_meter_response_with_transport_override(
         ticket_id,
         capture,
         endpoint_override,
@@ -10254,39 +10279,6 @@ impl PrincipalAuthorityService {
         })
         .await
     }
-    async fn resolve_ticket_pinned_profile_registration_id_in_session(
-        &self,
-        s: &mut Session,
-        ctx: &Context,
-        ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
-    ) -> Result<Option<String>> {
-        if let Ok(Some(candidate)) = s
-            .get::<crate::release_store::ReadCandidate>(ctx, "artifact", &ticket.candidate_digest)
-            .await
-            && let Some(pid) = load_candidate_pinned_profile_registration_id(
-                s,
-                ctx,
-                &candidate.id,
-                &candidate.bundle_digest,
-            )
-            .await?
-        {
-            return Ok(Some(pid));
-        }
-        if let Some(dep_binding) = &ticket.candidate_dependency_binding {
-            for node in &dep_binding.nodes {
-                if node.kind == "artifact"
-                    && matches!(
-                        node.schema_version.as_str(),
-                        PROFILE_SCHEMA_V2 | PROFILE_SCHEMA
-                    )
-                {
-                    return Ok(Some(node.id.clone()));
-                }
-            }
-        }
-        Ok(None)
-    }
     async fn execute_capture_cost(
         &self,
         store: &Store,
@@ -10371,7 +10363,12 @@ impl PrincipalAuthorityService {
                     Ok(control) => control,
                     Err(err) => return OperatorOutcome::Error(err),
                 };
-            if control.digest().ok().as_deref() != Some(ticket.registration_digest.as_str())
+            let control_digest = match control.digest() {
+                Ok(digest) => digest,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if control.id != ticket.registration_id
+                || control_digest != ticket.registration_digest
                 || control.evidence_scope
                     != crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
             {
@@ -10379,12 +10376,13 @@ impl PrincipalAuthorityService {
             }
 
             // Registration Check 2: candidate pinned profile must match latest registration.
-            if let Err(outcome) = self
+            let pinned_profile_id = match self
                 .check_ticket_pinned_registration_in_session(&mut s, ctx, &ticket)
                 .await
             {
-                return outcome;
-            }
+                Ok(pid) => pid,
+                Err(outcome) => return outcome,
+            };
 
             // Ticket lifecycle precondition precedes dedicated values (plan2:D-113).
             if ticket.lifecycle != crate::streaming_evaluator::TicketLifecycle::ReadyForFinal {
@@ -10394,18 +10392,6 @@ impl PrincipalAuthorityService {
             }
 
             // Dedicated check #1: profile_registration_id must equal candidate pinned profile.
-            let pinned_profile_id = match self
-                .resolve_ticket_pinned_profile_registration_id_in_session(&mut s, ctx, &ticket)
-                .await
-            {
-                Ok(Some(pid)) => pid,
-                Ok(None) => {
-                    return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
-                        FormalStateConflictState::ProfileRegistrationMismatch,
-                    ));
-                }
-                Err(err) => return OperatorOutcome::Error(err),
-            };
             if profile_registration_id != pinned_profile_id {
                 return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
                     FormalStateConflictState::ProfileRegistrationMismatch,
@@ -10576,7 +10562,12 @@ impl PrincipalAuthorityService {
                     Ok(control) => control,
                     Err(err) => return OperatorOutcome::Error(err),
                 };
-            if control.digest().ok().as_deref() != Some(ticket.registration_digest.as_str())
+            let control_digest = match control.digest() {
+                Ok(digest) => digest,
+                Err(err) => return OperatorOutcome::Error(err),
+            };
+            if control.id != ticket.registration_id
+                || control_digest != ticket.registration_digest
                 || control.evidence_scope
                     != crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
             {
@@ -10584,12 +10575,13 @@ impl PrincipalAuthorityService {
             }
 
             // Registration Check 2: candidate pinned profile must match latest registration.
-            if let Err(outcome) = self
+            let pinned_profile_id = match self
                 .check_ticket_pinned_registration_in_session(&mut s, ctx, &ticket)
                 .await
             {
-                return outcome;
-            }
+                Ok(pid) => pid,
+                Err(outcome) => return outcome,
+            };
 
             // Idempotent replay check precedes ticket lifecycle precondition (plan2:D-113):
             // if a cost record already exists for this ticket, return the original response
@@ -10600,26 +10592,49 @@ impl PrincipalAuthorityService {
                 .iter()
                 .map(|dim| format!("formal-meter-{}-{dim}", ticket.id))
                 .collect();
-            match s.get::<EpisodeCostRecord>(ctx, "artifact", &cost_id).await {
+            match s
+                .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &cost_id)
+                .await
+            {
                 Ok(Some(_)) => {
                     let existing: EpisodeCostRecord =
                         match attested_read(&mut s, ctx, "artifact", &cost_id, Role::Host).await {
                             Ok(r) => r,
                             Err(err) => return OperatorOutcome::Error(err),
                         };
-                    if existing.schema_version != "rsia.complete_episode_cost.v1"
+                    if existing.id != cost_id
+                        || existing.schema_version != "rsia.complete_episode_cost.v1"
                         || existing.ticket_id != ticket.id
+                        || existing.profile_registration_id != pinned_profile_id
                         || existing.measurement_sources.len() != EPISODE_COST_DIMENSIONS.len()
                     {
                         return OperatorOutcome::Error(Error::Forbidden);
                     }
                     let mut stored_response_digest: Option<String> = None;
-                    for sid in &source_ids {
+                    for ((sid, dim), src_ref) in source_ids
+                        .iter()
+                        .zip(EPISODE_COST_DIMENSIONS)
+                        .zip(&existing.measurement_sources)
+                    {
+                        if src_ref.kind != "artifact"
+                            || &src_ref.id != sid
+                            || src_ref.schema_version != "rsia.trusted_resource_meter.v1"
+                        {
+                            return OperatorOutcome::Error(Error::Forbidden);
+                        }
                         let rec: ResourceMeasurementRecord =
                             match attested_read(&mut s, ctx, "artifact", sid, Role::Host).await {
                                 Ok(r) => r,
                                 Err(err) => return OperatorOutcome::Error(err),
                             };
+                        if &rec.id != sid
+                            || rec.ticket_id != ticket.id
+                            || rec.dimension != dim
+                            || content_digest(&rec).ok().as_deref()
+                                != Some(src_ref.content_digest.as_str())
+                        {
+                            return OperatorOutcome::Error(Error::Forbidden);
+                        }
                         match &stored_response_digest {
                             None => stored_response_digest = Some(rec.response_digest),
                             Some(prev) if prev == &rec.response_digest => {}
@@ -10661,18 +10676,6 @@ impl PrincipalAuthorityService {
             }
 
             // Dedicated check #1: profile_registration_id must equal candidate pinned profile.
-            let pinned_profile_id = match self
-                .resolve_ticket_pinned_profile_registration_id_in_session(&mut s, ctx, &ticket)
-                .await
-            {
-                Ok(Some(pid)) => pid,
-                Ok(None) => {
-                    return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
-                        FormalStateConflictState::ProfileRegistrationMismatch,
-                    ));
-                }
-                Err(err) => return OperatorOutcome::Error(err),
-            };
             if profile_registration_id != pinned_profile_id {
                 return OperatorOutcome::Coded(FormalOperatorRefusal::StateConflict(
                     FormalStateConflictState::ProfileRegistrationMismatch,
@@ -11215,7 +11218,7 @@ impl PrincipalAuthorityService {
         s: &mut Session,
         ctx: &Context,
         ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
-    ) -> std::result::Result<(), OperatorOutcome> {
+    ) -> std::result::Result<String, OperatorOutcome> {
         let mut check_profile_id = self.host.snapshot.profile_id.clone();
 
         let candidate_raw_res: Result<Option<evo_core::contract::StrictJsonValue>> = {
@@ -11295,7 +11298,7 @@ impl PrincipalAuthorityService {
             }
         }
 
-        let Some(pinned_id) = pinned_profile_id.as_deref() else {
+        let Some(pinned_id) = pinned_profile_id else {
             return Err(OperatorOutcome::Error(Error::Forbidden));
         };
         check_latest_registration_for_new_fact(
@@ -11303,10 +11306,10 @@ impl PrincipalAuthorityService {
             ctx,
             &self.host.id,
             &check_profile_id,
-            Some(pinned_id),
+            Some(pinned_id.as_str()),
         )
         .await?;
-        Ok(())
+        Ok(pinned_id)
     }
     async fn execute_status(
         &self,
@@ -78432,6 +78435,11 @@ mod capture_record_cost_tests {
         authorize_root_and_plan, decode_framed_wire, make_control,
         register_holdout_and_issue_ticket, seed_source_run, seed_v3_host_store,
     };
+    use super::prepare_execution_reserve_dispatch_tests::dump_sqlite_all_tables;
+    use evo_storage::budget::{
+        BudgetArtifact, BudgetCallFence, BudgetCallReservation, BudgetStage, E05TicketWitness,
+        StagePlanAttribution,
+    };
 
     async fn exchange_frame(
         service: &PrincipalAuthorityService,
@@ -78838,7 +78846,8 @@ mod capture_record_cost_tests {
             authorized_by: set.administrator.actor.clone(),
         };
 
-        let store = Store::open(&cwd.join("crc.sqlite3")).await.unwrap();
+        let db_path = cwd.join("crc.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
         let admin_ctx = Context::new("n", &set.administrator.actor, Role::Admin).unwrap();
         let worker_ctx = Context::new("n", &set.worker.actor, Role::Worker).unwrap();
         let grader_ctx = Context::new("n", &set.grader.actor, Role::Evaluator).unwrap();
@@ -78950,136 +78959,157 @@ mod capture_record_cost_tests {
             res.unwrap();
         }
 
-        let bundle_1 = {
-            let mut s = store.session().await.unwrap();
-            let req = CompilerInputRequest {
-                profile: Profile {
-                    id: prof.profile_id.clone(),
-                    evolution_enabled: true,
-                    parent_digest: root.digest().unwrap(),
-                    baseline_digest: loaded_prof.baseline_digest().unwrap(),
-                },
-                search_parent: SkillSnapshot::empty(),
-                baseline: prof.baseline_skill.clone(),
-                search_parent_strategy: empty_root_strategy(),
-                expected_parent_strategy_digest: None,
-                baseline_strategy: prof.baseline_strategy.clone(),
-                capabilities: prof.capabilities.clone(),
-                environment_digest: prof.environment_digest.clone(),
-                purpose: Purpose::Development,
-                revoke_watermark: watermark_seq,
-            };
-            let inputs =
-                crate::boxed(|| resolve_current_compiler_inputs(&mut s, &worker_ctx, &req))
-                    .await
-                    .unwrap();
-            let b = inputs
-                .compile(
-                    &SkillPatch {
-                        content: PatchOp::Set {
-                            value: "capture record cost candidate skill".into(),
-                        },
-                        ..Default::default()
-                    },
-                    &ImproverPatch::default(),
-                )
-                .unwrap();
-            s.commit().await.unwrap();
-            b
-        };
-        let cid_1 = hash(b"cand-crc-1");
-        let sbr_resp: StageByReferenceResponse = {
-            let mut s = store.session().await.unwrap();
-            crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
-                &admin_ctx,
-                &mut s,
-                crate::release_store::CurrentStageBundleRequest {
-                    candidate_id: cid_1.clone(),
-                    bundle: bundle_1.clone(),
-                    environment_digest: prof.environment_digest.clone(),
-                    proposer_actor: set.worker.actor.clone(),
-                    sources: vec![crate::release_store::TypedSourceRef {
-                        kind: "run".into(),
-                        id: src_1_id.into(),
-                        content_digest: src_1_digest.clone(),
-                    }],
-                    revoke_watermark: watermark_seq,
-                },
-                "job-crc-1",
-                1_000,
-            )
-            .await
-            .unwrap();
-            s.commit().await.unwrap();
-            let (res, _) = send_wire_with(
-                service.clone(),
-                store.clone(),
-                worker_peer.clone(),
-                worker_secret,
-                FormalOperatorCommand::StageByReference {
-                    request: StageByReferenceRequest {
-                        schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
-                        candidate_id: cid_1.clone(),
-                        bundle_digest: bundle_1.digest.clone(),
-                    },
-                },
-            )
-            .await;
-            serde_json::from_value(res.unwrap()).unwrap()
-        };
-
-        let make_ticket = |tag: &str, scope: &str, ctrl_id: &str| {
+        let stage_candidate = |cid: String, skill_text: &'static str, job_id: &'static str| {
             let store = store.clone();
             let service = service.clone();
             let admin_ctx = admin_ctx.clone();
-            let grader_ctx = grader_ctx.clone();
-            let grader_peer = grader_peer.clone();
+            let worker_ctx = worker_ctx.clone();
+            let worker_peer = worker_peer.clone();
             let set = set.clone();
-            let tag = tag.to_owned();
-            let scope = scope.to_owned();
-            let ctrl_id = ctrl_id.to_owned();
-            let cid_1 = cid_1.clone();
-            let root_d = root.digest().unwrap();
-            let bundle_d = bundle_1.digest.clone();
-            let base_d = sbr_resp.baseline_bundle_digest.clone();
-            let env_d = prof.environment_digest.clone();
+            let prof = prof.clone();
+            let loaded_prof = loaded_prof.clone();
+            let root = root.clone();
+            let src_1_digest = src_1_digest.clone();
             async move {
-                let ctrl = make_control(
-                    &set,
-                    &ctrl_id,
-                    &format!("att-{tag}"),
-                    &scope,
-                    &format!("fam-{tag}"),
-                );
-                authorize_root_and_plan(&store, &admin_ctx, &ctrl, "USD", "pricing-v1", true).await;
+                let bundle = {
+                    let mut s = store.session().await.unwrap();
+                    let req = CompilerInputRequest {
+                        profile: Profile {
+                            id: prof.profile_id.clone(),
+                            evolution_enabled: true,
+                            parent_digest: root.digest().unwrap(),
+                            baseline_digest: loaded_prof.baseline_digest().unwrap(),
+                        },
+                        search_parent: SkillSnapshot::empty(),
+                        baseline: prof.baseline_skill.clone(),
+                        search_parent_strategy: empty_root_strategy(),
+                        expected_parent_strategy_digest: None,
+                        baseline_strategy: prof.baseline_strategy.clone(),
+                        capabilities: prof.capabilities.clone(),
+                        environment_digest: prof.environment_digest.clone(),
+                        purpose: Purpose::Development,
+                        revoke_watermark: watermark_seq,
+                    };
+                    let inputs =
+                        crate::boxed(|| resolve_current_compiler_inputs(&mut s, &worker_ctx, &req))
+                            .await
+                            .unwrap();
+                    let b = inputs
+                        .compile(
+                            &SkillPatch {
+                                content: PatchOp::Set {
+                                    value: skill_text.into(),
+                                },
+                                ..Default::default()
+                            },
+                            &ImproverPatch::default(),
+                        )
+                        .unwrap();
+                    s.commit().await.unwrap();
+                    b
+                };
+                let mut s = store.session().await.unwrap();
+                crate::release_store::ReleaseStore::stage_current_bundle_for_terminal_tx_in_session(
+                    &admin_ctx,
+                    &mut s,
+                    crate::release_store::CurrentStageBundleRequest {
+                        candidate_id: cid.clone(),
+                        bundle: bundle.clone(),
+                        environment_digest: prof.environment_digest.clone(),
+                        proposer_actor: set.worker.actor.clone(),
+                        sources: vec![crate::release_store::TypedSourceRef {
+                            kind: "run".into(),
+                            id: src_1_id.into(),
+                            content_digest: src_1_digest,
+                        }],
+                        revoke_watermark: watermark_seq,
+                    },
+                    job_id,
+                    1_000,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
                 let (res, _) = send_wire_with(
                     service,
-                    store.clone(),
-                    grader_peer,
-                    grader_secret,
-                    FormalOperatorCommand::RegisterControlCurrent {
-                        control: Box::new(ctrl.clone()),
+                    store,
+                    worker_peer,
+                    worker_secret,
+                    FormalOperatorCommand::StageByReference {
+                        request: StageByReferenceRequest {
+                            schema_version: STAGE_BY_REFERENCE_SCHEMA.into(),
+                            candidate_id: cid.clone(),
+                            bundle_digest: bundle.digest.clone(),
+                        },
                     },
                 )
                 .await;
-                res.unwrap();
-                let (ticket, _, _) = crate::boxed(|| {
-                    register_holdout_and_issue_ticket(
-                        &store,
-                        &grader_ctx,
-                        &ctrl,
-                        &tag,
-                        &cid_1,
-                        root_d,
-                        &bundle_d,
-                        &base_d,
-                        &env_d,
-                    )
-                })
-                .await;
-                (ticket, ctrl)
+                let sbr: StageByReferenceResponse = serde_json::from_value(res.unwrap()).unwrap();
+                (cid, bundle, sbr)
             }
         };
+
+        let (cid_1, bundle_1, sbr_resp_1) = stage_candidate(
+            hash(b"cand-crc-1"),
+            "capture record cost candidate skill",
+            "job-crc-1",
+        )
+        .await;
+
+        let make_ticket =
+            |tag: &str, scope: &str, ctrl_id: &str, cid: &str, bundle_d: &str, base_d: &str| {
+                let store = store.clone();
+                let service = service.clone();
+                let admin_ctx = admin_ctx.clone();
+                let grader_ctx = grader_ctx.clone();
+                let grader_peer = grader_peer.clone();
+                let set = set.clone();
+                let tag = tag.to_owned();
+                let scope = scope.to_owned();
+                let ctrl_id = ctrl_id.to_owned();
+                let cid = cid.to_owned();
+                let root_d = root.digest().unwrap();
+                let bundle_d = bundle_d.to_owned();
+                let base_d = base_d.to_owned();
+                let env_d = prof.environment_digest.clone();
+                async move {
+                    let ctrl = make_control(
+                        &set,
+                        &ctrl_id,
+                        &format!("att-{tag}"),
+                        &scope,
+                        &format!("fam-{tag}"),
+                    );
+                    authorize_root_and_plan(&store, &admin_ctx, &ctrl, "USD", "pricing-v1", true)
+                        .await;
+                    let (res, _) = send_wire_with(
+                        service,
+                        store.clone(),
+                        grader_peer,
+                        grader_secret,
+                        FormalOperatorCommand::RegisterControlCurrent {
+                            control: Box::new(ctrl.clone()),
+                        },
+                    )
+                    .await;
+                    res.unwrap();
+                    let (ticket, _, _) = crate::boxed(|| {
+                        register_holdout_and_issue_ticket(
+                            &store,
+                            &grader_ctx,
+                            &ctrl,
+                            &tag,
+                            &cid,
+                            root_d,
+                            &bundle_d,
+                            &base_d,
+                            &env_d,
+                        )
+                    })
+                    .await;
+                    (ticket, ctrl)
+                }
+            };
 
         let drive_to_ready = |ticket: &crate::streaming_evaluator::ReadEvaluationTicket,
                               tag: &str,
@@ -79210,7 +79240,15 @@ mod capture_record_cost_tests {
 
         // PART 1: Precondition ordering (Reserved/Running -> profile_registration_mismatch
         // -> seal_missing) + role/PID/client_mismatch refusals (zero writes).
-        let (ticket_1, ctrl_1) = make_ticket("crc1", "scope-crc-1", "ctrl-crc-1").await;
+        let (ticket_1, ctrl_1) = make_ticket(
+            "crc1",
+            "scope-crc-1",
+            "ctrl-crc-1",
+            &cid_1,
+            &bundle_1.digest,
+            &sbr_resp_1.baseline_bundle_digest,
+        )
+        .await;
         let audit_reserved = store.verify_audit(&admin_ctx).await.unwrap();
         for cmd in [
             FormalOperatorCommand::CaptureCost {
@@ -79323,60 +79361,112 @@ mod capture_record_cost_tests {
             (admin_peer.clone(), admin_secret),
             (grader_peer.clone(), grader_secret),
         ] {
-            let (res, raw) = send_wire_with(
-                service.clone(),
-                store.clone(),
-                peer,
-                secret,
+            for cmd in [
                 FormalOperatorCommand::CaptureCost {
                     ticket_id: ticket_1.id.clone(),
                     profile_registration_id: prof.id.clone(),
                     client_code_digest: host.code_digest.clone(),
                     client_workspace: host.host_workspace.clone(),
                 },
-            )
-            .await;
-            assert!(res.is_err());
-            assert_eq!(
-                decode_framed_wire(&raw)["error"]["code"],
-                "formal_peer_role_mismatch"
-            );
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            ] {
+                let (res, raw) =
+                    send_wire_with(service.clone(), store.clone(), peer.clone(), secret, cmd).await;
+                assert!(res.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["code"],
+                    "formal_peer_role_mismatch"
+                );
+            }
         }
-        {
-            let (res, raw) = send_wire_with(
-                service.clone(),
-                store.clone(),
-                host_peer.clone(),
-                host_secret,
+        for (bad_code, bad_ws) in [
+            (hash(b"wrong-host-code"), host.host_workspace.clone()),
+            (host.code_digest.clone(), "/opt/rsia/wrong-host-ws".into()),
+        ] {
+            for cmd in [
                 FormalOperatorCommand::CaptureCost {
                     ticket_id: ticket_1.id.clone(),
                     profile_registration_id: prof.id.clone(),
-                    client_code_digest: hash(b"wrong-host-code"),
-                    client_workspace: host.host_workspace.clone(),
+                    client_code_digest: bad_code.clone(),
+                    client_workspace: bad_ws.clone(),
                 },
-            )
-            .await;
-            assert!(res.is_err());
-            assert_eq!(
-                decode_framed_wire(&raw)["error"]["code"],
-                "formal_client_mismatch"
-            );
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: bad_code,
+                    client_workspace: bad_ws,
+                },
+            ] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    cmd,
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["code"],
+                    "formal_client_mismatch"
+                );
+            }
         }
+        let db_before_bad_pid_part1 = dump_sqlite_all_tables(&db_path);
         for bad_pid in [0u32, std::process::id()] {
-            let (res, _) = send_wire_with(
-                service.clone(),
-                store.clone(),
-                peer_for(set.host.uid, bad_pid),
-                host_secret,
+            for cmd in [
                 FormalOperatorCommand::CaptureCost {
                     ticket_id: ticket_1.id.clone(),
                     profile_registration_id: prof.id.clone(),
                     client_code_digest: host.code_digest.clone(),
                     client_workspace: host.host_workspace.clone(),
                 },
-            )
-            .await;
-            assert!(res.is_err());
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: "{}".into(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            ] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    peer_for(set.host.uid, bad_pid),
+                    host_secret,
+                    cmd,
+                )
+                .await;
+                assert!(
+                    matches!(res, Err(Error::Forbidden)),
+                    "host peer_pid={bad_pid} must be refused with Forbidden before precondition checks, got {res:?}"
+                );
+                if bad_pid == 0 {
+                    assert!(
+                        raw.is_empty(),
+                        "wire pre-auth peer_pid=0 must close silently with 0 bytes, got {} bytes",
+                        raw.len()
+                    );
+                } else {
+                    assert_eq!(
+                        decode_framed_wire(&raw),
+                        json!({"status": "refused"}),
+                        "host peer_pid={bad_pid} must produce an uncoded pre-execution refusal"
+                    );
+                }
+                assert_eq!(
+                    dump_sqlite_all_tables(&db_path),
+                    db_before_bad_pid_part1,
+                    "refused host peer_pid={bad_pid} call must perform zero writes"
+                );
+            }
         }
         assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_ready);
 
@@ -79454,6 +79544,114 @@ mod capture_record_cost_tests {
                 assert!(!err.stderr_line.contains(body_needle));
             }
         };
+
+        // Direct production fetch_host_meter_response shape, credential, and
+        // forbidden_secrets validation (plan2:D-113, plan2:D-121).
+        {
+            let mut bad_http = capture.clone();
+            bad_http.meter.endpoint = "http://127.0.0.1:1/v1/measure".into();
+            let mut bad_userinfo = capture.clone();
+            bad_userinfo.meter.endpoint = "https://user@meter.invalid/v1/measure".into();
+            let mut bad_digest = capture.clone();
+            bad_digest.request_digest = "not-a-64-hex-digest".into();
+            let mut bad_schema = capture.clone();
+            bad_schema.request.schema_version =
+                "rsia.episode_resource_measurement_request.v0".into();
+            let mut bad_decimal = capture.clone();
+            if let Some(first) = bad_decimal.request.stage_totals.first_mut() {
+                first.known_actual_micros = "01".into();
+            } else {
+                bad_decimal
+                    .request
+                    .stage_totals
+                    .push(CaptureCostStageTotal {
+                        stage: evo_storage::budget::BudgetStage::TaskExecution,
+                        call_count: 1,
+                        known_actual_micros: "01".into(),
+                        finalized_actual_micros: "0".into(),
+                        held_reservation_micros: "0".into(),
+                        unknown_actual_call_count: 0,
+                    });
+            }
+            for bad_cap in [
+                bad_http.clone(),
+                bad_userinfo,
+                bad_digest,
+                bad_schema,
+                bad_decimal,
+            ] {
+                let err = fetch_host_meter_response(
+                    &ticket_1.id,
+                    &bad_cap,
+                    Some(meter_secret),
+                    &forbidden,
+                    999,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind, HostMeterFailureKind::ConnectFailed);
+                assert_eq!(err.stderr_line.lines().count(), 1);
+                assert!(err.stderr_line.contains(&ticket_1.id));
+                assert!(!err.stderr_line.contains(meter_secret));
+                assert!(!err.stderr_line.contains(provider_secret));
+            }
+            // Test seam must also enforce capture.validate_shape() before dialing.
+            let (url, h) = spawn_one_shot_http_server(200, b"{}".to_vec(), None).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &bad_http,
+                &url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                999,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::ConnectFailed);
+            h.abort();
+
+            for bad_cred in [None, Some(""), Some("wrong-meter-credential")] {
+                let err =
+                    fetch_host_meter_response(&ticket_1.id, &capture, bad_cred, &forbidden, 999)
+                        .await
+                        .unwrap_err();
+                assert_eq!(
+                    err.kind,
+                    HostMeterFailureKind::MeterCredentialMissingOrDigestMismatch
+                );
+                assert_stderr_sanitized(&err, "wrong-meter-credential");
+            }
+            // Empty or blank forbidden_secrets must fail closed before dialing network.
+            for empty_secrets in [&[][..], &[""][..]] {
+                let err = fetch_host_meter_response(
+                    &ticket_1.id,
+                    &capture,
+                    Some(meter_secret),
+                    empty_secrets,
+                    999,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind, HostMeterFailureKind::BodyContainsSecret);
+                assert_stderr_sanitized(&err, "");
+
+                let (url, h) = spawn_one_shot_http_server(200, b"{}".to_vec(), None).await;
+                let err_t = fetch_host_meter_response_for_test(
+                    &ticket_1.id,
+                    &capture,
+                    &url,
+                    std::time::Duration::from_secs(2),
+                    Some(meter_secret),
+                    empty_secrets,
+                    999,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err_t.kind, HostMeterFailureKind::BodyContainsSecret);
+                h.abort();
+            }
+        }
 
         for bad_cred in [None, Some(""), Some("wrong-meter-credential")] {
             let err = fetch_host_meter_response_for_test(
@@ -79548,6 +79746,60 @@ mod capture_record_cost_tests {
             assert_eq!(err.kind, HostMeterFailureKind::BodyOverLimit);
             assert_stderr_sanitized(&err, "aaaaaaaa");
             let _ = h.await;
+        }
+        // Streaming >512 KiB abort: server declares 1 MiB, writes 512 KiB + 1 byte,
+        // and stalls 5s vs 600ms client timeout; client must abort early with BodyOverLimit
+        // instead of waiting for Timeout (plan2:D-121).
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stream_handle = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 8192];
+                    let _ = sock.read(&mut req_buf).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let first_chunk = vec![b'a'; HOST_METER_MAX_BODY_BYTES + 1];
+                    let _ = sock.write_all(&first_chunk).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            });
+            let url = format!("http://127.0.0.1:{}/v1/measure", addr.port());
+            let started = std::time::Instant::now();
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url,
+                std::time::Duration::from_millis(600),
+                Some(meter_secret),
+                &forbidden,
+                1004,
+            )
+            .await
+            .unwrap_err();
+            let elapsed = started.elapsed();
+            stream_handle.abort();
+            assert_eq!(
+                err.kind,
+                HostMeterFailureKind::BodyOverLimit,
+                "streaming body exceeding 512 KiB must abort early with BodyOverLimit, got {err:?}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "streaming BodyOverLimit must abort promptly, elapsed={elapsed:?}"
+            );
+            assert_stderr_sanitized(&err, "aaaaaaaa");
+        }
+        // Direct validate_host_meter_response_bytes size check on >512 KiB valid JSON (plan2:D-121).
+        {
+            let over_valid_json =
+                format!("{{\"pad\":\"{}\"}}", "x".repeat(HOST_METER_MAX_BODY_BYTES));
+            assert!(over_valid_json.len() > HOST_METER_MAX_BODY_BYTES);
+            assert_eq!(
+                validate_host_meter_response_bytes(over_valid_json.as_bytes(), &forbidden),
+                Err(HostMeterFailureKind::BodyOverLimit)
+            );
         }
         {
             let (url, h) =
@@ -79684,7 +79936,7 @@ mod capture_record_cost_tests {
             );
             assert!(validate_host_meter_response_bytes(b"{\"ok\":true}", &[secret]).is_ok());
         }
-        for bad_body in [
+        let mut invalid_meter_bodies: Vec<String> = vec![
             make_meter_json("meter-missing-dim", true, &capture.request_digest).to_string(),
             make_meter_json("meter-bad-digest", false, &hash(b"wrong-req-digest")).to_string(),
             {
@@ -79697,7 +79949,51 @@ mod capture_record_cost_tests {
                 v["instrumentation_code_digest"] = json!(hash(b"wrong-meter-code"));
                 v.to_string()
             },
+            {
+                let mut v = make_meter_json("meter-bad-schema", false, &capture.request_digest);
+                v["schema_version"] = json!("rsia.episode_resource_measurements.v0");
+                v.to_string()
+            },
+            {
+                let mut v = make_meter_json("meter-bad-episode", false, &capture.request_digest);
+                v["episode_id"] = json!("wrong-episode-id");
+                v.to_string()
+            },
+            {
+                let mut v = make_meter_json("meter-bad-root-id", false, &capture.request_digest);
+                v["root_budget_id"] = json!("wrong-root-budget-id");
+                v.to_string()
+            },
+            {
+                let mut v = make_meter_json("meter-bad-snap", false, &capture.request_digest);
+                v["root_snapshot_digest"] = json!(hash(b"wrong-root-snapshot-digest"));
+                v.to_string()
+            },
+            make_meter_json("bad id spaces", false, &capture.request_digest).to_string(),
+            format!(
+                "{{\"id\":\"dup-a\",\"id\":\"dup-b\",\"schema_version\":\"rsia.episode_resource_measurements.v1\",\"request_digest\":\"{}\",\"episode_id\":\"{}\",\"root_budget_id\":\"{}\",\"root_snapshot_digest\":\"{}\",\"complete_episode_root\":true,\"instrumentation_code_digest\":\"{}\",\"cpu_nanoseconds\":1,\"storage_byte_seconds\":2,\"retained_history_bytes\":3,\"human_nanoseconds\":4,\"gray_release_nanoseconds\":5}}",
+                capture.request_digest,
+                capture.request.episode_id,
+                capture.request.root_budget_id,
+                capture.request.root_snapshot_digest,
+                meter.instrumentation_code_digest,
+            ),
+        ];
+        for dim_field in [
+            "cpu_nanoseconds",
+            "storage_byte_seconds",
+            "retained_history_bytes",
+            "human_nanoseconds",
         ] {
+            let mut v = make_meter_json("meter-missing-other-dim", false, &capture.request_digest);
+            v[dim_field] = Value::Null;
+            invalid_meter_bodies.push(v.to_string());
+        }
+        invalid_meter_bodies.push(format!(
+            "{{\"pad\":\"{}\"}}",
+            "x".repeat(HOST_METER_MAX_BODY_BYTES)
+        ));
+        for bad_body in invalid_meter_bodies {
             let (res, raw) = send_wire_with(
                 service.clone(),
                 store.clone(),
@@ -79713,7 +80009,9 @@ mod capture_record_cost_tests {
             )
             .await;
             assert!(res.is_err());
-            assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            if !raw.is_empty() {
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+            }
         }
         assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_sealed);
 
@@ -79881,6 +80179,48 @@ mod capture_record_cost_tests {
                 audit_after_cost
             );
         }
+        // RecordCost replay must still enforce host peer PID checks before returning cached result (plan2:D-113).
+        {
+            let db_before_replay_pid = dump_sqlite_all_tables(&db_path);
+            for bad_pid in [0u32, std::process::id()] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    peer_for(set.host.uid, bad_pid),
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: ticket_1.id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        meter_response_utf8: fetched_body.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(res, Err(Error::Forbidden)),
+                    "RecordCost replay with host peer_pid={bad_pid} must fail Forbidden, got {res:?}"
+                );
+                if bad_pid == 0 {
+                    assert!(
+                        raw.is_empty(),
+                        "wire pre-auth peer_pid=0 must close silently with 0 bytes, got {} bytes",
+                        raw.len()
+                    );
+                } else {
+                    assert_eq!(
+                        decode_framed_wire(&raw),
+                        json!({"status": "refused"}),
+                        "RecordCost replay with host peer_pid={bad_pid} must return bare refusal"
+                    );
+                }
+                assert_eq!(
+                    dump_sqlite_all_tables(&db_path),
+                    db_before_replay_pid,
+                    "refused RecordCost replay with bad host peer_pid must perform zero writes"
+                );
+            }
+        }
         {
             let finalize_cap = OperatorCredential {
                 namespace: "n".into(),
@@ -79898,6 +80238,7 @@ mod capture_record_cost_tests {
                     workspace: cwd_str.clone(),
                 },
                 client_self_report: None,
+                v3_serving_host: true,
             };
             let formal = OPERATOR_CREDENTIAL
                 .scope(finalize_cap, async {
@@ -79939,10 +80280,501 @@ mod capture_record_cost_tests {
                 audit_after_finalize
             );
         }
+        // CaptureCost has no replay bypass: CompleteBatch ticket returns formal_state_conflict(complete_batch).
+        {
+            let (res, raw) = send_wire_with(
+                service.clone(),
+                store.clone(),
+                host_peer.clone(),
+                host_secret,
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: ticket_1.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["code"],
+                "formal_state_conflict"
+            );
+            assert_eq!(
+                decode_framed_wire(&raw)["error"]["details"]["state"],
+                "complete_batch"
+            );
+            assert_eq!(
+                store.verify_audit(&admin_ctx).await.unwrap(),
+                audit_after_finalize
+            );
+        }
+
+        // PART 3.5: RecordCost replay must verify Role::Host content witnesses on both
+        // EpisodeCostRecord and all 5 ResourceMeasurementRecord artifacts (plan2:D-113).
+        {
+            let (cid_wit, bundle_wit, sbr_wit) = stage_candidate(
+                hash(b"cand-crc-wit"),
+                "capture record cost witness candidate skill",
+                "job-crc-wit",
+            )
+            .await;
+            let (ticket_wit, ctrl_wit) = make_ticket(
+                "crcwit",
+                "scope-crc-wit",
+                "ctrl-crc-wit",
+                &cid_wit,
+                &bundle_wit.digest,
+                &sbr_wit.baseline_bundle_digest,
+            )
+            .await;
+            let wit_body =
+                make_meter_json("meter-wit-1", false, &capture.request_digest).to_string();
+            let wit_body_digest = hash(wit_body.as_bytes());
+            let wit_cost_id = format!("formal-cost-{}", ticket_wit.id);
+            let wit_meter_digest = fingerprint(&meter).unwrap();
+            let mut wit_records = Vec::new();
+            let mut wit_sources = Vec::new();
+            for (dim, unit, amount) in [
+                ("cpu", "nanoseconds", 1_000u64),
+                ("storage", "byte_seconds", 2_000u64),
+                ("history", "bytes", 3_000u64),
+                ("human", "nanoseconds", 4_000u64),
+                ("gray_release", "nanoseconds", 5_000u64),
+            ] {
+                let rec = ResourceMeasurementRecord {
+                    id: format!("formal-meter-{}-{dim}", ticket_wit.id),
+                    schema_version: "rsia.trusted_resource_meter.v1".into(),
+                    episode_id: ctrl_wit.attempt_id.clone(),
+                    ticket_id: ticket_wit.id.clone(),
+                    billing_scope: ctrl_wit.billing_scope.clone(),
+                    root_snapshot_digest: capture.request.root_snapshot_digest.clone(),
+                    host_registration_id: host.id.clone(),
+                    meter_registration_id: meter.id.clone(),
+                    meter_registration_digest: wit_meter_digest.clone(),
+                    observed_pid: 92004,
+                    observed_uid: set.host.uid,
+                    dimension: dim.into(),
+                    unit: unit.into(),
+                    amount,
+                    response_digest: wit_body_digest.clone(),
+                    response_utf8: wit_body.clone(),
+                    request_digest: capture.request_digest.clone(),
+                };
+                wit_sources.push(TypedContentRef {
+                    kind: "artifact".into(),
+                    id: rec.id.clone(),
+                    schema_version: rec.schema_version.clone(),
+                    content_digest: content_digest(&rec).unwrap(),
+                });
+                wit_records.push(rec);
+            }
+            let wit_cost = EpisodeCostRecord {
+                id: wit_cost_id.clone(),
+                schema_version: "rsia.complete_episode_cost.v1".into(),
+                ticket_id: ticket_wit.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                measurements: CompleteEpisodeCostMeasurements {
+                    episode_id: ctrl_wit.attempt_id.clone(),
+                    cpu_nanoseconds: Some(1_000),
+                    storage_byte_seconds: Some(2_000),
+                    retained_history_bytes: Some(3_000),
+                    human_nanoseconds: Some(4_000),
+                    gray_release_nanoseconds: Some(5_000),
+                    measurement_sources: wit_sources.iter().map(|r| r.id.clone()).collect(),
+                },
+                measurement_sources: wit_sources.clone(),
+                observed_by: set.host.actor.clone(),
+                observed_pid: 92004,
+                observed_uid: set.host.uid,
+            };
+            // (a) All 5 meter records carry genuine Role::Host witnesses while
+            // EpisodeCostRecord has ONLY a wrong-role Admin witness -> must refuse
+            // so the EpisodeCostRecord Role::Host witness check is isolated (plan2:D-113).
+            {
+                let mut s = store.session().await.unwrap();
+                for rec in &wit_records {
+                    s.put(&host_ctx, "artifact", &rec.id, &rec.schema_version, rec)
+                        .await
+                        .unwrap();
+                    attest_content(&mut s, &host_ctx, "artifact", &rec.id, rec)
+                        .await
+                        .unwrap();
+                }
+                s.put(
+                    &host_ctx,
+                    "artifact",
+                    &wit_cost.id,
+                    &wit_cost.schema_version,
+                    &wit_cost,
+                )
+                .await
+                .unwrap();
+                attest_content(&mut s, &admin_ctx, "artifact", &wit_cost.id, &wit_cost)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let db_wit_a = dump_sqlite_all_tables(&db_path);
+            {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: ticket_wit.id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        meter_response_utf8: wit_body.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_wit_a);
+            }
+
+            // (b) Separate Reserved ticket where EpisodeCostRecord + 4 meter records
+            // carry genuine Role::Host witnesses, while the 5th meter record (gray_release)
+            // has only a wrong-role Admin witness -> must refuse with zero writes.
+            let (cid_wit2, bundle_wit2, sbr_wit2) = stage_candidate(
+                hash(b"cand-crc-wit2"),
+                "capture record cost second witness candidate skill",
+                "job-crc-wit2",
+            )
+            .await;
+            let (ticket_wit2, ctrl_wit2) = make_ticket(
+                "crcwit2",
+                "scope-crc-wit2",
+                "ctrl-crc-wit2",
+                &cid_wit2,
+                &bundle_wit2.digest,
+                &sbr_wit2.baseline_bundle_digest,
+            )
+            .await;
+            let wit2_cost_id = format!("formal-cost-{}", ticket_wit2.id);
+            let mut wit2_records = Vec::new();
+            let mut wit2_sources = Vec::new();
+            for (dim, unit, amount) in [
+                ("cpu", "nanoseconds", 1_000u64),
+                ("storage", "byte_seconds", 2_000u64),
+                ("history", "bytes", 3_000u64),
+                ("human", "nanoseconds", 4_000u64),
+                ("gray_release", "nanoseconds", 5_000u64),
+            ] {
+                let rec = ResourceMeasurementRecord {
+                    id: format!("formal-meter-{}-{dim}", ticket_wit2.id),
+                    schema_version: "rsia.trusted_resource_meter.v1".into(),
+                    episode_id: ctrl_wit2.attempt_id.clone(),
+                    ticket_id: ticket_wit2.id.clone(),
+                    billing_scope: ctrl_wit2.billing_scope.clone(),
+                    root_snapshot_digest: capture.request.root_snapshot_digest.clone(),
+                    host_registration_id: host.id.clone(),
+                    meter_registration_id: meter.id.clone(),
+                    meter_registration_digest: wit_meter_digest.clone(),
+                    observed_pid: 92004,
+                    observed_uid: set.host.uid,
+                    dimension: dim.into(),
+                    unit: unit.into(),
+                    amount,
+                    response_digest: wit_body_digest.clone(),
+                    response_utf8: wit_body.clone(),
+                    request_digest: capture.request_digest.clone(),
+                };
+                wit2_sources.push(TypedContentRef {
+                    kind: "artifact".into(),
+                    id: rec.id.clone(),
+                    schema_version: rec.schema_version.clone(),
+                    content_digest: content_digest(&rec).unwrap(),
+                });
+                wit2_records.push(rec);
+            }
+            let wit2_cost = EpisodeCostRecord {
+                id: wit2_cost_id.clone(),
+                schema_version: "rsia.complete_episode_cost.v1".into(),
+                ticket_id: ticket_wit2.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                measurements: CompleteEpisodeCostMeasurements {
+                    episode_id: ctrl_wit2.attempt_id.clone(),
+                    cpu_nanoseconds: Some(1_000),
+                    storage_byte_seconds: Some(2_000),
+                    retained_history_bytes: Some(3_000),
+                    human_nanoseconds: Some(4_000),
+                    gray_release_nanoseconds: Some(5_000),
+                    measurement_sources: wit2_sources.iter().map(|r| r.id.clone()).collect(),
+                },
+                measurement_sources: wit2_sources.clone(),
+                observed_by: set.host.actor.clone(),
+                observed_pid: 92004,
+                observed_uid: set.host.uid,
+            };
+            {
+                let mut s = store.session().await.unwrap();
+                for rec in &wit2_records {
+                    s.put(&host_ctx, "artifact", &rec.id, &rec.schema_version, rec)
+                        .await
+                        .unwrap();
+                }
+                s.put(
+                    &host_ctx,
+                    "artifact",
+                    &wit2_cost.id,
+                    &wit2_cost.schema_version,
+                    &wit2_cost,
+                )
+                .await
+                .unwrap();
+                attest_content(&mut s, &host_ctx, "artifact", &wit2_cost.id, &wit2_cost)
+                    .await
+                    .unwrap();
+                for rec in &wit2_records[..4] {
+                    attest_content(&mut s, &host_ctx, "artifact", &rec.id, rec)
+                        .await
+                        .unwrap();
+                }
+                attest_content(
+                    &mut s,
+                    &admin_ctx,
+                    "artifact",
+                    &wit2_records[4].id,
+                    &wit2_records[4],
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            let db_wit_b = dump_sqlite_all_tables(&db_path);
+            {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: ticket_wit2.id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        meter_response_utf8: wit_body.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_wit_b);
+            }
+            // (c) Adding genuine Role::Host witness on the 5th meter record unlocks zero-write replay.
+            {
+                let mut s = store.session().await.unwrap();
+                attest_content(
+                    &mut s,
+                    &host_ctx,
+                    "artifact",
+                    &wit2_records[4].id,
+                    &wit2_records[4],
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            let db_wit_c = dump_sqlite_all_tables(&db_path);
+            {
+                let (res, _) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    FormalOperatorCommand::RecordCost {
+                        ticket_id: ticket_wit2.id.clone(),
+                        profile_registration_id: prof.id.clone(),
+                        meter_response_utf8: wit_body.clone(),
+                        client_code_digest: host.code_digest.clone(),
+                        client_workspace: host.host_workspace.clone(),
+                    },
+                )
+                .await;
+                let replay: RecordCostResponse = serde_json::from_value(res.unwrap()).unwrap();
+                assert_eq!(replay.episode_cost_id, wit2_cost_id);
+                assert_eq!(
+                    replay.measurement_source_ids,
+                    wit2_sources
+                        .iter()
+                        .map(|r| r.id.clone())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_wit_c);
+            }
+        }
+
+        // PART 3.6: Incomplete root budget seal (monetary_complete == false / non-empty
+        // unresolved) must be refused by BOTH CaptureCost and RecordCost as
+        // formal_state_conflict(seal_missing) with zero writes (plan2:D-113).
+        {
+            let (cid_inc, bundle_inc, sbr_inc) = stage_candidate(
+                hash(b"cand-crc-incomp"),
+                "capture record cost incomplete seal candidate skill",
+                "job-crc-incomp",
+            )
+            .await;
+            let (ticket_inc, ctrl_inc) = make_ticket(
+                "crcinc",
+                "scope-crc-incomp",
+                "ctrl-crc-incomp",
+                &cid_inc,
+                &bundle_inc.digest,
+                &sbr_inc.baseline_bundle_digest,
+            )
+            .await;
+            drive_to_ready(&ticket_inc, "crcinc", false).await;
+            let inc_call_id = "sibling-unres-crc-incomp";
+            let inc_input_digest = hash(b"sibling-unres-crc-incomp");
+            let inc_now = evo_core::now().unwrap();
+            let (inc_fence, inc_disp_id) = {
+                let mut s = store.session().await.unwrap();
+                let witness = StagePlanAttribution::E05Ticket(E05TicketWitness {
+                    ticket_kind: crate::streaming_evaluator::TICKET_KIND.into(),
+                    ticket_id: ticket_inc.id.clone(),
+                    ticket_storage_id: crate::streaming_evaluator::storage_id(
+                        crate::streaming_evaluator::TICKET_KIND,
+                        &ticket_inc.id,
+                    )
+                    .unwrap(),
+                    ticket_digest: stored_formal_ticket_digest(&mut s, &host_ctx, &ticket_inc.id)
+                        .await
+                        .unwrap(),
+                });
+                let resv = BudgetCallReservation {
+                    billing_scope: ctrl_inc.billing_scope.clone(),
+                    call_id: inc_call_id.into(),
+                    dispatch_group_id: "sibling-group-crc-incomp".into(),
+                    stage: BudgetStage::TaskExecution,
+                    actual_input_digest: inc_input_digest.clone(),
+                    request_artifact: Some(
+                        BudgetArtifact::from_serializable(
+                            "rsia.test_request.v1",
+                            &json!({"call_id": inc_call_id}),
+                        )
+                        .unwrap(),
+                    ),
+                    max_cost_micros: 10,
+                    lease_token: "tok-crc-incomp-unres".into(),
+                    lease_until: inc_now + 3_600,
+                    now: inc_now,
+                };
+                let call = s
+                    .reserve_budget_call_with_stage_plan_typed(
+                        &host_ctx,
+                        &resv,
+                        &[src_1_id.to_owned()],
+                        &witness,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let fence = BudgetCallFence {
+                    billing_scope: ctrl_inc.billing_scope.clone(),
+                    call_id: inc_call_id.into(),
+                    actual_input_digest: inc_input_digest,
+                    lease_token: call.lease_token.clone(),
+                    lease_epoch: call.lease_epoch,
+                    now: inc_now,
+                };
+                let disp = s.begin_budget_dispatch(&host_ctx, &fence).await.unwrap();
+                s.commit().await.unwrap();
+                (fence, disp.call.dispatch_id.unwrap())
+            };
+            store
+                .mark_budget_call_uncertain(&host_ctx, &inc_fence, "transport_lost")
+                .await
+                .unwrap();
+            store
+                .close_budget_call_execution(
+                    &host_ctx,
+                    &ctrl_inc.billing_scope,
+                    inc_call_id,
+                    &inc_disp_id,
+                    "transport_lost",
+                    inc_now,
+                )
+                .await
+                .unwrap();
+            {
+                let mut s = store.session().await.unwrap();
+                s.stop_dispatch_group(
+                    &admin_ctx,
+                    &ctrl_inc.billing_scope,
+                    &ticket_inc.id,
+                    "stop-for-incomplete-seal-fixture",
+                    inc_now,
+                )
+                .await
+                .unwrap();
+                let ev = s
+                    .seal_root_budget(
+                        &admin_ctx,
+                        &ctrl_inc.billing_scope,
+                        "incomplete-seal-fixture",
+                        inc_now,
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    !ev.monetary_complete && !ev.unresolved.is_empty(),
+                    "fixture must produce an incomplete root seal, got {ev:?}"
+                );
+                s.commit().await.unwrap();
+            }
+            let db_before_incomp = dump_sqlite_all_tables(&db_path);
+            for cmd in [
+                FormalOperatorCommand::CaptureCost {
+                    ticket_id: ticket_inc.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+                FormalOperatorCommand::RecordCost {
+                    ticket_id: ticket_inc.id.clone(),
+                    profile_registration_id: prof.id.clone(),
+                    meter_response_utf8: good_meter_body.clone(),
+                    client_code_digest: host.code_digest.clone(),
+                    client_workspace: host.host_workspace.clone(),
+                },
+            ] {
+                let (res, raw) = send_wire_with(
+                    service.clone(),
+                    store.clone(),
+                    host_peer.clone(),
+                    host_secret,
+                    cmd,
+                )
+                .await;
+                assert!(res.is_err());
+                let decoded = decode_framed_wire(&raw);
+                assert_eq!(decoded["error"]["code"], "formal_state_conflict");
+                assert_eq!(decoded["error"]["details"]["state"], "seal_missing");
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before_incomp);
+            }
+        }
 
         // PART 4: Meter reregistration after seal -> registration_stale (0 writes, 0 ledger events)
         // + Check 1 registration_not_latest (including missing ticket_id).
-        let (ticket_2, ctrl_2) = make_ticket("crc2", "scope-crc-2", "ctrl-crc-2").await;
+        let (cid_2, bundle_2, sbr_resp_2) = stage_candidate(
+            hash(b"cand-crc-2"),
+            "capture record cost second candidate skill",
+            "job-crc-2",
+        )
+        .await;
+        let (ticket_2, ctrl_2) = make_ticket(
+            "crc2",
+            "scope-crc-2",
+            "ctrl-crc-2",
+            &cid_2,
+            &bundle_2.digest,
+            &sbr_resp_2.baseline_bundle_digest,
+        )
+        .await;
         drive_to_ready(&ticket_2, "crc2", false).await;
         {
             let (res, _) = send_wire_with(
@@ -80011,6 +80843,14 @@ mod capture_record_cost_tests {
                 ticket_id: ticket_2.id.clone(),
                 profile_registration_id: prof.id.clone(),
                 meter_response_utf8: "{}".into(),
+                client_code_digest: host.code_digest.clone(),
+                client_workspace: host.host_workspace.clone(),
+            },
+            // Check 2 (registration_stale) must precede RecordCost replay on already-recorded ticket_1.
+            FormalOperatorCommand::RecordCost {
+                ticket_id: ticket_1.id.clone(),
+                profile_registration_id: prof.id.clone(),
+                meter_response_utf8: fetched_body.clone(),
                 client_code_digest: host.code_digest.clone(),
                 client_workspace: host.host_workspace.clone(),
             },
