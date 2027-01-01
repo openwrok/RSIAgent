@@ -1488,6 +1488,7 @@ async fn seed_real_active_release_with_three_version_chain(
         expected_parent_release_id: None,
         expected_pointer_epoch: 0,
         state: PersistentReleaseState::Active,
+        delivery_environment_digest: None,
     };
     let pointer_a = PersistentProfilePointer {
         id: format!("profile-pointer-{profile_id}"),

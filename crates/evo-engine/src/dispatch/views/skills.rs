@@ -633,6 +633,7 @@ mod tests {
             expected_parent_release_id: None,
             expected_pointer_epoch: 1,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         let ptr_id = format!("profile-pointer-{profile_id}");
         let ptr = PersistentProfilePointer {

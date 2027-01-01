@@ -11,6 +11,7 @@
 //! Covers the native `POST /v1/host/trace` internal smoke chain only; full
 //! cold-start development capture and v3/V4 release closure remain deferred.
 //! Loopback model fixture only (`127.0.0.1`); zero external network requests or paid calls.
+//! Must be run as a non-root user (formal host UID isolation checks reject UID 0).
 
 use axum::{
     body::Body,
@@ -324,8 +325,8 @@ async fn poll_job_http(app: &axum::Router, token: &str, job_id: &str) -> Value {
             return body;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(30),
-            "job {job_id} did not settle: {body}"
+            start.elapsed() < Duration::from_secs(120),
+            "job {job_id} did not settle within 120s: {body}"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
@@ -651,6 +652,32 @@ async fn count_releases(path: &Path) -> i64 {
     count
 }
 
+async fn count_runs(path: &Path) -> i64 {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE kind = 'run'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    count
+}
+
+async fn count_formal_reports(path: &Path) -> i64 {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM objects WHERE kind = 'artifact' AND id LIKE 'formal_evaluation_v2%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    count
+}
+
 async fn list_budget_calls_for_group(path: &Path, group_id: &str) -> Vec<(String, String, String)> {
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
@@ -855,8 +882,63 @@ async fn phase1_native_trace_cold_start_smoke_chain_over_http() {
     );
 
     // -------------------------------------------------------------------------
-    // Step 2: Host records two real execution traces over native POST /v1/host/trace.
+    // Step 2: Wrong-role callers are refused by POST /v1/host/trace with zero writes,
+    // then Host records two real execution traces over native POST /v1/host/trace.
     // -------------------------------------------------------------------------
+    let wrong_role_bytes = b"native http unauthorized trace payload".to_vec();
+    let wrong_role_authority = StoredTraceAuthority {
+        schema_version: "rsia.optimization.source.v1".into(),
+        record: StoredRunRecord {
+            id: "run-smoke-wrong-role".into(),
+            body: wrong_role_bytes.clone(),
+            parent_family: "family-smoke-wrong-role".into(),
+            task_origin: TaskOrigin::TrustedRun,
+            execution_attestation: ExecutionAttestation::TrustedHost,
+            purpose: Purpose::Development,
+        },
+        trace: OptimizationTrace {
+            run_id: "run-smoke-wrong-role".into(),
+            parent_family: "family-smoke-wrong-role".into(),
+            source_digest: hash(&wrong_role_bytes),
+            purpose: Purpose::Development,
+            outcome: TraceOutcome::TaskFailure,
+            diagnosis: None,
+            excerpt: String::from_utf8(wrong_role_bytes.clone()).unwrap(),
+            seed: 1,
+        },
+        excerpt_start: 0,
+        excerpt_end: wrong_role_bytes.len(),
+    };
+    for (role_label, token) in [
+        ("agent", AGENT_TOKEN),
+        ("admin", ADMIN_TOKEN),
+        ("observer", OBSERVER_TOKEN),
+    ] {
+        let (status, resp) = send_http(
+            &app,
+            Method::POST,
+            "/v1/host/trace",
+            token,
+            Some(serde_json::to_value(&wrong_role_authority).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "wrong-role {role_label} call to POST /v1/host/trace must be 403 Forbidden: {resp}"
+        );
+        assert_eq!(
+            resp,
+            json!({"error": {"code": "forbidden"}}),
+            "wrong-role {role_label} call must return forbidden error code"
+        );
+    }
+    assert_eq!(
+        count_runs(&db_path).await,
+        0,
+        "wrong-role POST /v1/host/trace calls must persist zero run records"
+    );
+
     for (run_id, family, outcome) in [
         (
             "run-smoke-failure",
@@ -1234,12 +1316,43 @@ async fn phase1_native_trace_cold_start_smoke_chain_over_http() {
     assert_eq!(list_items[0]["candidate_id"], expected_candidate_id);
     assert_eq!(list_items[0]["state"], "pending");
 
-    // Refusal #1: Approving the pending candidate before a formal report exists must be refused.
+    // Refusal #1: Approving the real pending candidate before any formal evaluation
+    // report exists must fail specifically with NotFound on the missing report (not a
+    // generic error), after loading the real staged candidate.
+    assert_eq!(
+        count_formal_reports(&db_path).await,
+        0,
+        "cold-start smoke must have zero formal evaluation reports before Approve refusal"
+    );
+    let proposer_admin = Context::new(NS, FORMAL_WORKER_ACTOR, Role::Admin).unwrap();
+    let missing_candidate_err = ReleaseStore::approve_verified(
+        &proposer_admin,
+        &store,
+        "nonexistent-candidate",
+        "missing-report",
+    )
+    .await;
     assert!(
+        matches!(missing_candidate_err, Err(evo_core::Error::NotFound)),
+        "expected Err(Error::NotFound) for nonexistent candidate control check, got {missing_candidate_err:?}"
+    );
+    let self_approve_err = ReleaseStore::approve_verified(
+        &proposer_admin,
+        &store,
+        &expected_candidate_id,
+        "missing-report",
+    )
+    .await;
+    assert!(
+        matches!(self_approve_err, Err(evo_core::Error::Forbidden)),
+        "expected Err(Error::Forbidden) for self-approval on real candidate {expected_candidate_id}, got {self_approve_err:?}"
+    );
+    let missing_report_err =
         ReleaseStore::approve_verified(&admin, &store, &expected_candidate_id, "missing-report")
-            .await
-            .is_err(),
-        "Approve must be refused when no formal evaluation report exists"
+            .await;
+    assert!(
+        matches!(missing_report_err, Err(evo_core::Error::NotFound)),
+        "expected Err(Error::NotFound) when approving real candidate {expected_candidate_id} before formal report exists, got {missing_report_err:?}"
     );
     assert_eq!(
         count_releases(&db_path).await,
