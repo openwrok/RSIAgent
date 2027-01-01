@@ -23,6 +23,7 @@ pub mod memory_policy;
 pub mod model_protocol;
 pub mod optimization;
 pub mod prepare_contract;
+pub mod prepare_v2;
 pub mod replay;
 pub mod replay_economics;
 pub mod routing;
