@@ -357,3 +357,121 @@ WantedBy=timers.target
 - Retrying with a new `request_key` starts a fresh `optimization.step` job that executes and pays for the entire step again.
 - Drain all queued and in-flight management jobs to terminal states before stopping and upgrading `rsia`: legacy `v1` `optimization.step` jobs left queued across an upgrade are blocked without running (`"optimization_backend_unconfigured"`), and jobs bound to development controls or provider registrations from an earlier build are refused by build-digest checks (plan2:D-123, plan2:D-124).
 
+
+## Upgrade and rollback
+
+Upgrading a data directory from `rsia-v1.0.1-kernel` is one way (plan2:D-82). Read
+[Draft migrations](#draft-migrations) first, and drain management jobs as described under
+[Optimization step retries](#optimization-step-terminal-staging-failures-retries-and-upgrades).
+Below, `<data-dir>` holds `rsia.sqlite3`, and "the old checkout" is a checkout of the tag
+`rsia-v1.0.1-kernel`. Run every command as the user that owns the data directory. This section
+has not been rehearsed end to end, and it does not yet cover a deployment with separate UIDs.
+
+### Upgrade
+
+1. Fix the source and the active pointers; stop new scheduling and releases. Use the same
+   namespaces before and after. To change one, first start the old program with the new
+   namespace once and stop it normally, so that the snapshot includes it; a namespace that
+   first appears after the snapshot closes the rollback window at once.
+2. Drain and stop `rsia serve` as under [Stopping the service](#stopping-the-service). The
+   `.rsia.lock` file must be free and `rsia.sqlite3-wal` absent or empty. A non-empty file
+   means the last stop was not normal: follow that section, and do not merge it with other
+   tools.
+3. Take the snapshot with the new program (not `backup.create`). `--check` writes nothing
+   except, possibly, the `-shm` file. Exit status 3 asks you to read the printed list and
+   pass its digest with `--accept-listed`.
+
+   ```sh
+   rsia upgrade-snapshot --data-dir <data-dir> --name <name> --check
+   rsia upgrade-snapshot --data-dir <data-dir> --name <name>
+   ```
+
+   It writes `<data-dir>/backups/<name>/` and `<data-dir>/backups/<name>.revoke-delta.json`,
+   and adds level-0 revocation watermarks where they are missing. Then try the snapshot:
+   restore it into a temporary directory with the command under [Rollback](#rollback).
+4. Compare the two versions on copies, while the original directory is still not migrated.
+   Restore the snapshot twice, each time with the script of the old checkout. Run the old
+   program on one copy and the new program on the other, with the production namespaces and
+   configuration, on loopback ports that differ from production, and do not let a host
+   connect. Send both the same v1 prepare requests: the smaller of 20 and the room left under
+   the run, event and skill limits. `skills` and `limitations` must match item by item.
+   Record fewer than 20 as it is; record a pair that both answer 409 for an environment
+   mismatch as not compared, never as passed. If a limit leaves no room, confirm before going
+   on: with only runs full, send 20 requests to the new copy alone, which must all succeed
+   with the digest of the current release; with events or skills full, do health and
+   read-only checks. Record both cases as not compared. Then stop both and delete the copies.
+5. **Before starting the new program on the original directory, tell the operator when the
+   rollback window closes (below).** The next start migrates, fills the projection tables and
+   opens the port, with no pause in between.
+6. Start the new program on `<data-dir>` with no memory bank and no enabled memory policy. It
+   refuses before migrating, writing nothing, if a namespace with state has no watermark row;
+   run `upgrade-snapshot` first. Before letting hosts connect for real work, check its
+   standard error and `/v1/health`. This build does not add the zero-skill bundle record for
+   an empty root, does not reopen cleanup jobs finished under older rules, and has not been
+   shown to compare watermarks and the audit chain again after migrating.
+7. Enable the memory policy pointer by pointer with `memory.policy.enable`. A pointer that
+   fails stays off and keeps serving; it is no reason to roll back.
+
+Where to go after a failure: in steps 3 and 4, or when the new program refuses before
+migrating, the original directory is not migrated. Fix the cause and repeat from step 3, or
+start the old program on it again. If a start fails after the migration and before the port
+opens, no host request has arrived: roll back. Once the port has been open, decide with the
+comparison below.
+
+### When the rollback window closes
+
+Going back is possible only while the facts the restore script protects are the same as in
+the snapshot. Any of these closes the window for good:
+
+- the first paid dispatch, or any other change to the budget tables;
+- the first management job, including a `source.revoke` run through one;
+- `cleanup.continue` once it reaches a protected record (so leave it until you have decided
+  not to go back);
+- the first host application receipt (`POST /v1/host/application`), zero-skill ones included;
+- the first evaluation ticket issued through the formal socket;
+- a namespace that the snapshot does not list.
+
+After that, do not go back: the old script answers
+`consumed query/alpha/dispatch/accounting facts changed; make a fresh backup` and mounts
+nothing. Fix the problem and stay on the new version; to return to a point in time, restore a
+backup made by the new version with the new script.
+
+### Rollback
+
+**Memory, runs, feedback and everything else written since the upgrade do not return to the
+old database.** Before going back, stop `rsia serve` and run the comparison:
+
+```sh
+python3 -B scripts/compare_rollback.py --data-dir <data-dir> --backup <data-dir>/backups/<name>
+```
+
+It lists the new objects by `kind` and `schema_version`, the new namespaces and the rows of
+each table that the snapshot does not hold. Exit status 0: it found nothing that closes the
+window. 1: the window is closed, and the reasons are listed. 2: nothing was compared. The old
+restore script has the last word. The comparison changes nothing in `<data-dir>`; it copies
+the database, with its WAL, into a private directory under `TMPDIR` and removes it. The copy
+holds the data in plain text, and stays behind if the process is killed (`rsia-rollback-*`).
+
+1. Stop `rsia serve`.
+2. In the old checkout, restore the snapshot into a **new** directory. Leave `<data-dir>`
+   unchanged, and never give a database inside a backup or snapshot as the trusted source.
+
+   ```sh
+   python3 scripts/restore_backup.py --backup <data-dir>/backups/<name> --dest <new-dir> \
+     --revoke-delta <data-dir>/backups/<name>.revoke-delta.json \
+     --trusted-revocations-db <data-dir>/rsia.sqlite3
+   ```
+
+3. Start the old program on `<new-dir>/rsia.sqlite3`, the first time with
+   `--trusted-revocations-db <data-dir>/rsia.sqlite3`, and run a smoke check (health and
+   read-only checks only, if no run can be added). Then make `<data-dir>` read-only and keep
+   it for 30 days.
+
+The old program cannot open a migrated database. Do not drop columns or change tables to
+make it.
+
+### Backups and first checks
+
+Back up daily and once more before every upgrade, and keep 7 backups; the one before an
+upgrade is the offline snapshot of step 3. When something is wrong, look in this order at
+`/v2/health`, the standard error of `rsia serve`, `view.jobs.list` and `view.budget.summary`.
