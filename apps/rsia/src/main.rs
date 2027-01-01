@@ -373,6 +373,12 @@ async fn async_main(command: Command) -> Result<()> {
                     }
                 },
             };
+            // Remove once delivery follows the arm file (plan2:A2-18): until
+            // then health would claim an arm that no run receives.
+            if eval_arm.is_some() {
+                eprintln!("eval_arm_delivery_not_wired");
+                std::process::exit(2);
+            }
             let auth_env = evo_http::ServeAuthEnv::from_process_env();
             let preloaded_auth = if auth_env.uses_phase2_auth() {
                 match evo_http::load_serve_auth_registry(

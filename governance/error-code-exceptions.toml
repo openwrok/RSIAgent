@@ -196,6 +196,11 @@ kind = "exit_only"
 reason = "只伴随非零退出码"
 
 [[exceptions]]
+name = "eval_arm_delivery_not_wired"
+kind = "exit_only"
+reason = "只伴随非零退出码"
+
+[[exceptions]]
 name = "eval_arm_invalid"
 kind = "exit_only"
 reason = "只伴随非零退出码"

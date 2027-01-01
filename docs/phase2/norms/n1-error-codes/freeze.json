@@ -58,7 +58,7 @@
     {
       "id": "n1-error-code-exceptions",
       "path": "error-code-exceptions.toml",
-      "sha256": "6f2e5a3d072a8b454cb7691f34fcf2938e322f436a631759ebd708b17efcd2d5",
+      "sha256": "2e8b8018db19cb79304a50035d85ad5fe19c1d85638551d484072e8c76df00ef",
       "anchors": [
         "plan2:D-107",
         "plan2:D-121"
