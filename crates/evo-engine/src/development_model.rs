@@ -337,6 +337,115 @@ struct ModelControl {
     record: ModelProjectionControlV1,
     cases: Vec<GeneratedConfigCase>,
     digest: String,
+    step_control: Option<crate::step_control::DevelopmentStepControlV1>,
+}
+
+/// Validates a stored `ModelProjectionControlV1` purely for structural and
+/// manifest self-consistency without comparing against the current build's
+/// contract digests (plan2:D-123). Historical reads, accounting, and
+/// settlement use this; new work additionally calls
+/// [`check_model_control_matches_current_build`].
+pub(crate) fn validate_model_control_record(record: &ModelProjectionControlV1) -> Result<String> {
+    if record.schema_version != MODEL_PROJECTION_CONTROL_SCHEMA {
+        return Err(Error::Conflict(
+            "model development control schema invalid".into(),
+        ));
+    }
+    for value in [
+        &record.id,
+        &record.namespace,
+        &record.billing_scope,
+        &record.root_budget_id,
+        &record.executor_actor,
+        &record.grader_actor,
+        &record.proposer_actor,
+        &record.manifest_id,
+    ] {
+        identifier(value)?;
+    }
+    if BTreeSet::from([
+        record.executor_actor.as_str(),
+        record.grader_actor.as_str(),
+        record.proposer_actor.as_str(),
+    ])
+    .len()
+        != 3
+    {
+        return Err(Error::Conflict(
+            "model development control actors invalid".into(),
+        ));
+    }
+    for value in [
+        &record.environment_digest,
+        &record.rules_digest,
+        &record.tools_digest,
+        &record.runner_digest,
+        &record.oracle_digest,
+        &record.grader_digest,
+        &record.manifest_digest,
+    ] {
+        digest(value, "model development digest")?;
+    }
+    if record.tasks.is_empty()
+        || record.tasks.len() > MAX_MODEL_PROJECTION_TASKS
+        || record.manifest()?.digest != record.manifest_digest
+    {
+        return Err(Error::Conflict(
+            "model development control tasks or manifest corrupt".into(),
+        ));
+    }
+    for source in &record.source_ids {
+        identifier(source)?;
+    }
+    if record.source_ids.windows(2).any(|ids| ids[0] >= ids[1]) {
+        return Err(Error::Conflict(
+            "model development control source_ids invalid".into(),
+        ));
+    }
+    valid_time(record.created_at_unix_seconds)?;
+    fingerprint(record)
+}
+
+/// Distinguishes a self-consistent stored `ModelProjectionControlV1` whose
+/// runner/oracle/grader contract differs from the current build
+/// (`development_control_code_changed`) from a corrupted record (plan2:D-123).
+pub(crate) fn check_model_control_matches_current_build(
+    ctx: &Context,
+    id: &str,
+    record: &ModelProjectionControlV1,
+) -> Result<()> {
+    if record.id != id || record.namespace != ctx.namespace() {
+        return Err(Error::Conflict(
+            "model development control identity invalid".into(),
+        ));
+    }
+    validate_model_control_record(record)?;
+    if ModelControl::decode(record.clone()).is_err() {
+        return Err(Error::Conflict(
+            crate::compiler_derivation::DEVELOPMENT_CONTROL_CODE_CHANGED_CODE.into(),
+        ));
+    }
+    Ok(())
+}
+
+fn receipt_scope_id<'a>(c: &'a ModelControl, request: &'a DevelopmentRunRequest) -> &'a str {
+    if c.step_control.is_some() {
+        &c.record.id
+    } else {
+        &request.request_id
+    }
+}
+
+fn budget_call_scope_and_job<'a>(
+    c: &'a ModelControl,
+    request_id: &'a str,
+    episode_id: &'a str,
+) -> (&'a str, &'a str) {
+    if c.step_control.is_some() {
+        (&c.record.id, request_id)
+    } else {
+        (request_id, episode_id)
+    }
 }
 
 impl ModelControl {
@@ -435,6 +544,7 @@ impl ModelControl {
             record,
             cases,
             digest,
+            step_control: None,
         })
     }
 
@@ -467,13 +577,44 @@ impl ModelControl {
     }
 }
 
+async fn require_model_control_live_sources(
+    s: &mut Session,
+    ctx: &Context,
+    c: &ModelControl,
+    watermark: u64,
+) -> Result<()> {
+    if c.step_control.is_some() {
+        crate::step_control::require_step_sources_live_in_session(s, ctx, &c.record.source_ids)
+            .await?;
+        let actual = s
+            .watermark(ctx)
+            .await?
+            .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+        if u64::try_from(actual.0).ok() != Some(watermark) {
+            return Err(Error::Conflict("source revoke watermark changed".into()));
+        }
+        return Ok(());
+    }
+    require_live_sources(s, ctx, &c.record.source_ids, watermark).await
+}
+
 async fn need_model_control(s: &mut Session, ctx: &Context, id: &str) -> Result<ModelControl> {
-    identifier(id)?;
-    let value: serde_json::Value = need_record(s, ctx, CONTROL_KIND, id).await?;
-    let record = serde_json::from_value(value).map_err(|_| Error::Forbidden)?;
-    let control = ModelControl::decode(record)?;
-    if control.record.id != id || control.record.namespace != ctx.namespace() {
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        s,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::ModelProjection(record) = resolved.base else {
         return Err(Error::Forbidden);
+    };
+    let mut control = ModelControl::decode(*record)?;
+    if let Some(step) = resolved.step_control {
+        control.record.id = step.id.clone();
+        control.record.source_ids = step.source_ids.clone();
+        control.digest = resolved.effective_digest;
+        control.step_control = Some(step);
     }
     Ok(control)
 }
@@ -664,8 +805,17 @@ pub async fn load_model_projection_control(
 }
 
 pub(crate) async fn is_model_control(s: &mut Session, ctx: &Context, id: &str) -> Result<bool> {
-    let raw: serde_json::Value = need_record(s, ctx, CONTROL_KIND, id).await?;
-    Ok(raw["schema_version"] == MODEL_PROJECTION_CONTROL_SCHEMA)
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        s,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    Ok(matches!(
+        resolved.base,
+        crate::step_control::ResolvedBaseControl::ModelProjection(_)
+    ))
 }
 
 pub(super) async fn management_control_in_session(
@@ -673,7 +823,8 @@ pub(super) async fn management_control_in_session(
     ctx: &Context,
     id: &str,
 ) -> Result<super::ManagementControl> {
-    let record = need_model_control(s, ctx, id).await?.record;
+    let control = need_model_control(s, ctx, id).await?;
+    let record = control.record;
     Ok(super::ManagementControl {
         manifest: record.manifest()?,
         id: record.id,
@@ -687,6 +838,8 @@ pub(super) async fn management_control_in_session(
         grader_digest: record.grader_digest,
         rules_digest: record.rules_digest,
         tools_digest: record.tools_digest,
+        source_ids: record.source_ids,
+        step_control: control.step_control,
     })
 }
 
@@ -758,13 +911,20 @@ pub(super) fn validate_execution_envelope(
 ) -> Result<()> {
     let receipt: DevelopmentExecutionReceiptV1 =
         serde_json::from_value(payload).map_err(|_| Error::Forbidden)?;
+    let matches_request_scope = receipt.receipt_id
+        == model_projection_execution_receipt_id(
+            &receipt.request_id,
+            &receipt.task_id,
+            &receipt.bundle_digest,
+        )?;
+    let matches_control_scope = receipt.receipt_id
+        == model_projection_execution_receipt_id(
+            &receipt.control_id,
+            &receipt.task_id,
+            &receipt.bundle_digest,
+        )?;
     if receipt.schema_version != DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA_V2
-        || receipt.receipt_id
-            != model_projection_execution_receipt_id(
-                &receipt.request_id,
-                &receipt.task_id,
-                &receipt.bundle_digest,
-            )?
+        || (!matches_request_scope && !matches_control_scope)
         || storage_id(kind, &receipt.receipt_id)? != id
     {
         return Err(Error::Forbidden);
@@ -917,7 +1077,7 @@ async fn replay_bundles(
     request: &DevelopmentRunRequest,
 ) -> Result<Box<ModelBundles>> {
     c.bind(request)?;
-    crate::boxed(|| require_live_sources(s, ctx, &c.record.source_ids, request.revoke_watermark))
+    crate::boxed(|| require_model_control_live_sources(s, ctx, c, request.revoke_watermark))
         .await?;
     let request_fact_id = crate::boxed(|| require_request_fact(s, ctx, request)).await?;
     let mut records = Vec::with_capacity(2);
@@ -1109,13 +1269,11 @@ pub(super) async fn verify_management_budget_call(
         || call.dispatch_group_id != request.episode_id
         || call.billing_scope != c.record.billing_scope
         || call.actual_input_digest != fingerprint(&original)?
-        || call.call_id
-            != model_projection_budget_call_id(
-                &request.request_id,
-                &request.episode_id,
-                &task.task_id,
-                original.side,
-            )?
+        || call.call_id != {
+            let (call_scope, call_job) =
+                budget_call_scope_and_job(&c, &request.request_id, &request.episode_id);
+            model_projection_budget_call_id(call_scope, call_job, &task.task_id, original.side)?
+        }
         || call.stage != BudgetStage::DevelopmentExecution
     {
         return Err(unknown());
@@ -1139,31 +1297,38 @@ async fn verify_side(
 ) -> Result<VerifiedModelSide> {
     let (task, case) = task_case;
     let bundle_digest = side_bundle_digest(request, requested_side);
-    let receipt_id =
-        model_projection_execution_receipt_id(&request.request_id, &task.task_id, bundle_digest)?;
+    let receipt_id = model_projection_execution_receipt_id(
+        receipt_scope_id(c, request),
+        &task.task_id,
+        bundle_digest,
+    )?;
     let receipt: DevelopmentExecutionReceiptV1 =
         crate::boxed(|| need_record(s, ctx, EXECUTION_RECEIPT_KIND, &receipt_id)).await?;
+    let same_request_required = c.step_control.is_none();
+    let (receipt_call_scope, receipt_call_job) =
+        budget_call_scope_and_job(c, &receipt.request_id, &receipt.episode_id);
     if receipt.schema_version != DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA_V2
         || receipt.receipt_id != receipt_id
         || receipt.control_id != c.record.id
         || receipt.namespace != ctx.namespace()
         || receipt.episode_id != request.episode_id
-        || receipt.step != request.step
-        || receipt.attempt != request.attempt
-        || receipt.request_id != request.request_id
+        || (same_request_required
+            && (receipt.step != request.step
+                || receipt.attempt != request.attempt
+                || receipt.request_id != request.request_id))
         || receipt.task_id != task.task_id
         || receipt.input_digest != task.input_digest
         || receipt.bundle_digest != bundle_digest
         || receipt.environment_digest != request.environment_digest
         || receipt.budget_call_id
             != model_projection_budget_call_id(
-                &receipt.request_id,
-                &receipt.episode_id,
+                receipt_call_scope,
+                receipt_call_job,
                 &task.task_id,
                 receipt.side,
             )?
         || receipt.output_artifact_id
-            != execution_output_id(&request.request_id, &task.task_id, receipt.side)?
+            != execution_output_id(&receipt.request_id, &task.task_id, receipt.side)?
         || receipt.execution_provenance != DevelopmentExecutionProvenance::RegisteredPureFunction
         || receipt.revoke_watermark != request.revoke_watermark
         || receipt.source_ids != c.record.source_ids
@@ -1179,7 +1344,7 @@ async fn verify_side(
     crate::boxed(|| require_call_sources(s, ctx, c, &call, false)).await?;
     if call.namespace != ctx.namespace()
         || call.billing_scope != c.record.billing_scope
-        || call.dispatch_group_id != request.episode_id
+        || call.dispatch_group_id != receipt.episode_id
         || call.stage != BudgetStage::DevelopmentExecution
         || call.actual_input_digest != receipt.request_digest
         || !call.execution_closed
@@ -1213,7 +1378,7 @@ async fn verify_side(
         || stored.control_digest != c.digest
         || stored.root_budget_id != c.record.root_budget_id
         || stored.executor_actor != c.record.executor_actor
-        || stored.request_fact_id != bundles.request_fact_id
+        || (same_request_required && stored.request_fact_id != bundles.request_fact_id)
         || stored.task_id != task.task_id
         || stored.side != receipt.side
         || stored.bundle_digest != bundle_digest
@@ -1358,6 +1523,7 @@ type Clock = dyn Fn() -> Result<i64> + Send + Sync;
 struct DispatchAuthority<'a> {
     claim: Option<&'a crate::dispatch::ManagementOptimizationClaim>,
     clock: Option<&'a Clock>,
+    serve_actor_policy: Option<&'a crate::dispatch::ServeActorPolicy>,
 }
 
 /// Model-backed development evaluator bound to the routed `development_execution`
@@ -1372,6 +1538,7 @@ pub struct ModelProjectionDevelopmentRunner {
     transport: Arc<RoutedServiceTransport>,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
     management: Option<Arc<crate::dispatch::ManagementOptimizationClaim>>,
+    serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
 }
 
 impl ModelProjectionDevelopmentRunner {
@@ -1422,7 +1589,16 @@ impl ModelProjectionDevelopmentRunner {
             transport,
             clock,
             management: None,
+            serve_actor_policy: None,
         })
+    }
+
+    pub(crate) fn with_serve_actor_policy(
+        mut self,
+        policy: crate::dispatch::ServeActorPolicy,
+    ) -> Self {
+        self.serve_actor_policy = Some(policy);
+        self
     }
 
     pub(crate) fn for_management(
@@ -1438,6 +1614,7 @@ impl ModelProjectionDevelopmentRunner {
             transport: self.transport.clone(),
             clock: self.clock.clone(),
             management: Some(claim),
+            serve_actor_policy: self.serve_actor_policy.clone(),
         }
     }
 
@@ -1562,7 +1739,13 @@ async fn verify_live_execution_preconditions(
     wire: &DevelopmentChatPayload,
     transport: &RoutedServiceTransport,
     mode: PreconditionMode,
+    serve_actor_policy: Option<&crate::dispatch::ServeActorPolicy>,
 ) -> Result<i64> {
+    if let Some(policy) = serve_actor_policy
+        && !crate::dispatch::verify_serve_actor_policy_in_session(s, ctx, policy).await?
+    {
+        return Err(Error::Conflict("configuration_mismatch".into()));
+    }
     match s.service_state(ctx, transport.service_id()).await? {
         ServiceState::Active => {}
         ServiceState::Retired => return Err(Error::Conflict("routing_service_retired".into())),
@@ -1634,9 +1817,11 @@ async fn verify_live_execution_preconditions(
     Ok(max_cost_micros)
 }
 
-/// Checks upfront that the live root budget has enough remaining balance for
-/// every un-reused, un-reserved `(task, side)` pair (`2 * tasks * per_call_reserve`
-/// on a fresh run) before any dispatch occurs.
+/// Checks upfront that both the live root budget and, when an active stage plan
+/// allocates `DevelopmentExecution`, the remaining stage total
+/// (`stage_total - (known_actual + held_reservation)`) cover every un-reused,
+/// un-reserved `(task, side)` pair (`2 * tasks * per_call_reserve` on a fresh
+/// run) before any dispatch occurs.
 async fn verify_upfront_budget_balance(
     s: &mut Session,
     ctx: &Context,
@@ -1648,7 +1833,7 @@ async fn verify_upfront_budget_balance(
         for side in [DevelopmentSide::Parent, DevelopmentSide::Candidate] {
             let bundle_digest = side_bundle_digest(request, side);
             let receipt_id = model_projection_execution_receipt_id(
-                &request.request_id,
+                receipt_scope_id(c, request),
                 &task.task_id,
                 bundle_digest,
             )?;
@@ -1658,12 +1843,10 @@ async fn verify_upfront_budget_balance(
             {
                 continue;
             }
-            let call_id = model_projection_budget_call_id(
-                &request.request_id,
-                &request.episode_id,
-                &task.task_id,
-                side,
-            )?;
+            let (call_scope, call_job) =
+                budget_call_scope_and_job(c, &request.request_id, &request.episode_id);
+            let call_id =
+                model_projection_budget_call_id(call_scope, call_job, &task.task_id, side)?;
             if s.budget_call(ctx, &c.record.billing_scope, &call_id)
                 .await?
                 .is_some()
@@ -1706,6 +1889,17 @@ async fn verify_upfront_budget_balance(
         .ok_or(Error::Budget)?;
     let available = live_root_available_micros(&live_root)?;
     if available < required {
+        return Err(Error::Budget);
+    }
+    if let Some(stage_available) = s
+        .root_stage_remaining_total_micros(
+            ctx,
+            &c.record.billing_scope,
+            BudgetStage::DevelopmentExecution,
+        )
+        .await?
+        && stage_available < required
+    {
         return Err(Error::Budget);
     }
     Ok(())
@@ -1889,8 +2083,11 @@ async fn adopt_side(
 ) -> Result<Option<DevelopmentExecutionReceiptV1>> {
     let (task, case, side) = side_case;
     let bundle_digest = side_bundle_digest(request, side);
-    let receipt_id =
-        model_projection_execution_receipt_id(&request.request_id, &task.task_id, bundle_digest)?;
+    let receipt_id = model_projection_execution_receipt_id(
+        receipt_scope_id(c, request),
+        &task.task_id,
+        bundle_digest,
+    )?;
     let mut s = crate::boxed(|| store.session()).await?;
     if crate::boxed(|| {
         get_record::<serde_json::Value>(&mut s, ctx, EXECUTION_RECEIPT_KIND, &receipt_id)
@@ -1908,6 +2105,7 @@ async fn adopt_side(
                 &wire,
                 transport,
                 PreconditionMode::Reuse,
+                authority.serve_actor_policy,
             )
         })
         .await?;
@@ -1975,12 +2173,9 @@ async fn reserve_side(
     let (task, case, side) = side_case;
     let mut s = crate::boxed(|| store.session()).await?;
     let request_digest = fingerprint(frozen)?;
-    let call_id = model_projection_budget_call_id(
-        &request.request_id,
-        &request.episode_id,
-        &task.task_id,
-        side,
-    )?;
+    let (call_scope, call_job) =
+        budget_call_scope_and_job(c, &request.request_id, &request.episode_id);
+    let call_id = model_projection_budget_call_id(call_scope, call_job, &task.task_id, side)?;
     let current = crate::boxed(|| load_bundles(&mut s, ctx, c, request)).await?;
     let (recomputed, _) = freeze_request(c, request, &current, task, case, side, transport)?;
     if fingerprint(&recomputed)? != request_digest {
@@ -1999,6 +2194,7 @@ async fn reserve_side(
                 wire,
                 transport,
                 PreconditionMode::Reserve,
+                authority.serve_actor_policy,
             )
         })
         .await?
@@ -2147,6 +2343,23 @@ async fn begin_model_dispatch(
         return Err(error);
     }
     if call.state == BudgetCallState::Reserved {
+        if let Some(policy) = authority.serve_actor_policy
+            && !crate::boxed(|| {
+                crate::dispatch::verify_serve_actor_policy_in_session(&mut s, ctx, policy)
+            })
+            .await?
+        {
+            crate::boxed(|| {
+                s.release_undispatched_budget_call(
+                    ctx,
+                    fence,
+                    "development_pre_dispatch_v1.configuration_mismatch",
+                )
+            })
+            .await?;
+            s.commit().await?;
+            return Err(Error::Conflict("configuration_mismatch".into()));
+        }
         let live_root = s
             .root_budget(ctx, &c.record.billing_scope)
             .await?
@@ -2426,20 +2639,18 @@ async fn record_side(
     let (task, _, side) = side_case;
     let output_digest = hash(output_utf8.as_bytes());
     let request_digest = fingerprint(frozen)?;
-    let call_id = model_projection_budget_call_id(
-        &request.request_id,
-        &request.episode_id,
-        &task.task_id,
-        side,
-    )?;
+    let (call_scope, call_job) =
+        budget_call_scope_and_job(c, &request.request_id, &request.episode_id);
+    let call_id = model_projection_budget_call_id(call_scope, call_job, &task.task_id, side)?;
     let bundle_digest = side_bundle_digest(request, side);
-    let receipt_id =
-        model_projection_execution_receipt_id(&request.request_id, &task.task_id, bundle_digest)?;
+    let receipt_id = model_projection_execution_receipt_id(
+        receipt_scope_id(c, request),
+        &task.task_id,
+        bundle_digest,
+    )?;
     let mut s = crate::boxed(|| store.session()).await?;
-    crate::boxed(|| {
-        require_live_sources(&mut s, ctx, &c.record.source_ids, request.revoke_watermark)
-    })
-    .await?;
+    crate::boxed(|| require_model_control_live_sources(&mut s, ctx, c, request.revoke_watermark))
+        .await?;
     let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id))
         .await?
         .ok_or(Error::NotFound)?;
@@ -2693,6 +2904,7 @@ impl DevRunner for ModelProjectionDevelopmentRunner {
                         DispatchAuthority {
                             claim: self.management.as_deref(),
                             clock: Some(self.clock.as_ref()),
+                            serve_actor_policy: self.serve_actor_policy.as_ref(),
                         },
                     )
                 })
@@ -2753,10 +2965,10 @@ impl DevRunner for ModelProjectionDevelopmentRunner {
         .await?
         {
             crate::boxed(|| {
-                require_live_sources(
+                require_model_control_live_sources(
                     &mut s,
                     &self.executor,
-                    &c.record.source_ids,
+                    &c,
                     request.revoke_watermark,
                 )
             })
@@ -2890,16 +3102,49 @@ pub(super) async fn verify_observed_report_in_session(
             ));
         }
     }
-    let sources: BTreeSet<_> = observed
-        .dependencies
-        .iter()
-        .filter(|edge| edge.kind == "run")
-        .map(|edge| edge.id.as_str())
-        .collect();
-    if sources != c.record.source_ids.iter().map(String::as_str).collect() {
-        return Err(Error::Conflict(
-            "development observation sources differ from the registered control".into(),
-        ));
+    if let Some(step) = &c.step_control {
+        let observed_runs: Vec<String> = observed
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind == "run")
+            .map(|edge| edge.id.clone())
+            .collect();
+        let candidate_closure_runs: Vec<String> = bundles
+            .candidate
+            .binding
+            .closure
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "run")
+            .map(|node| node.id.clone())
+            .collect();
+        let parent_source_set_l = crate::step_control::parent_source_set_l_in_session(
+            s,
+            ctx,
+            &bundles.candidate.input.profile.parent_digest,
+        )
+        .await?;
+        crate::step_control::verify_step_observation_gate_in_session(
+            s,
+            ctx,
+            &step.id,
+            &observed_runs,
+            &candidate_closure_runs,
+            &parent_source_set_l,
+        )
+        .await?;
+    } else {
+        let sources: BTreeSet<_> = observed
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind == "run")
+            .map(|edge| edge.id.as_str())
+            .collect();
+        if sources != c.record.source_ids.iter().map(String::as_str).collect() {
+            return Err(Error::Conflict(
+                "development observation sources differ from the registered control".into(),
+            ));
+        }
     }
     for edge in observed
         .dependencies
@@ -4242,5 +4487,233 @@ mod tests {
                 "case {label}: terminal_reason must record pre-dispatch release"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_serve_actor_policy_revoked_after_reservation_releases_cleanly() {
+        use crate::dispatch::{ServeActorPolicy, verify_serve_actor_policy_in_session};
+        use crate::formal_authority::{
+            HOST_SCHEMA_V2, PRINCIPALS_SCHEMA, RegisteredFormalHostV2, RegisteredPrincipal,
+            RegisteredPrincipalSet, content_digest,
+        };
+
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+
+        // Seed a live formal V2 host + principal set observation so the serve actor policy
+        // is valid before reservation.
+        let grader = Context::new("n", "unit-formal-grader", Role::Evaluator).unwrap();
+        let mut host_v2: RegisteredFormalHostV2 = serde_json::from_value(json!({
+            "id": "",
+            "schema_version": HOST_SCHEMA_V2,
+            "namespace": "n",
+            "host_id": "unit-formal-v2-host",
+            "host_version": "1.0.0",
+            "code_digest": "a".repeat(64),
+            "grader_code_digest": "b".repeat(64),
+            "host_uid": 20001,
+            "grader_uid": 20002,
+            "administrator_uid": 20003,
+            "host_workspace": "/unavailable/unit-host",
+            "grader_workspace": "/unavailable/unit-grader",
+            "grader_credential_environment_key": "RSIA_UNIT_UNAVAILABLE_GRADER_KEY",
+            "host_principal": hash(b"unit-v2-hp"),
+            "grader_principal": hash(b"unit-v2-gp"),
+            "administrator_principal": hash(b"unit-v2-ap"),
+            "worker_principal": hash(b"unit-v2-wp"),
+            "credential_binding_digest": "0".repeat(64),
+            "isolated_workspace_digest": hash(b"/unavailable/unit-host"),
+            "grader_workspace_digest": hash(b"/unavailable/unit-grader"),
+            "snapshot": {
+                "schema_version": "rsia.system_snapshot.v3",
+                "profile_id": "unit-profile",
+                "host_id": "unit-formal-v2-host",
+                "host_version": "1.0.0",
+                "model_id": "disabled",
+                "mandatory_context_digest": "c".repeat(64),
+                "tools": [],
+                "tool_source": evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+            },
+            "capabilities": {"available": [], "granted": []},
+            "host_surface_digest": "d".repeat(64),
+            "adapter_digest": "e".repeat(64),
+            "authorized_by": w.admin.actor(),
+        }))
+        .unwrap();
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: "n".into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: host_v2.host_uid,
+                actor: "unit-host-actor".into(),
+                principal: host_v2.host_principal.clone(),
+                credential_digest: hash(b"unit-host-secret-32-bytes-min!!!"),
+            },
+            grader: RegisteredPrincipal {
+                uid: host_v2.grader_uid,
+                actor: grader.actor().into(),
+                principal: host_v2.grader_principal.clone(),
+                credential_digest: hash(b"unit-grader-secret-32-bytes-min!"),
+            },
+            administrator: RegisteredPrincipal {
+                uid: host_v2.administrator_uid,
+                actor: w.admin.actor().into(),
+                principal: host_v2.administrator_principal.clone(),
+                credential_digest: hash(b"unit-admin-secret-32-bytes-min!!"),
+            },
+            worker: RegisteredPrincipal {
+                uid: 20004,
+                actor: "unit-formal-worker".into(),
+                principal: host_v2.worker_principal.clone(),
+                credential_digest: hash(b"unit-worker-secret-32-bytes-min!"),
+            },
+        };
+        host_v2.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        host_v2.id = host_v2.recompute_id().unwrap();
+        set.host_registration_id = host_v2.id.clone();
+        set.id = format!("formal-principals-{}", host_v2.id);
+        set.validate_complete_host(&host_v2).unwrap();
+        let obs = json!({
+            "id": set.id,
+            "schema_version": "rsia.formal_principal_set_observation.v1",
+            "namespace": "n",
+            "host_digest": fingerprint(&host_v2).unwrap(),
+            "principals": set,
+            "grader_pid": 42,
+            "grader_uid": host_v2.grader_uid,
+            "grader_executable_digest": host_v2.grader_code_digest,
+            "grader_workspace": host_v2.grader_workspace,
+        });
+        let policy = ServeActorPolicy {
+            dev_bootstrap_enabled: false,
+            proposer_actor: "unit-formal-worker".into(),
+            executor_actor: "rsia-engine-dev-executor".into(),
+            grader_actor: "rsia-engine-dev-grader".into(),
+        };
+        {
+            let mut s = w.store.session().await.unwrap();
+            s.put(&w.admin, "artifact", &host_v2.id, w.admin.actor(), &host_v2)
+                .await
+                .unwrap();
+            let host_op = format!(
+                "formal.admin.content.v1.{}",
+                fingerprint(&("n", "artifact", host_v2.id.as_str())).unwrap()
+            );
+            let host_ent = fingerprint(&(
+                "n",
+                "artifact",
+                host_v2.id.as_str(),
+                content_digest(&host_v2).unwrap(),
+            ))
+            .unwrap();
+            s.audit(&w.admin, &host_op, &host_ent).await.unwrap();
+            s.put(&w.admin, "artifact", &set.id, w.admin.actor(), &obs)
+                .await
+                .unwrap();
+            let obs_fp = fingerprint(&("n", "artifact", set.id.as_str())).unwrap();
+            let obs_ent = fingerprint(&(
+                "n",
+                "artifact",
+                set.id.as_str(),
+                content_digest(&obs).unwrap(),
+            ))
+            .unwrap();
+            s.audit(
+                &w.admin,
+                &format!("formal.admin.content.v1.{obs_fp}"),
+                &obs_ent,
+            )
+            .await
+            .unwrap();
+            s.audit(
+                &grader,
+                &format!("formal.evaluator.content.v1.{obs_fp}"),
+                &obs_ent,
+            )
+            .await
+            .unwrap();
+            assert!(
+                verify_serve_actor_policy_in_session(&mut s, &w.executor, &policy)
+                    .await
+                    .unwrap(),
+                "serve actor policy must be live before reservation"
+            );
+            s.commit().await.unwrap();
+        }
+
+        // Reserve parent call while execution identity is live, then revoke the principal
+        // observation AFTER reservation and BEFORE begin_model_dispatch.
+        let (_frozen, wire, call, fence) = w.reserve_parent().await;
+        assert_eq!(w.snapshot().await, (1, 0, 100_000));
+        {
+            let mut s = w.store.session().await.unwrap();
+            s.put(
+                &w.admin,
+                "tombstone",
+                &set.id,
+                w.admin.actor(),
+                &json!({
+                    "id": set.id,
+                    "schema_version": evo_storage::lifecycle::REVOKE_TOMBSTONE_SCHEMA,
+                    "source_kind": "artifact",
+                    "reason": "revoked after reservation before dispatch",
+                    "watermark_seq": 2,
+                    "watermark_digest": hash(b"revoked-after-reserve"),
+                    "created_at": 2,
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(
+                !verify_serve_actor_policy_in_session(&mut s, &w.executor, &policy)
+                    .await
+                    .unwrap(),
+                "serve actor policy must become invalid once principal observation is revoked"
+            );
+            s.commit().await.unwrap();
+        }
+
+        let err = begin_model_dispatch(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (
+                &w.control.record.tasks[0],
+                &w.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &call,
+            &fence,
+            &wire,
+            &w.transport,
+            DispatchAuthority {
+                claim: None,
+                clock: None,
+                serve_actor_policy: Some(&policy),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+            "expected configuration_mismatch when serve actor identity revoked pre-dispatch: {err:?}"
+        );
+        assert_eq!(srv.count(), 0, "revoked identity must send zero requests");
+        assert_eq!(
+            w.snapshot().await,
+            (1, 0, 0),
+            "pre-dispatch revocation must release the undispatched reservation"
+        );
+        assert_eq!(
+            w.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.configuration_mismatch".into())
+            )
+        );
     }
 }

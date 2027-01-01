@@ -4614,6 +4614,62 @@ impl<'de> Deserialize<'de> for ReadCandidate {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StageCurrentMode<'a> {
+    Direct,
+    StepTerminal { job_id: &'a str },
+    SkipPrincipalForTerminalTx,
+}
+
+async fn candidate_written_by_step_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    candidate_id: &str,
+) -> Result<bool> {
+    let dependents = session.dependents(ctx, "artifact", candidate_id).await?;
+    for (src_kind, src_id) in dependents {
+        if src_kind != "job" {
+            continue;
+        }
+        let Some(row) = session.object_row(ctx, "job", &src_id).await? else {
+            continue;
+        };
+        let Ok(job) = evo_storage::decode_management_job(&row.body) else {
+            continue;
+        };
+        let identity = job.identity();
+        if identity.id == src_id
+            && matches!(identity.operation, "optimization.step" | "exploration.step")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn verify_step_producing_job_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    job_id: &str,
+) -> Result<()> {
+    identifier(job_id)?;
+    let row = session
+        .object_row(ctx, "job", job_id)
+        .await?
+        .ok_or_else(|| Error::Conflict("step candidate producing job is absent".into()))?;
+    let job = evo_storage::decode_management_job(&row.body)
+        .map_err(|_| Error::Conflict("step candidate producing job is unreadable".into()))?;
+    let identity = job.identity();
+    if identity.id != job_id
+        || !matches!(identity.operation, "optimization.step" | "exploration.step")
+    {
+        return Err(Error::Conflict(
+            "step candidate producing job has invalid operation".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ApprovalExpectations {
     pub expected_bundle_digest: String,
@@ -4654,15 +4710,35 @@ impl ReleaseStore {
         request: CurrentStageBundleRequest,
     ) -> Result<CurrentReleaseCandidateRecord> {
         crate::boxed(|| {
-            Self::stage_current_bundle_core_in_session(
+            Self::stage_current_bundle_with_mode(ctx, session, request, StageCurrentMode::Direct)
+        })
+        .await
+    }
+
+    /// Internal step-terminal staging helper (plan2:D-122, plan2:RV-32).
+    ///
+    /// Runs inside the caller's terminal SQLite transaction, persists the
+    /// candidate record, bundle credential, compiler binding, `view_candidate_index`
+    /// row (`state = 'pending'`, `report_id = NULL`, `report_digest = NULL`),
+    /// and the `job -> candidate` edge, while skipping formal socket principal
+    /// binding (which is added later by formal `Stage`).
+    pub(crate) async fn stage_step_candidate_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        job_id: &str,
+        request: CurrentStageBundleRequest,
+    ) -> Result<CurrentReleaseCandidateRecord> {
+        crate::boxed(|| {
+            Self::stage_current_bundle_with_mode(
                 ctx,
                 session,
                 request,
-                StagePrincipalMode::BindWorkerPrincipal,
+                StageCurrentMode::StepTerminal { job_id },
             )
         })
         .await
     }
+
     /// Internal staging helper for `optimization.step` terminal transactions on
     /// formal instances: persists the candidate, authenticated bundle, compiler
     /// binding, `job -> candidate` dependency edge, and `view_candidate_index`
@@ -4678,11 +4754,11 @@ impl ReleaseStore {
     ) -> Result<CurrentReleaseCandidateRecord> {
         identifier(job_id)?;
         let candidate = crate::boxed(|| {
-            Self::stage_current_bundle_core_in_session(
+            Self::stage_current_bundle_with_mode(
                 ctx,
                 session,
                 request,
-                StagePrincipalMode::SkipForTerminalTx,
+                StageCurrentMode::SkipPrincipalForTerminalTx,
             )
         })
         .await?;
@@ -4707,14 +4783,25 @@ impl ReleaseStore {
             .await?;
         Ok(candidate)
     }
-    async fn stage_current_bundle_core_in_session(
+
+    async fn stage_current_bundle_with_mode(
         ctx: &Context,
         session: &mut Session,
         request: CurrentStageBundleRequest,
-        principal_mode: StagePrincipalMode,
+        mode: StageCurrentMode<'_>,
     ) -> Result<CurrentReleaseCandidateRecord> {
         ctx.require(&[Role::Worker, Role::Admin])?;
+        let principal_mode = match mode {
+            StageCurrentMode::Direct => StagePrincipalMode::BindWorkerPrincipal,
+            StageCurrentMode::StepTerminal { .. }
+            | StageCurrentMode::SkipPrincipalForTerminalTx => StagePrincipalMode::SkipForTerminalTx,
+        };
         validate_current_stage_request_with_mode(ctx, &request, principal_mode)?;
+        if matches!(mode, StageCurrentMode::StepTerminal { .. })
+            && request.proposer_actor != ctx.actor()
+        {
+            return Err(Error::Forbidden);
+        }
         let candidate = CurrentReleaseCandidateRecord {
             id: request.candidate_id,
             schema_version: RELEASE_CANDIDATE_SCHEMA_V2.into(),
@@ -4744,6 +4831,31 @@ impl ReleaseStore {
             return Err(Error::Conflict(
                 "candidate id reused with different content".into(),
             ));
+        }
+        match mode {
+            StageCurrentMode::Direct => {
+                // plan2:D-122 / plan2:H2-11(16): a step-shaped candidate id
+                // (`cand_` + 32 lowercase hex) is accepted by `StageCurrent`
+                // only when that candidate was already written by a step.
+                if crate::candidate_id::is_step_candidate_id_shape(&candidate.id)
+                    && (existing.is_none()
+                        || !candidate_written_by_step_in_session(session, ctx, &candidate.id)
+                            .await?)
+                {
+                    return Err(Error::Conflict(
+                        "step-shaped candidate id was not written by a step".into(),
+                    ));
+                }
+            }
+            StageCurrentMode::StepTerminal { job_id } => {
+                if !crate::candidate_id::is_step_candidate_id_shape(&candidate.id) {
+                    return Err(Error::Conflict(
+                        "step terminal candidate id must use derived step shape".into(),
+                    ));
+                }
+                verify_step_producing_job_in_session(session, ctx, job_id).await?;
+            }
+            StageCurrentMode::SkipPrincipalForTerminalTx => {}
         }
         let binding = crate::formal_authority::resolve_current_bundle_in_session(
             session,
@@ -4806,14 +4918,44 @@ impl ReleaseStore {
         .await?;
         if let Some(existing) = existing {
             let existing = existing.current()?.clone();
-            if principal_mode == StagePrincipalMode::BindWorkerPrincipal {
-                crate::formal_authority::bind_current_candidate_principal_from_binding(
-                    session,
-                    ctx,
-                    binding.binding(),
-                    &existing,
-                )
-                .await?;
+            match mode {
+                StageCurrentMode::Direct => {
+                    crate::formal_authority::bind_current_candidate_principal_from_binding(
+                        session,
+                        ctx,
+                        binding.binding(),
+                        &existing,
+                    )
+                    .await?;
+                }
+                StageCurrentMode::StepTerminal { job_id } => {
+                    session
+                        .put_edge(ctx, "job", job_id, "artifact", &existing.id)
+                        .await?;
+                    let edit_manifest_digest =
+                        evo_storage::projection::candidate_edit_manifest_digest(
+                            &existing.bundle.schema_version,
+                            &existing.bundle.parent_digest,
+                            &existing.bundle.origins,
+                            &existing.bundle.skill,
+                            &existing.bundle.improver,
+                            None,
+                        )?;
+                    session
+                        .project_candidate_staged(
+                            ctx,
+                            &evo_storage::projection::CandidateProjectionInput {
+                                candidate_id: &existing.id,
+                                parent_digest: &existing.parent_digest,
+                                bundle_digest: &existing.bundle_digest,
+                                edit_manifest_digest: &edit_manifest_digest,
+                                profile_id: &existing.profile_id,
+                                proposer_actor: &existing.proposer_actor,
+                            },
+                        )
+                        .await?;
+                }
+                StageCurrentMode::SkipPrincipalForTerminalTx => {}
             }
             return Ok(existing);
         }
@@ -4869,14 +5011,22 @@ impl ReleaseStore {
         session
             .put_edge(ctx, "artifact", &candidate.id, "artifact", &binding_id)
             .await?;
-        if principal_mode == StagePrincipalMode::BindWorkerPrincipal {
-            crate::formal_authority::bind_current_candidate_principal_from_binding(
-                session,
-                ctx,
-                binding.binding(),
-                &candidate,
-            )
-            .await?;
+        match mode {
+            StageCurrentMode::Direct => {
+                crate::formal_authority::bind_current_candidate_principal_from_binding(
+                    session,
+                    ctx,
+                    binding.binding(),
+                    &candidate,
+                )
+                .await?;
+            }
+            StageCurrentMode::StepTerminal { job_id } => {
+                session
+                    .put_edge(ctx, "job", job_id, "artifact", &candidate.id)
+                    .await?;
+            }
+            StageCurrentMode::SkipPrincipalForTerminalTx => {}
         }
         let edit_manifest_digest = evo_storage::projection::candidate_edit_manifest_digest(
             &candidate.bundle.schema_version,
