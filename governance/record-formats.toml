@@ -946,6 +946,10 @@ id = "bundle_version_locks"
 files = ["crates/*/src/**/*.rs"]
 pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VERSION_V3\b|rsia\.release_candidate\.v2\b|rsia\.authenticated_bundle\.v3\b'''
 [inventory.sites]
+"crates/evo-core/src/contract.rs::validate_resolved_bundle_v3" = 1
+"crates/evo-engine/src/eval_arm.rs::enum EvalArmBundle" = 1
+"crates/evo-engine/src/eval_arm.rs::parse_bundle" = 1
+"crates/evo-engine/src/eval_arm.rs::top" = 1
 "crates/evo-core/src/contract.rs::compile_bundle_content_v3" = 3
 "crates/evo-core/src/contract.rs::compile_bundle_v3" = 1
 "crates/evo-core/src/contract.rs::compile_complete_bundle_v3" = 1
