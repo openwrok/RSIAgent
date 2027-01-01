@@ -424,6 +424,18 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
         2,
         Unrelated("memory.records.archive only"),
     ),
+    (
+        "dispatch/memory_taint.rs",
+        "failed",
+        2,
+        Unrelated("memory.taint.trace only"),
+    ),
+    (
+        "dispatch/memory_taint.rs",
+        "execute",
+        2,
+        Unrelated("memory.taint.trace only"),
+    ),
 ];
 
 const TERMINAL: [&str; 4] = ["Failed", "Blocked", "Cancelled", "Succeeded"];

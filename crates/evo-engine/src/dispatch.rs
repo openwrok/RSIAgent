@@ -12407,7 +12407,8 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         }
         "memory.taint.trace" => {
             return Ok(ParsedRequest::MemoryTaintTrace(Box::new(
-                serde_json::from_value(payload).map_err(|_| invalid())?,
+                serde_json::from_value(payload)
+                    .map_err(|_| Error::Invalid("invalid_input".into()))?,
             )));
         }
         "memory.cleanup.run" => {
