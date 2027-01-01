@@ -461,6 +461,7 @@ async fn restored_snapshot_running_backup_job_never_reexecutes() {
             delta.to_str().unwrap(),
             "--trusted-revocations-db",
             fixture.root.join("rsia.sqlite3").to_str().unwrap(),
+            "--defer-scrub",
         ])
         .output()
         .unwrap();
@@ -469,6 +470,17 @@ async fn restored_snapshot_running_backup_job_never_reexecutes() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    {
+        let scrub_store = Store::open_for_restore_scrub(&destination.join("rsia.sqlite3"))
+            .await
+            .unwrap();
+        evo_storage::memory::scrub::restore_scrub(&scrub_store)
+            .await
+            .unwrap();
+        scrub_store.close().await;
+        evo_engine::startup_gate::write_restore_scrub_receipt(&destination.join("rsia.sqlite3"))
+            .unwrap();
+    }
     let decision = evo_engine::startup_gate::StartupGate::new(
         &destination.join("rsia.sqlite3"),
         Some(&fixture.root.join("rsia.sqlite3")),
@@ -500,6 +512,7 @@ async fn restored_snapshot_running_backup_job_never_reexecutes() {
             delta.to_str().unwrap(),
             "--trusted-revocations-db",
             fixture.root.join("rsia.sqlite3").to_str().unwrap(),
+            "--defer-scrub",
         ])
         .output()
         .unwrap();

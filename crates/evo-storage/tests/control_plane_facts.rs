@@ -8,9 +8,10 @@ use evo_storage::Store;
 use evo_storage::lifecycle::{
     BACKUP_SCHEMA, BACKUP_SCHEMA_V2, BackupFileEntry, BackupManifest, BackupMigrationEntry,
     ControlPlaneFacts, LifecycleStore, PROJECTION_IMMUTABLE_TABLES,
-    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS,
-    ROOT_BUDGET_TABLE_QUERY, ROUTING_TABLES, TypedObjectRef, V2_BACKUP_MIGRATIONS,
-    parse_strict_json, read_control_plane_facts, valid_backup_manifest_schema,
+    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_ARCHIVE_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS,
+    PROTECTED_SCHEMA_VERSIONS, ROOT_BUDGET_TABLE_QUERY, ROUTING_TABLES, TypedObjectRef,
+    V2_BACKUP_MIGRATIONS, backup_schema_for_migrations, parse_strict_json,
+    read_control_plane_facts, valid_backup_manifest_schema, valid_backup_schema_for_versions,
 };
 use serde_json::json;
 use sqlx::{ConnectOptions, Connection};
@@ -492,6 +493,10 @@ fn the_exported_selectors_are_the_restore_scripts() {
     assert_eq!(
         PROTECTED_ACTION_SCHEMA_VERSIONS[12],
         "rsia.management_job.v2"
+    );
+    assert_eq!(
+        PROTECTED_ARCHIVE_SCHEMA_VERSIONS,
+        ["rsia.service_run_archive.v1"]
     );
     // E16 budget refs preserve the original source snapshots through recovery.
     assert!(PROTECTED_SCHEMA_VERSIONS.contains(&"rsia.budget_call_e16_ref.v1"));
@@ -2654,50 +2659,51 @@ fn valid_backup_manifest_schema_enforces_v3_and_strict_v2_migration_pairing() {
         watermarks: Vec::new(),
         created_at: 1,
     };
-    let mut with_nine = V2_BACKUP_MIGRATIONS.to_vec();
-    with_nine.push(9);
-    let mut with_ten = with_nine.clone();
-    with_ten.push(10);
 
-    // Allowed: v3 with phase-2 migrations; v2 with exact phase-1 set only.
-    assert!(valid_backup_manifest_schema(&make(
-        BACKUP_SCHEMA,
-        &with_ten,
-        true
-    )));
-    assert!(valid_backup_manifest_schema(&make(
-        BACKUP_SCHEMA,
-        &with_nine,
-        true
-    )));
-    assert!(valid_backup_manifest_schema(&make(
-        BACKUP_SCHEMA_V2,
-        &V2_BACKUP_MIGRATIONS,
-        true
-    )));
+    // Shared decision table checked identically against Rust and Python
+    // (`plan2:A1-03`): v2 accepts contiguous prefixes 0001..N with 5 <= N <= 8;
+    // v3 accepts contiguous prefixes of the current set containing 0009.
+    let decision_table: Vec<(&str, Vec<i64>, bool)> = vec![
+        (BACKUP_SCHEMA_V2, vec![], false),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 4], false),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 4, 5], true),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6], true),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6, 7], true),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6, 7, 8], true),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6, 7, 8, 9], false),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 6, 7, 8, 9, 10], false),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 4, 5, 7, 8], false),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 5, 6, 7, 8], false),
+        (BACKUP_SCHEMA_V2, vec![1, 2, 3, 4, 5], false),
+        (BACKUP_SCHEMA, vec![], false),
+        (BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8], false),
+        (BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8, 9], true),
+        (BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8, 9, 10], true),
+        (BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 9], false),
+        (BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8, 9, 11], false),
+        (BACKUP_SCHEMA, vec![1, 2, 4, 5, 6, 7, 8, 9, 10, 11], false),
+        (BACKUP_SCHEMA, vec![9, 10], false),
+        ("rsia.backup.v1", vec![1, 2, 4, 5, 6, 7, 8], false),
+        ("rsia.backup.v4", vec![1, 2, 4, 5, 6, 7, 8, 9, 10], false),
+    ];
+    let rust_results: Vec<bool> = decision_table
+        .iter()
+        .map(|(schema, versions, expected)| {
+            let by_versions = valid_backup_schema_for_versions(schema, versions);
+            let by_manifest = valid_backup_manifest_schema(&make(schema, versions, true));
+            assert_eq!(
+                by_versions, *expected,
+                "Rust valid_backup_schema_for_versions mismatch for ({schema}, {versions:?})"
+            );
+            assert_eq!(
+                by_manifest, *expected,
+                "Rust valid_backup_manifest_schema mismatch for ({schema}, {versions:?})"
+            );
+            by_versions
+        })
+        .collect();
 
-    // Refused: v2 with phase-2 migration, v2 with shorter prefix, v3 without phase-2,
-    // unsuccessful entries, and unknown versions.
-    assert!(!valid_backup_manifest_schema(&make(
-        BACKUP_SCHEMA_V2,
-        &with_nine,
-        true
-    )));
-    assert!(!valid_backup_manifest_schema(&make(
-        BACKUP_SCHEMA_V2,
-        &with_ten,
-        true
-    )));
-    assert!(!valid_backup_manifest_schema(&make(
-        BACKUP_SCHEMA_V2,
-        &V2_BACKUP_MIGRATIONS[..6],
-        true
-    )));
-    assert!(!valid_backup_manifest_schema(&make(
-        BACKUP_SCHEMA,
-        &V2_BACKUP_MIGRATIONS,
-        true
-    )));
+    // Unsuccessful migration entries remain refused regardless of schema/prefix.
     assert!(!valid_backup_manifest_schema(&make(
         BACKUP_SCHEMA_V2,
         &V2_BACKUP_MIGRATIONS,
@@ -2705,19 +2711,65 @@ fn valid_backup_manifest_schema_enforces_v3_and_strict_v2_migration_pairing() {
     )));
     assert!(!valid_backup_manifest_schema(&make(
         BACKUP_SCHEMA,
-        &with_ten,
+        &[1, 2, 4, 5, 6, 7, 8, 9, 10],
         false
     )));
-    assert!(!valid_backup_manifest_schema(&make(
-        "rsia.backup.v1",
-        &V2_BACKUP_MIGRATIONS,
-        true
-    )));
-    assert!(!valid_backup_manifest_schema(&make(
-        "rsia.backup.v4",
-        &with_ten,
-        true
-    )));
+
+    // Shared format-tag selector used by Store::backup and rsia upgrade-snapshot.
+    assert_eq!(
+        backup_schema_for_migrations(&make(BACKUP_SCHEMA_V2, &[1, 2, 4, 5], true).migrations),
+        BACKUP_SCHEMA_V2
+    );
+    assert_eq!(
+        backup_schema_for_migrations(
+            &make(BACKUP_SCHEMA_V2, &V2_BACKUP_MIGRATIONS, true).migrations
+        ),
+        BACKUP_SCHEMA_V2
+    );
+    assert_eq!(
+        backup_schema_for_migrations(
+            &make(BACKUP_SCHEMA, &[1, 2, 4, 5, 6, 7, 8, 9], true).migrations
+        ),
+        BACKUP_SCHEMA
+    );
+    assert_eq!(
+        backup_schema_for_migrations(
+            &make(BACKUP_SCHEMA, &[1, 2, 4, 5, 6, 7, 8, 9, 10], true).migrations
+        ),
+        BACKUP_SCHEMA
+    );
+
+    // Run the exact same input table through Python scripts/restore_backup.py.
+    let cases_json = serde_json::to_string(
+        &decision_table
+            .iter()
+            .map(|(schema, versions, _)| json!([schema, versions]))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let script_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let output = std::process::Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .args([
+            "-c",
+            "import json, sys; sys.path.insert(0, sys.argv[1]); import restore_backup as r; \
+             cases = json.loads(sys.argv[2]); \
+             print(json.dumps([r.valid_backup_schema_for_versions(s, v) for s, v in cases]))",
+            script_dir.to_str().unwrap(),
+            &cases_json,
+        ])
+        .output()
+        .expect("run python3 decision-table check");
+    assert!(
+        output.status.success(),
+        "python3 decision-table failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let python_results: Vec<bool> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        rust_results, python_results,
+        "Rust and Python backup schema decision tables diverged"
+    );
 }
 
 #[tokio::test]

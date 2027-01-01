@@ -2,6 +2,7 @@
 //! reaches (plan2:A1-09, plan2:A1-19, plan2:D-63, plan2:D-104, plan2:AM-39,
 //! plan2:RV-47).
 use evo_core::evidence::{Purpose, RevocableSourceKind};
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{CleanupState, CleanupStatus, LifecycleStore, TypedObjectRef};
@@ -11,6 +12,9 @@ use evo_storage::memory::banks::{
 use evo_storage::memory::error::MemoryError;
 use evo_storage::memory::ids::extracted_record_id;
 use evo_storage::memory::ingest::{CodeRoundInput, IngestCandidate, IngestInput, IngestResponse};
+use evo_storage::projection::{
+    CandidateProjectionInput, ReportKind, ReportProjectionInput, backfill_projections,
+};
 use evo_storage::revocation::{RevocationCause, RevocationFinding};
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
 use serde_json::{Value, json};
@@ -118,7 +122,7 @@ fn input(f: &Fixture, ingest_id: &str, summary: &str) -> IngestInput {
         candidates: vec![IngestCandidate {
             signal_sha256: hash(b"signal"),
             narrative_summary: summary.into(),
-            own_details: None,
+            own_details: Some(format!("details of {summary}")),
         }],
         code_round: None,
     }
@@ -127,7 +131,13 @@ fn input(f: &Fixture, ingest_id: &str, summary: &str) -> IngestInput {
 async fn ingest(f: &Fixture, input: &IngestInput) -> Result<IngestResponse, MemoryError> {
     let host = Context::new("n", "host-1", Role::Host).unwrap();
     let mut session = f.store.session().await.unwrap();
-    let out = session.ingest_memory_trace(&host, input).await;
+    let out = session
+        .ingest_memory_trace(
+            ExtractionPermit::test_only_bypass_kill_switch(),
+            &host,
+            input,
+        )
+        .await;
     session.commit().await.unwrap();
     out
 }
@@ -662,6 +672,11 @@ async fn a_revoked_run_leaves_no_content_of_its_records_and_rounds() {
     let f = fixture().await;
     let t = traces(&f).await;
     let records = rows(&f, RECORDS).await;
+    assert!(
+        records
+            .iter()
+            .all(|row| row["summary"].is_string() && row["details"].is_string())
+    );
     assert!(records[1]["inherited"].is_string());
     let events = rows(&f, EVENTS).await;
     let postings = rows(&f, POSTINGS).await;
@@ -682,6 +697,10 @@ async fn a_revoked_run_leaves_no_content_of_its_records_and_rounds() {
     );
     let now = rows(&f, RECORDS).await;
     assert_eq!(now, cleaned(&records, &seqs(&revoked)));
+    assert!(
+        now[1]["summary"].is_null() && now[1]["details"].is_null() && now[1]["inherited"].is_null()
+    );
+    assert_eq!(now[3], records[3]);
     // The superseded record keeps the end it already had.
     assert_eq!(now[0]["ended"], records[1]["commit"]);
     assert_eq!(
@@ -704,6 +723,10 @@ async fn a_revoked_run_leaves_no_content_of_its_records_and_rounds() {
     assert_eq!(rows(&f, BANK).await, rows(&f, RECOUNT).await);
     assert_eq!(rows(&f, KEPT).await, kept);
     assert_eq!(
+        rows(&f, "SELECT json_array(COUNT(*)) FROM skill_fts").await,
+        [json!([0])]
+    );
+    assert_eq!(
         rows(&f, IDEMPOTENCY).await,
         [
             json!(["run1", "null", 1]),
@@ -717,6 +740,12 @@ async fn a_revoked_record_takes_its_later_versions_and_no_other_content() {
     let f = fixture().await;
     let t = traces(&f).await;
     let records = rows(&f, RECORDS).await;
+    assert!(
+        records
+            .iter()
+            .all(|row| row["summary"].is_string() && row["details"].is_string())
+    );
+    assert!(records[1]["inherited"].is_string());
     let events = rows(&f, EVENTS).await;
     let rounds = rows(&f, ROUNDS).await;
     let idempotency = rows(&f, IDEMPOTENCY).await;
@@ -731,7 +760,13 @@ async fn a_revoked_record_takes_its_later_versions_and_no_other_content() {
         ids(&revoked),
         [&t.first, &t.second].map(String::as_str).into()
     );
-    assert_eq!(rows(&f, RECORDS).await, cleaned(&records, &seqs(&revoked)));
+    let now = rows(&f, RECORDS).await;
+    assert_eq!(now, cleaned(&records, &seqs(&revoked)));
+    assert!(
+        now[1]["summary"].is_null() && now[1]["details"].is_null() && now[1]["inherited"].is_null()
+    );
+    assert_eq!(now[2], records[2]);
+    assert_eq!(now[3], records[3]);
     let expected: Vec<Value> = rounds
         .into_iter()
         .map(|mut row| {
@@ -749,6 +784,10 @@ async fn a_revoked_record_takes_its_later_versions_and_no_other_content() {
     );
     assert_eq!(rows(&f, BANK).await, rows(&f, RECOUNT).await);
     assert_eq!(rows(&f, IDEMPOTENCY).await, idempotency);
+    assert_eq!(
+        rows(&f, "SELECT json_array(COUNT(*)) FROM skill_fts").await,
+        [json!([0])]
+    );
 }
 
 #[tokio::test]
@@ -987,6 +1026,35 @@ async fn a_run_that_read_a_revoked_record_loses_every_patch_of_its_rounds() {
 }
 
 #[tokio::test]
+async fn a_run_that_read_a_revoked_record_also_redacts_its_idempotency_row() {
+    let f = fixture().await;
+    let record = read_record(&f).await;
+    execute(
+        &f,
+        "INSERT INTO idempotency(namespace,actor,operation,request_key,payload_hash,subject_id,response) VALUES\
+         ('n','admin','op','k1','h','run1','{\"goal\":\"g\"}'),\
+         ('n','admin','op','k2','h','run2','{\"goal\":\"g\"}'),\
+         ('n','admin','op','k3','h','run3','{\"goal\":\"g\"}')",
+    )
+    .await;
+
+    let status = revoke(&f, "n", "memory_record", &record).await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+    // Pins current cleanup behavior: `run3` is in the downstream revocation
+    // closure of `record`, so its `idempotency` row is redacted alongside its
+    // content, while upstream `run1` and unrelated `run2` remain untouched.
+    assert_eq!(
+        rows(&f, IDEMPOTENCY).await,
+        [
+            json!(["run1", "{\"goal\":\"g\"}", 0]),
+            json!(["run2", "{\"goal\":\"g\"}", 0]),
+            json!(["run3", "null", 1]),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_restored_copy_with_the_tombstone_is_cleaned_the_same_way() {
     let f = fixture().await;
     let record = read_record(&f).await;
@@ -1064,13 +1132,15 @@ async fn the_rounds_of_a_reader_are_cleared_page_by_page() {
 async fn a_reader_of_unknown_content_keeps_its_patches_and_stops_the_job() {
     let f = fixture().await;
     let record = record(&f, "i1", "one").await;
-    // One field more than a service run has, so no cleanup knows the content.
-    reader(&f, "run4", Some("extra")).await;
+    // Write a round while `run4` is a valid service run, then give it one extra
+    // field so cleanup does not recognize the stored run shape.
+    reader(&f, "run4", None).await;
     // Nothing new to say, so only the run's own cleanup can reach the round.
     assert_eq!(
         traced(&f, "run4", "i2", "project", "signal", "one", "s1").await,
         None
     );
+    reader(&f, "run4", Some("extra")).await;
     reads(&f, "run4", &record).await;
     let before = all_rounds(&f, "n", "run4").await;
     assert!(has_patches(&before));
@@ -1084,4 +1154,144 @@ async fn a_reader_of_unknown_content_keeps_its_patches_and_stops_the_job() {
             .starts_with("blocked_unknown_scope:artifact")
     );
     assert_eq!(all_rounds(&f, "n", "run4").await, before);
+}
+
+#[tokio::test]
+async fn revoking_a_memory_record_marks_closure_projections_revoked_and_keeps_skill_fts_empty() {
+    let mut f = fixture().await;
+    let rec = record(&f, "i1", "one").await;
+    let parent_digest = hash(b"parent");
+    let bundle_in = hash(b"bundle-in");
+    let bundle_out = hash(b"bundle-out");
+    let manifest_digest = hash(b"manifest");
+    let rep_in = "ticket-in";
+    let rep_out = "ticket-out";
+    let rep_in_phys = format!(
+        "e05-{}",
+        evo_core::fingerprint(&("formal_evaluation_v2", rep_in)).unwrap()
+    );
+    let rep_out_phys = format!(
+        "e05-{}",
+        evo_core::fingerprint(&("formal_evaluation_v2", rep_out)).unwrap()
+    );
+
+    {
+        let mut session = f.store.session().await.unwrap();
+        let ctx = admin("n");
+        for (cand_id, bundle, rep_id, rep_phys, link_record) in [
+            ("cand-in", &bundle_in, rep_in, &rep_in_phys, true),
+            ("cand-out", &bundle_out, rep_out, &rep_out_phys, false),
+        ] {
+            let cand_body = json!({
+                "id": cand_id,
+                "schema_version": "rsia.release_candidate.v2",
+                "bundle_digest": bundle,
+                "parent_digest": parent_digest,
+                "profile_id": "default",
+                "proposer_actor": "worker",
+                "edit_manifest": {"files": []},
+                "created_at": 1,
+            });
+            session
+                .put(&ctx, "artifact", cand_id, "admin", &cand_body)
+                .await
+                .unwrap();
+            if link_record {
+                session
+                    .put_edge(&ctx, "artifact", cand_id, "memory_record", &rec)
+                    .await
+                    .unwrap();
+            }
+            let rep_body = json!({
+                "schema_version": "rsia.typed_artifact_envelope.v1",
+                "id": rep_phys,
+                "record_kind": "formal_evaluation_v2",
+                "payload": {
+                    "variant": "invalid",
+                    "evidence_scope": "program_fixture",
+                    "ticket_id": rep_id,
+                    "ticket_digest": hash(rep_id.as_bytes()),
+                    "reasons": ["revocation_projection_test"],
+                }
+            });
+            session
+                .put(&ctx, "artifact", rep_phys, "admin", &rep_body)
+                .await
+                .unwrap();
+            session
+                .put_edge(&ctx, "artifact", rep_phys, "artifact", cand_id)
+                .await
+                .unwrap();
+            let rep_digest = evo_core::canonical_fingerprint(&rep_body).unwrap();
+            session
+                .project_candidate_staged(
+                    &ctx,
+                    &CandidateProjectionInput {
+                        candidate_id: cand_id,
+                        parent_digest: &parent_digest,
+                        bundle_digest: bundle,
+                        edit_manifest_digest: &manifest_digest,
+                        profile_id: "default",
+                        proposer_actor: "worker",
+                    },
+                )
+                .await
+                .unwrap();
+            session
+                .project_report_recorded(
+                    &ctx,
+                    &ReportProjectionInput {
+                        report_id: rep_id,
+                        report_digest: &rep_digest,
+                        record_kind: "formal_evaluation_v2",
+                        report_kind: ReportKind::Formal,
+                        verdict: "invalid",
+                        grader_isolation: None,
+                        applicable_config_json: "null",
+                        model_unverified: false,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+    }
+
+    let status = revoke(&f, "n", "memory_record", &rec).await.unwrap();
+    let done = finish(&f, status).await;
+    assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+
+    assert_eq!(
+        rows(
+            &f,
+            "SELECT json_array(candidate_id, state) FROM view_candidate_index ORDER BY candidate_id"
+        )
+        .await,
+        [
+            json!(["cand-in", "revoked"]),
+            json!(["cand-out", "pending"])
+        ]
+    );
+    assert_eq!(
+        rows(
+            &f,
+            "SELECT json_array(report_id, state) FROM view_report_index ORDER BY report_id"
+        )
+        .await,
+        [
+            json!(["ticket-in", "revoked"]),
+            json!(["ticket-out", "active"])
+        ]
+    );
+    assert_eq!(
+        rows(&f, "SELECT json_array(COUNT(*)) FROM skill_fts").await,
+        [json!([0])]
+    );
+
+    // Restart and re-run projection verification / backfill to confirm monotonicity passes.
+    f.store.close().await;
+    f.store = Store::open(&f.path).await.unwrap();
+    let report = backfill_projections(&f.store).await.unwrap();
+    assert_eq!(report.candidates.projected, 0);
+    assert_eq!(report.reports.projected, 0);
 }

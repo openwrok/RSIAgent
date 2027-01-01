@@ -196,7 +196,7 @@ const hasZsh = spawnSync('zsh', ['-f', '-c', 'true']).status === 0;
 for (const [shell, flags, skip] of [
   ['/bin/sh', [], false],
   ['bash', ['--norc', '--noprofile'], false],
-  // The hosted Linux runner has no zsh; the workflow's macOS job requires it.
+  // The default ubuntu-latest frontend job has no zsh; the workflow's zsh-round-trip job (and manual macOS job) requires it via RSIA_REQUIRE_ZSH=1.
   ['zsh', ['-f'], !hasZsh && !needsZsh && 'zsh is not installed'],
 ]) {
   test(`the rendered command reaches the program byte for byte under ${shell}`, { skip }, (t) => {

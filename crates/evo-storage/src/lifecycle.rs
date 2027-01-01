@@ -1,6 +1,7 @@
 //! Resumable cleanup derived from the authoritative tombstone, watermark and typed edges.
 
 use super::{Store, internal};
+use crate::memory::run_archive::{SERVICE_RUN_ARCHIVE_SCHEMA, service_run_archive_body};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, Role, fingerprint, identifier};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,47 @@ pub const REVOKE_TOMBSTONE_SCHEMA: &str = "rsia.revoke_tombstone.v1";
 pub const MAX_CLEANUP_EDGE_PAGE: usize = 1_000;
 pub const BACKUP_SCHEMA: &str = "rsia.backup.v3";
 pub const BACKUP_SCHEMA_V2: &str = "rsia.backup.v2";
+pub const CURRENT_BACKUP_MIGRATIONS: [i64; 9] = [1, 2, 4, 5, 6, 7, 8, 9, 10];
 pub const V2_BACKUP_MIGRATIONS: [i64; 7] = [1, 2, 4, 5, 6, 7, 8];
+pub const V2_MIN_BACKUP_MIGRATION: i64 = 5;
+pub const V2_MAX_BACKUP_MIGRATION: i64 = 8;
+
+/// Selects the manifest `schema_version` from a database's migration ledger
+/// (`plan2:A1-03`, `plan2:AM-59`): highest version `<= 0008` writes
+/// `rsia.backup.v2`; otherwise `rsia.backup.v3`. Shared by `Store::backup`
+/// and `rsia upgrade-snapshot`.
+pub fn backup_schema_for_migrations(migrations: &[BackupMigrationEntry]) -> &'static str {
+    let max_version = migrations
+        .iter()
+        .map(|entry| entry.version)
+        .max()
+        .unwrap_or(0);
+    if max_version <= V2_MAX_BACKUP_MIGRATION {
+        BACKUP_SCHEMA_V2
+    } else {
+        BACKUP_SCHEMA
+    }
+}
+
+/// Whether `(schema_version, versions)` is an accepted backup manifest pair
+/// (`plan2:A1-03`), matching `scripts/restore_backup.py::valid_backup_schema_for_versions`:
+/// - `versions` must be a non-empty contiguous prefix of [`CURRENT_BACKUP_MIGRATIONS`];
+/// - `rsia.backup.v2` accepts `0001..N` with `5 <= N <= 8`;
+/// - `rsia.backup.v3` accepts any contiguous prefix of the current set containing `0009`.
+pub fn valid_backup_schema_for_versions(schema_version: &str, versions: &[i64]) -> bool {
+    if versions.is_empty()
+        || versions.len() > CURRENT_BACKUP_MIGRATIONS.len()
+        || versions != &CURRENT_BACKUP_MIGRATIONS[..versions.len()]
+    {
+        return false;
+    }
+    let last = *versions.last().expect("non-empty versions");
+    match schema_version {
+        BACKUP_SCHEMA_V2 => (V2_MIN_BACKUP_MIGRATION..=V2_MAX_BACKUP_MIGRATION).contains(&last),
+        BACKUP_SCHEMA => last >= 9,
+        _ => false,
+    }
+}
 
 /// A single validated component beneath this Store's fixed backup root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -71,7 +112,7 @@ pub enum BackupDurability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BackupPhysicalIdentity {
+pub(crate) struct BackupPhysicalIdentity {
     device: u64,
     inode: u64,
     uid: u32,
@@ -217,8 +258,9 @@ impl BackupPreparation {
         lease_token: Option<String>,
     ) -> Result<PreparingBackup> {
         let guard = self.store.blob_lock.clone().write_owned().await;
-        // A successful pool borrow precedes even the first filesystem operation.
-        let connection = self.store.pool.acquire().await.map_err(internal)?;
+        // A successful pool borrow and pending-scrub check precede even the first filesystem operation.
+        let mut connection = self.store.pool.acquire().await.map_err(internal)?;
+        crate::check_restore_scrub_marker_conn(&mut connection, false).await?;
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Error::Invalid("backup unsupported platform".into()));
         }
@@ -454,6 +496,7 @@ impl PreparingBackup {
 
     async fn snapshot(&mut self, deadline: Instant, stopped: Arc<AtomicBool>) -> Result<()> {
         let mut connection = self.store.pool.acquire().await.map_err(internal)?;
+        crate::check_restore_scrub_marker_conn(&mut connection, false).await?;
         if backup_identity(&self.root, true)? != self.progress.source
             || backup_identity(&self.parent, true)? != self.progress.parent
             || backup_identity(&self.temp, true)? != self.progress.temporary
@@ -503,7 +546,7 @@ impl PreparingBackup {
         let mut blobs = copy_backup_blobs(&self.store, &self.temp).await?;
         blobs.sort_by(|left, right| left.path.cmp(&right.path));
         let manifest = BackupManifest {
-            schema_version: BACKUP_SCHEMA.into(),
+            schema_version: backup_schema_for_migrations(&migrations).into(),
             complete: true,
             database,
             blobs,
@@ -632,7 +675,7 @@ fn backup_source_root(store: &Store) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentity> {
+pub(crate) fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -659,7 +702,7 @@ fn backup_identity(path: &Path, directory: bool) -> Result<BackupPhysicalIdentit
     }
 }
 
-fn check_backup_ancestors(path: &Path) -> Result<()> {
+pub(crate) fn check_backup_ancestors(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -683,7 +726,7 @@ fn check_backup_ancestors(path: &Path) -> Result<()> {
     }
 }
 
-fn create_backup_dir(path: &Path) -> Result<()> {
+pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -693,7 +736,7 @@ fn create_backup_dir(path: &Path) -> Result<()> {
     builder.create(path).map_err(internal)
 }
 
-async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -707,9 +750,8 @@ async fn write_backup_member(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Whether a backup manifest carries a supported schema version paired with
 /// an allowed migration ledger (`plan2:A1-03`):
-/// - `rsia.backup.v3` requires migration `0009` and every entry successful;
-/// - `rsia.backup.v2` is accepted only when the ledger is strictly `0001..0008`
-///   and every entry is successful.
+/// - every entry must have `success == true`;
+/// - `(schema_version, versions)` must satisfy [`valid_backup_schema_for_versions`].
 pub fn valid_backup_manifest_schema(manifest: &BackupManifest) -> bool {
     if !manifest.migrations.iter().all(|entry| entry.success) {
         return false;
@@ -719,14 +761,10 @@ pub fn valid_backup_manifest_schema(manifest: &BackupManifest) -> bool {
         .iter()
         .map(|entry| entry.version)
         .collect();
-    match manifest.schema_version.as_str() {
-        BACKUP_SCHEMA => versions.contains(&9),
-        BACKUP_SCHEMA_V2 => versions == V2_BACKUP_MIGRATIONS,
-        _ => false,
-    }
+    valid_backup_schema_for_versions(&manifest.schema_version, &versions)
 }
 
-async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
+pub(crate) async fn verify_backup_members(root: &Path, manifest: &BackupManifest) -> Result<()> {
     if !valid_backup_manifest_schema(manifest)
         || !manifest.complete
         || manifest.database.path != "rsia.sqlite3"
@@ -1862,7 +1900,7 @@ fn registered_execution_source_ids(request: &serde_json::Value) -> Option<Vec<St
         .collect()
 }
 
-fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish_backup_directory(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -2078,7 +2116,7 @@ async fn copy_backup_blobs(store: &Store, temp: &Path) -> Result<Vec<BackupFileE
     Ok(entries)
 }
 
-async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
+pub(crate) async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
     let bytes = tokio::fs::read(path).await.map_err(internal)?;
     Ok(BackupFileEntry {
         path: relative.into(),
@@ -2087,7 +2125,7 @@ async fn file_entry(path: &Path, relative: &str) -> Result<BackupFileEntry> {
     })
 }
 
-async fn sync_file(path: &Path) -> Result<()> {
+pub(crate) async fn sync_file(path: &Path) -> Result<()> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
         .open(path)
@@ -2096,14 +2134,14 @@ async fn sync_file(path: &Path) -> Result<()> {
     file.sync_all().await.map_err(internal)
 }
 
-async fn sync_directory(path: PathBuf) -> Result<()> {
+pub(crate) async fn sync_directory(path: PathBuf) -> Result<()> {
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
         .await
         .map_err(internal)?
         .map_err(internal)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -4302,6 +4340,7 @@ async fn cleanup_node_content(
             | "execution_receipt_v2"
             | "independent_grader_receipt_v2"
             | "formal_evaluation_v2"
+            // Covers "rsia.model_projection_control.v1" and "rsia.development_step_control.v1" stored inside typed envelopes.
             | "development_control_v1"
             | "development_execution_receipt_v1"
             | "development_grader_receipt_v1"
@@ -4318,7 +4357,8 @@ async fn cleanup_node_content(
             "artifact",
             "rsia.monitoring.consolidation_scope.v1"
             | "rsia.monitoring.consolidation_run.v1"
-            | "rsia.monitoring.environment_drift.v1",
+            | "rsia.monitoring.environment_drift.v1"
+            | "rsia.finding_ack.v1",
             _,
         ) => true,
         // E12 curriculum facts that are control registration, scheduling or quota:
@@ -4383,11 +4423,29 @@ async fn cleanup_node_content(
         // redacted below), so a job survives a source revocation. Revocation must
         // not erase a performed action.
         ("job", "rsia.management_job.v1" | "rsia.management_job.v2", _) => true,
+        // An archived service run holds no goal or capabilities, only ids,
+        // times and the digest of the replaced body. It stays a source.
+        ("artifact", SERVICE_RUN_ARCHIVE_SCHEMA, _) => {
+            service_run_archive_body(&value).is_some_and(|run| run.id == node.id)
+        }
         (
             "artifact",
-            "rsia.registered_formal_host.v3" | "rsia.formal_principal_set_observation.v2",
+            "rsia.registered_formal_host.v3"
+            | "rsia.formal_principal_set_observation.v2"
+            | "rsia.formal_registration_version.v1",
             _,
         ) => true,
+        // Host certification records (`rsia.host_certification.v1`, plan2:AM-41)
+        // carry `schema` rather than `schema_version` and hold only fixed
+        // attestation digests/metadata (no source-derived text), so revocation
+        // preserves them instead of isolating cleanup as unknown scope.
+        ("artifact", "", _)
+            if value.get("schema").and_then(|v| v.as_str())
+                == Some("rsia.host_certification.v1")
+                && value.get("schema_version").is_none() =>
+        {
+            true
+        }
         _ => false,
     };
     let redact = match schema {
@@ -4397,8 +4455,16 @@ async fn cleanup_node_content(
                 value["original_schema"].as_str(),
                 Some("rsia.release_candidate.v1" | "rsia.release_candidate.v2")
             ) {
+                crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id)
+                    .await?;
                 let digest = value["metadata"]["bundle_digest"].as_str();
                 Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
+            } else if value["original_schema"].as_str() == Some("rsia.typed_artifact_envelope.v1")
+                && value["metadata"]["record_kind"].as_str() == Some("formal_evaluation_v2")
+                && let Some(report_id) = value["metadata"]["report_id"].as_str()
+            {
+                crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), report_id)
+                    .await?;
             }
             return Ok(());
         }
@@ -4426,6 +4492,12 @@ async fn cleanup_node_content(
             json!({"kind":node.kind}),
         )
         .await?;
+        if schema == "rsia.typed_artifact_envelope.v1"
+            && let Some(report_id) = crate::projection::report_id_from_envelope(record_kind, &value)
+        {
+            crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id)
+                .await?;
+        }
         return Ok(());
     }
     let redacted = redacted_object_body(&node.kind, &node.id, &value, &body);
@@ -4457,6 +4529,7 @@ async fn cleanup_node_content(
         schema,
         "rsia.release_candidate.v1" | "rsia.release_candidate.v2"
     ) {
+        crate::projection::mark_candidate_projection_revoked(tx, ctx.namespace(), &node.id).await?;
         let digest = value["bundle_digest"].as_str();
         Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
     }
@@ -4514,7 +4587,11 @@ pub(crate) async fn clears_run_content(
     Ok(load_node_object(tx, ctx, node)
         .await?
         .is_some_and(|(_, value, _)| {
-            value["schema_version"] == "rsia.redacted.v1" || redacts_content(node, &value)
+            value["schema_version"] == "rsia.redacted.v1"
+                || redacts_content(node, &value)
+                // Archiving cleared the body; the patches of its rounds remain.
+                || (node.kind == "artifact"
+                    && service_run_archive_body(&value).is_some_and(|run| run.id == node.id))
         }))
 }
 
@@ -5287,9 +5364,15 @@ pub const PROTECTED_ACTION_SCHEMA_VERSIONS: [&str; 14] = [
     "rsia.practice_attempt_set.v2",
 ];
 
+/// Archiving is a performed action that a restore must not undo: a backup that
+/// holds the run in its present form is behind the anchor (plan2:AM-50).
+/// `restore_backup.py` lists it with the two sets above.
+pub const PROTECTED_ARCHIVE_SCHEMA_VERSIONS: [&str; 1] = [SERVICE_RUN_ARCHIVE_SCHEMA];
+
 fn is_protected_schema(schema: &str) -> bool {
     PROTECTED_SCHEMA_VERSIONS.contains(&schema)
         || PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema)
+        || PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema)
 }
 
 /// Deterministic cleanup job identifier shared by `begin_revoke_in_session`,
@@ -6912,7 +6995,13 @@ async fn redact_formal_judgment_derived(
         now,
         json!({"known_inner_schema":"rsia.formal_judgment.v1","historical_facts_preserved":true}),
     )
-    .await
+    .await?;
+    if let Some(report_id) =
+        crate::projection::report_id_from_envelope("formal_evaluation_v2", value)
+    {
+        crate::projection::mark_report_projection_revoked(tx, ctx.namespace(), &report_id).await?;
+    }
+    Ok(())
 }
 
 // AG163 R6: mirror only the existing Serde shapes of the two optional Common

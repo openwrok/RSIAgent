@@ -340,7 +340,7 @@ const STAGED: &str = concat!(schema!(), " IS 'rsia.e16.staged_asset.v1'");
 /// A redacted service run keeps no `source`. A marked artifact keeps a run slot
 /// unless it has every redaction field and names the `rsia.` schema it replaced;
 /// a lawful cleanup is what frees the rest.
-const RUN_PREDICATE: &str = concat!(
+pub(crate) const RUN_PREDICATE: &str = concat!(
     "kind='run' OR (kind='artifact' AND ((json_extract(body,'$.schema_version') IS NULL \
      AND json_extract(body,'$.source')='trusted_host_snapshot') OR (",
     marker!(),
@@ -500,28 +500,40 @@ fn run_marked_query() -> String {
 }
 
 /// Unmarked event objects.
-fn event_count_query() -> String {
+fn event_count_query_with(index_hint: &str) -> String {
     format!(
         "SELECT COALESCE(SUM(kind='event' AND ({MARKER})=0),0) \
-         FROM objects INDEXED BY objects_capacity_event WHERE {EVENT_PREDICATE}"
+         FROM objects {index_hint} WHERE {EVENT_PREDICATE}"
     )
+}
+
+fn event_count_query() -> String {
+    event_count_query_with("INDEXED BY objects_capacity_event")
 }
 
 /// The rows of the event index that need their body: import results, and
 /// marked event objects.
-fn event_read_query() -> String {
+fn event_read_query_with(index_hint: &str) -> String {
     format!(
-        "SELECT namespace,kind,id FROM objects INDEXED BY objects_capacity_event \
+        "SELECT namespace,kind,id FROM objects {index_hint} \
          WHERE {EVENT_PREDICATE} GROUP BY namespace,id,kind \
          HAVING kind='artifact' OR MAX({MARKER})=1"
     )
 }
 
-fn skill_query() -> String {
+fn event_read_query() -> String {
+    event_read_query_with("INDEXED BY objects_capacity_event")
+}
+
+fn skill_query_with(index_hint: &str) -> String {
     format!(
         "SELECT namespace,kind,id,{MARKER} AS marked,{STAGED} AS staged \
-         FROM objects INDEXED BY objects_capacity_skill WHERE {SKILL_PREDICATE}"
+         FROM objects {index_hint} WHERE {SKILL_PREDICATE}"
     )
+}
+
+fn skill_query() -> String {
+    skill_query_with("INDEXED BY objects_capacity_skill")
 }
 
 /// Index-only counts of rows carrying the `rsia.redacted.v1` marker in the
@@ -595,8 +607,21 @@ fn skill_bound_query() -> String {
     )
 }
 
+/// Exact SQL statements used by [`runs`], [`events`], and [`skills`] so
+/// `EXPLAIN QUERY PLAN` tests verify every capacity count uses its index
+/// (`plan2:H3-03`).
+pub(crate) fn instance_capacity_explain_sqls() -> [(&'static str, String); 5] {
+    [
+        ("capacity_runs_count", run_count_query()),
+        ("capacity_runs_marked", run_marked_query()),
+        ("capacity_events_count", event_count_query()),
+        ("capacity_events_read", event_read_query()),
+        ("capacity_skills", skill_query()),
+    ]
+}
+
 /// Service and source runs, one per identity.
-async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+pub(crate) async fn runs(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     let mut used = count(tx, run_count_query()).await?;
     let marked: BTreeSet<_> = read_indexed(tx, run_marked_query())
         .await?
@@ -669,15 +694,20 @@ fn row_class(item: CapacityItem) -> Option<String> {
             "kind IN ('release','artifact') AND {SCHEMA}='{}'",
             evo_core::improver::IMPROVER_RELEASE_SCHEMA
         ),
+        FormalRegistrationVersion => artifact("'rsia.formal_registration_version.v1'"),
         _ => return None,
     })
 }
 
 /// Event objects plus the events every import result version declares. A
 /// result whose count is unreadable occupies one event.
-async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
-    let mut used = count(tx, event_count_query()).await?;
-    for (kind, row) in read_indexed(tx, event_read_query()).await? {
+async fn events_with_queries(
+    tx: &mut Transaction<'_, Sqlite>,
+    count_query: String,
+    read_query: String,
+) -> Result<u64> {
+    let mut used = count(tx, count_query).await?;
+    for (kind, row) in read_indexed(tx, read_query).await? {
         let declared = if kind == "event" {
             1
         } else {
@@ -688,6 +718,21 @@ async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
         used = used.saturating_add(declared);
     }
     Ok(used)
+}
+
+pub(crate) async fn events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    events_with_queries(tx, event_count_query(), event_read_query()).await
+}
+
+/// Count Event occupancy without Phase-2 partial indexes (used on Phase-1 databases).
+pub(crate) async fn count_events_unindexed(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    events_with_queries(tx, event_count_query_with(""), event_read_query_with("")).await
+}
+
+/// Count ExternalService occupancy without Phase-2 partial indexes.
+pub(crate) async fn count_external_services(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    let filter = row_class(CapacityItem::ExternalService).ok_or(evo_core::Error::Internal)?;
+    Ok(occupants(tx, &filter).await?.len() as u64)
 }
 
 /// The stored row `namespace`/`kind`/`id`.
@@ -743,12 +788,11 @@ async fn cleared_non_skill_proposals(
 /// Skill births: Skill candidates (never Improver ones), release candidates
 /// and staged Skill packages. A staged projection proven by its edge from a
 /// Current release candidate is the same Skill.
-async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+async fn skills_with_query(tx: &mut Transaction<'_, Sqlite>, base: String) -> Result<u64> {
     let rows: Vec<(String, String, String, i64, Option<i64>)> = batched(
         tx,
         format!(
-            "SELECT json_group_array(json_array(namespace,kind,id,marked,staged)) FROM ({})",
-            skill_query()
+            "SELECT json_group_array(json_array(namespace,kind,id,marked,staged)) FROM ({base})"
         ),
         None,
     )
@@ -757,8 +801,7 @@ async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
     let bodies = indexed_rows(
         tx,
         format!(
-            "SELECT namespace,kind,id FROM ({}) WHERE marked OR (kind='artifact' AND staged)",
-            skill_query()
+            "SELECT namespace,kind,id FROM ({base}) WHERE marked OR (kind='artifact' AND staged)",
         ),
     )
     .await?;
@@ -817,6 +860,15 @@ async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
         }
     }
     Ok(ids.len() as u64)
+}
+
+pub(crate) async fn skills(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    skills_with_query(tx, skill_query()).await
+}
+
+/// Count Skill occupancy without Phase-2 partial indexes (used on Phase-1 databases).
+pub(crate) async fn count_skills_unindexed(tx: &mut Transaction<'_, Sqlite>) -> Result<u64> {
+    skills_with_query(tx, skill_query_with("")).await
 }
 
 /// Materialized nodes plus claimed dispatches whose node is not written yet.

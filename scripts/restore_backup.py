@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -27,6 +28,11 @@ KNOWN_MIGRATIONS = [1, 2, 4, 5, 6, 7, 8, 9, 10]
 # root budget ledger: protected_facts compares the root_budget% tables 0005 creates.
 ROOT_BUDGET_MIGRATION = 5
 MIGRATIONS_RECORD_SCHEMA = "rsia.restore_migrations.v1"
+# Built-in SQLite database header field (`PRAGMA user_version`, bytes 60..64)
+# set inside the staging database before publication and cleared atomically in
+# the final post-scrub verification transaction of `rsia restore-scrub`.
+RESTORE_SCRUB_PENDING_USER_VERSION = 1
+DEFAULT_SCRUB_TIMEOUT_SECS = 1800.0
 
 class IsolationError(Exception):
     pass
@@ -554,6 +560,27 @@ def missing_migrations(versions):
         raise IsolationError("backup predates the root budget ledger (0005); protected facts cannot be verified")
     return KNOWN_MIGRATIONS[len(versions):]
 
+def valid_backup_schema_for_versions(schema_version, versions):
+    """Exact mirror of evo_storage::lifecycle::valid_backup_schema_for_versions (plan2:A1-03).
+
+    `versions` must be a non-empty contiguous prefix of KNOWN_MIGRATIONS;
+    rsia.backup.v2 accepts 0001..N with 5 <= N <= 8 and rsia.backup.v3 accepts
+    any contiguous prefix of the current set containing 0009."""
+    if (
+        not isinstance(versions, list)
+        or not versions
+        or not all(type(version) is int for version in versions)
+        or len(versions) > len(KNOWN_MIGRATIONS)
+        or versions != KNOWN_MIGRATIONS[:len(versions)]
+    ):
+        return False
+    last = versions[-1]
+    if schema_version == BACKUP_SCHEMA_V2:
+        return ROOT_BUDGET_MIGRATION <= last <= V2_MAX_MIGRATION
+    if schema_version == BACKUP_SCHEMA:
+        return last >= 9
+    return False
+
 def verify_backup_migrations(con, versions, expected):
     """The backup database holds exactly the manifest's ledger, every row successful
     with the current file's checksum, and passes the integrity check."""
@@ -587,6 +614,8 @@ def verify_manifest(backup):
         raise IsolationError("rsia.backup.v2 backup cannot carry migration 0009 or later")
     if schema_version == BACKUP_SCHEMA and versions[-1] <= V2_MAX_MIGRATION:
         raise IsolationError("rsia.backup.v3 backup requires migration 0009 or later")
+    if not valid_backup_schema_for_versions(schema_version, versions):
+        raise IsolationError("incomplete or unsupported backup")
     if any(m.get("success") is not True or m.get("checksum_hex")!=expected[m["version"]] for m in migrations):
         raise IsolationError("manifest migration checksums differ from current code")
     entries = [manifest["database"], *manifest["blobs"]]
@@ -629,13 +658,20 @@ def verify_manifest(backup):
             raise IsolationError("manifest/database watermark mismatch")
     return manifest,raw,watermarks
 
-# The restore knows these formats. The revocation cleanup clears their content, so
+# The restore knows these formats. Either revocation cleanup clears their content
+# or they are non-ledger state (such as watcher acknowledgements, which are
+# restored verbatim from backup and can be garbage-collected at capacity), so
 # protected_facts does not compare them for equality.
-NOT_PROTECTED_SCHEMAS = ("rsia.management_private_input.v2",)
+NOT_PROTECTED_SCHEMAS = (
+    "rsia.management_private_input.v2",
+    "rsia.finding_ack.v1",
+)
 # These formats are restored with the database and are not compared item-by-item against the trusted store.
 UNCOMPARED_STORED_SCHEMAS = (
     "rsia.registered_formal_host.v3",
     "rsia.formal_principal_set_observation.v2",
+    "rsia.formal_registration_version.v1",
+    "rsia.host_certification.v1",
 )
 
 # Immutable identity and digest columns of the 0009 read-only projection tables
@@ -797,13 +833,18 @@ def is_exempt_backup_create_job(job_id, old_val, trusted_val, manifest_sha256):
             return False
     return True
 
-def compare_protected_facts_pre_delta(old_facts, trusted_facts, manifest_sha256):
+PROJECTION_TABLE_NAMES = frozenset(table for table, _ in PROJECTION_IMMUTABLE_TABLES)
+
+def compare_protected_facts_pre_delta(old_facts, trusted_facts, manifest_sha256, *, compare_projections=True):
     """Compare tables and protected objects, returning anchor-only source.revoke jobs for 1-to-1 delta binding."""
     mismatch = "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
     old_objects = {(f[0], f[1], f[2]): f[3] for f in old_facts if len(f) == 4}
     trusted_objects = {(f[0], f[1], f[2]): f[3] for f in trusted_facts if len(f) == 4}
     old_tables = {f[0]: f[1] for f in old_facts if len(f) == 2}
     trusted_tables = {f[0]: f[1] for f in trusted_facts if len(f) == 2}
+    if not compare_projections:
+        old_tables = {k: v for k, v in old_tables.items() if k not in PROJECTION_TABLE_NAMES}
+        trusted_tables = {k: v for k, v in trusted_tables.items() if k not in PROJECTION_TABLE_NAMES}
     if old_tables != trusted_tables:
         raise IsolationError(mismatch)
     backup_exemptions = 0
@@ -875,6 +916,7 @@ def protected_facts(con,namespaces):
                     or len(value["original_digest"]) != 64
                     or any(char not in "0123456789abcdef" for char in value["original_digest"])):
                 raise IsolationError("trace export redaction shape differs")
+        # rsia.typed_artifact_envelope.v1 wraps "rsia.model_projection_control.v1" and "rsia.development_step_control.v1" under development_control_v1.
         if kind in ("budget","reservation","evaluation","receipt") or schema in (
             "rsia.typed_artifact_envelope.v1","rsia.exploration_artifact_envelope.v1",
             "rsia.optimization.stage_fact.v1","rsia.budget_call_ref.v1",
@@ -889,7 +931,9 @@ def protected_facts(con,namespaces):
             "rsia.practice_attempt_set.v1","rsia.curriculum_artifact_envelope.v1",
             "rsia.management_job.v1","rsia.replay_economic_artifact_envelope.v1",
             "rsia.monitoring.consolidation_proposal.v2",
-            "rsia.management_job.v2", "rsia.trace_export.v1","rsia.practice_attempt_set.v2") or trace_redacted:
+            "rsia.management_job.v2", "rsia.trace_export.v1","rsia.practice_attempt_set.v2",
+            # Archiving a service run is not undone by a restore.
+            "rsia.service_run_archive.v1") or trace_redacted:
             facts.append((ns,kind,id,value))
     # Monetary state, irreversible dispatch counters, 0009 immutable projection
     # columns and 0010 routing/service tables must also agree.
@@ -934,7 +978,7 @@ def protected_facts(con,namespaces):
     facts.extend(sorted(table_facts,key=lambda entry:entry[0]))
     return facts
 
-def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
+def verify_delta(path,manifest_raw,base,anchor,backup,database=None,*,backup_has_0009=True):
     if anchor is None:
         raise IsolationError("--trusted-revocations-db is required")
     anchor=Path(anchor)
@@ -967,7 +1011,12 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
         verify_db_schema(trusted,current_migrations(),revocation_source=True)
         backed_up=database_namespaces(old);current=database_namespaces(trusted)
         accounting=protected_facts(trusted,backed_up|current)
-        pending_revoke_jobs=compare_protected_facts_pre_delta(protected_facts(old,backed_up|current),accounting,manifest_sha256)
+        pending_revoke_jobs=compare_protected_facts_pre_delta(
+            protected_facts(old,backed_up|current),
+            accounting,
+            manifest_sha256,
+            compare_projections=backup_has_0009,
+        )
         # plan2:D-119: a namespace added after the backup passes only at revocation level 0.
         # Code point order is UTF-8 byte order.
         new_namespaces=sorted(current-backed_up)
@@ -987,10 +1036,24 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
                 raise IsolationError("namespace without a watermark in the backup was revoked later; make a fresh backup")
         # Phase-2 Store::open refuses any namespace with persisted state and no
         # revoke_watermark row; reject before writing any target files even if
-        # the trusted database already backfilled level 0.
+        # the trusted database already backfilled level 0. Distinguish whether
+        # the trusted database already holds watermark rows absent from the
+        # backup (an already-upgraded instance whose older startup gate rejects
+        # extra watermarks) from an un-backfilled pre-upgrade trusted database.
         unwatermarked_state=sorted(backup_state-base.keys())
         if unwatermarked_state:
             names=", ".join(unwatermarked_state)
+            extra_trusted_watermarks=sorted(
+                r[0] for r in trusted.execute("SELECT namespace FROM revoke_watermark")
+                if r[0] not in base
+            )
+            if extra_trusted_watermarks:
+                raise IsolationError(
+                    f"backup has namespace(s) with state and no revoke watermark ({names}); "
+                    "an older unwatermarked backup cannot be restored on an already-upgraded "
+                    "instance because the older startup gate rejects extra watermark rows; "
+                    "restore from the snapshot produced by `rsia upgrade-snapshot` or a fresh post-upgrade backup"
+                )
             raise IsolationError(
                 f"backup has namespace(s) with state and no revoke watermark ({names}); "
                 "restore with the older script and program that produced this backup, "
@@ -1011,8 +1074,10 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
                 required={"id","schema_version","source_kind","reason","watermark_seq","watermark_digest","created_at"}
                 if set(t)!=required or t["schema_version"]!="rsia.revoke_tombstone.v1" or t["id"]!=id or t["source_kind"] not in ("run","artifact","memory_record"):
                     raise IsolationError("unknown trusted tombstone schema")
-                if t["source_kind"]=="memory_record" and trusted.execute("SELECT 1 FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id WHERE m.record_id=? AND b.namespace=?",(id,ns)).fetchone() is None:
-                    raise IsolationError("trusted memory record tombstone names no record")
+                if t["source_kind"]=="memory_record":
+                    has_memory_tables=trusted.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('memory_records','memory_banks')").fetchone()[0]==2
+                    if not re.fullmatch(r"rec_[0-9a-f]{32}",id) or not has_memory_tables or trusted.execute("SELECT 1 FROM memory_records m JOIN memory_banks b ON b.bank_id=m.bank_id WHERE m.record_id=? AND b.namespace=?",(id,ns)).fetchone() is None:
+                        raise IsolationError("trusted memory record tombstone names no record")
                 anchored_tombstones.append((ns,id,t))
                 if t["watermark_seq"]<=seq:
                     row=old.execute("SELECT body FROM objects WHERE namespace=? AND kind='tombstone' AND id=?",(ns,id)).fetchone()
@@ -1041,8 +1106,44 @@ def verify_delta(path,manifest_raw,base,anchor,backup,database=None):
         "verified_at":datetime.now(timezone.utc).isoformat(),
         "scope":"Operator designates this SQLite path as the current trusted control plane. Verification covers backup namespaces, all anchored revocations and non-rewound consumed facts at this observed snapshot. The source may carry later migrations than this program knows; what they added or changed is not compared. It cannot authenticate a stale copy falsely designated as current; administrator switching remains separate."}
 
+def read_projection_immutable_facts(database, *, immutable_uri=False):
+    """Read immutable columns of the 0009 projection tables for post-backfill verification (plan2:A1-03)."""
+    path = Path(database)
+    reject_path_links(path)
+    regular(path)
+    suffix = "?mode=ro&immutable=1" if immutable_uri else "?mode=ro"
+    con = sqlite3.connect(path.resolve().as_uri() + suffix, uri=True)
+    try:
+        con.execute("PRAGMA query_only=ON")
+        all_tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        result = []
+        for table, columns in PROJECTION_IMMUTABLE_TABLES:
+            if table not in all_tables:
+                raise IsolationError("projection index table missing after migration")
+            cols_sql = ",".join('"' + column + '"' for column in columns)
+            rows = con.execute(f'SELECT {cols_sql} FROM "{table}"').fetchall()
+            result.append((table, sorted(rows, key=repr)))
+        return result
+    finally:
+        con.close()
+
+def read_anchor_migration_timestamps(anchor):
+    """Read installed_on timestamps of migrations from the trusted anchor so untimed v2 backfill rows keep deterministic created_at_ms."""
+    if anchor is None:
+        return {}
+    with readonly(Path(anchor)) as con:
+        rows = con.execute(
+            "SELECT version, installed_on FROM _sqlx_migrations WHERE CAST(strftime('%s', installed_on) AS INTEGER) IS NOT NULL"
+        ).fetchall()
+    return {
+        version: installed_on
+        for version, installed_on in rows
+        if type(version) is int and isinstance(installed_on, str) and installed_on
+    }
+
 def replay_delta(database,events):
-    with sqlite3.connect(database) as con:
+    con = sqlite3.connect(database, isolation_level=None)
+    try:
         con.execute("BEGIN IMMEDIATE")
         for e in events:
             body={"id":e["source_id"],"schema_version":"rsia.revoke_tombstone.v1","source_kind":e["source_kind"],"reason":e["reason"],"watermark_seq":e["seq"],"watermark_digest":e["digest"],"created_at":e["created_at"]}
@@ -1053,8 +1154,27 @@ def replay_delta(database,events):
             for kind in ("__budget_scan","__world_scan",e["source_kind"]):
                 con.execute("INSERT INTO revoke_cleanup_frontier(namespace,job_id,node_kind,node_id) VALUES(?,?,?,?)",(e["namespace"],job_id,kind,e["source_id"]))
             con.execute("INSERT INTO revoke_cleanup_events(namespace,job_id,node_kind,node_id,event_kind,event_at,details) VALUES(?,?,?,?,?,?,?)",(e["namespace"],job_id,e["source_kind"],e["source_id"],"logical_block_restored",e["created_at"],json.dumps({"watermark_seq":e["seq"],"watermark_digest":e["digest"]})))
+        # Mark every restored database as pending offline scrub in its SQLite
+        # header before publication, even when zero new revocations were replayed.
+        con.execute(f"PRAGMA user_version = {RESTORE_SCRUB_PENDING_USER_VERSION}")
+        con.execute("COMMIT")
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+        if version != RESTORE_SCRUB_PENDING_USER_VERSION:
+            raise IsolationError("failed to persist in-database pending-scrub marker")
+    except BaseException:
+        if con.in_transaction:
+            try: con.execute("ROLLBACK")
+            except sqlite3.Error: pass
+        raise
+    finally:
+        con.close()
+    fd = os.open(database, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
-def apply_missing_migrations(database,versions):
+def apply_missing_migrations(database,versions,anchor_installed_on=None):
     """Upgrade the private restore copy from a strict prefix to the current migration set.
 
     Does what sqlx 0.8.6 does when Store::open runs sqlx::migrate! (Migrator::run_direct,
@@ -1082,7 +1202,11 @@ def apply_missing_migrations(database,versions):
                 con.executescript("BEGIN IMMEDIATE;\n"+sql)
                 if not con.in_transaction:
                     raise IsolationError(f"migration {version} ended its own transaction")
-                con.execute("INSERT INTO _sqlx_migrations ( version, description, success, checksum, execution_time ) VALUES ( ?, ?, TRUE, ?, -1 )",(version,description,bytes.fromhex(checksum)))
+                installed_on = anchor_installed_on.get(version) if anchor_installed_on else None
+                if isinstance(installed_on, str) and installed_on:
+                    con.execute("INSERT INTO _sqlx_migrations ( version, description, installed_on, success, checksum, execution_time ) VALUES ( ?, ?, ?, TRUE, ?, -1 )",(version,description,installed_on,bytes.fromhex(checksum)))
+                else:
+                    con.execute("INSERT INTO _sqlx_migrations ( version, description, success, checksum, execution_time ) VALUES ( ?, ?, TRUE, ?, -1 )",(version,description,bytes.fromhex(checksum)))
                 con.execute("COMMIT")
             except BaseException:
                 if con.in_transaction:
@@ -1112,6 +1236,110 @@ def publish_exclusive(source,dest):
     if result:
         raise OSError(ctypes.get_errno(),"exclusive directory publication failed")
 
+def resolve_scrub_timeout(value):
+    if value is None:
+        return DEFAULT_SCRUB_TIMEOUT_SECS
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as error:
+        raise IsolationError("invalid --scrub-timeout: must be a positive number of seconds") from error
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise IsolationError("invalid --scrub-timeout: must be a positive number of seconds")
+    return parsed
+
+def resolve_rsia_bin(explicit):
+    if explicit is not None:
+        if not explicit.strip():
+            raise IsolationError("rsia binary path is empty")
+        candidate = explicit
+    else:
+        candidate = os.environ.get("RSIA_BIN")
+        if not candidate:
+            return None
+    path = Path(candidate)
+    if not path.is_file():
+        raise IsolationError("rsia binary does not exist or is not a regular file")
+    if not os.access(path, os.X_OK):
+        raise IsolationError("rsia binary is not executable")
+    return path
+
+def warn_leftover_staging(dest):
+    prefix = f".{dest.name}.restore-"
+    try:
+        leftovers = sorted(
+            entry.name for entry in dest.parent.iterdir() if entry.name.startswith(prefix)
+        )
+    except OSError:
+        return
+    if leftovers:
+        joined = ", ".join(leftovers)
+        print(
+            f"WARNING leftover interrupted restore staging directories found next to {dest} "
+            f"(may contain unscrubbed revoked text): {joined}; remove them once confirmed unused",
+            file=sys.stderr,
+        )
+
+def run_restore_scrub(rsia_bin, temp_dir, anchor, timeout_secs=DEFAULT_SCRUB_TIMEOUT_SECS):
+    if anchor is None:
+        raise IsolationError("trusted revocations db is required for restore-scrub")
+    try:
+        result = subprocess.run(
+            [
+                str(rsia_bin),
+                "restore-scrub",
+                "--data-dir",
+                str(temp_dir),
+                "--trusted-revocations-db",
+                str(Path(anchor).resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_secs,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise IsolationError(
+            f"restore-scrub timed out after {timeout_secs:g}s; "
+            f"re-run with a larger --scrub-timeout or pass --defer-scrub and run rsia restore-scrub directly"
+        ) from error
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        detail = lines[-1][:200] if lines else f"exit={result.returncode}"
+        raise IsolationError(f"restore-scrub failed: {detail}")
+    # Inspect the closed SQLite header directly (zero SQLite opens) so we neither
+    # recreate empty `-wal`/`-shm` sidecars in the staged directory nor accept an
+    # uncheckpointed WAL masking a non-zero page-1 user_version.
+    db_file = temp_dir / "rsia.sqlite3"
+    with open(db_file, "rb") as handle:
+        header = handle.read(100)
+    if len(header) < 100 or header[:16] != b"SQLite format 3\x00":
+        raise IsolationError("restore-scrub left a malformed SQLite header")
+    marker = int.from_bytes(header[60:64], "big", signed=True)
+    if marker != 0:
+        raise IsolationError("restore-scrub did not clear in-database pending-scrub marker")
+    wal_file = temp_dir / "rsia.sqlite3-wal"
+    if wal_file.exists() and wal_file.stat().st_size > 0:
+        raise IsolationError("restore-scrub left an uncheckpointed WAL file")
+    scrub_receipt = temp_dir / "restore.scrub.json"
+    if not scrub_receipt.exists() or stat.S_ISLNK(scrub_receipt.lstat().st_mode) or not stat.S_ISREG(scrub_receipt.lstat().st_mode):
+        raise IsolationError("restore-scrub did not write restore.scrub.json")
+    private_metadata(scrub_receipt.lstat())
+    parsed = read_json(scrub_receipt.read_text(encoding="utf-8"))
+    expected_sha = sha256_file(temp_dir / "restore.json")
+    if (
+        not isinstance(parsed, dict)
+        or set(parsed) != {"format", "receipt_sha256", "scrubbed_at", "scope"}
+        or parsed["format"] != "restore_scrub_v1"
+        or parsed["scope"] != "local_only_not_for_export"
+        or parsed["receipt_sha256"] != expected_sha
+        or not isinstance(parsed["scrubbed_at"], int)
+        or isinstance(parsed["scrubbed_at"], bool)
+        or parsed["scrubbed_at"] < 0
+    ):
+        raise IsolationError("restore-scrub wrote a malformed or mismatched restore.scrub.json")
+    lock_file = temp_dir / ".rsia.lock"
+    if lock_file.exists():
+        lock_file.unlink()
+
 def main():
     if sys.platform not in ("darwin","linux"):
         print("ISOLATE unsupported; not mounting",file=sys.stderr);return 1
@@ -1119,15 +1347,38 @@ def main():
     for name in ("backup","dest","revoke-delta"):
         parser.add_argument("--"+name,required=True)
     parser.add_argument("--trusted-revocations-db")
+    parser.add_argument("--rsia-bin")
+    parser.add_argument(
+        "--defer-scrub",
+        action="store_true",
+        help="Publish the restored directory with the in-database pending-scrub marker still set; the service cannot start until rsia restore-scrub completes.",
+    )
+    parser.add_argument(
+        "--scrub-timeout",
+        default=None,
+        help=f"Timeout in seconds for offline rsia restore-scrub (default: {int(DEFAULT_SCRUB_TIMEOUT_SECS)}).",
+    )
     args=parser.parse_args();backup=Path(args.backup);dest=Path(args.dest)
     if os.path.lexists(dest):
         print("dest exists; refusing overwrite",file=sys.stderr);return 2
     temp=dest.parent/f".{dest.name}.restore-{uuid.uuid4().hex}"
     try:
+        scrub_timeout = resolve_scrub_timeout(args.scrub_timeout)
+        if args.defer_scrub:
+            if args.rsia_bin is not None:
+                raise IsolationError("--defer-scrub cannot be combined with --rsia-bin")
+            rsia_bin = None
+        else:
+            rsia_bin = resolve_rsia_bin(args.rsia_bin)
+            if rsia_bin is None:
+                raise IsolationError(
+                    "restore-scrub requires --rsia-bin or RSIA_BIN (or pass --defer-scrub for a two-step restore)"
+                )
         restore_ancestors(dest.parent)
         parent_info=dest.parent.lstat()
         if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid not in (0,os.geteuid()) or parent_info.st_mode & 0o022:
             raise IsolationError("data_directory_insecure")
+        warn_leftover_staging(dest)
         restore_ancestors(backup)
         if args.trusted_revocations_db is not None:
             anchor=Path(args.trusted_revocations_db)
@@ -1141,7 +1392,8 @@ def main():
                         raise IsolationError("data_directory_insecure")
                     private_metadata(info)
         manifest,raw,base=verify_manifest(backup)
-        events,new_namespaces,anchor_receipt=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup)
+        backup_has_0009=any(m["version"]==9 for m in manifest["migrations"])
+        events,new_namespaces,anchor_receipt=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,backup_has_0009=backup_has_0009)
         temp.mkdir(mode=0o700)
         for entry in [manifest["database"],*manifest["blobs"]]:
             source=safe_member(backup,entry["path"]);target=temp/entry["path"]
@@ -1161,9 +1413,10 @@ def main():
         # A backup on a strict migration prefix is upgraded here, inside the private copy,
         # before the anchor comparison, the delta replay and publication (plan §11).
         source_versions=[m["version"] for m in manifest["migrations"]]
-        applied=apply_missing_migrations(temp/"rsia.sqlite3",source_versions)
+        anchor_installed_on=read_anchor_migration_timestamps(args.trusted_revocations_db) if not backup_has_0009 else None
+        applied=apply_missing_migrations(temp/"rsia.sqlite3",source_versions,anchor_installed_on)
         # Re-read the independent anchor immediately before applying/publishing.
-        latest_events,latest_namespaces,latest_anchor=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,temp/"rsia.sqlite3")
+        latest_events,latest_namespaces,latest_anchor=verify_delta(Path(args.revoke_delta),raw,base,args.trusted_revocations_db,backup,temp/"rsia.sqlite3",backup_has_0009=backup_has_0009)
         if events!=latest_events or new_namespaces!=latest_namespaces or anchor_receipt["control_plane_digest"]!=latest_anchor["control_plane_digest"]:
             raise IsolationError("trusted anchor changed during restore")
         anchor_receipt=latest_anchor
@@ -1183,18 +1436,42 @@ def main():
             with os.fdopen(os.open(temp/"restore.migrations.json",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as record:
                 record.write(json.dumps(migrations_doc)+"\n")
                 record.flush();os.fsync(record.fileno())
+        if rsia_bin is not None:
+            run_restore_scrub(rsia_bin, temp, args.trusted_revocations_db, scrub_timeout)
+        if args.trusted_revocations_db is not None:
+            # Verify 0009 projection immutable columns against the trusted anchor
+            # after Rust backfill and before publication (plan2:A1-03). When a v2
+            # backup skips backfill (--defer-scrub or a defective --rsia-bin),
+            # any non-empty projection table on the live anchor isolates here.
+            restored_projections = read_projection_immutable_facts(
+                temp / "rsia.sqlite3", immutable_uri=True
+            )
+            trusted_projections = read_projection_immutable_facts(
+                Path(args.trusted_revocations_db), immutable_uri=False
+            )
+            if restored_projections != trusted_projections:
+                raise IsolationError(
+                    "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
+                )
         for directory,_,_ in os.walk(temp,topdown=False):
             directory_fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
             try: os.fsync(directory_fd)
             finally: os.close(directory_fd)
         publish_exclusive(temp,dest)
-    except (IsolationError,OSError,sqlite3.Error,ValueError,KeyError,TypeError) as error:
+    except (IsolationError,OSError,sqlite3.Error,subprocess.SubprocessError,ValueError,KeyError,TypeError) as error:
         shutil.rmtree(temp,ignore_errors=True)
         print(f"ISOLATE {error}; not mounting",file=sys.stderr);return 1
     for ns in new_namespaces:
         # JSON quoting keeps any name on its own line.
         print(f"NEW_NAMESPACE {json.dumps(ns)}")
-    print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}");return 0
+    print(f"RESTORE_OK events={len(events)} migrations_applied={','.join(str(m['version']) for m in applied) or 'none'}")
+    if args.defer_scrub:
+        anchor_arg = str(Path(args.trusted_revocations_db).resolve()) if args.trusted_revocations_db else "<trusted-revocations-db>"
+        print(
+            f"SCRUB_DEFERRED service cannot start until offline scrub completes; "
+            f"next run: rsia restore-scrub --data-dir {dest} --trusted-revocations-db {anchor_arg}"
+        )
+    return 0
 
 if __name__=="__main__":
     os.umask(0o077)

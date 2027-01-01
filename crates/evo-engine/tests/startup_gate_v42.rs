@@ -18,10 +18,10 @@ use evo_engine::startup_gate::{
 use evo_storage::Store;
 use evo_storage::lifecycle::{
     BACKUP_SCHEMA, BACKUP_SCHEMA_V2, BackupManifest, BackupName, LifecycleStore,
-    PROJECTION_IMMUTABLE_TABLES, PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS,
-    PROTECTED_SCHEMA_VERSIONS, ROOT_BUDGET_TABLE_QUERY, ROUTING_TABLES, RevokeTombstone,
-    TypedObjectRef, read_anchor_control_plane_facts, read_control_plane_facts,
-    revoke_cleanup_job_id,
+    PROJECTION_IMMUTABLE_TABLES, PROTECTED_ACTION_SCHEMA_VERSIONS,
+    PROTECTED_ARCHIVE_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS,
+    ROOT_BUDGET_TABLE_QUERY, ROUTING_TABLES, RevokeTombstone, TypedObjectRef,
+    read_anchor_control_plane_facts, read_control_plane_facts, revoke_cleanup_job_id,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -218,6 +218,7 @@ impl Fixture {
             .arg(&delta)
             .arg("--trusted-revocations-db")
             .arg(&live)
+            .arg("--defer-scrub")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -227,6 +228,7 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         let data = restored.join("rsia.sqlite3");
+        scrub_restored_dir(&data).await;
         Self {
             _guard: guard,
             root,
@@ -479,7 +481,7 @@ async fn a_restored_directory_without_an_anchor_is_quarantined_untouched() {
     let before = snapshot(&fixture.restored);
     assert_eq!(
         before.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["restore.json", "rsia.sqlite3"]
+        vec!["restore.json", "restore.scrub.json", "rsia.sqlite3"]
     );
 
     expect_quarantine(
@@ -1637,6 +1639,7 @@ fn protected_fact_selectors_match_restore_backup_py() {
     let mut rust_schemas: Vec<String> = PROTECTED_SCHEMA_VERSIONS
         .iter()
         .chain(PROTECTED_ACTION_SCHEMA_VERSIONS.iter())
+        .chain(PROTECTED_ARCHIVE_SCHEMA_VERSIONS.iter())
         .map(|s| (*s).to_owned())
         .collect();
     assert!(!kinds.is_empty() && !schemas.is_empty());
@@ -2141,6 +2144,15 @@ fn add_level_zero_row(database: &Path, namespace: &str) {
     );
 }
 
+async fn scrub_restored_dir(data: &Path) {
+    let store = Store::open_for_restore_scrub(data).await.unwrap();
+    evo_storage::memory::scrub::restore_scrub(&store)
+        .await
+        .unwrap();
+    store.close().await;
+    evo_engine::startup_gate::write_restore_scrub_receipt(data).unwrap();
+}
+
 fn run_restore(backup: &Path, dest: &Path, delta: &Path, anchor: &Path) -> (bool, String) {
     let output = Command::new("python3")
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -2153,6 +2165,7 @@ fn run_restore(backup: &Path, dest: &Path, delta: &Path, anchor: &Path) -> (bool
         .arg(delta)
         .arg("--trusted-revocations-db")
         .arg(anchor)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     (
@@ -2290,6 +2303,7 @@ async fn a_direct_backup_with_level_zero_watermark_restores_against_a_newer_anch
             "{output}"
         );
         let data = restored.join("rsia.sqlite3");
+        scrub_restored_dir(&data).await;
         let decision = StartupGate::new(&data, Some(&live))
             .evaluate()
             .await
@@ -2411,6 +2425,7 @@ async fn a_level_zero_row_only_in_the_backup_copy_is_refused_by_script_and_gate(
     let (ok, output) = run_restore(&backup, &dest, &delta_path, &with_row);
     assert!(ok, "{output}");
     let data = dest.join("rsia.sqlite3");
+    scrub_restored_dir(&data).await;
     expect_quarantine(
         &StartupGate::new(&data, Some(&fixture.live)),
         &dest,
@@ -2463,6 +2478,7 @@ async fn a_new_level_zero_namespace_recorded_in_v3_receipt_is_admitted() {
     );
 
     let data = restored.join("rsia.sqlite3");
+    scrub_restored_dir(&data).await;
     let decision = StartupGate::new(&data, Some(&anchor))
         .evaluate()
         .await
@@ -2496,6 +2512,7 @@ async fn v3_new_namespaces_are_independently_verified_and_strictly_parsed() {
     );
     assert!(ok && output.contains("RESTORE_OK events=1"), "{output}");
     let data = restored.join("rsia.sqlite3");
+    scrub_restored_dir(&data).await;
     let receipt_path = restored.join(RESTORE_RECEIPT_FILE);
     let original_receipt = std::fs::read(&receipt_path).unwrap();
     let original_value: Value = serde_json::from_slice(&original_receipt).unwrap();
@@ -2653,7 +2670,9 @@ async fn v2_restore_receipt_remains_strictly_parsed_and_enforces_v2_rules() {
     )
     .await;
 
-    // 3. Valid v2 receipt with matching anchor is admitted cleanly.
+    // 3. Valid v2 receipt with matching anchor is admitted cleanly once its
+    //    scrub receipt is bound to the rewritten v2 receipt bytes.
+    evo_engine::startup_gate::write_restore_scrub_receipt(&fixture.data).unwrap();
     let decision = fixture.with_anchor(&fixture.live).evaluate().await.unwrap();
     assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
     decision.admit().unwrap();
@@ -3197,6 +3216,134 @@ async fn v3_restore_receipt_upgraded_from_validation() {
 
     receipt["upgraded_from"] = json!(BACKUP_SCHEMA_V2);
     std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    evo_engine::startup_gate::write_restore_scrub_receipt(&fixture.data).unwrap();
     let decision = fixture.anchored().evaluate().await.unwrap();
     assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+}
+
+#[tokio::test]
+async fn formal_local_host_refuses_pending_scrub_database_with_zero_writes() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let fixture = Fixture::new().await;
+    let restored = fixture.root.join("restored-for-formal-host");
+    let (ok, output) = run_restore(
+        &fixture.root.join("backups/backup"),
+        &restored,
+        &fixture.root.join("delta.json"),
+        &fixture.live,
+    );
+    assert!(ok, "{output}");
+    // Delete restore.json so only the in-DB pending-scrub marker (`PRAGMA user_version = 1`) remains.
+    std::fs::remove_file(restored.join(RESTORE_RECEIPT_FILE)).unwrap();
+    let db = restored.join("rsia.sqlite3");
+    let before = snapshot(&restored);
+
+    let payload = serde_json::to_vec(&json!({
+        "operation": "finalize",
+        "database": db.to_str().unwrap(),
+        "namespace": "n",
+        "actor": "evaluator",
+        "ticket_id": "ticket-1",
+    }))
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "formal_local_host must exit non-zero on pending-scrub DB: out={} err={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        snapshot(&restored),
+        before,
+        "formal_local_host refusal must leave restored dir byte-identical with zero writes"
+    );
+    assert!(!restored.join(".rsia.lock").exists());
+}
+
+#[tokio::test]
+async fn formal_local_host_refuses_restored_directory_missing_scrub_receipt_with_zero_writes() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let fixture = Fixture::new().await;
+    // Fixture::new() produces a scrubbed restored directory (`PRAGMA user_version = 0`)
+    // containing `restore.json` and `restore.scrub.json` without `restore.admitted.json`.
+    // Remove `restore.scrub.json` so the restored directory has no scrub receipt.
+    std::fs::remove_file(
+        fixture
+            .restored
+            .join(evo_engine::startup_gate::RESTORE_SCRUB_FILE),
+    )
+    .unwrap();
+    let before = snapshot(&fixture.restored);
+
+    let run_formal_finalize = || {
+        let payload = serde_json::to_vec(&json!({
+            "operation": "finalize",
+            "database": fixture.data.to_str().unwrap(),
+            "namespace": "n",
+            "actor": "evaluator",
+            "ticket_id": "ticket-1",
+        }))
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let refused = run_formal_finalize();
+    assert!(
+        !refused.status.success(),
+        "formal_local_host must exit non-zero when restore.scrub.json is missing: out={} err={}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap(),
+        json!({"status": "refused", "reason": "conflict"})
+    );
+    assert_eq!(
+        snapshot(&fixture.restored),
+        before,
+        "formal_local_host refusal without scrub receipt must leave restored dir untouched"
+    );
+    assert!(!fixture.restored.join(".rsia.lock").exists());
+
+    // Anchored startup gate also refuses explicitly for missing scrub receipt with zero writes.
+    expect_quarantine(
+        &fixture.with_anchor(&fixture.live),
+        &fixture.restored,
+        "restored data directory has not been scrubbed; run rsia restore-scrub",
+    )
+    .await;
+    assert_eq!(snapshot(&fixture.restored), before);
+
+    // Once the scrub receipt is present and first-start admission completes, formal_local_host
+    // passes mount_gate and reaches the ticket lookup ("missing").
+    evo_engine::startup_gate::write_restore_scrub_receipt(&fixture.data).unwrap();
+    let decision = fixture.with_anchor(&fixture.live).evaluate().await.unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+    decision.admit().unwrap();
+
+    let admitted = run_formal_finalize();
+    assert!(!admitted.status.success());
+    assert!(admitted.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&admitted.stderr).unwrap(),
+        json!({"status": "refused", "reason": "missing"})
+    );
 }

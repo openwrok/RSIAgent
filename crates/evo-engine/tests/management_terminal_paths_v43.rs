@@ -33,11 +33,17 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
             "the private-input fault of a claimed step is an outcome; finish_observed_worker applies it",
         ),
     ),
-    ("dispatch.rs", "claim_or_close", 2, ChecksGroup),
+    ("dispatch.rs", "claim_or_close", 4, ChecksGroup),
     ("dispatch.rs", "record_background_error", 1, ChecksGroup),
     (
         "dispatch.rs",
-        "persist_management",
+        "persist_management_with_approval_presence",
+        1,
+        Unrelated("creates the job Queued"),
+    ),
+    (
+        "dispatch.rs",
+        "admit_optimization_step_v2",
         1,
         Unrelated("creates the job Queued"),
     ),
@@ -49,14 +55,14 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
-        "execute_request",
-        1,
+        "execute_request_with_smoke_and_approval",
+        2,
         AfterClosing("worker outcome, persisted only by finish_observed_worker"),
     ),
     (
         "dispatch.rs",
         "run_optimization_management",
-        3,
+        6,
         AfterClosing(
             "worker outcome, persisted only by finish_observed_worker; a route that cannot be \
              built ends here",
@@ -220,9 +226,39 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
+        "run_development_control_register",
+        3,
+        Unrelated("development.control.register only"),
+    ),
+    (
+        "dispatch.rs",
         "run_source_revoke",
         3,
         Unrelated("source.revoke only"),
+    ),
+    (
+        "dispatch.rs",
+        "run_service_register",
+        5,
+        Unrelated("service.register only"),
+    ),
+    (
+        "dispatch.rs",
+        "finish_service_register",
+        3,
+        Unrelated("service.register only"),
+    ),
+    (
+        "dispatch.rs",
+        "service_register_failed_outcome",
+        1,
+        Unrelated("service.register only"),
+    ),
+    (
+        "dispatch.rs",
+        "run_host_surface_register",
+        4,
+        Unrelated("host_surface.register only"),
     ),
     (
         "dispatch.rs",
@@ -279,7 +315,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     (
         "dispatch.rs",
         "consumer_progress",
-        11,
+        13,
         AfterClosing("rebuilds outcomes that only finish_observed_worker applies"),
     ),
     (

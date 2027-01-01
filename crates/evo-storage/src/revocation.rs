@@ -6,6 +6,7 @@ use crate::lifecycle::{
     registered_import_source, valid_native_trace_authority,
 };
 use crate::memory::ids::{content_sha256, is_record_id};
+use crate::memory::run_archive::service_run_archive_body;
 use crate::{REDACTED_SCHEMA, Session, internal, upstream_rows_in_tx};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, identifier, text};
@@ -83,6 +84,15 @@ pub enum ServiceRunIngress {
     McpBridge,
 }
 
+impl ServiceRunIngress {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::McpBridge => "mcp_bridge",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostRegistration {
@@ -113,23 +123,27 @@ pub struct ServiceRunStrict {
 }
 
 /// The shape half of `valid_service_run_source`, which the cleanup also reads.
-/// Only the present form is read here; the archived form is not accepted until
-/// its record format is registered in every required place (plan2:D-81).
+/// Only the present form is read here; the archived one is
+/// `service_run_archive_body`.
 pub(crate) fn service_run_body(value: &serde_json::Value) -> Option<ServiceRunStrict> {
     ServiceRunStrict::deserialize(value)
         .ok()
         .filter(|run| value.is_object() && run.source == SERVICE_RUN_SOURCE)
 }
 
-/// Whether the artifact `id` with body `value` is a service run: the strict
-/// shape, its own id, and the edge to the snapshot it names (plan2:D-104).
-async fn valid_service_run_source(
+/// Whether the artifact `id` with body `value` is a service run, in its present
+/// or archived form: the strict shape, its own id, and the edge to the snapshot
+/// it names (plan2:D-104, plan2:AM-50).
+pub(crate) async fn valid_service_run_source(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,
     id: &str,
     value: &serde_json::Value,
 ) -> Result<bool> {
-    let Some(run) = service_run_body(value).filter(|run| run.id == id) else {
+    let named = service_run_body(value)
+        .map(|run| (run.id, run.snapshot_id))
+        .or_else(|| service_run_archive_body(value).map(|run| (run.id, run.snapshot_id)));
+    let Some((_, snapshot_id)) = named.filter(|(named, _)| named == id) else {
         return Ok(false);
     };
     sqlx::query_scalar(
@@ -138,7 +152,7 @@ async fn valid_service_run_source(
     )
     .bind(namespace)
     .bind(id)
-    .bind(run.snapshot_id)
+    .bind(snapshot_id)
     .fetch_one(&mut **tx)
     .await
     .map_err(internal)

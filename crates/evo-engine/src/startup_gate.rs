@@ -54,6 +54,8 @@ use std::path::{Path, PathBuf};
 
 pub const RESTORE_RECEIPT_FILE: &str = "restore.json";
 pub const RESTORE_ADMISSION_FILE: &str = "restore.admission.json";
+pub const RESTORE_SCRUB_FILE: &str = "restore.scrub.json";
+pub const RESTORE_SCRUB_FORMAT: &str = "restore_scrub_v1";
 pub const RESTORE_RECEIPT_V2_SCHEMA: &str = "rsia.restore_receipt.v2";
 pub const RESTORE_RECEIPT_SCHEMA: &str = "rsia.restore_receipt.v3";
 pub const RESTORE_ADMISSION_SCHEMA: &str = "rsia.restore_admission.v1";
@@ -133,6 +135,159 @@ pub fn deployment_config(trusted_revocations_db: Option<&Path>) -> DeploymentSec
 /// parent of a bare file name read as the current directory.
 pub fn data_directory(data: &Path) -> PathBuf {
     evo_storage::local_data_directory(data)
+}
+
+/// `D/restore.scrub.json`. Proves offline `rsia restore-scrub` completed for
+/// the exact `restore.json` bytes before the first service mount (`plan2:AM-47`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreScrubReceipt {
+    pub format: String,
+    /// sha256 of the exact `restore.json` bytes this scrub covers.
+    pub receipt_sha256: String,
+    /// Unix seconds when `rsia restore-scrub` completed.
+    pub scrubbed_at: i64,
+    pub scope: String,
+}
+
+/// Returns `true` when `D/restore.json` is present and `D/restore.admission.json`
+/// is absent (an unadmitted restore that requires scrub verification before mount).
+/// Never writes anything.
+pub fn needs_restore_scrub_verification(data: &Path) -> Result<bool, StartupGateError> {
+    check_local_permissions(LocalPermissionTarget::Database(data))
+        .map_err(|error| StartupGateError::Rejected(error.to_string()))?;
+    let dir = data_directory(data);
+    let receipt_path = dir.join(RESTORE_RECEIPT_FILE);
+    if !entry_present(&receipt_path, "restore receipt")? {
+        return Ok(false);
+    }
+    let admission_path = dir.join(RESTORE_ADMISSION_FILE);
+    Ok(!entry_present(&admission_path, "restore admission record")?)
+}
+
+/// Removes any prior `D/restore.scrub.json` and fsyncs the data directory before
+/// a re-run of `rsia restore-scrub` modifies the database, so an interrupted
+/// re-run always returns the directory to the pending-scrub state (`plan2:AM-47`).
+pub fn clear_restore_scrub_receipt(data: &Path) -> Result<(), StartupGateError> {
+    let failed = |what: &str, error: &dyn fmt::Display| {
+        StartupGateError::Admission(format!("{what}: {error}"))
+    };
+    let dir = data_directory(data);
+    let target = dir.join(RESTORE_SCRUB_FILE);
+    match std::fs::remove_file(&target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed("cannot clear prior restore scrub receipt", &error)),
+    }
+    std::fs::File::open(&dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| failed("cannot fsync the data directory", &error))
+}
+
+/// Read-only pre-mount check that an unadmitted restored directory has a valid
+/// `restore.scrub.json` bound to its exact `restore.json` bytes (`plan2:AM-47`).
+/// Never writes anything.
+pub fn require_restore_scrub_receipt(data: &Path) -> Result<(), StartupGateError> {
+    check_local_permissions(LocalPermissionTarget::Database(data))
+        .map_err(|error| StartupGateError::Rejected(error.to_string()))?;
+    let dir = data_directory(data);
+    let receipt_path = dir.join(RESTORE_RECEIPT_FILE);
+    if !entry_present(&receipt_path, "restore receipt")? {
+        return Ok(());
+    }
+    let admission_path = dir.join(RESTORE_ADMISSION_FILE);
+    if entry_present(&admission_path, "restore admission record")? {
+        return Ok(());
+    }
+    let receipt_bytes = read_small_regular_file(&receipt_path, "restore receipt")?;
+    let receipt_sha256 = hash(&receipt_bytes);
+    let scrub_path = dir.join(RESTORE_SCRUB_FILE);
+    if !entry_present(&scrub_path, "restore scrub receipt")? {
+        return Err(quarantine(
+            "restored data directory has not been scrubbed; run rsia restore-scrub",
+        ));
+    }
+    let scrub_bytes = read_small_regular_file(&scrub_path, "restore scrub receipt")?;
+    let text = std::str::from_utf8(&scrub_bytes)
+        .map_err(|_| quarantine("restore scrub receipt is not valid UTF-8"))?;
+    let value = parse_strict_json(text).map_err(|error| {
+        quarantine(format!(
+            "restore scrub receipt is not strict JSON: {}",
+            error_reason(&error)
+        ))
+    })?;
+    let record: RestoreScrubReceipt = serde_json::from_value(value).map_err(|error| {
+        quarantine(format!(
+            "restore scrub receipt does not match its schema: {error}"
+        ))
+    })?;
+    if record.format != RESTORE_SCRUB_FORMAT
+        || record.scope != RECEIPT_SCOPE
+        || !is_lower_hex64(&record.receipt_sha256)
+        || record.receipt_sha256 != receipt_sha256
+        || record.scrubbed_at < 0
+    {
+        return Err(quarantine(
+            "restore scrub receipt is malformed or bound to a different restore receipt",
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically writes `D/restore.scrub.json` bound to `D/restore.json` after
+/// `rsia restore-scrub` has completed and closed the store (`plan2:AM-47`).
+/// No-op when `D/restore.json` is absent.
+pub fn write_restore_scrub_receipt(data: &Path) -> Result<(), StartupGateError> {
+    let failed = |what: &str, error: &dyn fmt::Display| {
+        StartupGateError::Admission(format!("{what}: {error}"))
+    };
+    let dir = data_directory(data);
+    let receipt_path = dir.join(RESTORE_RECEIPT_FILE);
+    if !entry_present(&receipt_path, "restore receipt")? {
+        return Ok(());
+    }
+    let receipt_bytes = read_small_regular_file(&receipt_path, "restore receipt")?;
+    let record = RestoreScrubReceipt {
+        format: RESTORE_SCRUB_FORMAT.into(),
+        receipt_sha256: hash(&receipt_bytes),
+        scrubbed_at: evo_core::now().map_err(|error| failed("clock_regressed", &error))?,
+        scope: RECEIPT_SCOPE.into(),
+    };
+    let mut bytes = serde_json::to_vec(&record)
+        .map_err(|error| failed("cannot serialize the restore scrub receipt", &error))?;
+    bytes.push(b'\n');
+
+    let unique = evo_core::clock::unix_nanos_at(std::time::SystemTime::now())
+        .map_err(|error| failed("clock_regressed", &error))?;
+    let temp = dir.join(format!(
+        ".{RESTORE_SCRUB_FILE}.tmp-{}-{unique}",
+        std::process::id()
+    ));
+    let target = dir.join(RESTORE_SCRUB_FILE);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(&temp)
+        .map_err(|error| failed("cannot create the restore scrub temp file", &error))?;
+    let published = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| failed("cannot write the restore scrub temp file", &error))
+        .and_then(|()| {
+            std::fs::rename(&temp, &target)
+                .map_err(|error| failed("cannot publish the restore scrub receipt", &error))
+        });
+    drop(file);
+    if published.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    published?;
+    std::fs::File::open(&dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| failed("cannot fsync the data directory", &error))
 }
 
 /// `D/restore.admission.json`. Field order is the on-disk order.
@@ -220,6 +375,7 @@ impl GateDecision {
 pub struct StartupGate {
     data: PathBuf,
     trusted_anchor: Option<PathBuf>,
+    allow_pending_scrub: bool,
 }
 
 impl StartupGate {
@@ -227,6 +383,19 @@ impl StartupGate {
         Self {
             data: data.to_path_buf(),
             trusted_anchor: trusted_anchor.map(Path::to_path_buf),
+            allow_pending_scrub: false,
+        }
+    }
+
+    /// Gate constructor exclusively for offline `rsia restore-scrub`
+    /// (`plan2:AM-47`, `plan2:LC-05`). Permits opening a database whose
+    /// in-database pending-scrub marker (`PRAGMA user_version = 1`) is still
+    /// set while enforcing every anchor, receipt, and permission check.
+    pub fn new_for_restore_scrub(data: &Path, trusted_anchor: Option<&Path>) -> Self {
+        Self {
+            data: data.to_path_buf(),
+            trusted_anchor: trusted_anchor.map(Path::to_path_buf),
+            allow_pending_scrub: true,
         }
     }
 
@@ -248,6 +417,11 @@ impl StartupGate {
             if self.trusted_anchor.is_some() {
                 return Err(StartupGateError::Rejected(ANCHOR_WITHOUT_RESTORE.into()));
             }
+            if !self.allow_pending_scrub {
+                evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                    .await
+                    .map_err(|error| quarantine(error_reason(&error)))?;
+            }
             code_execution_gate(&isolation)?;
             return Ok(decision(RecoveryPosture::Normal, None));
         }
@@ -266,6 +440,11 @@ impl StartupGate {
             if self.trusted_anchor.is_some() {
                 return Err(StartupGateError::Rejected(ANCHOR_WITHOUT_RESTORE.into()));
             }
+            if !self.allow_pending_scrub {
+                evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                    .await
+                    .map_err(|error| quarantine(error_reason(&error)))?;
+            }
             code_execution_gate(&isolation)?;
             return Ok(decision(RecoveryPosture::AdmittedPreviously, None));
         }
@@ -275,9 +454,23 @@ impl StartupGate {
                 "restored data directory has no admission record and no --trusted-revocations-db anchor was given",
             ));
         };
+        if !self.allow_pending_scrub {
+            // Pure file-I/O header + WAL check runs BEFORE `verify_restored` opens
+            // SQLite so an unscrubbed restored database with an uncheckpointed `-wal`
+            // is refused with zero `-shm` creation or mutation.
+            evo_storage::check_restore_scrub_not_pending_readonly(&self.data)
+                .await
+                .map_err(|error| quarantine(error_reason(&error)))?;
+        }
         let pending = self
             .verify_restored(&dir, &receipt_bytes, receipt_sha256, anchor, &isolation)
             .await?;
+        if !self.allow_pending_scrub {
+            require_restore_scrub_receipt(&self.data)?;
+            evo_storage::memory::scrub::verify_restored_scrubbed_readonly(&self.data)
+                .await
+                .map_err(|error| quarantine(error_reason(&error)))?;
+        }
         Ok(decision(RecoveryPosture::RestoredVerified, Some(pending)))
     }
 
@@ -326,7 +519,14 @@ impl StartupGate {
             .collect();
 
         // (d) equality (with strictly bounded source.revoke & backup.create exemptions)
-        compare_facts(&data_facts, &anchor_facts, &receipt, &newly_replayed).map_err(|reason| {
+        compare_facts(
+            &data_facts,
+            &anchor_facts,
+            &receipt,
+            &newly_replayed,
+            self.allow_pending_scrub,
+        )
+        .map_err(|reason| {
             quarantine(format!(
                 "{reason}{}",
                 anchor_hint(&receipt.trusted_anchor.path_local_only, anchor_text)
@@ -465,7 +665,6 @@ struct RestoreReceipt {
     trusted_anchor: ReceiptAnchor,
     receipt_scope: String,
     new_namespaces: Vec<String>,
-    #[allow(dead_code)]
     upgraded_from: Option<String>,
 }
 
@@ -1040,6 +1239,7 @@ fn compare_facts(
     anchor: &ControlPlaneFacts,
     receipt: &RestoreReceipt,
     newly_replayed: &BTreeSet<(String, String)>,
+    allow_pending_scrub: bool,
 ) -> Result<(), String> {
     const RERUN: &str = "re-run restore_backup.py from a fresh backup";
 
@@ -1258,7 +1458,17 @@ fn compare_facts(
         ));
     }
 
-    if let Some(difference) = describe_diff(&data.projection_tables, &anchor.projection_tables) {
+    // For an upgraded v2 backup before offline `restore-scrub` runs Rust
+    // `backfill_projections`, the newly created 0009 projection tables are still
+    // empty while the live anchor may already be backfilled; skip the
+    // pre-backfill projection diff only during pending-scrub evaluation, then
+    // enforce strict equality post-scrub and on every normal startup gate.
+    let defer_v2_projection_check = allow_pending_scrub
+        && receipt.is_v3
+        && receipt.upgraded_from.as_deref() == Some(BACKUP_SCHEMA_V2);
+    if !defer_v2_projection_check
+        && let Some(difference) = describe_diff(&data.projection_tables, &anchor.projection_tables)
+    {
         return Err(format!(
             "projection index tables differ between the data directory and the trusted anchor ({difference}); {RERUN}"
         ));

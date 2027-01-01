@@ -87,6 +87,21 @@ impl PrepareHold {
         })
     }
 
+    pub fn new_disarmed(target: usize) -> Arc<Self> {
+        Arc::new(Self {
+            entered: AtomicUsize::new(0),
+            target,
+            all_entered: Notify::new(),
+            release: Notify::new(),
+            released: AtomicBool::new(true),
+        })
+    }
+
+    pub fn arm(&self) {
+        self.entered.store(0, Ordering::SeqCst);
+        self.released.store(false, Ordering::SeqCst);
+    }
+
     pub async fn wait_all_entered(&self) {
         loop {
             let notified = self.all_entered.notified();
@@ -103,6 +118,9 @@ impl PrepareHold {
     }
 
     async fn wait_release(&self) {
+        if self.released.load(Ordering::SeqCst) {
+            return;
+        }
         let prev = self.entered.fetch_add(1, Ordering::SeqCst);
         if prev + 1 >= self.target {
             self.all_entered.notify_waiters();
@@ -593,6 +611,31 @@ impl RunningMock {
         self.mounted.clone()
     }
 
+    #[allow(dead_code)]
+    pub fn has_ingest(&self, bank_id: &str, bank_epoch_id: &str, ingest_id: &str) -> bool {
+        let store = self.store.lock().expect("mock store lock");
+        store
+            .ingests
+            .contains_key(&(bank_id.into(), bank_epoch_id.into(), ingest_id.into()))
+    }
+
+    #[allow(dead_code)]
+    pub fn has_promotion(&self, bank_id: &str, bank_epoch_id: &str, intent_id: &str) -> bool {
+        let store = self.store.lock().expect("mock store lock");
+        store
+            .promotions
+            .contains_key(&(bank_id.into(), bank_epoch_id.into(), intent_id.into()))
+    }
+
+    #[allow(dead_code)]
+    pub fn get_host_trace_json(&self, record_id: &str) -> Option<Value> {
+        let store = self.store.lock().expect("mock store lock");
+        store
+            .host_traces
+            .get(record_id)
+            .map(|(_, auth)| serde_json::to_value(auth).expect("serialize mock trace"))
+    }
+
     /// Transitions a stored candidate's state for testing parent-candidate
     /// status rejections (`Rejected` / `Retired` / `Revoked`) that have no
     /// baseline HTTP state-transition route.
@@ -603,6 +646,36 @@ impl RunningMock {
             .get_mut(candidate_id)
             .unwrap_or_else(|| panic!("unknown candidate id in mock store: {candidate_id}"));
         cand.state = new_state;
+    }
+
+    /// Pre-seeds synthetic service runs in the mock store so high-bound
+    /// capacity parity tests (`MAX_RUNS = 10,000`) start one below the limit
+    /// instead of issuing thousands of sequential HTTP requests (plan2:A1-13).
+    pub fn seed_runs(&self, actor: &str, count: usize) {
+        let mut store = self.store.lock().expect("mock store lock");
+        for i in 0..count {
+            let run_id = format!("seed-cap-run-{i:05}");
+            let run = Run {
+                id: run_id.clone(),
+                owner: actor.into(),
+                goal: "seeded capacity run".into(),
+                snapshot_id: format!("run-snapshot-v3-{run_id}"),
+                improver_version: IMPROVER_VERSION.into(),
+                capabilities: Vec::new(),
+                status: "prepared".into(),
+                source: BASELINE_SOURCE.into(),
+                created_at: 1,
+                host_class: None,
+                ingress: None,
+                host_registration: None,
+                session_id: None,
+                host_model: None,
+                eval_arm_sha256: None,
+            };
+            let run_val = serde_json::to_value(&run).unwrap();
+            let prev = store.runs.insert(run_id.clone(), (actor.into(), run_val));
+            assert!(prev.is_none(), "duplicate seeded mock run id {run_id}");
+        }
     }
 
     pub async fn spawn(config: MockConfig) -> Self {
@@ -885,6 +958,12 @@ async fn prepare(State(state): State<MockAppState>, headers: HeaderMap, body: By
         status: "prepared".into(),
         source: BASELINE_SOURCE.into(),
         created_at: unix_now_secs(),
+        host_class: None,
+        ingress: None,
+        host_registration: None,
+        session_id: None,
+        host_model: None,
+        eval_arm_sha256: None,
     };
     let prepared = Prepared {
         run: run.clone(),
