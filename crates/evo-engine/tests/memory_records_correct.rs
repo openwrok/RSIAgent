@@ -147,7 +147,10 @@ async fn a_correction_answers_with_the_new_version_and_replays() {
             .unwrap()
             .keys()
             .collect::<BTreeSet<_>>(),
-        ["commit_seq", "record", "replayed"].into_iter().collect()
+        ["commit_seq", "record", "replayed"]
+            .map(String::from)
+            .iter()
+            .collect()
     );
     assert_eq!(response["commit_seq"], json!(2));
     assert_eq!(response["replayed"], json!(false));
