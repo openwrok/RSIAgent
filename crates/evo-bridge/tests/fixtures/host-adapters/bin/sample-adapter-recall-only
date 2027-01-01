@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Sample recall-only host adapter (no capture, no MCP client) for plan2:P2-8 / plan2:A2-28."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+
+def _rsia_bin() -> str:
+    found = os.environ.get("RSIA_BINARY") or shutil.which("rsia")
+    if not found:
+        sys.stderr.write(json.dumps({"status": "failed", "error_class": "rsia_not_found"}) + "\n")
+        sys.exit(1)
+    return found
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[1] != "recall":
+        sys.stderr.write(json.dumps({"status": "failed", "error_class": "invalid_args"}) + "\n")
+        return 1
+    cmd = [
+        _rsia_bin(),
+        "recall",
+        "--tool",
+        "generic",
+        "--part",
+        "all",
+        "--endpoint",
+        os.environ.get("RSIA_ENDPOINT", ""),
+        "--token-file",
+        os.environ.get("RSIA_AGENT_TOKEN_FILE", ""),
+        "--state-dir",
+        os.environ.get("RSIA_STATE_DIR", ""),
+    ]
+    proc = subprocess.run(cmd, stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, stderr=sys.stderr.buffer)
+    return 1 if proc.returncode not in (0, 1) else proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

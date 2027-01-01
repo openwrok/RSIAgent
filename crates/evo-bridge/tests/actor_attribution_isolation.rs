@@ -708,33 +708,69 @@ async fn mt02_mt03_mt04_three_actor_attribution_cross_actor_isolation_and_zero_w
             assert_eq!(body["error"]["code"], "identity_headers_forbidden");
         }
 
-        // POST host & management routes
-        let r_host = client
-            .post(format!("{}/v1/host/snapshot", serve.base_url))
-            .bearer_auth(HOST_TOKEN)
-            .header(header_name, "spoofed")
-            .json(&json!({"run_id": alpha_run}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r_host.status(), reqwest::StatusCode::FORBIDDEN);
-        let body_h: Value = r_host.json().await.unwrap();
-        assert_eq!(body_h["error"]["code"], "identity_headers_forbidden");
+        // POST all remaining host & management body-accepting routes
+        for (path, token, payload) in [
+            ("/v1/host/trace", HOST_TOKEN, json!({})),
+            (
+                "/v1/host/snapshot",
+                HOST_TOKEN,
+                json!({"run_id": alpha_run}),
+            ),
+            (
+                "/v1/host/application",
+                HOST_TOKEN,
+                json!({"run_id": alpha_run}),
+            ),
+            ("/v1/host/memory/ingest_trace", HOST_TOKEN, json!({})),
+            (
+                "/v1/manage/control.review",
+                ADMIN_TOKEN,
+                json!({"kind": "candidate", "id": "missing"}),
+            ),
+            ("/v1/manage/view.jobs.list", ADMIN_TOKEN, json!({})),
+            ("/v1/manage/backup.create", ADMIN_TOKEN, json!({})),
+            ("/v1/manage/jobs/job_1/cancel", ADMIN_TOKEN, json!({})),
+        ] {
+            let r = client
+                .post(format!("{}{path}", serve.base_url))
+                .bearer_auth(token)
+                .header(header_name, "spoofed")
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "MT-04 header {header_name} on {path} must return 403"
+            );
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "identity_headers_forbidden");
+        }
 
-        let r_mgmt = client
-            .post(format!("{}/v1/manage/jobs/job_1/cancel", serve.base_url))
+        // GET /v1/manage/jobs/{job_id}
+        let r_job = client
+            .get(format!("{}/v1/manage/jobs/job_1", serve.base_url))
             .bearer_auth(ADMIN_TOKEN)
             .header(header_name, "spoofed")
-            .json(&json!({}))
             .send()
             .await
             .unwrap();
-        assert_eq!(r_mgmt.status(), reqwest::StatusCode::FORBIDDEN);
-        let body_m: Value = r_mgmt.json().await.unwrap();
-        assert_eq!(body_m["error"]["code"], "identity_headers_forbidden");
+        assert_eq!(r_job.status(), reqwest::StatusCode::FORBIDDEN);
+        let body_j: Value = r_job.json().await.unwrap();
+        assert_eq!(body_j["error"]["code"], "identity_headers_forbidden");
     }
 
-    // 2. Body identity fields (`actor`, `role`, `namespace`) across tool, host, and manage routes.
+    // Verify ZERO writes across EVERY persistent SQLite table after header rejections!
+    let snap_after_headers = snapshot_all_persistent_tables(&serve.db_path);
+    assert_eq!(
+        snap_before, snap_after_headers,
+        "MT-04: identity-header rejections must produce ZERO persistent database writes"
+    );
+
+    // 2. Body identity fields (`actor`, `role`, `namespace`) across EVERY body-accepting route
+    // (all 4 tool routes, all 4 host routes, control.review, view route, async manage route,
+    // and job cancel route; plan2:MT-04).
     for key in ["actor", "role", "namespace"] {
         for (path, token, mut payload) in [
             (
@@ -757,11 +793,25 @@ async fn mt02_mt03_mt04_three_actor_attribution_cross_actor_isolation_and_zero_w
                 ACTORS[0].1,
                 json!({"kind": "run", "id": alpha_run}),
             ),
+            ("/v1/host/trace", HOST_TOKEN, json!({})),
             (
                 "/v1/host/snapshot",
                 HOST_TOKEN,
                 json!({"run_id": alpha_run}),
             ),
+            (
+                "/v1/host/application",
+                HOST_TOKEN,
+                json!({"run_id": alpha_run}),
+            ),
+            ("/v1/host/memory/ingest_trace", HOST_TOKEN, json!({})),
+            (
+                "/v1/manage/control.review",
+                ADMIN_TOKEN,
+                json!({"kind": "candidate", "id": "missing"}),
+            ),
+            ("/v1/manage/view.jobs.list", ADMIN_TOKEN, json!({})),
+            ("/v1/manage/backup.create", ADMIN_TOKEN, json!({})),
             ("/v1/manage/jobs/job_1/cancel", ADMIN_TOKEN, json!({})),
         ] {
             payload
@@ -785,11 +835,11 @@ async fn mt02_mt03_mt04_three_actor_attribution_cross_actor_isolation_and_zero_w
         }
     }
 
-    // Verify ZERO writes across EVERY persistent SQLite table!
+    // Verify ZERO writes across EVERY persistent SQLite table after body rejections!
     let snap_after = snapshot_all_persistent_tables(&serve.db_path);
     assert_eq!(
         snap_before, snap_after,
-        "MT-04: rejected requests must produce ZERO persistent database writes"
+        "MT-04: body-identity rejections must produce ZERO persistent database writes"
     );
 
     // Control check: prove that a genuine write DOES alter the persistent-table snapshot!

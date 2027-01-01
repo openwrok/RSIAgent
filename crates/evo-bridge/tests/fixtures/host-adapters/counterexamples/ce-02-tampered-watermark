@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Counterexample 02: tampers 1 byte inside recalled memory watermark block (breaks vector 02)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+FULL = Path(__file__).resolve().parent.parent / "bin" / "sample-adapter-full"
+
+
+def main(argv: list[str]) -> int:
+    proc = subprocess.run(
+        [str(FULL), *argv[1:]],
+        stdin=sys.stdin.buffer,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr.buffer,
+    )
+    out = proc.stdout
+    if len(argv) >= 2 and argv[1] == "recall" and b"</rsia_memory_context>" in out:
+        out = out.replace(b"</rsia_memory_context>", b" tampered\n</rsia_memory_context>", 1)
+    sys.stdout.buffer.write(out)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

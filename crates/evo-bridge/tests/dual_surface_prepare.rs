@@ -380,6 +380,18 @@ async fn mt20_and_mt07_real_serve_dual_gateway_four_identities_bridge_parity_and
         bridge_snap["host_surface_id"],
         "rsia-mcp-structural-surface-v3"
     );
+    assert!(
+        structured["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "MT-07: unregistered claude-code over mcp-bridge must carry uncertified_host: {structured}"
+    );
+    assert!(
+        !structured.to_string().contains("uncertified-"),
+        "MT-07: uncertified- host prefix must never appear in response"
+    );
 
     // Zero occurrences of `uncertified-` across all persisted objects in SQLite.
     let uncertified_hits = sqlite_query_json(
@@ -470,6 +482,14 @@ async fn mt20_and_mt07_real_serve_dual_gateway_four_identities_bridge_parity_and
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
+    assert!(
+        !body["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "uncertified_host"),
+        "single-identity baseline must not add uncertified_host: {body}"
+    );
     let run_obj = body["run"].as_object().unwrap();
     let mut keys: Vec<&str> = run_obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
