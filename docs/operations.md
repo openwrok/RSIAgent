@@ -159,7 +159,10 @@ database file itself; `rsia restore-scrub` clears `PRAGMA user_version = 0` atom
 final post-verification transaction and also writes `restore.scrub.json` as a local receipt. While
 `PRAGMA user_version` is non-zero, every production opener (`rsia serve`, `rsia mcp`,
 `formal_local_host`, `rsia upgrade-snapshot`, `Store::open`) and `backup.create` refuse with a
-non-zero exit code and zero writes.
+non-zero exit code and zero writes. Do not open a restored data directory with an older
+intermediate build that includes migration `0010` without this in-database pending-scrub check:
+such builds do not recognize `PRAGMA user_version = 1` and would bypass the pending-scrub refusal
+(`plan2:AM-47`).
 
 `rsia restore-scrub` also rotates `bank_epoch_id` for every memory bank; clients holding cached
 epochs must re-fetch the current bank epoch after a restore.

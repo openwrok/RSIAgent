@@ -172,6 +172,7 @@ class RevocationResidueDoc(unittest.TestCase):
         self.assertIn("`--scrub-timeout <seconds>`", text)
         self.assertIn("rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>", text)
         self.assertIn("`.dest.restore-*`", text)
+        self.assertIn("older intermediate build that includes migration `0010`", text)
 
         known_limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
         self.assertIn("including restores with zero new revocations", known_limits)
