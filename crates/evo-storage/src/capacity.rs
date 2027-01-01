@@ -2158,54 +2158,6 @@ impl Session {
         marked_rows(&mut self.tx).await
     }
 
-    /// Unclosed `optimization.step` management jobs across the instance,
-    /// including claimed jobs that have not persisted `step_prepared` yet.
-    pub async fn unclosed_optimization_management_jobs(&mut self) -> Result<u64> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT id,owner,body FROM objects
-             WHERE kind='job' AND (
-               id LIKE 'management-job-%' OR
-               CASE WHEN json_valid(body) THEN EXISTS (
-                 SELECT 1 FROM json_each(objects.body) member
-                 WHERE member.key='schema_version' AND member.type='text'
-                   AND member.value LIKE 'rsia.management_job.%'
-               ) ELSE 0 END
-             ) ORDER BY rowid LIMIT 10001",
-        )
-        .fetch_all(&mut *self.tx)
-        .await
-        .map_err(internal)?;
-        if rows.len() > 10000 {
-            return Err(evo_core::Error::Conflict(
-                "scope collection exceeds bounded scan; archive or add paginated query before continuing"
-                    .into(),
-            ));
-        }
-        let mut count = 0_u64;
-        for (physical_id, owner, body) in rows {
-            let record = crate::decode_management_job(&body)?;
-            let job = record.identity();
-            if job.id != physical_id || job.owner_actor != owner {
-                return Err(evo_core::Error::Conflict(
-                    "management_job_physical_identity_mismatch".into(),
-                ));
-            }
-            if job.operation != "optimization.step" {
-                continue;
-            }
-            let unclosed = matches!(
-                job.state,
-                crate::ManagementJobState::Running | crate::ManagementJobState::Draining
-            ) || job.lease_token.is_some()
-                || (job.state == crate::ManagementJobState::Queued
-                    && (record.generation() != 0 || record.result().is_some()));
-            if unclosed {
-                count = count.checked_add(1).ok_or(evo_core::Error::Internal)?;
-            }
-        }
-        Ok(count)
-    }
-
     /// Aggregate counts only; this grants no cross-namespace content access.
     /// Each item reads only its own class of rows.
     pub async fn capacity_used(&mut self, item: CapacityItem) -> Result<u64> {
@@ -3602,39 +3554,315 @@ mod slot_release_tests {
     }
 
     #[tokio::test]
-    async fn unclosed_optimization_management_jobs_tracks_active_and_terminal_states() {
+    async fn refuse_non_settled_states_running_queued_draining_and_succeeded_even_with_finish_audit()
+     {
+        // Under the exact same closed-ledger, matching-dispatch-observed, zero-lease,
+        // and finish-audited conditions that allow a Failed job to release the slot,
+        // non-settled states and Succeeded without step_completed must keep occupying.
+        let mut leaked = Vec::new();
+        for (label, state) in [
+            ("running", ManagementJobState::Running),
+            ("queued", ManagementJobState::Queued),
+            ("draining", ManagementJobState::Draining),
+            ("succeeded", ManagementJobState::Succeeded),
+        ] {
+            let (_dir, store) = open_store().await;
+            let request_key = format!("non-settled-{label}");
+            let call_id = format!("call-{request_key}");
+            let observed = json!({
+                "status": "completed",
+                "execution_receipt": {
+                    "provenance": "external_provider",
+                    "call_id": call_id,
+                    "dispatch_id": format!("disp-{label}"),
+                    "usage_record_id": format!("usage-{label}"),
+                    "provider_request_id": format!("prov-{label}"),
+                },
+            });
+            let usage_id = format!("usage-{label}");
+            let prov_id = format!("prov-{label}");
+            let disp_id = format!("disp-{label}");
+            seed_mgmt_opt(
+                &store,
+                &request_key,
+                true,
+                Some(CallSeed {
+                    state: "finalized",
+                    execution_closed: 1,
+                    actual_cost_micros: Some(1),
+                    usage_record_id: Some(&usage_id),
+                    provider_request_id: Some(&prov_id),
+                    dispatch_id: Some(&disp_id),
+                    lease_until: 50,
+                }),
+                Some(observed),
+                state,
+                "worker_exited_before_commit",
+                Some("management_worker_exited"),
+                false,
+                None,
+                None,
+                None,
+                0,
+                None,
+                true,
+            )
+            .await;
+            if opt_used(&store).await != 1 {
+                leaked.push(label);
+            }
+        }
+        assert!(
+            leaked.is_empty(),
+            "non-settled or step_completed-less Succeeded states must keep occupying ConcurrentOptimizationJob; leaked={leaked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuse_multigroup_scope_when_no_member_group_has_claim_row() {
         let (_dir, store) = open_store().await;
-        let seeded = seed_mgmt_opt(
-            &store,
-            "unclosed-opt-track",
-            false,
-            None,
-            None,
-            ManagementJobState::Running,
-            "claimed",
-            None,
-            false,
-            None,
-            None,
-            Some(&hash(b"running-tok")),
-            1_060,
-            None,
-            false,
-        )
-        .await;
+        let worker = worker_ctx();
+        let group_a = GroupScope {
+            episode_id: "ep-nomember-a".into(),
+            request_id: "req-nomember-a".into(),
+            step: 0,
+            attempt: 0,
+            input_digest: hash(b"nomember-a-in"),
+        };
+        let group_b = GroupScope {
+            episode_id: "ep-nomember-b".into(),
+            request_id: "req-nomember-b".into(),
+            step: 0,
+            attempt: 0,
+            input_digest: hash(b"nomember-b-in"),
+        };
+        let job_scope = json!({
+            "job_id": format!("optjob-{}", hash(b"nomember-job")),
+            "groups": [
+                {"episode_id": group_a.episode_id, "request_id": group_a.request_id, "step": 0, "attempt": 0, "input_digest": group_a.input_digest},
+                {"episode_id": group_b.episode_id, "request_id": group_b.request_id, "step": 0, "attempt": 0, "input_digest": group_b.input_digest},
+            ]
+        });
+        // Seed only a non-member carrier step_prepared row carrying the 2-group scope;
+        // neither declared member has a persisted step_prepared claim row.
+        let carrier_id = format!("optstage-{}", hash(b"nomember-carrier"));
+        let carrier_body = json!({
+            "schema_version": "rsia.optimization.stage_fact.v2",
+            "artifact_id": carrier_id,
+            "namespace": NS,
+            "episode_id": "ep-nomember-carrier",
+            "step": 0,
+            "attempt": 0,
+            "stage": "merge",
+            "kind": "step_prepared",
+            "request_id": "req-nomember-carrier",
+            "input_digest": hash(b"nomember-carrier-in"),
+            "output_digest": null,
+            "dependencies": [],
+            "payload": {"job_scope": job_scope},
+        });
         let mut s = store.session().await.unwrap();
-        assert_eq!(s.unclosed_optimization_management_jobs().await.unwrap(), 1);
-        let mut finished = seeded.job;
-        finished.state = ManagementJobState::Failed;
-        finished.step = "worker_exited_before_commit".into();
-        finished.error_code = Some("management_worker_exited".into());
-        finished.lease_token = None;
-        finished.lease_until = 0;
-        s.put(&admin_ctx(), "job", &seeded.job_id, ADMIN, &finished)
+        s.put(&worker, "artifact", &carrier_id, WORKER, &carrier_body)
             .await
             .unwrap();
-        assert_eq!(s.unclosed_optimization_management_jobs().await.unwrap(), 0);
         s.commit().await.unwrap();
+
+        assert_eq!(
+            opt_used(&store).await,
+            1,
+            "multi-group scope with zero persisted member claims must stay occupied"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuse_multigroup_skipped_member_when_sibling_differs_in_scope_or_input_digest() {
+        let mut failed_variants = Vec::new();
+
+        // Variant 1: sibling optstage_prepared_id exists, but carries a different job_scope.
+        {
+            let (_dir, store) = open_store().await;
+            let worker = worker_ctx();
+            let group_a = GroupScope {
+                episode_id: "ep-diffscope-a".into(),
+                request_id: "req-diffscope-a".into(),
+                step: 0,
+                attempt: 0,
+                input_digest: hash(b"diffscope-a-in"),
+            };
+            let group_b = GroupScope {
+                episode_id: "ep-diffscope-b".into(),
+                request_id: "req-diffscope-b".into(),
+                step: 0,
+                attempt: 0,
+                input_digest: hash(b"diffscope-b-in"),
+            };
+            let id_a = optstage_prepared_id(NS, &group_a).unwrap();
+            let id_b = optstage_prepared_id(NS, &group_b).unwrap();
+            let target_scope = json!({
+                "job_id": format!("optjob-{}", hash(b"diffscope-target")),
+                "groups": [
+                    {"episode_id": group_a.episode_id, "request_id": group_a.request_id, "step": 0, "attempt": 0, "input_digest": group_a.input_digest},
+                    {"episode_id": group_b.episode_id, "request_id": group_b.request_id, "step": 0, "attempt": 0, "input_digest": group_b.input_digest},
+                ]
+            });
+            let other_scope = json!({
+                "job_id": format!("optjob-{}", hash(b"diffscope-other")),
+                "groups": [
+                    {"episode_id": group_a.episode_id, "request_id": group_a.request_id, "step": 0, "attempt": 0, "input_digest": group_a.input_digest},
+                ]
+            });
+            let prepared_a_other_scope = json!({
+                "schema_version": "rsia.optimization.stage_fact.v2",
+                "artifact_id": id_a,
+                "namespace": NS,
+                "episode_id": group_a.episode_id,
+                "step": 0,
+                "attempt": 0,
+                "stage": "merge",
+                "kind": "step_prepared",
+                "request_id": group_a.request_id,
+                "input_digest": group_a.input_digest,
+                "output_digest": null,
+                "dependencies": [],
+                "payload": {"job_scope": other_scope},
+            });
+            let completed_a_id = format!("optstage-{}", hash(b"diffscope-completed-a"));
+            let completed_a = json!({
+                "schema_version": "rsia.optimization.stage_fact.v1",
+                "artifact_id": completed_a_id,
+                "namespace": NS,
+                "episode_id": group_a.episode_id,
+                "step": 0,
+                "attempt": 0,
+                "stage": "merge",
+                "kind": "step_completed",
+                "request_id": group_a.request_id,
+                "input_digest": group_a.input_digest,
+                "output_digest": null,
+                "dependencies": [],
+                "payload": {"status": "completed"},
+            });
+            let carrier_id = format!("optstage-{}", hash(b"diffscope-carrier"));
+            let carrier_body = json!({
+                "schema_version": "rsia.optimization.stage_fact.v2",
+                "artifact_id": carrier_id,
+                "namespace": NS,
+                "episode_id": "ep-diffscope-carrier",
+                "step": 0,
+                "attempt": 0,
+                "stage": "merge",
+                "kind": "step_prepared",
+                "request_id": "req-diffscope-carrier",
+                "input_digest": hash(b"diffscope-carrier-in"),
+                "output_digest": null,
+                "dependencies": [],
+                "payload": {"job_scope": target_scope},
+            });
+            let mut s = store.session().await.unwrap();
+            s.put(&worker, "artifact", &id_a, WORKER, &prepared_a_other_scope)
+                .await
+                .unwrap();
+            s.put(&worker, "artifact", &completed_a_id, WORKER, &completed_a)
+                .await
+                .unwrap();
+            s.put(&worker, "artifact", &carrier_id, WORKER, &carrier_body)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+
+            assert_eq!(opt_used(&store).await, 1);
+            let groups = vec![group_a, group_b];
+            let mut s = store.session().await.unwrap();
+            let skipped = skipped_group_never_claimed(
+                &mut s.tx,
+                NS,
+                &target_scope,
+                &groups,
+                &groups[1],
+                &id_b,
+                1_000,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+            if skipped {
+                failed_variants.push("different_job_scope");
+            }
+        }
+
+        // Variant 2: sibling optstage_prepared_id exists with matching job_scope,
+        // but a different input_digest than declared in job_scope.groups.
+        {
+            let (_dir, store) = open_store().await;
+            let worker = worker_ctx();
+            let group_a = GroupScope {
+                episode_id: "ep-diffdigest-a".into(),
+                request_id: "req-diffdigest-a".into(),
+                step: 0,
+                attempt: 0,
+                input_digest: hash(b"diffdigest-a-expected"),
+            };
+            let group_b = GroupScope {
+                episode_id: "ep-diffdigest-b".into(),
+                request_id: "req-diffdigest-b".into(),
+                step: 0,
+                attempt: 0,
+                input_digest: hash(b"diffdigest-b-expected"),
+            };
+            let id_a = optstage_prepared_id(NS, &group_a).unwrap();
+            let id_b = optstage_prepared_id(NS, &group_b).unwrap();
+            let target_scope = json!({
+                "job_id": format!("optjob-{}", hash(b"diffdigest-target")),
+                "groups": [
+                    {"episode_id": group_a.episode_id, "request_id": group_a.request_id, "step": 0, "attempt": 0, "input_digest": group_a.input_digest},
+                    {"episode_id": group_b.episode_id, "request_id": group_b.request_id, "step": 0, "attempt": 0, "input_digest": group_b.input_digest},
+                ]
+            });
+            let prepared_a_wrong_digest = json!({
+                "schema_version": "rsia.optimization.stage_fact.v2",
+                "artifact_id": id_a,
+                "namespace": NS,
+                "episode_id": group_a.episode_id,
+                "step": 0,
+                "attempt": 0,
+                "stage": "merge",
+                "kind": "step_prepared",
+                "request_id": group_a.request_id,
+                "input_digest": hash(b"diffdigest-a-mismatched"),
+                "output_digest": null,
+                "dependencies": [],
+                "payload": {"job_scope": target_scope},
+            });
+            let mut s = store.session().await.unwrap();
+            s.put(&worker, "artifact", &id_a, WORKER, &prepared_a_wrong_digest)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+
+            assert_eq!(opt_used(&store).await, 1);
+            let groups = vec![group_a, group_b];
+            let mut s = store.session().await.unwrap();
+            let skipped = skipped_group_never_claimed(
+                &mut s.tx,
+                NS,
+                &target_scope,
+                &groups,
+                &groups[1],
+                &id_b,
+                1_000,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+            if skipped {
+                failed_variants.push("different_input_digest");
+            }
+        }
+
+        assert!(
+            failed_variants.is_empty(),
+            "skipped_group_never_claimed must reject siblings with mismatched job_scope or input_digest; failed={failed_variants:?}"
+        );
     }
 
     #[tokio::test]

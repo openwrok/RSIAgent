@@ -2115,11 +2115,16 @@ impl ManagementDispatcher {
                     .admit(usage.concurrent_dispatches, 1)?;
             }
             evo_core::capacity::CapacityItem::ActiveLease.admit(usage.active_leases, 1)?;
+            // Before raising ConcurrentManagementDispatch above 1, claim-time
+            // gating must also count claimed optimization jobs that have not
+            // persisted `step_prepared` yet.
+            const _: () = assert!(
+                evo_core::capacity::CapacityItem::ConcurrentManagementDispatch.limit() == 1
+            );
             if job.operation == "optimization.step" {
                 let active_opt = session
                     .capacity_used(evo_core::capacity::CapacityItem::ConcurrentOptimizationJob)
-                    .await?
-                    .max(session.unclosed_optimization_management_jobs().await?);
+                    .await?;
                 evo_core::capacity::CapacityItem::ConcurrentOptimizationJob.admit(active_opt, 1)?;
             }
             let claim_at = now()?;
@@ -15803,8 +15808,9 @@ print(json.dumps(result,sort_keys=True))
         assert_eq!(still_queued.step, "accepted");
         assert!(still_queued.error_code.is_none());
 
-        // 3. Also prove an unclosed Running optimization.step management job blocks
-        //    claim even after step_prepared closes (no race window before step_prepared).
+        // 3. Once step_prepared closes, an unclosed Running sibling still occupies
+        //    ConcurrentManagementDispatch (limit == 1), blocking direct claim_or_close
+        //    before any second optimization job can enter the pre-step_prepared window.
         let sibling_id = stable_id(
             "management-job",
             &admin,
@@ -15876,6 +15882,21 @@ print(json.dumps(result,sort_keys=True))
                 .unwrap();
             s.commit().await.unwrap();
         }
+        let sibling_claim_err = match dispatcher.claim_or_close(&job_id).await {
+            Err(err) => err,
+            Ok(_) => panic!("expected ConcurrentManagementDispatch capacity deferral"),
+        };
+        assert!(
+            matches!(
+                sibling_claim_err,
+                Error::Capacity(ref c)
+                    if c.item == CapacityItem::ConcurrentManagementDispatch
+                        && c.used == 1
+                        && c.limit == 1
+                        && c.delta == 1
+            ),
+            "expected ConcurrentManagementDispatch capacity deferral, got {sibling_claim_err:?}"
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
         let still_queued_for_sibling = dispatcher.status_view(&admin, &job_id).await.unwrap();
         assert_eq!(still_queued_for_sibling.state, ManagementJobState::Queued);
@@ -15910,6 +15931,33 @@ print(json.dumps(result,sort_keys=True))
         assert_eq!(settled.state, ManagementJobState::Succeeded, "{settled:?}");
         assert_eq!(settled.step, "optimization_completed", "{settled:?}");
 
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn exploration_step_unwired_tripwire_requires_claim_time_optimization_slot_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("exploration-tripwire.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let dispatcher = ManagementDispatcher::new(store.clone(), vec![admin.clone()]).unwrap();
+        let res = dispatcher
+            .submit(
+                &admin,
+                "exploration.step",
+                serde_json::json!({
+                    "request_key": "tripwire-exploration-step",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(Error::Invalid(ref code)) if code == "management_operation_not_wired"
+            ),
+            "exploration.step is now wired; before enabling it, add exploration.step to the claim-time ConcurrentOptimizationJob capacity gate in claim_or_close (got {res:?})"
+        );
         store.close().await;
     }
 }
