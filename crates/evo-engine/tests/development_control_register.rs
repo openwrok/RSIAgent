@@ -49,6 +49,9 @@ fn all_development_selectors() -> Vec<Value> {
                 let layer_num = match layers {
                     evo_core::evaluation::config_precedence_generator::Layers::L2 => 2,
                     evo_core::evaluation::config_precedence_generator::Layers::L3 => 3,
+                    evo_core::evaluation::config_precedence_generator::Layers::Extended(_) => {
+                        unreachable!("LAYER_COUNTS holds only the current catalog")
+                    }
                 };
                 for placement in PLACEMENTS {
                     for seed in SEEDS {
@@ -78,6 +81,9 @@ fn distinct_task_selectors(count: usize) -> Vec<Value> {
                 let layer_num = match layers {
                     evo_core::evaluation::config_precedence_generator::Layers::L2 => 2,
                     evo_core::evaluation::config_precedence_generator::Layers::L3 => 3,
+                    evo_core::evaluation::config_precedence_generator::Layers::Extended(_) => {
+                        unreachable!("LAYER_COUNTS holds only the current catalog")
+                    }
                 };
                 for placement in PLACEMENTS {
                     for seed in SEEDS {
