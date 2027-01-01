@@ -15866,11 +15866,12 @@ mod response_bound_tests {
                 .map(|column| format!("quote(\"{column}\")"))
                 .collect::<Vec<_>>()
                 .join("||','||");
-            let found: Vec<String> =
-                sqlx::query_scalar(&format!("SELECT {list} FROM \"{table}\" ORDER BY 1"))
-                    .fetch_all(&mut connection)
-                    .await
-                    .unwrap();
+            let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT {list} FROM \"{table}\" ORDER BY 1"
+            )))
+            .fetch_all(&mut connection)
+            .await
+            .unwrap();
             rows.extend(found.into_iter().map(|row| format!("{table}:{row}")));
         }
         connection.close().await.unwrap();
