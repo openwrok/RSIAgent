@@ -172,7 +172,8 @@ Replace `/ABSOLUTE/HOME` with the real expanded path printed in Step 3 (do **not
 }
 ```
 
-- **Antigravity / Cursor / Claude Desktop / Gemini CLI / pi**: Merge the `rsiagent` entry under `mcpServers` in the host's MCP configuration file (change `--actor` to identify your host if desired, e.g. `"antigravity"`).
+- **Antigravity / Claude Desktop / Gemini CLI / pi**: Merge the `rsiagent` entry under `mcpServers` in the host's MCP configuration file (change `--actor` to identify your host if desired, e.g. `"antigravity"`).
+- **Cursor**: Merge the `rsiagent` entry under `mcpServers` and include `"type": "stdio"` alongside `"command"` and `"args"` (matching Cursor's STDIO configuration table).
 - **OpenCode**: OpenCode configures local stdio MCP servers under the `mcp` key (`mcp.rsiagent` in V1; `mcp.servers.rsiagent` in V2) with `"type": "local"` and a `"command"` array instead of `mcpServers`:
   ```json
   {
@@ -200,6 +201,12 @@ Replace `/ABSOLUTE/HOME` with the real expanded path printed in Step 3 (do **not
     --actor claude-code
   ```
 - **Codex CLI**: Add a matching `[mcp_servers.rsiagent]` stdio entry in `~/.codex/config.toml` using the exact expanded `command` and `args` above.
+
+> **Binary path (`rsia` vs absolute path) & token file permissions (`rsia mcp-config`)**:
+> - The direct `rsia mcp` snippets above use the expanded binary path `/ABSOLUTE/HOME/.local/bin/rsia` so GUI hosts whose process `PATH` omits `~/.local/bin` launch reliably.
+> - When generating `rsia mcp-bridge` snippets with `rsia mcp-config`, the rendered `"command"` is bare `"rsia"` (relying on `PATH`): either ensure the directory containing `rsia` is on the host application's `PATH` (for example `/usr/local/bin/rsia` or your login `PATH`) or replace `"rsia"` with the expanded absolute binary path when pasting into a GUI host.
+> - Always store token files passed via `--token-file`, `--host-token-file`, or `--observer-token-file` as regular files readable **only by the current OS user** (`chmod 600`, mode `0600`, no symlinks); RSIA client commands refuse group- or world-accessible token files fail-closed.
+> - Always pass literal expanded paths to `rsia mcp-config` — host interpolation syntax such as `${...}`, `{env:...}`, or `{file:...}` is rejected with exit code `2` so host config loaders cannot rewrite paths or inline file contents.
 
 > **Important**: `rsia mcp` is strictly local **stdio** (`transport-io`); `rsia serve` exposes the authenticated local HTTP JSON API (`/v1/*`, `/healthz`, `/v1/health`) only.
 
