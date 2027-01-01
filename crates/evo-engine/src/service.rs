@@ -131,6 +131,31 @@ impl HostService {
         })
     }
 
+    /// Walks every active profile pointer's formal registration version chain
+    /// once at startup with zero writes and records failing `profile_id`s on
+    /// the process-local `Store` so their active releases are refused across
+    /// every runtime entrypoint until repaired and restarted
+    /// (plan2:RV-180, plan2:UV-38).
+    pub async fn validate_startup_pointer_registration_chains(
+        self,
+        ctx: &Context,
+    ) -> Result<(Self, crate::formal_authority::StartupPointerChainReport)> {
+        ctx.require(&[Role::Admin, Role::Host])?;
+        if ctx.namespace() != self.trusted_host.namespace() {
+            return Err(Error::Forbidden);
+        }
+        let report =
+            crate::formal_authority::validate_startup_pointer_registration_chains(&self.store, ctx)
+                .await?;
+        Ok((self, report))
+    }
+
+    pub fn is_release_profile_blocked(&self, profile_id: &str) -> bool {
+        self.store
+            .is_release_profile_blocked(self.trusted_host.namespace(), profile_id)
+            .unwrap_or(true)
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
