@@ -2500,6 +2500,7 @@ struct OperatorCredential {
     operation: String,
     request_digest: String,
     client_self_report: Option<ClientSelfReport>,
+    v3_serving_host: bool,
 }
 tokio::task_local! { static OPERATOR_CREDENTIAL: OperatorCredential; }
 
@@ -3442,26 +3443,24 @@ pub(crate) async fn bind_control_principals(
 ) -> Result<()> {
     if control.evidence_scope == crate::streaming_evaluator::EvaluationEvidenceScope::ProgramFixture
     {
-        if let Ok(host_id) =
-            OPERATOR_CREDENTIAL.try_with(|cap| cap.principals.host_registration_id.clone())
-            && let Ok(host) = attested_read::<LoadedRegisteredFormalHost>(
-                s,
-                ctx,
-                "artifact",
-                &host_id,
-                Role::Admin,
-            )
-            .await
-            && host.serving().is_some()
-        {
-            check_unique_formal_control_for_billing_scope_in_session(
-                s,
-                ctx,
-                &control.id,
-                &control.billing_scope,
-            )
-            .await?;
+        let Ok(Some(host_id)) = OPERATOR_CREDENTIAL.try_with(|cap| {
+            cap.v3_serving_host
+                .then(|| cap.principals.host_registration_id.clone())
+        }) else {
+            return Ok(());
+        };
+        let host: LoadedRegisteredFormalHost =
+            attested_read(s, ctx, "artifact", &host_id, Role::Admin).await?;
+        if host.serving().is_none() {
+            return Err(Error::Forbidden);
         }
+        check_unique_formal_control_for_billing_scope_in_session(
+            s,
+            ctx,
+            &control.id,
+            &control.billing_scope,
+        )
+        .await?;
         return Ok(());
     }
     if control.schema_version == crate::streaming_evaluator::RegisteredEvaluationControlV3::SCHEMA {
@@ -5590,6 +5589,7 @@ async fn read_and_authenticate_operator_connection(
         operation: envelope.command.operation().into(),
         request_digest,
         client_self_report: envelope.command.client_self_report(),
+        v3_serving_host: service.host.serving().is_some(),
     };
     PreExecuteResolution::Ready(Box::new(AuthenticatedOperatorRequest {
         ctx,
@@ -17518,6 +17518,7 @@ mod response_bound_tests {
         let ctx = Context::new("n", "grader", Role::Evaluator).unwrap();
         for operation in ["register_control", "stage", "issue_report"] {
             let cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: "n".into(),
                 actor: "grader".into(),
                 role: Role::Evaluator,
@@ -17645,6 +17646,7 @@ mod response_bound_tests {
         let control = audit_f02_control();
         let ctx = Context::new("n", "grader", Role::Evaluator).unwrap();
         let cap = OperatorCredential {
+            v3_serving_host: false,
             namespace: "n".into(),
             actor: "grader".into(),
             role: Role::Evaluator,
@@ -18548,6 +18550,7 @@ mod repeated_operator_action_tests {
         f.store_action(&f.action(role, operation), &[Role::Evaluator])
             .await;
         let cap = OperatorCredential {
+            v3_serving_host: false,
             namespace: "n".into(),
             actor: actor(role).actor().into(),
             role,
@@ -18879,6 +18882,7 @@ mod repeated_operator_action_tests {
         // transaction, including the row written before it.
         let record = async |operation: &str, request: &str, id: &str, content: &Value| {
             let cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: "n".into(),
                 actor: grader.actor().into(),
                 role: Role::Evaluator,
@@ -24903,6 +24907,7 @@ mod serving_witness_observation_tests {
             let mut bad_authority = observed.clone();
             bad_authority.uid = set.grader.uid;
             let cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: v3_host.namespace.clone(),
                 actor: admin.actor().into(),
                 role: Role::Admin,
@@ -24940,6 +24945,7 @@ mod serving_witness_observation_tests {
         }
         {
             let cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: v3_host.namespace.clone(),
                 actor: admin.actor().into(),
                 role: Role::Admin,
@@ -25042,6 +25048,7 @@ mod serving_witness_observation_tests {
         // Refusal: wrong peer uid (serving uid instead of grader uid).
         {
             let cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: v3_host.namespace.clone(),
                 actor: grader.actor().into(),
                 role: Role::Evaluator,
@@ -25079,6 +25086,7 @@ mod serving_witness_observation_tests {
         // Refusal: same pid as serving process.
         {
             let cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: v3_host.namespace.clone(),
                 actor: grader.actor().into(),
                 role: Role::Evaluator,
@@ -25116,6 +25124,7 @@ mod serving_witness_observation_tests {
         // Allow: distinct grader peer uid & pid from SO_PEERCRED, authority_* from serving process.
         {
             let cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: v3_host.namespace.clone(),
                 actor: grader.actor().into(),
                 role: Role::Evaluator,
@@ -25298,6 +25307,7 @@ mod serving_witness_observation_tests {
         let v1_admin =
             Context::new(&v1_host.namespace, &v1_set.administrator.actor, Role::Admin).unwrap();
         let admin_cap = OperatorCredential {
+            v3_serving_host: false,
             namespace: v1_host.namespace.clone(),
             actor: v1_admin.actor().into(),
             role: Role::Admin,
@@ -25681,6 +25691,7 @@ mod serving_witness_observation_tests {
         }
 
         let make_cap = || OperatorCredential {
+            v3_serving_host: true,
             namespace: v3_host.namespace.clone(),
             actor: v3_set.grader.actor.clone(),
             role: Role::Evaluator,
@@ -26304,6 +26315,7 @@ mod peer_identity_serving_uid_tests {
         let receipt_digest = hash(b"grader-receipt-v3");
 
         let make_cap = || OperatorCredential {
+            v3_serving_host: true,
             namespace: v3_host.namespace.clone(),
             actor: set.grader.actor.clone(),
             role: Role::Evaluator,
@@ -27068,6 +27080,7 @@ mod peer_identity_serving_uid_tests {
         }
         let worker_pid = serving_obs.pid.wrapping_add(44).max(1);
         let make_v3_cap = || OperatorCredential {
+            v3_serving_host: true,
             namespace: v3_host.namespace.clone(),
             actor: worker.actor().into(),
             role: Role::Worker,
@@ -27292,6 +27305,7 @@ mod peer_identity_serving_uid_tests {
                 s.commit().await.unwrap();
             }
             let cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: missing_v3.namespace.clone(),
                 actor: worker.actor().into(),
                 role: Role::Worker,
@@ -27420,6 +27434,7 @@ mod peer_identity_serving_uid_tests {
             s.commit().await.unwrap();
         }
         let make_v2_cap = || OperatorCredential {
+            v3_serving_host: false,
             namespace: v2_host.namespace.clone(),
             actor: v2_worker.actor().into(),
             role: Role::Worker,
@@ -27553,6 +27568,7 @@ mod peer_identity_serving_uid_tests {
         let admin_pid = v3_owner.service.observed.pid.wrapping_add(31).max(1);
 
         let make_v3_cap = || OperatorCredential {
+            v3_serving_host: true,
             namespace: v3_host.namespace.clone(),
             actor: v3_admin.actor().into(),
             role: Role::Admin,
@@ -27737,6 +27753,7 @@ mod peer_identity_serving_uid_tests {
         let v2_provider = fixture_provider_v3(&loaded_v2, v2_admin.actor());
         let v2_cmd_digest = provider_v3_command_digest(&v2_provider).unwrap();
         let make_v2_cap = || OperatorCredential {
+            v3_serving_host: false,
             namespace: v2_host.namespace.clone(),
             actor: v2_admin.actor().into(),
             role: Role::Admin,
@@ -29164,6 +29181,7 @@ mod peer_identity_serving_uid_tests {
         let report_principal_action_id =
             principal_action_id("artifact", &report_storage_id, Role::Evaluator).unwrap();
         let make_issue_cap = || OperatorCredential {
+            v3_serving_host: true,
             namespace: ns.clone(),
             actor: grader_ctx.actor().into(),
             role: Role::Evaluator,
@@ -29536,6 +29554,7 @@ mod serve_owned_ownership_tests {
             .unwrap();
 
         let make_cap = || OperatorCredential {
+            v3_serving_host: true,
             namespace: v3_host.namespace.clone(),
             actor: admin.actor().into(),
             role: Role::Admin,
@@ -30251,6 +30270,7 @@ mod serve_owned_ownership_tests {
         let admin =
             Context::new(&v2_host.namespace, &v2_set.administrator.actor, Role::Admin).unwrap();
         let cap = OperatorCredential {
+            v3_serving_host: false,
             namespace: v2_host.namespace.clone(),
             actor: admin.actor().into(),
             role: Role::Admin,
@@ -32973,6 +32993,7 @@ mod formal_socket_transport_status_tests {
         // (C) Direct execute_status check rejects invalid ticket_id even if called directly.
         {
             let direct_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: admin_ctx.namespace().into(),
                 actor: admin_ctx.actor().into(),
                 role: Role::Admin,
@@ -34386,6 +34407,7 @@ mod extract_request_and_host_self_observe_tests {
             Some(9002),
         );
         let bad_meter_cap = OperatorCredential {
+            v3_serving_host: true,
             namespace: admin_ctx.namespace().into(),
             actor: admin_ctx.actor().into(),
             role: Role::Admin,
@@ -34428,6 +34450,7 @@ mod extract_request_and_host_self_observe_tests {
             authorized_by: admin_ctx.actor().into(),
         };
         let good_meter_cap = OperatorCredential {
+            v3_serving_host: true,
             namespace: admin_ctx.namespace().into(),
             actor: admin_ctx.actor().into(),
             role: Role::Admin,
@@ -34473,6 +34496,7 @@ mod extract_request_and_host_self_observe_tests {
             authorized_by: admin_ctx.actor().into(),
         };
         let bad_prov_cap = OperatorCredential {
+            v3_serving_host: true,
             namespace: admin_ctx.namespace().into(),
             actor: admin_ctx.actor().into(),
             role: Role::Admin,
@@ -35350,6 +35374,7 @@ mod extract_request_and_host_self_observe_tests {
         let make_host_cap = |peer: crate::executor::ObservedPeerIdentity,
                              report: Option<ClientSelfReport>| {
             OperatorCredential {
+                v3_serving_host: true,
                 namespace: host_ctx.namespace().into(),
                 actor: host_ctx.actor().into(),
                 role: Role::Host,
@@ -38597,6 +38622,7 @@ mod registration_version_new_facts_rollback_read_tests {
                     now += 5;
                     let grade_rec_id = format!("grade-{tag}-{t_idx}");
                     let grade_cap = OperatorCredential {
+                        v3_serving_host: true,
                         namespace: "n".into(),
                         actor: set.grader.actor.clone(),
                         role: Role::Evaluator,
@@ -38727,6 +38753,7 @@ mod registration_version_new_facts_rollback_read_tests {
                     measurement_sources: records.iter().map(|r| r.id.clone()).collect(),
                 };
                 let host_cost_cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: "n".into(),
                     actor: set.host.actor.clone(),
                     role: Role::Host,
@@ -38767,6 +38794,7 @@ mod registration_version_new_facts_rollback_read_tests {
 
                 // Finalize ticket inside authenticated V3 grader OPERATOR_CREDENTIAL scope.
                 let grader_cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: "n".into(),
                     actor: set.grader.actor.clone(),
                     role: Role::Evaluator,
@@ -41058,6 +41086,7 @@ mod registration_version_hardening_tests {
             now += 5;
             let grade_rec_id = format!("grade-{tag}-{t_idx}");
             let grade_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: "n".into(),
                 actor: set.grader.actor.clone(),
                 role: Role::Evaluator,
@@ -41185,6 +41214,7 @@ mod registration_version_hardening_tests {
             measurement_sources: records.iter().map(|r| r.id.clone()).collect(),
         };
         let host_cost_cap = OperatorCredential {
+            v3_serving_host: true,
             namespace: "n".into(),
             actor: set.host.actor.clone(),
             role: Role::Host,
@@ -41285,6 +41315,7 @@ mod registration_version_hardening_tests {
             s.commit().await.unwrap();
         }
         let grader_cap = OperatorCredential {
+            v3_serving_host: true,
             namespace: "n".into(),
             actor: set.grader.actor.clone(),
             role: Role::Evaluator,
@@ -42442,6 +42473,7 @@ c.close()
             vec![],
         );
         let freeze_v1_cap = OperatorCredential {
+            v3_serving_host: false,
             namespace: "n".into(),
             actor: set_v1.administrator.actor.clone(),
             role: Role::Admin,
@@ -45112,6 +45144,7 @@ c.close()
         // freeze_profile_original (plan2:D-124).
         let svc_v3 = PrincipalAuthorityService::new(loaded_v3.clone(), set_v3.clone()).unwrap();
         let make_cap_v3 = || OperatorCredential {
+            v3_serving_host: true,
             namespace: "n".into(),
             actor: set_v3.administrator.actor.clone(),
             role: Role::Admin,
@@ -46230,6 +46263,7 @@ c.close()
                 _ => unreachable!(),
             };
             OperatorCredential {
+                v3_serving_host: true,
                 namespace: ctx.namespace().into(),
                 actor: ctx.actor().into(),
                 role: ctx.role(),
@@ -52636,6 +52670,7 @@ c.close()
             s.commit().await.unwrap();
 
             let bad_worker_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: "n".into(),
                 actor: set.worker.actor.clone(),
                 role: Role::Worker,
@@ -53392,6 +53427,7 @@ c.close()
                     now += 5;
                     let grade_rec_id = format!("grade-{tag}-{t_idx}");
                     let grade_cap = OperatorCredential {
+                        v3_serving_host: true,
                         namespace: "n".into(),
                         actor: set.grader.actor.clone(),
                         role: Role::Evaluator,
@@ -53521,6 +53557,7 @@ c.close()
                     measurement_sources: records.iter().map(|r| r.id.clone()).collect(),
                 };
                 let host_cost_cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: "n".into(),
                     actor: set.host.actor.clone(),
                     role: Role::Host,
@@ -53559,6 +53596,7 @@ c.close()
                     s.commit().await.unwrap();
                 }
                 let grader_cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: "n".into(),
                     actor: set.grader.actor.clone(),
                     role: Role::Evaluator,
@@ -54502,6 +54540,7 @@ c.close()
                 .unwrap(),
             };
             let boot_cap = OperatorCredential {
+                v3_serving_host: false,
                 namespace: v2_host.namespace.clone(),
                 actor: v2_admin_ctx.actor().into(),
                 role: Role::Admin,
@@ -55787,6 +55826,7 @@ mod prepare_execution_preflight_tests {
             };
             async move {
                 let cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: host_ctx.namespace().into(),
                     actor: host_ctx.actor().into(),
                     role: Role::Host,
@@ -58667,6 +58707,7 @@ c.close()
             );
             async move {
                 let cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: host_ctx.namespace().into(),
                     actor: host_ctx.actor().into(),
                     role: Role::Host,
@@ -59923,6 +59964,7 @@ c.close()
                     client_workspace: input.client_workspace.clone(),
                 };
                 OperatorCredential {
+                    v3_serving_host: true,
                     namespace: host_ctx.namespace().into(),
                     actor: host_ctx.actor().into(),
                     role: Role::Host,
@@ -62773,6 +62815,7 @@ mod commit_execution_tests {
             };
             async move {
                 let cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: host_ctx.namespace().into(),
                     actor: host_ctx.actor().into(),
                     role: Role::Host,
@@ -62835,6 +62878,7 @@ mod commit_execution_tests {
             };
             async move {
                 let cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: host_ctx.namespace().into(),
                     actor: host_ctx.actor().into(),
                     role: Role::Host,
@@ -63775,6 +63819,7 @@ mod commit_execution_tests {
                     control: Box::new(ctrl_mm.clone()),
                 };
                 let grader_cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: grader_ctx.namespace().into(),
                     actor: grader_ctx.actor().into(),
                     role: Role::Evaluator,
@@ -64498,6 +64543,7 @@ mod commit_execution_tests {
         // Direct invocation with mismatched OPERATOR_CREDENTIAL operation -> Forbidden, zero writes.
         {
             let bad_op_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: host_ctx.namespace().into(),
                 actor: host_ctx.actor().into(),
                 role: Role::Host,
@@ -64776,6 +64822,7 @@ mod commit_execution_tests {
         let v2_direct = OPERATOR_CREDENTIAL
             .scope(
                 OperatorCredential {
+                    v3_serving_host: false,
                     namespace: "n".into(),
                     actor: v2_set.host.actor.clone(),
                     role: Role::Host,
@@ -65227,6 +65274,7 @@ print(cur.rowcount)
 
         let make_host_cap =
             |op: &str, peer: crate::executor::ObservedPeerIdentity| OperatorCredential {
+                v3_serving_host: true,
                 namespace: "n".into(),
                 actor: set.host.actor.clone(),
                 role: Role::Host,
@@ -68733,6 +68781,7 @@ mod prepare_commit_grade_tests {
             };
             async move {
                 let cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: grader_ctx.namespace().into(),
                     actor: grader_ctx.actor().into(),
                     role: Role::Evaluator,
@@ -69880,6 +69929,7 @@ mod prepare_commit_grade_tests {
         // Direct call with mismatched OPERATOR_CREDENTIAL operation -> Forbidden, ZERO writes.
         {
             let bad_op_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: grader_ctx.namespace().into(),
                 actor: grader_ctx.actor().into(),
                 role: Role::Evaluator,
@@ -69907,6 +69957,7 @@ mod prepare_commit_grade_tests {
             assert!(matches!(out_pg, OperatorOutcome::Error(Error::Forbidden)));
 
             let bad_op_cap2 = OperatorCredential {
+                v3_serving_host: true,
                 namespace: grader_ctx.namespace().into(),
                 actor: grader_ctx.actor().into(),
                 role: Role::Evaluator,
@@ -71318,6 +71369,7 @@ print(json.dumps(None if row is None else row[0]))
                     client_workspace: bad_ws.clone(),
                 };
                 let cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: grader_ctx.namespace().into(),
                     actor: grader_ctx.actor().into(),
                     role: Role::Evaluator,
@@ -71383,6 +71435,7 @@ print(json.dumps(None if row is None else row[0]))
             // and peer_pid == service_observed.pid fail single-layer without wire pre-auth masking.
             let db_before = dump_sqlite_all_tables(&db_path);
             let pg_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: grader_ctx.namespace().into(),
                 actor: grader_ctx.actor().into(),
                 role: Role::Evaluator,
@@ -71412,6 +71465,7 @@ print(json.dumps(None if row is None else row[0]))
                 "direct execute_prepare_grade with peer_pid={bad_pid} must fail with Forbidden, got {out_pg:?}"
             );
             let cg_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: grader_ctx.namespace().into(),
                 actor: grader_ctx.actor().into(),
                 role: Role::Evaluator,
@@ -73696,6 +73750,7 @@ mod seal_budget_tests {
             let reason = reason.to_owned();
             async move {
                 let cap = OperatorCredential {
+                    v3_serving_host: true,
                     namespace: admin_ctx.namespace().into(),
                     actor: admin_ctx.actor().into(),
                     role: Role::Admin,
@@ -73995,6 +74050,7 @@ mod seal_budget_tests {
                 measurement_sources: records.iter().map(|r| r.id.clone()).collect(),
             };
             let host_cost_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: "n".into(),
                 actor: set.host.actor.clone(),
                 role: Role::Host,
@@ -74028,6 +74084,7 @@ mod seal_budget_tests {
                 s.commit().await.unwrap();
             }
             let grader_fin_cap = OperatorCredential {
+                v3_serving_host: true,
                 namespace: "n".into(),
                 actor: set.grader.actor.clone(),
                 role: Role::Evaluator,
@@ -76101,6 +76158,161 @@ mod seal_budget_tests {
                         .is_none()
                 );
             }
+            // Dev-control read-failure matrix on evaluation.start (plan2:D-113, plan2:H2-12):
+            // missing, redacted/scrubbed, and wrong-type development_control_id records
+            // must all fail the evaluation.start job with formal_episode_root_mismatch,
+            // issue no ticket, and perform zero business writes.
+            let dump_business_tables = |path: &std::path::Path,
+                                        exclude_job_id: Option<&str>,
+                                        exclude_private_input_ref: Option<&str>|
+             -> Value {
+                let mut tables = dump_sqlite_all_tables(path);
+                if let Some(obj) = tables.as_object_mut() {
+                    obj.remove("objects");
+                    obj.remove("dependencies");
+                    obj.remove("idempotency");
+                    obj.remove("audit");
+                }
+                let script = r#"
+import hashlib, json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+ex_job = sys.argv[2]
+ex_priv = sys.argv[3]
+obj_rows = [
+    [v.hex() if isinstance(v, (bytes, bytearray)) else v for v in row]
+    for row in c.execute(
+        "SELECT * FROM objects WHERE NOT (kind = 'job' AND id = ?) AND NOT (kind = 'artifact' AND id = ?) ORDER BY kind, id",
+        (ex_job, ex_priv),
+    ).fetchall()
+]
+dep_rows = [
+    [v.hex() if isinstance(v, (bytes, bytearray)) else v for v in row]
+    for row in c.execute(
+        "SELECT * FROM dependencies WHERE NOT (src_kind = 'job' AND src_id = ?) AND NOT (src_kind = 'artifact' AND src_id = ?) ORDER BY src_kind, src_id, dst_kind, dst_id",
+        (ex_job, ex_priv),
+    ).fetchall()
+]
+c.close()
+def digest(rows):
+    rj = [json.dumps(r, sort_keys=True, separators=(',', ':')) for r in rows]
+    return {"rows": len(rows), "digest": hashlib.sha256("\n".join(rj).encode("utf-8")).hexdigest()}
+print(json.dumps({"objects": digest(obj_rows), "dependencies": digest(dep_rows)}))
+"#;
+                let out = std::process::Command::new("python3")
+                    .args(["-B", "-c", script])
+                    .arg(path)
+                    .arg(exclude_job_id.unwrap_or(""))
+                    .arg(exclude_private_input_ref.unwrap_or(""))
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "business dump failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let scoped: Value = serde_json::from_slice(&out.stdout).unwrap();
+                json!({
+                    "tables": tables,
+                    "scoped": scoped,
+                })
+            };
+
+            let redacted_dc_id = "dc-sbh-redacted";
+            let redacted_dc_sid =
+                crate::streaming_evaluator::storage_id("development_control_v1", redacted_dc_id)
+                    .unwrap();
+            let wrong_type_dc_id = "dc-sbh-wrong-type";
+            let wrong_type_dc_sid =
+                crate::streaming_evaluator::storage_id("development_control_v1", wrong_type_dc_id)
+                    .unwrap();
+            {
+                let mut s = store.session().await.unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    &redacted_dc_sid,
+                    "rsia.redacted.v1",
+                    &json!({
+                        "schema_version": "rsia.redacted.v1",
+                        "id": redacted_dc_sid,
+                    }),
+                )
+                .await
+                .unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    &wrong_type_dc_sid,
+                    "rsia.typed_artifact_envelope.v1",
+                    &json!({
+                        "schema_version": "rsia.typed_artifact_envelope.v1",
+                        "id": wrong_type_dc_sid,
+                        "record_kind": "unrelated_record_v1",
+                        "payload": {
+                            "schema_version": "rsia.unrelated_record.v1",
+                            "id": wrong_type_dc_id,
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+
+            for (case_tag, bad_dc_id) in [
+                ("dc-missing", "dc-sbh-nonexistent"),
+                ("dc-redacted", redacted_dc_id),
+                ("dc-wrong-type", wrong_type_dc_id),
+            ] {
+                {
+                    let mut s = store.session().await.unwrap();
+                    let j = make_opt_job(
+                        "job-sbh-states",
+                        "optimization.step",
+                        evo_storage::ManagementJobState::Succeeded,
+                        Some(bad_dc_id),
+                    );
+                    s.put(&worker_ctx, "job", &j.id, worker_ctx.actor(), &j)
+                        .await
+                        .unwrap();
+                    s.commit().await.unwrap();
+                }
+                let biz_before = dump_business_tables(&db_path, None, None);
+                let tid = format!("t-disp-{case_tag}");
+                let rk = format!("rk-eval-start-{case_tag}");
+                let job_res = run_eval_start(&rk, &tid).await;
+                assert_eq!(
+                    job_res["state"], "failed",
+                    "case {case_tag} must fail evaluation.start: {job_res}"
+                );
+                assert_eq!(
+                    job_res["error_code"], "formal_episode_root_mismatch",
+                    "case {case_tag} must report formal_episode_root_mismatch: {job_res}"
+                );
+                let failed_job_id = job_res["id"].as_str().unwrap();
+                let failed_priv_ref = job_res["private_input_ref"].as_str().unwrap();
+                {
+                    let mut s = store.session().await.unwrap();
+                    let tid_sid = crate::streaming_evaluator::storage_id(
+                        crate::streaming_evaluator::TICKET_KIND,
+                        &tid,
+                    )
+                    .unwrap();
+                    assert!(
+                        s.object_row(&grader_ctx, "artifact", &tid_sid)
+                            .await
+                            .unwrap()
+                            .is_none(),
+                        "case {case_tag} must not persist ticket row"
+                    );
+                }
+                assert_eq!(
+                    dump_business_tables(&db_path, Some(failed_job_id), Some(failed_priv_ref)),
+                    biz_before,
+                    "case {case_tag} must perform zero business writes"
+                );
+            }
+
             // Fix job to Succeeded + matching billing_scope -> evaluation.start issues ticket cleanly!
             {
                 let mut s = store.session().await.unwrap();
@@ -76798,6 +77010,235 @@ mod seal_budget_tests {
                 assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
                 assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
             }
+        }
+
+        // =========================================================================
+        // SECTION 6: bind_control_principals ProgramFixture branch must propagate
+        // host-registration read errors when OPERATOR_CREDENTIAL is present, while
+        // preserving direct calls without OPERATOR_CREDENTIAL (plan2:D-113, plan2:H2-12)
+        // =========================================================================
+        {
+            let mut pf_ctrl = make_control(
+                &set,
+                "ctrl-sbh-pf-hosterr",
+                "att-sbh-pf-hosterr",
+                "billing-sbh-pf-hosterr",
+                "fam-sbh-pf-hosterr",
+            );
+            pf_ctrl.evidence_scope =
+                crate::streaming_evaluator::EvaluationEvidenceScope::ProgramFixture;
+            authorize_root_and_plan(&store, &admin_ctx, &pf_ctrl, "USD", "pricing-v1", true).await;
+
+            // Seed an unattested host artifact (missing Role::Admin content witness) so
+            // attested_read returns Err(Error::Conflict(_)), plus an attested V1 host artifact
+            // so attested_read succeeds and host.serving().is_none() returns Err(Error::Forbidden),
+            // while keeping the audit chain valid.
+            let unattested_host_id = "host-unattested-for-pf-bind";
+            let attested_v1_host_id = "host-attested-v1-for-pf-bind";
+            {
+                let mut unattested_host = host.clone();
+                unattested_host.id = unattested_host_id.into();
+                let v1_host_for_pf = RegisteredFormalHost {
+                    id: attested_v1_host_id.into(),
+                    schema_version: HOST_SCHEMA.into(),
+                    namespace: host.namespace.clone(),
+                    host_id: host.host_id.clone(),
+                    host_version: host.host_version.clone(),
+                    code_digest: host.code_digest.clone(),
+                    grader_code_digest: host.grader_code_digest.clone(),
+                    host_uid: host.host_uid,
+                    grader_uid: host.grader_uid,
+                    administrator_uid: host.administrator_uid,
+                    host_workspace: host.host_workspace.clone(),
+                    grader_workspace: host.grader_workspace.clone(),
+                    grader_credential_environment_key: host
+                        .grader_credential_environment_key
+                        .clone(),
+                    host_principal: host.host_principal.clone(),
+                    grader_principal: host.grader_principal.clone(),
+                    administrator_principal: host.administrator_principal.clone(),
+                    worker_principal: host.worker_principal.clone(),
+                    credential_binding_digest: host.credential_binding_digest.clone(),
+                    isolated_workspace_digest: host.isolated_workspace_digest.clone(),
+                    grader_workspace_digest: host.grader_workspace_digest.clone(),
+                    snapshot: SystemSnapshot {
+                        schema_version: "rsia.system_snapshot.v1".into(),
+                        profile_id: host.snapshot.profile_id.clone(),
+                        host_id: host.host_id.clone(),
+                        host_version: host.host_version.clone(),
+                        model_id: host.snapshot.model_id.clone(),
+                        tools: host.snapshot.tools.clone(),
+                        mandatory_context_digest: host.snapshot.mandatory_context_digest.clone(),
+                    },
+                    capabilities: host.capabilities.clone(),
+                    host_surface_digest: host.host_surface_digest.clone(),
+                    adapter_digest: host.adapter_digest.clone(),
+                    authorized_by: host.authorized_by.clone(),
+                };
+                let mut s = store.session().await.unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    unattested_host_id,
+                    HOST_SCHEMA_V3,
+                    &unattested_host,
+                )
+                .await
+                .unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    attested_v1_host_id,
+                    HOST_SCHEMA,
+                    &v1_host_for_pf,
+                )
+                .await
+                .unwrap();
+                attest_content(
+                    &mut s,
+                    &admin_ctx,
+                    "artifact",
+                    attested_v1_host_id,
+                    &v1_host_for_pf,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+
+            for bad_host_id in [
+                "host-missing-for-pf-bind",
+                unattested_host_id,
+                attested_v1_host_id,
+            ] {
+                let mut bad_set = set.clone();
+                bad_set.host_registration_id = bad_host_id.into();
+                let bad_cap = OperatorCredential {
+                    namespace: "n".into(),
+                    role: Role::Evaluator,
+                    actor: set.grader.actor.clone(),
+                    operation: "register_control".into(),
+                    request_digest: hash(bad_host_id.as_bytes()),
+                    host_digest: fingerprint(&loaded).unwrap(),
+                    principals: bad_set,
+                    peer: grader_peer.clone(),
+                    authority: crate::executor::ObservedProcessIdentity {
+                        pid: std::process::id(),
+                        uid: self_uid,
+                        executable_digest: exe_digest.clone(),
+                        workspace: cwd_str.clone(),
+                    },
+                    client_self_report: None,
+                    v3_serving_host: true,
+                };
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let res = OPERATOR_CREDENTIAL
+                    .scope(bad_cap, async {
+                        crate::streaming_evaluator::IndependentEvaluationControl::register_current_control(
+                            &grader_ctx,
+                            &store,
+                            pf_ctrl.clone(),
+                        )
+                        .await
+                    })
+                    .await;
+                match bad_host_id {
+                    "host-missing-for-pf-bind" => assert!(
+                        matches!(res, Err(Error::NotFound)),
+                        "ProgramFixture control registration with V3 credential and missing host must propagate NotFound, got {res:?}"
+                    ),
+                    id if id == unattested_host_id => assert!(
+                        matches!(res, Err(Error::Conflict(_))),
+                        "ProgramFixture control registration with V3 credential and unattested host must propagate Conflict, got {res:?}"
+                    ),
+                    id if id == attested_v1_host_id => assert!(
+                        matches!(res, Err(Error::Forbidden)),
+                        "ProgramFixture control registration with V3 credential and non-V3 attested host must return Forbidden, got {res:?}"
+                    ),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    dump_sqlite_all_tables(&db_path),
+                    db_before,
+                    "failed ProgramFixture control registration ({bad_host_id}) must perform zero writes"
+                );
+            }
+
+            // Direct call without OPERATOR_CREDENTIAL and V1/V2 socket ingress
+            // (v3_serving_host = false) preserve legacy/V1/V2 behavior on empty stores.
+            let direct_store = Store::open(&cwd.join("sbh-pf-direct.sqlite3"))
+                .await
+                .unwrap();
+            authorize_root_and_plan(
+                &direct_store,
+                &admin_ctx,
+                &pf_ctrl,
+                "USD",
+                "pricing-v1",
+                true,
+            )
+            .await;
+            crate::streaming_evaluator::IndependentEvaluationControl::register_current_control(
+                &grader_ctx,
+                &direct_store,
+                pf_ctrl,
+            )
+            .await
+            .expect(
+                "direct ProgramFixture control registration without credential must still succeed",
+            );
+            let mut pf_ctrl_v2_socket = make_control(
+                &set,
+                "ctrl-sbh-pf-v2sock",
+                "att-sbh-pf-v2sock",
+                "billing-sbh-pf-v2sock",
+                "fam-sbh-pf-v2sock",
+            );
+            pf_ctrl_v2_socket.evidence_scope =
+                crate::streaming_evaluator::EvaluationEvidenceScope::ProgramFixture;
+            authorize_root_and_plan(
+                &direct_store,
+                &admin_ctx,
+                &pf_ctrl_v2_socket,
+                "USD",
+                "pricing-v1",
+                true,
+            )
+            .await;
+            let mut v2_socket_set = set.clone();
+            v2_socket_set.host_registration_id = "host-missing-for-v2-socket-pf".into();
+            let v2_socket_cap = OperatorCredential {
+                namespace: "n".into(),
+                role: Role::Evaluator,
+                actor: set.grader.actor.clone(),
+                operation: "register_control".into(),
+                request_digest: hash(b"pf-v2-socket"),
+                host_digest: fingerprint(&loaded).unwrap(),
+                principals: v2_socket_set,
+                peer: grader_peer.clone(),
+                authority: crate::executor::ObservedProcessIdentity {
+                    pid: std::process::id(),
+                    uid: self_uid,
+                    executable_digest: exe_digest.clone(),
+                    workspace: cwd_str.clone(),
+                },
+                client_self_report: None,
+                v3_serving_host: false,
+            };
+            OPERATOR_CREDENTIAL
+                .scope(v2_socket_cap, async {
+                    crate::streaming_evaluator::IndependentEvaluationControl::register_current_control(
+                        &grader_ctx,
+                        &direct_store,
+                        pf_ctrl_v2_socket,
+                    )
+                    .await
+                })
+                .await
+                .expect(
+                    "V1/V2 socket ProgramFixture control registration with v3_serving_host=false must preserve legacy behavior on empty store",
+                );
+            direct_store.close().await;
         }
 
         store.close().await;
