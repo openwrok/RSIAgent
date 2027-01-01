@@ -147,6 +147,12 @@ pub(crate) fn diff_removed(diff: &str) -> Vec<Range<usize>> {
     removed
 }
 
+/// Whether stripping `text` leaves nothing: it is exactly one valid wrapper.
+pub(crate) fn strips_whole(text: &str) -> bool {
+    let scan = scan(text);
+    scan.cut.is_none() && scan.wrappers.len() == 1 && scan.kept.is_empty()
+}
+
 /// Whether a hand-written correction holds the start of a wrapper tag, which
 /// would be injected again with the record.
 pub fn correction_body_has_wrapper(body: &str) -> bool {

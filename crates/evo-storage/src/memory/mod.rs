@@ -5,6 +5,7 @@ pub mod cleanup;
 pub mod error;
 pub mod ids;
 pub mod ingest;
+pub mod recall;
 mod revoke;
 pub mod scrub;
 pub mod signal;
