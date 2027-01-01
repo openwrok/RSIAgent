@@ -353,6 +353,42 @@ class MemoryExtractorTests(unittest.TestCase):
                 'differs = ""',
             ),
             "wrong_anchor": valid_text.replace('anchor = "plan2:AM-18"', 'anchor = "plan2:AM-99"'),
+            "syntactically_valid_commit_drift": valid_text.replace(
+                'commit = "adee09a832e0791b1d1e1631cf8393af2186721a"',
+                'commit = "1111111111111111111111111111111111111111"',
+            ),
+            "syntactically_valid_first_public_commit_drift": valid_text.replace(
+                'first_public_commit = "fba347ad8d04eefbc51a466fa4cbd7d4e1936109"',
+                'first_public_commit = "2222222222222222222222222222222222222222"',
+            ),
+            "syntactically_valid_license_blob_drift": valid_text.replace(
+                'license_blob = "fbcfb3ce24c5eed11aebe84a37f4480bb9834c4e"',
+                'license_blob = "3333333333333333333333333333333333333333"',
+            ),
+            "syntactically_valid_license_sha256_drift": valid_text.replace(
+                'license_sha256 = "cb0bf7a8bfb3d8ad32ef3f4223820ca977fa78b78828459ec30af335fb2b60dd"',
+                'license_sha256 = "4444444444444444444444444444444444444444444444444444444444444444"',
+            ),
+            "syntactically_valid_mechanism_blob_drift": valid_text.replace(
+                'blob = "260bd714099bd6dc8205c457f5fcc0d3c1977ecd"',
+                'blob = "5555555555555555555555555555555555555555"',
+            ),
+            "deleted_mechanism_entry": valid_text.split('[[source.mechanism]]\nname = "word matching"')[0],
+            "deleted_mechanism_path": valid_text.replace(
+                '  { path = "hy_memory/coding/extractor.py", blob = "db168e00880c171a7745f56aa36507f56157ed40" },\n',
+                "",
+            ),
+            "unpinned_extra_source": valid_text
+            + '\n[[source]]\nname = "Extra"\nrepository = "https://github.com/org/extra"\n'
+            + 'commit = "1111111111111111111111111111111111111111"\ncommit_date = "2026-12-24"\n'
+            + 'first_public_commit = "1111111111111111111111111111111111111111"\n'
+            + 'license = "MIT"\nlicense_file = "LICENSE"\n'
+            + 'license_blob = "2222222222222222222222222222222222222222"\n'
+            + 'license_sha256 = "3333333333333333333333333333333333333333333333333333333333333333"\n'
+            + 'notice_file = ""\ncode_copied = false\nused_in = ["crates/evo-storage/src/memory/"]\n'
+            + 'anchor = "plan2:AM-18"\n[[source.mechanism]]\nname = "m"\n'
+            + 'paths = [{ path = "a.py", blob = "4444444444444444444444444444444444444444" }]\n'
+            + 'taken = "t"\ndiffers = "d"\n',
         }
         for label, broken in mutations.items():
             with self.subTest(mutation=label):

@@ -734,30 +734,33 @@ async fn post_commit_timeout_returns_503_and_same_key_replay_returns_200_replaye
     });
     let parsed = parse_ingest_request(&payload).unwrap();
 
-    // 1. Arm the test-seams-only delay after SQLite COMMIT completes, inside
-    //    the write-stage timeout window: execute_ingest_trace returns
-    //    BudgetExceeded (HTTP 503 `extraction_budget_exceeded`), while the
-    //    committed rows already exist on disk (plan2:A1-05, plan2:D-38).
-    env.service
-        .store()
-        .arm_post_commit_delay(Duration::from_millis(200))
-        .unwrap();
-    let err = execute_ingest_trace_with_permit(
-        ExtractionPermit::test_only_bypass_kill_switch(),
-        env.service.store(),
-        &env.host,
-        &env.attribution,
-        parsed.clone(),
-        Instant::now(),
-        IngestDeadlineConfig {
-            hard_deadline: Duration::from_millis(500),
-            extract_timeout: Duration::from_millis(200),
-            write_timeout: Duration::from_millis(80),
-        },
-        prepare_only_extractor,
-    )
-    .await
-    .unwrap_err();
+    // 1. Arm the deterministic post-COMMIT notification seam: SQLite COMMIT
+    //    finishes on disk first (no wall-clock race on slow hosts), notifies
+    //    this test, and only then fires the write-stage timeout -> 503
+    //    BudgetExceeded while the committed rows persist (plan2:A1-05, plan2:D-38).
+    let mut timeout_handle = env.service.store().arm_post_commit_timeout().unwrap();
+    let generous_budget = IngestDeadlineConfig {
+        hard_deadline: Duration::from_secs(30),
+        extract_timeout: Duration::from_secs(30),
+        write_timeout: Duration::from_secs(30),
+    };
+    let (ingest_res, ()) = tokio::join!(
+        execute_ingest_trace_with_permit(
+            ExtractionPermit::test_only_bypass_kill_switch(),
+            env.service.store(),
+            &env.host,
+            &env.attribution,
+            parsed.clone(),
+            Instant::now(),
+            generous_budget,
+            prepare_only_extractor,
+        ),
+        async {
+            timeout_handle.wait_committed().await;
+            timeout_handle.trigger_write_timeout();
+        }
+    );
+    let err = ingest_res.unwrap_err();
     assert!(
         matches!(err, IngestError::BudgetExceeded),
         "expected BudgetExceeded on post-COMMIT timeout, got {err:?}"
@@ -824,8 +827,8 @@ async fn post_commit_timeout_returns_503_and_same_key_replay_returns_200_replaye
     assert_eq!(count_rows(&env.db_path, "code_threads").await, 1);
     assert_eq!(count_rows(&env.db_path, "code_rounds").await, 1);
 
-    // 4. Repeat with IngestDeadlineConfig::PRODUCTION (1,000 ms write budget)
-    //    to prove the production timeout bound behaves identically.
+    // 4. Repeat deterministically under IngestDeadlineConfig::PRODUCTION so
+    //    the production deadline values are also exercised without racing.
     let mut prod_payload = sample_payload(
         &env,
         "ing-post-commit-prod-timeout",
@@ -845,22 +848,24 @@ async fn post_commit_timeout_returns_503_and_same_key_replay_returns_200_replaye
         "gap_reasons": []
     });
     let prod_parsed = parse_ingest_request(&prod_payload).unwrap();
-    env.service
-        .store()
-        .arm_post_commit_delay(Duration::from_millis(1_150))
-        .unwrap();
-    let prod_err = execute_ingest_trace_with_permit(
-        ExtractionPermit::test_only_bypass_kill_switch(),
-        env.service.store(),
-        &env.host,
-        &env.attribution,
-        prod_parsed.clone(),
-        Instant::now(),
-        IngestDeadlineConfig::PRODUCTION,
-        prepare_only_extractor,
-    )
-    .await
-    .unwrap_err();
+    let mut prod_handle = env.service.store().arm_post_commit_timeout().unwrap();
+    let (prod_res, ()) = tokio::join!(
+        execute_ingest_trace_with_permit(
+            ExtractionPermit::test_only_bypass_kill_switch(),
+            env.service.store(),
+            &env.host,
+            &env.attribution,
+            prod_parsed.clone(),
+            Instant::now(),
+            IngestDeadlineConfig::PRODUCTION,
+            prepare_only_extractor,
+        ),
+        async {
+            prod_handle.wait_committed().await;
+            prod_handle.trigger_write_timeout();
+        }
+    );
+    let prod_err = prod_res.unwrap_err();
     assert!(matches!(prod_err, IngestError::BudgetExceeded));
     let prod_replayed = env
         .service
@@ -874,21 +879,35 @@ async fn post_commit_timeout_returns_503_and_same_key_replay_returns_200_replaye
     assert_eq!(count_rows(&env.db_path, "code_rounds").await, 2);
     assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
 
-    // 5. Delay after COMMIT returns (no in-timeout delay) keeps HTTP 200.
+    // 5. Once `Session::commit` returns inside `memory_ingest.rs`, an in-call
+    //    test-seam delay that crosses the hard deadline must still return 200
+    //    (plan2:D-38). Mutating `memory_ingest.rs` to re-check `deadline` after
+    //    `commit` returns and return 503 fails this assertion.
     let fresh_payload = sample_payload(&env, "ing-post-return-ok", "run-with-session", "@session");
+    let post_return_budget = IngestDeadlineConfig::PRODUCTION;
+    env.service
+        .store()
+        .arm_after_commit_return_delay(post_return_budget.hard_deadline + Duration::from_millis(80))
+        .unwrap();
+    let t0 = Instant::now();
     let fresh_resp = execute_ingest_trace_with_permit(
         ExtractionPermit::test_only_bypass_kill_switch(),
         env.service.store(),
         &env.host,
         &env.attribution,
         parse_ingest_request(&fresh_payload).unwrap(),
-        Instant::now(),
-        IngestDeadlineConfig::PRODUCTION,
+        t0,
+        post_return_budget,
         prepare_only_extractor,
     )
     .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    .expect("delay after commit returns must still yield 200 even after crossing hard_deadline");
+    assert!(
+        t0.elapsed() > post_return_budget.hard_deadline,
+        "post-commit-return seam must have crossed hard_deadline ({:?} <= {:?})",
+        t0.elapsed(),
+        post_return_budget.hard_deadline
+    );
     assert!(!fresh_resp.replayed);
     assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 3);
     assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);

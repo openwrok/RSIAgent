@@ -7530,12 +7530,13 @@ impl Session {
         self.tx.commit().await.map_err(internal)?;
         #[cfg(feature = "test-seams")]
         {
-            let delay = post_commit_delays()
+            let notify_tx = post_commit_notify_txs()
                 .lock()
                 .map_err(|_| Error::Internal)?
                 .remove(&(Arc::as_ptr(&self.audit_chain) as usize));
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
+            if let Some(notify_tx) = notify_tx {
+                let _ = notify_tx.send(());
+                std::future::pending::<()>().await;
             }
         }
         Ok(())
@@ -7545,23 +7546,135 @@ impl Session {
     }
 }
 
-/// Process-local table of armed one-shot post-`COMMIT` delays keyed by the
+/// Handle allowing a test to wait deterministically until SQLite `COMMIT`
+/// completes on disk and then trigger the write-stage timeout (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`).
+#[cfg(feature = "test-seams")]
+pub struct PostCommitTimeoutHandle {
+    committed_rx: tokio::sync::oneshot::Receiver<()>,
+    fire_tx: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(feature = "test-seams")]
+impl PostCommitTimeoutHandle {
+    /// Waits until [`Session::commit`] has finished SQLite `COMMIT`.
+    pub async fn wait_committed(&mut self) {
+        (&mut self.committed_rx)
+            .await
+            .expect("Session::commit dropped before notifying commit completion");
+    }
+
+    /// Deterministically fires the write-stage timeout after SQLite `COMMIT`.
+    pub fn trigger_write_timeout(self) {
+        let _ = self.fire_tx.send(());
+    }
+}
+
+/// Process-local table of armed one-shot post-`COMMIT` completion notifiers
+/// keyed by the store's `audit_chain` allocation identity (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn post_commit_notify_txs()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Sender<()>>> {
+    static NOTIFIES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Sender<()>>>,
+    > = std::sync::OnceLock::new();
+    NOTIFIES.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Process-local table of armed one-shot write-timeout triggers keyed by the
 /// store's `audit_chain` allocation identity (`plan2:A1-05`, `plan2:D-38`,
 /// `plan2:D-104`). Compiled only under `feature = "test-seams"`.
 #[cfg(feature = "test-seams")]
-fn post_commit_delays() -> &'static std::sync::Mutex<std::collections::BTreeMap<usize, Duration>> {
+fn post_commit_timeout_rxs()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Receiver<()>>>
+{
+    static TRIGGERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, tokio::sync::oneshot::Receiver<()>>>,
+    > = std::sync::OnceLock::new();
+    TRIGGERS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Process-local table of armed one-shot delays that run inside
+/// `memory_ingest` after `Session::commit` returns (`plan2:A1-05`,
+/// `plan2:D-38`, `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn after_commit_return_delays()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<usize, Duration>> {
     static DELAYS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::BTreeMap<usize, Duration>>,
     > = std::sync::OnceLock::new();
     DELAYS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
+impl Store {
+    /// Runs the memory ingest write phase under `budget`, returning `None` on
+    /// timeout. In production builds (without `feature = "test-seams"`), this
+    /// is a direct `tokio::time::timeout`.
+    #[doc(hidden)]
+    pub async fn run_ingest_write_timed<F, T>(&self, budget: Duration, fut: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        #[cfg(feature = "test-seams")]
+        {
+            let fire_rx = post_commit_timeout_rxs()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(Arc::as_ptr(&self.audit_chain) as usize)));
+            if let Some(fire_rx) = fire_rx {
+                return tokio::select! {
+                    res = tokio::time::timeout(budget, fut) => res.ok(),
+                    _ = fire_rx => None,
+                };
+            }
+        }
+        tokio::time::timeout(budget, fut).await.ok()
+    }
+
+    /// Hook invoked after `Session::commit` and its write-timeout guard have
+    /// returned. Compiles to a no-op outside `feature = "test-seams"`.
+    #[doc(hidden)]
+    pub async fn after_ingest_commit_return(&self) {
+        #[cfg(feature = "test-seams")]
+        {
+            let delay = after_commit_return_delays()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(Arc::as_ptr(&self.audit_chain) as usize)));
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 #[cfg(feature = "test-seams")]
 impl Store {
-    /// Arms a one-shot post-`COMMIT`-before-return delay on the next
-    /// [`Session::commit`] of this store (plan2:A1-05, plan2:D-38, plan2:D-104).
-    pub fn arm_post_commit_delay(&self, delay: Duration) -> Result<()> {
-        post_commit_delays()
+    /// Arms a deterministic one-shot post-`COMMIT` timeout on the next ingest
+    /// write of this store (plan2:A1-05, plan2:D-38, plan2:D-104).
+    pub fn arm_post_commit_timeout(&self) -> Result<PostCommitTimeoutHandle> {
+        let key = Arc::as_ptr(&self.audit_chain) as usize;
+        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
+        let (fire_tx, fire_rx) = tokio::sync::oneshot::channel();
+        post_commit_notify_txs()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(key, committed_tx);
+        post_commit_timeout_rxs()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(key, fire_rx);
+        Ok(PostCommitTimeoutHandle {
+            committed_rx,
+            fire_tx,
+        })
+    }
+
+    /// Arms a one-shot delay inside `memory_ingest` after `Session::commit`
+    /// returns (plan2:A1-05, plan2:D-38, plan2:D-104).
+    pub fn arm_after_commit_return_delay(&self, delay: Duration) -> Result<()> {
+        after_commit_return_delays()
             .lock()
             .map_err(|_| Error::Internal)?
             .insert(Arc::as_ptr(&self.audit_chain) as usize, delay);
