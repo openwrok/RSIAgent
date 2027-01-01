@@ -4477,6 +4477,24 @@ impl Store {
         })
     }
 
+    /// Starts a write session with `BEGIN IMMEDIATE` so SQLite respects
+    /// `busy_timeout` instead of failing immediately with `SQLITE_BUSY_SNAPSHOT`
+    /// when a deferred read upgrades under write contention (plan2:D-38).
+    pub async fn write_session(&self) -> Result<Session> {
+        Ok(Session {
+            tx: self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(internal)?,
+            blob_write: None,
+            audit_chain: self.audit_chain.clone(),
+            host_surface_audit_scans: self.host_surface_audit_scans.clone(),
+            clock: self.clock.clone(),
+            limits: self.limits,
+        })
+    }
+
     /// One request's publication boundary: blob lock, then a real SQLite write
     /// intent. BEGIN IMMEDIATE obtains the writer fence without executing DML.
     #[doc(hidden)]

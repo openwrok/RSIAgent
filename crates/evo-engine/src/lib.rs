@@ -28,6 +28,7 @@ pub mod hosts;
 pub mod import;
 pub mod lifecycle;
 pub mod memory_extract;
+pub mod memory_ingest;
 #[cfg(test)]
 #[path = "../tests/support/memory_record.rs"]
 mod memory_record_fixture;
