@@ -6,9 +6,7 @@ use evo_core::memory_policy::MemoryPolicyV1;
 use evo_core::{Context, Error, Result, canonical_fingerprint, hash};
 use evo_storage::Session;
 use evo_storage::memory::error::MemoryError;
-use evo_storage::memory::recall::{
-    RecallCandidate, RecallMode, RecallQuery, RecallReceiptInput,
-};
+use evo_storage::memory::recall::{RecallCandidate, RecallMode, RecallQuery, RecallReceiptInput};
 use evo_storage::revocation::ServiceRunIngress;
 use serde::{Deserialize, Serialize};
 use serde_json::json;

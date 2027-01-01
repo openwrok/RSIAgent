@@ -9,9 +9,7 @@ use evo_engine::memory_recall::{
 };
 use evo_storage::Store;
 use evo_storage::lifecycle::{LifecycleStore, TypedObjectRef};
-use evo_storage::memory::banks::{
-    ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
-};
+use evo_storage::memory::banks::{ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind};
 use evo_storage::memory::error::MemoryError;
 use evo_storage::memory::ids::session_scope_id;
 use evo_storage::memory::ingest::{IngestCandidate, IngestInput};
@@ -358,7 +356,10 @@ async fn the_same_input_gives_the_same_bytes_and_binds_the_request_digest() {
         &f,
         "run1",
         "project",
-        &[(1, "cargo test runs", None), (2, "cargo 中文 build", Some("x"))],
+        &[
+            (1, "cargo test runs", None),
+            (2, "cargo 中文 build", Some("x")),
+        ],
     )
     .await;
     let mut request = Ask::new(&f);
@@ -375,7 +376,10 @@ async fn the_same_input_gives_the_same_bytes_and_binds_the_request_digest() {
     let sha = first.memory_context.unwrap().sha256;
     let with = request_digest_v2("base", Some(&sha)).unwrap();
     assert_eq!(with, request_digest_v2("base", Some(&sha)).unwrap());
-    assert_ne!(with, request_digest_v2("base", Some(&hash(b"other"))).unwrap());
+    assert_ne!(
+        with,
+        request_digest_v2("base", Some(&hash(b"other"))).unwrap()
+    );
     assert_ne!(with, request_digest_v2("base", None).unwrap());
     assert_eq!(
         with,
@@ -599,7 +603,14 @@ async fn a_snapshot_reads_its_watermark_and_scopes_until_it_expires() {
         snapshot_id: None,
         ..chain()
     };
-    assert!(ask(&f, &live).await.unwrap().receipt.offered_ids.contains(&new[0]));
+    assert!(
+        ask(&f, &live)
+            .await
+            .unwrap()
+            .receipt
+            .offered_ids
+            .contains(&new[0])
+    );
     let before = written_rows(&f).await;
     let dead = Ask {
         snapshot_id: Some("dead"),
