@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for scripts/run_host_adapter_conformance.py (plan2:P2-8, plan2:A2-28)."""
+"""Unit and integration tests for scripts/run_host_adapter_conformance.py (plan2:P2-8)."""
 from __future__ import annotations
 
 import hashlib
@@ -311,6 +311,8 @@ class HostAdapterConformanceRunnerTests(unittest.TestCase):
                 health_identity_override=health_override,
             )
             self.assertTrue(report["passed"], f"{entry['manifest']}: {report}")
+            self.assertEqual(report["server_mode"], "stand_in_mock", entry["manifest"])
+            self.assertFalse(report["eligible_for_adapter_registration"], entry["manifest"])
             self.assertEqual(report["vectors"], entry["vectors"], entry["manifest"])
 
         # Counterexample 01: bridge handshake returns only 3 tools -> fails ONLY vector 01.
@@ -328,6 +330,8 @@ class HostAdapterConformanceRunnerTests(unittest.TestCase):
             else:
                 os.environ["RSIA_REAL_BINARY"] = old_real
         self.assertFalse(ce01_report["passed"], ce01_report)
+        self.assertEqual(ce01_report["server_mode"], "stand_in_mock", ce01_report)
+        self.assertFalse(ce01_report["eligible_for_adapter_registration"], ce01_report)
         self.assertEqual(ce01_report["vectors"]["host-adapter-01-bridge-handshake"], "fail")
         for other in (
             "host-adapter-02-memory-recall",
@@ -338,11 +342,14 @@ class HostAdapterConformanceRunnerTests(unittest.TestCase):
         ):
             self.assertEqual(ce01_report["vectors"][other], "pass", f"ce01 {other}: {ce01_report}")
 
-        # Counterexamples 02..06: each fails specifically its targeted vector.
+        # Counterexamples 02..06 (including isolated record-count and empty-stdout
+        # predicates for 03 and 04): each fails specifically its targeted vector.
         ce_cases = [
             ("manifest-ce-02-tampered-watermark.json", "host-adapter-02-memory-recall"),
             ("manifest-ce-03-drop-capture.json", "host-adapter-03-trace-ingest"),
+            ("manifest-ce-03b-fake-committed.json", "host-adapter-03-trace-ingest"),
             ("manifest-ce-04-unreachable-exit1.json", "host-adapter-04-serve-unreachable"),
+            ("manifest-ce-04b-unreachable-stdout.json", "host-adapter-04-serve-unreachable"),
             ("manifest-ce-05-accepts-unknown-key.json", "host-adapter-05-invalid-input"),
             ("manifest-ce-06-exits-2.json", "host-adapter-06-never-exit-2"),
         ]
@@ -354,6 +361,8 @@ class HostAdapterConformanceRunnerTests(unittest.TestCase):
                     health_identity_override=health_override,
                 )
                 self.assertFalse(rep["passed"], f"{manifest_name} must fail")
+                self.assertEqual(rep["server_mode"], "stand_in_mock", manifest_name)
+                self.assertFalse(rep["eligible_for_adapter_registration"], manifest_name)
                 self.assertEqual(rep["vectors"][target_vid], "fail", f"{manifest_name}: {rep}")
                 for vid, outcome in rep["vectors"].items():
                     if vid != target_vid:

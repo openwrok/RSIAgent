@@ -1741,6 +1741,16 @@ fn p2_8_item2_host_adapter_conformance_runner_verifies_real_rsia_samples_and_six
         );
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["passed"], Value::Bool(true), "{report}");
+        assert_eq!(
+            report["server_mode"],
+            Value::String("stand_in_mock".to_owned()),
+            "{report}"
+        );
+        assert_eq!(
+            report["eligible_for_adapter_registration"],
+            Value::Bool(false),
+            "{report}"
+        );
         assert_eq!(report["vectors"], entry["vectors"], "{manifest_name}");
     }
 
@@ -1762,7 +1772,17 @@ fn p2_8_item2_host_adapter_conformance_runner_verifies_real_rsia_samples_and_six
             false,
         ),
         (
+            "manifest-ce-03b-fake-committed.json",
+            "host-adapter-03-trace-ingest",
+            false,
+        ),
+        (
             "manifest-ce-04-unreachable-exit1.json",
+            "host-adapter-04-serve-unreachable",
+            false,
+        ),
+        (
+            "manifest-ce-04b-unreachable-stdout.json",
             "host-adapter-04-serve-unreachable",
             false,
         ),
@@ -1802,6 +1822,16 @@ fn p2_8_item2_host_adapter_conformance_runner_verifies_real_rsia_samples_and_six
         );
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["passed"], Value::Bool(false), "{report}");
+        assert_eq!(
+            report["server_mode"],
+            Value::String("stand_in_mock".to_owned()),
+            "{report}"
+        );
+        assert_eq!(
+            report["eligible_for_adapter_registration"],
+            Value::Bool(false),
+            "{report}"
+        );
         let vectors = report["vectors"].as_object().unwrap();
         assert_eq!(
             vectors.get(*target_vector).and_then(Value::as_str),

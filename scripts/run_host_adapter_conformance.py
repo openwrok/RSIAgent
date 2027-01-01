@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """Host-adapter conformance runner for the six vectors in
 conformance-vectors/host-adapter/ (plan2:AM-55, plan2:D-96, plan2:D-106,
-plan2:D-115, plan2:D-121, plan2:RV-72, plan2:RV-77, plan2:A2-28, plan2:P2-8).
+plan2:D-115, plan2:D-121, plan2:RV-72, plan2:RV-77, plan2:P2-8).
 
 Runs purely over loopback HTTP with zero paid model calls and stdlib-only Python.
+Only client subcommands (`rsia recall`, `rsia capture`, `rsia mcp-config`, and
+`rsia mcp-bridge`) execute against the compiled binary; recall, ingest, promote,
+and observer count HTTP endpoints are answered by an in-script stand-in loopback
+mock server (real `rsia serve` is probed once on GET /v1/health for identity
+metadata). Reports therefore emit `"server_mode": "stand_in_mock"` and
+`"eligible_for_adapter_registration": false` and cannot be used to register an
+adapter (`plan2:A2-28` requires live `rsia serve` execution in Stage A-2).
 """
 from __future__ import annotations
 
@@ -1132,6 +1139,8 @@ def run_conformance(
     passed = all(outcome in ("pass", "not_applicable") for outcome in results.values())
     return {
         "schema": REPORT_SCHEMA,
+        "server_mode": "stand_in_mock",
+        "eligible_for_adapter_registration": False,
         "adapter_name": manifest["adapter_name"],
         "manifest": str(manifest_path),
         "passed": passed,
@@ -1158,11 +1167,25 @@ def main(argv: list[str] | None = None) -> int:
             extra_bin_dirs=args.adapter_bin_dir,
         )
     except ManifestValidationError as exc:
-        err_report = {"schema": REPORT_SCHEMA, "passed": False, "error_class": "manifest_invalid", "error": str(exc)}
+        err_report = {
+            "schema": REPORT_SCHEMA,
+            "server_mode": "stand_in_mock",
+            "eligible_for_adapter_registration": False,
+            "passed": False,
+            "error_class": "manifest_invalid",
+            "error": str(exc),
+        }
         sys.stdout.write(json.dumps(err_report, indent=2, sort_keys=True) + "\n")
         return 2
     except Exception as exc:
-        err_report = {"schema": REPORT_SCHEMA, "passed": False, "error_class": "runner_error", "error": str(exc)}
+        err_report = {
+            "schema": REPORT_SCHEMA,
+            "server_mode": "stand_in_mock",
+            "eligible_for_adapter_registration": False,
+            "passed": False,
+            "error_class": "runner_error",
+            "error": str(exc),
+        }
         sys.stdout.write(json.dumps(err_report, indent=2, sort_keys=True) + "\n")
         return 2
 
