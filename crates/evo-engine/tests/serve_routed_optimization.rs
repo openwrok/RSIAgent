@@ -740,6 +740,38 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
         )
         .await
         .unwrap();
+        register_config_projection_control(
+            &formal.admin,
+            &formal.store,
+            config_control(
+                "wrong-executor-on-formal",
+                "management-scope",
+                "management-root",
+                &formal_env,
+                FORMAL_WORKER,
+                DEV_EXECUTOR,
+                FORMAL_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+        register_config_projection_control(
+            &formal.admin,
+            &formal.store,
+            config_control(
+                "wrong-grader-on-formal",
+                "management-scope",
+                "management-root",
+                &formal_env,
+                FORMAL_WORKER,
+                FORMAL_EXECUTOR,
+                DEV_GRADER,
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
         let formal_dispatcher = ManagementDispatcher::with_serve_optimization_runtime(
             formal.store.clone(),
             vec![formal.admin.clone(), eval_ctx.clone()],
@@ -752,6 +784,8 @@ async fn five_unconfigured_cases_block_with_zero_requests_and_zero_budget_rows()
                 "case-3c-unregistered-proposer",
                 "unregistered-proposer-on-formal",
             ),
+            ("case-3d-wrong-executor", "wrong-executor-on-formal"),
+            ("case-3e-wrong-grader", "wrong-grader-on-formal"),
         ] {
             let mut actor_req = formal.request.clone();
             actor_req["request_key"] = json!(req_key);

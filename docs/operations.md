@@ -375,7 +375,7 @@ WantedBy=timers.target
 
 ## Pre-release target-decoupling cross-build check
 
-Regular `cargo test` verifies the source-file pins (`target`, `generator`, `oracle`) and altered-snapshot refusal within one build, while cross-build report re-verification across unrelated source and workspace changes runs via `.github/workflows/target-decoupling-manual.yml` and `scripts/check_target_decoupling.py` (plan2:D-97, plan2:H2-14).
+Regular `cargo test` verifies the source-file pins (`target`, `generator`, `oracle`) and altered-snapshot refusal within one build, while cross-build report re-verification across unrelated source and workspace changes runs via `.github/workflows/target-decoupling-manual.yml` and `scripts/check_target_decoupling.py` (plan2:D-97, plan2:H2-14). Those cross-build steps do not run in CI; operators execute them manually during real-machine release acceptance and retain the verification output.
 
 ### When required
 
@@ -397,8 +397,8 @@ Run this check before cutting a release and whenever a change touches any path l
    gh run download <run-id> -n target-decoupling-manifest-<run-id>-1 -D ./decoupling-evidence
    ```
 
-3. Verify the downloaded evidence directory `./decoupling-evidence`:
-   - `sha256sum -c SHA256SUMS` exits `0` for both `manifest.json` and `results.txt`.
+3. Verify the downloaded evidence directory `./decoupling-evidence` from the parent directory where `gh run download` was run (the manifest entries carry the `decoupling-evidence/` path prefix):
+   - `sha256sum -c decoupling-evidence/SHA256SUMS` exits `0` for both `decoupling-evidence/manifest.json` and `decoupling-evidence/results.txt`.
    - `manifest.json` records `"source_commit": "<40-char-commit-sha>"`, `"only_case": null`, `"exit_code": 0`, and `"case_results"` equal to the nine lines in `results.txt`:
      - `ok: build`
      - `ok: hosts`

@@ -15940,6 +15940,182 @@ print(json.dumps(result,sort_keys=True))
 
         store.close().await;
     }
+
+    #[tokio::test]
+    async fn verify_serve_actor_policy_enforces_formal_executor_and_grader_names() {
+        use crate::formal_authority::{
+            HOST_SCHEMA_V2, PRINCIPALS_SCHEMA, RegisteredFormalHostV2, RegisteredPrincipal,
+            RegisteredPrincipalSet, content_digest,
+        };
+        use evo_core::{fingerprint, hash};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rsia.sqlite3")).await.unwrap();
+        let ns = "n";
+        let admin = Context::new(ns, "admin", Role::Admin).unwrap();
+        let worker_actor = "registered-formal-worker";
+        let mut host_json = serde_json::json!({
+            "id": "",
+            "schema_version": HOST_SCHEMA_V2,
+            "namespace": ns,
+            "host_id": "formal-fixture-host",
+            "host_version": "1.0.0",
+            "code_digest": "a".repeat(64),
+            "grader_code_digest": "b".repeat(64),
+            "host_uid": 20001,
+            "grader_uid": 20002,
+            "administrator_uid": 20003,
+            "host_workspace": "/tmp/formal-host-ws",
+            "grader_workspace": "/tmp/formal-grader-ws",
+            "grader_credential_environment_key": "RSIA_FIXTURE_GRADER_KEY",
+            "host_principal": hash(b"host-principal-id"),
+            "grader_principal": hash(b"grader-principal-id"),
+            "administrator_principal": hash(b"admin-principal-id"),
+            "worker_principal": hash(b"worker-principal-id"),
+            "credential_binding_digest": "0".repeat(64),
+            "isolated_workspace_digest": hash(b"/tmp/formal-host-ws"),
+            "grader_workspace_digest": hash(b"/tmp/formal-grader-ws"),
+            "snapshot": {
+                "schema_version": "rsia.system_snapshot.v3",
+                "profile_id": "default",
+                "host_id": "formal-fixture-host",
+                "host_version": "1.0.0",
+                "model_id": "disabled",
+                "mandatory_context_digest": "c".repeat(64),
+                "tools": [],
+                "tool_source": evo_core::model_protocol::registered_chat_wire_v1_tool_source(),
+            },
+            "capabilities": { "available": [], "granted": [] },
+            "host_surface_digest": "d".repeat(64),
+            "adapter_digest": "e".repeat(64),
+            "authorized_by": admin.actor(),
+        });
+        let mut host: RegisteredFormalHostV2 = serde_json::from_value(host_json.take()).unwrap();
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: ns.into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: RegisteredPrincipal {
+                uid: host.host_uid,
+                actor: "host-principal-actor".into(),
+                principal: host.host_principal.clone(),
+                credential_digest: hash(b"host-fixture-secret-32-bytes-min!!"),
+            },
+            grader: RegisteredPrincipal {
+                uid: host.grader_uid,
+                actor: "formal-grader-actor".into(),
+                principal: host.grader_principal.clone(),
+                credential_digest: hash(b"grader-fixture-secret-32-bytes-m!!"),
+            },
+            administrator: RegisteredPrincipal {
+                uid: host.administrator_uid,
+                actor: admin.actor().into(),
+                principal: host.administrator_principal.clone(),
+                credential_digest: hash(b"admin-fixture-secret-32-bytes-mi!!"),
+            },
+            worker: RegisteredPrincipal {
+                uid: 20004,
+                actor: worker_actor.into(),
+                principal: host.worker_principal.clone(),
+                credential_digest: hash(b"worker-fixture-secret-32-bytes-m!!"),
+            },
+        };
+        host.credential_binding_digest = set.credential_binding_digest_v2().unwrap();
+        host.id = host.recompute_id().unwrap();
+        set.host_registration_id = host.id.clone();
+        set.id = format!("formal-principals-{}", host.id);
+        set.validate_complete_host(&host).unwrap();
+        let obs = serde_json::json!({
+            "id": set.id,
+            "schema_version": "rsia.formal_principal_set_observation.v1",
+            "namespace": ns,
+            "host_digest": fingerprint(&host).unwrap(),
+            "principals": set,
+            "grader_pid": 42,
+            "grader_uid": host.grader_uid,
+            "grader_executable_digest": host.grader_code_digest,
+            "grader_workspace": host.grader_workspace,
+        });
+        let mut s = store.session().await.unwrap();
+        s.put(&admin, "artifact", &host.id, admin.actor(), &host)
+            .await
+            .unwrap();
+        let host_op = format!(
+            "formal.admin.content.v1.{}",
+            fingerprint(&(ns, "artifact", host.id.as_str())).unwrap()
+        );
+        let host_ent = fingerprint(&(
+            ns,
+            "artifact",
+            host.id.as_str(),
+            content_digest(&host).unwrap(),
+        ))
+        .unwrap();
+        s.audit(&admin, &host_op, &host_ent).await.unwrap();
+        s.put(&admin, "artifact", &set.id, admin.actor(), &obs)
+            .await
+            .unwrap();
+        let obs_fp = fingerprint(&(ns, "artifact", set.id.as_str())).unwrap();
+        let obs_op = format!("formal.admin.content.v1.{obs_fp}");
+        let obs_ent = fingerprint(&(
+            ns,
+            "artifact",
+            set.id.as_str(),
+            content_digest(&obs).unwrap(),
+        ))
+        .unwrap();
+        s.audit(&admin, &obs_op, &obs_ent).await.unwrap();
+        let grader = Context::new(ns, "formal-grader-actor", Role::Evaluator).unwrap();
+        s.audit(
+            &grader,
+            &format!("formal.evaluator.content.v1.{obs_fp}"),
+            &obs_ent,
+        )
+        .await
+        .unwrap();
+        let ok_policy = ServeActorPolicy {
+            dev_bootstrap_enabled: false,
+            proposer_actor: worker_actor.into(),
+            executor_actor: FORMAL_EXECUTOR_ACTOR.into(),
+            grader_actor: FORMAL_GRADER_ACTOR.into(),
+        };
+        assert!(
+            verify_serve_actor_policy_in_session(&mut s, &admin, &ok_policy)
+                .await
+                .unwrap()
+        );
+        for bad_policy in [
+            ServeActorPolicy {
+                executor_actor: DEV_EXECUTOR_ACTOR.into(),
+                ..ok_policy.clone()
+            },
+            ServeActorPolicy {
+                grader_actor: DEV_GRADER_ACTOR.into(),
+                ..ok_policy.clone()
+            },
+            ServeActorPolicy {
+                executor_actor: FORMAL_GRADER_ACTOR.into(),
+                grader_actor: FORMAL_GRADER_ACTOR.into(),
+                ..ok_policy.clone()
+            },
+            ServeActorPolicy {
+                executor_actor: FORMAL_EXECUTOR_ACTOR.into(),
+                grader_actor: FORMAL_EXECUTOR_ACTOR.into(),
+                ..ok_policy
+            },
+        ] {
+            assert!(
+                !verify_serve_actor_policy_in_session(&mut s, &admin, &bad_policy)
+                    .await
+                    .unwrap(),
+                "formal executor/grader name mismatch must be rejected: {bad_policy:?}"
+            );
+        }
+        s.commit().await.unwrap();
+        store.close().await;
+    }
 }
 
 #[cfg(test)]
