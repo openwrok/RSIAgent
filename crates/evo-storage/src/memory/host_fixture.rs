@@ -22,6 +22,8 @@ pub(super) fn refusal<T: std::fmt::Debug>(result: Result<T, MemoryError>) -> &'s
     }
 }
 
+// Repeated here because the store-open check reads one file at a time.
+#[cfg(test)]
 impl Env {
     pub async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
