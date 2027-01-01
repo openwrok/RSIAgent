@@ -99,8 +99,13 @@ pub struct PaidWorld {
     pub path: std::path::PathBuf,
     pub store: Store,
     pub admin: Context,
+    #[allow(dead_code)]
     pub journal: Context,
     pub request: Value,
+    #[allow(dead_code)]
+    pub compiler: CompilerInputRequest,
+    #[allow(dead_code)]
+    pub v1_request: Value,
 }
 /// The root budget `<name>-scope` at `pricing_version` and the development
 /// control `<name>-development` that charges it.
@@ -149,7 +154,7 @@ pub async fn authorize(
         environment_digest.into(),
         hash(b"rules"),
         hash(b"tools"),
-        vec!["run-failure".into(), "run-success".into()],
+        vec![],
         1,
     )
     .unwrap();
@@ -205,7 +210,7 @@ pub async fn register_identity_control(
         runner_digest: registered_runner_digest().unwrap(),
         rules_digest: hash(b"rules"),
         tools_digest: hash(b"tools"),
-        source_ids: vec!["run-failure".into(), "run-success".into()],
+        source_ids: vec![],
         evidence_scope: DevelopmentEvidenceScope::RegisteredPureFunctionExecution,
         created_at_unix_seconds: 1,
     };
@@ -338,19 +343,19 @@ pub async fn paid_world(
         },
         edits: vec![],
     };
+    let template_ref = format!("edtpl-{}", fingerprint(&template).unwrap());
+    let patch_ref = format!(
+        "imppatch-{}",
+        fingerprint(&ImproverPatch::default()).unwrap()
+    );
+    let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+    s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
+        .await
+        .unwrap();
     s.put(
         &admin,
         "artifact",
-        "management-edit-template",
-        admin.actor(),
-        &template,
-    )
-    .await
-    .unwrap();
-    s.put(
-        &admin,
-        "artifact",
-        "management-improver-patch",
+        &patch_ref,
         admin.actor(),
         &ImproverPatch::default(),
     )
@@ -366,22 +371,31 @@ pub async fn paid_world(
         &compiler.environment_digest,
     )
     .await;
-    let request = serde_json::to_value(OptimizationStepManagementRequest {
+    let v1_request = serde_json::to_value(OptimizationStepManagementRequest {
         schema_version: "rsia.management.optimization_step.v1".into(),
         request_key: "paid-management".into(),
-        compiler,
-        source_selection_ref: format!("optgrant-{}", fingerprint(&selection).unwrap()),
-        edit_template_ref: "management-edit-template".into(),
-        improver_patch_ref: "management-improver-patch".into(),
+        compiler: compiler.clone(),
+        source_selection_ref: source_selection_ref.clone(),
+        edit_template_ref: template_ref.clone(),
+        improver_patch_ref: patch_ref.clone(),
         development_control_id: "management-development".into(),
     })
     .unwrap();
+    let request = json!({
+        "schema_version": evo_engine::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+        "request_key": "paid-management",
+        "profile_id": compiler.profile.id,
+        "source_selection_ref": source_selection_ref,
+        "edit_template_ref": template_ref,
+        "improver_patch_ref": patch_ref,
+        "development_control_id": "management-development",
+    });
     // Written once with the empty root; a step only reads it.
     let mut s = store.session().await.unwrap();
     compile_current_in_session(
         &mut s,
         &admin,
-        &serde_json::from_value(request["compiler"].clone()).unwrap(),
+        &compiler,
         &SkillPatch::default(),
         &ImproverPatch::default(),
     )
@@ -398,8 +412,11 @@ pub async fn paid_world(
         admin,
         journal,
         request,
+        compiler,
+        v1_request,
     }
 }
+#[allow(dead_code)]
 pub fn paid_runner(store: &Store) -> Arc<RegisteredDevelopmentRunner> {
     Arc::new(
         RegisteredDevelopmentRunner::new(
@@ -705,6 +722,7 @@ impl RoutingTable {
         price_set_version(&self.policy, &self.prices).unwrap()
     }
 
+    #[allow(dead_code)]
     pub fn router(&self, store: &Store) -> Arc<StageBrokerRouter> {
         Arc::new(
             StageBrokerRouter::new(

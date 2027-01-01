@@ -209,16 +209,85 @@ async fn assert_runtime_differs(mut world: PaidWorld, table: &RoutingTable, cont
 #[tokio::test]
 async fn a_control_that_is_not_stored_is_a_conflict() {
     let (world, table) = world("scoring").await;
-    assert_runtime_differs(world, &table, "management-absent").await;
+    // Admit a valid v2 job first, then remove the base control before claim so
+    // the runtime pre-reservation conflict path is verified end to end.
+    let operation = "optimization.step".to_owned();
+    let store = world.store.clone();
+    let admin = world.admin.clone();
+    let payload = world.request.clone();
+    let queued = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            ManagementDispatcher::new(store, vec![admin.clone()])
+                .unwrap()
+                .submit(&admin, &operation, payload)
+                .await
+                .unwrap()
+        });
+        drop(rt);
+        job
+    })
+    .await
+    .unwrap();
+    let base_sid = evo_engine::development::storage_id(
+        evo_engine::development::CONTROL_KIND,
+        "management-development",
+    )
+    .unwrap();
+    let pool = sql(&world).await;
+    let deleted = sqlx::query("DELETE FROM objects WHERE kind='artifact' AND id=?")
+        .bind(&base_sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    pool.close().await;
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    dispatcher.recover_pending().await.unwrap();
+    let id = queued.identity().id.to_owned();
+    let job = loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(&world.admin, &id).await.unwrap()
+        else {
+            panic!()
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        outcome(&job),
+        (ManagementJobState::Failed, "failed", Some("conflict"))
+    );
+    assert_unspent(&world, &table, &job).await;
 }
 
 #[tokio::test]
 async fn a_control_of_another_billing_root_is_a_conflict() {
-    let (world, table) = world("scoring").await;
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let (mut world, table) = world("scoring").await;
+    let environment = world.compiler.environment_digest.clone();
     authorize(
         &world.store,
         &world.admin,
@@ -228,15 +297,105 @@ async fn a_control_of_another_billing_root_is_a_conflict() {
         &environment,
     )
     .await;
-    assert_runtime_differs(world, &table, "other-development").await;
+    world.request["development_control_id"] = json!("other-development");
+
+    // 1. Direct submission on a fixed-binding runtime refuses the mismatched billing
+    // scope at admission with 409 step_inputs_mismatch and zero spend.
+    let direct_runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let direct_dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(direct_runtime),
+    )
+    .unwrap();
+    let err = direct_dispatcher
+        .execute(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .expect_err("other billing root must be refused at admission on fixed-binding runtime");
+    let refusal = evo_engine::dispatch::command_refusal("optimization.step", err).unwrap();
+    assert_eq!(refusal.status, 409);
+    assert_eq!(refusal.code, "step_inputs_mismatch");
+    let details = refusal.details.expect("step_inputs_mismatch details");
+    assert_eq!(details.get("field"), Some(&json!("control_billing_scope")));
+    assert_eq!(count(&world, ROWS).await, 0);
+    assert_eq!(requests(&table), 0);
+
+    // 2. A job admitted via an unwired dispatcher and recovered onto the fixed-binding
+    // runtime fails at runtime pre-reservation check as a conflict with zero spend.
+    let operation = "optimization.step".to_owned();
+    let store = world.store.clone();
+    let admin = world.admin.clone();
+    let payload = world.request.clone();
+    let queued = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            ManagementDispatcher::new(store, vec![admin.clone()])
+                .unwrap()
+                .submit(&admin, &operation, payload)
+                .await
+                .unwrap()
+        });
+        drop(rt);
+        job
+    })
+    .await
+    .unwrap();
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    dispatcher.recover_pending().await.unwrap();
+    let id = queued.identity().id.to_owned();
+    let job = loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(&world.admin, &id).await.unwrap()
+        else {
+            panic!()
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        outcome(&job),
+        (ManagementJobState::Failed, "failed", Some("conflict"))
+    );
+    assert_unspent(&world, &table, &job).await;
 }
 
 #[tokio::test]
 async fn a_control_of_another_proposer_is_a_conflict() {
     let (world, table) = world("scoring").await;
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap();
+    let environment = world.compiler.environment_digest.as_str();
     let control = ConfigProjectionControlV1::registered(
         "proposed-elsewhere",
         "n",
@@ -256,7 +415,7 @@ async fn a_control_of_another_proposer_is_a_conflict() {
         environment.into(),
         hash(b"rules"),
         hash(b"tools"),
-        vec!["run-failure".into(), "run-success".into()],
+        vec![],
         1,
     )
     .unwrap();
@@ -269,9 +428,7 @@ async fn a_control_of_another_proposer_is_a_conflict() {
 #[tokio::test]
 async fn a_control_of_another_executor_is_a_conflict() {
     let (world, table) = world("scoring").await;
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap();
+    let environment = world.compiler.environment_digest.as_str();
     let control = ConfigProjectionControlV1::registered(
         "executed-elsewhere",
         "n",
@@ -291,7 +448,7 @@ async fn a_control_of_another_executor_is_a_conflict() {
         environment.into(),
         hash(b"rules"),
         hash(b"tools"),
-        vec!["run-failure".into(), "run-success".into()],
+        vec![],
         1,
     )
     .unwrap();
@@ -304,9 +461,7 @@ async fn a_control_of_another_executor_is_a_conflict() {
 #[tokio::test]
 async fn a_control_of_another_grader_is_a_conflict() {
     let (world, table) = world("scoring").await;
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap();
+    let environment = world.compiler.environment_digest.as_str();
     let control = ConfigProjectionControlV1::registered(
         "graded-elsewhere",
         "n",
@@ -326,7 +481,7 @@ async fn a_control_of_another_grader_is_a_conflict() {
         environment.into(),
         hash(b"rules"),
         hash(b"tools"),
-        vec!["run-failure".into(), "run-success".into()],
+        vec![],
         1,
     )
     .unwrap();
@@ -341,10 +496,7 @@ async fn a_control_of_another_grader_is_a_conflict() {
 #[tokio::test]
 async fn a_request_naming_another_valid_control_uses_that_records_evaluator_type() {
     let (mut world, table) = world("scoring").await;
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let environment = world.compiler.environment_digest.clone();
     register_identity_control(
         &world.store,
         &world.admin,
@@ -372,7 +524,7 @@ async fn a_request_naming_another_valid_control_uses_that_records_evaluator_type
         environment,
         hash(b"rules"),
         hash(b"tools"),
-        vec!["run-failure".into(), "run-success".into()],
+        vec![],
         1,
     )
     .unwrap();
@@ -412,7 +564,21 @@ async fn a_request_naming_another_valid_control_uses_that_records_evaluator_type
     .await
     .unwrap();
     pool.close().await;
-    assert_eq!(receipt_control_id, "alternate-development");
+    assert_eq!(
+        job.development_control_id.as_deref(),
+        Some("alternate-development")
+    );
+    let expected_step_id = evo_engine::step_control::step_control_id(
+        "n",
+        "alternate-development",
+        &evo_engine::step_control::StepControlOwner {
+            kind: evo_engine::step_control::StepOwnerKind::Job,
+            id: job.id.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(receipt_control_id, expected_step_id);
+    assert_ne!(receipt_control_id, "alternate-development");
 }
 
 #[tokio::test]
@@ -434,7 +600,7 @@ async fn a_scoring_candidate_of_the_zero_skill_parent_reaches_terminal_candidate
     // The parent is the zero-skill bundle, not the empty root's own digest.
     assert_ne!(
         payload["selection"]["parent_bundle_digest"],
-        world.request["compiler"]["profile"]["parent_digest"]
+        json!(world.compiler.profile.parent_digest)
     );
     assert_evaluated(&world, &job).await;
 }
@@ -478,13 +644,16 @@ async fn an_empty_root_compiles_against_its_authorization_and_evaluates_the_zero
     .unwrap();
     pool.close().await;
     let prepared: StageFact = serde_json::from_str(&prepared).unwrap();
-    let authorization = &world.request["compiler"]["profile"]["parent_digest"];
-    assert_eq!(&prepared.payload["context"]["bundle_digest"], authorization);
+    let authorization = json!(world.compiler.profile.parent_digest);
+    assert_eq!(
+        &prepared.payload["context"]["bundle_digest"],
+        &authorization
+    );
     assert_eq!(
         prepared.payload["development"]["parent_bundle_digest"],
         json!(zero)
     );
-    assert_ne!(authorization, &json!(zero));
+    assert_ne!(&authorization, &json!(zero));
     assert_eq!(
         completed_payload(&world, &job).await["selection"]["parent_bundle_digest"],
         json!(zero)
@@ -495,10 +664,7 @@ async fn an_empty_root_compiles_against_its_authorization_and_evaluates_the_zero
 #[tokio::test]
 async fn another_purpose_with_an_identity_only_control_is_blocked_for_the_control() {
     let (mut world, table) = world("scoring").await;
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let environment = world.compiler.environment_digest.clone();
     register_identity_control(
         &world.store,
         &world.admin,
@@ -508,7 +674,6 @@ async fn another_purpose_with_an_identity_only_control_is_blocked_for_the_contro
     )
     .await;
     world.request["development_control_id"] = json!("identity-development");
-    world.request["compiler"]["purpose"] = json!("inspection");
     let job = run(&world, &table).await;
     assert_eq!(outcome(&job), blocked("development_runner_identity_only"));
     assert_unspent(&world, &table, &job).await;
@@ -517,14 +682,13 @@ async fn another_purpose_with_an_identity_only_control_is_blocked_for_the_contro
 /// The zero-skill credential is read as of its own watermark.
 #[tokio::test]
 async fn a_later_revoke_watermark_leaves_the_zero_skill_parent_readable() {
-    let (mut world, table) = world("scoring").await;
+    let (world, table) = world("scoring").await;
     let mut session = world.store.session().await.unwrap();
     session
         .bump_watermark(&world.admin, &hash(b"a later, unrelated revocation"))
         .await
         .unwrap();
     session.commit().await.unwrap();
-    world.request["compiler"]["revoke_watermark"] = json!(2);
     let job = run(&world, &table).await;
     assert_eq!(
         outcome(&job),
@@ -557,10 +721,7 @@ async fn a_candidate_without_a_body_is_not_compiled_or_evaluated() {
 #[tokio::test]
 async fn an_identity_only_control_is_blocked_before_any_reservation() {
     let (mut world, table) = world("scoring").await;
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let environment = world.compiler.environment_digest.clone();
     register_identity_control(
         &world.store,
         &world.admin,
@@ -596,7 +757,7 @@ async fn a_control_of_another_type_is_blocked_before_any_reservation() {
                 "schema_version": "rsia.typed_artifact_envelope.v1",
                 "id": id,
                 "record_kind": CONTROL_KIND,
-                "payload": {"schema_version": "rsia.model_projection_control.v1"},
+                "payload": {"schema_version": "rsia.unknown_control.v1"},
             }),
         )
         .await
@@ -611,6 +772,29 @@ async fn a_control_of_another_type_is_blocked_before_any_reservation() {
 #[tokio::test]
 async fn an_empty_root_without_its_credential_is_blocked_and_nothing_is_written_for_it() {
     let (world, table) = world("scoring").await;
+    // Admit the v2 job while the credential exists, then remove it before
+    // execution to verify the runtime pre-reservation zero_skill_bundle_missing defense.
+    let operation = "optimization.step".to_owned();
+    let store = world.store.clone();
+    let admin = world.admin.clone();
+    let payload = world.request.clone();
+    let queued = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            ManagementDispatcher::new(store, vec![admin.clone()])
+                .unwrap()
+                .submit(&admin, &operation, payload)
+                .await
+                .unwrap()
+        });
+        drop(rt);
+        job
+    })
+    .await
+    .unwrap();
     let pool = sql(&world).await;
     let removed =
         sqlx::query("DELETE FROM objects WHERE kind='artifact' AND id LIKE 'formal-bundle-%'")
@@ -619,7 +803,39 @@ async fn an_empty_root_without_its_credential_is_blocked_and_nothing_is_written_
             .unwrap();
     assert_eq!(removed.rows_affected(), 1);
     pool.close().await;
-    let (job, view) = run_with_view(&world, &table).await;
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    dispatcher.recover_pending().await.unwrap();
+    let id = queued.identity().id.to_owned();
+    let job = loop {
+        let VersionedManagementJob::V2(job) = dispatcher.status(&world.admin, &id).await.unwrap()
+        else {
+            panic!()
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let view = dispatcher.status_view(&world.admin, &id).await.unwrap();
     assert_eq!(outcome(&job), blocked("zero_skill_bundle_missing"));
     assert!(matches!(
         view.fee_knowledge,
@@ -638,6 +854,29 @@ async fn an_empty_root_without_its_credential_is_blocked_and_nothing_is_written_
 #[tokio::test]
 async fn a_tampered_zero_skill_credential_is_blocked_before_any_reservation() {
     let (world, table) = world("scoring").await;
+    // Admit the v2 job first, then tamper with the credential before claim to
+    // verify the runtime pre-reservation zero_skill_bundle_missing defense.
+    let operation = "optimization.step".to_owned();
+    let store = world.store.clone();
+    let admin = world.admin.clone();
+    let payload = world.request.clone();
+    let queued = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            ManagementDispatcher::new(store, vec![admin.clone()])
+                .unwrap()
+                .submit(&admin, &operation, payload)
+                .await
+                .unwrap()
+        });
+        drop(rt);
+        job
+    })
+    .await
+    .unwrap();
     let pool = sql(&world).await;
     let (id, raw): (String, String) = sqlx::query_as(
         "SELECT id, body FROM objects WHERE kind='artifact' AND id LIKE 'formal-bundle-%'",
@@ -656,7 +895,40 @@ async fn a_tampered_zero_skill_credential_is_blocked_before_any_reservation() {
         .unwrap();
     assert_eq!(changed.rows_affected(), 1);
     pool.close().await;
-    let (job, view) = run_with_view(&world, &table).await;
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+    dispatcher.recover_pending().await.unwrap();
+    let job_id = queued.identity().id.to_owned();
+    let job = loop {
+        let VersionedManagementJob::V2(job) =
+            dispatcher.status(&world.admin, &job_id).await.unwrap()
+        else {
+            panic!()
+        };
+        if !matches!(
+            job.state,
+            ManagementJobState::Queued | ManagementJobState::Running | ManagementJobState::Draining
+        ) {
+            break job;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let view = dispatcher.status_view(&world.admin, &job_id).await.unwrap();
     assert_eq!(outcome(&job), blocked("zero_skill_bundle_missing"));
     assert!(matches!(
         view.fee_knowledge,

@@ -1,10 +1,10 @@
 //! Benchmark runner for RSIAgent workloads (`plan2:A1-20`, `plan2:D-45`,
-//! `plan2:H1-07`, `plan2:H3-03`).
+//! `plan2:H1-07`, `plan2:H3-03`, `plan2:MT-02`).
 //!
-//! `views` communicates strictly over loopback HTTP against a running
-//! `rsia serve` instance and never opens a SQLite data directory
-//! (`plan2:AM-43`). It reports raw view measurements and whether this run
-//! satisfied configured measurement thresholds (`thresholds_met`), while always
+//! `views` and `mixed` communicate strictly over loopback HTTP against a
+//! running `rsia serve` instance and never open a SQLite data directory
+//! (`plan2:AM-43`). They report raw measurements and whether configured
+//! measurement thresholds were satisfied (`thresholds_met`), while always
 //! marking `"contract_verdict": "not_evaluated"` because authoritative contract
 //! verdicts belong to the full `plan2:D-45` benchmark suite. `capacity`
 //! benchmarks exact capacity counts on ephemeral temporary stores.
@@ -12,16 +12,17 @@
 #![forbid(unsafe_code)]
 
 mod capacity;
+mod mixed;
 
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const RESPONSE_MAX_BYTES: usize = 448 * 1024;
+pub(crate) const RESPONSE_MAX_BYTES: usize = 448 * 1024;
 const RESPONSE_READ_CAP: usize = 512 * 1024;
 const DEFAULT_PAGE_SIZE: usize = 25;
 const MIN_VIEW_REQUESTS: usize = 1_000;
@@ -106,12 +107,12 @@ const H3_VIEWS: [ViewSpec; 10] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LoopbackEndpoint {
+pub(crate) struct LoopbackEndpoint {
     addr: SocketAddr,
     host_header: String,
 }
 
-fn parse_loopback_endpoint(raw: &str) -> Result<LoopbackEndpoint, String> {
+pub(crate) fn parse_loopback_endpoint(raw: &str) -> Result<LoopbackEndpoint, String> {
     let rest = raw
         .strip_prefix("http://")
         .ok_or_else(|| "endpoint must start with http://".to_owned())?;
@@ -136,7 +137,7 @@ fn parse_loopback_endpoint(raw: &str) -> Result<LoopbackEndpoint, String> {
     Ok(LoopbackEndpoint { addr, host_header })
 }
 
-fn parse_positive_finite_f64(flag: &str, raw: &str) -> Result<f64, String> {
+pub(crate) fn parse_positive_finite_f64(flag: &str, raw: &str) -> Result<f64, String> {
     let val = raw
         .parse::<f64>()
         .map_err(|_| format!("invalid {flag}: {raw}"))?;
@@ -146,7 +147,7 @@ fn parse_positive_finite_f64(flag: &str, raw: &str) -> Result<f64, String> {
     Ok(val)
 }
 
-fn read_token_file(path: &PathBuf) -> Result<String, String> {
+pub(crate) fn read_token_file(path: &Path) -> Result<String, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read token file {}: {e}", path.display()))?;
     let trimmed = raw.trim();
@@ -156,7 +157,7 @@ fn read_token_file(path: &PathBuf) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-fn json_escape(value: &str) -> String {
+pub(crate) fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -183,21 +184,21 @@ enum PostOnceError {
     Hard(String),
 }
 
-struct HttpClient {
+pub(crate) struct HttpClient {
     endpoint: LoopbackEndpoint,
     bearer_token: String,
     stream: Option<TcpStream>,
 }
 
-struct HttpResponse {
-    status: u16,
-    body_bytes: usize,
-    exceeded_read_cap: bool,
-    body: Vec<u8>,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body_bytes: usize,
+    pub(crate) exceeded_read_cap: bool,
+    pub(crate) body: Vec<u8>,
 }
 
 impl HttpClient {
-    fn new(endpoint: LoopbackEndpoint, bearer_token: String) -> Self {
+    pub(crate) fn new(endpoint: LoopbackEndpoint, bearer_token: String) -> Self {
         Self {
             endpoint,
             bearer_token,
@@ -215,15 +216,32 @@ impl HttpClient {
         Ok(())
     }
 
+    /// Execute one JSON GET, returning `(response, retries_used)` or `(error, retries_used)`.
+    pub(crate) fn get_json(
+        &mut self,
+        path: &str,
+    ) -> Result<(HttpResponse, usize), (String, usize)> {
+        self.request_with_retry("GET", path, None)
+    }
+
     /// Execute one JSON POST, returning `(response, retries_used)` or `(error, retries_used)`.
     ///
     /// Only an idle keep-alive disconnect on a reused connection before any
     /// response byte is retried once; retries are always accounted for and
     /// caller-measured latency spans the full duration including the retry.
-    fn post_json(
+    pub(crate) fn post_json(
         &mut self,
         path: &str,
         body: &str,
+    ) -> Result<(HttpResponse, usize), (String, usize)> {
+        self.request_with_retry("POST", path, Some(body))
+    }
+
+    fn request_with_retry(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
     ) -> Result<(HttpResponse, usize), (String, usize)> {
         let mut retries = 0usize;
         for attempt in 0..2 {
@@ -231,7 +249,7 @@ impl HttpClient {
             if !reused && let Err(err) = self.connect() {
                 return Err((err, retries));
             }
-            match self.post_once(path, body, reused) {
+            match self.request_once(method, path, body, reused) {
                 Ok(resp) => return Ok((resp, retries)),
                 Err(PostOnceError::IdleDisconnect(_)) if attempt == 0 && reused => {
                     self.stream = None;
@@ -246,22 +264,29 @@ impl HttpClient {
         Err(("unreachable".to_owned(), retries))
     }
 
-    fn post_once(
+    fn request_once(
         &mut self,
+        method: &str,
         path: &str,
-        body: &str,
+        body: Option<&str>,
         reused: bool,
     ) -> Result<HttpResponse, PostOnceError> {
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| PostOnceError::Hard("no stream".to_owned()))?;
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-            self.endpoint.host_header,
-            self.bearer_token,
-            body.len()
-        );
+        let req = match body {
+            Some(payload) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                self.endpoint.host_header,
+                self.bearer_token,
+                payload.len()
+            ),
+            None => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: keep-alive\r\n\r\n",
+                self.endpoint.host_header, self.bearer_token
+            ),
+        };
         if let Err(e) = stream
             .write_all(req.as_bytes())
             .and_then(|_| stream.flush())
@@ -648,7 +673,7 @@ fn view_request_body(
 /// Nearest-rank percentile in milliseconds; failures count as `+inf` (`plan2:D-45`).
 /// Uses exact integer ceiling `ceil(total * pct / 100)` so floating-point
 /// rounding can never shift a rank boundary.
-fn nearest_rank_ms(latencies_ms: &[f64], failures: usize, pct: usize) -> f64 {
+pub(crate) fn nearest_rank_ms(latencies_ms: &[f64], failures: usize, pct: usize) -> f64 {
     let total = latencies_ms.len().saturating_add(failures);
     if total == 0 {
         return f64::NAN;
@@ -663,7 +688,7 @@ fn nearest_rank_ms(latencies_ms: &[f64], failures: usize, pct: usize) -> f64 {
     sorted[idx]
 }
 
-fn finite_json_ms(val: f64) -> Value {
+pub(crate) fn finite_json_ms(val: f64) -> Value {
     if val.is_finite() {
         let rounded = (val * 1_000.0).round() / 1_000.0;
         serde_json::Number::from_f64(rounded).map_or(Value::Null, Value::Number)
@@ -853,7 +878,11 @@ fn evaluate_views_thresholds(stats: &ViewsStats, p99_limit_ms: f64) -> ViewsEval
     }
 }
 
-fn next_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+pub(crate) fn next_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<String, String> {
     *idx += 1;
     args.get(*idx)
         .cloned()
@@ -980,7 +1009,8 @@ async fn main() -> ExitCode {
     }
     let result = match args.first().map(String::as_str) {
         Some("views") => run_views_cmd(&args[1..]),
-        _ => Err("usage: rsia-bench <capacity|views> [flags]".to_owned()),
+        Some("mixed") => mixed::run_mixed_cmd(&args[1..]),
+        _ => Err("usage: rsia-bench <capacity|views|mixed> [flags]".to_owned()),
     };
     match result {
         Ok(code) => code,

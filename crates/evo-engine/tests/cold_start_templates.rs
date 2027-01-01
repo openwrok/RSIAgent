@@ -457,8 +457,8 @@ async fn malformed_envelopes_semantic_errors_roles_and_already_exists_refuse_cle
         );
     }
 
-    // `bind` variant fails closed with management_operation_not_wired until parent selection lands.
-    let bind_answer = world
+    // `bind` variant is now wired and fails closed on an unconfigured dev instance.
+    let bind_err = world
         .dispatcher
         .execute(
             &world.admin,
@@ -468,11 +468,11 @@ async fn malformed_envelopes_semantic_errors_roles_and_already_exists_refuse_cle
                 "bind": {"profile_id": "prof", "skill_id": "skill", "skill_version": "1"}
             }),
         )
-        .await;
-    assert!(matches!(
-        bind_answer,
-        Err(CommandError::Engine(Error::Invalid(code))) if code == "management_operation_not_wired"
-    ));
+        .await
+        .unwrap_err();
+    let bind_refusal = command_refusal(EDIT_OP, bind_err).unwrap();
+    assert_eq!(bind_refusal.status, 409);
+    assert_eq!(bind_refusal.code, "zero_skill_bundle_missing");
 
     // Improver patch envelope and semantic refusals.
     for (idx, body) in [

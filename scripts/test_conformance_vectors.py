@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shlex
 import unittest
 from pathlib import Path
@@ -22,6 +23,10 @@ MCP_CONFIG_SHA256 = {
     "claude-code.mcp.json": "2dcc4f0f943aaacd6a006c11120ef053b8719453f210404a4f6a5b20c37d0a43",
     "claude-code.hooks.json": "68a010889c2e6c9138427c20b0a93855955be803b5bfc3d5418e83c719bec0d1",
     "claude-code.hooks.read-only.json": "3d658878012863136c16ab5f4d1a67aeb88279f3d694160f1490f2dfcb6c4172",
+}
+COMPILER_DERIVATION = f"{VECTORS}/compiler-derivation"
+COMPILER_DERIVATION_SHA256 = {
+    "formal-empty-root.json": "827f514c21d3d93eba544dc31a5c6424fd1f2a081209753e2810f766f2840992",
 }
 
 
@@ -148,6 +153,249 @@ class McpConfigVectorTests(unittest.TestCase):
                     given = dict(zip(words[2::2], words[3::2]))
                     for flag, value in values.items():
                         self.assertEqual(given.get(f"--{flag}", value), value)
+
+
+class CompilerDerivationVectorTests(unittest.TestCase):
+    """Independent pure-Python recalculation for conformance-vectors/compiler-derivation/ (plan2:H2-11)."""
+
+    def _bytes(self, name):
+        return (ROOT / COMPILER_DERIVATION / name).read_bytes()
+
+    @staticmethod
+    def _compact(obj):
+        return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _jcs(obj):
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _sha256(data):
+        return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
+    def _ordered(mapping, keys):
+        if set(mapping.keys()) != set(keys):
+            raise AssertionError(f"key mismatch: {sorted(mapping.keys())} != {sorted(keys)}")
+        return {key: mapping[key] for key in keys}
+
+    @classmethod
+    def _ord_skill(cls, skill):
+        return cls._ordered(
+            skill,
+            ["content", "applicability", "counterexample", "required_capabilities", "dependencies"],
+        )
+
+    @classmethod
+    def _ord_strategy(cls, strategy):
+        return cls._ordered(
+            strategy,
+            ["schema_version", "instruction", "max_candidates", "max_rounds", "require_counterexample"],
+        )
+
+    @staticmethod
+    def _ord_capabilities(caps):
+        return {
+            "available": sorted(set(caps["available"])),
+            "granted": sorted(set(caps["granted"])),
+        }
+
+    @classmethod
+    def _ord_system_snapshot(cls, snapshot):
+        return cls._ordered(
+            snapshot,
+            [
+                "schema_version",
+                "profile_id",
+                "host_id",
+                "host_version",
+                "model_id",
+                "tools",
+                "mandatory_context_digest",
+            ],
+        )
+
+    @classmethod
+    def _ord_profile_registration(cls, profile):
+        ordered = cls._ordered(
+            profile,
+            [
+                "id",
+                "schema_version",
+                "namespace",
+                "profile_id",
+                "version",
+                "host_registration_id",
+                "provider_registration_id",
+                "resource_instrumentation_id",
+                "system_snapshot",
+                "capabilities",
+                "environment_digest",
+                "baseline_skill",
+                "baseline_strategy",
+                "dependencies",
+                "purpose",
+                "application_order",
+                "authorized_by",
+            ],
+        )
+        ordered["system_snapshot"] = cls._ord_system_snapshot(ordered["system_snapshot"])
+        ordered["capabilities"] = cls._ord_capabilities(ordered["capabilities"])
+        ordered["baseline_skill"] = cls._ord_skill(ordered["baseline_skill"])
+        ordered["baseline_strategy"] = cls._ord_strategy(ordered["baseline_strategy"])
+        return ordered
+
+    @classmethod
+    def _ord_empty_root(cls, root):
+        ordered = cls._ordered(
+            root,
+            [
+                "id",
+                "schema_version",
+                "namespace",
+                "profile_registration_id",
+                "profile_digest",
+                "host_registration_id",
+                "skill",
+                "strategy",
+                "authorized_by",
+            ],
+        )
+        ordered["skill"] = cls._ord_skill(ordered["skill"])
+        ordered["strategy"] = cls._ord_strategy(ordered["strategy"])
+        return ordered
+
+    def test_the_directory_holds_exactly_the_pinned_files(self):
+        found = {path.name for path in (ROOT / COMPILER_DERIVATION).iterdir()}
+        self.assertEqual(found, set(COMPILER_DERIVATION_SHA256))
+        for name, digest in COMPILER_DERIVATION_SHA256.items():
+            with self.subTest(name=name):
+                self.assertEqual(self._sha256(self._bytes(name)), digest)
+
+    def test_formal_empty_root_is_rebuilt_independently_from_raw_records(self):
+        raw = self._bytes("formal-empty-root.json")
+        vector = json.loads(raw)
+        self.assertEqual(raw, _canonical(vector))
+        self.assertEqual(vector["case"], "formal_empty_root")
+        self.assertEqual(vector["anchor"], "plan2:H2-11")
+
+        ctx = vector["context"]
+        inputs = vector["inputs"]
+        expected = vector["expected"]
+
+        profile_reg = self._ord_profile_registration(inputs["profile_registration"])
+        empty_root = self._ord_empty_root(inputs["empty_root"])
+        profile_digest = self._sha256(self._compact(profile_reg))
+        baseline_digest = profile_digest
+        parent_digest = self._sha256(self._compact(empty_root))
+
+        self.assertEqual(inputs["profile_selection"]["registration_digest"], profile_digest)
+        self.assertEqual(empty_root["profile_digest"], profile_digest)
+        zero_bundle = inputs["zero_skill_bundle"]
+        self.assertEqual(zero_bundle["bundle"]["parent_digest"], parent_digest)
+        self.assertEqual(zero_bundle["bundle"]["baseline_digest"], baseline_digest)
+        self.assertEqual(zero_bundle["id"], f"formal-bundle-{zero_bundle['bundle']['digest']}")
+        self.assertEqual(zero_bundle["input"]["revoke_watermark"], inputs["watermark"]["seq"])
+
+        compiler = {
+            "profile": {
+                "id": profile_reg["profile_id"],
+                "evolution_enabled": True,
+                "parent_digest": parent_digest,
+                "baseline_digest": baseline_digest,
+            },
+            "search_parent": empty_root["skill"],
+            "baseline": profile_reg["baseline_skill"],
+            "search_parent_strategy": empty_root["strategy"],
+            "expected_parent_strategy_digest": None,
+            "baseline_strategy": profile_reg["baseline_strategy"],
+            "capabilities": profile_reg["capabilities"],
+            "environment_digest": profile_reg["environment_digest"],
+            "purpose": "development",
+            "revoke_watermark": inputs["watermark"]["seq"],
+        }
+        derived = {
+            "parent": {"kind": "empty_root", "id": empty_root["id"]},
+            "compiler": compiler,
+        }
+
+        request = inputs["request"]
+        stable_preimage = (
+            f"{ctx['namespace']}\0{ctx['admin_actor']}\0{ctx['operation']}\0{request['request_key']}"
+        ).encode("utf-8")
+        stable_hex = self._sha256(stable_preimage)[:24]
+        job_id = f"management-job-{stable_hex}"
+        private_input_id = f"management-input-{stable_hex}"
+        step_control_id = "devstepctl-" + self._sha256(
+            self._jcs(
+                {
+                    "schema": "rsia.development_step_control_id.v1",
+                    "namespace": ctx["namespace"],
+                    "base_control_id": ctx["base_control_id"],
+                    "owner_kind": "job",
+                    "owner_id": job_id,
+                }
+            )
+        )[:32]
+
+        payload_struct = {
+            "operation": "optimization_step",
+            "schema_version": request["schema_version"],
+            "request_key": request["request_key"],
+            "profile_id": request["profile_id"],
+            "source_selection_ref": request["source_selection_ref"],
+            "edit_template_ref": request["edit_template_ref"],
+            "improver_patch_ref": request["improver_patch_ref"],
+            "development_control_id": request["development_control_id"],
+        }
+        payload_digest = self._sha256(self._compact(payload_struct))
+
+        private_input_v2 = {
+            "id": private_input_id,
+            "schema_version": "rsia.management_private_input.v2",
+            "operation": ctx["operation"],
+            "payload_digest": payload_digest,
+            "payload": payload_struct,
+            "step_control_id": step_control_id,
+            "derived": derived,
+        }
+
+        # Verify frozen management-private-input.v2 structural invariants.
+        self.assertEqual(
+            set(private_input_v2.keys()),
+            {
+                "id",
+                "schema_version",
+                "operation",
+                "payload_digest",
+                "payload",
+                "step_control_id",
+                "derived",
+            },
+        )
+        self.assertRegex(private_input_v2["id"], r"^management-input-[0-9a-f]{24}\Z")
+        self.assertRegex(private_input_v2["step_control_id"], r"^devstepctl-[0-9a-f]{32}\Z")
+        self.assertIsNone(private_input_v2["derived"]["compiler"]["expected_parent_strategy_digest"])
+        self.assertEqual(private_input_v2["payload"]["operation"], "optimization_step")
+
+        expected_digests = {
+            "profile_digest": profile_digest,
+            "baseline_digest": baseline_digest,
+            "parent_digest": parent_digest,
+            "job_id": job_id,
+            "private_input_id": private_input_id,
+            "step_control_id": step_control_id,
+            "payload_digest": payload_digest,
+            "compiler_digest": self._sha256(self._compact(compiler)),
+            "compiler_canonical_digest": self._sha256(self._jcs(compiler)),
+            "derived_digest": self._sha256(self._compact(derived)),
+            "derived_canonical_digest": self._sha256(self._jcs(derived)),
+            "private_input_v2_canonical_digest": self._sha256(self._jcs(private_input_v2)),
+        }
+        self.assertEqual(expected["digests"], expected_digests)
+        self.assertEqual(expected["compiler"], compiler)
+        self.assertEqual(expected["derived"], derived)
+        self.assertEqual(expected["private_input_v2"], private_input_v2)
 
 
 if __name__ == "__main__":

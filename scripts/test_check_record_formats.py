@@ -23,9 +23,15 @@ LIFECYCLE = """async fn cleanup_node_content() {
         ("artifact", "rsia.kept.v1", _) => true,
     };
     let redact = match schema {
-        ("artifact", crate::THING_SCHEMA, _) => true,
+        _ => redacts_content(node),
     };
     if !redact && !preserve {}
+}
+
+fn redacts_content(node) -> bool {
+    match schema {
+        ("artifact", crate::THING_SCHEMA, _) => true,
+    }
 }
 """
 AUTHORITY = """fn supported_node_schema() {

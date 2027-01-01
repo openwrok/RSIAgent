@@ -4,7 +4,7 @@
 //!
 //! It runs in the caller's session inside its own savepoint, so a refusal or a
 //! failure of any step leaves every table as it was.
-use super::banks::{CountDelta, DiffOp, MemoryBank, admit};
+use super::banks::{CountDelta, DiffOp, MemoryBank, admit, is_session_scope};
 use super::error::MemoryError;
 use super::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
 use super::tokens::memory_tokens_v1;
@@ -216,6 +216,11 @@ fn check_code_round(round: &CodeRoundInput) -> Result<()> {
 /// The store has no archived form of a service run yet, so this is false today.
 fn run_is_archived(_run: &Value) -> bool {
     false
+}
+
+pub(super) fn has_indexable_tokens(texts: [Option<&str>; 3]) -> bool {
+    let body = texts.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    memory_tokens_v1(&body).doc_len > 0
 }
 
 fn inherited_block(previous_summary: &str) -> String {
@@ -573,7 +578,7 @@ impl Session {
         gap_reasons: &mut Vec<String>,
     ) -> MemoryResult<Vec<Planned<'a>>> {
         let limits = self.limits();
-        let (layer, active, bound) = if input.scope_id.starts_with("sess:") {
+        let (layer, active, bound) = if is_session_scope(&input.scope_id) {
             (
                 MemoryLimit::ActiveRecordsSession,
                 bank.session_active_count,
@@ -677,7 +682,7 @@ impl Session {
             let delta = CountDelta {
                 records: i64::try_from(written).map_err(internal)?,
                 active: new_lineages,
-                session_active: if input.scope_id.starts_with("sess:") {
+                session_active: if is_session_scope(&input.scope_id) {
                     new_lineages
                 } else {
                     0
@@ -756,6 +761,34 @@ impl Session {
         .map_err(internal)?;
         self.audit(ctx, OPERATION, &input.ingest_id).await?;
         Ok(response)
+    }
+
+    /// One posting row per term of the three texts of a record; returns how
+    /// many.
+    pub(super) async fn write_postings(
+        &mut self,
+        bank_id: &str,
+        record_id: &str,
+        texts: [Option<&str>; 3],
+    ) -> Result<usize> {
+        // A line break keeps a token from spanning two fields.
+        let body = texts.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let tokens = memory_tokens_v1(&body);
+        for (token, term_freq) in &tokens.terms {
+            sqlx::query(
+                "INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) VALUES(?,?,?,?,?,?)",
+            )
+            .bind(bank_id)
+            .bind(token)
+            .bind(record_id)
+            .bind(term_freq)
+            .bind(tokens.doc_len)
+            .bind(TOKENIZER_VERSION)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(internal)?;
+        }
+        Ok(tokens.terms.len())
     }
 
     /// The old version leaves `active` before the new one is inserted.
@@ -842,27 +875,12 @@ impl Session {
             )
             .await?;
         }
-        // A line break keeps a token from spanning two fields.
-        let body = [Some(summary), record.own_details, inherited]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let tokens = memory_tokens_v1(&body);
-        for (token, term_freq) in &tokens.terms {
-            sqlx::query(
-                "INSERT INTO memory_token_postings(bank_id,token,record_id,term_freq,doc_len,tokenizer_version) VALUES(?,?,?,?,?,?)",
-            )
-            .bind(&input.bank_id)
-            .bind(token)
-            .bind(&record.record_id)
-            .bind(term_freq)
-            .bind(tokens.doc_len)
-            .bind(TOKENIZER_VERSION)
-            .execute(&mut *self.tx)
-            .await
-            .map_err(internal)?;
-        }
+        self.write_postings(
+            &input.bank_id,
+            &record.record_id,
+            [Some(summary), record.own_details, inherited],
+        )
+        .await?;
         Ok(IngestedRecord {
             record_id: record.record_id.clone(),
             lineage_id: record.lineage_id.clone(),

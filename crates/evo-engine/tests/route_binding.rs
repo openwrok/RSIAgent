@@ -674,9 +674,7 @@ async fn a_new_price_needs_a_new_root() {
     assert_eq!((root.reserved_micros, root.spent_micros), (0, 0));
     assert_eq!(call_states(&world).await, ["released"]);
 
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap();
+    let environment = world.compiler.environment_digest.as_str();
     authorize(
         &world.store,
         &world.admin,

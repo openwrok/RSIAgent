@@ -6,7 +6,7 @@
 //! anything is reserved, and no failure is retried or moved to another service.
 use crate::broker::{
     BudgetPortBinding, LiveCapConfig, ManagementOptimizationModelPort, PersistentModelBroker,
-    release_retired_reservation, retired_service_refusal,
+    StepSourceRegistration, release_retired_reservation, retired_service_refusal,
 };
 use crate::dispatch::ManagementOptimizationClaim;
 use crate::model::{
@@ -86,6 +86,7 @@ pub struct StageBrokerRouter {
     routing_model_digest: String,
     routing_policy_digest: String,
     pricing_version: String,
+    step_registration: StepSourceRegistration,
 }
 
 impl std::fmt::Debug for StageBrokerRouter {
@@ -103,6 +104,59 @@ impl std::fmt::Debug for StageBrokerRouter {
 }
 
 impl StageBrokerRouter {
+    /// Checks stored registrations and active routed services against this
+    /// build's transport code digest without needing a billing scope
+    /// (plan2:H2-09). Returns `Err(Conflict("routing_service_code_changed"))`
+    /// if any non-retired routed service was registered under another build.
+    pub(crate) fn verify_policy_for_build(
+        namespace: &str,
+        policy: &RoutingPolicy,
+        registrations: &BTreeMap<String, ServiceRegistration>,
+    ) -> Result<()> {
+        for (id, registration) in registrations {
+            let stored = verify_stored_registration(namespace, registration)?.0;
+            if &stored.service_id != id {
+                return Err(Error::Invalid("routing_service_invalid".into()));
+            }
+        }
+        let mut prices = BTreeMap::new();
+        for id in policy.service_ids() {
+            let registration = registrations.get(id).ok_or(Error::NotFound)?;
+            let stored = verify_stored_registration(namespace, registration)?.0;
+            let price: Price = serde_json::from_value(stored.price).map_err(|_| Error::Internal)?;
+            prices.insert(
+                id.to_owned(),
+                ServicePrice {
+                    input_micros_per_mtok: price.input_micros_per_mtok,
+                    output_micros_per_mtok: price.output_micros_per_mtok,
+                },
+            );
+        }
+        let pricing_version = price_set_version(policy, &prices)?;
+        for stage in [
+            RoutingStage::Reflection,
+            RoutingStage::Merge,
+            RoutingStage::Ranking,
+            RoutingStage::Consolidation,
+            RoutingStage::DevelopmentExecution,
+        ] {
+            let StageRoute::Service { service_id } = policy.route(stage) else {
+                continue;
+            };
+            let registration = registrations.get(service_id).ok_or(Error::NotFound)?;
+            if registration.retired {
+                continue;
+            }
+            let _ = RoutedServiceTransport::new(
+                namespace,
+                registration,
+                policy.sampling_profile(),
+                &pricing_version,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Builds every slot the policy routes. One service that must not send
     /// refuses the whole router; a retired one only leaves its slot retired.
     pub fn new(
@@ -111,6 +165,37 @@ impl StageBrokerRouter {
         policy: &RoutingPolicy,
         registrations: &BTreeMap<String, ServiceRegistration>,
         account: StageBrokerAccount,
+    ) -> Result<Self> {
+        Self::build(store, namespace, policy, registrations, account, None)
+    }
+
+    /// Builds a `rsia serve` router that re-verifies the live formal-host count
+    /// and formal Worker actor identity before every paid call (plan2:H2-09).
+    pub(crate) fn new_for_serve(
+        store: Store,
+        namespace: &str,
+        policy: &RoutingPolicy,
+        registrations: &BTreeMap<String, ServiceRegistration>,
+        account: StageBrokerAccount,
+        serve_actor_policy: crate::dispatch::ServeActorPolicy,
+    ) -> Result<Self> {
+        Self::build(
+            store,
+            namespace,
+            policy,
+            registrations,
+            account,
+            Some(serve_actor_policy),
+        )
+    }
+
+    fn build(
+        store: Store,
+        namespace: &str,
+        policy: &RoutingPolicy,
+        registrations: &BTreeMap<String, ServiceRegistration>,
+        account: StageBrokerAccount,
+        serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
     ) -> Result<Self> {
         // The whole table, routed or not: no entry may stand under another id.
         for (id, registration) in registrations {
@@ -164,8 +249,12 @@ impl StageBrokerRouter {
                 pricing_version: pricing_version.clone(),
                 lease_seconds: account.lease_seconds,
             };
-            PersistentModelBroker::with_live_cap(store.clone(), transport, config)
-                .map(|broker| Slot::Ready(Arc::new(broker)))
+            let mut broker =
+                PersistentModelBroker::with_live_cap(store.clone(), transport, config)?;
+            if let Some(policy) = &serve_actor_policy {
+                broker = broker.with_serve_actor_policy(policy.clone());
+            }
+            Ok(Slot::Ready(Arc::new(broker)))
         };
         let reflection = slot(RoutingStage::Reflection)?;
         let merge = slot(RoutingStage::Merge)?;
@@ -207,7 +296,13 @@ impl StageBrokerRouter {
             routing_model_digest: model_digest(policy, &models)?,
             routing_policy_digest: policy.digest()?,
             pricing_version,
+            step_registration: StepSourceRegistration::Legacy,
         })
+    }
+
+    pub fn with_step_source_registration(mut self, registration: StepSourceRegistration) -> Self {
+        self.step_registration = registration;
+        self
     }
 
     /// The service model and sampling digests that a request of each configured
@@ -279,11 +374,17 @@ impl StageBrokerRouter {
     }
 
     /// Every slot behind the job's own claim.
-    pub(crate) fn for_management(
+    pub(crate) fn for_management_with_step_registration(
         &self,
         claim: Arc<ManagementOptimizationClaim>,
+        step_registration: StepSourceRegistration,
     ) -> ManagementStageBrokerPort {
-        let port = |slot: &Slot| slot.map(|broker| broker.for_management(claim.clone()));
+        let port = |slot: &Slot| {
+            slot.map(|broker| {
+                broker
+                    .for_management_with_step_registration(claim.clone(), step_registration.clone())
+            })
+        };
         ManagementStageBrokerPort {
             reflection: port(&self.reflection),
             merge: port(&self.merge),
@@ -355,21 +456,32 @@ fn no_service(request_id: String) -> ModelResponse {
 impl ModelPort for StageBrokerRouter {
     async fn dispatch(&self, request: ModelRequest) -> Result<ModelResponse> {
         match self.slot(request.stage) {
-            Slot::Ready(broker) => broker.dispatch(request).await,
+            Slot::Ready(broker) => {
+                broker
+                    .dispatch_with_step_registration(request, &self.step_registration)
+                    .await
+            }
             other => self.refuse(other, &request).await,
         }
     }
 
     async fn dispatch_bound(&self, bound: BoundModelRequest) -> Result<ModelResponse> {
-        match self.slot(bound.request.stage) {
-            Slot::Ready(broker) => broker.dispatch_bound(bound).await,
-            other => self.refuse(other, &bound.request).await,
-        }
+        self.dispatch_compiler_bound(ReadBoundModelRequest::from_legacy(bound)?)
+            .await
     }
 
     async fn dispatch_compiler_bound(&self, bound: ReadBoundModelRequest) -> Result<ModelResponse> {
         match self.slot(bound.request.stage) {
-            Slot::Ready(broker) => broker.dispatch_compiler_bound(bound).await,
+            Slot::Ready(broker) => {
+                broker
+                    .dispatch_management_bound_with_step_registration(
+                        bound,
+                        None,
+                        None,
+                        &self.step_registration,
+                    )
+                    .await
+            }
             other => self.refuse(other, &bound.request).await,
         }
     }
@@ -382,7 +494,12 @@ impl ModelPort for StageBrokerRouter {
         match self.slot(bound.request.stage) {
             Slot::Ready(broker) => {
                 broker
-                    .dispatch_compiler_bound_with_development_control(bound, selector)
+                    .dispatch_management_bound_with_step_registration(
+                        bound,
+                        None,
+                        selector.as_ref(),
+                        &self.step_registration,
+                    )
                     .await
             }
             other => self.refuse(other, &bound.request).await,
