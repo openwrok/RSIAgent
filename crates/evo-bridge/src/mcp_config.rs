@@ -29,10 +29,6 @@ pub const MAX_SCOPES: usize = 8;
 /// false (plan2:D-106, plan2:MT-18).
 pub const HOOKS_NOT_AVAILABLE_CODE: &str = "hooks_not_available_before_v2";
 
-/// Machine error code returned when a listed tool's MCP configuration format
-/// has not yet been implemented in this library.
-pub const MCP_FORMAT_NOT_AVAILABLE_CODE: &str = "mcp_format_not_available";
-
 /// Machine error code returned when a listed tool's hook configuration format
 /// has not yet been implemented in this library.
 pub const HOOKS_FORMAT_NOT_AVAILABLE_CODE: &str = "hooks_format_not_available";
@@ -214,13 +210,13 @@ pub enum Error {
     InvalidEndpoint,
     MissingStateDir,
     EmptyArgument(&'static str),
+    HostVariableSyntax(&'static str),
     InvalidBankId,
     ReservedScopePrefix,
     InvalidScope,
     TooManyScopes { count: usize, max: usize },
     MultipleScopesWithWriteHooks { count: usize },
     HooksNotAvailableBeforeV2,
-    McpFormatNotAvailable(Tool),
     HooksFormatNotAvailable(Tool),
 }
 
@@ -236,6 +232,7 @@ impl Error {
             Error::InvalidEndpoint => "invalid_endpoint",
             Error::MissingStateDir => "missing_state_dir",
             Error::EmptyArgument(_) => "invalid_argument",
+            Error::HostVariableSyntax(_) => "host_variable_syntax_in_path",
             Error::InvalidBankId => "invalid_bank_id",
             Error::ReservedScopePrefix => crate::scope::RESERVED_SCOPE_PREFIX_CODE,
             Error::InvalidScope => "invalid_scope_id",
@@ -244,7 +241,6 @@ impl Error {
                 "multiple_scopes_not_supported_for_write_hooks"
             }
             Error::HooksNotAvailableBeforeV2 => HOOKS_NOT_AVAILABLE_CODE,
-            Error::McpFormatNotAvailable(_) => MCP_FORMAT_NOT_AVAILABLE_CODE,
             Error::HooksFormatNotAvailable(_) => HOOKS_FORMAT_NOT_AVAILABLE_CODE,
         }
     }
@@ -264,14 +260,13 @@ impl Error {
             | Error::InvalidEndpoint
             | Error::MissingStateDir
             | Error::EmptyArgument(_)
+            | Error::HostVariableSyntax(_)
             | Error::InvalidBankId
             | Error::ReservedScopePrefix
             | Error::InvalidScope
             | Error::TooManyScopes { .. }
             | Error::MultipleScopesWithWriteHooks { .. } => 2,
-            Error::HooksNotAvailableBeforeV2
-            | Error::McpFormatNotAvailable(_)
-            | Error::HooksFormatNotAvailable(_) => 1,
+            Error::HooksNotAvailableBeforeV2 | Error::HooksFormatNotAvailable(_) => 1,
         }
     }
 }
@@ -295,6 +290,10 @@ impl fmt::Display for Error {
             }
             Error::MissingStateDir => f.write_str("--state-dir is required for --part hooks"),
             Error::EmptyArgument(flag) => write!(f, "{flag} must not be empty"),
+            Error::HostVariableSyntax(flag) => write!(
+                f,
+                "{flag} must be a literal expanded path without host variable interpolation syntax (${{...}}, {{env:...}}, or {{file:...}})"
+            ),
             Error::InvalidBankId => f.write_str("invalid --bank-id identifier"),
             Error::ReservedScopePrefix => f.write_str(crate::scope::RESERVED_SCOPE_PREFIX_CODE),
             Error::InvalidScope => f.write_str("invalid --scope value"),
@@ -308,9 +307,6 @@ impl fmt::Display for Error {
                 )
             }
             Error::HooksNotAvailableBeforeV2 => f.write_str(HOOKS_NOT_AVAILABLE_CODE),
-            Error::McpFormatNotAvailable(tool) => {
-                write!(f, "{MCP_FORMAT_NOT_AVAILABLE_CODE}: {tool}")
-            }
             Error::HooksFormatNotAvailable(tool) => {
                 write!(f, "{HOOKS_FORMAT_NOT_AVAILABLE_CODE}: {tool}")
             }
@@ -358,9 +354,8 @@ pub fn validate_loopback_endpoint(endpoint: &str) -> Result<(), Error> {
 /// # Errors
 ///
 /// Returns a structured [`Error`] on invalid flags, disallowed endpoints,
-/// multi-scope write-hook requests, disabled hooks (`hooks_not_available_before_v2`),
-/// or listed tools whose MCP format is not yet available
-/// (`mcp_format_not_available`).
+/// path arguments containing host variable interpolation syntax, multi-scope
+/// write-hook requests, or disabled hooks (`hooks_not_available_before_v2`).
 pub fn render(request: &Request) -> Result<String, Error> {
     validate_common(request)?;
     match request.part {
@@ -395,16 +390,29 @@ pub fn render_hooks(request: &Request) -> Result<String, Error> {
     render_hooks_inner(request, state_dir)
 }
 
+fn validate_literal_path(flag: &'static str, path: &str) -> Result<(), Error> {
+    if path.is_empty() {
+        return Err(Error::EmptyArgument(flag));
+    }
+    if path.contains("${") || path.contains("{env:") || path.contains("{file:") {
+        return Err(Error::HostVariableSyntax(flag));
+    }
+    Ok(())
+}
+
 fn validate_common(request: &Request) -> Result<(), Error> {
     validate_loopback_endpoint(&request.endpoint)?;
     if request.opencode_generation.is_some() && request.tool != Tool::OpenCode {
         return Err(Error::OpencodeGenerationNotApplicable(request.tool));
     }
-    if request.token_file.is_empty() {
-        return Err(Error::EmptyArgument("--token-file"));
+    validate_literal_path("--token-file", &request.token_file)?;
+    if let Some(host_token_file) = request.host_token_file.as_deref() {
+        validate_literal_path("--host-token-file", host_token_file)?;
     }
-    if request.host_token_file.as_deref() == Some("") {
-        return Err(Error::EmptyArgument("--host-token-file"));
+    if let Some(state_dir) = request.state_dir.as_deref()
+        && !state_dir.is_empty()
+    {
+        validate_literal_path("--state-dir", state_dir)?;
     }
     if let Some(bank_id) = request.bank_id.as_deref() {
         if bank_id.is_empty() {
@@ -549,6 +557,25 @@ struct StandardMcpServers {
 
 #[derive(Serialize)]
 struct StandardMcpServer {
+    command: &'static str,
+    args: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CursorMcpFile {
+    #[serde(rename = "mcpServers")]
+    mcp_servers: CursorMcpServers,
+}
+
+#[derive(Serialize)]
+struct CursorMcpServers {
+    rsiagent: CursorMcpServer,
+}
+
+#[derive(Serialize)]
+struct CursorMcpServer {
+    #[serde(rename = "type")]
+    kind: &'static str,
     command: &'static str,
     args: Vec<String>,
 }
@@ -715,7 +742,24 @@ fn render_mcp_inner(request: &Request) -> Result<String, Error> {
             Ok(out)
         }
         Tool::Codex => Ok(render_codex_mcp(request)),
-        Tool::GeminiCli | Tool::Antigravity | Tool::Cursor | Tool::Pi => {
+        Tool::Cursor => {
+            // Cursor's official STDIO server configuration table marks `"type": "stdio"`
+            // as Required (`https://cursor.com/docs/context/mcp`, checked 2026-12-31).
+            let file = CursorMcpFile {
+                mcp_servers: CursorMcpServers {
+                    rsiagent: CursorMcpServer {
+                        kind: "stdio",
+                        command: "rsia",
+                        args: bridge_args(request),
+                    },
+                },
+            };
+            let mut out = serde_json::to_string_pretty(&file)
+                .expect("serializing cursor MCP fragment is infallible");
+            out.push('\n');
+            Ok(out)
+        }
+        Tool::GeminiCli | Tool::Antigravity | Tool::Pi => {
             let file = StandardMcpFile {
                 mcp_servers: StandardMcpServers {
                     rsiagent: StandardMcpServer {
@@ -1195,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_format_not_available_error_contract_and_hooks_format_not_available_stay_intact() {
+    fn hooks_format_not_available_error_contract_stays_intact() {
         let six_tools = [
             Tool::Codex,
             Tool::GeminiCli,
@@ -1205,19 +1249,13 @@ mod tests {
             Tool::Pi,
         ];
         for tool in six_tools {
-            let err = Error::McpFormatNotAvailable(tool);
-            assert_eq!(err.code(), MCP_FORMAT_NOT_AVAILABLE_CODE);
-            assert_eq!(err.code(), "mcp_format_not_available");
-            assert_ne!(err, Error::UnknownTool);
-            assert_eq!(err.cli_exit_code(), 1);
-            assert!(err.to_string().contains(tool.as_str()));
-
             let mut hooks_req = base_request(tool, Part::Hooks);
             hooks_req.state_dir = Some("/tmp/fake dir/state".to_owned());
             let hooks_err = render_hooks(&hooks_req).expect_err("hooks format not available yet");
             assert_eq!(hooks_err, Error::HooksFormatNotAvailable(tool));
             assert_eq!(hooks_err.code(), "hooks_format_not_available");
             assert_eq!(hooks_err.cli_exit_code(), 1);
+            assert!(hooks_err.to_string().contains(tool.as_str()));
         }
         assert_eq!(Error::UnknownTool.cli_exit_code(), 2);
     }
@@ -1294,12 +1332,18 @@ mod tests {
             let servers = root["mcpServers"].as_object().expect("mcpServers object");
             assert_eq!(servers.len(), 1, "tool {}", tool.as_str());
             let entry = servers["rsiagent"].as_object().expect("rsiagent entry");
-            assert_eq!(
-                entry.len(),
-                2,
-                "tool {} must emit only command and args",
-                tool.as_str()
-            );
+            if tool == Tool::Cursor {
+                assert_eq!(entry.len(), 3, "cursor must emit type, command, and args");
+                assert_eq!(entry["type"], "stdio");
+            } else {
+                assert_eq!(
+                    entry.len(),
+                    2,
+                    "tool {} must emit only command and args",
+                    tool.as_str()
+                );
+                assert!(!entry.contains_key("type"), "tool {}", tool.as_str());
+            }
             assert!(!entry.contains_key("alwaysLoad"), "tool {}", tool.as_str());
             assert_eq!(entry["command"], "rsia");
             assert_eq!(
@@ -1680,5 +1724,131 @@ mod tests {
         let mut ok_bank = base_request(Tool::ClaudeCode, Part::Mcp);
         ok_bank.bank_id = Some("bank_vec.1:a-b".to_owned());
         assert!(render(&ok_bank).is_ok());
+    }
+
+    #[test]
+    fn rendering_never_reads_or_emits_real_token_file_contents() {
+        const AGENT_SENTINEL: &str = "LIB_AGENT_TOKEN_BODY_SENTINEL_a1b2c3d4e5f6";
+        const HOST_SENTINEL: &str = "LIB_HOST_TOKEN_BODY_SENTINEL_f6e5d4c3b2a1";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_path = dir.path().join("agent.token");
+        let host_path = dir.path().join("host.token");
+        {
+            use std::io::Write as _;
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt as _;
+            for (path, secret) in [(&agent_path, AGENT_SENTINEL), (&host_path, HOST_SENTINEL)] {
+                let mut opts = fs::OpenOptions::new();
+                opts.create_new(true).write(true);
+                #[cfg(unix)]
+                opts.mode(0o600);
+                let mut file = opts.open(path).expect("create 0600 token file");
+                file.write_all(secret.as_bytes()).expect("write sentinel");
+            }
+        }
+        let agent_path_str = agent_path.display().to_string();
+        let host_path_str = host_path.display().to_string();
+        let state_dir_str = dir.path().join("state").display().to_string();
+
+        for tool in Tool::ALL {
+            let req = Request {
+                tool,
+                part: Part::Mcp,
+                endpoint: "http://127.0.0.1:7788".to_owned(),
+                token_file: agent_path_str.clone(),
+                host_token_file: None,
+                state_dir: None,
+                opencode_generation: None,
+                bank_id: Some("bank_vec".to_owned()),
+                scopes: vec!["proj:00000000000000000000000000000000".to_owned()],
+            };
+            let out = render(&req).unwrap_or_else(|e| panic!("{} mcp render: {e}", tool.as_str()));
+            assert!(
+                out.contains(&agent_path_str),
+                "{} output must contain token path",
+                tool.as_str()
+            );
+            assert!(
+                !out.contains(AGENT_SENTINEL),
+                "{} mcp output leaked token file contents",
+                tool.as_str()
+            );
+
+            if tool == Tool::OpenCode {
+                let mut v2 = req.clone();
+                v2.opencode_generation = Some(OpenCodeGeneration::V2);
+                let v2_out = render(&v2).expect("opencode v2 mcp render");
+                assert!(v2_out.contains(&agent_path_str));
+                assert!(!v2_out.contains(AGENT_SENTINEL));
+            }
+        }
+
+        for tool in [Tool::ClaudeCode, Tool::Generic] {
+            let hooks_req = Request {
+                tool,
+                part: Part::Hooks,
+                endpoint: "http://127.0.0.1:7788".to_owned(),
+                token_file: agent_path_str.clone(),
+                host_token_file: Some(host_path_str.clone()),
+                state_dir: Some(state_dir_str.clone()),
+                opencode_generation: None,
+                bank_id: None,
+                scopes: Vec::new(),
+            };
+            let out = render_hooks(&hooks_req).expect("hooks render");
+            assert!(out.contains(&agent_path_str));
+            assert!(out.contains(&host_path_str));
+            assert!(!out.contains(AGENT_SENTINEL));
+            assert!(!out.contains(HOST_SENTINEL));
+        }
+    }
+
+    #[test]
+    fn host_variable_interpolation_syntax_in_paths_is_rejected() {
+        for bad_path in [
+            "${userHome}/agent.token",
+            "/tmp/${workspaceFolder}/agent.token",
+            "${env:HOME}/agent.token",
+            "{env:HOME}/agent.token",
+            "/tmp/{env:TOKEN_DIR}/agent.token",
+            "{file:/tmp/secret.token}",
+        ] {
+            let mut req_tok = base_request(Tool::Cursor, Part::Mcp);
+            req_tok.token_file = bad_path.to_owned();
+            let err = render(&req_tok).expect_err(&format!(
+                "must reject host interpolation in --token-file: {bad_path}"
+            ));
+            assert_eq!(err, Error::HostVariableSyntax("--token-file"));
+            assert_eq!(err.code(), "host_variable_syntax_in_path");
+            assert_eq!(err.cli_exit_code(), 2);
+
+            let mut req_host = base_request(Tool::ClaudeCode, Part::Hooks);
+            req_host.state_dir = Some("/tmp/state".to_owned());
+            req_host.host_token_file = Some(bad_path.to_owned());
+            let err_host = render_hooks(&req_host).expect_err(&format!(
+                "must reject host interpolation in --host-token-file: {bad_path}"
+            ));
+            assert_eq!(err_host, Error::HostVariableSyntax("--host-token-file"));
+            assert_eq!(err_host.cli_exit_code(), 2);
+
+            let mut req_state = base_request(Tool::OpenCode, Part::Hooks);
+            req_state.state_dir = Some(bad_path.to_owned());
+            let err_state = render(&req_state).expect_err(&format!(
+                "must reject host interpolation in --state-dir: {bad_path}"
+            ));
+            assert_eq!(err_state, Error::HostVariableSyntax("--state-dir"));
+            assert_eq!(err_state.cli_exit_code(), 2);
+        }
+
+        // Ordinary literal paths containing braces or a plain dollar sign stay allowed.
+        for ok_path in ["/tmp/plain$dir/agent.token", "/tmp/{literal}/agent.token"] {
+            let mut req = base_request(Tool::Cursor, Part::Mcp);
+            req.token_file = ok_path.to_owned();
+            assert!(
+                render(&req).is_ok(),
+                "literal path {ok_path:?} should stay allowed"
+            );
+        }
     }
 }

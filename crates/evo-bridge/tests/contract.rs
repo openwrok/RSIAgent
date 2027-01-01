@@ -7697,3 +7697,374 @@ async fn mock_prepare_inflight_slot_release_ordering_and_v2_capacity_bounds() {
         assert_eq!(v2_fresh.status, 200);
     }
 }
+
+/// Real `rsia serve` coverage of `prepare` inflight slot acquisition order and
+/// slot release across concurrent saturation, pre-slot rejections, replay
+/// conflicts, and `MAX_RUNS` capacity rejection without production test hooks
+/// (plan2:D-64, plan2:MT-04).
+#[cfg(unix)]
+#[tokio::test]
+async fn real_serve_prepare_inflight_slot_release_ordering_and_conflict_recovery() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let real = RealServe::spawn(true).await;
+    let client = Client::new();
+    let shm_path = real.dir.path().join("rsia.sqlite3-shm");
+
+    // 1. Pre-seed one prepare so replay-vs-inflight ordering can be probed while
+    //    all `MAX_PREPARE` inflight slots are occupied on the real server.
+    let seeded_body = json!({
+        "request_key": "real-ord-seeded",
+        "goal": "seed replay before saturation",
+        "capabilities": ["fs_read"]
+    })
+    .to_string();
+    let seeded = send_raw(
+        &client,
+        &real.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&seeded_body),
+    )
+    .await;
+    assert_eq!(
+        seeded.status,
+        200,
+        "initial real serve prepare failed: {}",
+        String::from_utf8_lossy(&seeded.bytes)
+    );
+
+    // 2. Hold SQLite's POSIX WAL `-shm` advisory lock range (bytes 120..128)
+    //    from a separate process with zero file writes (<1 s, well below
+    //    evo-storage's 5 s busy_timeout). Task 0 sleeps inside SQLite's
+    //    busy_timeout on its first SELECT (zero SQLITE_BUSY_SNAPSHOT) while
+    //    Tasks 1..MAX_PREPARE wait on the 1-connection pool, keeping all
+    //    MAX_PREPARE inflight slots occupied.
+    let lock_script = r#"
+import fcntl, os, select, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 8, 120, os.SEEK_SET)
+sys.stdout.write("LOCKED\n")
+sys.stdout.flush()
+select.select([sys.stdin], [], [], 3.0)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_UN, 8, 120, os.SEEK_SET)
+finally:
+    os.close(fd)
+"#;
+    let mut lock_child = Command::new("python3")
+        .args(["-B", "-u", "-c", lock_script])
+        .arg(&shm_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn external WAL -shm lock helper");
+    let mut lock_stdin = lock_child.stdin.take().expect("lock helper stdin");
+    let lock_stdout = lock_child.stdout.take().expect("lock helper stdout");
+    let mut lock_lines = BufReader::new(lock_stdout).lines();
+    let locked_line = timeout(Duration::from_secs(5), lock_lines.next_line())
+        .await
+        .expect("timed out waiting for WAL -shm lock")
+        .expect("read LOCKED line")
+        .expect("helper closed before printing LOCKED");
+    assert_eq!(locked_line.trim(), "LOCKED");
+
+    let mut held_tasks = Vec::with_capacity(MAX_PREPARE as usize);
+    for i in 0..MAX_PREPARE {
+        let client = client.clone();
+        let base_url = real.base_url.clone();
+        held_tasks.push(tokio::spawn(async move {
+            let body = json!({
+                "request_key": format!("real-ord-held-{i}"),
+                "goal": "hold real serve inflight prepare slot",
+                "capabilities": ["fs_read"]
+            })
+            .to_string();
+            send_raw(
+                &client,
+                &base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&body),
+            )
+            .await
+        }));
+    }
+
+    // Wait until all MAX_PREPARE tasks hold inflight slots: once saturated,
+    // replaying `"real-ord-seeded"` MUST return 409 `inflight_prepare`
+    // immediately BEFORE calling `self.store.session()` / `session.cached()`.
+    let expected_inflight_conflict = json!({
+        "error": {
+            "code": "conflict",
+            "details": {
+                "item": "inflight_prepare",
+                "used": MAX_PREPARE,
+                "limit": MAX_PREPARE,
+                "delta": 1
+            }
+        }
+    });
+    // Give the 5 spawned tasks a brief head start on loopback before probing
+    // replay so we do not block on the 1-connection SQLite pool during ramp-up.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let replay = timeout(
+        Duration::from_millis(800),
+        send_raw(
+            &client,
+            &real.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&seeded_body),
+        ),
+    )
+    .await
+    .expect("replay during saturation must return 409 immediately without blocking on session");
+    assert_eq!(
+        replay.status,
+        409,
+        "replay during saturation must hit 409 inflight_prepare, got {}: {}",
+        replay.status,
+        String::from_utf8_lossy(&replay.bytes)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replay.bytes).unwrap(),
+        expected_inflight_conflict,
+        "replay during saturation must report inflight_prepare conflict"
+    );
+
+    // While all MAX_PREPARE slots remain occupied, every pre-slot check MUST
+    // fire BEFORE inflight slot acquisition (never 409 inflight_prepare).
+    let non_agent = send_raw(
+        &client,
+        &real.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(HOST_TOKEN),
+        &[],
+        Some(
+            &json!({
+                "request_key": "real-ord-non-agent",
+                "goal": "host cannot prepare",
+                "capabilities": []
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(non_agent.status, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&non_agent.bytes).unwrap(),
+        json!({"error": {"code": "forbidden"}})
+    );
+
+    let invalid_input = send_raw(
+        &client,
+        &real.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(
+            &json!({
+                "request_key": "real-ord-bad-input",
+                "goal": "",
+                "capabilities": []
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(invalid_input.status, 400);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&invalid_input.bytes).unwrap(),
+        json!({"error": {"code": "invalid_input"}})
+    );
+
+    let dup_caps = send_raw(
+        &client,
+        &real.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(
+            &json!({
+                "request_key": "real-ord-dup-caps",
+                "goal": "duplicate capability check",
+                "capabilities": ["fs_read", "fs_read"]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(dup_caps.status, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&dup_caps.bytes).unwrap(),
+        json!({"error": {"code": "conflict"}})
+    );
+
+    let bad_cap = send_raw(
+        &client,
+        &real.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(
+            &json!({
+                "request_key": "real-ord-bad-cap",
+                "goal": "disallowed capability check",
+                "capabilities": ["shell_exec"]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_cap.status, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bad_cap.bytes).unwrap(),
+        json!({"error": {"code": "forbidden"}})
+    );
+
+    // Release the SQLite write lock promptly and verify all MAX_PREPARE held
+    // requests complete cleanly and release their slots.
+    let _ = lock_stdin.shutdown().await;
+    drop(lock_stdin);
+    let lock_status = timeout(Duration::from_secs(5), lock_child.wait())
+        .await
+        .expect("lock helper must exit cleanly")
+        .expect("wait lock helper");
+    assert!(lock_status.success(), "lock helper failed: {lock_status}");
+
+    for (idx, task) in held_tasks.into_iter().enumerate() {
+        let resp = task.await.expect("join held prepare task");
+        assert_eq!(
+            resp.status,
+            200,
+            "held prepare #{idx} must succeed after SQLite lock release: {}",
+            String::from_utf8_lossy(&resp.bytes)
+        );
+    }
+
+    // 3. Replay conflicts (same key, different goal) MUST release inflight slots.
+    for i in 0..(MAX_PREPARE + 2) {
+        let resp = send_raw(
+            &client,
+            &real.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(
+                &json!({
+                    "request_key": "real-ord-held-0",
+                    "goal": format!("conflicting goal {i}"),
+                    "capabilities": ["fs_read"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, 409, "real serve replay conflict #{i}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&resp.bytes).unwrap(),
+            json!({"error": {"code": "conflict"}}),
+            "replay conflict #{i} must not leak inflight slots"
+        );
+    }
+
+    let fresh_after_conflicts = send_raw(
+        &client,
+        &real.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(
+            &json!({
+                "request_key": "real-ord-after-conflicts",
+                "goal": "fresh prepare after conflicts",
+                "capabilities": ["fs_read"]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        fresh_after_conflicts.status,
+        200,
+        "fresh prepare after conflicts failed (leaked inflight slot?): {}",
+        String::from_utf8_lossy(&fresh_after_conflicts.bytes)
+    );
+
+    // 4. Capacity-rejected prepares at MAX_RUNS MUST also release inflight slots.
+    //    So far the real DB holds 1 (seeded) + MAX_PREPARE (held) + 1 (after_conflicts) runs.
+    let existing_runs = 2 + MAX_PREPARE;
+    let dir = real.stop_into_dir().await;
+    seed_real_runs(&dir.path().join("rsia.sqlite3"), MAX_RUNS - existing_runs);
+    let real_full = RealServe::spawn_in_dir(dir, true).await;
+
+    for i in 0..(MAX_PREPARE + 2) {
+        let resp = send_raw(
+            &client,
+            &real_full.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(
+                &json!({
+                    "request_key": format!("real-ord-over-runs-{i}"),
+                    "goal": "overflow MAX_RUNS on real serve",
+                    "capabilities": ["fs_read"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, 409, "real serve MAX_RUNS overflow #{i}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&resp.bytes).unwrap(),
+            json!({
+                "error": {
+                    "code": "conflict",
+                    "details": {
+                        "item": "runs",
+                        "used": MAX_RUNS,
+                        "limit": MAX_RUNS,
+                        "delta": 1
+                    }
+                }
+            }),
+            "capacity rejection #{i} must report item=runs and release its inflight slot"
+        );
+    }
+
+    // Zero-delta replay of the seeded run still succeeds at MAX_RUNS (proving
+    // none of the MAX_PREPARE + 2 capacity rejections leaked an inflight slot).
+    let replay_at_cap = send_raw(
+        &client,
+        &real_full.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&seeded_body),
+    )
+    .await;
+    assert_eq!(
+        replay_at_cap.status,
+        200,
+        "replay after MAX_RUNS rejections failed: {}",
+        String::from_utf8_lossy(&replay_at_cap.bytes)
+    );
+}
