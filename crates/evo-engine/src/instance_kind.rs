@@ -102,9 +102,11 @@ pub async fn establish_instance_kind(
         (Some(true), InstanceKind::EphemeralEval) => false,
         _ => return Err(InstanceKindError::Mismatch),
     };
-    if session.banks_mismatching(requested).await.map_err(|error| {
-        InstanceKindError::Store(evo_core::Error::Conflict(error.to_string()))
-    })? {
+    if session
+        .banks_mismatching(requested)
+        .await
+        .map_err(|error| InstanceKindError::Store(evo_core::Error::Conflict(error.to_string())))?
+    {
         return Err(InstanceKindError::DataUseMismatch);
     }
     if write {
@@ -128,4 +130,73 @@ pub async fn establish_instance_kind(
     }
     session.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPHEMERAL: InstanceKind = InstanceKind::EphemeralEval;
+    const PERSISTENT: InstanceKind = InstanceKind::PersistentDev;
+
+    async fn records(store: &Store) -> Vec<(String, String)> {
+        let mut session = store.session().await.unwrap();
+        session.instance_kind_records_instance().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_database_keeps_its_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(&root.path().join("db")).await.unwrap();
+        assert!(!forbids_formal(&store).await);
+        establish_instance_kind(&store, "default", EPHEMERAL, false)
+            .await
+            .unwrap();
+        let first = records(&store).await;
+        assert_eq!(first.len(), 1);
+        assert!(forbids_formal(&store).await);
+        // Restart, also under another namespace.
+        establish_instance_kind(&store, "other", EPHEMERAL, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            establish_instance_kind(&store, "default", PERSISTENT, true).await,
+            Err(InstanceKindError::Mismatch)
+        ));
+        assert_eq!(records(&store).await, first);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_existing_database_without_a_record_is_refused_unwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(&root.path().join("db")).await.unwrap();
+        assert!(matches!(
+            establish_instance_kind(&store, "default", EPHEMERAL, true).await,
+            Err(InstanceKindError::Mismatch)
+        ));
+        assert!(records(&store).await.is_empty());
+        establish_instance_kind(&store, "default", PERSISTENT, true)
+            .await
+            .unwrap();
+        assert!(records(&store).await.is_empty());
+        store.close().await;
+    }
+
+    #[test]
+    fn only_one_exact_record_is_trusted() {
+        let row = |body: &str| (INSTANCE_KIND_RECORD_ID.to_owned(), body.to_owned());
+        let good = r#"{"schema_version":"rsia.instance_kind.v1","instance_kind":"ephemeral_eval","created_at_ms":1}"#;
+        assert_eq!(judge(&[]), None);
+        assert_eq!(judge(&[row(good)]), Some(true));
+        assert_eq!(judge(&[row(good), row(good)]), Some(false));
+        for bad in [
+            good.replace("ephemeral_eval", "persistent_dev"),
+            good.replace('}', ",\"x\":1}"),
+            good.replace('}', ",\"created_at_ms\":2}"),
+            "{".to_owned(),
+        ] {
+            assert_eq!(judge(&[row(&bad)]), Some(false), "{bad}");
+        }
+    }
 }

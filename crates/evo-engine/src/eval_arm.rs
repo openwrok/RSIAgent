@@ -159,21 +159,23 @@ pub fn eval_run_id(database: &Path) -> Option<String> {
 
 #[cfg(unix)]
 fn read_arm_file(path: &Path) -> Result<Vec<u8>, EvalArmError> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    // No symlink is followed, and a FIFO cannot stall the open.
-    let mut file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(_) => return refused(1, "arm file cannot be opened as a regular file"),
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    // Checked before the open so a symlink is not followed and a FIFO cannot
+    // stall it; the opened descriptor must then be that same file.
+    let Ok(named) = std::fs::symlink_metadata(path) else {
+        return refused(1, "arm file cannot be inspected");
+    };
+    if !named.is_file() {
+        return refused(1, "arm file is not a regular file");
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return refused(1, "arm file cannot be opened");
     };
     let Ok(metadata) = file.metadata() else {
         return refused(1, "arm file cannot be inspected");
     };
-    if !metadata.is_file() {
-        return refused(1, "arm file is not a regular file");
+    if !metadata.is_file() || metadata.dev() != named.dev() || metadata.ino() != named.ino() {
+        return refused(1, "arm file changed while it was opened");
     }
     if metadata.permissions().mode() & 0o7777 != 0o600 {
         return refused(1, "arm file mode is not 0600");
@@ -315,4 +317,181 @@ pub fn parse_eval_arm(bytes: &[u8], run_id: &str) -> Result<LoadedEvalArm, EvalA
         memory_policy,
         sha256: hash(bytes),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evo_core::contract::resolved_bundle_digest_v4;
+    use serde_json::json;
+
+    const RUN: &str = "a2-l1-20270520-a";
+
+    fn v4_bundle(vector: &str) -> Value {
+        serde_json::from_str::<Value>(vector).unwrap()["input"]["bundle"].clone()
+    }
+
+    fn skill_bundle() -> Value {
+        v4_bundle(include_str!(
+            "../../../conformance-vectors/resolved-bundle/g2-v4-null-policy.json"
+        ))
+    }
+
+    /// The vector bundle with its skill body inherited as empty.
+    fn empty_bundle() -> Value {
+        let mut value = skill_bundle();
+        value["skill"]["content"] = json!("");
+        let parent = value["parent_digest"].clone();
+        let origin = &mut value["origins"][0];
+        assert_eq!(origin["field"], "skill.content");
+        origin["layer"] = json!("parent");
+        origin["op"] = json!("inherit");
+        origin["source_digest"] = parent;
+        origin["value_digest"] = json!(hash(b"\"\""));
+        let mut bundle: ResolvedBundleV4 = serde_json::from_value(value).unwrap();
+        bundle.digest = resolved_bundle_digest_v4(&bundle).unwrap();
+        serde_json::to_value(bundle).unwrap()
+    }
+
+    fn arm(origin: &str, name: &str, skill_id: Value, bundle: Value) -> Value {
+        json!({
+            "schema": EVAL_ARM_SCHEMA,
+            "registration_id": RUN,
+            "audit_genesis_digest": "a".repeat(64),
+            "origin": origin,
+            "arm": name,
+            "eval_arm_skill_id": skill_id,
+            "bundle_digest": bundle["digest"],
+            "bundle": bundle,
+            "memory_policy": null,
+        })
+    }
+
+    fn candidate() -> Value {
+        arm("candidate", "cand_1", json!("cand_1"), skill_bundle())
+    }
+
+    fn item(value: &Value) -> Option<u8> {
+        parse_eval_arm(&serde_json::to_vec(value).unwrap(), RUN)
+            .err()
+            .map(|error| error.item)
+    }
+
+    fn with(mut value: Value, key: &str, new: Value) -> Value {
+        value[key] = new;
+        value
+    }
+
+    #[test]
+    fn a_candidate_arm_loads_with_the_file_digest() {
+        let bytes = serde_json::to_vec_pretty(&candidate()).unwrap();
+        let loaded = parse_eval_arm(&bytes, RUN).unwrap();
+        assert_eq!(loaded.sha256(), hash(&bytes));
+        assert_eq!(loaded.eval_arm_skill_id(), Some("cand_1"));
+        assert!(loaded.memory_policy().is_none());
+    }
+
+    #[test]
+    fn item_1_refuses_shape_duplicates_and_unknown_fields() {
+        assert_eq!(item(&with(candidate(), "extra", json!(1))), Some(1));
+        let mut missing = candidate();
+        missing.as_object_mut().unwrap().remove("memory_policy");
+        assert_eq!(item(&missing), Some(1));
+        let text = serde_json::to_string(&candidate()).unwrap();
+        let duplicated = text.replacen('{', "{\"arm\":\"cand_1\",", 1);
+        let error = parse_eval_arm(duplicated.as_bytes(), RUN).unwrap_err();
+        assert_eq!(error.item, 1);
+    }
+
+    #[test]
+    fn item_2_refuses_another_registration() {
+        let other = with(candidate(), "registration_id", json!("other"));
+        assert_eq!(item(&other), Some(2));
+    }
+
+    #[test]
+    fn item_3_refuses_a_changed_bundle_or_missing_skill_id() {
+        let mut changed = candidate();
+        changed["bundle"]["skill"]["content"] = json!("Fixture V4 bodx.");
+        assert_eq!(item(&changed), Some(3));
+        let other = with(candidate(), "bundle_digest", json!("b".repeat(64)));
+        assert_eq!(item(&other), Some(3));
+        let unnamed = with(candidate(), "eval_arm_skill_id", Value::Null);
+        assert_eq!(item(&unnamed), Some(3));
+    }
+
+    #[test]
+    fn item_4_bounds_the_policy() {
+        let policy = |k1: u32| {
+            json!({"schema":"rsia.memory_policy.v1",
+                "bm25plus":{"k1_milli":k1,"b_milli":750,"delta_milli":1000},
+                "max_delivered":5,"max_context_bytes":4096})
+        };
+        assert_eq!(
+            item(&with(candidate(), "memory_policy", policy(2000))),
+            None
+        );
+        assert_eq!(
+            item(&with(candidate(), "memory_policy", policy(2001))),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn item_5_ties_origin_to_bundle_skill_id_and_arm() {
+        let zero = arm("zero_skill", "A", Value::Null, empty_bundle());
+        assert_eq!(item(&zero), None);
+        let id = format!("static-{}", "0".repeat(32));
+        let fixed = arm("static_harness", "B1", json!(id), skill_bundle());
+        assert_eq!(item(&fixed), None);
+        for refused in [
+            arm("zero_skill", "A", Value::Null, skill_bundle()),
+            arm("zero_skill", "A", json!("cand_1"), empty_bundle()),
+            arm("static_harness", "B1", json!(id), empty_bundle()),
+            arm("static_harness", "A", json!(id), skill_bundle()),
+            arm("static_harness", "B1", json!("cand_1"), skill_bundle()),
+            arm("candidate", "B1", json!("cand_1"), skill_bundle()),
+            with(candidate(), "origin", json!("other")),
+        ] {
+            // A skill bundle without an id already fails at item 3.
+            let expected = if refused["eval_arm_skill_id"].is_null()
+                && refused["bundle"]["skill"]["content"] != json!("")
+            {
+                3
+            } else {
+                5
+            };
+            assert_eq!(item(&refused), Some(expected), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_run_id_comes_from_the_data_directory() {
+        let path = |text: &str| eval_run_id(Path::new(text));
+        assert_eq!(path("/nowhere/run-1/db").as_deref(), Some("run-1"));
+        assert_eq!(
+            path("/nowhere/run-1/instances/abc/db").as_deref(),
+            Some("run-1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_private_regular_file_is_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join(RUN).join("db");
+        let file = root.path().join("arm.json");
+        std::fs::write(&file, serde_json::to_vec(&candidate()).unwrap()).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o600);
+        load_eval_arm(&file, &database).unwrap();
+        let link = root.path().join("link.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(load_eval_arm(&link, &database).unwrap_err().item, 1);
+        mode(0o640);
+        assert_eq!(load_eval_arm(&file, &database).unwrap_err().item, 1);
+    }
 }

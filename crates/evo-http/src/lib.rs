@@ -540,6 +540,7 @@ impl PrepareConfigTable {
 pub struct HealthControl {
     shutting_down: Arc<AtomicBool>,
     reachability: Option<ReachabilityState>,
+    eval_arm_sha256: Option<String>,
 }
 
 impl HealthControl {
@@ -555,7 +556,16 @@ impl HealthControl {
         Self {
             shutting_down: Arc::new(AtomicBool::new(false)),
             reachability: Some(reachability),
+            eval_arm_sha256: None,
         }
+    }
+
+    /// The SHA-256 of the evaluation arm file loaded at startup, reported by
+    /// `/v2/health` (plan2:D-56).
+    #[must_use]
+    pub fn with_eval_arm_sha256(mut self, sha256: Option<String>) -> Self {
+        self.eval_arm_sha256 = sha256;
+        self
     }
 
     pub fn start_shutdown(&self) {
@@ -900,7 +910,7 @@ async fn v2_health(
         credential_isolation: "attribution_only".to_string(),
         self_approval_prevented,
         credential_reachability,
-        eval_arm_sha256: None,
+        eval_arm_sha256: health.eval_arm_sha256.clone(),
         memory_banks: None,
         delivery_mismatch: None,
     }))
