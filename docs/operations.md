@@ -104,6 +104,87 @@ including the warning not to freeze the old `profile_id`.
 To check a provider record, compare its `transport_code_digest` with the SHA-256 of
 `crates/evo-engine/src/bounded_chat.rs` in the source your programs were built from.
 
+## What a revocation leaves behind
+
+This is about memory (plan2:D-77, plan2:K-19). For candidates, packages and evaluations see
+[Revocation cleanup](known-limits.md#revocation-cleanup).
+
+A revoked source is refused for use at once. Its stored text is cleared by the cleanup job.
+`cleanup_state: complete` means that no row that can still be queried holds text derived only from
+that source. **It does not mean that the text is gone from the disk.**
+
+- **Cleared:** the three text columns of each reached row of `memory_records`
+  (`narrative_summary`, `own_details`, `inherited_details_block`), the patches in
+  `code_rounds.patch_blob`, and the rows of `memory_token_postings` for those records. If the
+  source is a service run, also its `goal`, the stored response in `idempotency`, and the patches
+  of all its code rounds. Patches cannot be recovered. Revoking a single memory record directly
+  does not guarantee clearing code-round patches written in the same ingest; to clear every patch
+  of that run, revoke the service run itself.
+- **Kept, without text:** the digest columns (`content_sha256`, `signal_sha256`,
+  `payload_sha256`, `original_patch_sha256`, `redacted_patch_sha256`, `worktree_state_sha256`,
+  `request_payload_sha256`, `memory_context_sha256`, `request_digest`, `first_response_digest`,
+  `acceptance_attestation_digest`, `ns_revoke_digest`, `policy_digest`); the first response of an
+  ingest in `memory_ingests.first_response_json`, which holds ids and counts — replaying
+  `ingest_trace` with the same idempotency key returns that stored first response and does not
+  reflect subsequent revocations; the ids, times and
+  owners in `memory_recall_receipts`, `memory_recall_receipt_items`, `memory_diff_events`,
+  `memory_ingests`, `memory_promotions` and `memory_snapshots`; and `rsia.memory_acceptance.v1`
+  records. Someone who can guess a short text can check the guess against its digest.
+- **May remain on the medium:** old content in free pages of the SQLite file, in the write-ahead
+  log and on the storage device. Backups made before the revocation and exported files are not
+  changed either.
+- **Copies outside the engine:** memory text that a host has already put into a session stays in
+  the host's own session record; for Claude Code that is the file `transcript_path` names. Delete
+  that session with the host's own means. A session started after the revocation does not get the
+  record.
+
+## Physical erasure boundary of `rsia restore-scrub`
+
+When an operator restores a backup and runs offline `rsia restore-scrub`, the scrub enables
+`PRAGMA secure_delete = ON`, compacts the database with `VACUUM`, and runs
+`PRAGMA wal_checkpoint(TRUNCATE)` before verifying the result. After `rsia restore-scrub` succeeds,
+revoked text is absent from the raw bytes of the three SQLite files inside the restored data
+directory (the main database file, `-wal`, and `-shm`).
+
+That physical erasure guarantee applies **only** to those three files inside the restored data
+directory. It does **not** cover older backup files, physical storage-device or filesystem layers
+(such as SSD wear-leveling blocks or copy-on-write snapshots), or free pages left behind by routine
+online revocation cleanup before an offline restore scrub.
+
+Every restore produced by `scripts/restore_backup.py` — **including restores with zero new
+revocations** — requires `rsia restore-scrub` before the service can start (`plan2:AM-47`,
+`plan2:A1-03`). Before publishing, `scripts/restore_backup.py` sets the SQLite database header
+field `PRAGMA user_version = 1` inside staging so the pending-scrub marker travels with the
+database file itself; `rsia restore-scrub` clears `PRAGMA user_version = 0` atomically inside its
+final post-verification transaction and also writes `restore.scrub.json` as a local receipt. While
+`PRAGMA user_version` is non-zero, every production opener (`rsia serve`, `rsia mcp`,
+`formal_local_host`, `rsia upgrade-snapshot`, `Store::open`) and `backup.create` refuse with a
+non-zero exit code and zero writes.
+
+`rsia restore-scrub` also rotates `bank_epoch_id` for every memory bank; clients holding cached
+epochs must re-fetch the current bank epoch after a restore.
+
+Running `scripts/restore_backup.py`:
+
+- **Default (one-step restore + scrub):** pass `--rsia-bin /path/to/rsia` or export
+  `RSIA_BIN=/path/to/rsia`. Without `--rsia-bin` / `RSIA_BIN` (and without `--defer-scrub`), the
+  script refuses upfront with zero writes. For large databases, increase the scrub timeout with
+  `--scrub-timeout <seconds>` (default `1800`).
+- **Two-step restore or manual recovery:** pass `--defer-scrub` to publish the restored directory
+  with `PRAGMA user_version = 1` still set (the service cannot start yet). Whenever `--defer-scrub`
+  was used, or if `rsia restore-scrub` was interrupted or timed out, run the scrub manually (it is
+  safe to re-run until it succeeds):
+
+  ```sh
+  rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>
+  ```
+
+- **Interrupted staging directories:** if `scripts/restore_backup.py` is terminated abruptly (for
+  example by `SIGKILL` or power loss) before publishing, a leftover `.dest.restore-*` staging
+  directory next to `--dest` may still contain unscrubbed revoked text. Subsequent runs of
+  `scripts/restore_backup.py` warn on `stderr` when `.dest.restore-*` directories exist next to
+  `--dest`; remove them once you confirm no restore is active.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.
@@ -261,3 +342,18 @@ OnUnitActiveSec=15m
 [Install]
 WantedBy=timers.target
 ```
+
+## Management CLI credentials and request digest (`rsia manage`)
+
+`rsia manage` loads the admin bearer token from the OS keychain under entry `rsia-admin:<namespace>` first (macOS `/usr/bin/security`, Linux `/usr/bin/secret-tool`), falling back to `RSIA_MANAGEMENT_TOKEN` (logging `credential_source=env` on stderr) only when the entry or backend is unavailable, and exiting with code `6` (`credential_access_denied`) when keychain access is denied (plan2:D-49, plan2:H2-08, plan2:RV-116, plan2:RV-128).
+
+- **Transport safety for OS keychain credentials:** when `--url` uses plaintext `http://` with a non-loopback host, `rsia manage` refuses to read the OS keychain before invoking any keychain helper and exits `2` (`use https:// or a loopback address`). Legacy `RSIA_MANAGEMENT_TOKEN` environment usage is unchanged.
+- **Request digest canonicalization:** `--expect-digest` verifies `SHA-256(JCS(body))` per RFC 8785 before reading credentials or opening network connections (exiting `5` on mismatch); integer literals outside the RFC 8785 safe integer range (`-(2^53 - 1)` to `2^53 - 1`) are rejected.
+
+## Optimization step terminal staging failures, retries, and upgrades
+
+- An `optimization.step` job that fails while staging its terminal candidate finishes `blocked` with `error_code` `"blocked_partial_commit"` (distinct from pre-reservation zero-spend refusals such as `"step_error_conflict"`): its reflection, ranking, and development evaluation calls have already been dispatched and charged to the root budget without producing a staged candidate (plan2:D-122, plan2:H2-11).
+- Re-submitting `optimization.step` with the same `request_key` is idempotent and returns that recorded terminal job record without re-running the step, staging a candidate, or incurring additional charges.
+- Retrying with a new `request_key` starts a fresh `optimization.step` job that executes and pays for the entire step again.
+- Drain all queued and in-flight management jobs to terminal states before stopping and upgrading `rsia`: legacy `v1` `optimization.step` jobs left queued across an upgrade are blocked without running (`"optimization_backend_unconfigured"`), and jobs bound to development controls or provider registrations from an earlier build are refused by build-digest checks (plan2:D-123, plan2:D-124).
+

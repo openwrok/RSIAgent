@@ -1,4 +1,4 @@
-//! Real-process `rsia serve` tests verifying D-59 item 2 two-surface selection
+//! Real-process `rsia serve` tests verifying plan2:D-59 item 2 two-surface selection
 //! across restarts (plan2:D-59, plan2:MT-20, plan2:MT-21).
 
 #![cfg(unix)]
@@ -490,7 +490,7 @@ async fn seed_expired_certified_surface(
     session.commit().await.unwrap();
 }
 
-/// Real `rsia serve` process test for D-59 item 2 & 3:
+/// Real `rsia serve` process test for plan2:D-59 item 2 & 3:
 /// 1. Active certified surfaces beat higher-audit-seq uncertified surfaces and
 ///    enable certified `claude-code` selection.
 /// 2. Expired certifications fall back to uncertified non-claude surfaces or

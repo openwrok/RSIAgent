@@ -177,6 +177,54 @@ pub(crate) async fn verify_registered_projection_runner_control(
                     Err(_) => {}
                 }
             }
+            Some(super::model_projection::MODEL_PROJECTION_CONTROL_SCHEMA) => {
+                let Ok(record) = serde_json::from_value::<
+                    super::model_projection::ModelProjectionControlV1,
+                >(payload.clone()) else {
+                    continue;
+                };
+                if record.namespace != ctx.namespace()
+                    || record.runner_digest != runner_contract_digest
+                {
+                    continue;
+                }
+                if super::model_projection::validate_control_envelope(
+                    &artifact_id,
+                    CONTROL_KIND,
+                    payload.clone(),
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let closure = session
+                    .upstream_closure(ctx, &[("artifact", artifact_id.as_str())], 256)
+                    .await?;
+                if closure
+                    .iter()
+                    .any(|node| node.tombstone.is_some() || node.redacted)
+                {
+                    saw_revoked = true;
+                    continue;
+                }
+                let live = if record.source_ids.is_empty() {
+                    Ok(())
+                } else {
+                    let watermark = session
+                        .watermark(ctx)
+                        .await?
+                        .and_then(|(seq, _)| u64::try_from(seq).ok())
+                        .unwrap_or(0);
+                    require_live_sources(session, ctx, &record.source_ids, watermark).await
+                };
+                match live {
+                    Ok(()) => return Ok(record.id),
+                    Err(Error::Forbidden) => {
+                        saw_revoked = true;
+                    }
+                    Err(_) => {}
+                }
+            }
             Some(super::DEVELOPMENT_CONTROL_SCHEMA)
                 if payload["runner_digest"].as_str() == Some(runner_contract_digest) =>
             {
@@ -346,6 +394,105 @@ struct ConfigControl {
     record: ConfigProjectionControlV1,
     cases: Vec<GeneratedConfigCase>,
     digest: String,
+    step_control: Option<crate::step_control::DevelopmentStepControlV1>,
+}
+
+/// Validates a stored `ConfigProjectionControlV1` purely for structural and
+/// embedded-material self-consistency without comparing against the current
+/// build's contract/catalog digests (plan2:D-97, plan2:D-123). Historical
+/// reads, accounting, and settlement use this; new work additionally calls
+/// [`check_config_control_matches_current_build`].
+pub(crate) fn validate_config_control_record(record: &ConfigProjectionControlV1) -> Result<String> {
+    if record.schema_version != CONFIG_PROJECTION_CONTROL_SCHEMA {
+        return Err(Error::Conflict(
+            "config development control schema invalid".into(),
+        ));
+    }
+    for value in [
+        &record.id,
+        &record.namespace,
+        &record.billing_scope,
+        &record.root_budget_id,
+        &record.executor_actor,
+        &record.grader_actor,
+        &record.proposer_actor,
+        &record.manifest_id,
+    ] {
+        identifier(value)?;
+    }
+    if BTreeSet::from([
+        record.executor_actor.as_str(),
+        record.grader_actor.as_str(),
+        record.proposer_actor.as_str(),
+    ])
+    .len()
+        != 3
+    {
+        return Err(Error::Conflict(
+            "config development control actors invalid".into(),
+        ));
+    }
+    for value in [
+        &record.environment_digest,
+        &record.rules_digest,
+        &record.tools_digest,
+        &record.runner_digest,
+        &record.target_digest,
+        &record.oracle_digest,
+        &record.grader_digest,
+        &record.profile_digest,
+        &record.manifest_digest,
+    ] {
+        digest(value, "config development digest")?;
+    }
+    if record.evidence_scope != DevelopmentEvidenceScope::RegisteredPureFunctionExecution {
+        return Err(Error::Conflict(
+            "config development evidence scope invalid".into(),
+        ));
+    }
+    let self_profile_digest = record.profile.digest_against(&record.materials)?;
+    if record.profile_digest != self_profile_digest
+        || record.manifest()?.digest != record.manifest_digest
+    {
+        return Err(Error::Conflict(
+            "config development control materials or manifest corrupt".into(),
+        ));
+    }
+    for source in &record.source_ids {
+        identifier(source)?;
+    }
+    if record.source_ids.windows(2).any(|ids| ids[0] >= ids[1]) {
+        return Err(Error::Conflict(
+            "config development control source_ids invalid".into(),
+        ));
+    }
+    valid_time(record.created_at_unix_seconds)?;
+    fingerprint(record)
+}
+
+/// Distinguishes a self-consistent stored `ConfigProjectionControlV1` whose
+/// contract/catalog differs from the current build (`development_control_code_changed`)
+/// from a corrupted record whose own digests or fields fail self-consistency
+/// (plan2:D-97, plan2:D-123).
+pub(crate) fn check_config_control_matches_current_build(
+    ctx: &Context,
+    id: &str,
+    record: &ConfigProjectionControlV1,
+) -> Result<()> {
+    if record.id != id || record.namespace != ctx.namespace() {
+        return Err(Error::Conflict(
+            "config development control identity invalid".into(),
+        ));
+    }
+    validate_config_control_record(record)?;
+    // Self-consistency passed: any remaining mismatch with `ConfigControl::decode`
+    // is a build/contract version change (`development_control_code_changed`).
+    if ConfigControl::decode(record.clone()).is_err() {
+        return Err(Error::Conflict(
+            crate::compiler_derivation::DEVELOPMENT_CONTROL_CODE_CHANGED_CODE.into(),
+        ));
+    }
+    Ok(())
 }
 
 impl ConfigControl {
@@ -446,6 +593,7 @@ impl ConfigControl {
             record,
             cases,
             digest,
+            step_control: None,
         })
     }
 
@@ -478,13 +626,44 @@ impl ConfigControl {
     }
 }
 
+async fn require_config_control_live_sources(
+    s: &mut Session,
+    ctx: &Context,
+    c: &ConfigControl,
+    watermark: u64,
+) -> Result<()> {
+    if c.step_control.is_some() {
+        crate::step_control::require_step_sources_live_in_session(s, ctx, &c.record.source_ids)
+            .await?;
+        let actual = s
+            .watermark(ctx)
+            .await?
+            .ok_or_else(|| Error::Conflict("missing source revoke watermark".into()))?;
+        if u64::try_from(actual.0).ok() != Some(watermark) {
+            return Err(Error::Conflict("source revoke watermark changed".into()));
+        }
+        return Ok(());
+    }
+    require_live_sources(s, ctx, &c.record.source_ids, watermark).await
+}
+
 async fn need_config_control(s: &mut Session, ctx: &Context, id: &str) -> Result<ConfigControl> {
-    identifier(id)?;
-    let value: serde_json::Value = need_record(s, ctx, CONTROL_KIND, id).await?;
-    let record = serde_json::from_value(value).map_err(|_| Error::Forbidden)?;
-    let control = ConfigControl::decode(record)?;
-    if control.record.id != id || control.record.namespace != ctx.namespace() {
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        s,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::ConfigProjection(record) = resolved.base else {
         return Err(Error::Forbidden);
+    };
+    let mut control = ConfigControl::decode(*record)?;
+    if let Some(step) = resolved.step_control {
+        control.record.id = step.id.clone();
+        control.record.source_ids = step.source_ids.clone();
+        control.digest = resolved.effective_digest;
+        control.step_control = Some(step);
     }
     Ok(control)
 }
@@ -599,6 +778,87 @@ async fn register_config_projection_control_in_session(
     Ok(())
 }
 
+/// Registers a basic config-projection control inside a management job write
+/// transaction (plan2:D-58, plan2:D-123). Requires empty `source_ids`, checks
+/// the persisted root budget, and returns `(control_digest, already_registered)`
+/// with zero control writes when an identical control (modulo `created_at_unix_seconds`)
+/// is already stored under the same id.
+pub(crate) async fn register_config_projection_control_from_management_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    record: ConfigProjectionControlV1,
+) -> Result<(String, bool)> {
+    ctx.require(&[Role::Admin])?;
+    let control = ConfigControl::decode(record)?;
+    let c = &control.record;
+    if c.namespace != ctx.namespace()
+        || ctx.actor() == c.executor_actor
+        || ctx.actor() == c.grader_actor
+    {
+        return Err(Error::Forbidden);
+    }
+    if !c.source_ids.is_empty() {
+        return Err(Error::Invalid(
+            "basic development control must have empty source_ids".into(),
+        ));
+    }
+    let root = s
+        .root_budget(ctx, &c.billing_scope)
+        .await?
+        .ok_or(Error::Budget)?;
+    if root.root_budget_id != c.root_budget_id {
+        return Err(Error::Conflict(
+            "control root budget differs from the persisted billing scope".into(),
+        ));
+    }
+    if let Some(old_value) = get_record::<serde_json::Value>(s, ctx, CONTROL_KIND, &c.id).await? {
+        let old: ConfigProjectionControlV1 = serde_json::from_value(old_value).map_err(|_| {
+            Error::Conflict("development control already registered with different content".into())
+        })?;
+        let old_decoded = ConfigControl::decode(old.clone()).map_err(|_| {
+            Error::Conflict("development control already registered with different content".into())
+        })?;
+        let mut expected = c.clone();
+        expected.created_at_unix_seconds = old.created_at_unix_seconds;
+        if serde_json::to_value(&old).map_err(|_| Error::Internal)?
+            != serde_json::to_value(&expected).map_err(|_| Error::Internal)?
+        {
+            return Err(Error::Conflict(
+                "development control already registered with different content".into(),
+            ));
+        }
+        if s.active_root_stage_plan(ctx, &c.billing_scope)
+            .await?
+            .is_some()
+        {
+            s.record_root_stage_plan_control(
+                ctx,
+                &c.billing_scope,
+                CONTROL_KIND,
+                &c.id,
+                &old_decoded.digest,
+            )
+            .await?;
+        }
+        return Ok((old_decoded.digest, true));
+    }
+    register_config_projection_control_in_session(s, ctx, &control).await?;
+    if s.active_root_stage_plan(ctx, &c.billing_scope)
+        .await?
+        .is_some()
+    {
+        s.record_root_stage_plan_control(
+            ctx,
+            &c.billing_scope,
+            CONTROL_KIND,
+            &c.id,
+            &control.digest,
+        )
+        .await?;
+    }
+    Ok((control.digest, false))
+}
+
 pub async fn load_config_projection_control(
     store: &Store,
     ctx: &Context,
@@ -615,7 +875,8 @@ pub(super) async fn management_control_in_session(
     ctx: &Context,
     id: &str,
 ) -> Result<super::ManagementControl> {
-    let record = need_config_control(s, ctx, id).await?.record;
+    let control = need_config_control(s, ctx, id).await?;
+    let record = control.record;
     Ok(super::ManagementControl {
         manifest: record.manifest()?,
         id: record.id,
@@ -629,6 +890,8 @@ pub(super) async fn management_control_in_session(
         grader_digest: record.grader_digest,
         rules_digest: record.rules_digest,
         tools_digest: record.tools_digest,
+        source_ids: record.source_ids,
+        step_control: control.step_control,
     })
 }
 
@@ -843,7 +1106,7 @@ async fn replay_bundles(
     request: &DevelopmentRunRequest,
 ) -> Result<Box<ConfigBundles>> {
     c.bind(request)?;
-    crate::boxed(|| require_live_sources(s, ctx, &c.record.source_ids, request.revoke_watermark))
+    crate::boxed(|| require_config_control_live_sources(s, ctx, c, request.revoke_watermark))
         .await?;
     let (request_fact_id, practice_closure) =
         crate::boxed(|| require_request_fact(s, ctx, c, request)).await?;
@@ -1911,10 +2174,8 @@ async fn record_side(
     let receipt_id =
         config_projection_execution_receipt_id(&request.request_id, &task.task_id, side)?;
     let mut s = crate::boxed(|| store.session()).await?;
-    crate::boxed(|| {
-        require_live_sources(&mut s, ctx, &c.record.source_ids, request.revoke_watermark)
-    })
-    .await?;
+    crate::boxed(|| require_config_control_live_sources(&mut s, ctx, c, request.revoke_watermark))
+        .await?;
     let call = crate::boxed(|| s.budget_call(ctx, &c.record.billing_scope, &call_id))
         .await?
         .ok_or(Error::NotFound)?;
@@ -2500,10 +2761,10 @@ impl DevRunner for ConfigProjectionDevelopmentRunner {
         .await?
         {
             crate::boxed(|| {
-                require_live_sources(
+                require_config_control_live_sources(
                     &mut s,
                     &self.executor,
-                    &c.record.source_ids,
+                    &c,
                     request.revoke_watermark,
                 )
             })
@@ -2567,8 +2828,17 @@ impl crate::monitoring::ConsolidationDevRunner for ConfigProjectionDevelopmentRu
 }
 
 pub(crate) async fn is_config_control(s: &mut Session, ctx: &Context, id: &str) -> Result<bool> {
-    let raw: serde_json::Value = need_record(s, ctx, CONTROL_KIND, id).await?;
-    Ok(raw["schema_version"] == CONFIG_PROJECTION_CONTROL_SCHEMA)
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        s,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    Ok(matches!(
+        resolved.base,
+        crate::step_control::ResolvedBaseControl::ConfigProjection(_)
+    ))
 }
 
 pub(super) fn validate_control_envelope(
@@ -2697,16 +2967,49 @@ pub(super) async fn verify_observed_report_in_session(
             ));
         }
     }
-    let sources: BTreeSet<_> = observed
-        .dependencies
-        .iter()
-        .filter(|edge| edge.kind == "run")
-        .map(|edge| edge.id.as_str())
-        .collect();
-    if sources != c.record.source_ids.iter().map(String::as_str).collect() {
-        return Err(Error::Conflict(
-            "development observation sources differ from the registered control".into(),
-        ));
+    if let Some(step) = &c.step_control {
+        let observed_runs: Vec<String> = observed
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind == "run")
+            .map(|edge| edge.id.clone())
+            .collect();
+        let candidate_closure_runs: Vec<String> = bundles
+            .candidate
+            .binding
+            .closure
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "run")
+            .map(|node| node.id.clone())
+            .collect();
+        let parent_source_set_l = crate::step_control::parent_source_set_l_in_session(
+            s,
+            ctx,
+            &bundles.candidate.input.profile.parent_digest,
+        )
+        .await?;
+        crate::step_control::verify_step_observation_gate_in_session(
+            s,
+            ctx,
+            &step.id,
+            &observed_runs,
+            &candidate_closure_runs,
+            &parent_source_set_l,
+        )
+        .await?;
+    } else {
+        let sources: BTreeSet<_> = observed
+            .dependencies
+            .iter()
+            .filter(|edge| edge.kind == "run")
+            .map(|edge| edge.id.as_str())
+            .collect();
+        if sources != c.record.source_ids.iter().map(String::as_str).collect() {
+            return Err(Error::Conflict(
+                "development observation sources differ from the registered control".into(),
+            ));
+        }
     }
     for edge in observed
         .dependencies

@@ -1,6 +1,7 @@
 //! Default-build verification that the master extraction kill-switch keeps
 //! `extract_if_enabled` closed with zero work and zero writes even when a
 //! caller passes `extraction_enabled = true` (plan2:D-39, plan2:A1-07).
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role};
 use evo_engine::memory_extract::candidates::{
     EXTRACTION_RULES_FINAL, extract_if_enabled, work_done,
@@ -52,6 +53,7 @@ fn failing_exec() -> Vec<TraceEvent> {
 #[tokio::test]
 async fn extraction_killswitch_refuses_both_false_and_true_with_zero_work_and_zero_writes() {
     const { assert!(!EXTRACTION_RULES_FINAL) };
+    assert!(ExtractionPermit::acquire().is_none());
 
     let dir = tempdir().unwrap();
     let store = Store::open(&dir.path().join("killswitch.sqlite3"))

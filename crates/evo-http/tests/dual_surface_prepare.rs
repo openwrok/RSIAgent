@@ -1,5 +1,5 @@
 //! In-process HTTP integration tests for multi-identity dual-surface
-//! `PrepareConfigTable`, strict D-59/MT-20 invariants, MT-10(1)-(2) pointer
+//! `PrepareConfigTable`, strict plan2:D-59/MT-20 invariants, MT-10(1)-(2) pointer
 //! non-fallback isolation, and MT-21(5) zero audit-scan prepare hot path
 //! (plan2:D-59, plan2:MT-10, plan2:MT-20, plan2:MT-21).
 

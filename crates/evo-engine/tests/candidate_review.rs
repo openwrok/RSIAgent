@@ -1,5 +1,7 @@
 //! Head-only stored-review acceptance; the old-API HTTP parent baseline is
 //! separately preserved by ROOT. All writes below are isolated fixture setup.
+#[path = "support/memory_record.rs"]
+mod memory_record;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -104,6 +106,7 @@ use evo_storage::budget::{
     RootStagePlanBindRequest, UsageCharge,
 };
 use evo_storage::lifecycle::{REVOKE_TOMBSTONE_SCHEMA, RevokeTombstone};
+use evo_storage::sqlx::Connection;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -3006,4 +3009,143 @@ async fn historical_formal_review_discloses_legacy_without_hiding_material_error
         ag163_image(&fx.path) == damaged_before,
         "material-error review repaired or rewrote original history"
     );
+}
+
+/// The stored preparation fact of a fixture, under the pre-binding digest rule so
+/// that a test can change it and keep its input digest consistent.
+async fn stored_preparation(fixture: &MaterialFixture<CurrentReleaseCandidateRecord>) -> StageFact {
+    let edits = head_replace(&fixture.parent);
+    let stored = seed_current_edit(fixture, edits).await;
+    pre_binding_facts(fixture, &stored).0
+}
+
+#[tokio::test]
+async fn a_memory_record_dependency_is_read_from_its_table_and_needs_its_edge() {
+    let fixture = material_fixture_current(parent()).await;
+    let mut fact = stored_preparation(&fixture).await;
+    replace_fact(&fixture, &fact).await;
+    let record = memory_record::memory_record(&fixture.store, NS).await;
+    fact.dependencies.push(StageDependency {
+        kind: "memory_record".into(),
+        id: record.clone(),
+    });
+    let id = fact.artifact_id.clone();
+    let read = || review(&fixture, ReviewKind::StageFact, &id, ReviewDetail::Metadata);
+
+    let mut session = fixture.store.session().await.unwrap();
+    session
+        .put(
+            &fixture.admin,
+            "artifact",
+            &id,
+            fixture.admin.actor(),
+            &fact,
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let response = read().await;
+    assert!(response.payload.is_none());
+    assert!(response.gaps.contains(&ReviewGap::ReferenceUnavailable));
+
+    replace_fact(&fixture, &fact).await;
+    assert!(read().await.payload.is_some());
+
+    let mut connection = evo_storage::sqlx::SqliteConnection::connect(&format!(
+        "sqlite://{}",
+        fixture.db_path.display()
+    ))
+    .await
+    .unwrap();
+    let text = "UPDATE memory_records SET narrative_summary=?";
+    let set = |value: &'static str| evo_storage::sqlx::query(text).bind(value);
+    set("another text").execute(&mut connection).await.unwrap();
+    assert!(read().await.payload.is_none());
+    set("stored record text")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    assert!(read().await.payload.is_some());
+
+    memory_record::revoke_record(&fixture.store, NS, &record).await;
+    let response = read().await;
+    assert!(response.payload.is_none());
+    assert!(response.gaps.contains(&ReviewGap::SourceChanged));
+}
+
+#[tokio::test]
+async fn a_memory_record_dependency_that_is_not_stored_is_refused() {
+    let fixture = material_fixture_current(parent()).await;
+    let mut fact = stored_preparation(&fixture).await;
+    fact.dependencies.push(StageDependency {
+        kind: "memory_record".into(),
+        id: format!("memrec_{}", "0".repeat(32)),
+    });
+    replace_fact(&fixture, &fact).await;
+    let response = review(
+        &fixture,
+        ReviewKind::StageFact,
+        &fact.artifact_id,
+        ReviewDetail::Metadata,
+    )
+    .await;
+    assert!(response.payload.is_none());
+    assert!(response.gaps.contains(&ReviewGap::ReferenceUnavailable));
+}
+
+#[tokio::test]
+async fn step_prepared_review_accepts_max_suggestions_up_to_constant_and_refuses_zero_or_above() {
+    let fixture = material_fixture_current(parent()).await;
+    let stored = seed_current_edit(&fixture, head_replace(&fixture.parent)).await;
+
+    for (max_suggestions, should_accept) in
+        [(0usize, false), (4, true), (5, true), (8, true), (9, false)]
+    {
+        let mut prepared = stored.prepared.clone();
+        prepared.payload["context"]["max_suggestions"] = json!(max_suggestions);
+        let mut stripped = prepared.payload.clone();
+        let fields = stripped.as_object_mut().unwrap();
+        fields.remove("compiler_request");
+        fields.remove("compiler_binding");
+        prepared.input_digest =
+            fingerprint(&(fingerprint(&stripped).unwrap(), &stored.binding)).unwrap();
+        let prepared = prepared.seal().unwrap();
+        replace_fact(&fixture, &prepared).await;
+
+        let before = catalog(&fixture.db_path);
+        let response = review(
+            &fixture,
+            ReviewKind::StageFact,
+            &prepared.artifact_id,
+            ReviewDetail::Exact,
+        )
+        .await;
+        assert_eq!(
+            catalog(&fixture.db_path),
+            before,
+            "review changed the catalog for max_suggestions={max_suggestions}"
+        );
+        if should_accept {
+            assert!(
+                !response.gaps.contains(&ReviewGap::MaterialInvalid),
+                "max_suggestions={max_suggestions} should be accepted, got gaps {:?}",
+                response.gaps
+            );
+            assert!(
+                response.payload.is_some(),
+                "max_suggestions={max_suggestions} returned no payload: {:?}",
+                response.gaps
+            );
+        } else {
+            assert!(
+                response.gaps.contains(&ReviewGap::MaterialInvalid),
+                "max_suggestions={max_suggestions} must fail with MaterialInvalid, got {:?}",
+                response.gaps
+            );
+            assert!(
+                response.payload.is_none(),
+                "max_suggestions={max_suggestions} must return no payload"
+            );
+        }
+    }
 }

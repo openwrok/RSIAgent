@@ -1,4 +1,4 @@
-// Stand-in for `rsia serve`: GET /v2/health and the twelve view operations.
+// Stand-in for `rsia serve`: GET /v2/health and the thirteen view operations.
 // Also used by hand:  node frontend/hub/tests/mock-serve.mjs <port> <token>
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -16,6 +16,13 @@ const release = {
   approved_by: 'admin', expected_parent_release_id: null, expected_pointer_epoch: 0, state: 'active',
   approval_presence: 'enforced', canary_presence: 'unenforced', activate_presence: 'unenforced',
   edit_manifest_digest: HEX,
+};
+
+const finding = {
+  finding_key: '6eccdad8cb42bf528e096161672c94b6', kind: 'budget_low', severity: 'warn',
+  subject_id: 'scope.dev', occurrence: 'auth-0001',
+  summary: 'billing_scope scope.dev used 85% of limit', since_ms: 1_700_000_000_000,
+  acked: false, ack: null,
 };
 
 export const RESPONSES = {
@@ -42,6 +49,7 @@ export const RESPONSES = {
   'view.memory.banks': page([], { as_of_seq: 0 }),
   'view.memory.records': page([], { as_of_seq: 0 }),
   'view.memory.recall': page([], { as_of_seq: 0 }),
+  'view.findings.list': page([finding], { truncated_kinds: [] }),
 };
 
 export const HEALTH = {

@@ -2813,7 +2813,7 @@ const ALLOWED_STATUSES: &[&str] = &[
 const EXECUTION_REQUIRED_ABOVE_PR: u64 = 141;
 
 /// Two repositories own records and their pull request numbers are independent sequences, so a
-/// pull request is identified by owner and number, never by the number alone (A0A-13, D-101).
+/// pull request is identified by owner and number, never by the number alone (plan2:A0A-13, plan2:D-101).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PrOwner {
     /// The historical repository, acosmi/RSIAgent.
@@ -10105,7 +10105,7 @@ fn every_canonical_pull_request_requires_execution() {
     }
 }
 
-/// D-62: the ancestry exceptions live outside the frozen records, in a file pinned by both
+/// plan2:D-62: the ancestry exceptions live outside the frozen records, in a file pinned by both
 /// checkers. Git facts are recomputed only by `check_support_scope.py --verify-git-ancestry`;
 /// this side holds the pin and ties every entry to the record it excuses.
 fn validate_ancestry_exceptions(

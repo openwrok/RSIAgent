@@ -19,6 +19,7 @@ use std::{
 };
 
 mod findings_cli;
+mod manage_cli;
 mod mcp_config_cli;
 
 const GATEWAY_HOST_ACTOR: &str = "reference-host-gateway";
@@ -204,6 +205,10 @@ enum Command {
         #[arg(long)]
         request_file: Option<PathBuf>,
         #[arg(long)]
+        expect_digest: Option<String>,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        #[arg(long)]
         job_id: Option<String>,
     },
     /// Poll out-of-session findings over loopback HTTP without opening a data directory.
@@ -225,6 +230,14 @@ enum Command {
         check: bool,
         #[arg(long = "accept-listed")]
         accept_listed: Option<String>,
+    },
+    /// Offline physical scrub of revoked memory and derived postings/projections on a restored data directory.
+    RestoreScrub {
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Current control-plane database that vouches for a restored data directory.
+        #[arg(long)]
+        trusted_revocations_db: Option<PathBuf>,
     },
 }
 
@@ -352,8 +365,13 @@ async fn async_main(command: Command) -> Result<()> {
                 )
             };
             let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db.as_deref()).await?;
-            let (service, prepare_config) =
-                bootstrap(&data, &namespace, StructuralProtocol::Http).await?;
+            let (service, prepare_config) = bootstrap(
+                &data,
+                &namespace,
+                StructuralProtocol::Http,
+                gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified,
+            )
+            .await?;
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
                 gate.admit()?;
@@ -408,14 +426,15 @@ async fn async_main(command: Command) -> Result<()> {
                     }
                     AuthRegistry::from_plaintext(entries)?
                 };
-                // This reference Serve has no configured paid backends. The
-                // wired handler returns its fixed blocked state; bootstrap's
-                // model_id=disabled is not runtime authority.
+                // Assemble routed optimization per claimed job from the bound
+                // routing policy, control record, and built-in serve actors
+                // (plan2:D-97, plan2:H2-09). Without a binding or matching
+                // built-in evaluator, steps remain blocked with zero dispatch.
                 let management =
-                    evo_engine::dispatch::ManagementDispatcher::with_optimization_runtime(
+                    evo_engine::dispatch::ManagementDispatcher::with_serve_optimization_runtime(
                         service.store().clone(),
                         auth.management_contexts()?,
-                        None,
+                        false,
                     )?;
                 management.recover_pending().await?;
                 // Settled model calls whose execution close a crash lost and that carry
@@ -461,7 +480,13 @@ async fn async_main(command: Command) -> Result<()> {
                     .await
                     .with_context(|| format!("failed to bind {bind}"))?;
                 eprintln!("rsia http listening on {}", listener.local_addr()?);
-                let health = evo_http::HealthControl::new();
+                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let approval_reachability = reachability.clone();
+                let approval_host_classes = auth.identity_host_classes();
+                let management = management.with_approval_presence_provider(move || {
+                    approval_reachability.evaluate_approval_presence(&approval_host_classes)
+                });
+                let health = evo_http::HealthControl::with_reachability(reachability);
                 axum::serve(
                     listener,
                     evo_http::router_with_health_and_prepare_configs(
@@ -491,8 +516,13 @@ async fn async_main(command: Command) -> Result<()> {
             trusted_revocations_db,
         } => {
             let (_data_lock, gate) = mount_gate(&data, trusted_revocations_db.as_deref()).await?;
-            let (service, prepare_config) =
-                bootstrap(&data, &namespace, StructuralProtocol::Mcp).await?;
+            let (service, prepare_config) = bootstrap(
+                &data,
+                &namespace,
+                StructuralProtocol::Mcp,
+                gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified,
+            )
+            .await?;
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
                 gate.admit()?;
@@ -536,65 +566,21 @@ async fn async_main(command: Command) -> Result<()> {
             operation,
             url,
             request_file,
+            expect_digest,
+            namespace,
             job_id,
         } => {
-            let auth_token = required_management_token()?;
-            let client = reqwest::Client::new();
-            let base = url.trim_end_matches('/');
-            let response = match operation.as_str() {
-                "job.status" => {
-                    let job_id = job_id.context("--job-id is required for job.status")?;
-                    client
-                        .get(format!("{base}/v1/manage/jobs/{job_id}"))
-                        .bearer_auth(&auth_token)
-                        .send()
-                        .await?
-                }
-                "job.cancel" => {
-                    let job_id = job_id.context("--job-id is required for job.cancel")?;
-                    client
-                        .post(format!("{base}/v1/manage/jobs/{job_id}/cancel"))
-                        .bearer_auth(&auth_token)
-                        .json(&serde_json::json!({}))
-                        .send()
-                        .await?
-                }
-                _ => {
-                    let entry = evo_core::management_registry::lookup(&operation);
-                    if entry.is_none_or(|entry| {
-                        entry.plane != evo_core::management_registry::Plane::Dispatch
-                    }) {
-                        let reason = if entry.is_none() {
-                            "unknown_management_operation"
-                        } else {
-                            "management_operation_plane_mismatch"
-                        };
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({
-                                "operation": operation,
-                                "status": "unsupported",
-                                "reason": reason
-                            })
-                        );
-                        bail!("management operation refused: {reason}");
-                    }
-                    let path = request_file.context("--request-file is required")?;
-                    let body = tokio::fs::read(path).await?;
-                    client
-                        .post(format!("{base}/v1/manage/{operation}"))
-                        .bearer_auth(&auth_token)
-                        .header("content-type", "application/json")
-                        .body(body)
-                        .send()
-                        .await?
-                }
-            };
-            let status = response.status();
-            let body = response.text().await?;
-            println!("{body}");
-            if !status.is_success() {
-                bail!("management request failed with HTTP {status}");
+            let code = manage_cli::run_manage(manage_cli::ManageArgs {
+                operation,
+                url,
+                request_file,
+                expect_digest,
+                namespace,
+                job_id,
+            })
+            .await;
+            if code != manage_cli::EXIT_OK {
+                std::process::exit(code);
             }
         }
         Command::UpgradeSnapshot {
@@ -608,8 +594,59 @@ async fn async_main(command: Command) -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Command::RestoreScrub {
+            data_dir,
+            trusted_revocations_db,
+        } => {
+            let report = restore_scrub(&data_dir, trusted_revocations_db.as_deref()).await?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
     }
     Ok(())
+}
+
+/// Offline physical scrub of a restored data directory under the shared mount
+/// gate and lock (`plan2:A1-03`, `plan2:AM-47`, `plan2:D-77`, `plan2:LC-05`).
+async fn restore_scrub(
+    data_dir: &Path,
+    trusted_revocations_db: Option<&Path>,
+) -> Result<evo_storage::memory::scrub::ScrubReport> {
+    let data = data_dir.join("rsia.sqlite3");
+    evo_storage::check_local_permissions(evo_storage::LocalPermissionTarget::Database(&data))
+        .map_err(|error| anyhow::anyhow!("startup_rejected: {error}"))?;
+    let meta = std::fs::symlink_metadata(&data)
+        .with_context(|| format!("restored database is missing: {}", data.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "restored database is not a regular file: {}",
+            data.display()
+        );
+    }
+    // Preflight the compiled migration set read-only before taking the OS lock
+    // so a mismatched database fails with zero writes.
+    evo_storage::lifecycle::read_control_plane_facts(&data)
+        .await
+        .map_err(|error| anyhow::anyhow!("restore_scrub_rejected: {error}"))?;
+    let (_data_lock, gate) = mount_gate_for_restore_scrub(&data, trusted_revocations_db).await?;
+    // Recheck the compiled migration set under the exclusive lock before opening.
+    evo_storage::lifecycle::read_control_plane_facts(&data)
+        .await
+        .map_err(|error| anyhow::anyhow!("restore_scrub_rejected: {error}"))?;
+    // Clear any prior scrub receipt before mutating the store so an interrupted
+    // re-run always leaves the directory in the pending-scrub state.
+    if gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified {
+        evo_engine::startup_gate::clear_restore_scrub_receipt(&data)?;
+    }
+    let store = Store::open_for_restore_scrub(&data).await?;
+    let result = evo_storage::memory::scrub::restore_scrub(&store)
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()));
+    store.close().await;
+    let report = result?;
+    if gate.posture() == evo_engine::startup_gate::RecoveryPosture::RestoredVerified {
+        evo_engine::startup_gate::write_restore_scrub_receipt(&data)?;
+    }
+    Ok(report)
 }
 
 fn collect_upgrade_tool_sources_with<FHttp, FMcp>(
@@ -795,6 +832,18 @@ async fn mount_gate(
     Ok(mounted)
 }
 
+async fn mount_gate_for_restore_scrub(
+    data: &Path,
+    trusted_revocations_db: Option<&Path>,
+) -> Result<(DataDirectoryLock, GateDecision)> {
+    let mounted =
+        evo_engine::data_directory_lock::mount_gate_for_restore_scrub(data, trusted_revocations_db)
+            .await?;
+    // stderr only: stdout is the MCP JSON-RPC channel.
+    eprintln!("{}", mounted.1.startup_line());
+    Ok(mounted)
+}
+
 /// The directory the data-directory lock is taken in, before it is created and
 /// canonicalized. It is the startup gate's own definition of the data directory,
 /// not a second computation of it: a bare file name (the `--data` default) is the
@@ -848,9 +897,16 @@ async fn bootstrap(
     data: &Path,
     namespace: &str,
     protocol: StructuralProtocol,
+    verify_scrubbed: bool,
 ) -> Result<(HostService, HostPrepareConfig)> {
     let store = Store::open(data).await?;
     let initialized: Result<(HostService, HostPrepareConfig)> = async {
+        if verify_scrubbed {
+            evo_engine::startup_gate::require_restore_scrub_receipt(data)?;
+            evo_storage::memory::scrub::verify_restored_scrubbed(&store)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
         let host = Context::new(namespace, GATEWAY_HOST_ACTOR, Role::Host)?;
         let admin = Context::new(namespace, "service-admin", Role::Admin)?;
         register_structural_gateway_surface(&admin, &store, protocol).await?;
@@ -874,7 +930,20 @@ async fn bootstrap(
             evolution_enabled: true,
             capability_level: CapabilityLevel::ToolOnly,
         };
-        Ok((HostService::new(store.clone(), host)?, prepare_config))
+        let service = HostService::new(store.clone(), host)?;
+        // Walk each active profile pointer's formal registration version chain
+        // once during shared startup bootstrap (used by both `rsia serve` before
+        // binding/serving and `rsia mcp` before serving stdio) with zero writes;
+        // failing pointers log one stderr line and stay undeliverable until
+        // repaired and restarted without refusing startup (plan2:RV-180,
+        // plan2:UV-38).
+        let (service, pointer_chain_report) = service
+            .validate_startup_pointer_registration_chains(&admin)
+            .await?;
+        for failure in &pointer_chain_report.failures {
+            eprintln!("{}", failure.stderr_line());
+        }
+        Ok((service, prepare_config))
     }
     .await;
     if initialized.is_err() {
@@ -901,10 +970,10 @@ mod tests {
     ];
 
     /// A unique scratch directory (this binary crate has no tempfile dev-dependency).
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1045,7 +1114,8 @@ mod tests {
                 | Command::Findings(_)
                 | Command::McpConfig(_)
                 | Command::McpBridge { .. }
-                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
+                | Command::UpgradeSnapshot { .. }
+                | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(anchor, Some(PathBuf::from("/anchor/rsia.sqlite3")));
             // absent by default
@@ -1063,7 +1133,8 @@ mod tests {
                 | Command::Findings(_)
                 | Command::McpConfig(_)
                 | Command::McpBridge { .. }
-                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
+                | Command::UpgradeSnapshot { .. }
+                | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             }
         }
         let manage = ["rsia", "manage", "job.status"];
@@ -1128,7 +1199,8 @@ mod tests {
                 | Command::Findings(_)
                 | Command::McpConfig(_)
                 | Command::McpBridge { .. }
-                | Command::UpgradeSnapshot { .. } => panic!("unexpected subcommand"),
+                | Command::UpgradeSnapshot { .. }
+                | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
             };
             assert_eq!(data, Path::new("rsia.sqlite3"), "{command}");
             assert_eq!(lock_directory(&data), Path::new("."), "{command}");
@@ -1275,7 +1347,7 @@ mod ag168_complete_binding_tests {
         let data = directory.0.join("bootstrap.sqlite3");
         let admin = Context::new("bootstrap-fixture", "service-admin", Role::Admin).unwrap();
         let (http_service, http_startup) =
-            bootstrap(&data, "bootstrap-fixture", StructuralProtocol::Http)
+            bootstrap(&data, "bootstrap-fixture", StructuralProtocol::Http, false)
                 .await
                 .unwrap();
         let http = http_prepare_config(&http_startup).unwrap();
@@ -1296,7 +1368,7 @@ mod ag168_complete_binding_tests {
         http_service.store().close().await;
 
         let (mcp_service, mcp_startup) =
-            bootstrap(&data, "bootstrap-fixture", StructuralProtocol::Mcp)
+            bootstrap(&data, "bootstrap-fixture", StructuralProtocol::Mcp, false)
                 .await
                 .unwrap();
         let caller = Context::new("bootstrap-fixture", "stdio-agent", Role::Agent).unwrap();
@@ -1446,5 +1518,171 @@ mod ag168_complete_binding_tests {
             Err(evo_core::Error::Conflict("mcp source broken".into()))
         });
         assert!(err_mcp.is_err(), "MCP tool source failure must refuse");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_reverify_scrubbed_rejects_tampered_db_before_registering_surface() {
+        let scratch = super::tests::Scratch::new("bootstrap-reverify");
+        let data = scratch.0.join("rsia.sqlite3");
+        let store = Store::open(&data).await.unwrap();
+        let admin = Context::new("default", "admin", Role::Admin).unwrap();
+        let mut session = store.session().await.unwrap();
+        let created = session
+            .create_memory_bank(
+                &admin,
+                evo_storage::memory::banks::InstanceKind::PersistentDev,
+                &evo_storage::memory::banks::CreateBankRequest {
+                    request_key: "create-b".into(),
+                    repo_id: "repo".into(),
+                    bank_label: "main".into(),
+                    data_use: evo_storage::memory::banks::DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        store.close().await;
+
+        // Write a valid restore.json + restore.scrub.json pair and leave a revoked
+        // record with non-NULL text while PRAGMA user_version = 0, so only the
+        // defense-in-depth `verify_restored_scrubbed(&store)` inside `bootstrap`
+        // catches the post-mount tampering.
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(
+                    scratch
+                        .0
+                        .join(evo_engine::startup_gate::RESTORE_RECEIPT_FILE),
+                )
+                .unwrap();
+            f.write_all(b"{\"schema_version\":\"rsia.restore_receipt.v3\"}\n")
+                .unwrap();
+        }
+        evo_engine::startup_gate::write_restore_scrub_receipt(&data).unwrap();
+
+        use evo_storage::sqlx::Connection as _;
+        let mut conn = evo_storage::sqlx::SqliteConnection::connect_with(
+            &evo_storage::sqlx::sqlite::SqliteConnectOptions::new().filename(&data),
+        )
+        .await
+        .unwrap();
+        let sig = hash(b"sig-bootstrap");
+        let content = hash(b"leaked text");
+        evo_storage::sqlx::query(
+            "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,origin,state,narrative_summary,content_sha256,run_id,ingest_id,commit_seq,ended_seq,created_at_ms) \
+             VALUES('rec-bad',?,'lin-bad',?,'project','working_fact','extracted','revoked','leaked text',?,'run-1','ing-1',1,2,1000)"
+        )
+        .bind(&created.bank_id)
+        .bind(&sig)
+        .bind(&content)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let objects_before: i64 = evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM objects")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        evo_storage::sqlx::Connection::close(conn).await.unwrap();
+
+        let err = match bootstrap(&data, "default", StructuralProtocol::Http, true).await {
+            Ok(_) => panic!("bootstrap(verify_scrubbed=true) must reject tampered revoked text"),
+            Err(error) => error,
+        };
+        assert!(
+            err.to_string().contains("revoked record with text"),
+            "unexpected bootstrap error: {err}"
+        );
+        let mut check = evo_storage::sqlx::SqliteConnection::connect_with(
+            &evo_storage::sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&data)
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let objects_after: i64 = evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM objects")
+            .fetch_one(&mut check)
+            .await
+            .unwrap();
+        evo_storage::sqlx::Connection::close(check).await.unwrap();
+        assert_eq!(
+            objects_after, objects_before,
+            "refused bootstrap re-verification must not write any structural surface rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_mcp_runs_startup_pointer_chain_check_and_blocks_broken_pointer() {
+        let directory = Directory::new();
+        let data = directory.0.join("bootstrap-mcp-chain.sqlite3");
+        let ns = "bootstrap-mcp-chain-ns";
+        let admin = Context::new(ns, "service-admin", Role::Admin).unwrap();
+        {
+            let store = Store::open(&data).await.unwrap();
+            let pointer = evo_engine::release_store::PersistentProfilePointer {
+                id: "profile-pointer-default".into(),
+                schema_version: evo_engine::release_store::PROFILE_POINTER_SCHEMA.into(),
+                profile_id: "default".into(),
+                active_release_id: Some("rel-missing-for-mcp-startup".into()),
+                active_bundle_digest: Some(hash(b"missing-bundle")),
+                epoch: 1,
+            };
+            let mut session = store.session().await.unwrap();
+            session
+                .put(&admin, "pointer", &pointer.id, admin.actor(), &pointer)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+            store.close().await;
+        }
+        // `bootstrap(..., StructuralProtocol::Mcp, false)` must NOT refuse
+        // startup and must record the failing active pointer on the
+        // process-local Store so `rsia mcp` refuses delivery of `default`
+        // until repaired and restarted.
+        let (mcp_service, mcp_cfg) = bootstrap(&data, ns, StructuralProtocol::Mcp, false)
+            .await
+            .expect("mcp bootstrap must not fail startup on broken active pointer chain");
+        assert!(
+            mcp_service.is_release_profile_blocked("default"),
+            "mcp bootstrap must block failing active pointer `default` on Store"
+        );
+        assert!(
+            mcp_service
+                .store()
+                .is_release_profile_blocked(ns, "default")
+                .unwrap(),
+            "blocked profile must be recorded on Store for ReleaseStore gates"
+        );
+        assert!(
+            !mcp_service.is_release_profile_blocked("other-profile"),
+            "unrelated profile_id must remain unblocked"
+        );
+        let agent = Context::new(ns, "stdio-agent", Role::Agent).unwrap();
+        let err = mcp_service
+            .prepare(
+                &agent,
+                evo_core::Prepare {
+                    request_key: "mcp-blocked-default".into(),
+                    goal: "must be refused by ReleaseStore".into(),
+                    capabilities: vec![],
+                },
+                &mcp_cfg,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                evo_core::Error::Conflict(ref msg)
+                    if msg == "active release registration chain failed startup validation"
+            ),
+            "mcp prepare on blocked default must fail with startup conflict, got {err:?}"
+        );
+        mcp_service.store().close().await;
     }
 }

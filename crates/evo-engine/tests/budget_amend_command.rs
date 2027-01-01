@@ -681,9 +681,7 @@ async fn a_stopped_root_sends_nothing_more_for_optimization_steps() {
     assert_eq!(after[3], before[3], "{job:?}");
     assert_eq!(root(&world.store, "management-scope").await.3, spent);
 
-    let environment = world.request["compiler"]["environment_digest"]
-        .as_str()
-        .unwrap();
+    let environment = world.compiler.environment_digest.as_str();
     authorize(
         &world.store,
         &world.admin,
@@ -709,4 +707,236 @@ async fn a_stopped_root_sends_nothing_more_for_optimization_steps() {
     let job = run(&renewed, "optimization.step", request).await;
     assert!(requests(&table) > 1, "{job:?}");
     assert!(root(&world.store, "renewed-scope").await.3 > 0, "{job:?}");
+}
+
+#[tokio::test]
+async fn an_authorization_replay_after_per_call_cap_only_tightening_conflicts() {
+    let world = world().await;
+    let jobs = &world.dispatcher;
+    amend(jobs, tighten("cap-only", None, Some(50)))
+        .await
+        .unwrap();
+    assert_eq!(root(&world.store, SCOPE).await, (1000, 50, false, 0, 0));
+
+    let job = run(
+        jobs,
+        "budget.root.authorize",
+        authorization("again-cap-only", SCOPE),
+    )
+    .await;
+    assert_eq!(
+        (job.state, job.error_code.as_deref()),
+        (ManagementJobState::Failed, Some("conflict")),
+        "{job:?}"
+    );
+    assert_eq!(root(&world.store, SCOPE).await, (1000, 50, false, 0, 0));
+}
+
+/// Continuing either a pre-stop `Reserved` call (dispatch gate) or a pre-stop
+/// unclaimed `Queued` job (reserve gate) after `budget.root.amend` `stop`
+/// emits zero new provider dispatches and zero new ledger calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_root_refuses_continuation_of_reserved_call_and_queued_job() {
+    use async_trait::async_trait;
+    use evo_core::evidence::Purpose;
+    use evo_core::optimization::{
+        ModelInputPart, ModelInputRole, ModelRequest, ModelRequestContext, ModelStage,
+    };
+    use evo_core::skill_edit::EvidenceRef;
+    use evo_engine::broker::{
+        BrokerConfig, ModelTransport, PersistentModelBroker, TransportCompletion,
+    };
+    use evo_engine::model::{
+        ModelExecutionProvenance, ModelPort, ModelRejectionKind, ModelResponse,
+    };
+    use evo_storage::budget::{BudgetArtifact, BudgetCallState};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountingTransport(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ModelTransport for CountingTransport {
+        fn provenance(&self) -> Option<ModelExecutionProvenance> {
+            Some(ModelExecutionProvenance::Fixture)
+        }
+
+        async fn execute(
+            &self,
+            _request: &ModelRequest,
+            _dispatch_id: &str,
+        ) -> evo_core::Result<TransportCompletion> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(TransportCompletion {
+                response_id: "unexpected-cont-resp".into(),
+                provider_request_id: "unexpected-cont-req".into(),
+                usage_record_id: "unexpected-cont-usage".into(),
+                actual_model_digest: hash(b"model"),
+                output: "[]".into(),
+                actual_cost_micros: 1,
+                currency: "USD".into(),
+                pricing_version: "price-v1".into(),
+            })
+        }
+    }
+
+    // Part A: pre-stop Reserved call continued through PersistentModelBroker::dispatch
+    // hits begin_budget_call_dispatch_in_tx -> CancelledBeforeDispatch, 0 transport hits,
+    // 0 new rows, and the Reserved call never transitions to Dispatched.
+    {
+        let table = RoutingTable::named("n", "cont-a", "a", &ROUTED_SLOTS, 200, 1_500_000);
+        let world = paid_world(&table.price_version(), ROUTED_CAP, &["run-success"]).await;
+        let dispatcher =
+            ManagementDispatcher::new(world.store.clone(), vec![world.admin.clone()]).unwrap();
+        let req = ModelRequest::build(
+            ModelRequestContext {
+                request_id: "cont-reserved-call-1".into(),
+                namespace: "n".into(),
+                purpose: Purpose::Development,
+                stage: ModelStage::Merge,
+                episode_id: "cont-episode".into(),
+                step: 1,
+                attempt: 1,
+                parent_skill_digest: hash(b"skill"),
+                bundle_digest: hash(b"bundle"),
+                source_closure: vec![EvidenceRef {
+                    id: "run-success".into(),
+                    digest: hash(b"run-success"),
+                }],
+                model_digest: hash(b"model"),
+                tools_digest: hash(b"tools"),
+                rules_digest: hash(b"rules"),
+                sampling_digest: hash(b"sampling"),
+                revoke_watermark: 1,
+                max_suggestions: 1,
+            },
+            vec![ModelInputPart {
+                role: ModelInputRole::User,
+                label: "task".into(),
+                content: "continue-me".into(),
+            }],
+        )
+        .unwrap();
+        let reserved = world
+            .store
+            .reserve_budget_call_with_sources(
+                &worker(),
+                &BudgetCallReservation {
+                    billing_scope: "management-scope".into(),
+                    call_id: req.request_id.clone(),
+                    dispatch_group_id: req.episode_id.clone(),
+                    stage: BudgetStage::Merge,
+                    actual_input_digest: req.cache_key_digest.clone(),
+                    request_artifact: Some(
+                        BudgetArtifact::from_serializable("rsia.model_request.artifact.v1", &req)
+                            .unwrap(),
+                    ),
+                    max_cost_micros: 20,
+                    lease_token: "cont-lease-1".into(),
+                    lease_until: now().unwrap() + 600,
+                    now: now().unwrap(),
+                },
+                &["run-success".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(reserved.state, BudgetCallState::Reserved);
+
+        amend(&dispatcher, stop("stop-cont-a", "management-scope"))
+            .await
+            .unwrap();
+        let before = ledger(&world.path).await;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let broker = PersistentModelBroker::new(
+            world.store.clone(),
+            CountingTransport(hits.clone()),
+            BrokerConfig {
+                billing_scope: "management-scope".into(),
+                actor: "worker".into(),
+                currency: "USD".into(),
+                pricing_version: table.price_version(),
+                max_cost_micros: 20,
+                lease_seconds: 600,
+            },
+        )
+        .unwrap();
+        let response = broker.dispatch(req.clone()).await.unwrap();
+        match response {
+            ModelResponse::Rejected {
+                kind,
+                dispatch: evo_engine::model::RejectedDispatch::NotDispatched,
+                ..
+            } => {
+                assert_eq!(kind, ModelRejectionKind::CancelledBeforeDispatch);
+            }
+            other => panic!("expected CancelledBeforeDispatch NotDispatched, got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let call_after = world
+            .store
+            .budget_call(&worker(), "management-scope", &req.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(call_after.state, BudgetCallState::Dispatched);
+        assert_eq!(call_after.dispatch_id, None);
+        assert_eq!(ledger(&world.path).await[3].len(), before[3].len());
+        assert_eq!(root(&world.store, "management-scope").await.3, 0);
+    }
+
+    // Part B: pre-stop unclaimed Queued optimization.step job continued via
+    // recover_pending() after stop hits reserve_budget_call_in_tx ->
+    // Blocked/model_rejected_cancelled_before_dispatch, 0 HTTP calls, 0 ledger rows.
+    {
+        let table = RoutingTable::named("n", "cont-b", "b", &ROUTED_SLOTS, 200, 1_500_000);
+        let world = paid_world(
+            &table.price_version(),
+            ROUTED_CAP,
+            &["run-failure", "run-success"],
+        )
+        .await;
+        install(&world, &table).await;
+        let mut req = world.request.clone();
+        req["request_key"] = json!("queued-before-stop");
+
+        let queued_store = world.store.clone();
+        let queued_admin = world.admin.clone();
+        let queued_req = req.clone();
+        let accepted = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let job = rt.block_on(async {
+                ManagementDispatcher::new(queued_store, vec![queued_admin.clone()])
+                    .unwrap()
+                    .submit(&queued_admin, "optimization.step", queued_req)
+                    .await
+                    .unwrap()
+            });
+            drop(rt);
+            job
+        })
+        .await
+        .unwrap();
+        let queued_job = current(accepted);
+        assert_eq!(queued_job.state, ManagementJobState::Queued);
+
+        let dispatcher = routed_dispatcher(&world, paid_runner(&world.store), "management-scope");
+        amend(&dispatcher, stop("stop-cont-b", "management-scope"))
+            .await
+            .unwrap();
+        let before = ledger(&world.path).await;
+        assert_eq!(dispatcher.recover_pending().await.unwrap(), 1);
+        let done = finished(&dispatcher, &queued_job.id).await;
+        assert_eq!(done.state, ManagementJobState::Blocked, "{done:?}");
+        assert_eq!(
+            done.error_code.as_deref(),
+            Some("model_rejected_cancelled_before_dispatch")
+        );
+        assert_eq!(requests(&table), 0);
+        assert_eq!(ledger(&world.path).await[3], before[3]);
+        assert_eq!(root(&world.store, "management-scope").await.3, 0);
+    }
 }

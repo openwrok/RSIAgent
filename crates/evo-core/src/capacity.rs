@@ -159,7 +159,7 @@ impl CapacityItem {
 
     pub const fn limit(self) -> u64 {
         match self {
-            Self::Run => 1000,
+            Self::Run => 10000,
             Self::Event => 10000,
             Self::Skill => 1000,
             Self::InflightPrepare => 5,
