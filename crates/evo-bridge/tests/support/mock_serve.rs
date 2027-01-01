@@ -845,8 +845,12 @@ async fn v2_health(State(state): State<MockAppState>, headers: HeaderMap, body: 
         json!({"status": "unmeasured"}),
     );
     map.insert("eval_arm_sha256".into(), Value::Null);
+    let delivery_mismatch = match caller.role.as_str() {
+        "admin" | "evaluator" | "observer" => Value::Array(Vec::new()),
+        _ => Value::Null,
+    };
     map.insert("memory_banks".into(), memory_banks);
-    map.insert("delivery_mismatch".into(), Value::Null);
+    map.insert("delivery_mismatch".into(), delivery_mismatch);
     state.ok_schema_response(route, "v2-health.response.schema.json", obj)
 }
 

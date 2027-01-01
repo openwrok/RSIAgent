@@ -135,6 +135,7 @@ async fn seed_rolled_back_releases(store: &Store, admin: &Context, count: usize,
             expected_parent_release_id: None,
             expected_pointer_epoch: u64::try_from(i).unwrap(),
             state: PersistentReleaseState::RolledBack,
+            delivery_environment_digest: None,
         };
         session
             .put(admin, "release", &id, admin.actor(), &rel)

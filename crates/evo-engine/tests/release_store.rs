@@ -543,6 +543,7 @@ async fn cached_active_run_requires_live_report_source_and_snapshot_records() {
         expected_parent_release_id: None,
         expected_pointer_epoch: 0,
         state: PersistentReleaseState::Active,
+        delivery_environment_digest: None,
     };
     let material = AppliedRequestMaterial {
         mandatory_context_digest: d("mandatory"),

@@ -265,6 +265,20 @@ fn permission_private_tree(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_cleanup_export_filename(name: &std::ffi::OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let Some(job_id) = text
+        .strip_prefix("cleanup-")
+        .and_then(|rest| rest.strip_suffix(".jsonl"))
+    else {
+        return false;
+    };
+    identifier(job_id).is_ok()
+}
+
 pub fn check_local_permissions(
     target: LocalPermissionTarget<'_>,
 ) -> std::result::Result<(), LocalPermissionError> {
@@ -344,10 +358,22 @@ pub fn check_local_permissions(
                     let root = directory.join(name);
                     if let Some(info) = permission_existing(&root)? {
                         permission_directory(&info, euid)?;
-                        for namespace in std::fs::read_dir(&root)? {
-                            let namespace = namespace?.path();
-                            permission_directory(&std::fs::symlink_metadata(&namespace)?, euid)?;
-                            for export in std::fs::read_dir(namespace)? {
+                        for entry in std::fs::read_dir(&root)? {
+                            let entry = entry?;
+                            let child = entry.path();
+                            let child_info = std::fs::symlink_metadata(&child)?;
+                            if name == "exports"
+                                && child_info.is_file()
+                                && is_cleanup_export_filename(&entry.file_name())
+                            {
+                                permission_private_metadata(&child_info, euid)?;
+                                if child_info.mode() & 0o7777 != 0o600 || child_info.nlink() != 1 {
+                                    return Err(LocalPermissionError::Insecure);
+                                }
+                                continue;
+                            }
+                            permission_directory(&child_info, euid)?;
+                            for export in std::fs::read_dir(&child)? {
                                 let export = export?.path();
                                 let info = std::fs::symlink_metadata(&export)?;
                                 if info.is_file() {
@@ -609,6 +635,38 @@ pub enum ManagementResultV2 {
     ServiceRegistration(ManagementServiceRegistrationResultV2),
     DevelopmentControl(ManagementDevelopmentControlResultV2),
     HostSurface(ManagementHostSurfaceResultV2),
+    Memory(ManagementMemoryResultV2),
+}
+
+/// Closed management results of memory record archival and cleanup jobs
+/// (plan2:AM-16, plan2:AM-07, plan2:D-84, plan2:A1-14).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "result", deny_unknown_fields)]
+pub enum ManagementMemoryResultV2 {
+    MemoryRecordsArchived {
+        archived: u64,
+        not_active: Vec<String>,
+    },
+    MemoryRecordsArchivePartial {
+        archived: u64,
+        not_active: Vec<String>,
+    },
+    MemoryCleanupCompleted {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
+    MemoryCleanupPartial {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
 }
 
 /// Closed management results of `service.register` (plan2:AM-38, plan2:H2-09).
@@ -1804,6 +1862,25 @@ fn import_result_binding_is_valid(job: &ManagementJobV2) -> bool {
     }
 }
 
+fn memory_result_binding_is_valid(job: &ManagementJobV2) -> bool {
+    match job.result.as_ref() {
+        Some(ManagementResultV2::Memory(
+            ManagementMemoryResultV2::MemoryRecordsArchived { .. }
+            | ManagementMemoryResultV2::MemoryRecordsArchivePartial { .. },
+        )) => job.operation == "memory.records.archive",
+        Some(ManagementResultV2::Memory(
+            ManagementMemoryResultV2::MemoryCleanupCompleted { export_file, .. }
+            | ManagementMemoryResultV2::MemoryCleanupPartial { export_file, .. },
+        )) => {
+            job.operation == "memory.cleanup.run"
+                && export_file
+                    .as_deref()
+                    .is_none_or(|path| !path.is_empty() && !path.contains('\0'))
+        }
+        _ => true,
+    }
+}
+
 fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
     let invalid_shape = || Error::Conflict("management_job_invalid_shape".into());
     let schema = value
@@ -1842,6 +1919,7 @@ fn management_job_from_value(value: Value) -> Result<VersionedManagementJob> {
                 || !service_registration_result_binding_is_valid(&job)
                 || !development_control_result_binding_is_valid(&job)
                 || !host_surface_result_binding_is_valid(&job)
+                || !memory_result_binding_is_valid(&job)
             {
                 return Err(invalid_shape());
             }
@@ -4520,6 +4598,25 @@ impl Store {
         })
     }
 
+    /// Starts a write session with `BEGIN IMMEDIATE` so SQLite respects
+    /// `busy_timeout` instead of failing immediately with `SQLITE_BUSY_SNAPSHOT`
+    /// when a deferred read upgrades under write contention (plan2:D-38).
+    pub async fn write_session(&self) -> Result<Session> {
+        Ok(Session {
+            tx: self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(internal)?,
+            blob_write: None,
+            audit_chain: self.audit_chain.clone(),
+            blocked_release_profiles: self.blocked_release_profiles.clone(),
+            host_surface_audit_scans: self.host_surface_audit_scans.clone(),
+            clock: self.clock.clone(),
+            limits: self.limits,
+        })
+    }
+
     /// One request's publication boundary: blob lock, then a real SQLite write
     /// intent. BEGIN IMMEDIATE obtains the writer fence without executing DML.
     #[doc(hidden)]
@@ -4803,6 +4900,151 @@ impl Store {
             .join("exports")
             .join(hash(ctx.namespace().as_bytes()))
             .join(export_id))
+    }
+
+    /// Appends one page of deleted recall receipts as JSONL lines to
+    /// `<data_dir>/exports/cleanup-<job_id>.jsonl` and durably fsyncs the file,
+    /// the `exports` directory, and (when `exports` is newly created) the data
+    /// root directory before returning the relative path (plan2:AM-16,
+    /// plan2:D-84, plan2:A1-14).
+    ///
+    /// Callers must invoke this **before** committing the SQLite transaction
+    /// that deletes the receipts so no deleted receipt can vanish without a
+    /// durable export on disk.
+    pub async fn append_cleanup_receipts_jsonl(
+        &self,
+        ctx: &Context,
+        job_id: &str,
+        receipts: &[memory::cleanup::DeletedReceipt],
+    ) -> Result<String> {
+        ctx.require(&[evo_core::Role::Admin])?;
+        identifier(job_id)?;
+        if receipts.is_empty() {
+            return Err(Error::Invalid(
+                "cleanup receipt export requires at least one receipt".into(),
+            ));
+        }
+        let mut buffer = Vec::new();
+        for receipt in receipts {
+            serde_json::to_writer(&mut buffer, receipt).map_err(internal)?;
+            buffer.push(b'\n');
+        }
+        let exports_dir = self.root.join("exports");
+        let file_name = format!("cleanup-{job_id}.jsonl");
+        let dir_for_write = exports_dir.clone();
+        let file_name_for_write = file_name.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            use std::io::Write;
+            let created_dir = if let Ok(meta) = std::fs::symlink_metadata(&dir_for_write) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(Error::Invalid(
+                        "cleanup exports path is not a regular directory".into(),
+                    ));
+                }
+                false
+            } else {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(&dir_for_write).map_err(internal)?;
+                true
+            };
+            #[cfg(unix)]
+            let (mut file, orig_len) = {
+                use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, statat, unlinkat};
+                use std::os::unix::fs::MetadataExt;
+                let euid = rustix::process::geteuid().as_raw();
+                let dir_fd = match openat(
+                    CWD,
+                    &dir_for_write,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(err)
+                        if err == rustix::io::Errno::LOOP || err == rustix::io::Errno::NOTDIR =>
+                    {
+                        return Err(Error::Invalid(
+                            "cleanup exports path is not a regular directory".into(),
+                        ));
+                    }
+                    Err(err) => return Err(internal(err)),
+                };
+                let dir_stat = fstat(&dir_fd).map_err(internal)?;
+                if dir_stat.st_uid != euid || (dir_stat.st_mode as u32 & 0o7777) != 0o700 {
+                    if created_dir {
+                        let _ = std::fs::remove_dir(&dir_for_write);
+                    }
+                    return Err(Error::Invalid(
+                        "cleanup exports directory has insecure owner or permissions".into(),
+                    ));
+                }
+                let existed_before =
+                    statat(&dir_fd, &file_name_for_write, AtFlags::SYMLINK_NOFOLLOW).is_ok();
+                let fd = match openat(
+                    &dir_fd,
+                    &file_name_for_write,
+                    OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::NOFOLLOW,
+                    Mode::RUSR | Mode::WUSR,
+                ) {
+                    Ok(fd) => fd,
+                    Err(err) if err == rustix::io::Errno::LOOP => {
+                        return Err(Error::Invalid(
+                            "cleanup export file must not be a symlink".into(),
+                        ));
+                    }
+                    Err(err) => return Err(internal(err)),
+                };
+                let file = File::from(fd);
+                let meta = file.metadata().map_err(internal)?;
+                if !meta.is_file()
+                    || meta.uid() != euid
+                    || (meta.mode() & 0o7777) != 0o600
+                    || meta.nlink() != 1
+                {
+                    let len = meta.len();
+                    drop(file);
+                    if !existed_before && len == 0 {
+                        let _ = unlinkat(&dir_fd, &file_name_for_write, AtFlags::empty());
+                    }
+                    return Err(Error::Invalid(
+                        "cleanup export file has insecure permissions or link count".into(),
+                    ));
+                }
+                let orig_len = meta.len();
+                (file, orig_len)
+            };
+            #[cfg(not(unix))]
+            let (mut file, orig_len) = {
+                let target = dir_for_write.join(&file_name_for_write);
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&target)
+                    .map_err(internal)?;
+                let orig_len = file.metadata().map_err(internal)?.len();
+                (file, orig_len)
+            };
+            if let Err(err) = file
+                .write_all(&buffer)
+                .and_then(|()| file.flush())
+                .and_then(|()| file.sync_all())
+            {
+                let _ = file.set_len(orig_len);
+                let _ = file.sync_all();
+                return Err(internal(err));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)??;
+        // Durability order: file fsync (above) -> exports/ fsync -> data root fsync -> DB commit.
+        sync_directory(&exports_dir).await?;
+        sync_directory(&self.root).await?;
+        Ok(format!("exports/{file_name}"))
     }
 
     /// Trace export trees live under their own root,
@@ -6410,6 +6652,22 @@ impl Session {
             seqs.insert(entity, first_seq);
         }
         Ok(seqs)
+    }
+
+    /// Counts persisted `rsia.delivery_surface.v1` artifacts across all
+    /// namespaces in this instance (plan2:AM-07, plan2:MT-10).
+    pub async fn count_delivery_surface_records_instance(&mut self, ctx: &Context) -> Result<u64> {
+        ctx.require(&[Role::Admin])?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects
+             WHERE kind = 'artifact'
+               AND json_valid(body)
+               AND json_extract(body, '$.schema_version') = 'rsia.delivery_surface.v1'",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(count.max(0) as u64)
     }
 
     /// Read a bounded page without truncating the collection. Keep this Session
@@ -12947,6 +13205,14 @@ mod q03_publication_tests {
         {
             let s = store.registered_blob_write_session().await.unwrap();
             assert!(s.is_release_profile_blocked("ns-a", "prof-1").unwrap());
+            drop(s);
+        }
+        {
+            let s = store.write_session().await.unwrap();
+            assert!(s.is_release_profile_blocked("ns-a", "default").unwrap());
+            assert!(s.is_release_profile_blocked("ns-a", "prof-1").unwrap());
+            assert!(!s.is_release_profile_blocked("ns-a", "prof-2").unwrap());
+            assert!(s.is_release_profile_blocked("ns-b", "prof-2").unwrap());
             drop(s);
         }
 

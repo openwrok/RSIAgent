@@ -6,14 +6,14 @@
 //! failure of any step leaves every table as it was.
 use super::banks::{CountDelta, DiffOp, MemoryBank, admit, is_session_scope};
 use super::error::MemoryError;
-use super::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
+use super::ids::{content_sha256, extracted_record_id, lineage_id, session_scope_id, thread_id};
 use super::tokens::memory_tokens_v1;
 use crate::memory::run_archive::{SERVICE_RUN_ARCHIVE_SCHEMA, service_run_archive_body};
 use crate::revocation::{
     MAX_UPSTREAM_CLOSURE_NODES, ServiceRunIngress, registered_source_in_tx, service_run_body,
     valid_service_run_source,
 };
-use crate::{CLOSURE_FROM_ROOTS, Session, internal};
+use crate::{CLOSURE_FROM_ROOTS, Session, Store, internal};
 use evo_core::capacity::{MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MemoryLimit};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::extraction_permit::ExtractionPermit;
@@ -214,10 +214,141 @@ fn check_code_round(round: &CodeRoundInput) -> Result<()> {
     }
 }
 
+/// Inputs to the read-only pre-extraction check for `POST /v1/host/memory/ingest_trace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestPreflightRequest {
+    pub bank_id: String,
+    pub bank_epoch_id: String,
+    pub ingest_id: String,
+    pub run_id: String,
+    pub scope_id: String,
+    pub payload_sha256: String,
+    pub actor_host_class: String,
+}
+
+/// Outcome of the read-only pre-extraction check (zero writes, no write lock held).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestPreflight {
+    /// Already committed with the same payload digest; return immediately with `replayed = true`.
+    Replayed(IngestResponse),
+    /// Eligible for off-lock extraction and the subsequent short write transaction.
+    Proceed { resolved_scope_id: String },
+}
+
 /// Valid archived service runs reach this check after `valid_service_run_source`
 /// admits them; malformed archive-shaped rows are already refused with 404.
 fn run_is_archived(run: &Value) -> bool {
     run["schema_version"] == SERVICE_RUN_ARCHIVE_SCHEMA
+}
+
+impl Store {
+    /// Read-only preflight before off-lock extraction (plan2:D-38, plan2:D-64,
+    /// plan2:RV-61, plan2:A1-05, plan2:A1-11). Acquires no SQLite write lock
+    /// and closes its read transaction before returning.
+    pub async fn preflight_memory_ingest(
+        &self,
+        ctx: &Context,
+        request: &IngestPreflightRequest,
+    ) -> MemoryResult<IngestPreflight> {
+        ctx.require(&[Role::Host])?;
+        identifier(&request.ingest_id)?;
+        identifier(&request.run_id)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN DEFERRED")
+            .await
+            .map_err(internal)?;
+        let result = preflight_memory_ingest_in_tx(&mut tx, ctx, request).await;
+        let _ = tx.rollback().await;
+        result
+    }
+}
+
+async fn preflight_memory_ingest_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    request: &IngestPreflightRequest,
+) -> MemoryResult<IngestPreflight> {
+    let run_body: Option<String> = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(ctx.namespace())
+    .bind(&request.run_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let Some(run_body) = run_body else {
+        return Err(Error::NotFound.into());
+    };
+    let run_value: Value = serde_json::from_str(&run_body).map_err(internal)?;
+    if !valid_service_run_source(tx, ctx.namespace(), &request.run_id, &run_value).await? {
+        return Err(Error::NotFound.into());
+    }
+    let run_host_class = if let Some(run) = service_run_body(&run_value) {
+        run.host_class
+    } else if let Some(archived) = service_run_archive_body(&run_value) {
+        archived.host_class
+    } else {
+        return Err(Error::NotFound.into());
+    };
+    if run_host_class.as_deref() != Some(request.actor_host_class.as_str()) {
+        return Err(Error::NotFound.into());
+    }
+    let bank_row = sqlx::query(
+        "SELECT bank_epoch_id, state, extraction_enabled FROM memory_banks WHERE bank_id=? AND namespace=?",
+    )
+    .bind(&request.bank_id)
+    .bind(ctx.namespace())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let Some(bank_row) = bank_row else {
+        return Err(Error::NotFound.into());
+    };
+    let bank_epoch_id: String = bank_row.try_get("bank_epoch_id").map_err(internal)?;
+    let bank_state: String = bank_row.try_get("state").map_err(internal)?;
+    let extraction_enabled: bool = bank_row.try_get("extraction_enabled").map_err(internal)?;
+    if bank_epoch_id != request.bank_epoch_id {
+        return Err(MemoryError::refused("epoch_mismatch"));
+    }
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT payload_sha256, first_response_json FROM memory_ingests WHERE bank_id=? AND bank_epoch_id=? AND ingest_id=?",
+    )
+    .bind(&request.bank_id)
+    .bind(&request.bank_epoch_id)
+    .bind(&request.ingest_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if let Some((payload_sha256, stored)) = existing {
+        if payload_sha256 != request.payload_sha256 {
+            return Err(MemoryError::refused("ingest_payload_mismatch"));
+        }
+        let mut first: IngestResponse = serde_json::from_str(&stored).map_err(internal)?;
+        first.replayed = true;
+        return Ok(IngestPreflight::Replayed(first));
+    }
+    if run_is_archived(&run_value) {
+        return Err(MemoryError::refused("run_archived"));
+    }
+    if bank_state == "archived" {
+        return Err(MemoryError::refused("bank_archived"));
+    }
+    if !extraction_enabled {
+        return Err(MemoryError::refused("extraction_disabled"));
+    }
+    let resolved_scope_id = if request.scope_id == "@session" {
+        let Some(owner) = run_value["owner"].as_str().filter(|s| !s.is_empty()) else {
+            return Err(MemoryError::refused("session_scope_unavailable"));
+        };
+        let Some(session_id) = run_value["session_id"].as_str().filter(|s| !s.is_empty()) else {
+            return Err(MemoryError::refused("session_scope_unavailable"));
+        };
+        session_scope_id(ctx.namespace(), owner, session_id)?
+    } else {
+        request.scope_id.clone()
+    };
+    Ok(IngestPreflight::Proceed { resolved_scope_id })
 }
 
 pub(super) fn has_indexable_tokens(texts: [Option<&str>; 3]) -> bool {

@@ -12,6 +12,7 @@ mod config_precedence_target;
 pub mod curriculum;
 pub mod curriculum_profiles;
 pub mod data_directory_lock;
+pub mod delivery_surface;
 pub mod dependency_integrity;
 pub mod development;
 pub mod development_evaluator;
@@ -27,6 +28,7 @@ pub mod hosts;
 pub mod import;
 pub mod lifecycle;
 pub mod memory_extract;
+pub mod memory_ingest;
 #[cfg(test)]
 #[path = "../tests/support/memory_record.rs"]
 mod memory_record_fixture;

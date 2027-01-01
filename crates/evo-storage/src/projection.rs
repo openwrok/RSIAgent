@@ -72,6 +72,10 @@ pub struct DigestFallback {
 pub struct BackfillReport {
     pub candidates: ProjectionCounts,
     pub reports: ProjectionCounts,
+    /// Rows scanned from `objects` during projection collection.
+    pub scanned_object_rows: u64,
+    /// Rows scanned from `audit` while resolving first-seen timestamps.
+    pub scanned_audit_rows: u64,
     /// Rows given the time their table was created: neither the record nor
     /// the audit chain has a time for them. Early stopped and invalid reports
     /// are always among them, as no audit row names them.
@@ -323,6 +327,8 @@ struct Sources {
     skipped_candidates: BTreeSet<Key>,
     skipped_reports: BTreeSet<Key>,
     unknown_versions: BTreeMap<String, u64>,
+    scanned_object_rows: u64,
+    scanned_audit_rows: u64,
 }
 
 impl Sources {
@@ -335,6 +341,8 @@ impl Sources {
         BackfillReport {
             candidates: count(self.candidates.len(), self.skipped_candidates.len()),
             reports: count(self.reports.len(), self.skipped_reports.len()),
+            scanned_object_rows: self.scanned_object_rows,
+            scanned_audit_rows: self.scanned_audit_rows,
             untimed: Vec::new(),
             report_only_digests: Vec::new(),
             unknown_candidate_versions: self.unknown_versions.clone(),
@@ -818,6 +826,7 @@ async fn collect(tx: &mut Transaction<'_, Sqlite>) -> Result<Sources> {
             break;
         }
         for row in rows {
+            sources.scanned_object_rows += 1;
             let namespace: String = row.try_get("namespace").map_err(internal)?;
             let kind: String = row.try_get("kind").map_err(internal)?;
             let id: String = row.try_get("id").map_err(internal)?;
@@ -919,6 +928,7 @@ async fn read_audit_times(tx: &mut Transaction<'_, Sqlite>, sources: &mut Source
             return Ok(());
         }
         for row in rows {
+            sources.scanned_audit_rows += 1;
             after = row.try_get("seq").map_err(internal)?;
             let namespace: String = row.try_get("namespace").map_err(internal)?;
             let operation: Option<String> = row.try_get("operation").map_err(internal)?;

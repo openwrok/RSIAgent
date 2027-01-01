@@ -147,8 +147,8 @@ pub use evo_storage::{
     ManagementDiagnostic, ManagementDiagnosticLedger, ManagementForeignLedgerCall,
     ManagementHostSurfaceResultV2, ManagementImportResultState, ManagementImportResultV2,
     ManagementImportStatusCounts, ManagementJob, ManagementJobState, ManagementJobV2,
-    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMissingLedgerCall,
-    ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
+    ManagementLedgerAmount, ManagementLedgerCallEvent, ManagementMemoryResultV2,
+    ManagementMissingLedgerCall, ManagementMonitoringResultV2, ManagementOptimizationCallProducer,
     ManagementOptimizationCallRef, ManagementOptimizationProgressV2,
     ManagementOptimizationResultV2, ManagementOptimizationStageRef, ManagementPartialResultV2,
     ManagementPendingTerminalState, ManagementProbeComposeResultV2, ManagementResult,
@@ -827,6 +827,8 @@ enum ParsedRequest {
     ServiceRegister(Box<ServiceRegisterManagementRequest>),
     DevelopmentControlRegister(Box<DevelopmentControlRegisterRequest>),
     HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
+    MemoryRecordsArchive(Box<memory_records_archive::MemoryRecordsArchiveRequest>),
+    MemoryCleanupRun(Box<memory_cleanup::MemoryCleanupRunRequest>),
 }
 
 impl<'de> Deserialize<'de> for ParsedRequest {
@@ -884,6 +886,8 @@ impl<'de> Deserialize<'de> for ParsedRequest {
             ServiceRegister(Box<ServiceRegisterManagementRequest>),
             DevelopmentControlRegister(Box<DevelopmentControlRegisterRequest>),
             HostSurfaceRegister(Box<HostSurfaceRegisterManagementRequest>),
+            MemoryRecordsArchive(Box<memory_records_archive::MemoryRecordsArchiveRequest>),
+            MemoryCleanupRun(Box<memory_cleanup::MemoryCleanupRunRequest>),
         }
         Ok(
             match serde_json::from_value::<Other>(value).map_err(serde::de::Error::custom)? {
@@ -934,6 +938,8 @@ impl<'de> Deserialize<'de> for ParsedRequest {
                 }
                 Other::DevelopmentControlRegister(value) => Self::DevelopmentControlRegister(value),
                 Other::HostSurfaceRegister(value) => Self::HostSurfaceRegister(value),
+                Other::MemoryRecordsArchive(value) => Self::MemoryRecordsArchive(value),
+                Other::MemoryCleanupRun(value) => Self::MemoryCleanupRun(value),
             },
         )
     }
@@ -952,12 +958,29 @@ pub struct ManagementDispatcher {
     /// The largest job record a ledger closing may write: the store's bound.
     record_limit: usize,
     command_config: CommandConfig,
+    live_delivery_digests: crate::delivery_surface::LiveDeliveryDigestTable,
+    before_ticket_issue_hook: Arc<std::sync::RwLock<Option<BeforeTicketIssueHook>>>,
+    on_host_surface_registered: Arc<std::sync::RwLock<Option<HostSurfaceRegisteredHook>>>,
+    host_surface_sync_barriers: Arc<Mutex<BTreeMap<String, tokio::sync::watch::Receiver<bool>>>>,
     smoke_transport: Arc<dyn crate::service_registration::SmokeTransport>,
     /// Single live evaluator for `approval_presence` shared with
     /// `GET /v2/health` (`self_approval_prevented`) and `host_surface.register`
     /// condition 8 (plan2:AM-41, plan2:H2-10).
     approval_presence_provider: ApprovalPresenceProvider,
 }
+
+/// Async callback invoked by the worker after a `host_surface.register` job
+/// commits in `Succeeded` state so the HTTP server can refresh cached prepare
+/// configs, delivery surface records, and `/v2/health` mismatches (plan2:MT-10).
+type HostSurfaceRegisteredHook = Arc<
+    dyn Fn(Context, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+type BeforeTicketIssueHook = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 /// Startup configuration for `rsia serve`'s per-job routed optimization
 /// assembly (plan2:D-97, plan2:H2-09).
@@ -1029,11 +1052,94 @@ impl ManagementDispatcher {
                 .map(|runtime| Arc::new(OptimizationSource::Fixed(Box::new(runtime)))),
             record_limit: JOB_RECORD_LIMIT,
             command_config: CommandConfig::default(),
+            live_delivery_digests: crate::delivery_surface::LiveDeliveryDigestTable::unconfigured(),
+            before_ticket_issue_hook: Arc::new(std::sync::RwLock::new(None)),
+            on_host_surface_registered: Arc::new(std::sync::RwLock::new(None)),
+            host_surface_sync_barriers: Arc::new(Mutex::new(BTreeMap::new())),
             smoke_transport: Arc::new(crate::service_registration::BoundedChatSmokeTransport::new()),
             approval_presence_provider: Arc::new(|| {
                 crate::host_certification::ApprovalPresence::Unenforced
             }),
         })
+    }
+
+    /// Updates the in-memory map of current delivery environment digests
+    /// computed by `rsia serve` at startup or explicit refresh (plan2:MT-10).
+    pub fn set_live_delivery_digests(&self, digests: BTreeMap<String, String>) {
+        self.live_delivery_digests.set_all(digests);
+    }
+
+    /// Marks the in-memory delivery digest table unavailable while a refresh is
+    /// in progress or after a failed/panicking post-`host_surface.register`
+    /// refresh so every subsequent `evaluation.start` refuses with
+    /// `delivery_surface_changed` until a later refresh succeeds or the process
+    /// restarts (plan2:MT-10).
+    pub fn mark_live_delivery_digests_unavailable(&self) {
+        self.live_delivery_digests.mark_unavailable();
+    }
+
+    /// Returns a cloned snapshot of the current live delivery digest gate state.
+    #[must_use]
+    pub fn live_delivery_digests_snapshot(&self) -> crate::delivery_surface::LiveDeliveryDigests {
+        self.live_delivery_digests.snapshot()
+    }
+
+    /// Test-only synchronization hook invoked after an `evaluation.start` job
+    /// checkpoints `before_ticket_issue` and immediately before ticket
+    /// issuance, enabling deterministic concurrency tests without sleeps.
+    #[doc(hidden)]
+    pub fn set_before_ticket_issue_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: BeforeTicketIssueHook = Arc::new(move |job_id| Box::pin(hook(job_id)));
+        *self
+            .before_ticket_issue_hook
+            .write()
+            .expect("before ticket issue hook lock poisoned") = Some(wrapped);
+    }
+
+    /// Clears the test-only `before_ticket_issue` hook.
+    #[doc(hidden)]
+    pub fn clear_before_ticket_issue_hook(&self) {
+        *self
+            .before_ticket_issue_hook
+            .write()
+            .expect("before ticket issue hook lock poisoned") = None;
+    }
+
+    /// Registers an async callback run after a `host_surface.register` job
+    /// commits in `Succeeded` state so `evo-http` refreshes its cached prepare
+    /// configs, delivery surfaces, and live mismatch digests (plan2:MT-10).
+    pub fn set_on_host_surface_registered<F, Fut>(&self, hook: F)
+    where
+        F: Fn(Context, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: HostSurfaceRegisteredHook =
+            Arc::new(move |ctx, job_id| Box::pin(hook(ctx, job_id)));
+        *self
+            .on_host_surface_registered
+            .write()
+            .expect("host surface registered hook lock poisoned") = Some(wrapped);
+    }
+
+    /// Waits for any in-flight post-commit delivery-surface refresh triggered
+    /// by an in-process `host_surface.register` job transition. Pure no-op for
+    /// historical or already-synced jobs so read-only status polls never
+    /// perform DB writes or mutate caches after a restart (plan2:MT-10).
+    pub async fn wait_for_host_surface_sync(&self, job_id: &str) {
+        let rx = {
+            self.host_surface_sync_barriers
+                .lock()
+                .expect("host surface sync barriers lock poisoned")
+                .get(job_id)
+                .cloned()
+        };
+        if let Some(mut rx) = rx {
+            let _ = rx.wait_for(|done| *done).await;
+        }
     }
 
     /// Replaces the smoke transport used by non-loopback `service.register`
@@ -1598,9 +1704,9 @@ impl ManagementDispatcher {
             Claimed::Nothing => return Ok(()),
             // No worker ran, and none will: only the closing is left.
             Claimed::Close(job) => {
-                return self
-                    .finish_until_terminal(&ctx, &job, &ObservedWorkerExit::NeverStarted)
-                    .await;
+                self.finish_until_terminal(&ctx, &job, &ObservedWorkerExit::NeverStarted)
+                    .await?;
+                return Ok(());
             }
             Claimed::Run(job) => *job,
         };
@@ -1610,6 +1716,12 @@ impl ManagementDispatcher {
         let control = WorkerControl::new();
         let worker_control = control.clone();
         let optimization_runtime = self.optimization_runtime.clone();
+        let live_delivery_digests = self.live_delivery_digests.clone();
+        let before_ticket_issue_hook = self
+            .before_ticket_issue_hook
+            .read()
+            .expect("before ticket issue hook lock poisoned")
+            .clone();
         let smoke_transport = self.smoke_transport.clone();
         let approval_presence_provider = Arc::clone(&self.approval_presence_provider);
         let mut handle = tokio::spawn(async move {
@@ -1630,7 +1742,7 @@ impl ManagementDispatcher {
                     }
                 };
             match crate::boxed(|| {
-                execute_request_with_smoke_and_approval(
+                execute_request_with_runtime(
                     &worker_ctx,
                     &store,
                     &worker_job,
@@ -1640,6 +1752,8 @@ impl ManagementDispatcher {
                         optimization_runtime: optimization_runtime.as_deref(),
                         smoke_transport: smoke_transport.as_ref(),
                         approval_presence_provider: &approval_presence_provider,
+                        live_delivery_digests: &live_delivery_digests,
+                        before_ticket_issue_hook: before_ticket_issue_hook.as_ref(),
                     },
                 )
             })
@@ -1674,7 +1788,51 @@ impl ManagementDispatcher {
             }
         };
         control.stop();
-        self.finish_until_terminal(&ctx, &job, &observed).await
+        // Register the in-process completion barrier BEFORE committing the
+        // terminal `Succeeded` row so any status poller observing `Succeeded`
+        // waits for the post-commit delivery-surface refresh without a race
+        // window, while pre-restart historical jobs remain pure read-only polls.
+        struct SyncBarrierGuard {
+            barriers: Arc<Mutex<BTreeMap<String, tokio::sync::watch::Receiver<bool>>>>,
+            job_id: String,
+            tx: tokio::sync::watch::Sender<bool>,
+        }
+        impl Drop for SyncBarrierGuard {
+            fn drop(&mut self) {
+                let _ = self.tx.send(true);
+                if let Ok(mut guard) = self.barriers.lock() {
+                    guard.remove(&self.job_id);
+                }
+            }
+        }
+        let _barrier = if job.operation == "host_surface.register" {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            self.host_surface_sync_barriers
+                .lock()
+                .expect("host surface sync barriers lock poisoned")
+                .insert(job.id.clone(), rx);
+            Some(SyncBarrierGuard {
+                barriers: Arc::clone(&self.host_surface_sync_barriers),
+                job_id: job.id.clone(),
+                tx,
+            })
+        } else {
+            None
+        };
+        let final_state = self.finish_until_terminal(&ctx, &job, &observed).await?;
+        if final_state == ManagementJobState::Succeeded && job.operation == "host_surface.register"
+        {
+            let hook = self
+                .on_host_surface_registered
+                .read()
+                .expect("host surface registered hook lock poisoned")
+                .clone();
+            if let Some(hook) = hook {
+                hook(ctx.clone(), job.id.clone()).await;
+            }
+        }
+        drop(_barrier);
+        Ok(())
     }
 
     async fn finish_until_terminal(
@@ -1682,10 +1840,10 @@ impl ManagementDispatcher {
         ctx: &Context,
         job: &ManagementJobV2,
         observed: &ObservedWorkerExit,
-    ) -> Result<()> {
+    ) -> Result<ManagementJobState> {
         loop {
             match crate::boxed(|| self.finish_observed_worker(ctx, job, observed)).await {
-                Ok(state) if is_terminal(state) => return Ok(()),
+                Ok(state) if is_terminal(state) => return Ok(state),
                 Ok(_) => {
                     crate::boxed(|| tokio::time::sleep(std::time::Duration::from_secs(20))).await
                 }
@@ -2124,6 +2282,8 @@ impl ParsedRequest {
             Self::ServiceRegister(request) => &request.request_key,
             Self::DevelopmentControlRegister(request) => &request.request_key,
             Self::HostSurfaceRegister(request) => &request.request_key,
+            Self::MemoryRecordsArchive(request) => &request.request_key,
+            Self::MemoryCleanupRun(request) => &request.request_key,
         }
     }
 }
@@ -2180,7 +2340,9 @@ async fn persist_management_with_approval_presence(
     // before payload parsing or any write. The views check the role first, so
     // that Agent and Host get `forbidden` (plan2:AM-27); wired views require
     // the synchronous read-only entry rather than async job submission.
-    if entry.plan2_clause.is_some() {
+    let wired_phase2_async = memory_records_archive::OPERATIONS.contains(&entry.name)
+        || memory_cleanup::OPERATIONS.contains(&entry.name);
+    if entry.plan2_clause.is_some() && !wired_phase2_async {
         if entry.role == evo_core::management_registry::RoleRequirement::ViewReader {
             ctx.require(&[Role::Admin, Role::Evaluator])?;
             if views::is_view_wired(entry.name) {
@@ -2303,6 +2465,12 @@ async fn persist_management_with_approval_presence(
             approval_presence,
         )
         .await?;
+    }
+    if let ParsedRequest::MemoryRecordsArchive(archive) = &request {
+        memory_records_archive::precheck_submit(ctx, &mut session, archive).await?;
+    }
+    if let ParsedRequest::MemoryCleanupRun(cleanup) = &request {
+        memory_cleanup::precheck_submit(ctx, &mut session, cleanup).await?;
     }
     session
         .admit_capacity(&[(evo_core::capacity::CapacityItem::ManagementJobRecord, 1)])
@@ -3145,6 +3313,9 @@ impl JobOutcome {
             // Probe-compose enable/disable facts commit the persisted
             // terminal management job state and audit record in one transaction.
             Some(ManagementResultV2::ProbeCompose(_)) => true,
+            // Memory record archival and cleanup commit paged memory updates
+            // and their terminal management job state and audit record.
+            Some(ManagementResultV2::Memory(_)) => true,
             // Service registration/retirement commits a registration row and audit.
             Some(ManagementResultV2::ServiceRegistration(_)) => true,
             Some(ManagementResultV2::DevelopmentControl(_)) => true,
@@ -4048,6 +4219,8 @@ struct WorkerRuntimeDeps<'a> {
     optimization_runtime: Option<&'a OptimizationSource>,
     smoke_transport: &'a dyn crate::service_registration::SmokeTransport,
     approval_presence_provider: &'a ApprovalPresenceProvider,
+    live_delivery_digests: &'a crate::delivery_surface::LiveDeliveryDigestTable,
+    before_ticket_issue_hook: Option<&'a BeforeTicketIssueHook>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4062,7 +4235,8 @@ async fn execute_request(
     let transport = crate::service_registration::BoundedChatSmokeTransport::new();
     let default_provider: ApprovalPresenceProvider =
         Arc::new(|| crate::host_certification::ApprovalPresence::Unenforced);
-    execute_request_with_smoke_and_approval(
+    let live_delivery_digests = crate::delivery_surface::LiveDeliveryDigestTable::unconfigured();
+    execute_request_with_runtime(
         ctx,
         store,
         claimed,
@@ -4072,12 +4246,14 @@ async fn execute_request(
             optimization_runtime,
             smoke_transport: &transport,
             approval_presence_provider: &default_provider,
+            live_delivery_digests: &live_delivery_digests,
+            before_ticket_issue_hook: None,
         },
     )
     .await
 }
 
-async fn execute_request_with_smoke_and_approval(
+async fn execute_request_with_runtime(
     ctx: &Context,
     store: &Store,
     claimed: &ManagementJobV2,
@@ -4089,6 +4265,8 @@ async fn execute_request_with_smoke_and_approval(
         optimization_runtime,
         smoke_transport,
         approval_presence_provider,
+        live_delivery_digests,
+        before_ticket_issue_hook,
     } = deps;
     let mut job = claimed.clone();
     let optimization_v2 = loaded.optimization_v2;
@@ -4104,7 +4282,18 @@ async fn execute_request_with_smoke_and_approval(
             .await
         }
         ParsedRequest::EvaluationStart(request) => {
-            return crate::boxed(|| run_evaluation_start(ctx, store, job, request, control)).await;
+            return crate::boxed(|| {
+                run_evaluation_start(
+                    ctx,
+                    store,
+                    job,
+                    request,
+                    control,
+                    live_delivery_digests,
+                    before_ticket_issue_hook,
+                )
+            })
+            .await;
         }
         ParsedRequest::EvaluationStatus(request) => {
             return crate::boxed(|| run_evaluation_status(ctx, store, job, request, control)).await;
@@ -4304,6 +4493,18 @@ async fn execute_request_with_smoke_and_approval(
                     control,
                     approval_presence_provider,
                 )
+            })
+            .await;
+        }
+        ParsedRequest::MemoryRecordsArchive(request) => {
+            return crate::boxed(|| {
+                memory_records_archive::execute(ctx, store, claimed.clone(), *request, control)
+            })
+            .await;
+        }
+        ParsedRequest::MemoryCleanupRun(request) => {
+            return crate::boxed(|| {
+                memory_cleanup::execute(ctx, store, claimed.clone(), *request, control)
             })
             .await;
         }
@@ -4670,25 +4871,20 @@ async fn prepare_optimization<'a>(
 
 /// Before the first reservation only, probe skill capacity read-only so a full
 /// skill table blocks cleanly with zero spend (plan2:D-122, plan2:H2-11). Once
-/// optimization progress or ledger rows already exist, never misclassify an
-/// already-paid job as zero-spend.
+/// ledger rows already exist for the job's dispatch group, skip the probe so an
+/// already-paid continuation settles through ledger reconciliation instead.
 async fn probe_skill_capacity_before_first_reservation(
     ctx: &Context,
     store: &Store,
     job: &ManagementJobV2,
 ) -> Result<std::result::Result<(), &'static str>> {
-    if job.optimization.is_some() {
-        return Ok(Ok(()));
-    }
-    let episode = crate::optimization::management_episode_id(&job.id);
     let mut session = store.session().await?;
-    let existing_rows = optimization_group_rows(ctx, &mut session, &episode).await?;
-    let capacity = if existing_rows.is_empty() {
+    let capacity = if job_group_holds_rows(ctx, &mut session, job).await? {
+        Ok(())
+    } else {
         session
             .admit_capacity(&[(evo_core::capacity::CapacityItem::Skill, 1)])
             .await
-    } else {
-        Ok(())
     };
     session.commit().await?;
     match capacity {
@@ -5008,12 +5204,18 @@ async fn run_evaluation_start(
     mut job: ManagementJobV2,
     request: EvaluationStartRequest,
     control: &WorkerControl,
+    live_delivery_digests: &crate::delivery_surface::LiveDeliveryDigestTable,
+    before_ticket_issue_hook: Option<&BeforeTicketIssueHook>,
 ) -> Result<ObservedWorkerExit> {
     checkpoint_claim(ctx, store, &job, "before_ticket_issue", control).await?;
-    let issued = match IndependentEvaluationControl::issue_ticket(
+    if let Some(hook) = before_ticket_issue_hook {
+        hook(job.id.clone()).await;
+    }
+    let issued = match IndependentEvaluationControl::issue_ticket_with_live_delivery_digests(
         ctx,
         store,
         request.ticket.engine_request(),
+        live_delivery_digests,
     )
     .await
     {
@@ -7783,6 +7985,12 @@ fn validate_request_authority(ctx: &Context, request: &ParsedRequest) -> Result<
                 &request.registration,
             )?;
         }
+        ParsedRequest::MemoryRecordsArchive(request) => {
+            memory_records_archive::validate(ctx, request)?;
+        }
+        ParsedRequest::MemoryCleanupRun(request) => {
+            memory_cleanup::validate(ctx, request)?;
+        }
         ParsedRequest::SeedInstall(request) => {
             ctx.require(&[Role::Admin])?;
             identifier(&request.request_key)?;
@@ -8204,6 +8412,21 @@ async fn begin_management_step(
         return Err(Error::Conflict("management job lease fence changed".into()));
     }
     let current = record.into_unfinished_v2()?;
+    // Multi-page memory maintenance jobs record committed pages atomically in
+    // `current.result`; when `cancel_job_atomic` moves such a running job to
+    // `Draining` with `cancel_requested = true`, surface `Error::Cancelled`
+    // before `ensure_fence` rejects `state != Running` so the worker closes on
+    // `Cancelled` with its partial result intact.
+    if current.cancel_requested
+        && matches!(
+            current.operation.as_str(),
+            "memory.cleanup.run" | "memory.records.archive"
+        )
+        && current.state == ManagementJobState::Draining
+        && same_claim_fields(&current, claimed)
+    {
+        return Err(Error::Cancelled);
+    }
     ensure_fence(&current, claimed)?;
     control.admit_step()?;
     if current.cancel_requested {
@@ -9495,6 +9718,62 @@ async fn consumer_progress(
     }
     if matches!(
         record.identity().operation,
+        "memory.records.archive" | "memory.cleanup.run"
+    ) {
+        if is_terminal(record.identity().state)
+            && matches!(record.result(), Some(ManagementResultV2::Memory(_)))
+        {
+            return Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                state: record.identity().state,
+                step: record.step().into(),
+                result: record.result(),
+                error_code: record.error_code().map(str::to_owned),
+            })));
+        }
+        if matches!(
+            record.result(),
+            Some(ManagementResultV2::Memory(
+                ManagementMemoryResultV2::MemoryCleanupPartial { .. }
+                    | ManagementMemoryResultV2::MemoryRecordsArchivePartial { .. }
+            ))
+        ) {
+            // Every page commits its SQLite changes and cumulative partial
+            // counts atomically in the same transaction (with JSONL fsynced
+            // before commit for receipts), so the persisted partial result is
+            // the authoritative committed state for crash/failure recovery.
+            let is_cleanup = record.identity().operation == "memory.cleanup.run";
+            let (state, step, code) = if record.cancel_requested() {
+                (
+                    ManagementJobState::Cancelled,
+                    if is_cleanup {
+                        "memory_cleanup_cancelled_partial"
+                    } else {
+                        "memory_records_archive_cancelled_partial"
+                    },
+                    "cancelled",
+                )
+            } else {
+                (
+                    ManagementJobState::Failed,
+                    if is_cleanup {
+                        "memory_cleanup_failed_partial"
+                    } else {
+                        "memory_records_archive_failed_partial"
+                    },
+                    "management_worker_exited",
+                )
+            };
+            return Ok(ConsumerProgress::Committed(Box::new(JobOutcome {
+                state,
+                step: step.into(),
+                result: record.result(),
+                error_code: Some(code.into()),
+            })));
+        }
+        return Ok(ConsumerProgress::NotCommitted);
+    }
+    if matches!(
+        record.identity().operation,
         "source.revoke" | "cleanup.continue"
     ) {
         // Each handler writes the revocation (watermark, tombstone, cleanup
@@ -10169,7 +10448,9 @@ async fn consumer_progress(
         | ParsedRequest::CleanupContinue(_)
         | ParsedRequest::DevelopmentProbeComposeEnable(_)
         | ParsedRequest::DevelopmentProbeComposeDisable(_)
-        | ParsedRequest::HostSurfaceRegister(_) => Ok(ConsumerProgress::NotCommitted),
+        | ParsedRequest::HostSurfaceRegister(_)
+        | ParsedRequest::MemoryRecordsArchive(_)
+        | ParsedRequest::MemoryCleanupRun(_) => Ok(ConsumerProgress::NotCommitted),
         ParsedRequest::ExportComplete(request) => {
             // A published tree whose SQL completion did not commit is an
             // exact-effect question, never an empty-failure guess: only the
@@ -10349,6 +10630,57 @@ fn committed_result_is_preserved(
                 ..
             }),
         ) => Ok(control_id == actual_id && control_digest == actual_digest),
+        (
+            ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryCleanupPartial {
+                snapshots_deleted: s_snaps,
+                receipts_deleted: s_rcpts,
+                postings_deleted: s_postings,
+                runs_archived: s_runs,
+                records_archived: s_recs,
+                export_file: s_export,
+            }),
+            ManagementResultV2::Memory(
+                ManagementMemoryResultV2::MemoryCleanupPartial {
+                    snapshots_deleted: a_snaps,
+                    receipts_deleted: a_rcpts,
+                    postings_deleted: a_postings,
+                    runs_archived: a_runs,
+                    records_archived: a_recs,
+                    export_file: a_export,
+                }
+                | ManagementMemoryResultV2::MemoryCleanupCompleted {
+                    snapshots_deleted: a_snaps,
+                    receipts_deleted: a_rcpts,
+                    postings_deleted: a_postings,
+                    runs_archived: a_runs,
+                    records_archived: a_recs,
+                    export_file: a_export,
+                },
+            ),
+        ) => Ok(a_snaps >= s_snaps
+            && a_rcpts >= s_rcpts
+            && a_postings >= s_postings
+            && a_runs >= s_runs
+            && a_recs >= s_recs
+            && (s_export.is_none() || a_export == s_export)),
+        (
+            ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryRecordsArchivePartial {
+                archived: s_archived,
+                not_active: s_not_active,
+            }),
+            ManagementResultV2::Memory(
+                ManagementMemoryResultV2::MemoryRecordsArchivePartial {
+                    archived: a_archived,
+                    not_active: a_not_active,
+                }
+                | ManagementMemoryResultV2::MemoryRecordsArchived {
+                    archived: a_archived,
+                    not_active: a_not_active,
+                },
+            ),
+        ) => Ok(a_archived >= s_archived
+            && a_not_active.len() >= s_not_active.len()
+            && a_not_active.starts_with(s_not_active)),
         _ => Ok(false),
     }
 }
@@ -11357,6 +11689,16 @@ impl ManagementDispatcher {
                         outcome.step = current.step.clone();
                         outcome.result = current.result.clone();
                         outcome.error_code = current.error_code.clone();
+                    } else if matches!(
+                        outcome.result.as_ref(),
+                        Some(ManagementResultV2::Memory(
+                            ManagementMemoryResultV2::MemoryCleanupPartial { .. }
+                                | ManagementMemoryResultV2::MemoryRecordsArchivePartial { .. }
+                        ))
+                    ) && !current.cancel_requested
+                        && let ObservedWorkerExit::Failed(code) = observed
+                    {
+                        outcome.error_code = Some(code.clone());
                     }
                     apply_completed_outcome(&mut current, &outcome)?;
                 }
@@ -11731,7 +12073,11 @@ async fn cancel_job_atomic(
                 && matches!(
                     saved.result,
                     Some(ManagementResultV2::DevelopmentControl(_))
-                )))
+                ))
+            || (matches!(
+                saved.operation.as_str(),
+                "memory.records.archive" | "memory.cleanup.run"
+            ) && matches!(saved.result, Some(ManagementResultV2::Memory(_)))))
     {
         let mut job = saved.clone();
         now()?;
@@ -11852,6 +12198,7 @@ fn stored_result_has_side_effect(result: Option<&ManagementResultV2>) -> bool {
         Some(ManagementResultV2::ServiceRegistration(_)) => true,
         Some(ManagementResultV2::DevelopmentControl(_)) => true,
         Some(ManagementResultV2::HostSurface(_)) => true,
+        Some(ManagementResultV2::Memory(_)) => true,
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -12201,6 +12548,18 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         "meta.start" => {
             ParsedRequest::Blocked(serde_json::from_value(payload).map_err(|_| invalid())?)
         }
+        "memory.records.archive" => {
+            return Ok(ParsedRequest::MemoryRecordsArchive(Box::new(
+                serde_json::from_value(payload)
+                    .map_err(|_| Error::Invalid("invalid_input".into()))?,
+            )));
+        }
+        "memory.cleanup.run" => {
+            return Ok(ParsedRequest::MemoryCleanupRun(Box::new(
+                serde_json::from_value(payload)
+                    .map_err(|_| Error::Invalid("invalid_input".into()))?,
+            )));
+        }
         _ => return Err(Error::Invalid("unknown management operation".into())),
     };
     let expected = match &parsed {
@@ -12252,6 +12611,9 @@ fn parse_request(operation: &str, payload: Value) -> Result<ParsedRequest> {
         ParsedRequest::ServiceRegister(_) => unreachable!("service.register returns early"),
         ParsedRequest::DevelopmentControlRegister(request) => &request.schema_version,
         ParsedRequest::HostSurfaceRegister(request) => &request.schema,
+        ParsedRequest::MemoryRecordsArchive(_) | ParsedRequest::MemoryCleanupRun(_) => {
+            return Ok(parsed);
+        }
     };
     if actual != &expected {
         return Err(Error::Invalid(
@@ -12476,7 +12838,9 @@ async fn private_dependencies(
         | ParsedRequest::CleanupContinue(_)
         | ParsedRequest::DevelopmentProbeComposeEnable(_)
         | ParsedRequest::DevelopmentProbeComposeDisable(_)
-        | ParsedRequest::HostSurfaceRegister(_) => {}
+        | ParsedRequest::HostSurfaceRegister(_)
+        | ParsedRequest::MemoryRecordsArchive(_)
+        | ParsedRequest::MemoryCleanupRun(_) => {}
         ParsedRequest::AssetHandoff(request) => {
             dependencies.push(("artifact".into(), request.staged_asset_id.clone()));
             dependencies.push(("artifact".into(), request.candidate_id.clone()));
@@ -12569,6 +12933,11 @@ fn error_code(error: &Error) -> &'static str {
         Error::Invalid(_) => "invalid_input",
         Error::Forbidden => "forbidden",
         Error::NotFound => "not_found",
+        Error::Conflict(reason)
+            if reason == crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE =>
+        {
+            crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE
+        }
         Error::Conflict(_) | Error::Capacity(_) => "conflict",
         Error::Budget => "budget_unavailable",
         Error::Cancelled => "cancelled",
@@ -12913,6 +13282,30 @@ pub enum ManagementCommittedEffect {
         host_version: String,
         manifest_digest: String,
         certification_id: Option<String>,
+    },
+    MemoryRecordsArchived {
+        archived: u64,
+        not_active_count: u64,
+    },
+    MemoryRecordsArchivePartial {
+        archived: u64,
+        not_active_count: u64,
+    },
+    MemoryCleanupCompleted {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
+    },
+    MemoryCleanupPartial {
+        snapshots_deleted: u64,
+        receipts_deleted: u64,
+        postings_deleted: u64,
+        runs_archived: u64,
+        records_archived: u64,
+        export_file: Option<String>,
     },
 }
 
@@ -13292,6 +13685,52 @@ fn committed_effects(result: Option<&ManagementResultV2>) -> Vec<ManagementCommi
             manifest_digest: manifest_digest.clone(),
             certification_id: certification_id.clone(),
         }],
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryRecordsArchived {
+            archived,
+            not_active,
+        })) => vec![ManagementCommittedEffect::MemoryRecordsArchived {
+            archived: *archived,
+            not_active_count: not_active.len() as u64,
+        }],
+        Some(ManagementResultV2::Memory(
+            ManagementMemoryResultV2::MemoryRecordsArchivePartial {
+                archived,
+                not_active,
+            },
+        )) => vec![ManagementCommittedEffect::MemoryRecordsArchivePartial {
+            archived: *archived,
+            not_active_count: not_active.len() as u64,
+        }],
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryCleanupCompleted {
+            snapshots_deleted,
+            receipts_deleted,
+            postings_deleted,
+            runs_archived,
+            records_archived,
+            export_file,
+        })) => vec![ManagementCommittedEffect::MemoryCleanupCompleted {
+            snapshots_deleted: *snapshots_deleted,
+            receipts_deleted: *receipts_deleted,
+            postings_deleted: *postings_deleted,
+            runs_archived: *runs_archived,
+            records_archived: *records_archived,
+            export_file: export_file.clone(),
+        }],
+        Some(ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryCleanupPartial {
+            snapshots_deleted,
+            receipts_deleted,
+            postings_deleted,
+            runs_archived,
+            records_archived,
+            export_file,
+        })) => vec![ManagementCommittedEffect::MemoryCleanupPartial {
+            snapshots_deleted: *snapshots_deleted,
+            receipts_deleted: *receipts_deleted,
+            postings_deleted: *postings_deleted,
+            runs_archived: *runs_archived,
+            records_archived: *records_archived,
+            export_file: export_file.clone(),
+        }],
         Some(ManagementResultV2::Original(
             ManagementResult::EvaluationStatus { .. }
             | ManagementResult::EvaluationStatusReadV2 { .. },
@@ -13626,11 +14065,27 @@ mod tests {
         assert_eq!(names.len(), 30);
         assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 30);
         let admin = Context::new("admin", "namespace", Role::Admin).unwrap();
+        let wired_async = [
+            memory_records_archive::OPERATIONS[0],
+            memory_cleanup::OPERATIONS[0],
+        ];
         for name in names {
-            assert!(matches!(
-                required_management_role(&admin, name),
-                Err(Error::Invalid(code)) if code == "management_operation_not_wired"
-            ));
+            if wired_async.contains(&name) {
+                assert!(required_management_role(&admin, name).is_ok(), "{name}");
+                let agent = Context::new("agent", "namespace", Role::Agent).unwrap();
+                assert!(matches!(
+                    required_management_role(&agent, name),
+                    Err(Error::Forbidden)
+                ));
+            } else {
+                assert!(
+                    matches!(
+                        required_management_role(&admin, name),
+                        Err(Error::Invalid(code)) if code == "management_operation_not_wired"
+                    ),
+                    "{name}"
+                );
+            }
         }
     }
 
@@ -14396,6 +14851,20 @@ print(json.dumps(result,sort_keys=True))
         }
     }
 
+    #[test]
+    fn delivery_surface_changed_maps_to_its_own_job_error_code() {
+        assert_eq!(
+            error_code(&Error::Conflict(
+                crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE.into()
+            )),
+            crate::delivery_surface::DELIVERY_SURFACE_CHANGED_CODE
+        );
+        assert_eq!(
+            error_code(&Error::Conflict("other conflict".into())),
+            "conflict"
+        );
+    }
+
     #[tokio::test]
     async fn put_management_job_stamps_finished_at_only_on_first_terminal_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -14777,12 +15246,353 @@ print(json.dumps(result,sort_keys=True))
 
     #[tokio::test]
     async fn skill_capacity_probe_only_blocks_before_first_reservation() {
+        use crate::broker::{
+            BrokerConfig, ModelTransport, PersistentModelBroker, TransportCompletion,
+        };
+        use crate::compiler::compile_current_in_session;
+        use crate::development::RegisteredDevelopmentRunner;
+        use crate::development::projection::{
+            ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+        };
+        use crate::evidence::{
+            StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
+        };
+        use crate::formal_authority::CompilerInputRequest;
+        use crate::model::ModelExecutionProvenance;
+        use crate::optimization::{ManagementOptimizationRuntime, ManagementOptimizationSettings};
+        use async_trait::async_trait;
+        use evo_core::contract::{HostCapabilities, ImproverPatch, SkillPatch, SkillSnapshot};
+        use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
+        use evo_core::optimization::{ModelRequest, OptimizationTrace, TraceOutcome};
+        use evo_core::skill_edit::{
+            EvidenceClosure, SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_SCHEMA, SkillEditBatch,
+            skill_snapshot_digest,
+        };
+        use evo_storage::budget::RootBudgetAuthorization;
+        use std::collections::BTreeSet;
+        use std::time::{Duration, Instant};
+
+        struct RealDispatchProbeTransport;
+
+        #[async_trait]
+        impl ModelTransport for RealDispatchProbeTransport {
+            fn provenance(&self) -> Option<ModelExecutionProvenance> {
+                Some(ModelExecutionProvenance::Fixture)
+            }
+
+            async fn execute(
+                &self,
+                request: &ModelRequest,
+                dispatch_id: &str,
+            ) -> Result<TransportCompletion> {
+                Ok(TransportCompletion {
+                    response_id: format!("resp-{dispatch_id}"),
+                    provider_request_id: format!("prov-{dispatch_id}"),
+                    usage_record_id: format!("usage-{dispatch_id}"),
+                    actual_model_digest: request.model_digest.clone(),
+                    output: "[]".into(),
+                    actual_cost_micros: 10,
+                    currency: "USD".into(),
+                    pricing_version: "probe-price-v1".into(),
+                })
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe.sqlite3");
         let store = Store::open(&path).await.unwrap();
         let admin = Context::new("n", "admin", Role::Admin).unwrap();
-        let host = Context::new("n", "broker", Role::Host).unwrap();
+        let host = Context::new("n", "host", Role::Host).unwrap();
+        let journal = Context::new("n", "optimizer", Role::Worker).unwrap();
+        let env_digest = hash(b"probe-env");
 
+        // Run one real optimization.step v2 job while skill capacity is available so
+        // production dispatch + broker reservation writes real root_budget_calls rows
+        // without the test computing any dispatch_group_id formula.
+        let caps = HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        };
+        let fixture = super::late_cancel_tests::compiler_fixture::inputs(
+            "n",
+            "probe-profile",
+            SkillSnapshot::empty(),
+            evo_core::Strategy::default(),
+            caps.clone(),
+            &env_digest,
+        );
+        super::late_cancel_tests::compiler_fixture::install(&store, &fixture)
+            .await
+            .unwrap();
+        let compiler = CompilerInputRequest {
+            profile: fixture.profile.clone(),
+            search_parent: fixture.root.skill.clone(),
+            baseline: fixture.frozen.baseline_skill.clone(),
+            search_parent_strategy: fixture.root.strategy.clone(),
+            expected_parent_strategy_digest: None,
+            baseline_strategy: fixture.frozen.baseline_strategy.clone(),
+            capabilities: caps,
+            environment_digest: env_digest.clone(),
+            purpose: Purpose::Development,
+            revoke_watermark: 1,
+        };
+        let trace_bytes = b"probe real dispatch trace".to_vec();
+        store_trace_authority(
+            &store,
+            &host,
+            &StoredTraceAuthority {
+                schema_version: "rsia.optimization.source.v1".into(),
+                record: StoredRunRecord {
+                    id: "run-probe-failure".into(),
+                    body: trace_bytes.clone(),
+                    parent_family: "family-a".into(),
+                    task_origin: TaskOrigin::TrustedRun,
+                    execution_attestation: ExecutionAttestation::TrustedHost,
+                    purpose: Purpose::Development,
+                },
+                trace: OptimizationTrace {
+                    run_id: "run-probe-failure".into(),
+                    parent_family: "family-a".into(),
+                    source_digest: hash(&trace_bytes),
+                    purpose: Purpose::Development,
+                    outcome: TraceOutcome::Success,
+                    diagnosis: None,
+                    excerpt: String::from_utf8(trace_bytes.clone()).unwrap(),
+                    seed: 1,
+                },
+                excerpt_start: 0,
+                excerpt_end: trace_bytes.len(),
+            },
+        )
+        .await
+        .unwrap();
+        let selection = SourceSelection {
+            roots: vec![],
+            run_ids: vec!["run-probe-failure".into()],
+            purpose: Purpose::Development,
+            allow_model_excerpts: true,
+        };
+        store_source_selection(&store, &host, &selection)
+            .await
+            .unwrap();
+        let template = SkillEditBatch {
+            schema_version: SKILL_EDIT_SCHEMA.into(),
+            compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+            namespace: "n".into(),
+            profile_id: compiler.profile.id.clone(),
+            skill_id: "skill-a".into(),
+            skill_version: "v1".into(),
+            input_digest: skill_snapshot_digest(&compiler.search_parent).unwrap(),
+            approved_parent_digest: compiler.profile.parent_digest.clone(),
+            safe_baseline_digest: compiler.profile.baseline_digest.clone(),
+            evidence: EvidenceClosure {
+                support: vec![],
+                counterexamples: vec![],
+                dependencies: vec![],
+            },
+            edits: vec![],
+        };
+        let template_ref = format!("edtpl-{}", fingerprint(&template).unwrap());
+        let patch_ref = format!(
+            "imppatch-{}",
+            fingerprint(&ImproverPatch::default()).unwrap()
+        );
+        let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+        {
+            let mut s = store.session().await.unwrap();
+            s.bump_watermark(&admin, &hash(b"probe-watermark"))
+                .await
+                .unwrap();
+            s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
+                .await
+                .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &patch_ref,
+                admin.actor(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            compile_current_in_session(
+                &mut s,
+                &admin,
+                &compiler,
+                &SkillPatch::default(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "probe-root".into(),
+                    billing_scope: "probe-scope".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "probe-price-v1".into(),
+                    payment_subject: "fixture".into(),
+                    authorization_receipt_digest: hash(b"auth"),
+                    per_call_cap_micros: 1_000,
+                    total_limit_micros: 10_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let control = ConfigProjectionControlV1::registered(
+            "probe-control",
+            "n",
+            "probe-scope",
+            "probe-root",
+            "dev-executor",
+            "dev-grader",
+            "optimizer",
+            "probe-manifest",
+            vec![
+                ConfigProjectionTaskV1::registered(
+                    "family-a",
+                    serde_json::json!({
+                        "template": "F",
+                        "layer_count": 2,
+                        "key_type": "B",
+                        "placement": "E",
+                        "seed": 1,
+                    }),
+                )
+                .unwrap(),
+            ],
+            env_digest,
+            hash(b"rules"),
+            hash(b"tools"),
+            vec![],
+            1,
+        )
+        .unwrap();
+        register_config_projection_control(&admin, &store, control)
+            .await
+            .unwrap();
+
+        let broker = Arc::new(
+            PersistentModelBroker::new(
+                store.clone(),
+                RealDispatchProbeTransport,
+                BrokerConfig {
+                    billing_scope: "probe-scope".into(),
+                    actor: "optimizer".into(),
+                    currency: "USD".into(),
+                    pricing_version: "probe-price-v1".into(),
+                    max_cost_micros: 100,
+                    lease_seconds: 60,
+                },
+            )
+            .unwrap(),
+        );
+        let runner = Arc::new(
+            RegisteredDevelopmentRunner::new(
+                store.clone(),
+                Context::new("n", "dev-executor", Role::Worker).unwrap(),
+                Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
+                "probe-control",
+                60,
+            )
+            .unwrap(),
+        );
+        let runtime = ManagementOptimizationRuntime::new(
+            broker,
+            runner,
+            journal,
+            ManagementOptimizationSettings {
+                model_digest: hash(b"fixture-model"),
+                sampling_digest: hash(b"sampling"),
+                max_suggestions: 1,
+                protected_ranges: vec![],
+                allow_rank_call: false,
+            },
+        )
+        .unwrap();
+        let dispatcher = ManagementDispatcher::with_optimization_runtime(
+            store.clone(),
+            vec![admin.clone()],
+            Some(runtime),
+        )
+        .unwrap();
+        let submitted = dispatcher
+            .submit(
+                &admin,
+                "optimization.step",
+                serde_json::json!({
+                    "schema_version": crate::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+                    "request_key": "real-paid-step",
+                    "profile_id": compiler.profile.id,
+                    "source_selection_ref": source_selection_ref,
+                    "edit_template_ref": template_ref,
+                    "improver_patch_ref": patch_ref,
+                    "development_control_id": "probe-control",
+                }),
+            )
+            .await
+            .unwrap();
+        let paid_job_id = submitted.identity().id.to_owned();
+        let start = Instant::now();
+        let done_view = loop {
+            let view = dispatcher.status_view(&admin, &paid_job_id).await.unwrap();
+            if matches!(
+                view.state,
+                ManagementJobState::Succeeded
+                    | ManagementJobState::Failed
+                    | ManagementJobState::Blocked
+                    | ManagementJobState::Cancelled
+            ) {
+                break view;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "real probe dispatch job {paid_job_id} did not settle: {view:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            done_view.state,
+            ManagementJobState::Succeeded,
+            "{done_view:?}"
+        );
+        assert_eq!(done_view.step, "optimization_completed", "{done_view:?}");
+        assert!(
+            matches!(
+                done_view.fee_knowledge,
+                ManagementFeeKnowledge::TrustedCalls(ref calls) if calls.len() == 1
+            ),
+            "expected 1 settled TrustedCalls entry after real Reflection dispatch, got {done_view:?}"
+        );
+
+        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let real_calls: i64 =
+            evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        pool.close().await;
+        assert!(
+            real_calls >= 1,
+            "real optimization.step dispatch must write >= 1 root_budget_calls row, got {real_calls}"
+        );
+
+        let paid_job: ManagementJobV2 = {
+            let mut s = store.session().await.unwrap();
+            let loaded: ManagementJobV2 = s.need(&admin, "job", &paid_job_id).await.unwrap();
+            s.commit().await.unwrap();
+            loaded
+        };
+        assert!(paid_job.optimization.is_some());
+
+        // Now fill skill capacity to 1000/1000.
         let limit = evo_core::capacity::CapacityItem::Skill.limit();
         let mut session = store.session().await.unwrap();
         for i in 0..limit {
@@ -14802,14 +15612,14 @@ print(json.dumps(result,sort_keys=True))
         let mut job = diagnostic_job("optimization.step");
         job.id = "management-job-probe-guard".into();
 
-        // 1. Fresh job before any reservation -> blocked with step_error_conflict.
+        // 1. Fresh job before any reservation -> blocked with literal "step_error_conflict".
         let blocked = probe_skill_capacity_before_first_reservation(&admin, &store, &job)
             .await
             .unwrap();
-        assert_eq!(blocked, Err(SKILL_CAPACITY_CONFLICT_CODE));
+        assert_eq!(blocked, Err("step_error_conflict"));
 
-        // 2. Job already carrying optimization progress -> probe skipped (never
-        //    misclassified as zero-spend).
+        // 2. Unpaid continuation carrying optimization progress and zero real ledger
+        //    rows -> must still probe and block with literal "step_error_conflict".
         let mut started = job.clone();
         started.optimization = Some(ManagementOptimizationProgressV2 {
             private_input_digest: hash(b"input"),
@@ -14821,40 +15631,40 @@ print(json.dumps(result,sort_keys=True))
             probe_skill_capacity_before_first_reservation(&admin, &store, &started)
                 .await
                 .unwrap(),
+            Err("step_error_conflict")
+        );
+
+        // 3. Real dispatched job whose root_budget_calls rows were produced by actual
+        //    ManagementDispatcher + PersistentModelBroker execution -> probe is skipped
+        //    regardless of job.optimization so ledger reconciliation handles it.
+        let mut paid_without_progress = paid_job.clone();
+        paid_without_progress.optimization = None;
+        assert_eq!(
+            probe_skill_capacity_before_first_reservation(&admin, &store, &paid_without_progress)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            probe_skill_capacity_before_first_reservation(&admin, &store, &paid_job)
+                .await
+                .unwrap(),
             Ok(())
         );
 
-        // 3. Job with optimization == None but an existing root_budget_calls row for
-        //    its episode -> probe skipped so ledger reconciliation handles it.
-        store
-            .authorize_root_budget(
-                &admin,
-                &evo_storage::budget::RootBudgetAuthorization {
-                    root_budget_id: "probe-root".into(),
-                    billing_scope: "probe-scope".into(),
-                    allowed_namespaces: vec!["n".into()],
-                    currency: "USD".into(),
-                    pricing_version: "price-v1".into(),
-                    payment_subject: "fixture".into(),
-                    authorization_receipt_digest: hash(b"auth"),
-                    per_call_cap_micros: 1_000,
-                    total_limit_micros: 10_000,
-                    created_at: 1,
-                },
-            )
-            .await
-            .unwrap();
+        // 4. Even if a decoy ledger row exists under the naive un-fingerprinted job id,
+        //    an unpaid continuation still blocks with literal "step_error_conflict".
         store
             .reserve_budget_call(
                 &host,
                 &evo_storage::budget::BudgetCallReservation {
                     billing_scope: "probe-scope".into(),
-                    call_id: "existing-call-1".into(),
-                    dispatch_group_id: crate::optimization::management_episode_id(&job.id),
+                    call_id: "decoy-naive-group-call".into(),
+                    dispatch_group_id: crate::optimization::management_episode_id(&started.id),
                     stage: evo_storage::budget::BudgetStage::Reflection,
-                    actual_input_digest: hash(b"existing-call-1"),
+                    actual_input_digest: hash(b"decoy-naive-group-call"),
                     max_cost_micros: 100,
-                    lease_token: "lease-1".into(),
+                    lease_token: "decoy-lease-1".into(),
                     lease_until: 1_000,
                     request_artifact: None,
                     now: 10,
@@ -14863,10 +15673,10 @@ print(json.dumps(result,sort_keys=True))
             .await
             .unwrap();
         assert_eq!(
-            probe_skill_capacity_before_first_reservation(&admin, &store, &job)
+            probe_skill_capacity_before_first_reservation(&admin, &store, &started)
                 .await
                 .unwrap(),
-            Ok(())
+            Err("step_error_conflict")
         );
 
         store.close().await;
