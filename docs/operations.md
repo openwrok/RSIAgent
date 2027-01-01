@@ -65,6 +65,19 @@ Every entry point that opens the database moves a phase-1 database to the draft 
 `0009` and `0010`, one way: the phase-1 kernel no longer opens it, and a later build
 whose draft has changed refuses it too. Only `rsia serve` warns about this, on stderr.
 
+## Instance kind
+
+`rsia serve --instance-kind persistent_dev|ephemeral_eval` (default `persistent_dev`) is fixed by
+the first start of a data directory (`plan2:D-36`). Every start compares it with the stored record
+and with the `data_use` of every memory bank in the database. On a difference the service exits
+with code **`2`** before it writes or listens, and the last line on stderr is
+`instance_kind_mismatch` or `data_use_instance_mismatch`.
+
+There is no command that changes or repairs the kind. An evaluation directory whose first start
+was interrupted before the record was written is refused too: delete that directory and start again
+with an empty one. An `ephemeral_eval` instance answers every formal socket command with
+`eval_arm_mode_forbids_formal`; `rsia mcp` opens `persistent_dev` directories only.
+
 ## Stopping the service
 
 Stop `rsia serve` with `SIGTERM` or `Ctrl-C` (`SIGINT`) (`plan2:RV-39`, `plan2:A0A-08`).
