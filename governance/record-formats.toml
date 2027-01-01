@@ -405,6 +405,11 @@ reason = "digest input of the step control record id (rsia.development_step_cont
 anchor = "plan2:D-123"
 
 [[not_a_format_added]]
+name = "rsia.request_digest.v2"
+reason = "digest preimage of the v2 prepare request_digest; not a stored record"
+anchor = "plan2:D-05"
+
+[[not_a_format_added]]
 name = "rsia.funnel_registration.v1"
 reason = "registration file committed to the repository; not a stored record"
 anchor = "plan2:P2-1"
