@@ -252,6 +252,10 @@ class RevocationResidueDoc(unittest.TestCase):
             body,
         )
         self.assertIn(
+            "5,000 receipts without receipt items, with 90 concurrent writes",
+            body,
+        )
+        self.assertIn(
             "slower rotational or network-backed storage increases per-page writer wait proportionally to `fsync` latency",
             body,
         )

@@ -2119,8 +2119,6 @@ pub struct Store {
 #[cfg(feature = "test-seams")]
 mod cleanup_export_fault {
     use std::collections::BTreeMap;
-    use std::fs::File;
-    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
 
@@ -2137,47 +2135,42 @@ mod cleanup_export_fault {
         ARMED.lock().ok().and_then(|mut guard| guard.remove(root))
     }
 
-    pub(crate) fn write_and_sync(
-        file: &mut File,
-        buffer: &[u8],
-        fail_after: Option<usize>,
-    ) -> std::io::Result<()> {
-        if let Some(limit) = fail_after {
-            let partial = limit.min(buffer.len());
-            file.write_all(&buffer[..partial])
-                .and_then(|()| file.flush())
-                .and_then(|()| {
-                    Err(std::io::Error::other(
-                        "injected cleanup export partial write failure",
-                    ))
-                })
-        } else {
-            file.write_all(buffer)
-                .and_then(|()| file.flush())
-                .and_then(|()| file.sync_all())
-        }
+    pub(crate) fn maybe_fail_after_write() -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "injected cleanup export partial write failure",
+        ))
     }
 }
 
 #[cfg(not(feature = "test-seams"))]
 mod cleanup_export_fault {
-    use std::fs::File;
-    use std::io::Write;
     use std::path::Path;
 
     pub(crate) fn take(_root: &Path) -> Option<usize> {
         None
     }
 
-    pub(crate) fn write_and_sync(
-        file: &mut File,
-        buffer: &[u8],
-        _fail_after: Option<usize>,
-    ) -> std::io::Result<()> {
-        file.write_all(buffer)
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_all())
+    pub(crate) fn maybe_fail_after_write() -> std::io::Result<()> {
+        Ok(())
     }
+}
+
+fn write_and_sync_cleanup_export(
+    file: &mut std::fs::File,
+    buffer: &[u8],
+    fail_after: Option<usize>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let to_write = match fail_after {
+        Some(limit) => &buffer[..limit.min(buffer.len())],
+        None => buffer,
+    };
+    file.write_all(to_write)?;
+    file.flush()?;
+    if fail_after.is_some() {
+        cleanup_export_fault::maybe_fail_after_write()?;
+    }
+    file.sync_all()
 }
 
 /// A physical object row from the caller's current transaction. This is a
@@ -5177,7 +5170,7 @@ impl Store {
                     buffer.insert(0, b'\n');
                 }
             }
-            let write_result = cleanup_export_fault::write_and_sync(&mut file, &buffer, fail_after);
+            let write_result = write_and_sync_cleanup_export(&mut file, &buffer, fail_after);
             if let Err(err) = write_result {
                 let _ = file.set_len(orig_len);
                 let _ = file.sync_all();
