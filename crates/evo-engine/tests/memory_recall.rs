@@ -487,7 +487,15 @@ async fn revoked_superseded_archived_and_foreign_records_never_appear() {
             ..Ask::new(&f)
         };
         let got = ask(&f, &after).await.unwrap();
-        assert_eq!(got.receipt.offered_ids, [mine[0].clone(), new[0].clone()]);
+        // A new version also holds its parent's words, so by relevance the
+        // order of the two is the scores'; newest first is exact.
+        let mut offered = got.receipt.offered_ids.clone();
+        let mut expected = vec![mine[0].clone(), new[0].clone()];
+        if mode == RecallMode::Relevance {
+            offered.sort();
+            expected.sort();
+        }
+        assert_eq!(offered, expected, "{mode:?}");
         assert!(!inner(&got).contains("doomed"));
         assert!(got.receipt.ns_revoke_seq > 0);
     }
