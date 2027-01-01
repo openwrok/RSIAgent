@@ -16,6 +16,7 @@ import json
 import re
 import sys
 import tomllib
+import unicodedata
 from pathlib import Path
 
 PENDING = "待实测"
@@ -60,6 +61,21 @@ APPROVAL_LINE = re.compile(
     r"owner_approval: github_comment "
     r"https://github\.com/openwrok/RSIAgent/pull/[1-9][0-9]*#issuecomment-[1-9][0-9]*"
 )
+
+
+def normalize(text: str) -> str:
+    """How wording is compared: NFKC, no invisible or Markdown marks, casefolded."""
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"\]\([^)\n]*\)", "]", text)  # a link keeps its label only
+    text = "".join(
+        c for c in text
+        if unicodedata.category(c) != "Cf" and c != "\u034f" and not "\ufe00" <= c <= "\ufe0f"
+    )
+    return re.sub(r"[*`_~\[\]\\]", "", text).casefold()
+
+
+def squeeze(text: str) -> str:
+    return re.sub(r"\s", "", normalize(text))
 
 
 def _unique(pairs):
@@ -111,9 +127,9 @@ def check_effect(root: Path, text: str, lines: list[str], errors: list[str]) -> 
         if entries:
             errors.append(f"effect not_claimed needs an empty {APPROVALS}")
         rest = text.replace(NOT_CLAIMED_SENTENCE, "")
-        flat = re.sub(r"[ \t]", "", rest).lower()
+        flat = squeeze(rest)
         for word in EFFECT_WORDS:
-            if word in flat:
+            if squeeze(word) in flat:
                 errors.append(f"effect not_claimed forbids {word!r}")
     elif line == "effect: descriptive":
         if len(entries) != 1:
@@ -129,11 +145,11 @@ def check_effect(root: Path, text: str, lines: list[str], errors: list[str]) -> 
 
 
 def check_wording(text: str, lines: list[str], errors: list[str]) -> None:
-    flat = re.sub(r"\s", "", text).lower()
+    flat = squeeze(text)
     for phrase in BANNED:
-        if phrase.lower() in flat:
+        if squeeze(phrase) in flat:
             errors.append(f"banned wording {phrase!r}")
-    if "已签名" in text:
+    if "已签名" in flat:
         errors.append("nothing may be called signed")
     if one_line(lines, "tag_signature", errors) not in (None, "tag_signature: none"):
         errors.append("tag_signature must be none")
@@ -161,8 +177,13 @@ def check_record(path: Path, stem: str) -> dict:
 
 def check_tools(root: Path, lines: list[str], draft: bool, errors, pending) -> None:
     for name, stem, required in TOOLS:
-        pattern = re.compile(rf"(?<![A-Za-z0-9_./-]){re.escape(name)}(?![A-Za-z0-9_-])")
-        named = [line for line in lines if pattern.search(line)]
+        words = r"[\s-]*".join(map(re.escape, normalize(name).split()))
+        pattern = re.compile(rf"(?<![a-z0-9]){words}(?![a-z0-9])")
+        # A record path is not a mention of the tool.
+        named = [
+            line for line in lines
+            if pattern.search(normalize(re.sub(rf"{HOST_RECORDS}/[a-z-]+\.json", "", line)))
+        ]
         if not named:
             continue
         path = root / HOST_RECORDS / f"{stem}.json"
@@ -180,7 +201,7 @@ def check_tools(root: Path, lines: list[str], draft: bool, errors, pending) -> N
         if not record["write_verified"]:
             if required:
                 errors.append(f"{name} is a required tool without a verified write")
-            elif not any("只能取回，不能写入" in line for line in named):
+            elif not any(squeeze("只能取回，不能写入") in squeeze(line) for line in named):
                 errors.append(f"{name} must be marked 只能取回，不能写入")
 
 

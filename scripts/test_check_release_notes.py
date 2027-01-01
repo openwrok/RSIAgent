@@ -119,6 +119,31 @@ class ReleaseNotesTests(unittest.TestCase):
         path.write_text(body.replace("{", '{"tool": "codex", ', 1), encoding="utf-8")
         self.refused(text, "duplicate key")
 
+    def test_every_tool_in_a_joined_list_is_found(self):
+        errors = self.run_gate(notes() + "\n支持 Claude Code/Codex/OpenCode")[0]
+        for name in ("Claude Code", "Codex", "OpenCode"):
+            self.assertTrue(any(e.startswith(name + " is named") for e in errors), name)
+
+    def test_disguised_tool_names_are_found(self):
+        for spelled, name in (
+            ("codex", "Codex"), ("CODEX", "Codex"), ("claude code", "Claude Code"),
+            ("ClaudeCode", "Claude Code"), ("Claude  Code", "Claude Code"),
+            ("**Claude** Code", "Claude Code"), ("[Claude](https://x.test) Code", "Claude Code"),
+            ("Co\u200bdex", "Codex"), ("Ｃｏｄｅｘ", "Codex"), ("gemini-cli", "Gemini CLI"),
+        ):
+            with self.subTest(spelled):
+                self.refused(notes() + f"\n支持 {spelled}。", f"{name} is named")
+        self.passes(notes() + "\n见 reports/host-support/codex.json 与 API")
+
+    def test_disguised_wording_is_found(self):
+        for text, needle in (
+            ("越用**越**聪明", "banned wording"), ("任何 `MCP` 工具", "banned wording"),
+            ("多宿\u200b主通用", "banned wording"), ("已 签名", "signed"),
+            ("已**签**名", "signed"), ("提\u200b升", "forbids"),
+        ):
+            with self.subTest(text):
+                self.refused(notes() + "\n" + text, needle)
+
     def test_write_verification(self):
         self.record("codex", write_verified=False)
         self.refused(notes() + "\nCodex", "required tool")
