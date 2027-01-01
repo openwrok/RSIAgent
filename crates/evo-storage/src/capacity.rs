@@ -1054,8 +1054,12 @@ async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>, now: i64) ->
             active += 1;
             continue;
         };
+        if groups.is_empty() {
+            active += 1;
+            continue;
+        }
         for group in &groups {
-            if !group_closed(tx, &namespace, &scope, group, now).await? {
+            if !group_closed(tx, &namespace, &scope, &groups, group, now).await? {
                 active += 1;
                 break;
             }
@@ -1064,19 +1068,8 @@ async fn active_optimization_jobs(tx: &mut Transaction<'_, Sqlite>, now: i64) ->
     Ok(active)
 }
 
-/// A group is closed by any terminal fact once its paid execution is
-/// reconciled, or by a completed cleanup that cancelled it before dispatch.
-/// A step run for an exploration dispatch or a consolidation claim (whose id
-/// is the step's episode) also ends with that owner's terminal record: the
-/// coordinator never resumes a step it settled.
-async fn group_closed(
-    tx: &mut Transaction<'_, Sqlite>,
-    namespace: &str,
-    scope: &Value,
-    group: &GroupScope,
-    now: i64,
-) -> Result<bool> {
-    let id = format!(
+fn optstage_prepared_id(namespace: &str, group: &GroupScope) -> Result<String> {
+    Ok(format!(
         "optstage-{}",
         evo_core::fingerprint(&(
             "rsia.optimization.stage_fact.v2",
@@ -1088,7 +1081,770 @@ async fn group_closed(
             "step_prepared",
             &group.request_id,
         ))?
+    ))
+}
+
+fn management_stable_id(
+    prefix: &str,
+    namespace: &str,
+    actor: &str,
+    operation: &str,
+    request_key: &str,
+) -> String {
+    let digest =
+        evo_core::hash(format!("{namespace}\0{actor}\0{operation}\0{request_key}").as_bytes());
+    format!("{prefix}-{}", &digest[..24])
+}
+
+/// A multi-group job seals all resolved members into `job_scope.groups` before
+/// `claim_optimization_job` validates each member's inputs; a member whose own
+/// inputs fail validation is skipped and never gets a persisted `step_prepared`
+/// row. Only a multi-group member with at least one persisted sibling under the
+/// exact same scope and zero artifacts, edges, budget rows or job references is
+/// treated as never claimed.
+async fn skipped_group_never_claimed(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    scope: &Value,
+    groups: &[GroupScope],
+    group: &GroupScope,
+    id: &str,
+    now: i64,
+) -> Result<bool> {
+    if groups.len() <= 1 {
+        return Ok(false);
+    }
+    let mut has_persisted_sibling = false;
+    let mut sibling_shares_episode = false;
+    for other in groups {
+        let other_id = optstage_prepared_id(namespace, other)?;
+        if other_id == id {
+            continue;
+        }
+        if other.episode_id == group.episode_id {
+            sibling_shares_episode = true;
+        }
+        if has_persisted_sibling {
+            continue;
+        }
+        let Some(other_raw) = sqlx::query_scalar::<_, String>(
+            "SELECT body FROM objects WHERE namespace=?1 AND kind='artifact' AND id=?2",
+        )
+        .bind(namespace)
+        .bind(&other_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(internal)?
+        else {
+            continue;
+        };
+        let Ok(other_val) = crate::lifecycle::parse_strict_json(&other_raw) else {
+            continue;
+        };
+        let other_redacted = other_val["schema_version"] == "rsia.redacted.v1";
+        let (other_schema, other_header, other_scope) = if other_redacted {
+            (
+                &other_val["original_schema"],
+                &other_val["metadata"],
+                &other_val["metadata"]["job_scope"],
+            )
+        } else {
+            (
+                &other_val["schema_version"],
+                &other_val,
+                &other_val["payload"]["job_scope"],
+            )
+        };
+        if other_schema == "rsia.optimization.stage_fact.v2"
+            && other_header["input_digest"] == other.input_digest.as_str()
+            && other_scope == scope
+        {
+            has_persisted_sibling = true;
+        }
+    }
+    if !has_persisted_sibling {
+        return Ok(false);
+    }
+    let has_dep: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM dependencies WHERE namespace=?1 AND \
+         ((src_kind='artifact' AND src_id=?2) OR (dst_kind='artifact' AND dst_id=?2)))",
+    )
+    .bind(namespace)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if has_dep != 0 {
+        return Ok(false);
+    }
+    let has_stage_fact: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE namespace=?1 AND kind='artifact' AND (\
+         (json_extract(body,'$.schema_version') IN ('rsia.optimization.stage_fact.v1','rsia.optimization.stage_fact.v2') \
+          AND json_extract(body,'$.episode_id')=?2 AND json_extract(body,'$.request_id')=?3 \
+          AND json_extract(body,'$.step')=?4 AND json_extract(body,'$.attempt')=?5) OR \
+         (json_extract(body,'$.schema_version')='rsia.redacted.v1' \
+          AND json_extract(body,'$.original_schema') IN ('rsia.optimization.stage_fact.v1','rsia.optimization.stage_fact.v2') \
+          AND json_extract(body,'$.metadata.episode_id')=?2 AND json_extract(body,'$.metadata.request_id')=?3 \
+          AND json_extract(body,'$.metadata.step')=?4 AND json_extract(body,'$.metadata.attempt')=?5)))",
+    )
+    .bind(namespace)
+    .bind(&group.episode_id)
+    .bind(&group.request_id)
+    .bind(group.step as i64)
+    .bind(group.attempt as i64)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if has_stage_fact != 0 {
+        return Ok(false);
+    }
+    let key = (
+        group.episode_id.as_str(),
+        group.step,
+        group.attempt,
+        group.request_id.as_str(),
     );
+    let Some(group_ledger) = ledger(tx, namespace, id, key, now).await? else {
+        return Ok(false);
+    };
+    if !group_ledger.facts.is_empty()
+        || group_ledger.calls != 0
+        || group_ledger.unfinished != 0
+        || group_ledger.live != 0
+    {
+        return Ok(false);
+    }
+    let has_budget_call: i64 = if sibling_shares_episode {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM root_budget_calls WHERE namespace=?1 AND dispatch_group_id=?2 AND (\
+             call_id=?3 OR COALESCE(json_extract(request_artifact_body,'$.request_id'),\
+             json_extract(request_artifact_body,'$.request.request_id'),\
+             json_extract(request_artifact_body,'$.metadata.request_id'))=?3))",
+        )
+        .bind(namespace)
+        .bind(&group.episode_id)
+        .bind(&group.request_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM root_budget_calls WHERE namespace=?1 AND dispatch_group_id=?2)",
+        )
+        .bind(namespace)
+        .bind(&group.episode_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?
+    };
+    if has_budget_call != 0 {
+        return Ok(false);
+    }
+    let has_job_ref: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE namespace=?1 AND kind='job' AND instr(body,?2)>0)",
+    )
+    .bind(namespace)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    Ok(has_job_ref == 0)
+}
+
+/// Verifies the namespace audit hash chain in `tx` and proves that `job_id`
+/// recorded authenticated `management.job.claim`, `management.optimization.stage`,
+/// and a subsequent `management.job.finish` by `(owner_actor, owner_role)` with
+/// no later claim, stage registration, or draining entry. Any broken chain or
+/// unreadable payload returns `Ok(false)` (fail closed).
+async fn management_job_finish_audited(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    job_id: &str,
+    owner_actor: &str,
+    owner_role: evo_core::Role,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AuditEntry<'a> {
+        #[serde(borrow)]
+        actor: std::borrow::Cow<'a, str>,
+        role: evo_core::Role,
+        #[serde(borrow)]
+        operation: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        entity: std::borrow::Cow<'a, str>,
+        timestamp: i64,
+        #[serde(default, borrow)]
+        actor_host: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        actor_host_class: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default)]
+        source_ingress: Option<evo_core::ServiceRunIngress>,
+    }
+
+    let snapshot = sqlx::query(
+        "SELECT COUNT(*) AS row_count,COALESCE(MAX(seq),0) AS watermark FROM audit WHERE namespace=?",
+    )
+    .bind(namespace)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let count: i64 = snapshot.try_get("row_count").map_err(internal)?;
+    let watermark: i64 = snapshot.try_get("watermark").map_err(internal)?;
+    if count <= 0 || watermark <= 0 {
+        return Ok(false);
+    }
+
+    let mut scanned = 0_i64;
+    let mut after = 0_i64;
+    let mut previous = String::new();
+    let mut last_claim = None;
+    let mut last_stage = None;
+    let mut last_non_terminal = None;
+    let mut last_finish = None;
+
+    loop {
+        let rows = sqlx::query(
+            "SELECT seq,typeof(payload) AS payload_type,length(CAST(payload AS BLOB)) AS payload_bytes,\
+             previous_hash,digest,payload FROM audit WHERE namespace=? AND seq>? AND seq<=? ORDER BY seq LIMIT 64",
+        )
+        .bind(namespace)
+        .bind(after)
+        .bind(watermark)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            let seq: i64 = row.try_get("seq").map_err(internal)?;
+            let payload_type: String = row.try_get("payload_type").map_err(internal)?;
+            let payload_bytes: i64 = row.try_get("payload_bytes").map_err(internal)?;
+            let prev: String = row.try_get("previous_hash").map_err(internal)?;
+            let digest_hex: String = row.try_get("digest").map_err(internal)?;
+            if seq <= after
+                || seq > watermark
+                || scanned >= count
+                || payload_type != "text"
+                || payload_bytes <= 0
+                || prev != previous
+                || !digest(&Value::String(digest_hex.clone()))
+            {
+                return Ok(false);
+            }
+            let payload_raw: String = row.try_get("payload").map_err(internal)?;
+            let mut authenticated = Vec::with_capacity(previous.len() + 1 + payload_raw.len());
+            authenticated.extend_from_slice(previous.as_bytes());
+            authenticated.push(b'\n');
+            authenticated.extend_from_slice(payload_raw.as_bytes());
+            if evo_core::hash(&authenticated) != digest_hex {
+                return Ok(false);
+            }
+            if payload_raw
+                .bytes()
+                .find(|byte| !matches!(*byte, b' ' | b'\t' | b'\n' | b'\r'))
+                != Some(b'{')
+            {
+                return Ok(false);
+            }
+            let Ok(entry) = serde_json::from_str::<AuditEntry<'_>>(&payload_raw) else {
+                return Ok(false);
+            };
+            let attribution_valid = match (
+                entry.actor_host.as_deref(),
+                entry.actor_host_class.as_deref(),
+            ) {
+                (None, None) => entry.source_ingress.is_none(),
+                (Some(actor_host), Some(actor_host_class)) => {
+                    entry.role == evo_core::Role::Host
+                        && evo_core::identifier(actor_host).is_ok()
+                        && evo_core::validate_host_class(actor_host_class).is_ok()
+                }
+                _ => false,
+            };
+            if entry.timestamp < 0
+                || evo_core::identifier(entry.actor.as_ref()).is_err()
+                || !attribution_valid
+            {
+                return Ok(false);
+            }
+            if entry.entity == job_id && entry.actor == owner_actor && entry.role == owner_role {
+                match entry.operation.as_ref() {
+                    "management.job.claim" => last_claim = Some(seq),
+                    "management.optimization.stage" => last_stage = Some(seq),
+                    "management.job.draining" | "management.job.unknown_continuation" => {
+                        last_non_terminal = Some(seq)
+                    }
+                    "management.job.finish" => last_finish = Some(seq),
+                    _ => {}
+                }
+            }
+            previous = digest_hex;
+            after = seq;
+            scanned = scanned.checked_add(1).ok_or(evo_core::Error::Internal)?;
+        }
+    }
+    if scanned != count || after != watermark {
+        return Ok(false);
+    }
+    let (Some(claim_seq), Some(stage_seq), Some(finish_seq)) =
+        (last_claim, last_stage, last_finish)
+    else {
+        return Ok(false);
+    };
+    Ok(finish_seq > claim_seq
+        && finish_seq > stage_seq
+        && last_non_terminal.is_none_or(|seq| finish_seq > seq))
+}
+
+struct BudgetCallClosureRow {
+    namespace: String,
+    billing_scope: String,
+    call_id: String,
+    dispatch_group_id: String,
+    actual_input_digest: String,
+    state: String,
+    execution_closed: i64,
+    actual_cost_micros: Option<i64>,
+    usage_record_id: Option<String>,
+    lease_until: i64,
+}
+
+impl BudgetCallClosureRow {
+    fn from_sqlite_row(row: &SqliteRow) -> Result<Self> {
+        Ok(Self {
+            namespace: row.try_get("namespace").map_err(internal)?,
+            billing_scope: row.try_get("billing_scope").map_err(internal)?,
+            call_id: row.try_get("call_id").map_err(internal)?,
+            dispatch_group_id: row.try_get("dispatch_group_id").map_err(internal)?,
+            actual_input_digest: row.try_get("actual_input_digest").map_err(internal)?,
+            state: row.try_get("state").map_err(internal)?,
+            execution_closed: row.try_get("execution_closed").map_err(internal)?,
+            actual_cost_micros: row.try_get("actual_cost_micros").map_err(internal)?,
+            usage_record_id: row.try_get("usage_record_id").map_err(internal)?,
+            lease_until: row.try_get("lease_until").map_err(internal)?,
+        })
+    }
+
+    fn is_closed(&self, now: i64) -> bool {
+        let state_closed = match self.state.as_str() {
+            "finalized" => {
+                self.actual_cost_micros.is_some()
+                    && self
+                        .usage_record_id
+                        .as_deref()
+                        .is_some_and(|usage| !usage.is_empty())
+            }
+            "released" | "cancelled" => true,
+            _ => false,
+        };
+        let live_lease = self.lease_until > now
+            && (matches!(self.state.as_str(), "reserved" | "dispatched" | "uncertain")
+                || (self.state == "finalized" && self.execution_closed == 0));
+        state_closed && self.execution_closed == 1 && !live_lease
+    }
+}
+
+/// Read-side closure for an `optimization.step` management job that persisted
+/// `step_prepared` and then settled to an authentic terminal state (`failed`,
+/// `cancelled`, or `blocked`) without writing `step_completed` (plan2:D-122,
+/// plan2:RV-39). Any unreadable, ambiguous, forged, open, or mismatched record
+/// fails closed and keeps occupying the slot.
+#[allow(clippy::too_many_arguments)]
+async fn settled_by_management_job(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    groups: &[GroupScope],
+    group: &GroupScope,
+    id: &str,
+    owner: &str,
+    raw: &str,
+    prepared: &Value,
+    redacted: bool,
+    group_ledger: &Ledger,
+    now: i64,
+) -> Result<bool> {
+    if groups.len() != 1 || group.step != 0 || group.attempt != 0 {
+        return Ok(false);
+    }
+    let expected_record_digest = if redacted {
+        if !lawfully_redacted(tx, namespace, "artifact", id, owner, prepared).await? {
+            return Ok(false);
+        }
+        let meta = &prepared["metadata"];
+        if prepared["original_kind"].as_str() != Some("artifact")
+            || prepared["original_schema"].as_str() != Some("rsia.optimization.stage_fact.v2")
+            || meta["artifact_id"].as_str() != Some(id)
+            || meta["kind"].as_str() != Some("step_prepared")
+            || meta["namespace"].as_str() != Some(namespace)
+            || meta["episode_id"].as_str() != Some(group.episode_id.as_str())
+            || meta["request_id"].as_str() != Some(group.request_id.as_str())
+            || meta["step"].as_u64() != Some(group.step)
+            || meta["attempt"].as_u64() != Some(group.attempt)
+            || meta["input_digest"].as_str() != Some(group.input_digest.as_str())
+        {
+            return Ok(false);
+        }
+        let Some(original_digest) = prepared["original_digest"].as_str() else {
+            return Ok(false);
+        };
+        if !digest(&Value::String(original_digest.to_owned())) {
+            return Ok(false);
+        }
+        original_digest.to_owned()
+    } else {
+        if prepared["artifact_id"].as_str() != Some(id)
+            || prepared["kind"].as_str() != Some("step_prepared")
+            || prepared["namespace"].as_str() != Some(namespace)
+            || prepared["episode_id"].as_str() != Some(group.episode_id.as_str())
+            || prepared["request_id"].as_str() != Some(group.request_id.as_str())
+            || prepared["step"].as_u64() != Some(group.step)
+            || prepared["attempt"].as_u64() != Some(group.attempt)
+            || prepared["input_digest"].as_str() != Some(group.input_digest.as_str())
+        {
+            return Ok(false);
+        }
+        evo_core::hash(raw.as_bytes())
+    };
+
+    // Ledger parity with the normal terminal branch plus zero live leases.
+    if group_ledger.unfinished != 0
+        || group_ledger.live != 0
+        || !receipts_closed(tx, namespace, &group.episode_id, &group_ledger.facts).await?
+    {
+        return Ok(false);
+    }
+
+    let job_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id,owner,body FROM objects WHERE namespace=? AND kind='job' ORDER BY rowid LIMIT 10001",
+    )
+    .bind(namespace)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if job_rows.len() > 10000 {
+        return Ok(false);
+    }
+
+    let mut candidates = Vec::new();
+    for (physical_id, physical_owner, job_raw) in job_rows {
+        let Ok(producer) = evo_core::fingerprint(&(namespace, &physical_owner, &physical_id))
+        else {
+            return Ok(false);
+        };
+        let owns_producer = group.episode_id == format!("management-episode-{producer}")
+            || group.request_id == format!("management-opt-{producer}");
+        match crate::decode_management_job_for_recovery(&physical_id, &job_raw) {
+            Err(_) => {
+                if owns_producer
+                    || job_raw.contains(id)
+                    || job_raw.contains(&group.episode_id)
+                    || job_raw.contains(&group.request_id)
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(None) | Ok(Some(crate::VersionedManagementJob::V1(_))) => {
+                if owns_producer || job_raw.contains(id) {
+                    return Ok(false);
+                }
+            }
+            Ok(Some(crate::VersionedManagementJob::V2(job))) => {
+                let owns_stage = job
+                    .optimization
+                    .as_ref()
+                    .is_some_and(|opt| opt.stages.iter().any(|stage| stage.artifact_id == id));
+                if owns_stage || owns_producer {
+                    candidates.push((physical_id, physical_owner, producer, job));
+                }
+            }
+        }
+    }
+    if candidates.len() != 1 {
+        return Ok(false);
+    }
+    let (physical_id, physical_owner, producer, job) = candidates.pop().expect("checked len == 1");
+
+    if job.id != physical_id
+        || job.owner_actor != physical_owner
+        || job.owner_role != evo_core::Role::Admin
+        || job.operation != "optimization.step"
+        || job.id
+            != management_stable_id(
+                "management-job",
+                namespace,
+                &job.owner_actor,
+                &job.operation,
+                &job.request_key,
+            )
+        || job.private_input_ref
+            != management_stable_id(
+                "management-input",
+                namespace,
+                &job.owner_actor,
+                &job.operation,
+                &job.request_key,
+            )
+        || group.episode_id != format!("management-episode-{producer}")
+        || group.request_id != format!("management-opt-{producer}")
+    {
+        return Ok(false);
+    }
+
+    // Without `step_completed`, `Succeeded` is impossible on an authentic
+    // optimization.step job; only settled Failed / Cancelled / Blocked states
+    // with no pending terminal, no lease token, and cleared lease_until qualify.
+    if !matches!(
+        job.state,
+        crate::ManagementJobState::Failed
+            | crate::ManagementJobState::Cancelled
+            | crate::ManagementJobState::Blocked
+    ) || job.pending_terminal_state.is_some()
+        || job.lease_token.is_some()
+        || job.lease_until != 0
+        || job.generation == 0
+        || job.step.is_empty()
+        || matches!(
+            job.step.as_str(),
+            "accepted" | "capacity_wait" | "claimed" | "before_optimization_resolve"
+        )
+        || job.error_code.as_deref().is_none_or(|code| code.is_empty())
+    {
+        return Ok(false);
+    }
+    if job.state == crate::ManagementJobState::Cancelled
+        && (!job.cancel_requested
+            || job.cancel_arrival.is_none()
+            || job.error_code.as_deref() != Some("cancelled"))
+    {
+        return Ok(false);
+    }
+    let unbalanced_result = match job.result.as_ref() {
+        None => None,
+        Some(crate::ManagementResultV2::Optimization(
+            crate::ManagementOptimizationResultV2::OptimizationLedgerUnbalanced {
+                foreign_calls,
+                missing_calls,
+            },
+        )) if job.state == crate::ManagementJobState::Blocked
+            && job.step == "optimization_ledger_unbalanced" =>
+        {
+            Some((foreign_calls, missing_calls))
+        }
+        _ => return Ok(false),
+    };
+
+    let Some(progress) = job.optimization.as_ref() else {
+        return Ok(false);
+    };
+    if progress.journal_actor.is_empty()
+        || progress.journal_actor != owner
+        || !digest(&Value::String(progress.private_input_digest.clone()))
+    {
+        return Ok(false);
+    }
+    let mut seen_stage_ids = HashSet::with_capacity(progress.stages.len());
+    let mut dispatch_prepared_ids = HashSet::new();
+    let mut matched_prepared = None;
+    for stage in &progress.stages {
+        if stage.generation == 0
+            || stage.generation > job.generation
+            || !seen_stage_ids.insert(stage.artifact_id.as_str())
+        {
+            return Ok(false);
+        }
+        if stage.kind == "dispatch_prepared" {
+            dispatch_prepared_ids.insert(stage.artifact_id.as_str());
+        }
+        if (stage.artifact_id == id || stage.kind == "step_prepared")
+            && matched_prepared.replace(stage).is_some()
+        {
+            return Ok(false);
+        }
+    }
+    let Some(stage_ref) = matched_prepared else {
+        return Ok(false);
+    };
+    if stage_ref.artifact_id != id
+        || stage_ref.kind != "step_prepared"
+        || stage_ref.request_id != group.request_id
+        || stage_ref.input_digest != group.input_digest
+        || stage_ref.record_digest != expected_record_digest
+        || stage_ref.dispatch_not_performed
+    {
+        return Ok(false);
+    }
+
+    // Cross-table anti-forgery witnesses: job->stage edge, private input row,
+    // and authenticated audit hash chain ending in `management.job.finish`.
+    let has_stage_edge: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM dependencies WHERE namespace=?1 \
+         AND src_kind='job' AND src_id=?2 AND dst_kind='artifact' AND dst_id=?3)",
+    )
+    .bind(namespace)
+    .bind(&job.id)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if has_stage_edge == 0 {
+        return Ok(false);
+    }
+    let Some((priv_owner, priv_raw)) = sqlx::query_as::<_, (String, String)>(
+        "SELECT owner,body FROM objects WHERE namespace=?1 AND kind='artifact' AND id=?2",
+    )
+    .bind(namespace)
+    .bind(&job.private_input_ref)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?
+    else {
+        return Ok(false);
+    };
+    if priv_owner != job.owner_actor {
+        return Ok(false);
+    }
+    let Ok(priv_val) = crate::lifecycle::parse_strict_json(&priv_raw) else {
+        return Ok(false);
+    };
+    let priv_valid = if priv_val["schema_version"] == "rsia.redacted.v1" {
+        lawfully_redacted(
+            tx,
+            namespace,
+            "artifact",
+            &job.private_input_ref,
+            &priv_owner,
+            &priv_val,
+        )
+        .await?
+            && priv_val["original_digest"].as_str() == Some(progress.private_input_digest.as_str())
+    } else {
+        evo_core::hash(priv_raw.as_bytes()) == progress.private_input_digest
+            && priv_val["id"].as_str() == Some(job.private_input_ref.as_str())
+            && priv_val["operation"].as_str() == Some("optimization.step")
+            && priv_val["payload_digest"].as_str() == Some(job.payload_digest.as_str())
+    };
+    if !priv_valid {
+        return Ok(false);
+    }
+    if !management_job_finish_audited(tx, namespace, &job.id, &job.owner_actor, job.owner_role)
+        .await?
+    {
+        return Ok(false);
+    }
+
+    // Verify all ledger rows in this dispatch group and all registered calls.
+    let group_rows_raw = sqlx::query(
+        "SELECT namespace,billing_scope,call_id,dispatch_group_id,actual_input_digest,\
+         state,execution_closed,actual_cost_micros,usage_record_id,lease_until \
+         FROM root_budget_calls WHERE namespace=?1 AND dispatch_group_id=?2",
+    )
+    .bind(namespace)
+    .bind(&group.episode_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let mut group_rows = HashMap::with_capacity(group_rows_raw.len());
+    for row in &group_rows_raw {
+        let parsed = BudgetCallClosureRow::from_sqlite_row(row)?;
+        if !parsed.is_closed(now) {
+            return Ok(false);
+        }
+        group_rows.insert(
+            (parsed.billing_scope.clone(), parsed.call_id.clone()),
+            parsed,
+        );
+    }
+
+    let mut seen_call_keys = HashSet::with_capacity(progress.calls.len());
+    let mut missing_registered = Vec::new();
+    for call_ref in &progress.calls {
+        if call_ref.generation == 0
+            || call_ref.generation > job.generation
+            || !dispatch_prepared_ids.contains(call_ref.prepared_stage_id.as_str())
+            || !seen_call_keys.insert((call_ref.billing_scope.clone(), call_ref.call_id.clone()))
+        {
+            return Ok(false);
+        }
+        let key = (call_ref.billing_scope.clone(), call_ref.call_id.clone());
+        if let Some(existing) = group_rows.get(&key) {
+            if unbalanced_result.is_none()
+                && (existing.namespace != namespace
+                    || existing.dispatch_group_id != group.episode_id
+                    || existing.actual_input_digest != call_ref.actual_input_digest)
+            {
+                return Ok(false);
+            }
+        } else {
+            let direct = sqlx::query(
+                "SELECT namespace,billing_scope,call_id,dispatch_group_id,actual_input_digest,\
+                 state,execution_closed,actual_cost_micros,usage_record_id,lease_until \
+                 FROM root_budget_calls WHERE billing_scope=?1 AND call_id=?2",
+            )
+            .bind(&call_ref.billing_scope)
+            .bind(&call_ref.call_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(internal)?;
+            if let Some(row) = direct {
+                let parsed = BudgetCallClosureRow::from_sqlite_row(&row)?;
+                if !parsed.is_closed(now) || unbalanced_result.is_none() {
+                    return Ok(false);
+                }
+            } else {
+                missing_registered.push(key);
+            }
+        }
+    }
+
+    if let Some((_foreign_calls, missing_calls)) = unbalanced_result {
+        let reported_missing: HashSet<(String, String)> = missing_calls
+            .iter()
+            .map(|entry| (entry.billing_scope.clone(), entry.call_id.clone()))
+            .collect();
+        for missing_key in &missing_registered {
+            if !reported_missing.contains(missing_key) {
+                return Ok(false);
+            }
+        }
+        let mut stopped_scopes = HashSet::new();
+        for entry in missing_calls {
+            if stopped_scopes.insert(entry.billing_scope.as_str()) {
+                let stopped: Option<i64> =
+                    sqlx::query_scalar("SELECT stopped FROM root_budgets WHERE billing_scope=?1")
+                        .bind(&entry.billing_scope)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(internal)?;
+                if stopped != Some(1) {
+                    return Ok(false);
+                }
+            }
+        }
+    } else if !missing_registered.is_empty() || group_rows.len() != seen_call_keys.len() {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+/// A group is closed by any terminal fact once its paid execution is
+/// reconciled, by a completed cleanup that cancelled it before dispatch, or by
+/// an authentic terminal management job that owns its `step_prepared` claim
+/// once all ledger rows and observed dispatches are closed.
+/// A step run for an exploration dispatch or a consolidation claim (whose id
+/// is the step's episode) also ends with that owner's terminal record: the
+/// coordinator never resumes a step it settled.
+async fn group_closed(
+    tx: &mut Transaction<'_, Sqlite>,
+    namespace: &str,
+    scope: &Value,
+    groups: &[GroupScope],
+    group: &GroupScope,
+    now: i64,
+) -> Result<bool> {
+    let id = optstage_prepared_id(namespace, group)?;
     let Some((owner, raw)) = sqlx::query_as::<_, (String, String)>(
         "SELECT owner,body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
     )
@@ -1098,7 +1854,7 @@ async fn group_closed(
     .await
     .map_err(internal)?
     else {
-        return Ok(false);
+        return skipped_group_never_claimed(tx, namespace, scope, groups, group, &id, now).await;
     };
     let Ok(prepared) = crate::lifecycle::parse_strict_json(&raw) else {
         return Ok(false);
@@ -1143,10 +1899,17 @@ async fn group_closed(
         .fetch_one(&mut **tx).await.map_err(internal)?;
     if terminal == 0 {
         // A redacted label or an expired lease proves no cancellation.
-        return Ok(redacted
+        if redacted
             && ledger.facts.is_empty()
             && ledger.calls == 0
-            && lawfully_redacted(tx, namespace, "artifact", &id, &owner, &prepared).await?);
+            && lawfully_redacted(tx, namespace, "artifact", &id, &owner, &prepared).await?
+        {
+            return Ok(true);
+        }
+        return settled_by_management_job(
+            tx, namespace, groups, group, &id, &owner, &raw, &prepared, redacted, &ledger, now,
+        )
+        .await;
     }
     Ok(ledger.unfinished == 0
         && receipts_closed(tx, namespace, &group.episode_id, &ledger.facts).await?)
@@ -1395,6 +2158,54 @@ impl Session {
         marked_rows(&mut self.tx).await
     }
 
+    /// Unclosed `optimization.step` management jobs across the instance,
+    /// including claimed jobs that have not persisted `step_prepared` yet.
+    pub async fn unclosed_optimization_management_jobs(&mut self) -> Result<u64> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id,owner,body FROM objects
+             WHERE kind='job' AND (
+               id LIKE 'management-job-%' OR
+               CASE WHEN json_valid(body) THEN EXISTS (
+                 SELECT 1 FROM json_each(objects.body) member
+                 WHERE member.key='schema_version' AND member.type='text'
+                   AND member.value LIKE 'rsia.management_job.%'
+               ) ELSE 0 END
+             ) ORDER BY rowid LIMIT 10001",
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        if rows.len() > 10000 {
+            return Err(evo_core::Error::Conflict(
+                "scope collection exceeds bounded scan; archive or add paginated query before continuing"
+                    .into(),
+            ));
+        }
+        let mut count = 0_u64;
+        for (physical_id, owner, body) in rows {
+            let record = crate::decode_management_job(&body)?;
+            let job = record.identity();
+            if job.id != physical_id || job.owner_actor != owner {
+                return Err(evo_core::Error::Conflict(
+                    "management_job_physical_identity_mismatch".into(),
+                ));
+            }
+            if job.operation != "optimization.step" {
+                continue;
+            }
+            let unclosed = matches!(
+                job.state,
+                crate::ManagementJobState::Running | crate::ManagementJobState::Draining
+            ) || job.lease_token.is_some()
+                || (job.state == crate::ManagementJobState::Queued
+                    && (record.generation() != 0 || record.result().is_some()));
+            if unclosed {
+                count = count.checked_add(1).ok_or(evo_core::Error::Internal)?;
+            }
+        }
+        Ok(count)
+    }
+
     /// Aggregate counts only; this grants no cross-namespace content access.
     /// Each item reads only its own class of rows.
     pub async fn capacity_used(&mut self, item: CapacityItem) -> Result<u64> {
@@ -1513,3 +2324,1390 @@ impl crate::Store {
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod slot_release_tests {
+    use super::*;
+    use crate::budget::RootBudgetAuthorization;
+    use crate::{
+        MANAGEMENT_JOB_V2_SCHEMA, ManagementCancelArrival, ManagementForeignLedgerCall,
+        ManagementJobState, ManagementJobV2, ManagementLedgerAmount, ManagementMissingLedgerCall,
+        ManagementOptimizationCallProducer, ManagementOptimizationCallRef,
+        ManagementOptimizationProgressV2, ManagementOptimizationResultV2,
+        ManagementOptimizationStageRef, ManagementPendingTerminalState, ManagementResultV2, Store,
+    };
+    use evo_core::capacity::CapacityItem;
+    use evo_core::{Context, Role, fingerprint, hash};
+    use serde_json::json;
+
+    const NS: &str = "opt-slot-ns";
+    const ADMIN: &str = "admin";
+    const WORKER: &str = "rsia-engine-worker";
+    const SCOPE: &str = "slot-billing-scope";
+    const ROOT_BUDGET_ID: &str = "slot-root-budget";
+
+    fn admin_ctx() -> Context {
+        Context::new(NS, ADMIN, Role::Admin).unwrap()
+    }
+
+    fn worker_ctx() -> Context {
+        Context::new(NS, WORKER, Role::Worker).unwrap()
+    }
+
+    async fn open_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("slot.sqlite3")).await.unwrap();
+        store
+            .authorize_root_budget(
+                &admin_ctx(),
+                &RootBudgetAuthorization {
+                    root_budget_id: ROOT_BUDGET_ID.into(),
+                    billing_scope: SCOPE.into(),
+                    allowed_namespaces: vec![NS.into()],
+                    currency: "USD".into(),
+                    pricing_version: "price-v1".into(),
+                    payment_subject: "slot-fixture".into(),
+                    authorization_receipt_digest: hash(b"slot-receipt"),
+                    per_call_cap_micros: 100,
+                    total_limit_micros: 1_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        (dir, store)
+    }
+
+    struct SeededMgmtOpt {
+        job_id: String,
+        episode_id: String,
+        job: ManagementJobV2,
+    }
+
+    #[derive(Clone, Copy)]
+    struct CallSeed<'a> {
+        state: &'a str,
+        execution_closed: i64,
+        actual_cost_micros: Option<i64>,
+        usage_record_id: Option<&'a str>,
+        provider_request_id: Option<&'a str>,
+        dispatch_id: Option<&'a str>,
+        lease_until: i64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_mgmt_opt(
+        store: &Store,
+        request_key: &str,
+        with_dispatch_prepared: bool,
+        call_seed: Option<CallSeed<'_>>,
+        dispatch_observed: Option<Value>,
+        final_state: ManagementJobState,
+        step: &str,
+        error_code: Option<&str>,
+        cancel_requested: bool,
+        cancel_arrival: Option<ManagementCancelArrival>,
+        pending_terminal: Option<ManagementPendingTerminalState>,
+        lease_token: Option<&str>,
+        lease_until: i64,
+        result: Option<ManagementResultV2>,
+        audit_finish: bool,
+    ) -> SeededMgmtOpt {
+        let admin = admin_ctx();
+        let worker = worker_ctx();
+        let job_id = management_stable_id(
+            "management-job",
+            NS,
+            ADMIN,
+            "optimization.step",
+            request_key,
+        );
+        let private_input_id = management_stable_id(
+            "management-input",
+            NS,
+            ADMIN,
+            "optimization.step",
+            request_key,
+        );
+        let payload_digest = hash(format!("payload:{request_key}").as_bytes());
+        let producer = fingerprint(&(NS, ADMIN, &job_id)).unwrap();
+        let episode_id = format!("management-episode-{producer}");
+        let request_id = format!("management-opt-{producer}");
+        let input_digest = hash(format!("input:{request_key}").as_bytes());
+
+        let group_json = json!({
+            "group_id": "single",
+            "episode_id": episode_id,
+            "request_id": request_id,
+            "step": 0_u64,
+            "attempt": 0_u64,
+            "input_digest": input_digest,
+        });
+        let job_scope = json!({
+            "job_id": format!("optjob-{}", fingerprint(&("rsia.optimization.job.v2", NS, &job_id, &group_json)).unwrap()),
+            "groups": [group_json],
+        });
+        let step_prepared_id = optstage_prepared_id(
+            NS,
+            &GroupScope {
+                episode_id: episode_id.clone(),
+                request_id: request_id.clone(),
+                step: 0,
+                attempt: 0,
+                input_digest: input_digest.clone(),
+            },
+        )
+        .unwrap();
+        let step_prepared_body = json!({
+            "schema_version": "rsia.optimization.stage_fact.v2",
+            "artifact_id": step_prepared_id,
+            "namespace": NS,
+            "episode_id": episode_id,
+            "step": 0_u64,
+            "attempt": 0_u64,
+            "stage": "merge",
+            "kind": "step_prepared",
+            "request_id": request_id,
+            "input_digest": input_digest,
+            "output_digest": null,
+            "dependencies": [],
+            "payload": {
+                "job_scope": job_scope,
+            },
+        });
+        let step_prepared_raw = serde_json::to_string(&step_prepared_body).unwrap();
+        let step_prepared_digest = hash(step_prepared_raw.as_bytes());
+
+        let private_body = json!({
+            "id": private_input_id,
+            "schema_version": "rsia.management_private_input.v2",
+            "operation": "optimization.step",
+            "payload_digest": payload_digest,
+            "payload": {},
+        });
+        let private_raw = serde_json::to_string(&private_body).unwrap();
+        let private_input_digest = hash(private_raw.as_bytes());
+
+        let call_id = format!("call-{request_key}");
+        let call_input_digest = hash(format!("call-input:{request_key}").as_bytes());
+        let dispatch_prepared_id = format!(
+            "optstage-{}",
+            fingerprint(&(
+                "rsia.optimization.stage_fact.v1",
+                NS,
+                &episode_id,
+                0_u64,
+                0_u64,
+                "reflect_failure",
+                "dispatch_prepared",
+                &call_id,
+            ))
+            .unwrap()
+        );
+
+        let mut stages = vec![ManagementOptimizationStageRef {
+            artifact_id: step_prepared_id.clone(),
+            kind: "step_prepared".into(),
+            request_id: request_id.clone(),
+            record_digest: step_prepared_digest.clone(),
+            dispatch_not_performed: false,
+            input_digest: input_digest.clone(),
+            generation: 1,
+        }];
+        let mut calls = Vec::new();
+
+        let mut session = store.session().await.unwrap();
+        session
+            .put(&admin, "artifact", &private_input_id, ADMIN, &private_body)
+            .await
+            .unwrap();
+        session
+            .put(
+                &worker,
+                "artifact",
+                &step_prepared_id,
+                WORKER,
+                &step_prepared_body,
+            )
+            .await
+            .unwrap();
+        session
+            .put_edge(&admin, "job", &job_id, "artifact", &step_prepared_id)
+            .await
+            .unwrap();
+        session
+            .audit(&admin, "management.job.claim", &job_id)
+            .await
+            .unwrap();
+        session
+            .audit(&admin, "management.optimization.stage", &job_id)
+            .await
+            .unwrap();
+
+        if with_dispatch_prepared {
+            let dp_body = json!({
+                "schema_version": "rsia.optimization.stage_fact.v1",
+                "artifact_id": dispatch_prepared_id,
+                "namespace": NS,
+                "episode_id": episode_id,
+                "step": 0_u64,
+                "attempt": 0_u64,
+                "stage": "reflect_failure",
+                "kind": "dispatch_prepared",
+                "request_id": call_id,
+                "input_digest": call_input_digest,
+                "output_digest": null,
+                "dependencies": [{"kind": "artifact", "id": step_prepared_id}],
+                "payload": {},
+            });
+            let dp_raw = serde_json::to_string(&dp_body).unwrap();
+            session
+                .put(&worker, "artifact", &dispatch_prepared_id, WORKER, &dp_body)
+                .await
+                .unwrap();
+            session
+                .put_edge(
+                    &worker,
+                    "artifact",
+                    &dispatch_prepared_id,
+                    "artifact",
+                    &step_prepared_id,
+                )
+                .await
+                .unwrap();
+            stages.push(ManagementOptimizationStageRef {
+                artifact_id: dispatch_prepared_id.clone(),
+                kind: "dispatch_prepared".into(),
+                request_id: call_id.clone(),
+                record_digest: hash(dp_raw.as_bytes()),
+                dispatch_not_performed: false,
+                input_digest: call_input_digest.clone(),
+                generation: 1,
+            });
+            calls.push(ManagementOptimizationCallRef {
+                producer_actor: WORKER.into(),
+                budget_ref_digest: hash(b"budget-ref"),
+                producer: ManagementOptimizationCallProducer::Model,
+                prepared_stage_id: dispatch_prepared_id.clone(),
+                generation: 1,
+                billing_scope: SCOPE.into(),
+                root_budget_id: ROOT_BUDGET_ID.into(),
+                call_id: call_id.clone(),
+                actual_input_digest: call_input_digest.clone(),
+                request_schema: "rsia.bound_model_request.v1".into(),
+                request_digest: hash(b"req-body"),
+                lease_token: hash(b"call-lease"),
+                lease_epoch: 1,
+            });
+        }
+
+        if let Some(observed_payload) = dispatch_observed {
+            let obs_id = format!(
+                "optstage-{}",
+                fingerprint(&(
+                    "rsia.optimization.stage_fact.v1",
+                    NS,
+                    &episode_id,
+                    0_u64,
+                    0_u64,
+                    "reflect_failure",
+                    "dispatch_observed",
+                    &call_id,
+                ))
+                .unwrap()
+            );
+            let obs_body = json!({
+                "schema_version": "rsia.optimization.stage_fact.v1",
+                "artifact_id": obs_id,
+                "namespace": NS,
+                "episode_id": episode_id,
+                "step": 0_u64,
+                "attempt": 0_u64,
+                "stage": "reflect_failure",
+                "kind": "dispatch_observed",
+                "request_id": call_id,
+                "input_digest": call_input_digest,
+                "output_digest": null,
+                "dependencies": [{"kind": "artifact", "id": step_prepared_id}],
+                "payload": observed_payload,
+            });
+            session
+                .put(&worker, "artifact", &obs_id, WORKER, &obs_body)
+                .await
+                .unwrap();
+            session
+                .put_edge(&worker, "artifact", &obs_id, "artifact", &step_prepared_id)
+                .await
+                .unwrap();
+        }
+
+        if let Some(call) = call_seed {
+            sqlx::query(
+                "INSERT OR IGNORE INTO root_budget_dispatch_groups(billing_scope,dispatch_group_id,owner_namespace,created_at) \
+                 VALUES(?1,?2,?3,1)",
+            )
+            .bind(SCOPE)
+            .bind(&episode_id)
+            .bind(NS)
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+            let req_body = json!({"request_id": call_id}).to_string();
+            let req_digest = hash(req_body.as_bytes());
+            let (closed_at, close_reason) =
+                if call.execution_closed == 1 && call.dispatch_id.is_some() {
+                    (Some(50_i64), Some("reconciled"))
+                } else {
+                    (None, None)
+                };
+            sqlx::query(
+                "INSERT INTO root_budget_calls(\
+                 billing_scope,call_id,dispatch_group_id,namespace,stage,actual_input_digest,\
+                 request_artifact_schema,request_artifact_digest,request_artifact_body,\
+                 reserved_micros,state,lease_token,lease_epoch,lease_until,\
+                 dispatch_id,provider_request_id,usage_record_id,actual_cost_micros,\
+                 execution_closed,execution_closed_at,execution_close_reason,created_at)\
+                 VALUES(?1,?2,?3,?4,'reflection',?5,'rsia.bound_model_request.v1',?6,?7,\
+                        10,?8,?9,1,?10,?11,?12,?13,?14,?15,?16,?17,1)",
+            )
+            .bind(SCOPE)
+            .bind(&call_id)
+            .bind(&episode_id)
+            .bind(NS)
+            .bind(&call_input_digest)
+            .bind(&req_digest)
+            .bind(&req_body)
+            .bind(call.state)
+            .bind(hash(b"call-lease"))
+            .bind(call.lease_until)
+            .bind(call.dispatch_id)
+            .bind(call.provider_request_id)
+            .bind(call.usage_record_id)
+            .bind(call.actual_cost_micros)
+            .bind(call.execution_closed)
+            .bind(closed_at)
+            .bind(close_reason)
+            .execute(&mut *session.tx)
+            .await
+            .unwrap();
+        }
+
+        let job = ManagementJobV2 {
+            id: job_id.clone(),
+            schema_version: MANAGEMENT_JOB_V2_SCHEMA.into(),
+            operation: "optimization.step".into(),
+            request_key: request_key.into(),
+            payload_digest: payload_digest.clone(),
+            owner_actor: ADMIN.into(),
+            owner_role: Role::Admin,
+            state: final_state,
+            step: step.into(),
+            private_input_ref: private_input_id.clone(),
+            result,
+            error_code: error_code.map(str::to_owned),
+            cancel_requested,
+            lease_token: lease_token.map(str::to_owned),
+            lease_until,
+            generation: 1,
+            diagnostics: vec![],
+            created_at: 10,
+            finished_at: matches!(
+                final_state,
+                ManagementJobState::Succeeded
+                    | ManagementJobState::Failed
+                    | ManagementJobState::Cancelled
+                    | ManagementJobState::Blocked
+            )
+            .then_some(50),
+            cancel_arrival,
+            pending_terminal_state: pending_terminal,
+            optimization: Some(ManagementOptimizationProgressV2 {
+                private_input_digest: private_input_digest.clone(),
+                journal_actor: WORKER.into(),
+                stages,
+                calls,
+            }),
+            backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
+        };
+        session
+            .put(&admin, "job", &job_id, ADMIN, &job)
+            .await
+            .unwrap();
+        if audit_finish {
+            session
+                .audit(&admin, "management.job.finish", &job_id)
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+
+        SeededMgmtOpt {
+            job_id,
+            episode_id,
+            job,
+        }
+    }
+
+    async fn opt_used(store: &Store) -> u64 {
+        let mut s = store.session().await.unwrap();
+        let used = s
+            .capacity_used(CapacityItem::ConcurrentOptimizationJob)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        used
+    }
+
+    #[tokio::test]
+    async fn allow_forced_kill_reconciled_releases_slot() {
+        let (_dir, store) = open_store().await;
+        seed_mgmt_opt(
+            &store,
+            "forced-kill-reconciled",
+            true,
+            Some(CallSeed {
+                state: "finalized",
+                execution_closed: 1,
+                actual_cost_micros: Some(1),
+                usage_record_id: Some("usage-reconciled-1"),
+                provider_request_id: Some("prov-req-1"),
+                dispatch_id: Some("disp-1"),
+                lease_until: 50,
+            }),
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn allow_never_dispatched_settled_job_releases_slot() {
+        let (_dir, store) = open_store().await;
+        seed_mgmt_opt(
+            &store,
+            "never-dispatched",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn allow_cancelled_after_side_effect_settled_releases_slot() {
+        let (_dir, store) = open_store().await;
+        let call_id = "call-cancelled-after-se";
+        let observed = json!({
+            "status": "completed",
+            "execution_receipt": {
+                "provenance": "external_provider",
+                "call_id": call_id,
+                "dispatch_id": "disp-cancel-1",
+                "usage_record_id": "usage-cancel-1",
+                "provider_request_id": "prov-cancel-1",
+            },
+        });
+        seed_mgmt_opt(
+            &store,
+            "cancelled-after-se",
+            true,
+            Some(CallSeed {
+                state: "finalized",
+                execution_closed: 1,
+                actual_cost_micros: Some(7),
+                usage_record_id: Some("usage-cancel-1"),
+                provider_request_id: Some("prov-cancel-1"),
+                dispatch_id: Some("disp-cancel-1"),
+                lease_until: 50,
+            }),
+            Some(observed),
+            ManagementJobState::Cancelled,
+            "cancelled",
+            Some("cancelled"),
+            true,
+            Some(ManagementCancelArrival::AfterSideEffect),
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn allow_blocked_with_all_ledger_rows_closed_releases_slot() {
+        // Case A: blocked partial commit with closed finalized call.
+        let (_dir1, store1) = open_store().await;
+        seed_mgmt_opt(
+            &store1,
+            "blocked-partial",
+            true,
+            Some(CallSeed {
+                state: "finalized",
+                execution_closed: 1,
+                actual_cost_micros: Some(5),
+                usage_record_id: Some("usage-blocked-1"),
+                provider_request_id: Some("prov-blocked-1"),
+                dispatch_id: Some("disp-blocked-1"),
+                lease_until: 50,
+            }),
+            None,
+            ManagementJobState::Blocked,
+            "optimization_partial_commit",
+            Some("blocked_partial_commit"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&store1).await, 0);
+
+        // Case B: blocked optimization_ledger_unbalanced with closed foreign row
+        // and stopped root budget for a missing registered call.
+        let (_dir2, store2) = open_store().await;
+        let seeded = seed_mgmt_opt(
+            &store2,
+            "blocked-unbalanced",
+            true,
+            None,
+            None,
+            ManagementJobState::Blocked,
+            "optimization_ledger_unbalanced",
+            Some("optimization_ledger_missing"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            Some(ManagementResultV2::Optimization(
+                ManagementOptimizationResultV2::OptimizationLedgerUnbalanced {
+                    foreign_calls: vec![ManagementForeignLedgerCall {
+                        billing_scope: SCOPE.into(),
+                        call_id: "foreign-call-closed".into(),
+                        state: crate::budget::BudgetCallState::Released,
+                        reserved_micros: 10,
+                        actual_cost_micros: None,
+                        mismatch: None,
+                    }],
+                    missing_calls: vec![ManagementMissingLedgerCall {
+                        billing_scope: SCOPE.into(),
+                        call_id: "call-blocked-unbalanced".into(),
+                        root_budget_id: ROOT_BUDGET_ID.into(),
+                        request_digest: hash(b"req-body"),
+                        producer: ManagementOptimizationCallProducer::Model,
+                        amount: ManagementLedgerAmount::Unknown,
+                        last_event: None,
+                        mismatch: None,
+                    }],
+                },
+            )),
+            true,
+        )
+        .await;
+        // Insert a closed foreign row in the same dispatch group.
+        let mut s = store2.session().await.unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO root_budget_dispatch_groups(billing_scope,dispatch_group_id,owner_namespace,created_at) VALUES(?1,?2,?3,1)",
+        )
+        .bind(SCOPE)
+        .bind(&seeded.episode_id)
+        .bind(NS)
+        .execute(&mut *s.tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO root_budget_calls(\
+             billing_scope,call_id,dispatch_group_id,namespace,stage,actual_input_digest,\
+             reserved_micros,state,lease_token,lease_epoch,lease_until,execution_closed,created_at)\
+             VALUES(?1,'foreign-call-closed',?2,?3,'reflection',?4,10,'released',?5,1,0,1,1)",
+        )
+        .bind(SCOPE)
+        .bind(&seeded.episode_id)
+        .bind(NS)
+        .bind(hash(b"foreign"))
+        .bind(hash(b"foreign-lease"))
+        .execute(&mut *s.tx)
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        // Before stopping the root budget for the missing call, slot stays occupied.
+        assert_eq!(opt_used(&store2).await, 1);
+        // Once the root budget is stopped (as `close_unbalanced_optimization` does), slot releases.
+        store2
+            .stop_root_budget(&admin_ctx(), SCOPE, "optimization_ledger_missing", 60)
+            .await
+            .unwrap();
+        assert_eq!(opt_used(&store2).await, 0);
+    }
+
+    #[tokio::test]
+    async fn allow_skipped_invalid_input_group_in_multigroup_job_releases_when_sibling_completes() {
+        let (_dir, store) = open_store().await;
+        let worker = worker_ctx();
+        let group_a = GroupScope {
+            episode_id: "ep-group-a".into(),
+            request_id: "req-group-a".into(),
+            step: 0,
+            attempt: 0,
+            input_digest: hash(b"group-a-in"),
+        };
+        let group_b = GroupScope {
+            episode_id: "ep-group-b".into(),
+            request_id: "req-group-b".into(),
+            step: 0,
+            attempt: 0,
+            input_digest: hash(b"group-b-in"),
+        };
+        let id_a = optstage_prepared_id(NS, &group_a).unwrap();
+        let id_b = optstage_prepared_id(NS, &group_b).unwrap();
+        let job_scope = json!({
+            "job_id": format!("optjob-{}", hash(b"multigroup-skip")),
+            "groups": [
+                {"episode_id": group_a.episode_id, "request_id": group_a.request_id, "step": 0, "attempt": 0, "input_digest": group_a.input_digest},
+                {"episode_id": group_b.episode_id, "request_id": group_b.request_id, "step": 0, "attempt": 0, "input_digest": group_b.input_digest},
+            ]
+        });
+        let prepared_a = json!({
+            "schema_version": "rsia.optimization.stage_fact.v2",
+            "artifact_id": id_a,
+            "namespace": NS,
+            "episode_id": group_a.episode_id,
+            "step": 0,
+            "attempt": 0,
+            "stage": "merge",
+            "kind": "step_prepared",
+            "request_id": group_a.request_id,
+            "input_digest": group_a.input_digest,
+            "output_digest": null,
+            "dependencies": [],
+            "payload": {"job_scope": job_scope},
+        });
+        let mut s = store.session().await.unwrap();
+        s.put(&worker, "artifact", &id_a, WORKER, &prepared_a)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+
+        // While claimed sibling Group A has not completed, the job still occupies the slot.
+        assert_eq!(opt_used(&store).await, 1);
+
+        // Once Group A writes step_completed, skipped Group B (never persisted, zero
+        // edges/facts/calls/job refs) must not lock the slot forever.
+        let completed_a_id = format!("optstage-{}", hash(b"completed-a"));
+        let completed_a = json!({
+            "schema_version": "rsia.optimization.stage_fact.v1",
+            "artifact_id": completed_a_id,
+            "namespace": NS,
+            "episode_id": group_a.episode_id,
+            "step": 0,
+            "attempt": 0,
+            "stage": "merge",
+            "kind": "step_completed",
+            "request_id": group_a.request_id,
+            "input_digest": group_a.input_digest,
+            "output_digest": null,
+            "dependencies": [],
+            "payload": {"status": "completed"},
+        });
+        let mut s = store.session().await.unwrap();
+        s.put(&worker, "artifact", &completed_a_id, WORKER, &completed_a)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&store).await, 0);
+
+        // Safety check: if missing Group B left a budget call or dependency edge
+        // (i.e. a deleted claim rather than a skipped group), it must keep occupying!
+        let mut s = store.session().await.unwrap();
+        s.put_edge(&worker, "artifact", "orphan-src", "artifact", &id_b)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&store).await, 1);
+
+        // Remove the edge, add an orphaned budget call for Group B -> still occupies.
+        let mut s = store.session().await.unwrap();
+        sqlx::query("DELETE FROM dependencies WHERE namespace=?1 AND dst_id=?2")
+            .bind(NS)
+            .bind(&id_b)
+            .execute(&mut *s.tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO root_budget_dispatch_groups(billing_scope,dispatch_group_id,owner_namespace,created_at) VALUES(?1,?2,?3,1)",
+        )
+        .bind(SCOPE)
+        .bind(&group_b.episode_id)
+        .bind(NS)
+        .execute(&mut *s.tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO root_budget_calls(\
+             billing_scope,call_id,dispatch_group_id,namespace,stage,actual_input_digest,\
+             reserved_micros,state,lease_token,lease_epoch,lease_until,execution_closed,created_at)\
+             VALUES(?1,'orphan-call-b',?2,?3,'reflection',?4,10,'finalized',?5,1,0,1,1)",
+        )
+        .bind(SCOPE)
+        .bind(&group_b.episode_id)
+        .bind(NS)
+        .bind(hash(b"b"))
+        .bind(hash(b"b-lease"))
+        .execute(&mut *s.tx)
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&store).await, 1);
+    }
+
+    #[tokio::test]
+    async fn refuse_empty_groups_scope_keeps_occupying() {
+        let (_dir, store) = open_store().await;
+        let worker = worker_ctx();
+        let bad_id = format!("optstage-{}", hash(b"empty-groups"));
+        let bad_body = json!({
+            "schema_version": "rsia.optimization.stage_fact.v2",
+            "artifact_id": bad_id,
+            "namespace": NS,
+            "episode_id": "ep-empty",
+            "step": 0,
+            "attempt": 0,
+            "stage": "merge",
+            "kind": "step_prepared",
+            "request_id": "req-empty",
+            "input_digest": hash(b"empty"),
+            "output_digest": null,
+            "dependencies": [],
+            "payload": {
+                "job_scope": {
+                    "job_id": format!("optjob-{}", hash(b"empty")),
+                    "groups": [],
+                }
+            },
+        });
+        let mut s = store.session().await.unwrap();
+        s.put(&worker, "artifact", &bad_id, WORKER, &bad_body)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&store).await, 1);
+    }
+
+    #[tokio::test]
+    async fn refuse_job_still_draining_pending_terminal_or_lease_token() {
+        // 1. Still draining (even with closed ledger).
+        let (_d1, s1) = open_store().await;
+        seed_mgmt_opt(
+            &s1,
+            "still-draining",
+            false,
+            None,
+            None,
+            ManagementJobState::Draining,
+            "draining",
+            Some("management_worker_exited"),
+            false,
+            None,
+            Some(ManagementPendingTerminalState::Failed),
+            None,
+            0,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(opt_used(&s1).await, 1);
+
+        // 2. Terminal state still carrying a lease_token.
+        let (_d2, s2) = open_store().await;
+        seed_mgmt_opt(
+            &s2,
+            "still-has-lease-token",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            Some(&hash(b"live-token")),
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s2).await, 1);
+
+        // 3. Terminal state with non-zero lease_until.
+        let (_d3, s3) = open_store().await;
+        seed_mgmt_opt(
+            &s3,
+            "nonzero-lease-until",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            50,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s3).await, 1);
+    }
+
+    #[tokio::test]
+    async fn refuse_open_ledger_row() {
+        for open_state in ["reserved", "dispatched", "uncertain"] {
+            let (_dir, store) = open_store().await;
+            let dispatch_id = (open_state != "reserved").then_some("disp-open-1");
+            let exec_closed = i64::from(open_state != "dispatched");
+            seed_mgmt_opt(
+                &store,
+                &format!("open-{open_state}"),
+                true,
+                Some(CallSeed {
+                    state: open_state,
+                    execution_closed: exec_closed,
+                    actual_cost_micros: None,
+                    usage_record_id: None,
+                    provider_request_id: None,
+                    dispatch_id,
+                    lease_until: 50,
+                }),
+                None,
+                ManagementJobState::Failed,
+                "worker_exited_before_commit",
+                Some("management_worker_exited"),
+                false,
+                None,
+                None,
+                None,
+                0,
+                None,
+                true,
+            )
+            .await;
+            assert_eq!(
+                opt_used(&store).await,
+                1,
+                "open ledger state {open_state} must still occupy"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refuse_execution_not_closed_or_missing_cost_or_usage() {
+        let cases = [
+            ("exec-not-closed", 0_i64, Some(1_i64), Some("usage-1")),
+            ("missing-cost", 1_i64, None, Some("usage-1")),
+            ("missing-usage", 1_i64, Some(1_i64), None),
+        ];
+        for (label, exec_closed, cost, usage) in cases {
+            let (_dir, store) = open_store().await;
+            seed_mgmt_opt(
+                &store,
+                label,
+                true,
+                Some(CallSeed {
+                    state: "finalized",
+                    execution_closed: exec_closed,
+                    actual_cost_micros: cost,
+                    usage_record_id: usage,
+                    provider_request_id: Some("prov-1"),
+                    dispatch_id: Some("disp-1"),
+                    lease_until: 50,
+                }),
+                None,
+                ManagementJobState::Failed,
+                "worker_exited_before_commit",
+                Some("management_worker_exited"),
+                false,
+                None,
+                None,
+                None,
+                0,
+                None,
+                true,
+            )
+            .await;
+            assert_eq!(opt_used(&store).await, 1, "{label} must still occupy");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuse_observed_dispatch_mismatch_with_ledger() {
+        // 1. Observed external dispatch receipt has mismatched usage_record_id.
+        let (_d1, s1) = open_store().await;
+        seed_mgmt_opt(
+            &s1,
+            "mismatch-usage",
+            true,
+            Some(CallSeed {
+                state: "finalized",
+                execution_closed: 1,
+                actual_cost_micros: Some(5),
+                usage_record_id: Some("usage-actual"),
+                provider_request_id: Some("prov-actual"),
+                dispatch_id: Some("disp-actual"),
+                lease_until: 50,
+            }),
+            Some(json!({
+                "status": "completed",
+                "execution_receipt": {
+                    "provenance": "external_provider",
+                    "call_id": "call-mismatch-usage",
+                    "dispatch_id": "disp-actual",
+                    "usage_record_id": "usage-other",
+                    "provider_request_id": "prov-actual",
+                },
+            })),
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s1).await, 1);
+
+        // 2. Registered call in job.optimization.calls has no row in root_budget_calls.
+        let (_d2, s2) = open_store().await;
+        seed_mgmt_opt(
+            &s2,
+            "missing-registered-call",
+            true,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s2).await, 1);
+    }
+
+    #[tokio::test]
+    async fn refuse_missing_or_ambiguous_owner_or_digest_mismatch() {
+        // 1. Missing owner job (job row deleted).
+        let (_d1, s1) = open_store().await;
+        let seeded1 = seed_mgmt_opt(
+            &s1,
+            "missing-owner",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s1).await, 0);
+        let mut s = s1.session().await.unwrap();
+        sqlx::query("DELETE FROM objects WHERE namespace=?1 AND kind='job' AND id=?2")
+            .bind(NS)
+            .bind(&seeded1.job_id)
+            .execute(&mut *s.tx)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&s1).await, 1);
+
+        // 2. Ambiguous owner (a second management job also references the same step_prepared id).
+        let (_d2, s2) = open_store().await;
+        let seeded2 = seed_mgmt_opt(
+            &s2,
+            "ambiguous-owner-1",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        let second_id = management_stable_id(
+            "management-job",
+            NS,
+            ADMIN,
+            "optimization.step",
+            "ambiguous-owner-2",
+        );
+        let second_priv = management_stable_id(
+            "management-input",
+            NS,
+            ADMIN,
+            "optimization.step",
+            "ambiguous-owner-2",
+        );
+        let mut second_job = seeded2.job.clone();
+        second_job.id = second_id.clone();
+        second_job.request_key = "ambiguous-owner-2".into();
+        second_job.private_input_ref = second_priv;
+        let mut s = s2.session().await.unwrap();
+        s.put(&admin_ctx(), "job", &second_id, ADMIN, &second_job)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&s2).await, 1);
+
+        // 3. Record digest mismatch on stage_ref.
+        let (_d3, s3) = open_store().await;
+        let mut seeded3 = seed_mgmt_opt(
+            &s3,
+            "bad-record-digest",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        seeded3.job.optimization.as_mut().unwrap().stages[0].record_digest = hash(b"wrong-record");
+        let mut s = s3.session().await.unwrap();
+        s.put(&admin_ctx(), "job", &seeded3.job_id, ADMIN, &seeded3.job)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&s3).await, 1);
+
+        // 4. Input digest mismatch on stage_ref.
+        let (_d4, s4) = open_store().await;
+        let mut seeded4 = seed_mgmt_opt(
+            &s4,
+            "bad-input-digest",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        seeded4.job.optimization.as_mut().unwrap().stages[0].input_digest = hash(b"wrong-input");
+        let mut s = s4.session().await.unwrap();
+        s.put(&admin_ctx(), "job", &seeded4.job_id, ADMIN, &seeded4.job)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&s4).await, 1);
+    }
+
+    #[tokio::test]
+    async fn refuse_forged_terminal_state() {
+        // 1. Forged Failed state written without `management.job.finish` in audit chain.
+        let (_d1, s1) = open_store().await;
+        seed_mgmt_opt(
+            &s1,
+            "forged-no-finish-audit",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(opt_used(&s1).await, 1);
+
+        // 2. Forged Succeeded state without `step_completed` artifact (even with finish audit).
+        let (_d2, s2) = open_store().await;
+        seed_mgmt_opt(
+            &s2,
+            "forged-succeeded-no-completed",
+            false,
+            None,
+            None,
+            ManagementJobState::Succeeded,
+            "optimization_completed",
+            None,
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s2).await, 1);
+
+        // 3. Tampered audit hash chain fails closed (returns 1, never Err).
+        let (_d3, s3) = open_store().await;
+        seed_mgmt_opt(
+            &s3,
+            "tampered-audit-chain",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s3).await, 0);
+        let mut s = s3.session().await.unwrap();
+        sqlx::query("UPDATE audit SET digest=?1 WHERE namespace=?2 AND seq=(SELECT MAX(seq) FROM audit WHERE namespace=?2)")
+            .bind(hash(b"tampered-digest"))
+            .bind(NS)
+            .execute(&mut *s.tx)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&s3).await, 1);
+
+        // 4. `management.job.draining` recorded after `management.job.finish`.
+        let (_d4, s4) = open_store().await;
+        let seeded4 = seed_mgmt_opt(
+            &s4,
+            "draining-after-finish",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s4).await, 0);
+        let mut s = s4.session().await.unwrap();
+        s.audit(&admin_ctx(), "management.job.draining", &seeded4.job_id)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&s4).await, 1);
+    }
+
+    #[tokio::test]
+    async fn refuse_expired_lease_without_terminal_settlement() {
+        let (_dir, store) = open_store().await;
+        // Clock is at 1_000, lease_until is 100 (expired), but job is still Running.
+        seed_mgmt_opt(
+            &store,
+            "expired-lease-running",
+            false,
+            None,
+            None,
+            ManagementJobState::Running,
+            "claimed",
+            None,
+            false,
+            None,
+            None,
+            Some(&hash(b"expired-lease-token")),
+            100,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(opt_used(&store).await, 1);
+    }
+
+    #[tokio::test]
+    async fn unclosed_optimization_management_jobs_tracks_active_and_terminal_states() {
+        let (_dir, store) = open_store().await;
+        let seeded = seed_mgmt_opt(
+            &store,
+            "unclosed-opt-track",
+            false,
+            None,
+            None,
+            ManagementJobState::Running,
+            "claimed",
+            None,
+            false,
+            None,
+            None,
+            Some(&hash(b"running-tok")),
+            1_060,
+            None,
+            false,
+        )
+        .await;
+        let mut s = store.session().await.unwrap();
+        assert_eq!(s.unclosed_optimization_management_jobs().await.unwrap(), 1);
+        let mut finished = seeded.job;
+        finished.state = ManagementJobState::Failed;
+        finished.step = "worker_exited_before_commit".into();
+        finished.error_code = Some("management_worker_exited".into());
+        finished.lease_token = None;
+        finished.lease_until = 0;
+        s.put(&admin_ctx(), "job", &seeded.job_id, ADMIN, &finished)
+            .await
+            .unwrap();
+        assert_eq!(s.unclosed_optimization_management_jobs().await.unwrap(), 0);
+        s.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuse_missing_job_stage_edge_or_tampered_private_input() {
+        // 1. Missing (job -> step_prepared) dependency edge.
+        let (_d1, s1) = open_store().await;
+        let seeded1 = seed_mgmt_opt(
+            &s1,
+            "missing-stage-edge",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s1).await, 0);
+        let mut s = s1.session().await.unwrap();
+        sqlx::query("DELETE FROM dependencies WHERE namespace=?1 AND src_kind='job' AND src_id=?2")
+            .bind(NS)
+            .bind(&seeded1.job_id)
+            .execute(&mut *s.tx)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&s1).await, 1);
+
+        // 2. Tampered private_input_ref digest.
+        let (_d2, s2) = open_store().await;
+        let seeded2 = seed_mgmt_opt(
+            &s2,
+            "tampered-private-input",
+            false,
+            None,
+            None,
+            ManagementJobState::Failed,
+            "worker_exited_before_commit",
+            Some("management_worker_exited"),
+            false,
+            None,
+            None,
+            None,
+            0,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(opt_used(&s2).await, 0);
+        let mut s = s2.session().await.unwrap();
+        s.put(
+            &admin_ctx(),
+            "artifact",
+            &seeded2.job.private_input_ref,
+            ADMIN,
+            &json!({
+                "id": seeded2.job.private_input_ref,
+                "schema_version": "rsia.management_private_input.v2",
+                "operation": "optimization.step",
+                "payload_digest": seeded2.job.payload_digest,
+                "payload": {"tampered": true},
+            }),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+        assert_eq!(opt_used(&s2).await, 1);
+    }
+}
