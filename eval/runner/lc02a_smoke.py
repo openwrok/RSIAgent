@@ -3904,7 +3904,6 @@ def run_lc02a_smoke(
     bwrap_path: Path | None = None,
     expected_rsia_binary_sha256: str | None = None,
     build_v1_0_1_kernel_from_tag: bool = False,
-    v1_0_1_cache_dir: Path | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run LC-02a loopback zero-spend checks and optional unified live-bwrap + real-RSIA smoke.
@@ -3933,8 +3932,6 @@ def run_lc02a_smoke(
         raise ValueError(
             "cannot combine build_v1_0_1_kernel_from_tag with explicit rsia_binary or expected_rsia_binary_sha256"
         )
-    if v1_0_1_cache_dir is not None and not build_v1_0_1_kernel_from_tag:
-        raise ValueError("v1_0_1_cache_dir requires build_v1_0_1_kernel_from_tag=True")
 
     root = Path(work_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -3951,7 +3948,6 @@ def run_lc02a_smoke(
         in_process_tag_build = rsia_backend.build_verified_v1_0_1_kernel_from_tag(
             eff_repo_root,
             work_root=root / "v101-tag-build",
-            cache_dir=v1_0_1_cache_dir,
         )
         effective_rsia_binary = in_process_tag_build.binary_path
         tag_build_summary = in_process_tag_build.to_summary_dict()
@@ -4166,13 +4162,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--build-v1-0-1-kernel-from-tag",
         action="store_true",
-        help="In this same process, check out rsia-v1.0.1-kernel, verify source invariants, compile rsia, hash, run unified smoke, and verify /v1/health (yields backend_identity='built_from_tag'; never accepted by paid entry).",
-    )
-    parser.add_argument(
-        "--v1-0-1-cache-dir",
-        type=Path,
-        default=None,
-        help="Optional commit-keyed build cache directory for --build-v1-0-1-kernel-from-tag (on cache hit, recomputes binary SHA-256 and verifies cache record plus live source and /v1/health checks).",
+        help="In this same process, check out rsia-v1.0.1-kernel, verify source/git/cargo invariants, compile rsia fresh (no cache), hash, run unified smoke, and verify /v1/health (yields backend_identity='built_from_tag'; never accepted by paid entry).",
     )
     args = parser.parse_args(argv)
     if str(REPO_ROOT) not in sys.path:
@@ -4187,7 +4177,6 @@ def main(argv: list[str] | None = None) -> int:
                 rsia_binary=args.rsia_binary,
                 expected_rsia_binary_sha256=args.rsia_binary_sha256,
                 build_v1_0_1_kernel_from_tag=bool(args.build_v1_0_1_kernel_from_tag),
-                v1_0_1_cache_dir=args.v1_0_1_cache_dir,
             )
         else:
             with tempfile.TemporaryDirectory(prefix="rsia-lc02a-") as td:
@@ -4197,7 +4186,6 @@ def main(argv: list[str] | None = None) -> int:
                     rsia_binary=args.rsia_binary,
                     expected_rsia_binary_sha256=args.rsia_binary_sha256,
                     build_v1_0_1_kernel_from_tag=bool(args.build_v1_0_1_kernel_from_tag),
-                    v1_0_1_cache_dir=args.v1_0_1_cache_dir,
                 )
     except (
         runner_mod.bwrap_mod.BwrapIsolationError,

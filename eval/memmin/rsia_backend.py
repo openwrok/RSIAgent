@@ -8,6 +8,7 @@ probes, and deterministic teardown.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -73,17 +74,17 @@ REGISTERED_KERNEL_BINARY_SHA256 = ""
 BACKEND_IDENTITY_REGISTERED_DIGEST = "registered_digest"
 BACKEND_IDENTITY_BUILT_FROM_TAG = "built_from_tag"
 BACKEND_IDENTITY_UNVERIFIED = "unverified"
-TAG_BUILD_CACHE_RECORD_SCHEMA = "rsia.v1_0_1_kernel_cache_record.v1"
-TAG_BUILD_CACHE_RECORD_FILENAME = "rsia-v1.0.1-kernel-cache-record.json"
 _LOWER_HEX_CHARS = frozenset("0123456789abcdef")
 
 # Per-process secret used to bind in-process TagBuildResult instances so no
-# external file, CLI flag, or forged Python object can spoof `built_from_tag`.
+# externally supplied proof file, CLI flag, or serialized payload is accepted
+# for `built_from_tag`.
 _PROCESS_TAG_BUILD_SECRET = secrets.token_bytes(32)
 
 # Strictly allowlisted host keys passed to `cargo build` when compiling the
 # pinned rsia-v1.0.1-kernel tag in a clean detached worktree. Never inherit
-# RSIA_* (including RSIA_GIT_SHA), GIT_DIR/GIT_WORK_TREE, proxies, or API keys.
+# RSIA_* (including RSIA_GIT_SHA), GIT_*, RUSTFLAGS, RUSTC_WRAPPER, proxies,
+# or API keys.
 _ALLOWED_TAG_BUILD_ENV_KEYS: frozenset[str] = frozenset(
     {
         "PATH",
@@ -106,7 +107,7 @@ _ALLOWED_TAG_BUILD_ENV_KEYS: frozenset[str] = frozenset(
 
 
 class TagBuildVerificationError(RuntimeError):
-    """Raised when checking out, verifying, caching, or building rsia-v1.0.1-kernel fails."""
+    """Raised when checking out, verifying, or building rsia-v1.0.1-kernel fails."""
 
 
 class PaidKernelIdentityError(ValueError):
@@ -115,7 +116,7 @@ class PaidKernelIdentityError(ValueError):
 
 @dataclass(frozen=True)
 class TagBuildResult:
-    """In-process HMAC-bound proof produced exclusively by build_verified_v1_0_1_kernel_from_tag."""
+    """In-process HMAC-bound build result produced exclusively by build_verified_v1_0_1_kernel_from_tag (never accepted from external proof files)."""
 
     binary_path: Path
     binary_sha256: str
@@ -125,8 +126,6 @@ class TagBuildResult:
     toolchain_channel: str
     rustc_version: str
     schema_bundle_sha256: str
-    cache_hit: bool
-    cache_record_verified: bool
     build_duration_secs: float
     total_duration_secs: float
     _process_token: bytes
@@ -141,8 +140,6 @@ class TagBuildResult:
             "toolchain_channel": self.toolchain_channel,
             "rustc_version": self.rustc_version,
             "schema_bundle_sha256": self.schema_bundle_sha256,
-            "cache_hit": self.cache_hit,
-            "cache_record_verified": self.cache_record_verified,
             "build_duration_secs": round(self.build_duration_secs, 3),
             "total_duration_secs": round(self.total_duration_secs, 3),
         }
@@ -214,15 +211,6 @@ def _verify_in_process_tag_build(
         schema_bundle_sha256=tag_build.schema_bundle_sha256,
     )
     return hmac.compare_digest(bytes(tag_build._process_token), expected_token)
-
-
-def _strict_json_object_pairs_hook(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"duplicate JSON key: {key!r}")
-        obj[key] = value
-    return obj
 
 
 def _is_executable_file(path: Path) -> bool:
@@ -315,6 +303,7 @@ def _clean_tag_build_env(
 
 
 def _clean_git_env(source_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build a hardened git environment ignoring replace refs and global/system configs."""
     src = os.environ if source_env is None else source_env
     env: dict[str, str] = {}
     for key in ALLOWED_HOST_ENV_KEYS:
@@ -323,7 +312,266 @@ def _clean_git_env(source_env: Mapping[str, str] | None = None) -> dict[str, str
             env[key] = val
     if not env.get("PATH"):
         env["PATH"] = DEFAULT_SAFE_PATH
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def _git_cmd(repo_or_wt: Path, *args: str) -> list[str]:
+    """Construct a git command with hooks, fsmonitor, and CRLF rewriting disabled."""
+    return [
+        "git",
+        "-C",
+        str(repo_or_wt),
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.eol=lf",
+        *args,
+    ]
+
+
+def _check_path_absent_strict(path: Path, *, label: str) -> None:
+    """Fail closed if `path` exists (regular, dir, symlink, etc.) or cannot be lstat'd (non-ENOENT)."""
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return
+        raise TagBuildVerificationError(f"cannot inspect {label} at {path}: {exc}") from exc
+    raise TagBuildVerificationError(f"forbidden {label} present at {path}")
+
+
+def _verify_git_repo_integrity_for_tag_build(
+    repo: Path,
+    *,
+    git_env: Mapping[str, str],
+) -> None:
+    """Reject git grafts, alternates, and dangerous local/worktree config keys (filters, hooks, attributes)."""
+    gdir_proc = subprocess.run(
+        _git_cmd(repo, "rev-parse", "--git-dir", "--git-common-dir"),
+        capture_output=True,
+        text=True,
+        env=dict(git_env),
+        timeout=30,
+        check=False,
+    )
+    if gdir_proc.returncode != 0:
+        raise TagBuildVerificationError(
+            f"git rev-parse --git-dir failed in {repo}: {gdir_proc.stderr.strip()}"
+        )
+    lines = [ln.strip() for ln in gdir_proc.stdout.splitlines() if ln.strip()]
+    if len(lines) != 2:
+        raise TagBuildVerificationError(
+            f"unexpected git-dir output for {repo}: {gdir_proc.stdout!r}"
+        )
+    git_dirs: list[Path] = []
+    for raw_d in lines:
+        p = Path(raw_d)
+        if not p.is_absolute():
+            p = (repo / p).resolve()
+        if p not in git_dirs:
+            git_dirs.append(p)
+
+    for gd in git_dirs:
+        _check_path_absent_strict(gd / "info" / "grafts", label="git grafts file")
+        _check_path_absent_strict(
+            gd / "objects" / "info" / "alternates", label="git alternates file"
+        )
+
+    cfg_proc = subprocess.run(
+        _git_cmd(repo, "config", "--show-scope", "--list", "--null"),
+        capture_output=True,
+        env=dict(git_env),
+        timeout=30,
+        check=False,
+    )
+    if cfg_proc.returncode != 0:
+        raise TagBuildVerificationError(
+            f"git config --list failed in {repo}: "
+            f"{cfg_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    raw_cfg = cfg_proc.stdout
+    if raw_cfg:
+        parts = raw_cfg.split(b"\x00")
+        if parts and parts[-1] == b"":
+            parts = parts[:-1]
+        if len(parts) % 2 != 0:
+            raise TagBuildVerificationError("malformed git config --show-scope --list --null output")
+        for idx in range(0, len(parts), 2):
+            scope = parts[idx].decode("utf-8", errors="replace").strip().lower()
+            entry = parts[idx + 1].decode("utf-8", errors="replace")
+            key = entry.split("\n", 1)[0].strip().lower()
+            if scope == "command":
+                continue
+            if scope in ("global", "system"):
+                raise TagBuildVerificationError(
+                    f"global/system git config unexpectedly active ({scope}): {key}"
+                )
+            if key.startswith("filter."):
+                raise TagBuildVerificationError(
+                    f"git filter config forbidden in {scope} config ({key}); "
+                    "remove smudge/clean/process filters before building from tag"
+                )
+            if key.startswith("replace.") or key in (
+                "core.hookspath",
+                "core.fsmonitor",
+                "core.attributesfile",
+                "core.sshcommand",
+            ):
+                raise TagBuildVerificationError(
+                    f"git config key forbidden in {scope} config: {key}"
+                )
+
+
+def _verify_no_ambient_cargo_config(
+    checkout_dir: Path,
+    *,
+    build_env: Mapping[str, str],
+) -> None:
+    """Refuse if any cargo config or config.toml exists in checkout_dir, any ancestor up to /, or CARGO_HOME."""
+    candidate_dirs: list[Path] = []
+    for base in (Path(checkout_dir), Path(checkout_dir).resolve()):
+        for anc in (base, *base.parents):
+            if anc not in candidate_dirs:
+                candidate_dirs.append(anc)
+
+    for anc in candidate_dirs:
+        dot_cargo = anc / ".cargo"
+        try:
+            st = os.lstat(dot_cargo)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                continue
+            raise TagBuildVerificationError(
+                f"cannot inspect cargo config directory at {dot_cargo}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+            for cfg_name in ("config", "config.toml"):
+                _check_path_absent_strict(
+                    dot_cargo / cfg_name, label="cargo config file"
+                )
+
+    cargo_home_raw = build_env.get("CARGO_HOME", "").strip()
+    cargo_home_dirs: list[Path] = []
+    if cargo_home_raw:
+        ch_raw = Path(cargo_home_raw)
+        cargo_home_dirs.append(ch_raw)
+        try:
+            ch_res = ch_raw.resolve()
+            if ch_res not in cargo_home_dirs:
+                cargo_home_dirs.append(ch_res)
+        except OSError:
+            pass
+    else:
+        home_raw = build_env.get("HOME", "").strip()
+        base_home = Path(home_raw) if home_raw else Path.home()
+        ch_default = base_home / ".cargo"
+        cargo_home_dirs.append(ch_default)
+        try:
+            ch_res = ch_default.resolve()
+            if ch_res not in cargo_home_dirs:
+                cargo_home_dirs.append(ch_res)
+        except OSError:
+            pass
+
+    for ch_dir in cargo_home_dirs:
+        for cfg_name in ("config", "config.toml"):
+            _check_path_absent_strict(
+                ch_dir / cfg_name, label="CARGO_HOME config file"
+            )
+
+
+def _git_blob_sha1_bytes(data: bytes) -> str:
+    h = hashlib.sha1()
+    h.update(f"blob {len(data)}\x00".encode("ascii"))
+    h.update(data)
+    return h.hexdigest()
+
+
+def _verify_worktree_matches_commit_tree(
+    worktree_dir: Path,
+    *,
+    commit_sha: str,
+    git_env: Mapping[str, str],
+) -> None:
+    """Verify every tracked file in worktree_dir matches its raw git blob SHA-1 in commit_sha."""
+    wt = Path(worktree_dir).resolve()
+    ls_proc = subprocess.run(
+        _git_cmd(wt, "ls-tree", "-r", "-z", commit_sha),
+        capture_output=True,
+        env=dict(git_env),
+        timeout=60,
+        check=False,
+    )
+    if ls_proc.returncode != 0:
+        raise TagBuildVerificationError(
+            f"git ls-tree failed for {commit_sha}: "
+            f"{ls_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    expected_blobs: dict[str, tuple[str, str]] = {}
+    for rec in ls_proc.stdout.split(b"\x00"):
+        if not rec:
+            continue
+        meta_b, rel_b = rec.split(b"\t", 1)
+        meta_parts = meta_b.decode("ascii").split(" ")
+        if len(meta_parts) != 3:
+            raise TagBuildVerificationError(f"unexpected git ls-tree record: {meta_b!r}")
+        mode, obj_type, oid = meta_parts
+        if obj_type != "blob":
+            raise TagBuildVerificationError(
+                f"unexpected non-blob tree entry ({obj_type}) in {commit_sha}: {rel_b!r}"
+            )
+        rel_path = rel_b.decode("utf-8")
+        expected_blobs[rel_path] = (mode, oid.lower())
+
+    seen_rel: set[str] = set()
+    for rel_path, (mode, expected_oid) in expected_blobs.items():
+        fpath = wt / rel_path
+        try:
+            st = os.lstat(fpath)
+        except OSError as exc:
+            raise TagBuildVerificationError(
+                f"worktree file missing for {rel_path}: {exc}"
+            ) from exc
+        if mode == "120000":
+            if not stat.S_ISLNK(st.st_mode):
+                raise TagBuildVerificationError(f"worktree entry {rel_path} must be a symlink")
+            raw = os.fsencode(os.readlink(fpath))
+        elif mode in ("100644", "100755"):
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise TagBuildVerificationError(
+                    f"worktree entry {rel_path} must be a regular non-symlink file"
+                )
+            raw = fpath.read_bytes()
+        else:
+            raise TagBuildVerificationError(f"unsupported tree mode {mode} for {rel_path}")
+        actual_oid = _git_blob_sha1_bytes(raw)
+        if not hmac.compare_digest(actual_oid, expected_oid):
+            raise TagBuildVerificationError(
+                f"worktree file {rel_path!r} blob SHA-1 mismatch "
+                f"(got {actual_oid}, expected {expected_oid}); checkout may have been modified by a filter or hook"
+            )
+        seen_rel.add(rel_path)
+
+    for dirpath, dirnames, filenames in os.walk(wt):
+        rel_dir = Path(dirpath).relative_to(wt)
+        if rel_dir == Path(".") and ".git" in dirnames:
+            dirnames.remove(".git")
+        for fname in filenames:
+            if rel_dir == Path(".") and fname == ".git":
+                continue
+            rel_posix = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+            if rel_posix not in seen_rel:
+                raise TagBuildVerificationError(
+                    f"unexpected extra file in checked-out worktree: {rel_posix!r}"
+                )
 
 
 def _verify_worktree_source_invariants(
@@ -331,16 +579,17 @@ def _verify_worktree_source_invariants(
     *,
     rustc_exe: str,
     build_env: Mapping[str, str],
+    git_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Verify commit, clean worktree, Cargo.lock, toolchain channel/rustc, and 7 migrations."""
+    """Verify commit, clean worktree, Cargo.lock, toolchain channel/rustc, 7 migrations, and tree blob parity."""
     wt = Path(worktree_dir).resolve()
-    git_env = _clean_git_env()
+    eff_git_env = _clean_git_env() if git_env is None else dict(git_env)
 
     rev_proc = subprocess.run(
-        ["git", "-C", str(wt), "rev-parse", "HEAD"],
+        _git_cmd(wt, "rev-parse", "HEAD"),
         capture_output=True,
         text=True,
-        env=git_env,
+        env=eff_git_env,
         timeout=30,
         check=False,
     )
@@ -355,10 +604,10 @@ def _verify_worktree_source_invariants(
         )
 
     status_proc = subprocess.run(
-        ["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all"],
+        _git_cmd(wt, "status", "--porcelain", "--untracked-files=all"),
         capture_output=True,
         text=True,
-        env=git_env,
+        env=eff_git_env,
         timeout=30,
         check=False,
     )
@@ -451,6 +700,10 @@ def _verify_worktree_source_invariants(
             f"(files={sorted(found_sql.keys())}), expected {REQUIRED_KERNEL_SCHEMA_BUNDLE_SHA256!r}"
         )
 
+    _verify_worktree_matches_commit_tree(
+        wt, commit_sha=commit_sha, git_env=eff_git_env
+    )
+
     return {
         "commit_sha": commit_sha,
         "cargo_lock_sha256": cargo_lock_sha256,
@@ -458,26 +711,6 @@ def _verify_worktree_source_invariants(
         "rustc_version": rustc_version,
         "schema_bundle_sha256": bundle_sha,
     }
-
-
-def _atomic_write_bytes(path: Path, data: bytes, *, mode: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            os.fchmod(fd, mode)
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(str(tmp_path), str(path))
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 def _atomic_copy_executable(src: Path, dst: Path) -> str:
@@ -513,31 +746,26 @@ def build_verified_v1_0_1_kernel_from_tag(
     repo_root: Path,
     *,
     work_root: Path,
-    cache_dir: Path | None = None,
     cargo_bin: str | None = None,
     timeout_secs: float = 900.0,
 ) -> TagBuildResult:
-    """Check out `rsia-v1.0.1-kernel`, verify all source invariants, build or verify cached artifact, and mint an in-process TagBuildResult.
+    """Check out `rsia-v1.0.1-kernel`, verify all source/git/cargo invariants, compile fresh, and return an in-process TagBuildResult.
 
-    All steps execute inside the current process; no external provenance proof
-    file or parameter is accepted. When `cache_dir` is supplied, the compiled
-    binary and cache record live under `<cache_dir>/<REQUIRED_KERNEL_COMMIT_SHA>/`:
-      - On cache miss: builds `cargo build --locked -p rsia --bin rsia`, hashes
-        the compiled binary, and writes both artifact and cache record atomically.
-      - On cache hit: STILL verifies the clean `rsia-v1.0.1-kernel` worktree
-        source invariants and live `rustc --version`, recomputes the SHA-256 of
-        the cached binary on disk, and fails closed if any cache-record field or
-        the recomputed binary SHA-256 diverges.
+    All steps execute inside the current process; no externally supplied proof
+    file, CLI flag, or build cache is accepted.
     """
     t_start = time.monotonic()
     repo = Path(repo_root).resolve()
     wroot = Path(work_root).resolve()
     wroot.mkdir(parents=True, exist_ok=True)
 
-    # 1. Verify the git tag resolves directly to REQUIRED_KERNEL_COMMIT_SHA.
+    # 1. Verify git repo integrity (no grafts/alternates/filters/hooks/global/system config)
+    #    and resolve the pinned tag commit with GIT_NO_REPLACE_OBJECTS=1.
     git_env = _clean_git_env()
+    _verify_git_repo_integrity_for_tag_build(repo, git_env=git_env)
+
     tag_proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"refs/tags/{REQUIRED_KERNEL_TAG}^{{commit}}"],
+        _git_cmd(repo, "rev-parse", "--verify", f"refs/tags/{REQUIRED_KERNEL_TAG}^{{commit}}"),
         capture_output=True,
         text=True,
         env=git_env,
@@ -555,24 +783,11 @@ def build_verified_v1_0_1_kernel_from_tag(
             f"expected {REQUIRED_KERNEL_COMMIT_SHA!r}"
         )
 
-    if cache_dir is not None:
-        raw_cdir = Path(cache_dir)
-        if os.path.lexists(raw_cdir) and (
-            stat.S_ISLNK(os.lstat(raw_cdir).st_mode) or not stat.S_ISDIR(os.lstat(raw_cdir).st_mode)
-        ):
-            raise TagBuildVerificationError(f"cache_dir must be a real non-symlink directory: {raw_cdir}")
-
     cargo_exe, rustc_exe = _find_cargo_and_rustc(
         cargo_bin=cargo_bin,
         preferred_channel=REQUIRED_KERNEL_TOOLCHAIN_CHANNEL,
     )
-    ephemeral_target_parent = (
-        Path(cache_dir).resolve() / ".v101-build-tmp"
-        if cache_dir is not None
-        else wroot
-    )
-    ephemeral_target_parent.mkdir(parents=True, exist_ok=True)
-    target_dir = Path(tempfile.mkdtemp(prefix="rsia-v101-target-", dir=str(ephemeral_target_parent)))
+    target_dir = Path(tempfile.mkdtemp(prefix="rsia-v101-target-", dir=str(wroot)))
     build_env = _clean_tag_build_env(
         cargo_exe=cargo_exe,
         rustc_exe=rustc_exe,
@@ -585,8 +800,11 @@ def build_verified_v1_0_1_kernel_from_tag(
     staged_binary = wroot / "staged-bin" / "rsia"
     worktree_added = False
     try:
+        # Check ambient cargo configs on ancestors and CARGO_HOME before checkout/build.
+        _verify_no_ambient_cargo_config(checkout_dir, build_env=build_env)
+
         wt_add = subprocess.run(
-            ["git", "-C", str(repo), "worktree", "add", "--detach", str(checkout_dir), REQUIRED_KERNEL_COMMIT_SHA],
+            _git_cmd(repo, "worktree", "add", "--detach", str(checkout_dir), tag_commit),
             capture_output=True,
             text=True,
             env=git_env,
@@ -599,152 +817,44 @@ def build_verified_v1_0_1_kernel_from_tag(
             )
         worktree_added = True
 
-        # 2. Always verify all 5 source invariants on the checked-out clean worktree.
+        # Re-check cargo configs including inside the newly checked-out worktree.
+        _verify_no_ambient_cargo_config(checkout_dir, build_env=build_env)
+
+        # 2. Always verify all source invariants and exact tree blob parity on the worktree.
         inv = _verify_worktree_source_invariants(
             checkout_dir,
             rustc_exe=rustc_exe,
             build_env=build_env,
+            git_env=git_env,
         )
 
-        # 3. Check optional commit-keyed build cache; on hit, recompute SHA-256 and match cache record.
-        cache_hit = False
-        cache_record_verified = False
-        build_duration_secs = 0.0
-        cache_slot: Path | None = None
-        cache_bin: Path | None = None
-        cache_rec_path: Path | None = None
-
-        if cache_dir is not None:
-            raw_cdir = Path(cache_dir)
-            if os.path.lexists(raw_cdir) and (
-                stat.S_ISLNK(os.lstat(raw_cdir).st_mode) or not stat.S_ISDIR(os.lstat(raw_cdir).st_mode)
-            ):
-                raise TagBuildVerificationError(f"cache_dir must be a real non-symlink directory: {raw_cdir}")
-            cdir = raw_cdir.resolve()
-            cache_slot = cdir / REQUIRED_KERNEL_COMMIT_SHA
-            for inter_dir in (cache_slot, cache_slot / "bin"):
-                if os.path.lexists(inter_dir) and (
-                    stat.S_ISLNK(os.lstat(inter_dir).st_mode) or not stat.S_ISDIR(os.lstat(inter_dir).st_mode)
-                ):
-                    raise TagBuildVerificationError(
-                        f"cache directory component must be a real non-symlink directory: {inter_dir}"
-                    )
-            cache_bin = cache_slot / "bin" / "rsia"
-            cache_rec_path = cache_slot / TAG_BUILD_CACHE_RECORD_FILENAME
-            has_bin = os.path.lexists(cache_bin)
-            has_rec = os.path.lexists(cache_rec_path)
-            if has_bin or has_rec:
-                if not (has_bin and has_rec):
-                    raise TagBuildVerificationError(
-                        f"incomplete v1.0.1 build cache at {cache_slot}: "
-                        f"binary_exists={has_bin}, record_exists={has_rec}"
-                    )
-                if not _is_executable_file(cache_bin):
-                    raise TagBuildVerificationError(
-                        f"cached binary must be a regular non-symlink executable: {cache_bin}"
-                    )
-                rec_st = os.lstat(cache_rec_path)
-                if stat.S_ISLNK(rec_st.st_mode) or not stat.S_ISREG(rec_st.st_mode):
-                    raise TagBuildVerificationError(
-                        f"cache record must be a regular non-symlink file: {cache_rec_path}"
-                    )
-                try:
-                    rec = json.loads(
-                        cache_rec_path.read_text(encoding="utf-8"),
-                        object_pairs_hook=_strict_json_object_pairs_hook,
-                    )
-                except (OSError, UnicodeDecodeError, ValueError) as exc:
-                    raise TagBuildVerificationError(f"corrupt cache record {cache_rec_path}: {exc}") from exc
-                if not isinstance(rec, Mapping):
-                    raise TagBuildVerificationError("cache record must be a JSON object")
-                expected_fields = {
-                    "schema": TAG_BUILD_CACHE_RECORD_SCHEMA,
-                    "tag": REQUIRED_KERNEL_TAG,
-                    "commit_sha": inv["commit_sha"],
-                    "cargo_lock_sha256": inv["cargo_lock_sha256"],
-                    "toolchain_channel": inv["toolchain_channel"],
-                    "rustc_version": inv["rustc_version"],
-                    "schema_bundle_sha256": inv["schema_bundle_sha256"],
-                }
-                allowed_keys = set(expected_fields.keys()) | {"binary_sha256"}
-                if set(rec.keys()) != allowed_keys:
-                    raise TagBuildVerificationError(
-                        f"cache record keys mismatch: got {sorted(rec.keys())}, "
-                        f"expected {sorted(allowed_keys)}"
-                    )
-                for field_k, expected_v in expected_fields.items():
-                    if rec.get(field_k) != expected_v:
-                        raise TagBuildVerificationError(
-                            f"cache record field {field_k!r} mismatch: got {rec.get(field_k)!r}, "
-                            f"expected {expected_v!r}"
-                        )
-                rec_bin_sha = rec.get("binary_sha256")
-                if not _is_sha256_hex(rec_bin_sha):
-                    raise TagBuildVerificationError(
-                        f"cache record binary_sha256 invalid: {rec_bin_sha!r}"
-                    )
-                recomputed_sha = sha256_file(cache_bin)
-                if not hmac.compare_digest(recomputed_sha, rec_bin_sha):
-                    raise TagBuildVerificationError(
-                        f"cached binary SHA-256 mismatch: recomputed {recomputed_sha}, "
-                        f"cache record has {rec_bin_sha}"
-                    )
-                staged_sha = _atomic_copy_executable(cache_bin, staged_binary)
-                if not hmac.compare_digest(staged_sha, rec_bin_sha):
-                    raise TagBuildVerificationError(
-                        f"staged cached binary SHA-256 changed during copy: {staged_sha} != {rec_bin_sha}"
-                    )
-                binary_sha256 = staged_sha
-                cache_hit = True
-                cache_record_verified = True
-
-        if not cache_hit:
-            t_build = time.monotonic()
-            build_proc = subprocess.run(
-                [cargo_exe, "build", "--locked", "-p", "rsia", "--bin", "rsia"],
-                cwd=str(checkout_dir),
-                capture_output=True,
-                text=True,
-                env=build_env,
-                timeout=float(timeout_secs),
-                check=False,
+        # 3. Compile fresh every time (no build cache accepted).
+        t_build = time.monotonic()
+        build_proc = subprocess.run(
+            [cargo_exe, "build", "--locked", "-p", "rsia", "--bin", "rsia"],
+            cwd=str(checkout_dir),
+            capture_output=True,
+            text=True,
+            env=build_env,
+            timeout=float(timeout_secs),
+            check=False,
+        )
+        build_duration_secs = time.monotonic() - t_build
+        if build_proc.returncode != 0:
+            tail = (build_proc.stderr or build_proc.stdout)[-1200:]
+            raise TagBuildVerificationError(
+                f"cargo build --locked -p rsia --bin rsia failed ({build_proc.returncode}): {tail}"
             )
-            build_duration_secs = time.monotonic() - t_build
-            if build_proc.returncode != 0:
-                tail = (build_proc.stderr or build_proc.stdout)[-1200:]
-                raise TagBuildVerificationError(
-                    f"cargo build --locked -p rsia --bin rsia failed ({build_proc.returncode}): {tail}"
-                )
-            built_bin = target_dir / "debug" / "rsia"
-            if not _is_executable_file(built_bin):
-                raise TagBuildVerificationError(
-                    f"built rsia binary missing or not executable at {built_bin}"
-                )
-            binary_sha256 = _atomic_copy_executable(built_bin, staged_binary)
-            if cache_slot is not None and cache_bin is not None and cache_rec_path is not None:
-                cached_sha = _atomic_copy_executable(staged_binary, cache_bin)
-                if not hmac.compare_digest(cached_sha, binary_sha256):
-                    raise TagBuildVerificationError("cached binary digest diverged on save")
-                cache_record_doc = {
-                    "schema": TAG_BUILD_CACHE_RECORD_SCHEMA,
-                    "tag": REQUIRED_KERNEL_TAG,
-                    "commit_sha": inv["commit_sha"],
-                    "cargo_lock_sha256": inv["cargo_lock_sha256"],
-                    "toolchain_channel": inv["toolchain_channel"],
-                    "rustc_version": inv["rustc_version"],
-                    "schema_bundle_sha256": inv["schema_bundle_sha256"],
-                    "binary_sha256": binary_sha256,
-                }
-                _atomic_write_bytes(
-                    cache_rec_path,
-                    (json.dumps(cache_record_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-                    mode=0o600,
-                )
-                cache_record_verified = True
+        built_bin = target_dir / "debug" / "rsia"
+        if not _is_executable_file(built_bin):
+            raise TagBuildVerificationError(
+                f"built rsia binary missing or not executable at {built_bin}"
+            )
+        binary_sha256 = _atomic_copy_executable(built_bin, staged_binary)
     finally:
         if worktree_added:
             subprocess.run(
-                ["git", "-C", str(repo), "worktree", "remove", "--force", str(checkout_dir)],
+                _git_cmd(repo, "worktree", "remove", "--force", str(checkout_dir)),
                 capture_output=True,
                 text=True,
                 env=git_env,
@@ -760,7 +870,7 @@ def build_verified_v1_0_1_kernel_from_tag(
     final_sha = sha256_file(resolved_staged)
     if not hmac.compare_digest(final_sha, binary_sha256):
         raise TagBuildVerificationError(
-            f"staged binary digest changed before sealing proof: {final_sha} != {binary_sha256}"
+            f"staged binary digest changed before sealing result: {final_sha} != {binary_sha256}"
         )
     token = _compute_tag_build_hmac(
         binary_path=resolved_staged,
@@ -781,8 +891,6 @@ def build_verified_v1_0_1_kernel_from_tag(
         toolchain_channel=inv["toolchain_channel"],
         rustc_version=inv["rustc_version"],
         schema_bundle_sha256=inv["schema_bundle_sha256"],
-        cache_hit=cache_hit,
-        cache_record_verified=cache_record_verified,
         build_duration_secs=build_duration_secs,
         total_duration_secs=time.monotonic() - t_start,
         _process_token=token,
