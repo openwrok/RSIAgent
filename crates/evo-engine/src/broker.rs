@@ -4115,6 +4115,283 @@ mod pre_dispatch_tests {
         ));
         s.commit().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn step_control_reservation_refuses_when_step_source_upstream_is_revoked() {
+        let fixture = GateFixture::new().await;
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let base_ctl = crate::development::projection::ConfigProjectionControlV1::registered(
+            "missing-src-base-ctl",
+            "n",
+            "scope",
+            "root",
+            "dev-exec",
+            "dev-grader",
+            "broker",
+            "missing-src-manifest",
+            vec![
+                crate::development::projection::ConfigProjectionTaskV1::registered(
+                    "family",
+                    serde_json::json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+                )
+                .unwrap(),
+            ],
+            hash(b"env-missing-src"),
+            hash(b"rules-missing-src"),
+            hash(b"tools-missing-src"),
+            vec![],
+            1,
+        )
+        .unwrap();
+        crate::development::projection::register_config_projection_control(
+            &admin,
+            &fixture.broker.store,
+            base_ctl.clone(),
+        )
+        .await
+        .unwrap();
+        let base_digest = fingerprint(&base_ctl).unwrap();
+        // Include an `in_use_sources` run whose upstream artifact is revoked via
+        // `LifecycleStore::begin_revoke` (and a directly revoked run): reservation
+        // must catch non-live step-control sources via `require_step_sources_live_in_session`
+        // and refuse before writing any budget reservation or invoking transport.
+        let step = crate::step_control::DevelopmentStepControlV1::build(
+            "n",
+            &base_ctl.id,
+            &base_digest,
+            crate::step_control::StepControlOwner {
+                kind: crate::step_control::StepOwnerKind::Job,
+                id: "job-revoked-step-src".into(),
+            },
+            &crate::step_control::StepSourceParts {
+                run_ids: vec!["source".into()],
+                in_use_sources: vec!["run-in-use-revoked-upstream".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let step_sid =
+            crate::development::storage_id(crate::development::CONTROL_KIND, &step.id).unwrap();
+        {
+            let mut s = fixture.broker.store.session().await.unwrap();
+            s.put(
+                &admin,
+                "run",
+                "run-upstream-to-revoke",
+                admin.actor(),
+                &serde_json::json!({ "id": "run-upstream-to-revoke" }),
+            )
+            .await
+            .unwrap();
+            s.put(
+                &admin,
+                "run",
+                "run-in-use-revoked-upstream",
+                admin.actor(),
+                &serde_json::json!({ "id": "run-in-use-revoked-upstream" }),
+            )
+            .await
+            .unwrap();
+            s.put_edge(
+                &admin,
+                "run",
+                "run-in-use-revoked-upstream",
+                "run",
+                "run-upstream-to-revoke",
+            )
+            .await
+            .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &step_sid,
+                admin.actor(),
+                &serde_json::json!({
+                    "schema_version": "rsia.typed_artifact_envelope.v1",
+                    "id": step_sid,
+                    "record_kind": crate::development::CONTROL_KIND,
+                    "payload": step,
+                }),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        evo_storage::lifecycle::LifecycleStore::begin_revoke(
+            &admin,
+            &fixture.broker.store,
+            evo_storage::lifecycle::TypedObjectRef {
+                kind: "run".into(),
+                id: "run-upstream-to-revoke".into(),
+            },
+            "revoke-upstream-for-step-reservation",
+            15,
+        )
+        .await
+        .unwrap();
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let broker = PersistentModelBroker::with_clock(
+            fixture.broker.store.clone(),
+            NeverSendTransport {
+                sends: sends.clone(),
+            },
+            BrokerConfig {
+                billing_scope: "scope".into(),
+                actor: "broker".into(),
+                currency: "USD".into(),
+                pricing_version: "price".into(),
+                max_cost_micros: 20,
+                lease_seconds: 60,
+            },
+            Arc::new(|| 10),
+        )
+        .unwrap()
+        .with_step_source_registration(StepSourceRegistration::RequiredStepControl {
+            step_control_id: step.id.clone(),
+            required_parent_sources: vec![],
+        });
+        let mut req = fixture.request.clone();
+        req.request_id = "req-revoked-step-source".into();
+        {
+            let mut s = fixture.broker.store.session().await.unwrap();
+            let outcome = resolve_reservation_sources_in_session(
+                &mut s,
+                &fixture.ctx,
+                &StepSourceRegistration::RequiredStepControl {
+                    step_control_id: step.id.clone(),
+                    required_parent_sources: vec![],
+                },
+                &req,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, ReservationSourcesOutcome::RevokedRefusal),
+                "resolve_reservation_sources_in_session must refuse revoked step source directly"
+            );
+            s.commit().await.unwrap();
+        }
+        let response = broker.dispatch(req).await.unwrap();
+        match &response {
+            ModelResponse::Rejected {
+                reason, dispatch, ..
+            } => {
+                assert_eq!(
+                    reason,
+                    &format!("{PRE_DISPATCH_REASON_PREFIX}source_revoked")
+                );
+                assert_eq!(*dispatch, RejectedDispatch::NotDispatched);
+            }
+            other => panic!("expected pre-dispatch source_revoked refusal, got {other:?}"),
+        }
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            broker
+                .store
+                .budget_call(&fixture.ctx, "scope", "req-revoked-step-source")
+                .await
+                .unwrap()
+                .is_none(),
+            "revoked step-control source run must leave zero budget reservations"
+        );
+        // Also verify `broker.rs:resolve_reservation_sources_in_session` catches the revoked
+        // step-control source BEFORE live-cap root-budget lookup (using a scope without a
+        // root authorization under `PerCallCap::Live` so bypassing
+        // `require_step_sources_live_in_session` returns `root_authorization_missing`
+        // instead of `source_revoked`).
+        let broker_no_root = PersistentModelBroker {
+            store: fixture.broker.store.clone(),
+            transport: NeverSendTransport {
+                sends: sends.clone(),
+            },
+            config: BrokerSettings {
+                billing_scope: "no-root-scope".into(),
+                actor: "broker".into(),
+                currency: "USD".into(),
+                pricing_version: "price".into(),
+                cap: PerCallCap::Live,
+                lease_seconds: 60,
+            },
+            clock: Arc::new(|| Ok(10)),
+            step_registration: StepSourceRegistration::RequiredStepControl {
+                step_control_id: step.id.clone(),
+                required_parent_sources: vec![],
+            },
+            serve_actor_policy: None,
+        };
+        let mut req_no_root = fixture.request.clone();
+        req_no_root.request_id = "req-revoked-step-source-no-root".into();
+        let response_no_root = broker_no_root.dispatch(req_no_root).await.unwrap();
+        match &response_no_root {
+            ModelResponse::Rejected {
+                reason, dispatch, ..
+            } => {
+                assert_eq!(
+                    reason,
+                    &format!("{PRE_DISPATCH_REASON_PREFIX}source_revoked")
+                );
+                assert_eq!(*dispatch, RejectedDispatch::NotDispatched);
+            }
+            other => {
+                panic!("expected pre-dispatch source_revoked before root lookup, got {other:?}")
+            }
+        }
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unsent_refusal_rechecks_serve_actor_policy_on_existing_reserved_call_and_releases() {
+        let fixture = GateFixture::new().await;
+        // `fixture.call` is already `Reserved` with `dispatch_id == None`. With zero formal
+        // host registrations and `dev_bootstrap_enabled = false`, `verify_serve_actor_policy_in_session`
+        // returns false; `unsent_refusal` must release the undispatched reservation cleanly
+        // without dispatching.
+        let policy = crate::dispatch::ServeActorPolicy {
+            dev_bootstrap_enabled: false,
+            proposer_actor: "revoked-formal-worker".into(),
+            executor_actor: "rsia-engine-dev-executor".into(),
+            grader_actor: "rsia-engine-dev-grader".into(),
+        };
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let broker = PersistentModelBroker::with_clock(
+            fixture.broker.store.clone(),
+            NeverSendTransport {
+                sends: sends.clone(),
+            },
+            BrokerConfig {
+                billing_scope: "scope".into(),
+                actor: "broker".into(),
+                currency: "USD".into(),
+                pricing_version: "price".into(),
+                max_cost_micros: 20,
+                lease_seconds: 60,
+            },
+            Arc::new(|| 10),
+        )
+        .unwrap()
+        .with_serve_actor_policy(policy);
+        let response = broker.dispatch(fixture.request.clone()).await.unwrap();
+        assert_refusal(
+            &response,
+            ModelRejectionKind::Unauthorized,
+            "configuration_mismatch",
+        );
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let updated = broker
+            .store
+            .budget_call(&fixture.ctx, "scope", &fixture.call.call_id)
+            .await
+            .unwrap()
+            .expect("pre-seeded reservation must remain in ledger");
+        assert_eq!(updated.state, BudgetCallState::Released);
+        assert_eq!(
+            updated.terminal_reason.as_deref(),
+            Some("broker_pre_dispatch_v1.configuration_mismatch")
+        );
+        assert!(updated.dispatch_id.is_none());
+    }
 }
 
 // Private task-local scope of the two original, already-committed dispatch

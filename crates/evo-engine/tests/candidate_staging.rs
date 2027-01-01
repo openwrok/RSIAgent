@@ -19,13 +19,15 @@ use evo_engine::candidate_id::{
 };
 use evo_engine::compiler::compile_current_in_session;
 use evo_engine::dispatch::{
-    ManagementDispatcher, ManagementJobState, ManagementJobV2, ManagementOutcome,
+    ManagementDispatcher, ManagementFeeKnowledge, ManagementJobState, ManagementJobV2,
+    ManagementOutcome,
 };
 use evo_engine::evidence::{
     StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
 };
 use evo_engine::optimization::{
     ManagementOptimizationRuntime, RoutedOptimizationSettings, StageFact, StageFactKind,
+    StepErrorKind, StepTerminalClass,
 };
 use evo_engine::release_store::{
     CurrentReleaseCandidateRecord, CurrentStageBundleRequest, ReleaseStore, TypedSourceRef,
@@ -1479,5 +1481,555 @@ async fn step_terminal_staging_unions_source_selection_and_step_control_in_use_s
         vec!["run-failure", "run-in-use", "run-success"],
         "candidate.sources must equal exact union(source_selection.run_ids, step_control.in_use_source_ids) without terminal edge traversal"
     );
+    world.store.close().await;
+}
+
+async fn fill_skill_capacity(store: &Store, admin: &Context, count: u64) {
+    let mut s = store.session().await.unwrap();
+    for i in 0..count {
+        s.put(
+            admin,
+            "candidate",
+            &format!("fill-skill-slot-{i}"),
+            admin.actor(),
+            &json!({ "proposal": { "kind": "skill" } }),
+        )
+        .await
+        .unwrap();
+    }
+    s.commit().await.unwrap();
+}
+
+async fn budget_call_counts_and_charges(path: &Path) -> (i64, i64, Vec<(String, Option<i64>)>) {
+    let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<i64>)> = evo_storage::sqlx::query_as(
+        "SELECT state, actual_cost_micros FROM root_budget_calls ORDER BY billing_scope, call_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let count = rows.len() as i64;
+    let total_charged: i64 = rows.iter().filter_map(|(_, cost)| *cost).sum();
+    (count, total_charged, rows)
+}
+
+async fn stage_facts_in_db(path: &Path) -> Vec<StageFact> {
+    let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let bodies: Vec<String> = evo_storage::sqlx::query_scalar(
+        "SELECT body FROM objects \
+         WHERE kind = 'artifact' \
+           AND json_extract(body, '$.schema_version') = 'rsia.optimization.stage_fact.v1' \
+         ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    bodies
+        .into_iter()
+        .map(|body| serde_json::from_str::<StageFact>(&body).unwrap())
+        .collect()
+}
+
+fn total_table_requests(table: &RoutingTable) -> usize {
+    table.services.values().map(|svc| svc.count()).sum()
+}
+
+#[tokio::test]
+async fn pre_reservation_skill_capacity_probe_blocks_with_zero_reservations_and_zero_requests() {
+    let _turn = routed_world::WorkspaceTurn::take();
+    let limit = evo_core::capacity::CapacityItem::Skill.limit();
+
+    // Case 1: 1000/1000 skill slots occupied before job execution -> pre-first-reservation
+    // read-only probe blocks with step_error_conflict, 0 reservations, 0 HTTP requests,
+    // 0 stage facts, 0 candidate index rows, and KnownNone fee knowledge.
+    let table_full = RoutingTable::named("n", "capfull", "scoring", &ROUTED_SLOTS, 200, 1_000_000);
+    let world_full = paid_world(
+        &table_full.price_version(),
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    fill_skill_capacity(&world_full.store, &world_full.admin, limit).await;
+    install_registrations(
+        &world_full.store,
+        &world_full.admin,
+        &table_full.registrations,
+    )
+    .await;
+    let runtime_full = ManagementOptimizationRuntime::routed(
+        table_full.router(&world_full.store),
+        paid_runner(&world_full.store),
+        world_full.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher_full = ManagementDispatcher::with_optimization_runtime(
+        world_full.store.clone(),
+        vec![world_full.admin.clone()],
+        Some(runtime_full),
+    )
+    .unwrap();
+    let submitted = dispatcher_full
+        .submit(
+            &world_full.admin,
+            "optimization.step",
+            world_full.request.clone(),
+        )
+        .await
+        .unwrap();
+    let job_id = submitted.identity().id.to_owned();
+    let done = wait_terminal(&dispatcher_full, &world_full.admin, &job_id).await;
+    assert_eq!(done.state, ManagementJobState::Blocked, "{done:?}");
+    assert_eq!(done.step, "step_error_conflict", "{done:?}");
+    assert_eq!(
+        done.error_code.as_deref(),
+        Some("step_error_conflict"),
+        "{done:?}"
+    );
+    assert!(done.result.is_none(), "{done:?}");
+    assert!(done.optimization.is_none(), "{done:?}");
+
+    let (call_count, total_charged, _) = budget_call_counts_and_charges(&world_full.path).await;
+    assert_eq!(
+        call_count, 0,
+        "pre-reservation skill block must make 0 reservations"
+    );
+    assert_eq!(total_charged, 0);
+    assert_eq!(
+        total_table_requests(&table_full),
+        0,
+        "pre-reservation skill block must send 0 model HTTP requests"
+    );
+    assert!(
+        stage_facts_in_db(&world_full.path).await.is_empty(),
+        "pre-reservation skill block must commit 0 stage facts"
+    );
+    assert!(
+        query_candidate_index(&world_full.path, "n")
+            .await
+            .is_empty(),
+        "pre-reservation skill block must stage 0 candidates"
+    );
+    let view = dispatcher_full
+        .status_view(&world_full.admin, &job_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(view.fee_knowledge, ManagementFeeKnowledge::KnownNone),
+        "expected KnownNone fee_knowledge, got {:?}",
+        view.fee_knowledge
+    );
+    world_full.store.close().await;
+
+    // Case 2 (boundary): 999/1000 skill slots occupied -> probe admits and the step
+    // runs cleanly to Succeeded, staging the 1000th skill candidate.
+    let table_edge = RoutingTable::named("n", "capedge", "scoring", &ROUTED_SLOTS, 200, 1_000_000);
+    let world_edge = paid_world(
+        &table_edge.price_version(),
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    fill_skill_capacity(&world_edge.store, &world_edge.admin, limit - 1).await;
+    install_registrations(
+        &world_edge.store,
+        &world_edge.admin,
+        &table_edge.registrations,
+    )
+    .await;
+    let runtime_edge = ManagementOptimizationRuntime::routed(
+        table_edge.router(&world_edge.store),
+        paid_runner(&world_edge.store),
+        world_edge.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher_edge = ManagementDispatcher::with_optimization_runtime(
+        world_edge.store.clone(),
+        vec![world_edge.admin.clone()],
+        Some(runtime_edge),
+    )
+    .unwrap();
+    let submitted = dispatcher_edge
+        .submit(
+            &world_edge.admin,
+            "optimization.step",
+            world_edge.request.clone(),
+        )
+        .await
+        .unwrap();
+    let done = wait_terminal(&dispatcher_edge, &world_edge.admin, submitted.identity().id).await;
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    let rows = query_candidate_index(&world_edge.path, "n").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "pending");
+    world_edge.store.close().await;
+}
+
+#[tokio::test]
+async fn terminal_staging_failure_after_paid_calls_uses_distinct_error_code_and_replay_semantics() {
+    let _turn = routed_world::WorkspaceTurn::take();
+    let limit = evo_core::capacity::CapacityItem::Skill.limit();
+    let table = RoutingTable::named("n", "capmid", "scoring", &ROUTED_SLOTS, 200, 1_000_000);
+    let world = paid_world(
+        &table.price_version(),
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    fill_skill_capacity(&world.store, &world.admin, limit - 1).await;
+    install_registrations(&world.store, &world.admin, &table.registrations).await;
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+
+    // Hold the first reflection call: once it arrives, prepare_optimization has already
+    // passed at 999/1000 and budget has been reserved; fill the 1000th skill slot mid-step.
+    let (arrived, release) = table.services["reflection"].hold_next();
+    let submitted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    let job_id = submitted.identity().id.to_owned();
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    {
+        let mut s = world.store.session().await.unwrap();
+        s.put(
+            &world.admin,
+            "candidate",
+            "fill-skill-slot-last",
+            world.admin.actor(),
+            &json!({ "proposal": { "kind": "skill" } }),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    release.send(()).unwrap();
+
+    let done = wait_terminal(&dispatcher, &world.admin, &job_id).await;
+    assert_eq!(done.state, ManagementJobState::Blocked, "{done:?}");
+    assert_eq!(done.step, "optimization_partial_commit", "{done:?}");
+    assert_eq!(
+        done.error_code.as_deref(),
+        Some("blocked_partial_commit"),
+        "post-spend terminal staging failure must report blocked_partial_commit, got {done:?}"
+    );
+    assert_ne!(done.error_code.as_deref(), Some("step_error_conflict"));
+    assert_ne!(done.error_code.as_deref(), Some("conflict"));
+    assert_ne!(done.error_code.as_deref(), Some("source_revoked"));
+    assert!(done.result.is_none(), "{done:?}");
+
+    // TerminalCandidate must have rolled back with zero staged candidates; StepCompleted
+    // records the underlying step_error_conflict class while budget calls stayed finalized.
+    assert!(
+        query_candidate_index(&world.path, "n").await.is_empty(),
+        "failed terminal staging must leave 0 view_candidate_index rows"
+    );
+    let facts = stage_facts_in_db(&world.path).await;
+    assert!(
+        !facts
+            .iter()
+            .any(|fact| fact.kind == StageFactKind::TerminalCandidate),
+        "failed terminal staging must not persist TerminalCandidate"
+    );
+    let completed = facts
+        .iter()
+        .find(|fact| fact.kind == StageFactKind::StepCompleted)
+        .expect("StepCompleted fact must be persisted");
+    assert_eq!(completed.payload["status"], "rejected");
+    let completed_class: StepTerminalClass =
+        serde_json::from_value(completed.payload["class"].clone()).unwrap();
+    assert_eq!(
+        completed_class,
+        StepTerminalClass::StepError {
+            error: StepErrorKind::Conflict,
+        }
+    );
+    assert_eq!(completed_class.code(), "step_error_conflict");
+
+    let (calls_after_fail, charged_after_fail, rows_after_fail) =
+        budget_call_counts_and_charges(&world.path).await;
+    assert!(
+        calls_after_fail > 0,
+        "step must have reserved and settled calls"
+    );
+    assert!(charged_after_fail > 0, "step must have finalized spend > 0");
+    assert!(
+        rows_after_fail
+            .iter()
+            .all(|(state, cost)| state == "finalized" && cost.is_some()),
+        "all step calls must be finalized: {rows_after_fail:?}"
+    );
+    let requests_after_fail = total_table_requests(&table);
+    assert!(
+        requests_after_fail > 0,
+        "step must have dispatched model requests"
+    );
+    assert!(calls_after_fail >= requests_after_fail as i64);
+
+    let view = dispatcher.status_view(&world.admin, &job_id).await.unwrap();
+    match &view.fee_knowledge {
+        ManagementFeeKnowledge::TrustedCalls(calls) => {
+            let finalized_sum: i64 = calls.iter().filter_map(|c| c.actual_cost_micros).sum();
+            assert_eq!(calls.len() as i64, calls_after_fail);
+            assert_eq!(finalized_sum, charged_after_fail);
+        }
+        other => {
+            panic!("expected TrustedCalls fee_knowledge after paid staging failure, got {other:?}")
+        }
+    }
+
+    // Same request_key replay returns the exact recorded terminal job with 0 extra spend.
+    let replayed = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    assert_eq!(replayed.identity().id, job_id);
+    assert_eq!(replayed.identity().state, ManagementJobState::Blocked);
+    let replayed_v2 = match replayed {
+        evo_engine::dispatch::VersionedManagementJob::V2(job) => job,
+        _ => panic!("expected V2 management job"),
+    };
+    assert_eq!(
+        replayed_v2.error_code.as_deref(),
+        Some("blocked_partial_commit")
+    );
+    let (calls_after_replay, charged_after_replay, _) =
+        budget_call_counts_and_charges(&world.path).await;
+    assert_eq!(calls_after_replay, calls_after_fail);
+    assert_eq!(charged_after_replay, charged_after_fail);
+    assert_eq!(total_table_requests(&table), requests_after_fail);
+
+    // New request_key while still 1000/1000 is blocked pre-reservation with 0 extra spend.
+    let mut still_full_req = world.request.clone();
+    still_full_req["request_key"] = json!("rk-retry-still-full");
+    let still_full = dispatcher
+        .submit(&world.admin, "optimization.step", still_full_req)
+        .await
+        .unwrap();
+    let still_full_done = wait_terminal(&dispatcher, &world.admin, still_full.identity().id).await;
+    assert_eq!(still_full_done.state, ManagementJobState::Blocked);
+    assert_eq!(
+        still_full_done.error_code.as_deref(),
+        Some("step_error_conflict")
+    );
+    let (calls_after_full_retry, charged_after_full_retry, _) =
+        budget_call_counts_and_charges(&world.path).await;
+    assert_eq!(calls_after_full_retry, calls_after_fail);
+    assert_eq!(charged_after_full_retry, charged_after_fail);
+    assert_eq!(total_table_requests(&table), requests_after_fail);
+
+    // Free 1 skill slot back to 999/1000, then retry with a new request_key: the fresh
+    // job executes and pays for the entire step again and succeeds.
+    {
+        let pool =
+            evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", world.path.display()))
+                .await
+                .unwrap();
+        evo_storage::sqlx::query(
+            "DELETE FROM objects WHERE namespace = 'n' AND kind = 'candidate' AND id = 'fill-skill-slot-last'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    let mut freed_req = world.request.clone();
+    freed_req["request_key"] = json!("rk-retry-freed");
+    let retried = dispatcher
+        .submit(&world.admin, "optimization.step", freed_req)
+        .await
+        .unwrap();
+    let retried_done = wait_terminal(&dispatcher, &world.admin, retried.identity().id).await;
+    assert_eq!(
+        retried_done.state,
+        ManagementJobState::Succeeded,
+        "{retried_done:?}"
+    );
+    let (calls_after_freed_retry, charged_after_freed_retry, _) =
+        budget_call_counts_and_charges(&world.path).await;
+    assert_eq!(
+        calls_after_freed_retry,
+        calls_after_fail * 2,
+        "retrying with a new request_key must execute and reserve the entire step again"
+    );
+    assert_eq!(
+        charged_after_freed_retry,
+        charged_after_fail * 2,
+        "retrying with a new request_key must pay for the entire step again"
+    );
+    assert_eq!(total_table_requests(&table), requests_after_fail * 2);
+    assert_eq!(query_candidate_index(&world.path, "n").await.len(), 1);
+
+    world.store.close().await;
+}
+
+#[tokio::test]
+async fn restart_recovery_after_paid_compile_when_skill_capacity_fills_preserves_blocked_partial_commit()
+ {
+    let _turn = routed_world::WorkspaceTurn::take();
+    let limit = evo_core::capacity::CapacityItem::Skill.limit();
+    let table = RoutingTable::named("n", "caprec", "scoring", &ROUTED_SLOTS, 200, 1_000_000);
+    let world = paid_world(
+        &table.price_version(),
+        ROUTED_CAP,
+        &["run-failure", "run-success"],
+    )
+    .await;
+    fill_skill_capacity(&world.store, &world.admin, limit - 1).await;
+    install_registrations(&world.store, &world.admin, &table.registrations).await;
+    let runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let dispatcher = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(runtime),
+    )
+    .unwrap();
+
+    // Run until Reflection settles and EditCompiled is committed, while filling the
+    // 1000th skill slot mid-step so TerminalCandidate does not stage.
+    let (arrived, release) = table.services["reflection"].hold_next();
+    let submitted = dispatcher
+        .submit(&world.admin, "optimization.step", world.request.clone())
+        .await
+        .unwrap();
+    let job_id = submitted.identity().id.to_owned();
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    {
+        let mut s = world.store.session().await.unwrap();
+        s.put(
+            &world.admin,
+            "candidate",
+            "fill-skill-slot-last",
+            world.admin.actor(),
+            &json!({ "proposal": { "kind": "skill" } }),
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+    release.send(()).unwrap();
+    let initial = wait_terminal(&dispatcher, &world.admin, &job_id).await;
+    assert_eq!(initial.state, ManagementJobState::Blocked, "{initial:?}");
+    assert_eq!(
+        initial.error_code.as_deref(),
+        Some("blocked_partial_commit")
+    );
+    let requests_before_restart = total_table_requests(&table);
+    let (calls_before_restart, charged_before_restart, _) =
+        budget_call_counts_and_charges(&world.path).await;
+
+    // Simulate a crash right after EditCompiled + finalized Reflection calls and before
+    // StepCompleted or the terminal job transition persisted.
+    let mut crashed_job = initial.clone();
+    crashed_job.state = ManagementJobState::Running;
+    crashed_job.step = "claimed".into();
+    crashed_job.result = None;
+    crashed_job.error_code = None;
+    crashed_job.pending_terminal_state = None;
+    crashed_job.finished_at = None;
+    if let Some(opt) = crashed_job.optimization.as_mut() {
+        opt.stages.retain(|stage| stage.kind != "step_completed");
+    }
+    {
+        let mut s = world.store.session().await.unwrap();
+        s.put(
+            &world.admin,
+            "job",
+            &crashed_job.id,
+            world.admin.actor(),
+            &crashed_job,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    // Restart with a fresh dispatcher while skill capacity is still 1000/1000: recovery
+    // must preserve blocked_partial_commit + TrustedCalls with zero new requests/spend.
+    let restart_runtime = ManagementOptimizationRuntime::routed(
+        table.router(&world.store),
+        paid_runner(&world.store),
+        world.journal.clone(),
+        RoutedOptimizationSettings {
+            max_suggestions: 8,
+            protected_ranges: vec![],
+            allow_rank_call: true,
+        },
+    )
+    .unwrap();
+    let restarted = ManagementDispatcher::with_optimization_runtime(
+        world.store.clone(),
+        vec![world.admin.clone()],
+        Some(restart_runtime),
+    )
+    .unwrap();
+    assert_eq!(restarted.recover_pending().await.unwrap(), 1);
+    let recovered = wait_terminal(&restarted, &world.admin, &job_id).await;
+    assert_eq!(
+        recovered.state,
+        ManagementJobState::Blocked,
+        "{recovered:?}"
+    );
+    assert_eq!(recovered.step, "optimization_partial_commit");
+    assert_eq!(
+        recovered.error_code.as_deref(),
+        Some("blocked_partial_commit")
+    );
+    assert_eq!(total_table_requests(&table), requests_before_restart);
+    let (calls_after_restart, charged_after_restart, _) =
+        budget_call_counts_and_charges(&world.path).await;
+    assert_eq!(calls_after_restart, calls_before_restart);
+    assert_eq!(charged_after_restart, charged_before_restart);
+    let view = restarted.status_view(&world.admin, &job_id).await.unwrap();
+    assert!(
+        matches!(view.fee_knowledge, ManagementFeeKnowledge::TrustedCalls(ref calls) if !calls.is_empty()),
+        "recovered post-compile job must retain TrustedCalls fee_knowledge, got {:?}",
+        view.fee_knowledge
+    );
+
     world.store.close().await;
 }

@@ -1008,6 +1008,7 @@ const RECORD_TOO_LARGE_CODE: &str = "management_record_too_large";
 const LEDGER_MISSING_CODE: &str = "ledger_call_missing";
 const FOREIGN_LEDGER_CODE: &str = "foreign_ledger_call";
 const ZERO_SKILL_MISSING_CODE: &str = "zero_skill_bundle_missing";
+const SKILL_CAPACITY_CONFLICT_CODE: &str = "step_error_conflict";
 
 impl ManagementDispatcher {
     pub fn new(store: Store, trusted_contexts: Vec<Context>) -> Result<Self> {
@@ -4737,7 +4738,7 @@ async fn run_optimization_management(
         _ => None,
     };
     let (runtime, evaluator, inputs, budget) =
-        match crate::boxed(|| prepare_optimization(ctx, store, &job.id, &request, runtime)).await {
+        match crate::boxed(|| prepare_optimization(ctx, store, job, &request, runtime)).await {
             Ok(Ok(prepared)) => prepared,
             // Nothing has been reserved or sent.
             Ok(Err(code)) => {
@@ -4792,7 +4793,7 @@ type PreparedOptimization<'a> = (
 async fn prepare_optimization<'a>(
     ctx: &Context,
     store: &Store,
-    job_id: &str,
+    job: &ManagementJobV2,
     request: &OptimizationStepManagementRequest,
     runtime: Option<&'a crate::optimization::ManagementOptimizationRuntime>,
 ) -> Result<std::result::Result<PreparedOptimization<'a>, &'static str>> {
@@ -4819,7 +4820,7 @@ async fn prepare_optimization<'a>(
             Ok(evaluator) => evaluator,
             Err(code) => return Ok(Err(code)),
         };
-    match crate::boxed(|| runtime.resolve_inputs(ctx, store, job_id, request, &evaluator.control))
+    match crate::boxed(|| runtime.resolve_inputs(ctx, store, &job.id, request, &evaluator.control))
         .await
     {
         Err(Error::Conflict(code)) if code == ZERO_SKILL_MISSING_CODE => {
@@ -4827,8 +4828,38 @@ async fn prepare_optimization<'a>(
         }
         resolved => {
             let (inputs, budget) = resolved?;
+            if let Err(code) =
+                probe_skill_capacity_before_first_reservation(ctx, store, job).await?
+            {
+                return Ok(Err(code));
+            }
             Ok(Ok((runtime, evaluator, inputs, budget)))
         }
+    }
+}
+
+/// Before the first reservation only, probe skill capacity read-only so a full
+/// skill table blocks cleanly with zero spend (plan2:D-122, plan2:H2-11). Once
+/// ledger rows already exist for the job's dispatch group, skip the probe so an
+/// already-paid continuation settles through ledger reconciliation instead.
+async fn probe_skill_capacity_before_first_reservation(
+    ctx: &Context,
+    store: &Store,
+    job: &ManagementJobV2,
+) -> Result<std::result::Result<(), &'static str>> {
+    let mut session = store.session().await?;
+    let capacity = if job_group_holds_rows(ctx, &mut session, job).await? {
+        Ok(())
+    } else {
+        session
+            .admit_capacity(&[(evo_core::capacity::CapacityItem::Skill, 1)])
+            .await
+    };
+    session.commit().await?;
+    match capacity {
+        Ok(()) => Ok(Ok(())),
+        Err(Error::Capacity(_)) => Ok(Err(SKILL_CAPACITY_CONFLICT_CODE)),
+        Err(error) => Err(error),
     }
 }
 
@@ -4840,6 +4871,7 @@ fn blocked_before_reservation(job: &ManagementJobV2) -> bool {
             "optimization_backend_unconfigured"
                 | "development_runner_identity_only"
                 | ZERO_SKILL_MISSING_CODE
+                | SKILL_CAPACITY_CONFLICT_CODE
         )
         && job.error_code.as_deref() == Some(job.step.as_str())
 }
@@ -5175,7 +5207,19 @@ async fn run_evaluation_start(
             // issue_ticket commits its business writes only in its final
             // transaction; this business refusal rolled them back. The
             // existing-ticket fallback above only reads, never dispatches.
-            return execution_outcome(job, Err(error)).map(ObservedWorkerExit::BeforeCommitFailed);
+            // Preserve the closed `formal_registration_stale` error code for
+            // stale pinned formal profiles (plan2:UV-38, plan2:UV-39).
+            let stale_registration = matches!(
+                &error,
+                Error::Conflict(reason)
+                    if reason == crate::formal_authority::FORMAL_REGISTRATION_STALE_ERROR
+            );
+            let mut outcome = execution_outcome(job, Err(error))?;
+            if stale_registration {
+                outcome.error_code =
+                    Some(crate::formal_authority::FORMAL_REGISTRATION_STALE_ERROR.into());
+            }
+            return Ok(ObservedWorkerExit::BeforeCommitFailed(outcome));
         }
     };
     job.state = ManagementJobState::Blocked;
@@ -14918,6 +14962,444 @@ print(json.dumps(result,sort_keys=True))
                 .unwrap();
         pool.close().await;
         assert_eq!(budget_rows, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn skill_capacity_probe_only_blocks_before_first_reservation() {
+        use crate::broker::{
+            BrokerConfig, ModelTransport, PersistentModelBroker, TransportCompletion,
+        };
+        use crate::compiler::compile_current_in_session;
+        use crate::development::RegisteredDevelopmentRunner;
+        use crate::development::projection::{
+            ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+        };
+        use crate::evidence::{
+            StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
+        };
+        use crate::formal_authority::CompilerInputRequest;
+        use crate::model::ModelExecutionProvenance;
+        use crate::optimization::{ManagementOptimizationRuntime, ManagementOptimizationSettings};
+        use async_trait::async_trait;
+        use evo_core::contract::{HostCapabilities, ImproverPatch, SkillPatch, SkillSnapshot};
+        use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
+        use evo_core::optimization::{ModelRequest, OptimizationTrace, TraceOutcome};
+        use evo_core::skill_edit::{
+            EvidenceClosure, SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_SCHEMA, SkillEditBatch,
+            skill_snapshot_digest,
+        };
+        use evo_storage::budget::RootBudgetAuthorization;
+        use std::collections::BTreeSet;
+        use std::time::{Duration, Instant};
+
+        struct RealDispatchProbeTransport;
+
+        #[async_trait]
+        impl ModelTransport for RealDispatchProbeTransport {
+            fn provenance(&self) -> Option<ModelExecutionProvenance> {
+                Some(ModelExecutionProvenance::Fixture)
+            }
+
+            async fn execute(
+                &self,
+                request: &ModelRequest,
+                dispatch_id: &str,
+            ) -> Result<TransportCompletion> {
+                Ok(TransportCompletion {
+                    response_id: format!("resp-{dispatch_id}"),
+                    provider_request_id: format!("prov-{dispatch_id}"),
+                    usage_record_id: format!("usage-{dispatch_id}"),
+                    actual_model_digest: request.model_digest.clone(),
+                    output: "[]".into(),
+                    actual_cost_micros: 10,
+                    currency: "USD".into(),
+                    pricing_version: "probe-price-v1".into(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.sqlite3");
+        let store = Store::open(&path).await.unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let host = Context::new("n", "host", Role::Host).unwrap();
+        let journal = Context::new("n", "optimizer", Role::Worker).unwrap();
+        let env_digest = hash(b"probe-env");
+
+        // Run one real optimization.step v2 job while skill capacity is available so
+        // production dispatch + broker reservation writes real root_budget_calls rows
+        // without the test computing any dispatch_group_id formula.
+        let caps = HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        };
+        let fixture = super::late_cancel_tests::compiler_fixture::inputs(
+            "n",
+            "probe-profile",
+            SkillSnapshot::empty(),
+            evo_core::Strategy::default(),
+            caps.clone(),
+            &env_digest,
+        );
+        super::late_cancel_tests::compiler_fixture::install(&store, &fixture)
+            .await
+            .unwrap();
+        let compiler = CompilerInputRequest {
+            profile: fixture.profile.clone(),
+            search_parent: fixture.root.skill.clone(),
+            baseline: fixture.frozen.baseline_skill.clone(),
+            search_parent_strategy: fixture.root.strategy.clone(),
+            expected_parent_strategy_digest: None,
+            baseline_strategy: fixture.frozen.baseline_strategy.clone(),
+            capabilities: caps,
+            environment_digest: env_digest.clone(),
+            purpose: Purpose::Development,
+            revoke_watermark: 1,
+        };
+        let trace_bytes = b"probe real dispatch trace".to_vec();
+        store_trace_authority(
+            &store,
+            &host,
+            &StoredTraceAuthority {
+                schema_version: "rsia.optimization.source.v1".into(),
+                record: StoredRunRecord {
+                    id: "run-probe-failure".into(),
+                    body: trace_bytes.clone(),
+                    parent_family: "family-a".into(),
+                    task_origin: TaskOrigin::TrustedRun,
+                    execution_attestation: ExecutionAttestation::TrustedHost,
+                    purpose: Purpose::Development,
+                },
+                trace: OptimizationTrace {
+                    run_id: "run-probe-failure".into(),
+                    parent_family: "family-a".into(),
+                    source_digest: hash(&trace_bytes),
+                    purpose: Purpose::Development,
+                    outcome: TraceOutcome::Success,
+                    diagnosis: None,
+                    excerpt: String::from_utf8(trace_bytes.clone()).unwrap(),
+                    seed: 1,
+                },
+                excerpt_start: 0,
+                excerpt_end: trace_bytes.len(),
+            },
+        )
+        .await
+        .unwrap();
+        let selection = SourceSelection {
+            roots: vec![],
+            run_ids: vec!["run-probe-failure".into()],
+            purpose: Purpose::Development,
+            allow_model_excerpts: true,
+        };
+        store_source_selection(&store, &host, &selection)
+            .await
+            .unwrap();
+        let template = SkillEditBatch {
+            schema_version: SKILL_EDIT_SCHEMA.into(),
+            compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+            namespace: "n".into(),
+            profile_id: compiler.profile.id.clone(),
+            skill_id: "skill-a".into(),
+            skill_version: "v1".into(),
+            input_digest: skill_snapshot_digest(&compiler.search_parent).unwrap(),
+            approved_parent_digest: compiler.profile.parent_digest.clone(),
+            safe_baseline_digest: compiler.profile.baseline_digest.clone(),
+            evidence: EvidenceClosure {
+                support: vec![],
+                counterexamples: vec![],
+                dependencies: vec![],
+            },
+            edits: vec![],
+        };
+        let template_ref = format!("edtpl-{}", fingerprint(&template).unwrap());
+        let patch_ref = format!(
+            "imppatch-{}",
+            fingerprint(&ImproverPatch::default()).unwrap()
+        );
+        let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+        {
+            let mut s = store.session().await.unwrap();
+            s.bump_watermark(&admin, &hash(b"probe-watermark"))
+                .await
+                .unwrap();
+            s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
+                .await
+                .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &patch_ref,
+                admin.actor(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            compile_current_in_session(
+                &mut s,
+                &admin,
+                &compiler,
+                &SkillPatch::default(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "probe-root".into(),
+                    billing_scope: "probe-scope".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "probe-price-v1".into(),
+                    payment_subject: "fixture".into(),
+                    authorization_receipt_digest: hash(b"auth"),
+                    per_call_cap_micros: 1_000,
+                    total_limit_micros: 10_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let control = ConfigProjectionControlV1::registered(
+            "probe-control",
+            "n",
+            "probe-scope",
+            "probe-root",
+            "dev-executor",
+            "dev-grader",
+            "optimizer",
+            "probe-manifest",
+            vec![
+                ConfigProjectionTaskV1::registered(
+                    "family-a",
+                    serde_json::json!({
+                        "template": "F",
+                        "layer_count": 2,
+                        "key_type": "B",
+                        "placement": "E",
+                        "seed": 1,
+                    }),
+                )
+                .unwrap(),
+            ],
+            env_digest,
+            hash(b"rules"),
+            hash(b"tools"),
+            vec![],
+            1,
+        )
+        .unwrap();
+        register_config_projection_control(&admin, &store, control)
+            .await
+            .unwrap();
+
+        let broker = Arc::new(
+            PersistentModelBroker::new(
+                store.clone(),
+                RealDispatchProbeTransport,
+                BrokerConfig {
+                    billing_scope: "probe-scope".into(),
+                    actor: "optimizer".into(),
+                    currency: "USD".into(),
+                    pricing_version: "probe-price-v1".into(),
+                    max_cost_micros: 100,
+                    lease_seconds: 60,
+                },
+            )
+            .unwrap(),
+        );
+        let runner = Arc::new(
+            RegisteredDevelopmentRunner::new(
+                store.clone(),
+                Context::new("n", "dev-executor", Role::Worker).unwrap(),
+                Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
+                "probe-control",
+                60,
+            )
+            .unwrap(),
+        );
+        let runtime = ManagementOptimizationRuntime::new(
+            broker,
+            runner,
+            journal,
+            ManagementOptimizationSettings {
+                model_digest: hash(b"fixture-model"),
+                sampling_digest: hash(b"sampling"),
+                max_suggestions: 1,
+                protected_ranges: vec![],
+                allow_rank_call: false,
+            },
+        )
+        .unwrap();
+        let dispatcher = ManagementDispatcher::with_optimization_runtime(
+            store.clone(),
+            vec![admin.clone()],
+            Some(runtime),
+        )
+        .unwrap();
+        let submitted = dispatcher
+            .submit(
+                &admin,
+                "optimization.step",
+                serde_json::json!({
+                    "schema_version": crate::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+                    "request_key": "real-paid-step",
+                    "profile_id": compiler.profile.id,
+                    "source_selection_ref": source_selection_ref,
+                    "edit_template_ref": template_ref,
+                    "improver_patch_ref": patch_ref,
+                    "development_control_id": "probe-control",
+                }),
+            )
+            .await
+            .unwrap();
+        let paid_job_id = submitted.identity().id.to_owned();
+        let start = Instant::now();
+        let done_view = loop {
+            let view = dispatcher.status_view(&admin, &paid_job_id).await.unwrap();
+            if matches!(
+                view.state,
+                ManagementJobState::Succeeded
+                    | ManagementJobState::Failed
+                    | ManagementJobState::Blocked
+                    | ManagementJobState::Cancelled
+            ) {
+                break view;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "real probe dispatch job {paid_job_id} did not settle: {view:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            done_view.state,
+            ManagementJobState::Succeeded,
+            "{done_view:?}"
+        );
+        assert_eq!(done_view.step, "optimization_completed", "{done_view:?}");
+        assert!(
+            matches!(
+                done_view.fee_knowledge,
+                ManagementFeeKnowledge::TrustedCalls(ref calls) if calls.len() == 1
+            ),
+            "expected 1 settled TrustedCalls entry after real Reflection dispatch, got {done_view:?}"
+        );
+
+        let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let real_calls: i64 =
+            evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        pool.close().await;
+        assert!(
+            real_calls >= 1,
+            "real optimization.step dispatch must write >= 1 root_budget_calls row, got {real_calls}"
+        );
+
+        let paid_job: ManagementJobV2 = {
+            let mut s = store.session().await.unwrap();
+            let loaded: ManagementJobV2 = s.need(&admin, "job", &paid_job_id).await.unwrap();
+            s.commit().await.unwrap();
+            loaded
+        };
+        assert!(paid_job.optimization.is_some());
+
+        // Now fill skill capacity to 1000/1000.
+        let limit = evo_core::capacity::CapacityItem::Skill.limit();
+        let mut session = store.session().await.unwrap();
+        for i in 0..limit {
+            session
+                .put(
+                    &admin,
+                    "candidate",
+                    &format!("fill-skill-slot-{i}"),
+                    admin.actor(),
+                    &serde_json::json!({ "proposal": { "kind": "skill" } }),
+                )
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+
+        let mut job = diagnostic_job("optimization.step");
+        job.id = "management-job-probe-guard".into();
+
+        // 1. Fresh job before any reservation -> blocked with literal "step_error_conflict".
+        let blocked = probe_skill_capacity_before_first_reservation(&admin, &store, &job)
+            .await
+            .unwrap();
+        assert_eq!(blocked, Err("step_error_conflict"));
+
+        // 2. Unpaid continuation carrying optimization progress and zero real ledger
+        //    rows -> must still probe and block with literal "step_error_conflict".
+        let mut started = job.clone();
+        started.optimization = Some(ManagementOptimizationProgressV2 {
+            private_input_digest: hash(b"input"),
+            journal_actor: "optimizer".into(),
+            stages: vec![],
+            calls: vec![],
+        });
+        assert_eq!(
+            probe_skill_capacity_before_first_reservation(&admin, &store, &started)
+                .await
+                .unwrap(),
+            Err("step_error_conflict")
+        );
+
+        // 3. Real dispatched job whose root_budget_calls rows were produced by actual
+        //    ManagementDispatcher + PersistentModelBroker execution -> probe is skipped
+        //    regardless of job.optimization so ledger reconciliation handles it.
+        let mut paid_without_progress = paid_job.clone();
+        paid_without_progress.optimization = None;
+        assert_eq!(
+            probe_skill_capacity_before_first_reservation(&admin, &store, &paid_without_progress)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            probe_skill_capacity_before_first_reservation(&admin, &store, &paid_job)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // 4. Even if a decoy ledger row exists under the naive un-fingerprinted job id,
+        //    an unpaid continuation still blocks with literal "step_error_conflict".
+        store
+            .reserve_budget_call(
+                &host,
+                &evo_storage::budget::BudgetCallReservation {
+                    billing_scope: "probe-scope".into(),
+                    call_id: "decoy-naive-group-call".into(),
+                    dispatch_group_id: crate::optimization::management_episode_id(&started.id),
+                    stage: evo_storage::budget::BudgetStage::Reflection,
+                    actual_input_digest: hash(b"decoy-naive-group-call"),
+                    max_cost_micros: 100,
+                    lease_token: "decoy-lease-1".into(),
+                    lease_until: 1_000,
+                    request_artifact: None,
+                    now: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            probe_skill_capacity_before_first_reservation(&admin, &store, &started)
+                .await
+                .unwrap(),
+            Err("step_error_conflict")
+        );
+
         store.close().await;
     }
 }
