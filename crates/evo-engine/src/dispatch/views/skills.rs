@@ -122,7 +122,13 @@ async fn load_active_profile_skill(
     profile_id: &str,
 ) -> Result<ActiveSkillOutcome> {
     // 1. Load pointer and verify identity + Admin content witness.
+    // Stored pointer ids obey `identifier(id)` (<= 128 bytes); valid profile ids
+    // of length 113..=128 cannot have a stored pointer and must return an empty page
+    // rather than 409 conflict (`plan2:H1-10`).
     let pointer_id = format!("profile-pointer-{profile_id}");
+    if identifier(&pointer_id).is_err() {
+        return Ok(ActiveSkillOutcome::Empty);
+    }
     let Some(pointer_value) = tx
         .strict_object_json("pointer", &pointer_id)
         .await
@@ -401,4 +407,509 @@ pub(super) async fn skills_search(
     };
 
     assemble_page(spec, &page_req, rows, as_of_ms, Map::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch::views::{encode_cursor, filter_sha256};
+    use crate::evidence::{StoredRunRecord, store_trace_authority};
+    use crate::formal_authority::{
+        EmptyRootAuthorization, FrozenCompilerProfile, PROFILE_SCHEMA, ROOT_SCHEMA,
+        empty_root_strategy,
+    };
+    use crate::release_store::{CurrentReleaseCandidateRecord, TypedSourceRef};
+    use evo_core::contract::{
+        CompilePartsV3, EmptyRootContentV1, FrozenCompilerProfileContentV1, HostCapabilities,
+        ImproverPatch, ParentContentV3, PatchOp, Profile, ProfileContentProofV3, SkillPatch,
+        SkillSnapshot, SystemSnapshot, compile_bundle_v3,
+    };
+    use evo_core::evidence::{ExecutionAttestation, Purpose, TaskOrigin};
+    use evo_core::optimization::{OptimizationTrace, TraceOutcome};
+    use evo_core::{Context, Strategy};
+    use evo_storage::Store;
+    use evo_storage::lifecycle::{LifecycleStore, TypedObjectRef};
+    use std::collections::BTreeSet;
+
+    fn invalid_code(err: Error) -> String {
+        match err {
+            Error::Invalid(code) => code,
+            other => panic!("expected Error::Invalid, got {other:?}"),
+        }
+    }
+
+    async fn write_witness<T: Serialize>(
+        session: &mut evo_storage::Session,
+        admin: &Context,
+        kind: &str,
+        id: &str,
+        body: &T,
+    ) {
+        let op = format!(
+            "formal.admin.content.v1.{}",
+            fingerprint(&(admin.namespace(), kind, id)).unwrap()
+        );
+        let entity =
+            fingerprint(&(admin.namespace(), kind, id, content_digest(body).unwrap())).unwrap();
+        session.audit(admin, &op, &entity).await.unwrap();
+    }
+
+    async fn seed_profile_skill(
+        store: &Store,
+        ns: &str,
+        profile_id: &str,
+        candidate_id: &str,
+        content: &str,
+        revoke_source: bool,
+    ) {
+        let admin = Context::new(ns, "admin-1", Role::Admin).unwrap();
+        let host = Context::new(ns, "host-1", Role::Host).unwrap();
+        let src_body = format!("trace body for {candidate_id}");
+        let run_id = format!("run-{candidate_id}");
+        let src = StoredTraceAuthority {
+            schema_version: "rsia.optimization.source.v1".into(),
+            record: StoredRunRecord {
+                id: run_id.clone(),
+                body: src_body.as_bytes().to_vec(),
+                parent_family: "fam-skills".into(),
+                task_origin: TaskOrigin::TrustedRun,
+                execution_attestation: ExecutionAttestation::TrustedHost,
+                purpose: Purpose::Development,
+            },
+            trace: OptimizationTrace {
+                run_id: run_id.clone(),
+                parent_family: "fam-skills".into(),
+                source_digest: hash(src_body.as_bytes()),
+                purpose: Purpose::Development,
+                outcome: TraceOutcome::Success,
+                diagnosis: None,
+                excerpt: src_body.clone(),
+                seed: 1,
+            },
+            excerpt_start: 0,
+            excerpt_end: src_body.len(),
+        };
+        store_trace_authority(store, &host, &src).await.unwrap();
+        let mut s = store.session().await.unwrap();
+        let wm =
+            u64::try_from(s.bump_watermark(&host, &hash(b"wm-skills")).await.unwrap()).unwrap();
+        s.commit().await.unwrap();
+
+        let caps = HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        };
+        let env_digest = hash(b"env-skills");
+        let snapshot = SystemSnapshot {
+            schema_version: "rsia.system_snapshot.v1".into(),
+            profile_id: profile_id.into(),
+            host_id: "host-skills".into(),
+            host_version: "1.0.0".into(),
+            model_id: "model-skills".into(),
+            tools: vec![],
+            mandatory_context_digest: hash(b"mandatory-skills"),
+        };
+        let frozen = FrozenCompilerProfile {
+            id: format!("prof-{candidate_id}"),
+            schema_version: PROFILE_SCHEMA.into(),
+            namespace: ns.into(),
+            profile_id: profile_id.into(),
+            version: 1,
+            host_registration_id: "host-reg-1".into(),
+            provider_registration_id: "prov-reg-1".into(),
+            resource_instrumentation_id: None,
+            system_snapshot: snapshot.clone(),
+            capabilities: caps.clone(),
+            environment_digest: env_digest.clone(),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: "admin-1".into(),
+        };
+        let root = EmptyRootAuthorization {
+            id: format!("root-{candidate_id}"),
+            schema_version: ROOT_SCHEMA.into(),
+            namespace: ns.into(),
+            profile_registration_id: frozen.id.clone(),
+            profile_digest: fingerprint(&frozen).unwrap(),
+            host_registration_id: "host-reg-1".into(),
+            skill: SkillSnapshot::empty(),
+            strategy: empty_root_strategy(),
+            authorized_by: "admin-1".into(),
+        };
+        let profile = Profile {
+            id: profile_id.into(),
+            evolution_enabled: true,
+            parent_digest: root.digest().unwrap(),
+            baseline_digest: frozen.baseline_digest().unwrap(),
+        };
+        let proof = ProfileContentProofV3::from_content(
+            profile,
+            ParentContentV3::EmptyRoot(EmptyRootContentV1 {
+                id: root.id.clone(),
+                schema_version: root.schema_version.clone(),
+                namespace: root.namespace.clone(),
+                profile_registration_id: root.profile_registration_id.clone(),
+                profile_digest: root.profile_digest.clone(),
+                host_registration_id: root.host_registration_id.clone(),
+                skill: root.skill.clone(),
+                strategy: root.strategy.clone(),
+                authorized_by: root.authorized_by.clone(),
+            }),
+            FrozenCompilerProfileContentV1 {
+                id: frozen.id.clone(),
+                schema_version: frozen.schema_version.clone(),
+                namespace: frozen.namespace.clone(),
+                profile_id: frozen.profile_id.clone(),
+                version: frozen.version,
+                host_registration_id: frozen.host_registration_id.clone(),
+                provider_registration_id: frozen.provider_registration_id.clone(),
+                resource_instrumentation_id: frozen.resource_instrumentation_id.clone(),
+                environment_digest: frozen.environment_digest.clone(),
+                system_snapshot: frozen.system_snapshot.clone(),
+                capabilities: frozen.capabilities.clone(),
+                baseline_skill: frozen.baseline_skill.clone(),
+                baseline_strategy: frozen.baseline_strategy.clone(),
+                dependencies: vec![],
+                purpose: frozen.purpose,
+                application_order: frozen.application_order.clone(),
+                authorized_by: frozen.authorized_by.clone(),
+            },
+        )
+        .unwrap();
+        let bundle = compile_bundle_v3(CompilePartsV3 {
+            content: &proof,
+            skill_patch: &SkillPatch {
+                content: PatchOp::Set {
+                    value: content.into(),
+                },
+                applicability: PatchOp::Set {
+                    value: "unit test applicability".into(),
+                },
+                counterexample: PatchOp::Set {
+                    value: "unit test counterexample".into(),
+                },
+                required_capabilities: PatchOp::Inherit,
+                dependencies: PatchOp::Inherit,
+            },
+            improver_patch: &ImproverPatch::default(),
+            revoked: &BTreeSet::new(),
+        })
+        .unwrap();
+
+        let cand = CurrentReleaseCandidateRecord {
+            id: candidate_id.into(),
+            schema_version: "rsia.release_candidate.v2".into(),
+            bundle: bundle.clone(),
+            bundle_digest: bundle.digest.clone(),
+            environment_digest: env_digest.clone(),
+            profile_id: profile_id.into(),
+            parent_digest: bundle.parent_digest.clone(),
+            proposer_actor: "worker-1".into(),
+            sources: vec![TypedSourceRef {
+                kind: "run".into(),
+                id: run_id.clone(),
+                content_digest: src.trace.source_digest.clone(),
+            }],
+            revoke_watermark: wm,
+        };
+        let rel_id = format!("rel-{candidate_id}");
+        let rel = PersistentRelease {
+            id: rel_id.clone(),
+            schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+            candidate_id: candidate_id.into(),
+            bundle_digest: bundle.digest.clone(),
+            environment_digest: env_digest,
+            profile_id: profile_id.into(),
+            parent_digest: bundle.parent_digest.clone(),
+            baseline_bundle_digest: bundle.baseline_digest.clone(),
+            report_id: format!("rep-{candidate_id}"),
+            report_digest: hash(candidate_id.as_bytes()),
+            proposer_actor: "worker-1".into(),
+            evaluator_actor: "eval-1".into(),
+            approved_by: "admin-1".into(),
+            expected_parent_release_id: None,
+            expected_pointer_epoch: 1,
+            state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
+        };
+        let ptr_id = format!("profile-pointer-{profile_id}");
+        let ptr = PersistentProfilePointer {
+            id: ptr_id.clone(),
+            schema_version: PROFILE_POINTER_SCHEMA.into(),
+            profile_id: profile_id.into(),
+            active_release_id: Some(rel_id.clone()),
+            active_bundle_digest: Some(bundle.digest),
+            epoch: 1,
+        };
+
+        let mut session = store.session().await.unwrap();
+        session
+            .put(&admin, "artifact", candidate_id, "worker-1", &cand)
+            .await
+            .unwrap();
+        session
+            .put_edge(&admin, "artifact", candidate_id, "run", &run_id)
+            .await
+            .unwrap();
+        session
+            .put(&admin, "release", &rel_id, admin.actor(), &rel)
+            .await
+            .unwrap();
+        write_witness(&mut session, &admin, "release", &rel_id, &rel).await;
+        session
+            .put(&admin, "pointer", &ptr_id, admin.actor(), &ptr)
+            .await
+            .unwrap();
+        write_witness(&mut session, &admin, "pointer", &ptr_id, &ptr).await;
+        session.commit().await.unwrap();
+
+        if revoke_source {
+            LifecycleStore::begin_revoke(
+                &admin,
+                store,
+                TypedObjectRef {
+                    kind: "run".into(),
+                    id: run_id.clone(),
+                },
+                "unit test revoke",
+                1_700_000_100,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn long_profile_ids_without_pointer_return_empty_page_instead_of_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("skills-long-id.sqlite3"))
+            .await
+            .unwrap();
+        let ro = ReadOnlyStore::from_store(&store);
+        let vc = ViewContext::new("ns_skills_long").unwrap();
+
+        // 112 -> pointer_id 128B; 113 -> pointer_id 129B; 128 -> pointer_id 144B.
+        // All three are valid `identifier(profile_id)` values and must return an empty page
+        // rather than 409 conflict when no pointer exists (`plan2:H1-10`).
+        for len in [112usize, 113, 128] {
+            let profile_id = "p".repeat(len);
+            let list_req = json!({"profile_id": profile_id});
+            let list_resp = skills_list(&vc, &ro, &list_req, list_req.to_string().len(), 1_000)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("skills_list must return empty page for profile_id len {len}: {err:?}")
+                });
+            assert_eq!(list_resp["items"], json!([]));
+            assert_eq!(list_resp["next_cursor"], Value::Null);
+
+            let search_req = json!({"profile_id": profile_id, "query": "guidance"});
+            let search_resp =
+                skills_search(&vc, &ro, &search_req, search_req.to_string().len(), 1_000)
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "skills_search must return empty page for profile_id len {len}: {err:?}"
+                        )
+                    });
+            assert_eq!(search_resp["items"], json!([]));
+            assert_eq!(search_resp["next_cursor"], Value::Null);
+        }
+
+        // Empty, 129-byte, and bad-char profile_id values still fail validation with 400 invalid_input.
+        for bad_profile in ["".to_owned(), "p".repeat(129), "bad/profile".to_owned()] {
+            let list_req = json!({"profile_id": bad_profile});
+            assert_eq!(
+                invalid_code(
+                    skills_list(&vc, &ro, &list_req, list_req.to_string().len(), 1_000)
+                        .await
+                        .unwrap_err()
+                ),
+                "invalid_input"
+            );
+            let search_req = json!({"profile_id": bad_profile, "query": "guidance"});
+            assert_eq!(
+                invalid_code(
+                    skills_search(&vc, &ro, &search_req, search_req.to_string().len(), 1_000)
+                        .await
+                        .unwrap_err()
+                ),
+                "invalid_input"
+            );
+        }
+
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn skills_list_and_search_enforce_page_bounds_cursors_and_conflict_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("skills-bounds.sqlite3"))
+            .await
+            .unwrap();
+        seed_profile_skill(
+            &store,
+            "ns_live",
+            "prof-active",
+            "cand-m",
+            "alpha beta guidance rule",
+            false,
+        )
+        .await;
+        seed_profile_skill(
+            &store,
+            "ns_rev",
+            "prof-revoked",
+            "cand-r",
+            "secret revoked guidance",
+            true,
+        )
+        .await;
+
+        let ro = ReadOnlyStore::from_store(&store);
+        let vc_live = ViewContext::new("ns_live").unwrap();
+        let vc_rev = ViewContext::new("ns_rev").unwrap();
+
+        // Page size bounds (1..=50 allowed; 0 and 51 rejected).
+        for bad_size in [0usize, 51] {
+            let req = json!({"profile_id": "prof-active", "page_size": bad_size});
+            assert_eq!(
+                invalid_code(
+                    skills_list(&vc_live, &ro, &req, req.to_string().len(), 1)
+                        .await
+                        .unwrap_err()
+                ),
+                "view_bound_exceeded"
+            );
+            let sreq =
+                json!({"profile_id": "prof-active", "query": "alpha", "page_size": bad_size});
+            assert_eq!(
+                invalid_code(
+                    skills_search(&vc_live, &ro, &sreq, sreq.to_string().len(), 1)
+                        .await
+                        .unwrap_err()
+                ),
+                "view_bound_exceeded"
+            );
+        }
+        for ok_size in [1usize, 50] {
+            let req = json!({"profile_id": "prof-active", "page_size": ok_size});
+            let resp = skills_list(&vc_live, &ro, &req, req.to_string().len(), 1)
+                .await
+                .unwrap();
+            assert_eq!(resp["items"].as_array().unwrap().len(), 1);
+            let sreq = json!({"profile_id": "prof-active", "query": "alpha", "page_size": ok_size});
+            let sresp = skills_search(&vc_live, &ro, &sreq, sreq.to_string().len(), 1)
+                .await
+                .unwrap();
+            assert_eq!(sresp["items"].as_array().unwrap().len(), 1);
+        }
+
+        // Query bounds: empty -> invalid_input; >256B -> view_bound_exceeded; 256B -> Ok.
+        let empty_q = json!({"profile_id": "prof-active", "query": ""});
+        assert_eq!(
+            invalid_code(
+                skills_search(&vc_live, &ro, &empty_q, empty_q.to_string().len(), 1)
+                    .await
+                    .unwrap_err()
+            ),
+            "invalid_input"
+        );
+        let too_long_q = json!({"profile_id": "prof-active", "query": "a".repeat(257)});
+        assert_eq!(
+            invalid_code(
+                skills_search(&vc_live, &ro, &too_long_q, too_long_q.to_string().len(), 1)
+                    .await
+                    .unwrap_err()
+            ),
+            "view_bound_exceeded"
+        );
+        let max_q = json!({"profile_id": "prof-active", "query": "a".repeat(256)});
+        assert!(
+            skills_search(&vc_live, &ro, &max_q, max_q.to_string().len(), 1)
+                .await
+                .is_ok()
+        );
+
+        // `view.skills.list` cursor boundaries for active skill (`cand-m`).
+        let list_spec = paged_spec("view.skills.list").unwrap();
+        let active_filter = filter_sha256(&json!({"profile_id": "prof-active"})).unwrap();
+        for (after_key, expected_len) in [("cand-a", 1usize), ("cand-m", 0), ("cand-z", 0)] {
+            let cur =
+                encode_cursor(list_spec, &active_filter, &[Key::Text(after_key.into())]).unwrap();
+            let req = json!({"profile_id": "prof-active", "cursor": cur});
+            let resp = skills_list(&vc_live, &ro, &req, req.to_string().len(), 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["items"].as_array().unwrap().len(),
+                expected_len,
+                "active skills_list cursor after={after_key}"
+            );
+        }
+
+        // `view.skills.list` cursor boundaries for revoked placeholder (`cand-r`).
+        let rev_filter = filter_sha256(&json!({"profile_id": "prof-revoked"})).unwrap();
+        for (after_key, expected_len) in [("cand-a", 1usize), ("cand-r", 0), ("cand-z", 0)] {
+            let cur =
+                encode_cursor(list_spec, &rev_filter, &[Key::Text(after_key.into())]).unwrap();
+            let req = json!({"profile_id": "prof-revoked", "cursor": cur});
+            let resp = skills_list(&vc_rev, &ro, &req, req.to_string().len(), 1)
+                .await
+                .unwrap();
+            let items = resp["items"].as_array().unwrap();
+            assert_eq!(
+                items.len(),
+                expected_len,
+                "revoked skills_list cursor after={after_key}"
+            );
+            if expected_len == 1 {
+                assert_eq!(items[0], json!({"id": "cand-r", "state": "revoked"}));
+            }
+        }
+
+        // `view.skills.search` cursor boundaries for `(score=2, skill_id="cand-m")`.
+        let search_spec = paged_spec("view.skills.search").unwrap();
+        let search_filter =
+            filter_sha256(&json!({"profile_id": "prof-active", "query": "alpha beta"})).unwrap();
+        for (a_score, a_id, expected_len) in [
+            (3i64, "cand-z", 1usize), // lower score comes after higher score
+            (2i64, "cand-a", 1usize), // equal score, larger id comes after
+            (2i64, "cand-m", 0usize), // exact match excluded
+            (2i64, "cand-z", 0usize), // equal score, smaller id excluded
+            (1i64, "cand-a", 0usize), // higher score precedes lower cursor
+        ] {
+            let cur = encode_cursor(
+                search_spec,
+                &search_filter,
+                &[Key::Int(a_score), Key::Text(a_id.into())],
+            )
+            .unwrap();
+            let req = json!({"profile_id": "prof-active", "query": "alpha beta", "cursor": cur});
+            let resp = skills_search(&vc_live, &ro, &req, req.to_string().len(), 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["items"].as_array().unwrap().len(),
+                expected_len,
+                "skills_search cursor after=({a_score}, {a_id})"
+            );
+        }
+
+        // `to_conflict` maps non-internal storage/validation errors to Conflict while keeping Internal.
+        assert!(matches!(
+            to_conflict(Error::Invalid("bad".into())),
+            Error::Conflict(_)
+        ));
+        assert!(matches!(to_conflict(Error::NotFound), Error::Conflict(_)));
+        assert!(matches!(
+            to_conflict(Error::Conflict("keep".into())),
+            Error::Conflict(ref m) if m == "keep"
+        ));
+        assert!(matches!(to_conflict(Error::Internal), Error::Internal));
+
+        store.close().await;
+    }
 }

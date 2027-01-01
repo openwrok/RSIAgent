@@ -206,6 +206,35 @@ impl HostService {
         self.trusted_host.namespace()
     }
 
+    pub fn trusted_host_actor(&self) -> &str {
+        self.trusted_host.actor()
+    }
+
+    /// Orchestrate `POST /v1/host/memory/ingest_trace` with read-only preflight,
+    /// off-lock extraction, and `plan2:D-38` deadline budget (plan2:A1-05, plan2:D-38,
+    /// plan2:AM-42).
+    pub async fn ingest_trace(
+        &self,
+        caller: &Context,
+        attribution: &crate::memory_ingest::HostAttribution,
+        request: crate::memory_ingest::ParsedIngestRequest,
+        received_at: std::time::Instant,
+    ) -> std::result::Result<
+        evo_storage::memory::ingest::IngestResponse,
+        crate::memory_ingest::IngestError,
+    > {
+        self.authorize_host_caller(caller)?;
+        crate::memory_ingest::execute_ingest_trace(
+            &self.store,
+            caller,
+            attribution,
+            request,
+            received_at,
+            crate::memory_ingest::IngestDeadlineConfig::PRODUCTION,
+        )
+        .await
+    }
+
     fn authorize_model_caller(&self, caller: &Context) -> Result<()> {
         caller.require(&[Role::Agent])?;
         if caller.namespace() != self.trusted_host.namespace() {
@@ -235,6 +264,7 @@ impl HostService {
             request,
             PrepareConfiguration::legacy(config),
             ServiceRunMeta::default(),
+            crate::delivery_surface::DeliveryMode::Serve,
         ))
         .await
     }
@@ -249,6 +279,25 @@ impl HostService {
             request,
             PrepareConfiguration::complete(config),
             ServiceRunMeta::default(),
+            crate::delivery_surface::DeliveryMode::Serve,
+        ))
+        .await
+    }
+    /// Prepares a run for single-process `rsia mcp`, which never writes
+    /// delivery surface records and refuses releases carrying
+    /// `delivery_environment_digest` with `conflict` (plan2:MT-10).
+    pub async fn prepare_complete_standalone_mcp(
+        &self,
+        caller: &Context,
+        request: evo_core::Prepare,
+        config: &CompleteHostPrepareConfig,
+    ) -> Result<Prepared> {
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::complete(config),
+            ServiceRunMeta::default(),
+            crate::delivery_surface::DeliveryMode::StandaloneMcp,
         ))
         .await
     }
@@ -267,6 +316,7 @@ impl HostService {
             request,
             PrepareConfiguration::complete(config),
             run_meta,
+            crate::delivery_surface::DeliveryMode::Serve,
         ))
         .await
     }
@@ -276,6 +326,7 @@ impl HostService {
         caller: &Context,
         config: &PrepareConfiguration<'_>,
         existing: Prepared,
+        delivery_mode: crate::delivery_surface::DeliveryMode,
     ) -> Result<Prepared> {
         let live = ReleaseStore::validate_run_snapshot_live_in_session(
             &self.trusted_host,
@@ -283,6 +334,13 @@ impl HostService {
             &existing.run.id,
         )
         .await?;
+        if delivery_mode == crate::delivery_surface::DeliveryMode::StandaloneMcp
+            && live.delivery_environment_differs()
+        {
+            return Err(Error::Conflict(
+                crate::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE.into(),
+            ));
+        }
         config.matches(&live)?;
         let run: Run = session
             .need(caller, SERVICE_RUN_KIND, &existing.run.id)
@@ -306,6 +364,7 @@ impl HostService {
         request: evo_core::Prepare,
         config: PrepareConfiguration<'_>,
         run_meta: ServiceRunMeta,
+        delivery_mode: crate::delivery_surface::DeliveryMode,
     ) -> Result<Prepared> {
         self.authorize_model_caller(caller)?;
         request.validate()?;
@@ -333,7 +392,13 @@ impl HostService {
                 .await?
             {
                 let verified = self
-                    .replay_cached_prepare_in_session(&mut session, caller, &config, existing)
+                    .replay_cached_prepare_in_session(
+                        &mut session,
+                        caller,
+                        &config,
+                        existing,
+                        delivery_mode,
+                    )
                     .await?;
                 session.commit().await?;
                 return Ok(verified);
@@ -348,7 +413,7 @@ impl HostService {
 
         let snapshot = match config.original {
             PrepareConfigOriginal::Complete(c) => {
-                ReleaseStore::prepare_complete_run(
+                ReleaseStore::prepare_complete_run_with_mode(
                     &self.trusted_host,
                     &self.store,
                     CompletePrepareRunRequest {
@@ -361,6 +426,7 @@ impl HostService {
                         evolution_enabled: config.evolution_enabled,
                         capability_level: config.capability_level,
                     },
+                    delivery_mode,
                 )
                 .await?
             }
@@ -407,6 +473,10 @@ impl HostService {
         if snapshot.capability_level == CapabilityLevel::ToolOnly {
             limitations.push("tool_only_cannot_claim_attached_or_used".into());
         }
+        if snapshot.delivery_environment_differs() {
+            limitations
+                .push(crate::delivery_surface::EVIDENCE_ENVIRONMENT_DIFFERS_LIMITATION.into());
+        }
         let prepared = Prepared {
             run,
             skills,
@@ -419,7 +489,13 @@ impl HostService {
             .await?
         {
             let verified = self
-                .replay_cached_prepare_in_session(&mut session, caller, &config, existing)
+                .replay_cached_prepare_in_session(
+                    &mut session,
+                    caller,
+                    &config,
+                    existing,
+                    delivery_mode,
+                )
                 .await?;
             session.commit().await?;
             return Ok(verified);

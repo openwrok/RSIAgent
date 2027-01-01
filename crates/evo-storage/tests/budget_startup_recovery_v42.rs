@@ -1589,6 +1589,17 @@ async fn t12_redacted_formal_task_executions_inside_their_lease_are_passed_over(
         dispatched_with_revocable_source(&store, call_id, stage, schema, REVOKED_RUN, lease, 10)
             .await;
     }
+    const MALFORMED_JSON_CALL: &str = "j-malformed-json-redacted";
+    dispatched_with_revocable_source(
+        &store,
+        MALFORMED_JSON_CALL,
+        task,
+        FORMAL_SCHEMA,
+        REVOKED_RUN,
+        NOW + 1,
+        10,
+    )
+    .await;
 
     let started = LifecycleStore::begin_revoke(
         &admin(),
@@ -1617,8 +1628,24 @@ async fn t12_redacted_formal_task_executions_inside_their_lease_are_passed_over(
     let status = finished.expect("revocation cleanup did not finish");
     assert_eq!(status.state, CleanupState::Complete, "{status:?}");
 
-    // Corrupt two redacted rows to prove malformed or incomplete redacted JSON
-    // fails closed and is recovered rather than passed over.
+    let malformed_before = call_of(
+        &store,
+        &format!("scope-{MALFORMED_JSON_CALL}"),
+        MALFORMED_JSON_CALL,
+    )
+    .await;
+    assert_eq!(
+        malformed_before
+            .request_artifact
+            .as_ref()
+            .map(|artifact| artifact.schema_version.as_str()),
+        Some(REDACTED_SCHEMA),
+        "{MALFORMED_JSON_CALL} must be redacted before corruption"
+    );
+
+    // Corrupt three redacted rows (missing original_schema, wrong inner schema_version,
+    // and non-JSON text) to prove every malformed redacted payload fails closed and is
+    // recovered rather than passed over or failing SQLite json_extract.
     {
         let options = SqliteConnectOptions::new().filename(&path);
         let mut conn = sqlx::SqliteConnection::connect_with(&options)
@@ -1645,6 +1672,24 @@ async fn t12_redacted_formal_task_executions_inside_their_lease_are_passed_over(
         .execute(&mut conn)
         .await
         .unwrap();
+        let malformed_json = "{not-valid-json";
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE root_budget_calls SET request_artifact_body = ?, request_artifact_digest = ? WHERE call_id = ?",
+        )
+        .bind(malformed_json)
+        .bind(hash(malformed_json.as_bytes()))
+        .bind(MALFORMED_JSON_CALL)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
     }
 
@@ -1676,10 +1721,9 @@ async fn t12_redacted_formal_task_executions_inside_their_lease_are_passed_over(
 
     let recovered = store.recover_interrupted_dispatches(NOW).await.unwrap();
 
-    assert_eq!(
-        recovered,
-        recovered_calls.iter().map(key_of).collect::<Vec<_>>()
-    );
+    let mut expected_keys: Vec<_> = recovered_calls.iter().map(key_of).collect();
+    expected_keys.push(key_of(&malformed_before));
+    assert_eq!(recovered, expected_keys);
     let after = all_rows(&path).await;
     for call in &kept {
         assert_eq!(row_of(&after, call), row_of(&before, call));
@@ -1689,6 +1733,43 @@ async fn t12_redacted_formal_task_executions_inside_their_lease_are_passed_over(
     }
     for call in &recovered_calls {
         assert_recovered(&store, &path, call, NOW).await;
+    }
+    {
+        let options = SqliteConnectOptions::new().filename(&path);
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let row: (String, Option<String>, i64, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT state, terminal_reason, execution_closed, execution_closed_at, execution_close_reason \
+             FROM root_budget_calls WHERE billing_scope = ? AND call_id = ?",
+        )
+        .bind(&malformed_before.billing_scope)
+        .bind(MALFORMED_JSON_CALL)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        assert_eq!(
+            row,
+            (
+                "uncertain".into(),
+                Some(RESTARTED.into()),
+                1,
+                Some(NOW),
+                Some(RESTARTED.into()),
+            )
+        );
+        assert_eq!(
+            events_of(&path, MALFORMED_JSON_CALL, "usage_uncertain").await,
+            [(NOW, json!({"reason": RESTARTED}))]
+        );
+        assert_eq!(
+            events_of(&path, MALFORMED_JSON_CALL, "execution_closed").await,
+            [(
+                NOW,
+                json!({"dispatch_id": malformed_before.dispatch_id, "reason": RESTARTED})
+            )]
+        );
     }
 
     // Once their leases have ended the next start recovers them.
