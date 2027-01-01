@@ -3,13 +3,12 @@
 //! plan2:ER-15). Called by prepare with an already resolved policy.
 use crate::memory_extract::echo::correction_body_has_wrapper;
 use evo_core::memory_policy::MemoryPolicyV1;
-use evo_core::{Context, Error, Result, canonical_fingerprint, hash};
+use evo_core::{Context, Error, Result, hash};
 use evo_storage::Session;
 use evo_storage::memory::error::MemoryError;
 use evo_storage::memory::recall::{RecallCandidate, RecallMode, RecallQuery, RecallReceiptInput};
 use evo_storage::revocation::ServiceRunIngress;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 type MemoryResult<T> = std::result::Result<T, MemoryError>;
 
@@ -71,16 +70,6 @@ pub struct MemoryRecall {
     pub receipt: RecallReceipt,
     /// One per delivered id, in the same order.
     pub delivered_forms: Vec<DeliveredForm>,
-}
-
-/// The v2 `request_digest` (plan2:A2-14): `base` is the digest the v1 rules
-/// give, which stay as they are.
-pub fn request_digest_v2(base: &str, memory_context_sha256: Option<&str>) -> Result<String> {
-    canonical_fingerprint(&json!({
-        "schema": "rsia.request_digest.v2",
-        "base": base,
-        "memory_context_sha256": memory_context_sha256,
-    }))
 }
 
 /// Drops every control character but line feed and tab.

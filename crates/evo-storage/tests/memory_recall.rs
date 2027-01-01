@@ -468,6 +468,23 @@ async fn refusals_write_nothing() {
 }
 
 #[tokio::test]
+async fn a_receipt_that_fails_halfway_leaves_nothing_when_the_caller_commits() {
+    let f = fixture().await;
+    write(&f, "run1", "project", &[(1, "cargo build", None)]).await;
+    execute(
+        &f,
+        "CREATE TRIGGER stop_item BEFORE INSERT ON memory_recall_receipt_items \
+         WHEN NEW.role='delivered' BEGIN SELECT RAISE(ABORT, 'stop'); END"
+            .into(),
+    )
+    .await;
+    assert!(ask(&f, &Ask::new(&f)).await.is_err());
+    assert_eq!(written_rows(&f).await, (0, 0));
+    execute(&f, "DROP TRIGGER stop_item".into()).await;
+    ask(&f, &Ask::new(&f)).await.unwrap();
+}
+
+#[tokio::test]
 async fn the_receipt_limit_of_a_bank_is_the_last_accepted_write() {
     let f = fixture().await;
     let digest = "a".repeat(64);

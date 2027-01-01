@@ -2,11 +2,10 @@
 //! plan2:A2-11, plan2:A2-14).
 use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::memory_policy::{Bm25PlusV1, MEMORY_POLICY_SCHEMA, MemoryPolicyV1};
+use evo_core::prepare_v2::request_digest_v2;
 use evo_core::{Context, Role, hash};
 use evo_engine::memory_extract::echo::{EchoField, strip_event};
-use evo_engine::memory_recall::{
-    DeliveredForm, MemoryRecall, MemoryRecallInput, recall_memory, request_digest_v2,
-};
+use evo_engine::memory_recall::{DeliveredForm, MemoryRecall, MemoryRecallInput, recall_memory};
 use evo_storage::Store;
 use evo_storage::lifecycle::{LifecycleStore, TypedObjectRef};
 use evo_storage::memory::banks::{ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind};
@@ -373,19 +372,14 @@ async fn the_same_input_gives_the_same_bytes_and_binds_the_request_digest() {
     // The record holding both terms outranks the newer order.
     assert!(inner(&first).starts_with("\n[1] cargo 中文 build\nx\n"));
 
+    // The digest of the delivered text is what the v2 request digest takes.
     let sha = first.memory_context.unwrap().sha256;
-    let with = request_digest_v2("base", Some(&sha)).unwrap();
-    assert_eq!(with, request_digest_v2("base", Some(&sha)).unwrap());
-    assert_ne!(
-        with,
-        request_digest_v2("base", Some(&hash(b"other"))).unwrap()
-    );
-    assert_ne!(with, request_digest_v2("base", None).unwrap());
+    let base = hash(b"base");
     assert_eq!(
-        with,
+        request_digest_v2(&base, Some(&sha)).unwrap(),
         hash(
             format!(
-                "{{\"base\":\"base\",\"memory_context_sha256\":\"{sha}\",\"schema\":\"rsia.request_digest.v2\"}}"
+                "{{\"base\":\"{base}\",\"memory_context_sha256\":\"{sha}\",\"schema\":\"rsia.request_digest.v2\"}}"
             )
             .as_bytes()
         )
