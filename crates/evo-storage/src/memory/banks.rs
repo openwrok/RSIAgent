@@ -120,6 +120,44 @@ pub enum ArchivedState {
     Archived,
 }
 
+/// Lifecycle state of a memory bank reported on `GET /v2/health` (plan2:AM-34,
+/// plan2:D-36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryBankState {
+    Active,
+    Archived,
+}
+
+impl MemoryBankState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Archived => "archived",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "active" => Ok(Self::Active),
+            "archived" => Ok(Self::Archived),
+            _ => Err(Error::Internal),
+        }
+    }
+}
+
+/// Read-only summary entry reported in `GET /v2/health`'s `memory_banks` array
+/// for `Agent` and `Host` callers (plan2:AM-34, plan2:D-36).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryBankSummary {
+    pub bank_id: String,
+    pub repo_id: String,
+    pub bank_label: String,
+    pub bank_epoch_id: String,
+    pub state: MemoryBankState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveBankResponse {
@@ -475,5 +513,260 @@ impl Session {
             created_at_ms: number("created_at_ms")?,
             updated_at_ms: number("updated_at_ms")?,
         })
+    }
+}
+
+impl crate::Store {
+    /// Lists all memory banks in `ctx.namespace()` ordered ascending by
+    /// `bank_id` (capped at `MemoryLimit::BankCount`) without opening a write
+    /// transaction, for `Agent` and `Host` callers on `GET /v2/health`
+    /// (plan2:AM-34, plan2:D-36).
+    pub async fn list_memory_banks_readonly(
+        &self,
+        ctx: &Context,
+    ) -> Result<Vec<MemoryBankSummary>> {
+        ctx.require(&[Role::Agent, Role::Host])?;
+        let limit = i64::try_from(MemoryLimit::BankCount.limit()).map_err(internal)?;
+        let rows = sqlx::query(
+            "SELECT bank_id, repo_id, bank_label, bank_epoch_id, state
+             FROM memory_banks
+             WHERE namespace = ?
+             ORDER BY bank_id ASC
+             LIMIT ?",
+        )
+        .bind(ctx.namespace())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        rows.into_iter()
+            .map(|row| {
+                let text = |column: &str| row.try_get::<String, _>(column).map_err(internal);
+                Ok(MemoryBankSummary {
+                    bank_id: text("bank_id")?,
+                    repo_id: text("repo_id")?,
+                    bank_label: text("bank_label")?,
+                    bank_epoch_id: text("bank_epoch_id")?,
+                    state: MemoryBankState::parse(&text("state")?)?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod health_list_tests {
+    use super::*;
+    use crate::Store;
+    use sqlx::Connection;
+    use tempfile::TempDir;
+
+    fn ctx(namespace: &str, actor: &str, role: Role) -> Context {
+        Context::new(namespace, actor, role).unwrap()
+    }
+
+    async fn data_version(conn: &mut sqlx::SqliteConnection) -> i64 {
+        sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(conn)
+            .await
+            .unwrap()
+    }
+
+    async fn insert_raw_bank(
+        store: &Store,
+        bank_id: &str,
+        namespace: &str,
+        repo_id: &str,
+        bank_label: &str,
+        bank_epoch_id: &str,
+        state: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO memory_banks(bank_id,namespace,repo_id,bank_label,data_use,bank_epoch_id,state,created_at_ms,updated_at_ms)
+             VALUES(?,?,?,?,'development',?,?,1000,1000)",
+        )
+        .bind(bank_id)
+        .bind(namespace)
+        .bind(repo_id)
+        .bind(bank_label)
+        .bind(bank_epoch_id)
+        .bind(state)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn readonly_listing_enforces_role_namespace_sort_cap_state_and_zero_writes() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("banks-health.sqlite3");
+        let store = Store::open(&db).await.unwrap();
+
+        let agent_a = ctx("ns_a", "agent-a", Role::Agent);
+        let host_a = ctx("ns_a", "host-a", Role::Host);
+        let admin_a = ctx("ns_a", "admin-a", Role::Admin);
+        let eval_a = ctx("ns_a", "eval-a", Role::Evaluator);
+        let worker_a = ctx("ns_a", "worker-a", Role::Worker);
+        let admin_b = ctx("ns_b", "admin-b", Role::Admin);
+
+        // Empty namespace -> empty Vec for Agent & Host; Forbidden for non-Agent/Host roles.
+        assert_eq!(
+            store.list_memory_banks_readonly(&agent_a).await.unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            store.list_memory_banks_readonly(&host_a).await.unwrap(),
+            vec![]
+        );
+        for forbidden_ctx in [&admin_a, &eval_a, &worker_a] {
+            let err = store
+                .list_memory_banks_readonly(forbidden_ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Forbidden),
+                "role {:?} must be rejected with Forbidden, got {err:?}",
+                forbidden_ctx.role()
+            );
+        }
+
+        // Seed out-of-order active & archived banks in ns_a plus a foreign bank in ns_b.
+        insert_raw_bank(
+            &store, "bank_z", "ns_a", "repo-z", "main", "epoch_z1", "active",
+        )
+        .await;
+        insert_raw_bank(
+            &store, "bank_a", "ns_a", "repo-a", "default", "epoch_a1", "archived",
+        )
+        .await;
+        insert_raw_bank(
+            &store,
+            "bank_m",
+            "ns_a",
+            "repo-m",
+            "secondary",
+            "epoch_m1",
+            "active",
+        )
+        .await;
+        {
+            let mut s = store.session().await.unwrap();
+            s.create_memory_bank(
+                &admin_b,
+                InstanceKind::PersistentDev,
+                &CreateBankRequest {
+                    request_key: "foreign-b-1".into(),
+                    repo_id: "foreign-repo-sentinel".into(),
+                    bank_label: "foreign-label-sentinel".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        let mut watcher = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let ver_before = data_version(&mut watcher).await;
+        let audit_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+
+        let expected = vec![
+            MemoryBankSummary {
+                bank_id: "bank_a".into(),
+                repo_id: "repo-a".into(),
+                bank_label: "default".into(),
+                bank_epoch_id: "epoch_a1".into(),
+                state: MemoryBankState::Archived,
+            },
+            MemoryBankSummary {
+                bank_id: "bank_m".into(),
+                repo_id: "repo-m".into(),
+                bank_label: "secondary".into(),
+                bank_epoch_id: "epoch_m1".into(),
+                state: MemoryBankState::Active,
+            },
+            MemoryBankSummary {
+                bank_id: "bank_z".into(),
+                repo_id: "repo-z".into(),
+                bank_label: "main".into(),
+                bank_epoch_id: "epoch_z1".into(),
+                state: MemoryBankState::Active,
+            },
+        ];
+        assert_eq!(
+            store.list_memory_banks_readonly(&agent_a).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            store.list_memory_banks_readonly(&host_a).await.unwrap(),
+            expected
+        );
+        assert_eq!(data_version(&mut watcher).await, ver_before, "zero writes");
+        let audit_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(audit_after, audit_before, "zero audit writes");
+
+        // Epoch rotation is reflected immediately without caching.
+        sqlx::query("UPDATE memory_banks SET bank_epoch_id='epoch_z2' WHERE bank_id='bank_z'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let updated = store.list_memory_banks_readonly(&agent_a).await.unwrap();
+        assert_eq!(updated[2].bank_epoch_id, "epoch_z2");
+
+        // 105 banks in ns_cap -> strictly capped at MemoryLimit::BankCount (100) ascending.
+        let agent_cap = ctx("ns_cap", "agent-cap", Role::Agent);
+        for i in (0..105).rev() {
+            insert_raw_bank(
+                &store,
+                &format!("bank_{i:03}"),
+                "ns_cap",
+                &format!("repo-{i:03}"),
+                "main",
+                &format!("epoch_{i:03}"),
+                if i % 2 == 0 { "active" } else { "archived" },
+            )
+            .await;
+        }
+        let capped = store.list_memory_banks_readonly(&agent_cap).await.unwrap();
+        assert_eq!(capped.len(), 100);
+        assert_eq!(capped.first().unwrap().bank_id, "bank_000");
+        assert_eq!(capped.last().unwrap().bank_id, "bank_099");
+
+        // Corrupted state string fails closed with Error::Internal.
+        let agent_bad = ctx("ns_bad", "agent-bad", Role::Agent);
+        let mut raw = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_banks(bank_id,namespace,repo_id,bank_label,data_use,bank_epoch_id,state,created_at_ms,updated_at_ms)
+             VALUES('bank_corrupt','ns_bad','repo-bad','main','development','epoch_bad','bogus_state',1000,1000)",
+        )
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        drop(raw);
+        let err = store
+            .list_memory_banks_readonly(&agent_bad)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Internal),
+            "corrupted bank state must fail closed with Error::Internal, got {err:?}"
+        );
+
+        drop(watcher);
+        store.close().await;
     }
 }
