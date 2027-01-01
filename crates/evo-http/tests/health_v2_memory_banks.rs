@@ -404,6 +404,28 @@ async fn v2_health_memory_banks_enforces_roles_namespace_sort_cap_strict_schema_
                 "each memory_banks entry must have exactly 5 fields"
             );
         }
+        // Literal wire names and state values: the typed comparison below would
+        // follow a renamed field or state on both sides.
+        assert_eq!(
+            arr[0],
+            json!({
+                "bank_id": "bank_000_early",
+                "repo_id": "repo-early",
+                "bank_label": "early",
+                "bank_epoch_id": "epoch_early",
+                "state": "active"
+            })
+        );
+        assert_eq!(
+            arr[3],
+            json!({
+                "bank_id": "bank_zzz_late",
+                "repo_id": "repo-late",
+                "bank_label": "late",
+                "bank_epoch_id": "epoch_late",
+                "state": "archived"
+            })
+        );
         let parsed: HealthResponseV2 = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed.memory_banks.as_ref(), Some(&expected_a));
 
@@ -463,6 +485,43 @@ async fn v2_health_memory_banks_enforces_roles_namespace_sort_cap_strict_schema_
             );
         }
         assert_eq!(banks[0].bank_id, "bank_000_early");
+    }
+
+    // 4. A held write lock does not delay the listing: it is a plain read.
+    let mut writer = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (status, val, _) = get_health(&app, "/v2/health", AGENT_A_TOKEN).await;
+    let waited = started.elapsed();
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(val["memory_banks"].as_array().unwrap().len(), 100);
+    assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+    drop(writer);
+
+    // 5. An unreadable row is an error, never an empty or shorter listing. The
+    // table refuses such a state, so the check is off on this connection only.
+    let mut damage = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut damage)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE memory_banks SET state='unheard_of' WHERE bank_id='bank_000_early'")
+        .execute(&mut damage)
+        .await
+        .unwrap();
+    drop(damage);
+    for token in [AGENT_A_TOKEN, HOST_A_TOKEN] {
+        let (status, val, _) = get_health(&app, "/v2/health", token).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(val.get("memory_banks").is_none());
     }
 
     drop(watcher);
