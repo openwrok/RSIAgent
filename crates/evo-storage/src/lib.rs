@@ -2112,10 +2112,72 @@ pub struct Store {
     blocked_release_profiles: Arc<
         std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     >,
-    #[cfg(feature = "test-seams")]
-    cleanup_export_fail_after_bytes: Arc<std::sync::atomic::AtomicUsize>,
     clock: Clock,
     limits: CapacityLimits,
+}
+
+#[cfg(feature = "test-seams")]
+mod cleanup_export_fault {
+    use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static ARMED: LazyLock<Mutex<BTreeMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+    pub(crate) fn arm(root: &Path, partial_bytes: usize) {
+        if let Ok(mut guard) = ARMED.lock() {
+            guard.insert(root.to_path_buf(), partial_bytes);
+        }
+    }
+
+    pub(crate) fn take(root: &Path) -> Option<usize> {
+        ARMED.lock().ok().and_then(|mut guard| guard.remove(root))
+    }
+
+    pub(crate) fn write_and_sync(
+        file: &mut File,
+        buffer: &[u8],
+        fail_after: Option<usize>,
+    ) -> std::io::Result<()> {
+        if let Some(limit) = fail_after {
+            let partial = limit.min(buffer.len());
+            file.write_all(&buffer[..partial])
+                .and_then(|()| file.flush())
+                .and_then(|()| {
+                    Err(std::io::Error::other(
+                        "injected cleanup export partial write failure",
+                    ))
+                })
+        } else {
+            file.write_all(buffer)
+                .and_then(|()| file.flush())
+                .and_then(|()| file.sync_all())
+        }
+    }
+}
+
+#[cfg(not(feature = "test-seams"))]
+mod cleanup_export_fault {
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::Path;
+
+    pub(crate) fn take(_root: &Path) -> Option<usize> {
+        None
+    }
+
+    pub(crate) fn write_and_sync(
+        file: &mut File,
+        buffer: &[u8],
+        _fail_after: Option<usize>,
+    ) -> std::io::Result<()> {
+        file.write_all(buffer)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
+    }
 }
 
 /// A physical object row from the caller's current transaction. This is a
@@ -4561,10 +4623,6 @@ impl Store {
             blocked_release_profiles: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
-            #[cfg(feature = "test-seams")]
-            cleanup_export_fail_after_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(
-                usize::MAX,
-            )),
             clock,
             limits,
         })
@@ -4575,8 +4633,7 @@ impl Store {
     /// `partial_bytes` bytes, so tests can verify `set_len(orig_len)` rollback.
     #[cfg(feature = "test-seams")]
     pub fn fail_next_cleanup_export_after_bytes(&self, partial_bytes: usize) {
-        self.cleanup_export_fail_after_bytes
-            .store(partial_bytes, std::sync::atomic::Ordering::SeqCst);
+        cleanup_export_fault::arm(&self.root, partial_bytes);
     }
 
     /// Replaces the process-local set of `profile_id`s whose active release
@@ -4972,12 +5029,8 @@ impl Store {
         let file_name = format!("cleanup-{job_id}.jsonl");
         let dir_for_write = exports_dir.clone();
         let file_name_for_write = file_name.clone();
-        #[cfg(feature = "test-seams")]
-        let fail_after = self
-            .cleanup_export_fail_after_bytes
-            .swap(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let fail_after = cleanup_export_fault::take(&self.root);
         tokio::task::spawn_blocking(move || -> Result<()> {
-            use std::io::Write;
             let created_dir = if let Ok(meta) = std::fs::symlink_metadata(&dir_for_write) {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(Error::Invalid(
@@ -5100,31 +5153,7 @@ impl Store {
                     buffer.insert(0, b'\n');
                 }
             }
-            let write_result = {
-                #[cfg(feature = "test-seams")]
-                {
-                    if fail_after < usize::MAX {
-                        let partial = fail_after.min(buffer.len());
-                        file.write_all(&buffer[..partial])
-                            .and_then(|()| file.flush())
-                            .and_then(|()| {
-                                Err(std::io::Error::other(
-                                    "injected cleanup export partial write failure",
-                                ))
-                            })
-                    } else {
-                        file.write_all(&buffer)
-                            .and_then(|()| file.flush())
-                            .and_then(|()| file.sync_all())
-                    }
-                }
-                #[cfg(not(feature = "test-seams"))]
-                {
-                    file.write_all(&buffer)
-                        .and_then(|()| file.flush())
-                        .and_then(|()| file.sync_all())
-                }
-            };
+            let write_result = cleanup_export_fault::write_and_sync(&mut file, &buffer, fail_after);
             if let Err(err) = write_result {
                 let _ = file.set_len(orig_len);
                 let _ = file.sync_all();
