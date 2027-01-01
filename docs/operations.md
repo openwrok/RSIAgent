@@ -79,6 +79,7 @@ Forced-stop exit codes:
 
 - **`124` (drain or store-close timeout):** if an in-flight or stalled client request (for example a client that sent partial headers or body and stayed silent) has not finished within the 30-second drain limit, or if the post-drain SQLite store close exceeds its 5-second bound, `rsia serve` cancels remaining connections, runs a bounded SQLite close where applicable, and exits with code `124`.
 - **`143` (second `SIGTERM`) / `130` (second `SIGINT`):** sending a second stop signal while draining or closing the store immediately cancels the wait, runs a bounded SQLite close when interrupting HTTP drain, and exits with code `143` or `130`.
+- **Forced-exit store-close bound (2 seconds):** when HTTP drain is cut short by a drain timeout (`124`) or a second stop signal (`143` or `130`), `rsia serve` waits at most **2 seconds** to close the SQLite store; if that close times out (or a second stop signal arrives during store close), it exits immediately and any remaining `rsia.sqlite3-wal` frames are recovered on the next startup.
 
 Maintenance-window procedure:
 
