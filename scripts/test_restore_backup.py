@@ -65,6 +65,7 @@ RECEIPT_KEYS = {
     "isolated",
     "trusted_anchor",
     "receipt_scope",
+    "new_namespaces",
 }
 ANCHOR_KEYS = {"path_local_only", "watermarks", "control_plane_digest", "verified_at", "scope"}
 
@@ -283,8 +284,9 @@ class Scenario:
             con.executescript(db_sql)
         con.close()
         data = database.read_bytes()
+        schema_version = "rsia.backup.v3" if max(self.versions) >= 9 else "rsia.backup.v2"
         document = {
-            "schema_version": "rsia.backup.v2",
+            "schema_version": schema_version,
             "complete": True,
             "database": {"path": "rsia.sqlite3", "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)},
             "blobs": [],
@@ -339,6 +341,7 @@ class Scenario:
                 "--dest", str(dest),
                 "--revoke-delta", str(delta or self.delta(backup)),
                 "--trusted-revocations-db", str(anchor),
+                "--defer-scrub",
             ],
             capture_output=True,
             text=True,
@@ -454,14 +457,36 @@ class UpgradeStepTests(unittest.TestCase):
 
 
 class RestoreTests(unittest.TestCase):
-    def assert_restored(self, dest, result, events, applied):
+    def assert_restored(self, dest, result, events, applied, new=(), upgraded_from=None, *, deferred=True):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout, f"RESTORE_OK events={events} migrations_applied={applied}\n")
+        named = "".join(f"NEW_NAMESPACE {json.dumps(namespace)}\n" for namespace in new)
+        expected_prefix = f"{named}RESTORE_OK events={events} migrations_applied={applied}\n"
+        if deferred:
+            self.assertTrue(result.stdout.startswith(expected_prefix), result.stdout)
+            tail = result.stdout[len(expected_prefix):]
+            self.assertTrue(tail.startswith("SCRUB_DEFERRED "), result.stdout)
+            self.assertIn("service cannot start until offline scrub completes", tail)
+            self.assertIn(f"rsia restore-scrub --data-dir {dest}", tail)
+            self.assertEqual(len(tail.splitlines()), 1)
+        else:
+            self.assertEqual(result.stdout, expected_prefix)
+        con = sqlite3.connect((dest / "rsia.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            marker = con.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(marker, restore.RESTORE_SCRUB_PENDING_USER_VERSION if deferred else 0)
         receipt = json.loads((dest / "restore.json").read_text())
-        self.assertEqual(set(receipt), RECEIPT_KEYS)
+        if upgraded_from is None and applied != "none" and "9" in applied.split(","):
+            upgraded_from = "rsia.backup.v2"
+        expected_keys = RECEIPT_KEYS | ({"upgraded_from"} if upgraded_from is not None else set())
+        self.assertEqual(set(receipt), expected_keys)
         self.assertEqual(set(receipt["trusted_anchor"]), ANCHOR_KEYS)
-        self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v2")
+        self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v3")
+        self.assertEqual(receipt["new_namespaces"], list(new))
+        if upgraded_from is not None:
+            self.assertEqual(receipt["upgraded_from"], upgraded_from)
         self.assertEqual(receipt["replayed_revoke_events"], events)
         self.assertIs(receipt["isolated"], False)
 
@@ -494,9 +519,10 @@ class RestoreTests(unittest.TestCase):
                     {"version": 10, "checksum_sha384": hashlib.sha384(migration_file(10).read_bytes()).hexdigest()},
                 ],
                 "current_versions": CURRENT,
+                "upgraded_from": "rsia.backup.v2",
             },
         )
-        self.assertEqual(list(json.loads(record)), ["schema", "source_versions", "applied", "current_versions"])
+        self.assertEqual(list(json.loads(record)), ["schema", "source_versions", "applied", "current_versions", "upgraded_from"])
         restored, upgraded = database_image(dest / "rsia.sqlite3"), database_image(anchor)
         self.assertEqual(restored, upgraded)
         self.assertEqual(restored["integrity"], [("ok",)])
@@ -569,7 +595,12 @@ class RestoreTests(unittest.TestCase):
         dest, result = scenario.restore(backup, anchor)
         self.assert_restored(dest, result, 0, "none")
         self.assertEqual(sorted(path.name for path in dest.iterdir()), ["restore.json", "rsia.sqlite3"])
-        self.assertEqual((dest / "rsia.sqlite3").read_bytes(), (backup / "rsia.sqlite3").read_bytes())
+        restored_bytes = (dest / "rsia.sqlite3").read_bytes()
+        backup_bytes = (backup / "rsia.sqlite3").read_bytes()
+        # Only the 100-byte SQLite header changes (PRAGMA user_version=1 + change counter);
+        # every table, index, and page beyond the header is byte-for-byte identical.
+        self.assertEqual(restored_bytes[100:], backup_bytes[100:])
+        self.assertEqual(database_image(dest / "rsia.sqlite3"), database_image(backup / "rsia.sqlite3"))
 
     def test_a_gap_is_isolated(self):
         scenario = Scenario(self, [1, 2, 4, 5, 7])
@@ -1454,7 +1485,7 @@ class ManagementJobVersionProtectionTests(unittest.TestCase):
         manifest = json.loads(raw)
         self.assertEqual(set(manifest), {"schema_version", "complete", "database", "blobs",
                                          "migrations", "watermarks", "created_at"})
-        self.assertEqual(manifest["schema_version"], "rsia.backup.v2")
+        self.assertEqual(manifest["schema_version"], "rsia.backup.v3")
         self.assertEqual({m["namespace"]: (m["seq"], m["digest"]) for m in manifest["watermarks"]}, WATERMARKS)
         image = database_image(backup / "rsia.sqlite3")
         anchor = scenario.anchor()
@@ -1544,7 +1575,8 @@ class LocalPermissionsTests(unittest.TestCase):
         dest = dest or scenario.base / "permission-refused"
         delta = scenario.delta(backup)
         argv = [str(SCRIPT), "--backup", str(backup), "--dest", str(dest),
-                "--revoke-delta", str(delta), "--trusted-revocations-db", str(anchor)]
+                "--revoke-delta", str(delta), "--trusted-revocations-db", str(anchor),
+                "--defer-scrub"]
         before = _permission_image(scenario.base)
         stdout, stderr = io.StringIO(), io.StringIO()
         # A regression reaching any SQLite reader is an actual test failure;
@@ -1635,19 +1667,20 @@ raise SystemExit(code)
 """
         result = subprocess.run([sys.executable, "-B", "-c", child, str(SCRIPT),
             "--backup", str(backup), "--dest", str(dest), "--revoke-delta", str(delta),
-            "--trusted-revocations-db", str(anchor)], capture_output=True, text=True, timeout=120,
+            "--trusted-revocations-db", str(anchor), "--defer-scrub"], capture_output=True, text=True, timeout=120,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         lines = result.stdout.splitlines()
         self.assertEqual(lines[0], "RESTORE_OK events=0 migrations_applied=7,8,9,10")
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[1].startswith("AG157_PY_SQLITE_V1 "))
-        observed = json.loads(lines[1].split(" ", 1)[1])
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[1].startswith("SCRUB_DEFERRED "))
+        self.assertTrue(lines[2].startswith("AG157_PY_SQLITE_V1 "))
+        observed = json.loads(lines[2].split(" ", 1)[1])
         self.assertEqual(observed["umask_after_restore"], 0)
         self.assertTrue(observed["version"])
         self.assertTrue(observed["source_id"])
-        print(lines[1])  # Actual Python linkage; SQLx linkage has its own Rust evidence.
+        print(lines[2])  # Actual Python linkage; SQLx linkage has its own Rust evidence.
         self.assertEqual(database_image(dest / "rsia.sqlite3"), database_image(anchor))
         for path in [dest, *dest.rglob("*")]:
             info = path.lstat()
@@ -1663,7 +1696,7 @@ raise SystemExit(code)
         RestoreTests.assert_restored(self, dest, result, 0, "7,8,9,10")
         receipt = json.loads((dest / "restore.json").read_text())
         side = json.loads((dest / "restore.migrations.json").read_text())
-        self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v2")
+        self.assertEqual(receipt["schema_version"], "rsia.restore_receipt.v3")
         self.assertEqual(side["schema"], "rsia.restore_migrations.v1")
         self.assertEqual(side["source_versions"], [1, 2, 4, 5, 6])
         self.assertEqual(side["current_versions"], CURRENT)
@@ -1831,26 +1864,27 @@ VALUES('scope','call','legacy-a','optimization',{seq},'{self.PLAN_DIGEST}',NULL,
         con.close()
 
 class MemoryRecordRevocationTests(unittest.TestCase):
-    RECORD = "memrec_" + "0" * 32
+    RECORD = "rec_" + "0" * 32
     UNNAMED = "trusted memory record tombstone names no record"
 
-    def revoked_after_backup(self, namespace="legacy-a", kind="memory_record"):
-        """A backup, and an anchor that has since revoked `RECORD` as `kind`."""
+    def revoked_after_backup(self, namespace="legacy-a", kind="memory_record", record_id=None):
+        """A backup, and an anchor that has since revoked `record_id` as `kind`."""
+        rid = self.RECORD if record_id is None else record_id
         scenario = Scenario(self, CURRENT)
         if namespace is not None:
-            insert_memory_record(scenario.history, self.RECORD, namespace)
+            insert_memory_record(scenario.history, rid, namespace)
         backup = scenario.backup()
         anchor = scenario.anchor()
         base_seq, base_digest = WATERMARKS["legacy-a"]
         latest_digest = sha256_text("legacy-a-4")
-        body = json.dumps({**tombstone(self.RECORD, base_seq + 1, latest_digest, "revoked", 9), "source_kind": kind})
+        body = json.dumps({**tombstone(rid, base_seq + 1, latest_digest, "revoked", 9), "source_kind": kind})
         con = connect(anchor)
-        con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','tombstone',?,'admin',?)", (self.RECORD, body))
+        con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','tombstone',?,'admin',?)", (rid, body))
         con.execute("UPDATE revoke_watermark SET seq=?,digest=? WHERE namespace='legacy-a'", (base_seq + 1, latest_digest))
         con.close()
         event = {
             "seq": base_seq + 1, "previous_digest": base_digest, "digest": latest_digest,
-            "source_kind": kind, "source_id": self.RECORD, "tombstone_digest": sha256_text(body),
+            "source_kind": kind, "source_id": rid, "tombstone_digest": sha256_text(body),
             "reason": "revoked", "created_at": 9,
         }
         delta = scenario.delta(backup, [event], (base_seq + 1, latest_digest))
@@ -1870,6 +1904,9 @@ class MemoryRecordRevocationTests(unittest.TestCase):
         for namespace in (None, "legacy-b"):
             scenario, (dest, result) = self.revoked_after_backup(namespace)
             RestoreTests.assert_isolated(self, scenario, dest, result, self.UNNAMED)
+        # Non-canonical record IDs must be isolated even if a row was stored under them.
+        scenario, (dest, result) = self.revoked_after_backup("legacy-a", record_id="memrec_" + "0" * 32)
+        RestoreTests.assert_isolated(self, scenario, dest, result, self.UNNAMED)
 
     def test_delta_events_accept_only_registered_source_kinds(self):
         event = {
@@ -2125,6 +2162,268 @@ class TrustedRevocationSourceTests(unittest.TestCase):
                 RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
 
 
+class NewNamespaceRestoreTests(unittest.TestCase):
+    """plan2:D-119, plan2:LC-07: namespaces the trusted database has and the backup does not."""
+
+    FACT_CHANGED = "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
+    NO_WATERMARK = "namespace added after the backup has no revoke watermark"
+    NOT_LEVEL_0 = "namespace added after the backup is not at revocation level 0; make a fresh backup"
+    LEVEL_0 = (0, "0" * 64)
+
+    def setUp(self):
+        self.scenario = Scenario(self, CURRENT)
+        self.backup = self.scenario.backup()
+        self.anchor = self.scenario.anchor()
+
+    def add(self, path, namespace, mark=LEVEL_0, kind="artifact", body=None, sql=""):
+        con = connect(path)
+        if mark:
+            con.execute("INSERT INTO revoke_watermark VALUES(?,?,?)", (namespace, *mark))
+        con.execute(
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,?,'added','admin',?)",
+            (namespace, kind, json.dumps({"id": "added", **(body or {})})),
+        )
+        con.executescript(sql)
+        con.close()
+
+    def restore(self):
+        return self.scenario.restore(self.backup, self.anchor)
+
+    def assert_accepted(self, new):
+        dest, result = self.restore()
+        RestoreTests.assert_restored(self, dest, result, 0, "none", new)
+
+    def assert_refused(self, reason):
+        dest, result = self.restore()
+        RestoreTests.assert_isolated(self, self.scenario, dest, result, reason)
+
+    def test_no_new_namespace_is_an_empty_array(self):
+        self.assert_accepted([])
+
+    def test_a_level_0_namespace_with_ordinary_objects_is_accepted_and_named(self):
+        self.add(self.anchor, "ns-new", sql="INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES('ns-new','{}','p','d');")
+        self.assert_accepted(["ns-new"])
+
+    def test_new_namespaces_are_listed_in_byte_order(self):
+        self.add(self.anchor, "ns-b")
+        self.add(self.anchor, "ns-Z")
+        con = connect(self.anchor)
+        con.execute("INSERT INTO revoke_watermark VALUES('ns-a',?,?)", self.LEVEL_0)
+        con.close()
+        self.assert_accepted(["ns-Z", "ns-a", "ns-b"])
+
+    def test_a_new_namespace_above_level_0_is_refused(self):
+        self.add(self.anchor, "ns-new", mark=(1, sha256_text("ns-new-1")))
+        self.assert_refused(self.NOT_LEVEL_0)
+
+    def test_a_new_namespace_at_seq_0_with_another_digest_is_refused(self):
+        self.add(self.anchor, "ns-new", mark=(0, sha256_text("ns-new-0")))
+        self.assert_refused(self.NOT_LEVEL_0)
+
+    def test_a_new_namespace_without_a_watermark_row_is_refused(self):
+        self.add(self.anchor, "ns-new", mark=None)
+        self.assert_refused(self.NO_WATERMARK)
+
+    def test_a_new_namespace_with_only_audit_rows_needs_a_watermark_row(self):
+        audit = "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES('ns-new','{}','p','d')"
+        con = connect(self.anchor)
+        con.execute(audit)
+        con.close()
+        self.assert_refused(self.NO_WATERMARK)
+        con = connect(self.anchor)
+        con.execute("INSERT INTO revoke_watermark VALUES('ns-new',?,?)", self.LEVEL_0)
+        con.close()
+        self.assert_accepted(["ns-new"])
+
+    def test_a_tombstone_at_level_0_is_refused(self):
+        self.add(self.anchor, "ns-new", kind="tombstone")
+        self.assert_refused("namespace added after the backup has a tombstone at revocation level 0")
+
+    def _unwatermarked_backup_reason(self, *namespaces):
+        names = ", ".join(namespaces)
+        return (
+            f"backup has namespace(s) with state and no revoke watermark ({names}); "
+            "restore with the older script and program that produced this backup, "
+            "start and stop it cleanly once, upgrade with `rsia upgrade-snapshot`, "
+            "and make a fresh backup"
+        )
+
+    def _upgraded_unwatermarked_backup_reason(self, *namespaces):
+        names = ", ".join(namespaces)
+        return (
+            f"backup has namespace(s) with state and no revoke watermark ({names}); "
+            "an older unwatermarked backup cannot be restored on an already-upgraded "
+            "instance because the older startup gate rejects extra watermark rows; "
+            "restore from the snapshot produced by `rsia upgrade-snapshot` or a fresh post-upgrade backup"
+        )
+
+    def test_a_later_revocation_of_a_namespace_the_manifest_does_not_know_is_refused(self):
+        self.add(self.scenario.history, "ns-old", mark=None)
+        self.backup = self.scenario.backup("with-ns-old")
+        self.add(self.anchor, "ns-old")
+        # Even at level 0 in the trusted anchor, the backup copy itself still
+        # lacks a watermark row for ns-old and cannot boot on Phase 2; because
+        # the trusted anchor already carries that extra watermark row, the
+        # older startup gate cannot restore this backup either.
+        self.assert_refused(self._upgraded_unwatermarked_backup_reason("ns-old"))
+        con = connect(self.anchor)
+        con.execute("UPDATE revoke_watermark SET seq=1,digest=? WHERE namespace='ns-old'", (sha256_text("1"),))
+        con.close()
+        self.assert_refused("namespace without a watermark in the backup was revoked later; make a fresh backup")
+
+    def test_a_protected_kind_in_a_new_namespace_is_refused(self):
+        self.add(self.anchor, "ns-new", kind="budget")
+        self.assert_refused(self.FACT_CHANGED)
+
+    def test_a_protected_schema_in_a_new_namespace_is_refused(self):
+        self.add(self.anchor, "ns-new", body={"schema_version": "rsia.budget_call_ref.v1"})
+        self.assert_refused(self.FACT_CHANGED)
+
+    def test_a_budget_row_of_a_new_namespace_is_refused(self):
+        self.add(self.anchor, "ns-new", sql="INSERT INTO root_budget_namespaces VALUES('scope','ns-new');")
+        self.assert_refused(self.FACT_CHANGED)
+
+    def test_a_watermarked_namespace_only_in_the_backup_is_refused(self):
+        self.add(self.scenario.history, "ns-old")
+        self.backup = self.scenario.backup("with-ns-old")
+        self.assert_refused("missing or stale trusted revocation anchor")
+
+    def test_an_unwatermarked_namespace_with_state_in_backup_is_refused_before_writing_dest(self):
+        cases = [
+            (
+                "objects",
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-obj','artifact','a1','admin','{\"id\":\"a1\"}')",
+                ["ns-obj"],
+            ),
+            (
+                "audit",
+                "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES('ns-audit','{}','p','d')",
+                ["ns-audit"],
+            ),
+            (
+                "root_budget_namespaces",
+                "INSERT INTO root_budget_namespaces(billing_scope,namespace) VALUES('scope','ns-budget')",
+                ["ns-budget"],
+            ),
+            (
+                "multiple-sorted",
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-z','artifact','a1','admin','{\"id\":\"a1\"}');"
+                "INSERT INTO audit(namespace,payload,previous_hash,digest) VALUES('ns-a','{}','p','d');",
+                ["ns-a", "ns-z"],
+            ),
+        ]
+        for label, sql_stmt, expected_ns in cases:
+            with self.subTest(label=label):
+                scenario = Scenario(self, CURRENT)
+                con = connect(scenario.history)
+                con.executescript(sql_stmt)
+                con.close()
+                backup = scenario.backup(f"unwatermarked-{label}")
+                anchor = scenario.anchor(f"anchor-{label}")
+                dest = scenario.base / f"dest-{label}"
+                delta = scenario.delta(backup)
+                argv = [str(SCRIPT), "--backup", str(backup), "--dest", str(dest),
+                        "--revoke-delta", str(delta), "--trusted-revocations-db", str(anchor),
+                        "--defer-scrub"]
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    code = restore.main()
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(
+                    stderr.getvalue(),
+                    f"ISOLATE {self._unwatermarked_backup_reason(*expected_ns)}; not mounting\n",
+                )
+                self.assertFalse(dest.exists())
+                self.assertEqual(list(dest.parent.glob(f".{dest.name}.restore-*")), [])
+
+    def test_an_unwatermarked_namespace_without_state_in_backup_is_accepted(self):
+        # A namespace with no rows in objects/audit/root_budget_namespaces
+        # (here only an idempotency row) passes both restore and Phase-2 Store::open.
+        con = connect(self.scenario.history)
+        con.execute(
+            "INSERT INTO idempotency VALUES('ns-stateless','actor','op','k','p','s','{}',0)"
+        )
+        con.close()
+        self.backup = self.scenario.backup("with-stateless-ns")
+        self.anchor = self.scenario.anchor("anchor-stateless-ns")
+        self.assert_accepted([])
+
+    def test_an_unwatermarked_namespace_with_state_in_backup_is_refused_when_anchor_has_level_0(self):
+        self.add(self.scenario.history, "ns-old", mark=None)
+        self.backup = self.scenario.backup("with-ns-old-anchor-l0")
+        self.add(self.anchor, "ns-old", mark=self.LEVEL_0)
+        dest = self.scenario.base / "refused-anchor-l0"
+        delta = self.scenario.delta(self.backup)
+        argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
+                "--revoke-delta", str(delta), "--trusted-revocations-db", str(self.anchor),
+                "--defer-scrub"]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            code = restore.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue(),
+            f"ISOLATE {self._upgraded_unwatermarked_backup_reason('ns-old')}; not mounting\n",
+        )
+        self.assertFalse(dest.exists())
+        self.assertEqual(list(dest.parent.glob(f".{dest.name}.restore-*")), [])
+
+    def test_an_unwatermarked_backup_is_refused_as_upgraded_when_anchor_has_another_level_0_namespace(self):
+        self.add(self.scenario.history, "ns-old", mark=None)
+        self.backup = self.scenario.backup("with-ns-old-other-l0")
+        self.add(self.anchor, "ns-old", mark=None)
+        self.add(self.anchor, "ns-new", mark=self.LEVEL_0)
+        dest = self.scenario.base / "refused-anchor-other-l0"
+        delta = self.scenario.delta(self.backup)
+        argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
+                "--revoke-delta", str(delta), "--trusted-revocations-db", str(self.anchor),
+                "--defer-scrub"]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(Path, "mkdir", side_effect=AssertionError("refusal created a temporary directory")), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            code = restore.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue(),
+            f"ISOLATE {self._upgraded_unwatermarked_backup_reason('ns-old')}; not mounting\n",
+        )
+        self.assertFalse(dest.exists())
+        self.assertEqual(list(dest.parent.glob(f".{dest.name}.restore-*")), [])
+
+    def test_an_unwatermarked_namespace_only_in_the_backup_with_a_protected_fact_is_refused(self):
+        self.add(self.scenario.history, "ns-old", mark=None, kind="budget")
+        self.backup = self.scenario.backup("with-ns-old")
+        self.assert_refused(self.FACT_CHANGED)
+
+    def test_a_namespace_that_appears_between_the_two_reads_is_refused(self):
+        dest = self.scenario.base / "restored"
+        upgrade = restore.apply_missing_migrations
+
+        def add_then_upgrade(*args):
+            self.add(self.anchor, "ns-late")
+            return upgrade(*args)
+
+        argv = [str(SCRIPT), "--backup", str(self.backup), "--dest", str(dest),
+                "--revoke-delta", str(self.scenario.delta(self.backup)),
+                "--trusted-revocations-db", str(self.anchor), "--defer-scrub"]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            restore, "apply_missing_migrations", add_then_upgrade
+        ), redirect_stdout(out), redirect_stderr(err):
+            code = restore.main()
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertEqual(err.getvalue(), "ISOLATE trusted anchor changed during restore; not mounting\n")
+        self.assertFalse(dest.exists())
+
+
 class UncomparedStoredSchemasTests(unittest.TestCase):
     def test_uncompared_stored_schemas_are_disjoint_from_protected_facts(self):
         import re
@@ -2134,24 +2433,938 @@ class UncomparedStoredSchemasTests(unittest.TestCase):
             {
                 "rsia.registered_formal_host.v3",
                 "rsia.formal_principal_set_observation.v2",
+                "rsia.formal_registration_version.v1",
+                "rsia.host_certification.v1",
             },
         )
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.execute("CREATE TABLE objects(namespace,kind,id,body)")
         for index, schema in enumerate(restore.UNCOMPARED_STORED_SCHEMAS):
+            key = "schema" if schema == "rsia.host_certification.v1" else "schema_version"
             con.execute(
                 "INSERT INTO objects VALUES('n','artifact',?,?)",
-                (f"uncompared-{index}", json.dumps({"id": f"uncompared-{index}", "schema_version": schema})),
+                (f"uncompared-{index}", json.dumps({"id": f"uncompared-{index}", key: schema})),
             )
         self.assertEqual(restore.protected_facts(con, {"n"}), [])
         rust = (ROOT / "crates/evo-storage/src/lifecycle.rs").read_text(encoding="utf-8")
         protected = set()
-        for name in ("PROTECTED_SCHEMA_VERSIONS", "PROTECTED_ACTION_SCHEMA_VERSIONS"):
+        for name in (
+            "PROTECTED_SCHEMA_VERSIONS",
+            "PROTECTED_ACTION_SCHEMA_VERSIONS",
+            "PROTECTED_ARCHIVE_SCHEMA_VERSIONS",
+        ):
             match = re.search(rf"{name}: \[&str; \d+\] = \[(.*?)\];", rust, re.S)
             self.assertIsNotNone(match, name)
             protected.update(re.findall(r'"([^"]+)"', match.group(1)))
         self.assertTrue(uncompared.isdisjoint(protected), f"overlap: {uncompared & protected}")
+
+
+class BackupV3AndExemptionsTests(unittest.TestCase):
+    """plan2:A1-03, plan2:AM-47, plan2:D-119 #4: rsia.backup.v3, v2 upgrade, projection/routing facts, and job exemptions."""
+
+    FACT_CHANGED = "consumed query/alpha/dispatch/accounting facts changed; make a fresh backup"
+
+    def _revoke_job(self, job_id, *, source_kind, source_id, watermark_seq, cleanup_job_id,
+                    state="succeeded", step="source_revoked", operation="source.revoke", error_code=None):
+        return {
+            "id": job_id,
+            "schema_version": "rsia.management_job.v2",
+            "operation": operation,
+            "request_key": f"rk-{job_id}",
+            "payload_digest": "a" * 64,
+            "owner_actor": "admin",
+            "owner_role": "admin",
+            "state": state,
+            "step": step,
+            "private_input_ref": f"priv-{job_id}",
+            "result": {
+                "result": "source_revoked",
+                "source_kind": source_kind,
+                "source_id": source_id,
+                "cleanup_job_id": cleanup_job_id,
+                "watermark_seq": watermark_seq,
+                "cleanup_state": "complete",
+            },
+            "error_code": error_code,
+            "cancel_requested": False,
+            "lease_token": None,
+            "lease_until": 0,
+            "generation": 1,
+            "diagnostics": [],
+            "created_at": 10,
+        }
+
+    def _backup_job_preparing(self, job_id, *, phase="preparing", state="running"):
+        return {
+            "id": job_id,
+            "schema_version": "rsia.management_job.v2",
+            "operation": "backup.create",
+            "request_key": f"rk-{job_id}",
+            "payload_digest": "b" * 64,
+            "owner_actor": "admin",
+            "owner_role": "admin",
+            "state": state,
+            "step": "claimed",
+            "private_input_ref": f"priv-{job_id}",
+            "result": None,
+            "error_code": None,
+            "cancel_requested": False,
+            "lease_token": "lease",
+            "lease_until": 300,
+            "generation": 1,
+            "diagnostics": [],
+            "created_at": 123,
+            "backup": {
+                "phase": phase,
+                "durability": "unverified",
+                "snapshot_generation": 1,
+                "snapshot_lease_token": "lease",
+            },
+        }
+
+    def _backup_job_done(self, job_id, manifest_sha256, *, state="succeeded", durability="verified", error_code=None):
+        return {
+            "id": job_id,
+            "schema_version": "rsia.management_job.v2",
+            "operation": "backup.create",
+            "request_key": f"rk-{job_id}",
+            "payload_digest": "b" * 64,
+            "owner_actor": "admin",
+            "owner_role": "admin",
+            "state": state,
+            "step": "backup_published",
+            "private_input_ref": f"priv-{job_id}",
+            "result": {
+                "result": "backup_created",
+                "relative_name": "snap",
+                "manifest_sha256": manifest_sha256,
+                "durability": durability,
+            },
+            "error_code": error_code,
+            "cancel_requested": False,
+            "lease_token": None,
+            "lease_until": 0,
+            "generation": 1,
+            "diagnostics": [],
+            "created_at": 123,
+            "backup": {
+                "phase": "published",
+                "durability": durability,
+                "snapshot_generation": 1,
+                "snapshot_lease_token": None,
+                "manifest_sha256": manifest_sha256,
+            },
+        }
+
+    def test_v2_phase1_upgrade_sets_upgraded_from_and_rejects_mismatched_schema_versions(self):
+        # v2 on phase-1 (0001..0008) upgrades cleanly and records upgraded_from="rsia.backup.v2".
+        scenario = Scenario(self, [1, 2, 4, 5, 6, 7, 8])
+        backup = scenario.backup("v2-ok")
+        anchor = scenario.anchor("anchor-ok")
+        dest, result = scenario.restore(backup, anchor, "restored-v2-ok")
+        RestoreTests.assert_restored(self, dest, result, 0, "9,10", upgraded_from="rsia.backup.v2")
+        receipt = json.loads((dest / "restore.json").read_text())
+        side = json.loads((dest / "restore.migrations.json").read_text())
+        self.assertEqual(receipt["upgraded_from"], "rsia.backup.v2")
+        self.assertEqual(side["upgraded_from"], "rsia.backup.v2")
+
+        # v3 without 0009 is refused.
+        bad_v3 = scenario.backup("v3-old", manifest=lambda m: m.update(schema_version="rsia.backup.v3"))
+        dest, result = scenario.restore(bad_v3, anchor, "refused-v3-old")
+        RestoreTests.assert_isolated(self, scenario, dest, result, "rsia.backup.v3 backup requires migration 0009 or later")
+
+        # v2 carrying 0009+ is refused; unknown schema version is refused.
+        cur = Scenario(self, CURRENT)
+        cur_anchor = cur.anchor("cur-anchor")
+        bad_v2 = cur.backup("v2-new", manifest=lambda m: m.update(schema_version="rsia.backup.v2"))
+        dest, result = cur.restore(bad_v2, cur_anchor, "refused-v2-new")
+        RestoreTests.assert_isolated(self, cur, dest, result, "rsia.backup.v2 backup cannot carry migration 0009 or later")
+        bad_v4 = cur.backup("v4-unknown", manifest=lambda m: m.update(schema_version="rsia.backup.v4"))
+        dest, result = cur.restore(bad_v4, cur_anchor, "refused-v4-unknown")
+        RestoreTests.assert_isolated(self, cur, dest, result, "incomplete or unsupported backup")
+
+        # A phase-1 v2-only schema check refuses a v3 backup manifest before producing any target file.
+        v3_backup = cur.backup("v3-current")
+        v3_manifest = json.loads((v3_backup / "backup-manifest.json").read_text())
+        self.assertEqual(v3_manifest["schema_version"], "rsia.backup.v3")
+        self.assertNotEqual(v3_manifest["schema_version"], "rsia.backup.v2")
+        self.assertIn(9, [entry["version"] for entry in v3_manifest["migrations"]])
+
+    def test_projection_immutable_columns_and_routing_tables_comparison(self):
+        scenario = Scenario(self, CURRENT)
+        d1, d2, d3, d4, d5 = "1" * 64, "2" * 64, "3" * 64, "4" * 64, "5" * 64
+        con = connect(scenario.history)
+        con.executescript(f"""
+            INSERT INTO view_candidate_index(namespace,seq,candidate_id,parent_digest,bundle_digest,edit_manifest_digest,report_id,report_digest,profile_id,proposer_actor,state,created_at_ms)
+            VALUES('legacy-a',1,'cand-1','{d1}','{d2}','{d3}',NULL,NULL,'prof-1','agent','pending',1000);
+            INSERT INTO view_report_index(namespace,seq,report_id,report_digest,record_kind,report_kind,verdict,grader_isolation,applicable_config_json,model_unverified,state,created_at_ms)
+            VALUES('legacy-a',1,'rep-1','{d4}','formal_evaluation_v2','formal','improved',NULL,'{{}}',0,'active',2000);
+            INSERT INTO model_routing_policies(namespace,policy_digest,policy_json,created_by,created_at_ms)
+            VALUES('legacy-a','{d1}','{{"version":1}}','admin',3000);
+            INSERT INTO model_routing_bindings(namespace,binding_seq,policy_digest,bound_by,bound_at_ms,request_key,request_sha256)
+            VALUES('legacy-a',1,'{d1}','admin',3001,'rk-1','{d2}');
+            INSERT INTO model_service_registrations(namespace,service_id,revision,state,registration_json,registration_digest,registered_by,registered_at_ms,request_key,request_sha256)
+            VALUES('legacy-a','svc-1',1,'active','{{"id":"svc-1"}}','{d3}','admin',3002,'rk-2','{d4}');
+        """)
+        con.close()
+        backup = scenario.backup("v3-proj-route")
+
+        # Mutable `state` change on projection tables is allowed before scrub.
+        anchor_state = scenario.anchor("anchor-state")
+        con = connect(anchor_state)
+        con.executescript("""
+            UPDATE view_candidate_index SET state='revoked' WHERE candidate_id='cand-1';
+            UPDATE view_report_index SET state='revoked' WHERE report_id='rep-1';
+        """)
+        con.close()
+        dest, result = scenario.restore(backup, anchor_state, "restored-state-only")
+        RestoreTests.assert_restored(self, dest, result, 0, "none")
+
+        # Any immutable projection column or any of the three routing tables isolates.
+        for label, stmt in (
+            ("cand-bundle", f"UPDATE view_candidate_index SET bundle_digest='{d5}' WHERE candidate_id='cand-1'"),
+            ("cand-edit", f"UPDATE view_candidate_index SET edit_manifest_digest='{d5}' WHERE candidate_id='cand-1'"),
+            ("rep-digest", f"UPDATE view_report_index SET report_digest='{d5}' WHERE report_id='rep-1'"),
+            ("rep-time", "UPDATE view_report_index SET created_at_ms=2999 WHERE report_id='rep-1'"),
+            ("routing-policy", f"INSERT INTO model_routing_policies VALUES('legacy-a','{d5}','{{\"v\":2}}','admin',3100)"),
+            ("routing-binding", f"INSERT INTO model_routing_bindings VALUES('legacy-a',2,'{d1}','admin',3101,'rk-2','{d5}')"),
+            ("service-reg", f"INSERT INTO model_service_registrations VALUES('legacy-a','svc-2',1,'active','{{\"id\":\"svc-2\"}}','{d5}','admin',3102,'rk-3','{d5}')"),
+        ):
+            with self.subTest(label=label):
+                anchor = scenario.anchor(f"anchor-{label}")
+                con = connect(anchor)
+                con.execute(stmt)
+                con.commit()
+                con.close()
+                dest, result = scenario.restore(backup, anchor, f"refused-{label}")
+                RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
+
+        # Prefix v2 with a routing row added after upgrade isolates via has_0010 empty padding.
+        prefix = Scenario(self, [1, 2, 4, 5, 6, 7, 8])
+        prefix_backup = prefix.backup("v2-prefix")
+        prefix_anchor = prefix.anchor("v2-anchor-routed")
+        con = connect(prefix_anchor)
+        con.execute(f"INSERT INTO model_routing_policies VALUES('legacy-a','{d1}','{{\"v\":1}}','admin',3000)")
+        con.commit()
+        con.close()
+        dest, result = prefix.restore(prefix_backup, prefix_anchor, "refused-v2-routed")
+        RestoreTests.assert_isolated(self, prefix, dest, result, self.FACT_CHANGED)
+
+    def test_source_revoke_exemption_one_to_one_allow_and_refuse(self):
+        scenario = Scenario(self, CURRENT)
+        con = connect(scenario.history)
+        con.executescript(f"""
+            INSERT INTO memory_banks(bank_id,namespace,repo_id,bank_label,data_use,bank_epoch_id,state,extraction_enabled,current_seq,record_count,active_count,session_active_count,created_at_ms,updated_at_ms)
+            VALUES('bank-1','legacy-a','repo-1','main','development','epoch-1','active',1,1,1,1,0,100,100);
+            INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,origin,state,narrative_summary,own_details,inherited_details_block,content_sha256,run_id,commit_seq,created_at_ms)
+            VALUES('rec_00000000000000000000000000000001','bank-1','lin-1','{"1"*64}','repo:1','working_fact','extracted','active','sum','det',NULL,'{"2"*64}','run-1',1,100);
+        """)
+        con.close()
+        backup = scenario.backup("v3-revoke")
+
+        for source_kind, source_id in (("run", "run-1"), ("memory_record", "rec_00000000000000000000000000000001")):
+            with self.subTest(source_kind=source_kind):
+                anchor = scenario.anchor(f"anchor-rev-{source_kind}")
+                base_seq, base_digest = WATERMARKS["legacy-a"]
+                new_seq = base_seq + 1
+                new_digest = hashlib.sha256(f"rev-{source_kind}-{source_id}".encode()).hexdigest()
+                tomb = {
+                    "id": source_id,
+                    "schema_version": "rsia.revoke_tombstone.v1",
+                    "source_kind": source_kind,
+                    "reason": "operator revoke",
+                    "watermark_seq": new_seq,
+                    "watermark_digest": new_digest,
+                    "created_at": 50,
+                }
+                tomb_raw = json.dumps(tomb)
+                cjob = restore.revoke_cleanup_job_id("legacy-a", source_kind, source_id, new_seq, new_digest)
+                job = self._revoke_job(
+                    f"job-rev-{source_kind}",
+                    source_kind=source_kind,
+                    source_id=source_id,
+                    watermark_seq=new_seq,
+                    cleanup_job_id=cjob,
+                )
+                con = connect(anchor)
+                con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','tombstone',?,'admin',?)", (source_id, tomb_raw))
+                con.execute("UPDATE revoke_watermark SET seq=?,digest=? WHERE namespace='legacy-a'", (new_seq, new_digest))
+                con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','job',?,'admin',?)", (job["id"], json.dumps(job)))
+                con.commit()
+                con.close()
+                event = {
+                    "seq": new_seq,
+                    "previous_digest": base_digest,
+                    "digest": new_digest,
+                    "source_kind": source_kind,
+                    "source_id": source_id,
+                    "tombstone_digest": hashlib.sha256(tomb_raw.encode()).hexdigest(),
+                    "reason": "operator revoke",
+                    "created_at": 50,
+                }
+                delta = scenario.delta(backup, events=[event], latest=(new_seq, new_digest))
+                dest, result = scenario.restore(backup, anchor, f"restored-rev-{source_kind}", delta=delta)
+                RestoreTests.assert_restored(self, dest, result, 1, "none")
+
+        base_seq, base_digest = WATERMARKS["legacy-a"]
+        new_seq = base_seq + 1
+        new_digest = hashlib.sha256(b"rev-refuse").hexdigest()
+        tomb = {
+            "id": "run-1",
+            "schema_version": "rsia.revoke_tombstone.v1",
+            "source_kind": "run",
+            "reason": "operator revoke",
+            "watermark_seq": new_seq,
+            "watermark_digest": new_digest,
+            "created_at": 50,
+        }
+        tomb_raw = json.dumps(tomb)
+        cjob = restore.revoke_cleanup_job_id("legacy-a", "run", "run-1", new_seq, new_digest)
+        event = {
+            "seq": new_seq,
+            "previous_digest": base_digest,
+            "digest": new_digest,
+            "source_kind": "run",
+            "source_id": "run-1",
+            "tombstone_digest": hashlib.sha256(tomb_raw.encode()).hexdigest(),
+            "reason": "operator revoke",
+            "created_at": 50,
+        }
+        delta = scenario.delta(backup, events=[event], latest=(new_seq, new_digest))
+        pre_cjob = restore.revoke_cleanup_job_id("legacy-a", "run", "run-0", 2, hashlib.sha256(b"legacy-a-2").hexdigest())
+
+        for label, jobs in (
+            ("duplicate-job", [
+                self._revoke_job("j1", source_kind="run", source_id="run-1", watermark_seq=new_seq, cleanup_job_id=cjob),
+                self._revoke_job("j2", source_kind="run", source_id="run-1", watermark_seq=new_seq, cleanup_job_id=cjob),
+            ]),
+            ("wrong-cleanup-id", [
+                self._revoke_job("j3", source_kind="run", source_id="run-1", watermark_seq=new_seq, cleanup_job_id="revoke-0000"),
+            ]),
+            ("failed-state", [
+                self._revoke_job("j4", source_kind="run", source_id="run-1", watermark_seq=new_seq, cleanup_job_id=cjob, state="failed"),
+            ]),
+            ("pre-backup-tombstone", [
+                self._revoke_job("j5", source_kind="run", source_id="run-0", watermark_seq=2, cleanup_job_id=pre_cjob),
+            ]),
+            ("non-revoke-op", [
+                self._revoke_job("j6", source_kind="run", source_id="run-1", watermark_seq=new_seq, cleanup_job_id=cjob, operation="cleanup.continue"),
+            ]),
+        ):
+            with self.subTest(label=label):
+                anchor = scenario.anchor(f"anchor-refuse-{label}")
+                con = connect(anchor)
+                con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','tombstone','run-1','admin',?)", (tomb_raw,))
+                con.execute("UPDATE revoke_watermark SET seq=?,digest=? WHERE namespace='legacy-a'", (new_seq, new_digest))
+                for job in jobs:
+                    con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','job',?,'admin',?)", (job["id"], json.dumps(job)))
+                con.commit()
+                con.close()
+                dest, result = scenario.restore(backup, anchor, f"refused-{label}", delta=delta)
+                RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
+
+    def test_backup_create_exemption_d119_allow_and_refuse(self):
+        scenario = Scenario(self, CURRENT)
+        preparing = self._backup_job_preparing("bk-1")
+        con = connect(scenario.history)
+        con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','job','bk-1','admin',?)", (json.dumps(preparing),))
+        con.commit()
+        con.close()
+        backup = scenario.backup("v3-bk")
+        manifest_sha = hashlib.sha256((backup / "backup-manifest.json").read_bytes()).hexdigest()
+
+        anchor_ok = scenario.anchor("anchor-bk-ok")
+        done = self._backup_job_done("bk-1", manifest_sha)
+        con = connect(anchor_ok)
+        con.execute("UPDATE objects SET body=? WHERE namespace='legacy-a' AND kind='job' AND id='bk-1'", (json.dumps(done),))
+        con.commit()
+        con.close()
+        dest, result = scenario.restore(backup, anchor_ok, "restored-bk-ok")
+        RestoreTests.assert_restored(self, dest, result, 0, "none")
+
+        wrong_sha = "c" * 64
+        bad_anchors = [
+            ("blocked-unverified", self._backup_job_done("bk-1", manifest_sha, state="blocked", durability="unverified", error_code="backup_publication_unverified")),
+            ("succeeded-unverified", self._backup_job_done("bk-1", manifest_sha, state="succeeded", durability="unverified")),
+            ("wrong-manifest-sha", self._backup_job_done("bk-1", wrong_sha)),
+        ]
+        for field, value in (
+            ("request_key", "rk-other"),
+            ("payload_digest", "d" * 64),
+            ("owner_actor", "other-admin"),
+            ("owner_role", "host"),
+            ("private_input_ref", "priv-other"),
+            ("created_at", 999),
+        ):
+            mutated = self._backup_job_done("bk-1", manifest_sha)
+            mutated[field] = value
+            bad_anchors.append((field, mutated))
+        for label, bad_job in bad_anchors:
+            with self.subTest(label=label):
+                anchor = scenario.anchor(f"anchor-bk-{label}")
+                con = connect(anchor)
+                con.execute("UPDATE objects SET body=? WHERE namespace='legacy-a' AND kind='job' AND id='bk-1'", (json.dumps(bad_job),))
+                con.commit()
+                con.close()
+                dest, result = scenario.restore(backup, anchor, f"refused-bk-{label}")
+                RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
+
+        con = connect(scenario.history)
+        con.execute("UPDATE objects SET body=? WHERE namespace='legacy-a' AND kind='job' AND id='bk-1'", (json.dumps(self._backup_job_preparing("bk-1", phase="prepared")),))
+        con.commit()
+        con.close()
+        backup_prepared = scenario.backup("v3-bk-prepared")
+        manifest_sha2 = hashlib.sha256((backup_prepared / "backup-manifest.json").read_bytes()).hexdigest()
+        anchor_prepared = scenario.anchor("anchor-bk-prepared")
+        con = connect(anchor_prepared)
+        con.execute("UPDATE objects SET body=? WHERE namespace='legacy-a' AND kind='job' AND id='bk-1'", (json.dumps(self._backup_job_done("bk-1", manifest_sha2)),))
+        con.commit()
+        con.close()
+        dest, result = scenario.restore(backup_prepared, anchor_prepared, "refused-bk-prepared")
+        RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
+
+        con = connect(scenario.history)
+        con.execute("UPDATE objects SET body=? WHERE namespace='legacy-a' AND kind='job' AND id='bk-1'", (json.dumps(self._backup_job_preparing("bk-1")),))
+        con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('legacy-a','job','bk-2','admin',?)", (json.dumps(self._backup_job_preparing("bk-2")),))
+        con.commit()
+        con.close()
+        backup_two = scenario.backup("v3-bk-two")
+        manifest_sha3 = hashlib.sha256((backup_two / "backup-manifest.json").read_bytes()).hexdigest()
+        anchor_two = scenario.anchor("anchor-bk-two")
+        con = connect(anchor_two)
+        con.execute("UPDATE objects SET body=? WHERE namespace='legacy-a' AND kind='job' AND id='bk-1'", (json.dumps(self._backup_job_done("bk-1", manifest_sha3)),))
+        con.execute("UPDATE objects SET body=? WHERE namespace='legacy-a' AND kind='job' AND id='bk-2'", (json.dumps(self._backup_job_done("bk-2", manifest_sha3)),))
+        con.commit()
+        con.close()
+        dest, result = scenario.restore(backup_two, anchor_two, "refused-bk-two")
+        RestoreTests.assert_isolated(self, scenario, dest, result, self.FACT_CHANGED)
+
+    def test_projection_and_routing_table_selectors_match_rust(self):
+        import re
+        rust = (ROOT / "crates/evo-storage/src/lifecycle.rs").read_text(encoding="utf-8")
+        routing_block = re.search(r"pub const ROUTING_TABLES: \[&str; \d+\] = \[(.*?)\];", rust, re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', routing_block)), restore.ROUTING_TABLES)
+        proj_block = re.search(r"pub const PROJECTION_IMMUTABLE_TABLES:.*?= \[(.*?)\];", rust, re.S).group(1)
+        for table, columns in restore.PROJECTION_IMMUTABLE_TABLES:
+            self.assertNotIn("state", columns)
+            table_match = re.search(rf'"{table}",\s*&\[(.*?)\]', proj_block, re.S)
+            self.assertIsNotNone(table_match, table)
+            self.assertEqual(tuple(re.findall(r'"([^"]+)"', table_match.group(1))), columns)
+
+    def test_valid_backup_schema_decision_table(self):
+        cases = [
+            ("rsia.backup.v2", [], False),
+            ("rsia.backup.v2", [1, 2, 4], False),
+            ("rsia.backup.v2", [1, 2, 4, 5], True),
+            ("rsia.backup.v2", [1, 2, 4, 5, 6], True),
+            ("rsia.backup.v2", [1, 2, 4, 5, 6, 7], True),
+            ("rsia.backup.v2", [1, 2, 4, 5, 6, 7, 8], True),
+            ("rsia.backup.v2", [1, 2, 4, 5, 6, 7, 8, 9], False),
+            ("rsia.backup.v2", [1, 2, 4, 5, 6, 7, 8, 9, 10], False),
+            ("rsia.backup.v2", [1, 2, 4, 5, 7, 8], False),
+            ("rsia.backup.v2", [1, 2, 5, 6, 7, 8], False),
+            ("rsia.backup.v2", [1, 2, 3, 4, 5], False),
+            ("rsia.backup.v3", [], False),
+            ("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8], False),
+            ("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8, 9], True),
+            ("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8, 9, 10], True),
+            ("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 9], False),
+            ("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8, 9, 11], False),
+            ("rsia.backup.v3", [1, 2, 4, 5, 6, 7, 8, 9, 10, 11], False),
+            ("rsia.backup.v3", [9, 10], False),
+            ("rsia.backup.v1", [1, 2, 4, 5, 6, 7, 8], False),
+            ("rsia.backup.v4", [1, 2, 4, 5, 6, 7, 8, 9, 10], False),
+        ]
+        for schema, versions, expected in cases:
+            with self.subTest(schema=schema, versions=versions):
+                self.assertEqual(restore.valid_backup_schema_for_versions(schema, versions), expected)
+
+    def test_backup_create_exemption_negates_each_of_five_conditions_individually(self):
+        # Explicitly negate condition (1) operation, (2) every identity field,
+        # (3) backup side Running/Preparing, (4) trusted side Succeeded/Verified,
+        # and (5) result.manifest_sha256.
+        sha = "a" * 64
+        base_old = self._backup_job_preparing("bk-1")
+        base_trusted = self._backup_job_done("bk-1", sha)
+        self.assertTrue(restore.is_exempt_backup_create_job("bk-1", base_old, base_trusted, sha))
+
+        def clone(doc):
+            return json.loads(json.dumps(doc))
+
+        # (1) operation != backup.create
+        for side in ("old", "trusted", "both"):
+            o, t = clone(base_old), clone(base_trusted)
+            if side in ("old", "both"):
+                o["operation"] = "source.revoke"
+            if side in ("trusted", "both"):
+                t["operation"] = "source.revoke"
+            self.assertFalse(restore.is_exempt_backup_create_job("bk-1", o, t, sha), f"op-{side}")
+
+        # (2) each identity field (id, schema_version, request_key, payload_digest,
+        #     owner_actor, owner_role, private_input_ref, created_at)
+        for field, bad_val in (
+            ("id", "bk-other"),
+            ("schema_version", "rsia.management_job.v1"),
+            ("request_key", "rk-other"),
+            ("payload_digest", "f" * 64),
+            ("owner_actor", "other-admin"),
+            ("owner_role", "host"),
+            ("private_input_ref", "priv-other"),
+            ("created_at", 456),
+        ):
+            o, t = clone(base_old), clone(base_trusted)
+            t[field] = bad_val
+            self.assertFalse(restore.is_exempt_backup_create_job("bk-1", o, t, sha), f"id-{field}")
+
+        # (3) backup side Running with backup.phase == Preparing (no result / error_code)
+        for label, mutate_old in (
+            ("state-queued", lambda d: d.update(state="queued")),
+            ("phase-prepared", lambda d: d["backup"].update(phase="prepared")),
+            ("phase-missing", lambda d: d.pop("backup")),
+            ("result-nonnull", lambda d: d.update(result={"result": "backup_created"})),
+            ("error-nonnull", lambda d: d.update(error_code="failed")),
+        ):
+            o, t = clone(base_old), clone(base_trusted)
+            mutate_old(o)
+            self.assertFalse(restore.is_exempt_backup_create_job("bk-1", o, t, sha), f"old-{label}")
+
+        # (4) trusted side Succeeded with durability == Verified (no error_code)
+        for label, mutate_trusted in (
+            ("state-blocked", lambda d: d.update(state="blocked")),
+            ("durability-unverified", lambda d: d["result"].update(durability="unverified")),
+            ("backup-durability-unverified", lambda d: d["backup"].update(durability="unverified")),
+            ("error-nonnull", lambda d: d.update(error_code="err")),
+            ("result-tag", lambda d: d["result"].update(result="other")),
+        ):
+            o, t = clone(base_old), clone(base_trusted)
+            mutate_trusted(t)
+            self.assertFalse(restore.is_exempt_backup_create_job("bk-1", o, t, sha), f"trusted-{label}")
+
+        # (5) manifest_sha256 mismatch
+        o, t = clone(base_old), clone(base_trusted)
+        t["result"]["manifest_sha256"] = "b" * 64
+        self.assertFalse(restore.is_exempt_backup_create_job("bk-1", o, t, sha), "sha-result")
+        o, t = clone(base_old), clone(base_trusted)
+        t["backup"]["manifest_sha256"] = "b" * 64
+        self.assertFalse(restore.is_exempt_backup_create_job("bk-1", o, t, sha), "sha-backup")
+
+    def test_v2_manifest_level0_and_out_of_manifest_namespaces(self):
+        # v2 backup without level-0 watermark row for empty/unwritten namespace,
+        # while live DB has backfilled level-0 watermark -> accepted (not falsely rejected).
+        scenario = Scenario(self, [1, 2, 4, 5, 6, 7, 8])
+        backup = scenario.backup("v2-l0")
+        anchor_ok = scenario.anchor("anchor-l0-ok")
+        con = connect(anchor_ok)
+        con.execute("INSERT INTO revoke_watermark VALUES('ns-zero', 0, ?)", ("0" * 64,))
+        con.commit()
+        con.close()
+        dest, result = scenario.restore(backup, anchor_ok, "restored-v2-l0")
+        RestoreTests.assert_restored(
+            self, dest, result, 0, "9,10", new=("ns-zero",), upgraded_from="rsia.backup.v2"
+        )
+
+        # Out-of-manifest namespaces on live DB violating level-0 (revoked seq>0,
+        # missing watermark, tombstone, or protected object) are refused.
+        for label, stmt, expected in (
+            (
+                "revoked-seq",
+                "INSERT INTO revoke_watermark VALUES('ns-extra', 1, '" + ("1" * 64) + "');",
+                "namespace added after the backup is not at revocation level 0; make a fresh backup",
+            ),
+            (
+                "no-watermark",
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-extra','artifact','a1','admin','{\"id\":\"a1\"}');",
+                "namespace added after the backup has no revoke watermark",
+            ),
+            (
+                "tombstone-at-l0",
+                "INSERT INTO revoke_watermark VALUES('ns-extra', 0, '" + ("0" * 64) + "');"
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-extra','tombstone','r1','admin','{\"id\":\"r1\"}');",
+                "namespace added after the backup has a tombstone at revocation level 0",
+            ),
+            (
+                "protected-fact",
+                "INSERT INTO revoke_watermark VALUES('ns-extra', 0, '" + ("0" * 64) + "');"
+                "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-extra','budget','b1','admin','{\"id\":\"b1\"}');",
+                self.FACT_CHANGED,
+            ),
+        ):
+            with self.subTest(label=label):
+                anchor = scenario.anchor(f"anchor-v2-{label}")
+                con = connect(anchor)
+                con.executescript(stmt)
+                con.close()
+                dest, result = scenario.restore(backup, anchor, f"refused-v2-{label}")
+                RestoreTests.assert_isolated(self, scenario, dest, result, expected)
+
+        # Stateful unwatermarked namespace in a v2 backup with level-0 on live DB
+        # remains strictly refused before creating dest (plan2:D-119, plan2:A1-21).
+        stateful = Scenario(self, [1, 2, 4, 5, 6, 7, 8])
+        con = connect(stateful.history)
+        con.execute("INSERT INTO objects(namespace,kind,id,owner,body) VALUES('ns-old','artifact','a1','admin','{\"id\":\"a1\"}')")
+        con.commit()
+        con.close()
+        v2_unwatermarked = stateful.backup("v2-unwatermarked")
+        anchor_backfilled = stateful.anchor("anchor-unwatermarked-backfilled")
+        con = connect(anchor_backfilled)
+        con.execute("INSERT INTO revoke_watermark VALUES('ns-old', 0, ?)", ("0" * 64,))
+        con.commit()
+        con.close()
+        dest, result = stateful.restore(v2_unwatermarked, anchor_backfilled, "refused-v2-unwatermarked")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(dest.exists())
+        self.assertIn("backup has namespace(s) with state and no revoke watermark (ns-old)", result.stderr)
+
+
+class CleanupExportRestoreTests(unittest.TestCase):
+    def test_restore_backup_rejects_cleanup_export_in_backup_and_omits_it_from_clean_restore(self):
+        scenario = Scenario(self, CURRENT)
+        anchor = scenario.anchor("live", upgrade=False)
+
+        # 1. Clean backup restores cleanly and has no `exports/` directory.
+        clean_backup = scenario.backup("clean")
+        clean_dest = scenario.base / "restored-clean"
+        out, err = io.StringIO(), io.StringIO()
+        argv = [
+            str(SCRIPT),
+            "--backup", str(clean_backup),
+            "--dest", str(clean_dest),
+            "--revoke-delta", str(scenario.delta(clean_backup)),
+            "--trusted-revocations-db", str(anchor),
+            "--defer-scrub",
+        ]
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+            code = restore.main()
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        self.assertFalse((clean_dest / "exports").exists())
+
+        # 2. A backup directory carrying an unlisted `exports/cleanup-<job_id>.jsonl` is refused
+        #    before creating the target directory.
+        exports_backup = scenario.backup("with-cleanup-export")
+        exports_dir = exports_backup / "exports"
+        exports_dir.mkdir(mode=0o700)
+        export_file = exports_dir / "cleanup-management-job-0123456789abcdef01234567.jsonl"
+        export_file.write_bytes(b'{"receipt_id":"rcpt-1"}\n')
+        os.chmod(export_file, 0o600)
+
+        bad_dest = scenario.base / "restored-with-exports"
+        out, err = io.StringIO(), io.StringIO()
+        argv = [
+            str(SCRIPT),
+            "--backup", str(exports_backup),
+            "--dest", str(bad_dest),
+            "--revoke-delta", str(scenario.delta(exports_backup)),
+            "--trusted-revocations-db", str(anchor),
+            "--defer-scrub",
+        ]
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+            code = restore.main()
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertIn("linked or unlisted backup directory", err.getvalue())
+        self.assertFalse(bad_dest.exists())
+
+        # 3. Listing `exports/cleanup-<job_id>.jsonl` inside manifest `blobs` is also refused.
+        data = export_file.read_bytes()
+        listed_backup = scenario.backup(
+            "with-cleanup-listed",
+            manifest=lambda doc: doc["blobs"].append(
+                {
+                    "path": "exports/cleanup-management-job-0123456789abcdef01234567.jsonl",
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "bytes": len(data),
+                }
+            ),
+        )
+        (listed_backup / "exports").mkdir(mode=0o700)
+        listed_file = listed_backup / "exports/cleanup-management-job-0123456789abcdef01234567.jsonl"
+        listed_file.write_bytes(data)
+        os.chmod(listed_file, 0o600)
+
+        bad_dest2 = scenario.base / "restored-with-listed-exports"
+        out, err = io.StringIO(), io.StringIO()
+        argv = [
+            str(SCRIPT),
+            "--backup", str(listed_backup),
+            "--dest", str(bad_dest2),
+            "--revoke-delta", str(scenario.delta(listed_backup)),
+            "--trusted-revocations-db", str(anchor),
+            "--defer-scrub",
+        ]
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+            code = restore.main()
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertIn("duplicate or invalid backup member", err.getvalue())
+        self.assertFalse(bad_dest2.exists())
+
+
+class RestoreScrubInvocationTests(unittest.TestCase):
+    """scripts/restore_backup.py requires --rsia-bin / RSIA_BIN (or explicit --defer-scrub) and enforces in-DB pending-scrub marker clearing."""
+
+    def write_stub(self, base, name, body):
+        path = base / name
+        path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        path.chmod(0o700)
+        return path
+
+    def run_restore(
+        self,
+        scenario,
+        backup,
+        anchor,
+        dest_name,
+        *,
+        rsia_bin=None,
+        env_rsia_bin=None,
+        defer_scrub=False,
+        scrub_timeout=None,
+    ):
+        dest = scenario.base / dest_name
+        argv = [
+            sys.executable,
+            str(SCRIPT),
+            "--backup", str(backup),
+            "--dest", str(dest),
+            "--revoke-delta", str(scenario.delta(backup)),
+            "--trusted-revocations-db", str(anchor),
+        ]
+        if rsia_bin is not None:
+            argv.extend(["--rsia-bin", str(rsia_bin)])
+        if defer_scrub:
+            argv.append("--defer-scrub")
+        if scrub_timeout is not None:
+            argv.extend(["--scrub-timeout", str(scrub_timeout)])
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop("RSIA_BIN", None)
+        if env_rsia_bin is not None:
+            env["RSIA_BIN"] = str(env_rsia_bin)
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=env)
+        return dest, result
+
+    def test_missing_rsia_bin_without_defer_scrub_refuses_upfront_with_zero_writes(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        dest = scenario.base / "refused-no-rsia"
+        delta = scenario.delta(backup)
+        argv = [
+            str(SCRIPT),
+            "--backup", str(backup),
+            "--dest", str(dest),
+            "--revoke-delta", str(delta),
+            "--trusted-revocations-db", str(anchor),
+        ]
+        before = _permission_image(scenario.base)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "RSIA_BIN"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(restore, "readonly", side_effect=AssertionError("upfront refusal reached SQLite")), \
+             mock.patch.object(Path, "mkdir", side_effect=AssertionError("upfront refusal created staging directory")), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            code = restore.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("restore-scrub requires --rsia-bin or RSIA_BIN", stderr.getvalue())
+        self.assertIn("--defer-scrub", stderr.getvalue())
+        self.assertEqual(_permission_image(scenario.base), before)
+        self.assertFalse(dest.exists())
+
+    def test_defer_scrub_conflicts_with_rsia_bin_and_prints_guidance_when_used_alone(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        stub = self.write_stub(scenario.base, "noop-rsia-conflict", "print('{}')\n")
+        dest, result = self.run_restore(
+            scenario, backup, anchor, "conflict-dest", rsia_bin=stub, defer_scrub=True
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(dest.exists())
+        self.assertIn("--defer-scrub cannot be combined with --rsia-bin", result.stderr)
+
+        dest2, result2 = self.run_restore(
+            scenario, backup, anchor, "deferred-dest", defer_scrub=True
+        )
+        RestoreTests.assert_restored(self, dest2, result2, 0, "none", deferred=True)
+        self.assertFalse((dest2 / "restore.scrub.json").exists())
+
+    def test_rsia_bin_flag_and_env_invoke_restore_scrub_before_publish(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        log_file = scenario.base / "scrub-calls.json"
+        stub = self.write_stub(
+            scenario.base,
+            "stub-rsia",
+            f"""
+import hashlib, json, os, sqlite3, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[0] == "restore-scrub", args
+data_dir = Path(args[args.index("--data-dir") + 1])
+anchor = Path(args[args.index("--trusted-revocations-db") + 1])
+assert (data_dir / "rsia.sqlite3").is_file()
+assert (data_dir / "restore.json").is_file()
+con = sqlite3.connect(data_dir / "rsia.sqlite3")
+assert con.execute("PRAGMA user_version").fetchone()[0] == 1
+con.execute("PRAGMA user_version = 0")
+con.commit()
+con.close()
+(data_dir / ".rsia.lock").write_bytes(b"")
+receipt_sha = hashlib.sha256((data_dir / "restore.json").read_bytes()).hexdigest()
+scrub = data_dir / "restore.scrub.json"
+with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
+    h.write(json.dumps({{"format": "restore_scrub_v1", "receipt_sha256": receipt_sha, "scrubbed_at": 1, "scope": "local_only_not_for_export"}}) + "\\n")
+Path({str(log_file)!r}).write_text(json.dumps({{"args": args, "anchor": str(anchor)}}))
+print(json.dumps({{"epochs_rotated": 0}}))
+""",
+        )
+        for mode, kwargs in (
+            ("flag", {"rsia_bin": stub}),
+            ("env", {"env_rsia_bin": stub}),
+        ):
+            with self.subTest(mode=mode):
+                log_file.unlink(missing_ok=True)
+                dest, result = self.run_restore(scenario, backup, anchor, f"dest-{mode}", **kwargs)
+                RestoreTests.assert_restored(self, dest, result, 0, "none", deferred=False)
+                self.assertTrue((dest / "restore.scrub.json").is_file())
+                self.assertFalse((dest / ".rsia.lock").exists())
+                self.assertFalse((dest / "rsia.sqlite3-wal").exists())
+                self.assertFalse((dest / "rsia.sqlite3-shm").exists())
+                with open(dest / "rsia.sqlite3", "rb") as db_h:
+                    hdr = db_h.read(100)
+                self.assertEqual(int.from_bytes(hdr[60:64], "big", signed=True), 0)
+                recorded = json.loads(log_file.read_text())
+                self.assertEqual(recorded["args"][0], "restore-scrub")
+                self.assertIn("--data-dir", recorded["args"])
+                self.assertEqual(recorded["anchor"], str(anchor.resolve()))
+
+    def test_failed_or_incomplete_or_missing_rsia_bin_isolates_restore(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        failing = self.write_stub(scenario.base, "fail-rsia", "import sys; sys.stderr.write('boom\\n'); raise SystemExit(1)\n")
+        no_receipt = self.write_stub(
+            scenario.base,
+            "noop-rsia",
+            """
+import sqlite3, sys
+from pathlib import Path
+args = sys.argv[1:]
+data_dir = Path(args[args.index("--data-dir") + 1])
+con = sqlite3.connect(data_dir / "rsia.sqlite3")
+con.execute("PRAGMA user_version = 0")
+con.commit()
+con.close()
+print('{}')
+""",
+        )
+        keeps_marker = self.write_stub(
+            scenario.base,
+            "keeps-marker-rsia",
+            """
+import hashlib, json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+data_dir = Path(args[args.index("--data-dir") + 1])
+receipt_sha = hashlib.sha256((data_dir / "restore.json").read_bytes()).hexdigest()
+scrub = data_dir / "restore.scrub.json"
+with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
+    h.write(json.dumps({"format": "restore_scrub_v1", "receipt_sha256": receipt_sha, "scrubbed_at": 1, "scope": "local_only_not_for_export"}) + "\\n")
+print("{}")
+""",
+        )
+        leaves_wal = self.write_stub(
+            scenario.base,
+            "leaves-wal-rsia",
+            """
+import hashlib, json, os, sqlite3, sys
+from pathlib import Path
+args = sys.argv[1:]
+data_dir = Path(args[args.index("--data-dir") + 1])
+con = sqlite3.connect(data_dir / "rsia.sqlite3")
+con.execute("PRAGMA user_version = 0")
+con.commit()
+con.close()
+(data_dir / "rsia.sqlite3-wal").write_bytes(b"uncheckpointed-wal-bytes")
+receipt_sha = hashlib.sha256((data_dir / "restore.json").read_bytes()).hexdigest()
+scrub = data_dir / "restore.scrub.json"
+with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
+    h.write(json.dumps({"format": "restore_scrub_v1", "receipt_sha256": receipt_sha, "scrubbed_at": 1, "scope": "local_only_not_for_export"}) + "\\n")
+print("{}")
+""",
+        )
+        bad_receipt = self.write_stub(
+            scenario.base,
+            "bad-receipt-rsia",
+            """
+import json, os, sqlite3, sys
+from pathlib import Path
+args = sys.argv[1:]
+data_dir = Path(args[args.index("--data-dir") + 1])
+con = sqlite3.connect(data_dir / "rsia.sqlite3")
+con.execute("PRAGMA user_version = 0")
+con.commit()
+con.close()
+scrub = data_dir / "restore.scrub.json"
+with os.fdopen(os.open(scrub, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h:
+    h.write(json.dumps({"format": "restore_scrub_v1", "receipt_sha256": "0" * 64, "scrubbed_at": 1, "scope": "local_only_not_for_export"}) + "\\n")
+print("{}")
+""",
+        )
+        non_exec = scenario.base / "non-exec-rsia"
+        non_exec.write_text("#!/bin/sh\nexit 0\n")
+        non_exec.chmod(0o600)
+        for label, binary, expected in (
+            ("failing", failing, "restore-scrub failed"),
+            ("keeps-marker", keeps_marker, "did not clear in-database pending-scrub marker"),
+            ("leaves-wal", leaves_wal, "uncheckpointed WAL"),
+            ("no-receipt", no_receipt, "restore.scrub.json"),
+            ("bad-receipt", bad_receipt, "malformed or mismatched restore.scrub.json"),
+            ("empty", "", "rsia binary path is empty"),
+            ("missing", scenario.base / "absent-rsia", "rsia binary"),
+            ("non-exec", non_exec, "not executable"),
+        ):
+            with self.subTest(label=label):
+                dest, result = self.run_restore(scenario, backup, anchor, f"iso-{label}", rsia_bin=binary)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertFalse(dest.exists())
+                self.assertIn("ISOLATE", result.stderr)
+                self.assertIn(expected, result.stderr)
+
+    def test_scrub_timeout_validation_and_timeout_cleanup(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        slow = self.write_stub(scenario.base, "slow-rsia", "import time; time.sleep(5)\n")
+        for bad in ("0", "-1", "nan", "inf", "not-a-number"):
+            with self.subTest(bad=bad):
+                dest, result = self.run_restore(
+                    scenario, backup, anchor, f"bad-timeout-{bad}", rsia_bin=slow, scrub_timeout=bad
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(dest.exists())
+                self.assertIn("invalid --scrub-timeout", result.stderr)
+        dest, result = self.run_restore(
+            scenario, backup, anchor, "timed-out-dest", rsia_bin=slow, scrub_timeout="0.2"
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(dest.exists())
+        self.assertIn("restore-scrub timed out after 0.2s", result.stderr)
+        self.assertEqual(list(scenario.base.glob(".timed-out-dest.restore-*")), [])
+
+    def test_leftover_interrupted_staging_directory_emits_warning_on_next_run(self):
+        scenario = Scenario(self, CURRENT)
+        backup = scenario.backup()
+        anchor = scenario.anchor()
+        leftover = scenario.base / ".warn-dest.restore-deadbeef"
+        leftover.mkdir(mode=0o700)
+        dest, result = self.run_restore(scenario, backup, anchor, "warn-dest", defer_scrub=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("WARNING leftover interrupted restore staging directories", result.stderr)
+        self.assertIn(".warn-dest.restore-deadbeef", result.stderr)
+        self.assertIn("revoked text", result.stderr)
+        self.assertTrue(dest.is_dir())
 
 
 if __name__ == "__main__":

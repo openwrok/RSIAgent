@@ -135,13 +135,23 @@ def replay_run_request(request_key: str, pool_digest: str) -> dict[str, Any]:
     }
 
 
+SMOKE_KEYCHAIN_NAMESPACE = f"rsia-smoke-ns-{os.getpid()}-{time.time_ns()}"
+
+
 def cli_manage(
     binary: Path, base: str, operation: str, *extra: str
 ) -> subprocess.CompletedProcess[str]:
+    env = credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN)
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    env.pop("XDG_RUNTIME_DIR", None)
+    args = [str(binary), "manage", operation, "--url", base]
+    if "--namespace" not in extra:
+        args.extend(["--namespace", SMOKE_KEYCHAIN_NAMESPACE])
+    args.extend(extra)
     return run_process(
-        [str(binary), "manage", operation, "--url", base, *extra],
+        args,
         capture_output=True, text=True, timeout=5,
-        env=credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN),
+        env=env,
     )
 
 
@@ -785,9 +795,9 @@ def smoke_recovery_gate(binary: Path, root: Path) -> None:
 def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
     """Build a live control plane, a complete backup of it and an empty revoke delta.
 
-    `source` is a database the real MCP process wrote. A restore needs a revoke
-    watermark for every namespace, which a service that never revoked anything
-    does not have yet, so one is recorded before the backup is taken.
+    `source` is a database the real MCP process wrote. Every namespace with
+    state already carries a level-0 revoke watermark written on its first real
+    write (plan2:D-119).
     """
     live_dir = base / "live"
     live_dir.mkdir(mode=0o700)
@@ -804,13 +814,16 @@ def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
         ]
         if not namespaces:
             fail("the MCP smoke database has no namespace")
+        marks_found = {
+            row[0]: (row[1], row[2])
+            for row in connection.execute("SELECT namespace,seq,digest FROM revoke_watermark")
+        }
         for namespace in namespaces:
-            digest = hashlib.sha256(f"smoke-initial-{namespace}".encode()).hexdigest()
-            connection.execute(
-                "INSERT OR IGNORE INTO revoke_watermark(namespace,seq,digest) VALUES(?,1,?)",
-                (namespace, digest),
-            )
-        connection.commit()
+            if marks_found.get(namespace) != (0, "0" * 64):
+                fail(
+                    f"namespace {namespace!r} lacks expected level-0 revoke watermark: "
+                    f"{marks_found.get(namespace)!r}"
+                )
         connection.execute("VACUUM INTO ?", (str(live),))
     backup = base / "backup"
     backup.mkdir(mode=0o700)
@@ -832,7 +845,7 @@ def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
         ]
     manifest = json.dumps(
         {
-            "schema_version": "rsia.backup.v2",
+            "schema_version": "rsia.backup.v3",
             "complete": True,
             "database": {
                 "path": "rsia.sqlite3",
@@ -870,8 +883,10 @@ def restore_inputs(base: Path, source: Path) -> tuple[Path, Path, Path]:
     return live, backup, delta
 
 
-def restore_into(base: Path, name: str, live: Path, backup: Path, delta: Path) -> Path:
-    """Run the real restore script; returns the new data directory."""
+def restore_into(
+    base: Path, name: str, live: Path, backup: Path, delta: Path, binary: Path
+) -> Path:
+    """Run the real restore script with `rsia restore-scrub`; returns the new data directory."""
     destination = base / name
     restored = run_process(
         [
@@ -881,6 +896,7 @@ def restore_into(base: Path, name: str, live: Path, backup: Path, delta: Path) -
             "--dest", str(destination),
             "--revoke-delta", str(delta),
             "--trusted-revocations-db", str(live),
+            "--rsia-bin", str(binary),
         ],
         capture_output=True, text=True, timeout=60,
     )
@@ -914,9 +930,9 @@ def smoke_restore_admission(binary: Path, root: Path) -> None:
     base.mkdir(mode=0o700)
     base = base.resolve()  # restore_backup.py refuses symlinks in a supplied path
     live, backup, delta = restore_inputs(base, source)
-    serve_dir = restore_into(base, "restored-serve", live, backup, delta)
-    mcp_dir = restore_into(base, "restored-mcp", live, backup, delta)
-    stale_dir = restore_into(base, "restored-stale", live, backup, delta)
+    serve_dir = restore_into(base, "restored-serve", live, backup, delta, binary)
+    mcp_dir = restore_into(base, "restored-mcp", live, backup, delta, binary)
+    stale_dir = restore_into(base, "restored-stale", live, backup, delta, binary)
     port = free_port() + 3
     url = f"http://127.0.0.1:{port}"
 
@@ -1001,7 +1017,7 @@ def smoke_restore_admission(binary: Path, root: Path) -> None:
     # 4. An anchor that moved on after the restore quarantines the directory, untouched.
     with sqlite3.connect(live) as connection:
         connection.execute(
-            "UPDATE revoke_watermark SET seq=2,digest=?",
+            "UPDATE revoke_watermark SET seq=1,digest=?",
             (hashlib.sha256(b"revoked-after-restore").hexdigest(),),
         )
     before = tree_digest(stale_dir)
@@ -1013,7 +1029,7 @@ def smoke_restore_admission(binary: Path, root: Path) -> None:
     if (
         stale.returncode == 0
         or "recovery_quarantine" not in stale.stderr
-        or "advanced since restore (namespace smoke: seq 1 → 2)" not in stale.stderr
+        or "advanced since restore (namespace smoke: seq 0 → 1)" not in stale.stderr
     ):
         fail(f"a restore behind its anchor was not quarantined: exit={stale.returncode} {stale.stderr!r}")
     if tree_digest(stale_dir) != before:
@@ -1278,11 +1294,14 @@ def main(argv: list[str]) -> int:
             print("CLI help exposed an environment token", file=sys.stderr)
             return 1
     unusual_operation = 'unknown"\noperation'
+    unusual_env = credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN)
+    unusual_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    unusual_env.pop("XDG_RUNTIME_DIR", None)
     unusual = run_process(
-        [str(binary), "manage", unusual_operation],
+        [str(binary), "manage", unusual_operation, "--namespace", SMOKE_KEYCHAIN_NAMESPACE],
         capture_output=True,
         text=True,
-        env=credential_environment(RSIA_MANAGEMENT_TOKEN=ADMIN_TOKEN),
+        env=unusual_env,
     )
     try:
         unusual_json = json.loads(unusual.stderr.splitlines()[0])

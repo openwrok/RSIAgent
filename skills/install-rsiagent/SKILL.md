@@ -172,7 +172,25 @@ Replace `/ABSOLUTE/HOME` with the real expanded path printed in Step 3 (do **not
 }
 ```
 
-- **Antigravity / Cursor / Claude Desktop / OpenCode**: Merge the `rsiagent` entry under `mcpServers` in the host's MCP configuration file (change `--actor` to identify your host if desired, e.g. `"antigravity"`).
+- **Antigravity / Cursor / Claude Desktop / Gemini CLI / pi**: Merge the `rsiagent` entry under `mcpServers` in the host's MCP configuration file (change `--actor` to identify your host if desired, e.g. `"antigravity"`).
+- **OpenCode**: OpenCode configures local stdio MCP servers under the `mcp` key (`mcp.rsiagent` in V1; `mcp.servers.rsiagent` in V2) with `"type": "local"` and a `"command"` array instead of `mcpServers`:
+  ```json
+  {
+    "mcp": {
+      "rsiagent": {
+        "type": "local",
+        "command": [
+          "/ABSOLUTE/HOME/.local/bin/rsia",
+          "mcp",
+          "--data", "/ABSOLUTE/HOME/.local/share/rsiagent/rsia.sqlite3",
+          "--namespace", "default",
+          "--actor", "opencode"
+        ]
+      }
+    }
+  }
+  ```
+  (For OpenCode V2, place `"rsiagent"` under `"mcp": { "servers": { ... } }`.)
 - **Claude Code CLI**:
   ```bash
   claude mcp add rsiagent -- \

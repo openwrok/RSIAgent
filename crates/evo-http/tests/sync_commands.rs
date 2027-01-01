@@ -6,14 +6,10 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use evo_core::contract::{
-    CapabilityLevel, HostCapabilities, HostSurfaceClassificationV2, HostSurfaceRegistrationV2,
-    ReviewedHostSourceEnvelopeV1, SurfaceCoverage, SystemSnapshot,
-};
+use evo_core::contract::{CapabilityLevel, HostCapabilities, SystemSnapshot};
 use evo_core::management_registry::{ExecutionKind, MANAGEMENT_CATALOG};
 use evo_core::{Context, Role, hash};
 use evo_engine::dispatch::ManagementDispatcher;
-use evo_engine::release_store::ReleaseStore;
 use evo_engine::service::{CompleteHostPrepareConfig, HostPrepareConfig, HostService};
 use evo_http::{AuthIdentity, AuthRegistry, HttpState, router, typed_route_tool_source};
 use evo_storage::Store;
@@ -141,12 +137,6 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
     let (_dir, path, app) = app().await;
     let (mut watcher, before) = watch(&path).await;
     let refused = json!({"error": {"code": "forbidden"}});
-    let wired = [
-        "memory.bank.create",
-        "memory.bank.configure",
-        "memory.bank.archive",
-        "service.routing.bind",
-    ];
     for name in command_names() {
         let uri = format!("/v1/manage/{name}");
         for token in [AGENT_TOKEN, HOST_TOKEN, EVALUATOR_TOKEN, WORKER_TOKEN] {
@@ -159,12 +149,19 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), "{}").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         // A wired command refuses the empty body at its own parser.
-        let expected_empty = if wired.contains(&name) {
-            "invalid_input"
-        } else {
-            "management_operation_not_wired"
+        let code = match name {
+            "budget.root.amend"
+            | "findings.ack"
+            | "service.routing.bind"
+            | "development.edit_template.register"
+            | "development.improver_patch.register"
+            | "optimization.source_selection.grant"
+            | "memory.bank.create"
+            | "memory.bank.configure"
+            | "memory.bank.archive" => "invalid_input",
+            _ => "management_operation_not_wired",
         };
-        assert_eq!(answer, json!({"error": {"code": expected_empty}}), "{name}");
+        assert_eq!(answer, json!({"error": {"code": code}}), "{name}");
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), "{not json").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         assert_eq!(
@@ -492,32 +489,14 @@ async fn memory_archive_and_cleanup_async_jobs_roundtrip_over_http() {
     assert_eq!(status, StatusCode::OK);
     let bank_id = created["bank_id"].as_str().unwrap().to_owned();
 
-    // run_archive_after_days below 30 is refused with 400 invalid_input and zero writes;
-    // >= 30 is accepted now that service-run archiving is wired.
-    let before_invalid = version(&mut watcher).await;
+    // Service-run archiving stays explicitly unwired until its dedicated engine wiring lands.
+    let before_unwired = version(&mut watcher).await;
     let (status, body) = send(
         &app,
         "/v1/manage/memory.cleanup.run",
         Some(ADMIN_TOKEN),
         &json!({
-            "request_key": "http-run-arch-too-small",
-            "bank_id": bank_id,
-            "receipt_retention_days": 30,
-            "run_archive_after_days": 29,
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body, json!({"error": {"code": "invalid_input"}}));
-    assert_eq!(version(&mut watcher).await, before_invalid);
-
-    let (status, accepted) = send(
-        &app,
-        "/v1/manage/memory.cleanup.run",
-        Some(ADMIN_TOKEN),
-        &json!({
-            "request_key": "http-run-arch-wired",
+            "request_key": "http-run-arch-blocked",
             "bank_id": bank_id,
             "receipt_retention_days": 30,
             "run_archive_after_days": 30,
@@ -525,10 +504,12 @@ async fn memory_archive_and_cleanup_async_jobs_roundtrip_over_http() {
         .to_string(),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let wired_done = poll_http_job_terminal(&app, accepted["id"].as_str().unwrap()).await;
-    assert_eq!(wired_done["state"], "succeeded");
-    assert_eq!(wired_done["result"]["runs_archived"], 0);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({"error": {"code": "management_operation_not_wired"}})
+    );
+    assert_eq!(version(&mut watcher).await, before_unwired);
 
     // Submit memory.records.archive over HTTP and poll to completion.
     let (status, accepted) = send(
@@ -626,203 +607,4 @@ async fn memory_archive_and_cleanup_async_jobs_roundtrip_over_http() {
     assert_eq!(status, StatusCode::OK);
     let clean_arch = poll_http_job_terminal(&app, accepted["id"].as_str().unwrap()).await;
     assert_eq!(clean_arch["state"], "succeeded");
-}
-
-#[tokio::test]
-async fn archived_service_run_http_410_and_archive_capacity_409() {
-    let (_dir, path, store, app) = app_with_store().await;
-    let admin = Context::new(NS, "admin", Role::Admin).unwrap();
-    let source = ReviewedHostSourceEnvelopeV1 {
-        schema_version: "rsia.host_source_envelope.v1".into(),
-        source_kind: "reviewed_fixture".into(),
-        source_schema: "rsia.host_reviewed_declarations.v1".into(),
-        extractor_version: "rsia.host_reviewed_declarations.extractor.v1".into(),
-        original_utf8: concat!(
-            "{\"schema_version\":\"rsia.host_reviewed_declarations.v1\",",
-            "\"host\":\"reference-host\",\"host_version\":\"1.0.0\",\"declarations\":[",
-            "{\"name\":\"model\",\"value_type\":\"string\",\"enum_values\":[],",
-            "\"default\":{\"kind\":\"none\"}}]}"
-        )
-        .into(),
-    };
-    let registration = HostSurfaceRegistrationV2 {
-        adapter_version: "1.0.0".into(),
-        classifications: vec![HostSurfaceClassificationV2 {
-            name: "model".into(),
-            coverage: SurfaceCoverage::RuntimeOwned,
-            mapped_field: None,
-            consumer: None,
-            reason: "model identity remains host-owned in this ToolOnly fixture".into(),
-            renamed_from: None,
-            test_ref: None,
-            capability: None,
-        }],
-        retired: vec![],
-    };
-    ReleaseStore::register_host_surface_from_source(
-        &admin,
-        &store,
-        "unused-surface",
-        source,
-        registration,
-        None,
-    )
-    .await
-    .unwrap();
-    let (mut watcher, _) = watch(&path).await;
-    let mut setup_conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
-
-    // Create a bank so memory.cleanup.run can archive service runs in NS.
-    let (status, bank) = send(
-        &app,
-        "/v1/manage/memory.bank.create",
-        Some(ADMIN_TOKEN),
-        &json!({
-            "request_key": "http-run-arch-bank",
-            "repo_id": "repo-arch",
-            "bank_label": "main",
-            "data_use": "development",
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let bank_id = bank["bank_id"].as_str().unwrap().to_owned();
-
-    // Prepare a real service run via HTTP and backdate it 31 days.
-    let prepare_body = json!({
-        "request_key": "http-prep-arch",
-        "goal": "http-archived-goal-secret",
-        "capabilities": [],
-    })
-    .to_string();
-    let (status, prepared) =
-        send(&app, "/v1/tools/prepare", Some(AGENT_TOKEN), &prepare_body).await;
-    assert_eq!(status, StatusCode::OK);
-    let run_id = prepared["run"]["id"].as_str().unwrap().to_owned();
-    let old_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        - 31 * 86_400;
-    let raw_body: String = sqlx::query_scalar(
-        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
-    )
-    .bind(NS)
-    .bind(&run_id)
-    .fetch_one(&mut setup_conn)
-    .await
-    .unwrap();
-    let mut parsed: Value = serde_json::from_str(&raw_body).unwrap();
-    parsed["created_at"] = json!(old_secs);
-    sqlx::query("UPDATE objects SET body=? WHERE namespace=? AND kind='artifact' AND id=?")
-        .bind(parsed.to_string())
-        .bind(NS)
-        .bind(&run_id)
-        .execute(&mut setup_conn)
-        .await
-        .unwrap();
-
-    // Archive via HTTP POST /v1/manage/memory.cleanup.run with run_archive_after_days=30.
-    let (status, accepted) = send(
-        &app,
-        "/v1/manage/memory.cleanup.run",
-        Some(ADMIN_TOKEN),
-        &json!({
-            "request_key": "http-run-arch-job",
-            "bank_id": bank_id,
-            "receipt_retention_days": 30,
-            "run_archive_after_days": 30,
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let done = poll_http_job_terminal(&app, accepted["id"].as_str().unwrap()).await;
-    assert_eq!(done["state"], "succeeded");
-    assert_eq!(done["result"]["runs_archived"], 1);
-
-    let after_archive = version(&mut watcher).await;
-
-    // Same-key prepare replay returns HTTP 410 run_archived with zero writes.
-    let (status, body) = send(&app, "/v1/tools/prepare", Some(AGENT_TOKEN), &prepare_body).await;
-    assert_eq!(status, StatusCode::GONE);
-    assert_eq!(body, json!({"error": {"code": "run_archived"}}));
-    assert_eq!(version(&mut watcher).await, after_archive);
-
-    // Same-key prepare with different payload keeps HTTP 409 conflict (plan2:RV-60).
-    let (status, body) = send(
-        &app,
-        "/v1/tools/prepare",
-        Some(AGENT_TOKEN),
-        &json!({
-            "request_key": "http-prep-arch",
-            "goal": "different-goal",
-            "capabilities": [],
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body, json!({"error": {"code": "conflict"}}));
-    assert_eq!(version(&mut watcher).await, after_archive);
-
-    // Feedback on archived run returns HTTP 410 run_archived with zero writes.
-    let (status, body) = send(
-        &app,
-        "/v1/tools/feedback",
-        Some(AGENT_TOKEN),
-        &json!({
-            "request_key": "http-fb-arch",
-            "run_id": run_id,
-            "outcome": "success",
-            "details": "late",
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::GONE);
-    assert_eq!(body, json!({"error": {"code": "run_archived"}}));
-    assert_eq!(version(&mut watcher).await, after_archive);
-
-    // At 200,000 archived service runs, HTTP submit returns 409
-    // service_run_archive_capacity_exceeded with zero writes.
-    let fill = evo_core::capacity::MAX_ARCHIVED_SERVICE_RUNS - 1;
-    let d = "a".repeat(64);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "BEGIN;
-         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{fill})
-         INSERT INTO objects(namespace,kind,id,owner,body)
-         SELECT 'seed-cap','artifact','arch-'||i,'agent',
-                json_object('schema_version','rsia.service_run_archive.v1','id','arch-'||i,
-                            'owner','agent','snapshot_id','s','created_at',1,
-                            'original_sha256','{d}','archived_at_ms',2000)
-         FROM n;
-         COMMIT;"
-    )))
-    .execute(&mut setup_conn)
-    .await
-    .unwrap();
-    let at_cap = version(&mut watcher).await;
-    let (status, body) = send(
-        &app,
-        "/v1/manage/memory.cleanup.run",
-        Some(ADMIN_TOKEN),
-        &json!({
-            "request_key": "http-run-arch-over-cap",
-            "bank_id": bank_id,
-            "receipt_retention_days": 30,
-            "run_archive_after_days": 30,
-        })
-        .to_string(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(
-        body,
-        json!({"error": {"code": "service_run_archive_capacity_exceeded"}})
-    );
-    assert_eq!(version(&mut watcher).await, at_cap);
 }

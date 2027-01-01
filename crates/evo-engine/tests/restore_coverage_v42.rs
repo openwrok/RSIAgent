@@ -971,6 +971,15 @@ async fn read_object(database: &Path, kind: &str, id: &str) -> Option<Value> {
     value
 }
 
+async fn read_object_for_scrub(database: &Path, kind: &str, id: &str) -> Option<Value> {
+    let store = Store::open_for_restore_scrub(database).await.unwrap();
+    let mut session = store.session().await.unwrap();
+    let value = session.get::<Value>(&admin(), kind, id).await.unwrap();
+    session.commit().await.unwrap();
+    store.close().await;
+    value
+}
+
 /// A revocation of `source` on the anchor, as the delta must report it.
 struct Revocation {
     job_id: String,
@@ -1248,6 +1257,7 @@ impl Scenario {
             .arg(delta)
             .arg("--trusted-revocations-db")
             .arg(&self.live)
+            .arg("--defer-scrub")
             .output()
             .unwrap();
         Restored {
@@ -1264,6 +1274,15 @@ impl Scenario {
         let delta = self.delta(&format!("{name}-delta.json"), &[]);
         self.restore(name, &delta)
     }
+}
+
+async fn scrub_restored_dir(data: &Path) {
+    let store = Store::open_for_restore_scrub(data).await.unwrap();
+    evo_storage::memory::scrub::restore_scrub(&store)
+        .await
+        .unwrap();
+    store.close().await;
+    evo_engine::startup_gate::write_restore_scrub_receipt(data).unwrap();
 }
 
 /// The gate must refuse the directory with `recovery_quarantine` and write nothing.
@@ -1427,7 +1446,7 @@ spec = importlib.util.spec_from_file_location("restore_backup", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 con = sqlite3.connect("file:" + sys.argv[2] + "?mode=ro", uri=True)
-keys = sorted("/".join(fact[:3]) for fact in module.protected_facts(con, {"n"}) if len(fact) == 4)
+keys = sorted("/".join(fact[:3]) for fact in module.protected_facts(con, module.database_namespaces(con)) if len(fact) == 4)
 print(json.dumps(keys))
 "#;
     let output = Command::new("python3")
@@ -1492,9 +1511,11 @@ async fn the_script_and_the_reader_select_the_same_objects_in_a_database_holding
 
     let store = Store::open(&scenario.live).await.unwrap();
     put_facts(&store, &facts).await;
-    // a namespace with no revoke watermark is out of scope for both implementations
+    // plan2:D-119: a newly written namespace gets a level-0 revoke watermark
+    // and every namespace in objects is in scope for both implementations.
     let other = Context::new("m", "admin", Role::Admin).unwrap();
     let claim = claim_fact(ConsolidationClaimState::Claimed);
+    all_keys.insert(format!("m/{}/{}", claim.kind, claim.id));
     let mut session = store.session().await.unwrap();
     session
         .put(&other, claim.kind, &claim.id, other.actor(), &claim.body)
@@ -1576,6 +1597,7 @@ async fn a_restored_directory_the_anchor_has_moved_past_is_quarantined_by_the_ga
         let scenario = Scenario::with_backup(&[]).await;
         let restored = scenario.restore_without_events("restored");
         restored.assert_restored(fact.label, 0);
+        scrub_restored_dir(&restored.data()).await;
 
         // While the anchor still equals the restore the directory verifies ...
         let verified = StartupGate::new(&restored.data(), Some(&scenario.live))
@@ -1610,6 +1632,7 @@ async fn an_action_fact_the_anchor_advanced_after_the_restore_quarantines_the_di
         let scenario = Scenario::with_backup(std::slice::from_ref(&before)).await;
         let restored = scenario.restore_without_events("restored");
         restored.assert_restored(before.label, 0);
+        scrub_restored_dir(&restored.data()).await;
         scenario.anchor_writes(std::slice::from_ref(&after)).await;
         let reason = quarantine_reason(&restored.data(), &scenario.live, &restored.dest).await;
         assert!(
@@ -1653,6 +1676,7 @@ async fn equal_action_facts_restore_and_the_gate_admits_the_directory() {
     }
 
     // first start: verified against the anchor, then admitted and recorded
+    scrub_restored_dir(&restored.data()).await;
     let decision = StartupGate::new(&restored.data(), Some(&scenario.live))
         .evaluate()
         .await
@@ -1738,6 +1762,7 @@ async fn a_backup_taken_after_the_redaction_restores_and_the_gate_verifies_it() 
     scenario.take_backup().await;
     let restored = scenario.restore_without_events("restored");
     restored.assert_restored("backup after the redaction", 0);
+    scrub_restored_dir(&restored.data()).await;
     let decision = StartupGate::new(&restored.data(), Some(&scenario.live))
         .evaluate()
         .await
@@ -1769,6 +1794,7 @@ async fn a_fact_created_and_redacted_after_the_backup_is_invisible_to_the_compar
         let delta = scenario.delta("delta.json", &[revocation]);
         let restored = scenario.restore("restored", &delta);
         restored.assert_restored(fact.label, 1);
+        scrub_restored_dir(&restored.data()).await;
         let decision = StartupGate::new(&restored.data(), Some(&scenario.live))
             .evaluate()
             .await
@@ -1872,6 +1898,7 @@ async fn an_environment_drift_recorded_after_the_restore_quarantines_the_directo
     scenario.take_backup().await;
     let restored = scenario.restore_without_events("restored");
     restored.assert_restored("before the drift", 0);
+    scrub_restored_dir(&restored.data()).await;
     let verified = StartupGate::new(&restored.data(), Some(&scenario.live))
         .evaluate()
         .await
@@ -1925,7 +1952,15 @@ fn private_input_v2_fact() -> Fact {
 fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list() {
     let script = std::fs::read_to_string(RESTORE_SCRIPT).unwrap();
     let not_protected = python_tuple(&script, "NOT_PROTECTED_SCHEMAS = (");
-    assert_eq!(not_protected, [PRIVATE_INPUT_SCHEMA_V2]);
+    assert_eq!(
+        not_protected,
+        [
+            PRIVATE_INPUT_SCHEMA_V2,
+            evo_storage::views::FINDING_ACK_SCHEMA,
+            evo_engine::delivery_surface::DELIVERY_SURFACE_SCHEMA,
+            evo_engine::delivery_surface::DELIVERY_SURFACE_SELECTION_SCHEMA,
+        ]
+    );
     let protected = &script[script.find("def protected_facts").unwrap()..];
     let protected = &protected[..protected.find("def verify_delta").unwrap()];
     let in_script = python_tuple(protected, "schema in (");
@@ -1937,6 +1972,10 @@ fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list()
         );
         assert!(
             !PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema.as_str()),
+            "{schema}"
+        );
+        assert!(
+            !PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema.as_str()),
             "{schema}"
         );
     }
@@ -1973,17 +2012,20 @@ async fn an_older_backup_with_a_private_input_v2_restores_and_the_revocation_cle
     restored.assert_restored("private input v2 cleared after the backup", 1);
 
     // The backup predates the revocation, so the row is back, with the source
-    // revoked and its cleanup still to run.
+    // revoked, pending-scrub marker blocking Store::open, and its cleanup still to run.
+    assert!(Store::open(&restored.data()).await.is_err());
     assert_eq!(
-        read_object(&restored.data(), fact.kind, &fact.id).await,
+        read_object_for_scrub(&restored.data(), fact.kind, &fact.id).await,
         Some(fact.body.clone())
     );
     assert!(
-        read_object(&restored.data(), "tombstone", SOURCE_RUN)
+        read_object_for_scrub(&restored.data(), "tombstone", SOURCE_RUN)
             .await
             .is_some()
     );
-    let store = Store::open(&restored.data()).await.unwrap();
+    let store = Store::open_for_restore_scrub(&restored.data())
+        .await
+        .unwrap();
     let admin = admin();
     let mut status = LifecycleStore::cleanup_status(&admin, &store, &job_id)
         .await
@@ -1999,6 +2041,7 @@ async fn an_older_backup_with_a_private_input_v2_restores_and_the_revocation_cle
     }
     assert_eq!(status.state, CleanupState::Complete, "{status:?}");
     store.close().await;
+    scrub_restored_dir(&restored.data()).await;
     assert_input_cleared(&restored.data(), &fact).await;
     assert!(
         read_object(&restored.data(), "tombstone", SOURCE_RUN)

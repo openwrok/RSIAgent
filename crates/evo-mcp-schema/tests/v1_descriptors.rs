@@ -71,7 +71,9 @@ fn v1_model_tools_match_frozen_goldens_byte_for_byte_and_stay_under_budget() {
     let source = v1_tool_source().expect("v1_tool_source must validate");
     assert_eq!(source.schema_version, TOOL_SOURCE_SCHEMA);
     assert_eq!(source.domain, "mcp_protocol");
+    assert_eq!(source.producer_id, "rmcp.ToolRouter.list_all");
     assert_eq!(source.producer_id, MCP_TOOL_SOURCE_PRODUCER_ID);
+    assert_eq!(source.producer_version, "rmcp-3.9.0");
     assert_eq!(source.producer_version, MCP_TOOL_SOURCE_PRODUCER_VERSION);
     assert_eq!(source.definitions.len(), 4);
     assert_eq!(v1_tool_descriptors().unwrap(), source.definitions);

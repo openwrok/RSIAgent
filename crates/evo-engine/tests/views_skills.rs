@@ -196,6 +196,7 @@ async fn setup_active_skill(profile_id: &str, skill: SkillSnapshot) -> ActiveFix
         expected_parent_release_id: None,
         expected_pointer_epoch: 0,
         state: PersistentReleaseState::Active,
+        delivery_environment_digest: None,
     };
     let pointer_id = format!("profile-pointer-{profile_id}");
     let pointer = PersistentProfilePointer {

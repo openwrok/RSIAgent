@@ -384,6 +384,68 @@ fn preserves_old_facts(before: &Value, after: &Value) {
         assert!(old["columns"] == new["columns"], "columns changed");
         let old_rows = old["rows"].as_array().unwrap();
         let new_rows = new["rows"].as_array().unwrap();
+        if name == "view_candidate_index" {
+            // Recompute appends a derived formal report without touching any
+            // business fact; only the read-only candidate projection's latest
+            // report link may advance to a newly appended view_report_index row.
+            let cols = old["columns"].as_array().unwrap();
+            let col = |target: &str| {
+                cols.iter()
+                    .position(|c| c.as_str() == Some(target))
+                    .unwrap_or_else(|| panic!("missing column {target} in view_candidate_index"))
+            };
+            let ns_idx = col("namespace");
+            let report_id_idx = col("report_id");
+            let report_digest_idx = col("report_digest");
+            let report_table = table(after, "view_report_index");
+            let rep_cols = report_table["columns"].as_array().unwrap();
+            let rep_col = |target: &str| {
+                rep_cols
+                    .iter()
+                    .position(|c| c.as_str() == Some(target))
+                    .unwrap()
+            };
+            let rep_ns_idx = rep_col("namespace");
+            let rep_id_idx = rep_col("report_id");
+            let rep_digest_idx = rep_col("report_digest");
+            let after_reports = report_table["rows"].as_array().unwrap();
+            assert_eq!(
+                old_rows.len(),
+                new_rows.len(),
+                "recompute added or removed view_candidate_index rows"
+            );
+            for row in old_rows {
+                let successor = new_rows
+                    .iter()
+                    .find(|v| v[0] == row[0])
+                    .expect("view_candidate_index rowid disappeared");
+                let old_vals = row[1].as_array().unwrap();
+                let new_vals = successor[1].as_array().unwrap();
+                for idx in 0..old_vals.len() {
+                    if idx == report_id_idx || idx == report_digest_idx {
+                        continue;
+                    }
+                    assert_eq!(
+                        old_vals[idx], new_vals[idx],
+                        "view_candidate_index immutable column or state changed at index {idx}"
+                    );
+                }
+                if old_vals[report_id_idx] != new_vals[report_id_idx]
+                    || old_vals[report_digest_idx] != new_vals[report_digest_idx]
+                {
+                    assert!(
+                        after_reports.iter().any(|rep| {
+                            let vals = rep[1].as_array().unwrap();
+                            vals[rep_ns_idx] == new_vals[ns_idx]
+                                && vals[rep_id_idx] == new_vals[report_id_idx]
+                                && vals[rep_digest_idx] == new_vals[report_digest_idx]
+                        }),
+                        "updated view_candidate_index report link does not match view_report_index"
+                    );
+                }
+            }
+            continue;
+        }
         assert!(
             old_rows.iter().all(|row| new_rows.contains(row)),
             "old rowid/typed bytes changed"
@@ -1451,6 +1513,29 @@ async fn current_diagnostic_semantics_do_not_grant_promotion_authority() {
         "rsia.formal_evaluation.v3"
     );
     let before = image(&fx.db_path);
+    let hex_text = |s: &str| {
+        let encoded: String = s.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        json!(["text", encoded])
+    };
+    // Live finalize_complete must already project both view_report_index and view_candidate_index.
+    let live_reports = table(&before, "view_report_index")["rows"]
+        .as_array()
+        .unwrap();
+    assert!(
+        live_reports.iter().any(|row| {
+            row[1][2] == hex_text(&fx.ticket_id) && row[1][10] == hex_text("active")
+        }),
+        "live finalize_complete did not project view_report_index: {live_reports:?}"
+    );
+    let live_candidates = table(&before, "view_candidate_index")["rows"]
+        .as_array()
+        .unwrap();
+    assert!(
+        live_candidates
+            .iter()
+            .any(|row| row[1][6] == hex_text(&fx.ticket_id)),
+        "live finalize_complete did not attach report_id to view_candidate_index: {live_candidates:?}"
+    );
     let derived =
         IndependentEvaluationControl::recompute_judgment(&fx.evaluator, &fx.store, &fx.ticket_id)
             .await
@@ -1496,6 +1581,16 @@ async fn current_diagnostic_semantics_do_not_grant_promotion_authority() {
     assert_eq!(payload["judgment"], source["payload"]["result"]);
     preserves_old_facts(&before, &image(&fx.db_path));
     let stable = image(&fx.db_path);
+    // Recomputing judgment must attach the newly derived report_id to the candidate row.
+    let recomputed_candidates = table(&stable, "view_candidate_index")["rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(recomputed_candidates.len(), 1);
+    assert_eq!(
+        recomputed_candidates[0][1][2],
+        hex_text(&current_digest("candidate"))
+    );
+    assert_eq!(recomputed_candidates[0][1][6], hex_text(&derived));
     assert_eq!(
         IndependentEvaluationControl::recompute_judgment(&fx.evaluator, &fx.store, &derived)
             .await
@@ -1572,8 +1667,40 @@ async fn current_diagnostic_semantics_do_not_grant_promotion_authority() {
     assert_eq!(redacted["schema_version"], "rsia.redacted.v1");
     assert_eq!(redacted["original_digest"], hash(derived_body.as_bytes()));
     assert_eq!(redacted["metadata"]["source_ticket_id"], fx.ticket_id);
+    let redacted_candidate: Value = session
+        .need(&admin, "artifact", &current_digest("candidate"))
+        .await
+        .unwrap();
+    assert_eq!(redacted_candidate["schema_version"], "rsia.redacted.v1");
     session.commit().await.unwrap();
-    assert!(image(&fx.db_path)["calls"] == before["calls"]);
+    let after_cleanup = image(&fx.db_path);
+    assert!(after_cleanup["calls"] == before["calls"]);
+    // Candidate projection row is marked revoked because the candidate's own source
+    // (`formal-fixture-source`) was revoked and the candidate node itself was redacted.
+    let cleaned_candidates = table(&after_cleanup, "view_candidate_index")["rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cleaned_candidates.len(), 1);
+    assert_eq!(
+        cleaned_candidates[0][1][2],
+        hex_text(&current_digest("candidate"))
+    );
+    assert_eq!(
+        cleaned_candidates[0][1][10],
+        hex_text("revoked"),
+        "candidate whose own source was revoked must be marked revoked: {cleaned_candidates:?}"
+    );
+    let cleaned_reports = table(&after_cleanup, "view_report_index")["rows"]
+        .as_array()
+        .unwrap();
+    for expected_id in [&fx.ticket_id, &derived] {
+        assert!(
+            cleaned_reports.iter().any(|row| {
+                row[1][2] == hex_text(expected_id) && row[1][10] == hex_text("revoked")
+            }),
+            "report projection row for {expected_id} not marked revoked: {cleaned_reports:?}"
+        );
+    }
     fx.store.close().await;
 }
 
@@ -1872,6 +1999,7 @@ async fn restore_retains_judgment_versions_and_spent_facts_without_reopening_exe
         .arg(&delta)
         .arg("--trusted-revocations-db")
         .arg(&fx.path)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     assert!(
@@ -1880,6 +2008,20 @@ async fn restore_retains_judgment_versions_and_spent_facts_without_reopening_exe
         String::from_utf8_lossy(&output.stderr)
     );
     let path = restored.join("rsia.sqlite3");
+    assert!(Store::open(&path).await.is_err());
+    let pre_scrub_image = image(&path);
+    assert!(pre_scrub_image["calls"] == before["calls"]);
+    assert!(
+        restore_logical_tables(&pre_scrub_image) == restore_logical_tables(&before),
+        "actual restore changed stored column types/raw bytes/accounting/audit/sequence"
+    );
+    {
+        let scrub_store = Store::open_for_restore_scrub(&path).await.unwrap();
+        evo_storage::memory::scrub::restore_scrub(&scrub_store)
+            .await
+            .unwrap();
+        scrub_store.close().await;
+    }
     let store = Store::open(&path).await.unwrap();
     assert_eq!(store.integrity().await.unwrap(), "ok");
     let mut session = store.session().await.unwrap();
@@ -1905,10 +2047,6 @@ async fn restore_retains_judgment_versions_and_spent_facts_without_reopening_exe
     session.commit().await.unwrap();
     let restored_image = image(&path);
     assert!(restored_image["calls"] == before["calls"]);
-    assert!(
-        restore_logical_tables(&restored_image) == restore_logical_tables(&before),
-        "actual restore changed stored column types/raw bytes/accounting/audit/sequence"
-    );
     assert_eq!(
         IndependentEvaluationControl::recompute_judgment(&fx.evaluator, &store, &id)
             .await

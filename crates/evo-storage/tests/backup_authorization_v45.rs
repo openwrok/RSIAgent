@@ -137,7 +137,7 @@ async fn authorized_backup_keeps_v2_manifest_and_full_snapshot() {
     let value: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(value.as_object().unwrap().len(), 7);
     let manifest: BackupManifest = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(manifest.schema_version, "rsia.backup.v2");
+    assert_eq!(manifest.schema_version, "rsia.backup.v3");
     assert!(manifest.complete);
     assert_eq!(manifest.watermarks.len(), 2);
     assert!(!manifest.migrations.is_empty());

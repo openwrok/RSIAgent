@@ -280,4 +280,24 @@ mod tests {
             assert!(!step.starts_with("SCAN o"), "{plan:?}");
         }
     }
+
+    #[test]
+    fn service_run_archive_body_refuses_an_array_of_the_field_values() {
+        let array = json!([
+            SERVICE_RUN_ARCHIVE_SCHEMA,
+            "run-1",
+            "agent",
+            "snapshot-1",
+            1,
+            "a".repeat(64),
+            1000,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+        ]);
+        assert!(service_run_archive_body(&array).is_none());
+    }
 }

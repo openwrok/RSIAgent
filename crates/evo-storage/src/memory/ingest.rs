@@ -6,15 +6,17 @@
 //! failure of any step leaves every table as it was.
 use super::banks::{CountDelta, DiffOp, MemoryBank, admit, is_session_scope};
 use super::error::MemoryError;
-use super::ids::{content_sha256, extracted_record_id, lineage_id, thread_id};
+use super::ids::{content_sha256, extracted_record_id, lineage_id, session_scope_id, thread_id};
 use super::tokens::memory_tokens_v1;
-use crate::memory::run_archive::SERVICE_RUN_ARCHIVE_SCHEMA;
-use crate::revocation::{MAX_UPSTREAM_CLOSURE_NODES, registered_source_in_tx};
-use crate::{CLOSURE_FROM_ROOTS, Session, internal};
-use evo_core::capacity::{
-    MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MAX_ECHO_SPANS_BYTES, MemoryLimit,
+use crate::memory::run_archive::{SERVICE_RUN_ARCHIVE_SCHEMA, service_run_archive_body};
+use crate::revocation::{
+    MAX_UPSTREAM_CLOSURE_NODES, ServiceRunIngress, registered_source_in_tx, service_run_body,
+    valid_service_run_source,
 };
+use crate::{CLOSURE_FROM_ROOTS, Session, Store, internal};
+use evo_core::capacity::{MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MemoryLimit};
 use evo_core::evidence::RevocableSourceKind;
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Result, Role, identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,6 +28,8 @@ type MemoryResult<T> = std::result::Result<T, MemoryError>;
 const OPERATION: &str = "memory.ingest_trace";
 const TOKENIZER_VERSION: &str = "memory_tokens_v1";
 const MAX_CANDIDATES: usize = 16;
+const MAX_GAP_REASONS: usize = 64;
+const MAX_LABEL_BYTES: usize = 128;
 const MAX_INHERITED_BYTES: usize = 1_200;
 const MAX_RESPONSE_BYTES: usize = 65_536;
 const MAX_STEP_KEY_CHARS: usize = 128;
@@ -137,6 +141,53 @@ struct Planned<'a> {
     inherited: Option<String>,
 }
 
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+fn valid_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_LABEL_BYTES && value.bytes().all(is_token_byte)
+}
+
+fn valid_ingest_gap_reason(reason: &str) -> bool {
+    if reason.is_empty() || reason.len() > MAX_LABEL_BYTES {
+        return false;
+    }
+    if let Some(rest) = reason.strip_prefix("echo_") {
+        return match rest.split_once(':') {
+            Some((kind, detail)) => {
+                !kind.is_empty()
+                    && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && valid_token(detail)
+            }
+            None => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+        };
+    }
+    if let Some(rest) = reason
+        .strip_prefix("orphan_tool_result:")
+        .or_else(|| reason.strip_prefix("candidates_truncated:"))
+    {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = reason
+        .strip_prefix("output_tripwire:")
+        .or_else(|| reason.strip_prefix("fragment_budget_skipped:"))
+    {
+        return valid_token(rest);
+    }
+    false
+}
+
+fn valid_code_round_gap_reason(reason: &str) -> bool {
+    if reason.is_empty() || reason.len() > MAX_LABEL_BYTES {
+        return false;
+    }
+    match reason.split_once(':') {
+        Some((head, tail)) => valid_token(head) && valid_token(tail),
+        None => valid_token(reason),
+    }
+}
+
 fn check_code_round(round: &CodeRoundInput) -> Result<()> {
     let digest =
         |d: &str| d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -150,7 +201,12 @@ fn check_code_round(round: &CodeRoundInput) -> Result<()> {
         && matches!(side, "pre" | "post" | "none")
         && (side == "none") == round.worktree_state_sha256.is_none()
         && digests.into_iter().flatten().all(|d| digest(d))
-        && !(round.exact_replayable && round.redacted_patch_sha256.is_some());
+        && !(round.exact_replayable && round.redacted_patch_sha256.is_some())
+        && round.gap_reasons.len() <= MAX_GAP_REASONS
+        && round
+            .gap_reasons
+            .iter()
+            .all(|reason| valid_code_round_gap_reason(reason));
     if valid {
         Ok(())
     } else {
@@ -158,9 +214,146 @@ fn check_code_round(round: &CodeRoundInput) -> Result<()> {
     }
 }
 
-/// Anything that claims the archive schema, well formed or not, takes no ingest.
+/// Inputs to the read-only pre-extraction check for `POST /v1/host/memory/ingest_trace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestPreflightRequest {
+    pub bank_id: String,
+    pub bank_epoch_id: String,
+    pub ingest_id: String,
+    pub run_id: String,
+    pub scope_id: String,
+    pub payload_sha256: String,
+    pub actor_host_class: String,
+}
+
+/// Outcome of the read-only pre-extraction check (zero writes, no write lock held).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestPreflight {
+    /// Already committed with the same payload digest; return immediately with `replayed = true`.
+    Replayed(IngestResponse),
+    /// Eligible for off-lock extraction and the subsequent short write transaction.
+    Proceed { resolved_scope_id: String },
+}
+
+/// Valid archived service runs reach this check after `valid_service_run_source`
+/// admits them; malformed archive-shaped rows are already refused with 404.
 fn run_is_archived(run: &Value) -> bool {
     run["schema_version"] == SERVICE_RUN_ARCHIVE_SCHEMA
+}
+
+impl Store {
+    /// Read-only preflight before off-lock extraction (plan2:D-38, plan2:D-64,
+    /// plan2:RV-61, plan2:A1-05, plan2:A1-11). Acquires no SQLite write lock
+    /// and closes its read transaction before returning.
+    pub async fn preflight_memory_ingest(
+        &self,
+        ctx: &Context,
+        request: &IngestPreflightRequest,
+    ) -> MemoryResult<IngestPreflight> {
+        ctx.require(&[Role::Host])?;
+        identifier(&request.ingest_id)?;
+        identifier(&request.run_id)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN DEFERRED")
+            .await
+            .map_err(internal)?;
+        let result = preflight_memory_ingest_in_tx(&mut tx, ctx, request).await;
+        let _ = tx.rollback().await;
+        result
+    }
+}
+
+async fn preflight_memory_ingest_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    request: &IngestPreflightRequest,
+) -> MemoryResult<IngestPreflight> {
+    let run_body: Option<String> = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(ctx.namespace())
+    .bind(&request.run_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let Some(run_body) = run_body else {
+        return Err(Error::NotFound.into());
+    };
+    let run_value: Value = serde_json::from_str(&run_body).map_err(internal)?;
+    if !valid_service_run_source(tx, ctx.namespace(), &request.run_id, &run_value).await? {
+        return Err(Error::NotFound.into());
+    }
+    let run_host_class = if let Some(run) = service_run_body(&run_value) {
+        run.host_class
+    } else if let Some(archived) = service_run_archive_body(&run_value) {
+        archived.host_class
+    } else {
+        return Err(Error::NotFound.into());
+    };
+    if run_host_class.as_deref() != Some(request.actor_host_class.as_str()) {
+        return Err(Error::NotFound.into());
+    }
+    let bank_row = sqlx::query(
+        "SELECT bank_epoch_id, state, extraction_enabled FROM memory_banks WHERE bank_id=? AND namespace=?",
+    )
+    .bind(&request.bank_id)
+    .bind(ctx.namespace())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let Some(bank_row) = bank_row else {
+        return Err(Error::NotFound.into());
+    };
+    let bank_epoch_id: String = bank_row.try_get("bank_epoch_id").map_err(internal)?;
+    let bank_state: String = bank_row.try_get("state").map_err(internal)?;
+    let extraction_enabled: bool = bank_row.try_get("extraction_enabled").map_err(internal)?;
+    if bank_epoch_id != request.bank_epoch_id {
+        return Err(MemoryError::refused("epoch_mismatch"));
+    }
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT payload_sha256, first_response_json FROM memory_ingests WHERE bank_id=? AND bank_epoch_id=? AND ingest_id=?",
+    )
+    .bind(&request.bank_id)
+    .bind(&request.bank_epoch_id)
+    .bind(&request.ingest_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if let Some((payload_sha256, stored)) = existing {
+        if payload_sha256 != request.payload_sha256 {
+            return Err(MemoryError::refused("ingest_payload_mismatch"));
+        }
+        let mut first: IngestResponse = serde_json::from_str(&stored).map_err(internal)?;
+        first.replayed = true;
+        return Ok(IngestPreflight::Replayed(first));
+    }
+    if run_is_archived(&run_value) {
+        return Err(MemoryError::refused("run_archived"));
+    }
+    if bank_state == "archived" {
+        return Err(MemoryError::refused("bank_archived"));
+    }
+    if !extraction_enabled {
+        return Err(MemoryError::refused("extraction_disabled"));
+    }
+    let resolved_scope_id = if request.scope_id == "@session" {
+        let Some(owner) = run_value["owner"].as_str().filter(|s| !s.is_empty()) else {
+            return Err(MemoryError::refused("session_scope_unavailable"));
+        };
+        let Some(session_id) = run_value["session_id"].as_str().filter(|s| !s.is_empty()) else {
+            return Err(MemoryError::refused("session_scope_unavailable"));
+        };
+        session_scope_id(ctx.namespace(), owner, session_id)?
+    } else {
+        request.scope_id.clone()
+    };
+    Ok(IngestPreflight::Proceed { resolved_scope_id })
+}
+
+pub(super) fn has_indexable_tokens(texts: [Option<&str>; 3]) -> bool {
+    let body = texts.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    memory_tokens_v1(&body).doc_len > 0
 }
 
 fn inherited_block(previous_summary: &str) -> String {
@@ -173,39 +366,25 @@ fn inherited_block(previous_summary: &str) -> String {
     block
 }
 
-/// Validates `echo_spans_json` as a JSON array and bounds it to
-/// `MAX_ECHO_SPANS_BYTES` by dropping whole trailing elements deterministically
-/// (plan2:A1-05, plan2:A1-13).
-fn bound_echo_spans_json(raw: &str, already_truncated: bool) -> Result<(String, bool)> {
-    let items: Vec<Value> = serde_json::from_str(raw)
-        .map_err(|_| Error::Invalid("echo_spans_json: expected a JSON array".into()))?;
-    if raw.len() <= MAX_ECHO_SPANS_BYTES {
-        return Ok((raw.to_owned(), already_truncated));
-    }
-    let mut out = String::from("[");
-    let mut truncated = already_truncated;
-    for item in items {
-        let element = serde_json::to_string(&item).map_err(internal)?;
-        let comma = usize::from(out.len() > 1);
-        if out.len() + comma + element.len() + 1 > MAX_ECHO_SPANS_BYTES {
-            truncated = true;
-            break;
-        }
-        if comma == 1 {
-            out.push(',');
-        }
-        out.push_str(&element);
-    }
-    out.push(']');
-    Ok((out, truncated))
-}
-
 impl Session {
+    /// Persist extracted memory records in one short write transaction
+    /// (`plan2:D-36`, `plan2:D-37`, `plan2:D-38`, `plan2:D-40`, `plan2:A1-08`).
+    ///
+    /// Consumes one [`ExtractionPermit`] by value so production callers can
+    /// reach storage writes only when `EXTRACTION_RULES_FINAL` is `true`
+    /// (`plan2:D-39`, `plan2:A1-07`).
+    ///
+    /// Calling contract (`plan2:D-38`): `Store::session` (`begin`),
+    /// `ingest_memory_trace`, and `Session::commit` must run inside the same
+    /// timeout future so a timeout drops the `Session` (rolling back the
+    /// transaction) and never commits after the deadline expires.
     pub async fn ingest_memory_trace(
         &mut self,
+        permit: ExtractionPermit,
         ctx: &Context,
         input: &IngestInput,
     ) -> MemoryResult<IngestResponse> {
+        let _ = permit;
         self.savepoint("SAVEPOINT memory_ingest").await?;
         let outcome = self.ingest_steps(ctx, input).await;
         if outcome.is_err() {
@@ -241,15 +420,40 @@ impl Session {
             );
         }
 
+        if input.gap_reasons.len() > MAX_GAP_REASONS
+            || !input
+                .gap_reasons
+                .iter()
+                .all(|reason| valid_ingest_gap_reason(reason))
+        {
+            return Err(Error::Invalid("invalid gap_reasons".into()).into());
+        }
+        if !input.redactions.keys().all(|key| valid_token(key)) {
+            return Err(Error::Invalid("invalid redactions".into()).into());
+        }
         if let Some(round) = &input.code_round {
             check_code_round(round)?;
         }
-        let (echo_spans_json, echo_spans_truncated) =
-            bound_echo_spans_json(&input.echo_spans_json, input.echo_spans_truncated)?;
 
-        // A run without a host class belongs to no host.
-        let run: Value = self.need(ctx, "artifact", &input.run_id).await?;
-        if run["host_class"].as_str() != Some(input.actor_host_class.as_str()) {
+        // Single-identity mode (runs without host_class) cannot write memory
+        // until the actor_host_class contract is settled; keep returning 404.
+        let run_value: Value = self.need(ctx, "artifact", &input.run_id).await?;
+        if !valid_service_run_source(&mut self.tx, ctx.namespace(), &input.run_id, &run_value)
+            .await?
+        {
+            return Err(Error::NotFound.into());
+        }
+        let (run_host_class, source_ingress) = if let Some(run) = service_run_body(&run_value) {
+            (run.host_class, run.ingress.map(ServiceRunIngress::as_str))
+        } else if let Some(archived) = service_run_archive_body(&run_value) {
+            (
+                archived.host_class,
+                archived.ingress.map(ServiceRunIngress::as_str),
+            )
+        } else {
+            return Err(Error::NotFound.into());
+        };
+        if run_host_class.as_deref() != Some(input.actor_host_class.as_str()) {
             return Err(Error::NotFound.into());
         }
         let bank = self.memory_bank(ctx, &input.bank_id).await?;
@@ -259,7 +463,7 @@ impl Session {
         if let Some(first) = self.first_ingest_response(input).await? {
             return Ok(first);
         }
-        if run_is_archived(&run) {
+        if run_is_archived(&run_value) {
             return Err(MemoryError::refused("run_archived"));
         }
         if bank.archived {
@@ -268,10 +472,6 @@ impl Session {
         if !bank.extraction_enabled {
             return Err(MemoryError::refused("extraction_disabled"));
         }
-        let source_ingress = match &run["ingress"] {
-            Value::Null => None,
-            value => Some(value.as_str().ok_or(Error::Internal)?),
-        };
         let run_root = ("artifact", input.run_id.as_str());
         // A closure too large to walk cannot be shown to be free of revocation.
         if !self
@@ -287,16 +487,8 @@ impl Session {
         let planned = self
             .plan_records(ctx, &bank, input, &mut gap_reasons)
             .await?;
-        self.write_ingest(
-            ctx,
-            input,
-            source_ingress,
-            planned,
-            gap_reasons,
-            &echo_spans_json,
-            echo_spans_truncated,
-        )
-        .await
+        self.write_ingest(ctx, input, source_ingress, planned, gap_reasons)
+            .await
     }
 
     async fn first_ingest_response(
@@ -446,14 +638,19 @@ impl Session {
         Ok((rows.len() as u64) < limit)
     }
 
-    async fn require_unrevoked(&mut self, ctx: &Context, root: (&str, &str)) -> MemoryResult<()> {
+    async fn is_revoked(&mut self, ctx: &Context, root: (&str, &str)) -> Result<bool> {
         let roots = [(root.0.to_string(), root.1.to_string())];
-        match self
+        Ok(self
             .revocation_upstream(ctx, &roots, MAX_UPSTREAM_CLOSURE_NODES)
             .await?
-        {
-            Some(_) => Err(MemoryError::refused("source_revoked")),
-            None => Ok(()),
+            .is_some())
+    }
+
+    async fn require_unrevoked(&mut self, ctx: &Context, root: (&str, &str)) -> MemoryResult<()> {
+        if self.is_revoked(ctx, root).await? {
+            Err(MemoryError::refused("source_revoked"))
+        } else {
+            Ok(())
         }
     }
 
@@ -568,8 +765,8 @@ impl Session {
                 if self
                     .closure_below(ctx, &[run_root, old_root], limits.record_upstream_nodes)
                     .await?
+                    && !self.is_revoked(ctx, old_root).await?
                 {
-                    self.require_unrevoked(ctx, old_root).await?;
                     inherited = old.narrative_summary.as_deref().map(inherited_block);
                 } else {
                     gap_reasons.push(format!("lineage_restarted:{lineage}"));
@@ -608,7 +805,6 @@ impl Session {
         Ok(planned)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn write_ingest(
         &mut self,
         ctx: &Context,
@@ -616,8 +812,6 @@ impl Session {
         source_ingress: Option<&str>,
         planned: Vec<Planned<'_>>,
         mut gap_reasons: Vec<String>,
-        echo_spans_json: &str,
-        echo_spans_truncated: bool,
     ) -> MemoryResult<IngestResponse> {
         let now = self.now_millis()?;
         let mut commit_seq_range = None;
@@ -665,7 +859,7 @@ impl Session {
             thread_id,
             round_seq,
             redactions: input.redactions.clone(),
-            echo_spans_truncated,
+            echo_spans_truncated: input.echo_spans_truncated,
             gap_reasons,
             replayed: false,
         };
@@ -694,8 +888,8 @@ impl Session {
         .bind(&input.role_tag)
         .bind(&input.payload_sha256)
         .bind(serde_json::to_string(&written).map_err(internal)?)
-        .bind(echo_spans_json)
-        .bind(echo_spans_truncated)
+        .bind(&input.echo_spans_json)
+        .bind(input.echo_spans_truncated)
         .bind(if response.records.is_empty() {
             "no_candidates"
         } else {

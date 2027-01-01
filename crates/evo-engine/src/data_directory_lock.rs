@@ -67,3 +67,19 @@ pub async fn mount_gate(
     let decision = gate.evaluate().await?;
     Ok((lock, decision))
 }
+
+/// Shared mount gate exclusively for offline `rsia restore-scrub`
+/// (`plan2:AM-47`, `plan2:LC-05`). Permits opening a database whose in-database
+/// pending-scrub marker (`PRAGMA user_version = 1`) is still set while keeping
+/// the double-evaluation OS lock protocol intact.
+pub async fn mount_gate_for_restore_scrub(
+    data: &Path,
+    trusted_revocations_db: Option<&Path>,
+) -> std::result::Result<(DataDirectoryLock, GateDecision), StartupGateError> {
+    let gate = StartupGate::new_for_restore_scrub(data, trusted_revocations_db);
+    gate.evaluate().await?;
+    let lock = DataDirectoryLock::acquire(data)
+        .map_err(|error| StartupGateError::Rejected(error.to_string()))?;
+    let decision = gate.evaluate().await?;
+    Ok((lock, decision))
+}

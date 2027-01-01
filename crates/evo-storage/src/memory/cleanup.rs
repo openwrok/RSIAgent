@@ -43,11 +43,12 @@ macro_rules! seen_by_snapshot {
 pub(super) use seen_by_snapshot;
 
 // The records that are not active from a commit_seq on, one index range per
-// state.
+// state. A snapshot sees a non-revoked record from its commit_seq up to, not
+// including, its ended_seq; a revoked record is never held by any snapshot.
 const INACTIVE_RECORDS: &str = concat!(
-    "WITH page AS (SELECT * FROM (SELECT record_id,commit_seq,ended_seq FROM memory_records WHERE bank_id=?1 AND state='superseded' AND commit_seq>=?2 ORDER BY commit_seq LIMIT ?3) UNION ALL SELECT * FROM (SELECT record_id,commit_seq,ended_seq FROM memory_records WHERE bank_id=?1 AND state='archived' AND commit_seq>=?2 ORDER BY commit_seq LIMIT ?3) UNION ALL SELECT * FROM (SELECT record_id,commit_seq,ended_seq FROM memory_records WHERE bank_id=?1 AND state='revoked' AND commit_seq>=?2 ORDER BY commit_seq LIMIT ?3) ORDER BY commit_seq LIMIT ?3) SELECT record_id,commit_seq,",
+    "WITH page AS (SELECT * FROM (SELECT record_id,commit_seq,ended_seq,state FROM memory_records WHERE bank_id=?1 AND state='superseded' AND commit_seq>=?2 ORDER BY commit_seq LIMIT ?3) UNION ALL SELECT * FROM (SELECT record_id,commit_seq,ended_seq,state FROM memory_records WHERE bank_id=?1 AND state='archived' AND commit_seq>=?2 ORDER BY commit_seq LIMIT ?3) UNION ALL SELECT * FROM (SELECT record_id,commit_seq,ended_seq,state FROM memory_records WHERE bank_id=?1 AND state='revoked' AND commit_seq>=?2 ORDER BY commit_seq LIMIT ?3) ORDER BY commit_seq LIMIT ?3) SELECT record_id,commit_seq,CASE WHEN r.state='revoked' THEN 0 ELSE ",
     seen_by_snapshot!("?1", "?4"),
-    " AS seen FROM page r ORDER BY commit_seq"
+    " END AS seen FROM page r ORDER BY commit_seq"
 );
 // Postings of the listed records, in the order of the list. Without the index
 // hint every record reads all postings of the bank.
