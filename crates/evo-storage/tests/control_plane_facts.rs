@@ -1248,8 +1248,11 @@ fn ag163_preserves_original_rows(
         }
         serde_json::Value::Object(expected)
     }
-    // The one object outside the source closure that cleanup may rewrite: the
-    // compiled bundle record named by a release candidate inside it (A0A-19).
+    // The two objects outside the reverse-dependency closure that cleanup may
+    // rewrite:
+    // 1. The compiled bundle record named by a release candidate in scope (A0A-19).
+    // 2. The execution output artifact (`evaluation_execution_output_v1`) named
+    //    by an `execution_receipt_v2` in scope (`plan2:D-124`).
     fn closure_candidate_bundle(
         objects: &serde_json::Value,
         namespace: &str,
@@ -1316,6 +1319,32 @@ fn ag163_preserves_original_rows(
             break;
         }
     }
+    let allowed_receipt_outputs: std::collections::BTreeSet<String> = objects["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| {
+            if text(column(objects, row, "namespace")) != namespace {
+                return None;
+            }
+            let row_kind = text(column(objects, row, "kind"));
+            let row_id = text(column(objects, row, "id"));
+            if row_kind != "artifact" || !scope.contains(&(row_kind, row_id)) {
+                return None;
+            }
+            let body: serde_json::Value =
+                serde_json::from_str(&text(column(objects, row, "body"))).unwrap();
+            if body["schema_version"].as_str() == Some("rsia.typed_artifact_envelope.v1")
+                && body["record_kind"].as_str() == Some("execution_receipt_v2")
+            {
+                body["payload"]["output_artifact_id"]
+                    .as_str()
+                    .map(|out_id| ag163_sid("evaluation_execution_output_v1", out_id))
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut changed_protected = BTreeMap::new();
     let mut actual_formal_in_scope = false;
     for old in before["tables"].as_array().unwrap() {
@@ -1387,6 +1416,7 @@ fn ag163_preserves_original_rows(
                 assert!(
                     row_namespace == namespace
                         && (scope.contains(&(kind.clone(), id.clone()))
+                            || (kind == "artifact" && allowed_receipt_outputs.contains(&id))
                             || closure_candidate_bundle(old, &namespace, &scope, &kind, &id)),
                     "cleanup rewrote an object outside the actual original source closure"
                 );
@@ -2127,7 +2157,19 @@ async fn the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names
     let cleared = ag163_body(&fx.store, &admin, "artifact", &bundle).await;
     assert!(cleared.contains("rsia.redacted.v1") && !cleared.contains(&skill));
     let after = ag163_image(&fx.path);
-    ag163_preserves_original_rows(&before, &after);
+    let changed = ag163_preserves_original_rows(&before, &after);
+    let redacted_outputs = changed
+        .values()
+        .flatten()
+        .filter(|body| {
+            body["schema_version"] == "rsia.redacted.v1"
+                && body["metadata"]["record_kind"] == "evaluation_execution_output_v1"
+        })
+        .count();
+    assert_eq!(
+        redacted_outputs, 122,
+        "every execution output named by an in-scope receipt must be redacted"
+    );
 
     let hex = |value: &str| {
         value
@@ -2204,14 +2246,81 @@ async fn the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names
             names(current, &two),
         ),
     ];
-    // Records that only look like the excepted one, each rewritten by cleanup.
+    let receipt_namer = |record_kind: &str, out_id: &str| {
+        Some(json!({
+            "schema_version": "rsia.typed_artifact_envelope.v1",
+            "record_kind": record_kind,
+            "payload": {"output_artifact_id": out_id}
+        }))
+    };
+    let output_decoy_out_ids = [
+        "out-outside-receipt",
+        "out-wrong-record-kind",
+        "out-other-ns",
+    ];
+    let extra_namers = [
+        // Outside the closure.
+        forge(
+            "900201",
+            "artifact",
+            "outside-receipt",
+            namespace,
+            receipt_namer("execution_receipt_v2", output_decoy_out_ids[0]),
+        ),
+        // Wrong record kind on an in-scope artifact id.
+        forge(
+            "900202",
+            "artifact",
+            candidate,
+            namespace,
+            receipt_namer("execution_receipt_v99", output_decoy_out_ids[1]),
+        ),
+        // Another namespace.
+        forge(
+            "900203",
+            "artifact",
+            candidate,
+            "another-namespace",
+            receipt_namer("execution_receipt_v2", output_decoy_out_ids[2]),
+        ),
+    ];
+    // Records that only look like the excepted ones, each rewritten by cleanup.
     let named = |digest: &str| format!("formal-bundle-{digest}");
+    let out_sid = |out_id: &str| ag163_sid("evaluation_execution_output_v1", out_id);
     for decoy in [
         forge("900001", "artifact", &named(&zero), namespace, None),
         forge("900002", "artifact", &named(&one), namespace, None),
         forge("900003", "artifact", &named(&two), namespace, None),
         forge("900004", "artifact", &bundle, "another-namespace", None),
         forge("900005", "candidate", &bundle, namespace, None),
+        forge(
+            "900006",
+            "artifact",
+            &out_sid(output_decoy_out_ids[0]),
+            namespace,
+            None,
+        ),
+        forge(
+            "900007",
+            "artifact",
+            &out_sid(output_decoy_out_ids[1]),
+            namespace,
+            None,
+        ),
+        forge(
+            "900008",
+            "artifact",
+            &out_sid(output_decoy_out_ids[2]),
+            namespace,
+            None,
+        ),
+        forge(
+            "900009",
+            "artifact",
+            &out_sid(output_decoy_out_ids[0]),
+            "another-namespace",
+            None,
+        ),
     ] {
         let mut rewritten = decoy.clone();
         rewritten[1][body_at] = json!(["text", hex("{}")]);
@@ -2222,6 +2331,7 @@ async fn the_closure_exception_admits_only_the_bundle_a_candidate_in_scope_names
         ] {
             let rows = image["tables"][table]["rows"].as_array_mut().unwrap();
             rows.extend(namers.iter().cloned());
+            rows.extend(extra_namers.iter().cloned());
             rows.push(last.clone());
         }
         let refused = std::panic::catch_unwind(|| {

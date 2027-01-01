@@ -3104,6 +3104,75 @@ impl Session {
         }
     }
 
+    /// Ensures the reserved call registers the complete formal source closure
+    /// before dispatch. If no reference exists yet, verifies liveness and
+    /// writes `rsia.budget_call_ref.v1` with all `source_ids`; if a reference
+    /// already exists with a different source set, refuses without overwriting
+    /// it (`plan2:D-124`).
+    pub async fn ensure_budget_call_sources_before_dispatch(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        call_id: &str,
+        source_ids: &[String],
+    ) -> Result<()> {
+        let mut savepoint = (&mut self.tx).begin().await.map_err(internal)?;
+        let result: Result<()> = async {
+            let source_ids = canonical_source_ids(source_ids)?;
+            let call = load_call(&mut savepoint, billing_scope, call_id)
+                .await?
+                .ok_or(Error::NotFound)?;
+            require_call_access(&mut savepoint, ctx, &call).await?;
+            if source_closure_blocked(&mut savepoint, ctx.namespace(), &source_ids).await? {
+                return Err(BudgetPreDispatchRefusal::SourceRevoked.into_reservation_error());
+            }
+            if !source_ids.is_empty() {
+                ensure_budget_call_ref(&mut savepoint, ctx, &call, &source_ids).await?;
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                savepoint.commit().await.map_err(internal)?;
+                Ok(())
+            }
+            Err(err) => {
+                savepoint.rollback().await.map_err(internal)?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Returns whether the budget call's registered source closure is revoked
+    /// or its stored artifacts have already been redacted for source revocation
+    /// (`plan2:D-124`).
+    pub async fn is_budget_call_source_revoked(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        call_id: &str,
+    ) -> Result<bool> {
+        let call = load_call(&mut self.tx, billing_scope, call_id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        require_call_access(&mut self.tx, ctx, &call).await?;
+        if call.response_block_reason.as_deref() == Some(SOURCE_REVOKED)
+            || call
+                .request_artifact
+                .as_ref()
+                .is_some_and(|a| a.schema_version == "rsia.redacted.v1")
+        {
+            return Ok(true);
+        }
+        match legacy_call_sources(&mut self.tx, &call).await? {
+            LegacyCallSources::Named(ids) => {
+                source_closure_blocked(&mut self.tx, ctx.namespace(), &ids).await
+            }
+            LegacyCallSources::Unverifiable => Ok(false),
+        }
+    }
+
     /// Refences an expired reserved call in the caller's transaction. Success
     /// releases only the savepoint; an error rolls back the lease update and
     /// its event even if the caller later commits the outer Session.
@@ -4312,6 +4381,33 @@ pub(crate) async fn redact_budget_call_content_in_tx(
         SOURCE_REVOKED,
     )
     .await
+}
+
+/// Redacts a legacy budget call reached via `rsia.budget_call_ref.v1` only
+/// when it still holds unredacted content or a usable response, so repeated
+/// visits after direct budget scanning stay idempotent (`plan2:D-124`).
+pub(crate) async fn redact_budget_call_content_if_needed_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    call: &BudgetCallRecord,
+) -> Result<bool> {
+    let needs_redaction = [
+        &call.request_artifact,
+        &call.transport_artifact,
+        &call.response_artifact,
+    ]
+    .into_iter()
+    .any(|artifact| {
+        artifact
+            .as_ref()
+            .is_some_and(|a| a.schema_version != "rsia.redacted.v1")
+    }) || call.response_usable == Some(true);
+    if !needs_redaction {
+        return Ok(false);
+    }
+    redact_budget_call_content_in_tx(tx, ctx, &call.billing_scope, &call.call_id, SOURCE_REVOKED)
+        .await?;
+    Ok(true)
 }
 
 /// New-mode cleanup reports only actual content/flag changes as progress.
@@ -6597,6 +6693,150 @@ pub(crate) enum RegisteredCallSources {
 /// closure, and fall back to the persisted request only when there is no reference.
 /// It also tells the cleanup whether the stored reference is the call's own
 /// (`RegisteredCallSources::Unqualified`), before the cleanup reads its closure.
+/// Outcome of validating a frontier `rsia.budget_call_ref.v1` object against
+/// `root_budget_calls` (`plan2:D-124`).
+pub(crate) enum VerifiedBudgetCallRef {
+    /// Strict `BudgetCallRef` whose canonical `budget-ref-<32hex>` identity
+    /// binds an existing `root_budget_calls` row in `ctx.namespace()`.
+    Verified {
+        call: Box<BudgetCallRecord>,
+        source_ids: Vec<String>,
+    },
+    /// Invalid or tampered reference. `owned_by_live_unredacted_request_call`
+    /// is `true` iff `node.id` is the canonical `budget-ref-<32hex>` id of a
+    /// `root_budget_calls` row in `ctx.namespace()` carrying an unredacted
+    /// `request_artifact`, which `__budget_scan` / `redact_late_budget_calls`
+    /// is guaranteed to visit and isolate as `unreadable_budget_call_ref:<schema>`.
+    Unverifiable {
+        owned_by_live_unredacted_request_call: bool,
+    },
+}
+
+async fn node_owned_by_live_unredacted_request_call_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    node: &crate::lifecycle::TypedObjectRef,
+    hinted: Option<(&str, &str)>,
+) -> Result<bool> {
+    if node.kind != "artifact" {
+        return Ok(false);
+    }
+    if let Some((billing_scope, call_id)) = hinted
+        && identifier(billing_scope).is_ok()
+        && identifier(call_id).is_ok()
+    {
+        let digest = fingerprint(&(
+            "rsia.budget_call_ref.v1",
+            ctx.namespace(),
+            billing_scope,
+            call_id,
+        ))?;
+        let expected_id = format!("budget-ref-{}", &digest[..32]);
+        if node.id == expected_id
+            && let Some(call) = load_call(tx, billing_scope, call_id).await?
+            && call.namespace == ctx.namespace()
+            && call
+                .request_artifact
+                .as_ref()
+                .is_some_and(|a| a.schema_version != "rsia.redacted.v1")
+        {
+            return Ok(true);
+        }
+    }
+    let rows = sqlx::query(
+        "SELECT billing_scope, call_id FROM root_budget_calls
+         WHERE namespace=? AND request_artifact_body IS NOT NULL
+           AND request_artifact_schema!='rsia.redacted.v1'",
+    )
+    .bind(ctx.namespace())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    for row in rows {
+        let billing_scope: String = row.try_get("billing_scope").map_err(internal)?;
+        let call_id: String = row.try_get("call_id").map_err(internal)?;
+        let digest = fingerprint(&(
+            "rsia.budget_call_ref.v1",
+            ctx.namespace(),
+            &billing_scope,
+            &call_id,
+        ))?;
+        if node.id == format!("budget-ref-{}", &digest[..32]) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Verifies that a frontier `rsia.budget_call_ref.v1` object strictly decodes,
+/// matches its canonical `budget-ref-<32hex>` identity for `ctx.namespace()`,
+/// and binds an existing `root_budget_calls` row in the same namespace
+/// (`plan2:D-124`).
+pub(crate) async fn verified_call_for_budget_ref_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    node: &crate::lifecycle::TypedObjectRef,
+    body: &str,
+) -> Result<VerifiedBudgetCallRef> {
+    if node.kind != "artifact" || body.len() > 256 * 1024 {
+        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, None).await?;
+        return Ok(VerifiedBudgetCallRef::Unverifiable {
+            owned_by_live_unredacted_request_call: owned,
+        });
+    }
+    let Some(reference) = crate::lifecycle::parse_strict_json(body)
+        .ok()
+        .and_then(|value| serde_json::from_value::<BudgetCallRef>(value).ok())
+    else {
+        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, None).await?;
+        return Ok(VerifiedBudgetCallRef::Unverifiable {
+            owned_by_live_unredacted_request_call: owned,
+        });
+    };
+    let hinted = Some((reference.billing_scope.as_str(), reference.call_id.as_str()));
+    if reference.schema_version != "rsia.budget_call_ref.v1"
+        || reference.namespace != ctx.namespace()
+        || identifier(&reference.billing_scope).is_err()
+        || identifier(&reference.call_id).is_err()
+        || !canonical_source_ids(&reference.source_ids)
+            .is_ok_and(|canonical| canonical == reference.source_ids)
+    {
+        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, hinted).await?;
+        return Ok(VerifiedBudgetCallRef::Unverifiable {
+            owned_by_live_unredacted_request_call: owned,
+        });
+    }
+    let digest = fingerprint(&(
+        "rsia.budget_call_ref.v1",
+        ctx.namespace(),
+        &reference.billing_scope,
+        &reference.call_id,
+    ))?;
+    let expected_id = format!("budget-ref-{}", &digest[..32]);
+    if reference.id != node.id || node.id != expected_id {
+        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, hinted).await?;
+        return Ok(VerifiedBudgetCallRef::Unverifiable {
+            owned_by_live_unredacted_request_call: owned,
+        });
+    }
+    let Some(call) = load_call(tx, &reference.billing_scope, &reference.call_id).await? else {
+        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, hinted).await?;
+        return Ok(VerifiedBudgetCallRef::Unverifiable {
+            owned_by_live_unredacted_request_call: owned,
+        });
+    };
+    if call.namespace != ctx.namespace() {
+        let owned = node_owned_by_live_unredacted_request_call_in_tx(tx, ctx, node, hinted).await?;
+        return Ok(VerifiedBudgetCallRef::Unverifiable {
+            owned_by_live_unredacted_request_call: owned,
+        });
+    }
+    Ok(VerifiedBudgetCallRef::Verified {
+        call: Box::new(call),
+        source_ids: reference.source_ids,
+    })
+}
+
 pub(crate) async fn registered_call_source_ids(
     tx: &mut Transaction<'_, Sqlite>,
     namespace: &str,

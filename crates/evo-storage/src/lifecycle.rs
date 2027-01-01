@@ -19,6 +19,14 @@ use tokio::sync::OwnedRwLockWriteGuard;
 pub const REVOKE_TOMBSTONE_SCHEMA: &str = "rsia.revoke_tombstone.v1";
 pub const MAX_CLEANUP_EDGE_PAGE: usize = 1_000;
 pub const BACKUP_SCHEMA: &str = "rsia.backup.v2";
+/// Monotonic cleanup rule version (`plan2:D-124`, `plan2:AM-58`).
+///
+/// Phase-2 baseline is `1`, incremented by `+1` for formal evaluation capture
+/// and execution-output cleanup and `+1` for indirect `rsia.budget_call_ref.v1`
+/// ledger redaction (`3`). Startup reopen wiring that accounts for earlier
+/// Phase-2 cleanup rule additions must increment relative to this baseline on
+/// merge.
+pub const CLEANUP_RULES_VERSION: u32 = 3;
 
 /// A single validated component beneath this Store's fixed backup root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1400,6 +1408,9 @@ async fn closure_is_open(
     if queue_late_dependents(tx, ctx, job_id, limit, now).await? > 0 {
         return Ok(true);
     }
+    if queue_late_formal_ticket_outputs(tx, ctx, job_id, limit, now).await? > 0 {
+        return Ok(true);
+    }
     redact_late_budget_calls(tx, ctx, job_id, source, limit, now).await
 }
 
@@ -2137,6 +2148,20 @@ async fn expand_frontier(
         .await?;
         return Ok(true);
     }
+    if node_kind == "__ticket_receipt_scan" {
+        expand_ticket_receipt_scan(
+            tx,
+            ctx,
+            job_id,
+            &node_id,
+            seq,
+            cursor_id.as_deref(),
+            limit,
+            now,
+        )
+        .await?;
+        return Ok(true);
+    }
     let query_limit =
         i64::try_from(limit.checked_add(1).ok_or(Error::Internal)?).map_err(|_| Error::Internal)?;
     let rows = sqlx::query(
@@ -2334,7 +2359,7 @@ async fn discover_old_formal_cleanup_relation(
          AND CASE WHEN json_valid(o.body) THEN EXISTS (
              SELECT 1 FROM json_each(o.body) AS member
              WHERE member.key='record_kind' AND member.type='text'
-               AND member.value='evaluation_ticket_v2'
+               AND member.value IN ('evaluation_ticket_v2','execution_receipt_v2')
          ) ELSE 0 END",
     )
     .bind(ctx.namespace())
@@ -2347,6 +2372,15 @@ async fn discover_old_formal_cleanup_relation(
     };
     let body: String = row.try_get("body").map_err(internal)?;
     let ticket = parse_strict_json(&body)?;
+    if ticket["record_kind"] == "execution_receipt_v2" {
+        let receipt_node = TypedObjectRef {
+            kind: "artifact".into(),
+            id: ticket_physical_id.into(),
+        };
+        let _ =
+            queue_execution_receipt_output(tx, ctx, job_id, &receipt_node, &ticket, now).await?;
+        return Ok(());
+    }
     if ticket["record_kind"] != "evaluation_ticket_v2" {
         return Ok(());
     }
@@ -2387,6 +2421,11 @@ async fn discover_old_formal_cleanup_relation(
             now,
         )
         .await;
+    }
+    if !queue_ticket_formal_receipts(tx, ctx, job_id, &ticket_node, logical_id, &ticket, now)
+        .await?
+    {
+        return Ok(());
     }
     let report_id = format!(
         "e05-{}",
@@ -2450,6 +2489,605 @@ async fn discover_old_formal_cleanup_relation(
     .await
     .map_err(internal)?;
     Ok(())
+}
+
+fn e05_storage_id(record_kind: &str, logical_id: &str) -> Result<String> {
+    Ok(format!("e05-{}", fingerprint(&(record_kind, logical_id))?))
+}
+
+fn typed_envelope_matches(value: &serde_json::Value, record_kind: &str, id: &str) -> bool {
+    value.as_object().is_some_and(|outer| {
+        outer.len() == 4
+            && value["schema_version"] == "rsia.typed_artifact_envelope.v1"
+            && value["record_kind"] == record_kind
+            && value["id"] == id
+            && outer
+                .get("payload")
+                .is_some_and(serde_json::Value::is_object)
+    })
+}
+
+async fn queue_frontier_artifact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    job_id: &str,
+    artifact_id: &str,
+) -> Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO revoke_cleanup_frontier(namespace,job_id,node_kind,node_id)
+         VALUES(?,?,'artifact',?)",
+    )
+    .bind(ctx.namespace())
+    .bind(job_id)
+    .bind(artifact_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    Ok(inserted.rows_affected() > 0)
+}
+
+/// Follows a formal execution receipt (`execution_receipt_v2`) to its paired
+/// output artifact (`evaluation_execution_output_v1`) across both candidate and
+/// baseline sides (`plan2:D-124`). Fails closed via `mark_unknown_scope` if
+/// either the receipt envelope or its referenced output row is malformed or
+/// missing.
+async fn queue_execution_receipt_output(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    job_id: &str,
+    receipt_node: &TypedObjectRef,
+    value: &serde_json::Value,
+    now: i64,
+) -> Result<bool> {
+    let payload = &value["payload"];
+    let receipt_id = payload["receipt_id"].as_str().unwrap_or("");
+    let ticket_id = payload["ticket_id"].as_str().unwrap_or("");
+    let output_id = payload["output_artifact_id"].as_str().unwrap_or("");
+    if !typed_envelope_matches(value, "execution_receipt_v2", &receipt_node.id)
+        || payload["schema_version"].as_str() != Some("rsia.execution_receipt.v2")
+        || identifier(receipt_id).is_err()
+        || identifier(ticket_id).is_err()
+        || identifier(output_id).is_err()
+        || receipt_node.id != e05_storage_id("execution_receipt_v2", receipt_id)?
+    {
+        mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            receipt_node,
+            "blocked_unknown_scope:execution_receipt_cleanup_identity",
+            now,
+        )
+        .await?;
+        return Ok(false);
+    }
+    let output_physical_id = e05_storage_id("evaluation_execution_output_v1", output_id)?;
+    let output_node = TypedObjectRef {
+        kind: "artifact".into(),
+        id: output_physical_id.clone(),
+    };
+    let output_body: Option<String> = sqlx::query_scalar(
+        "SELECT body FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+    )
+    .bind(ctx.namespace())
+    .bind(&output_physical_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let Some(output_body) = output_body else {
+        mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            &output_node,
+            "blocked_unknown_scope:execution_output_missing",
+            now,
+        )
+        .await?;
+        return Ok(false);
+    };
+    let Ok(output_value) = parse_strict_json(&output_body) else {
+        mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            &output_node,
+            "blocked_unknown_scope:execution_output_unreadable",
+            now,
+        )
+        .await?;
+        return Ok(false);
+    };
+    let already_redacted = output_value["schema_version"] == "rsia.redacted.v1"
+        && output_value["id"].as_str() == Some(output_physical_id.as_str())
+        && output_value["original_kind"].as_str() == Some("artifact")
+        && output_value["original_schema"].as_str() == Some("rsia.typed_artifact_envelope.v1")
+        && output_value["metadata"]["record_kind"].as_str()
+            == Some("evaluation_execution_output_v1");
+    let valid_live = typed_envelope_matches(
+        &output_value,
+        "evaluation_execution_output_v1",
+        &output_physical_id,
+    ) && output_value["payload"]["schema_version"].as_str()
+        == Some("rsia.execution_output.v1")
+        && output_value["payload"]["id"].as_str() == Some(output_id)
+        && output_value["payload"]["ticket_id"].as_str() == Some(ticket_id);
+    if !already_redacted && !valid_live {
+        mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            &output_node,
+            "blocked_unknown_scope:execution_output_identity",
+            now,
+        )
+        .await?;
+        return Ok(false);
+    }
+    let _ = queue_frontier_artifact(tx, ctx, job_id, &output_physical_id).await?;
+    Ok(true)
+}
+
+/// Discovers every formal execution receipt belonging to `ticket` across the
+/// three cleanup paths (`plan2:D-124`):
+/// 1. Normal target slots (candidate and baseline receipts + grader receipts),
+/// 2. Early-stop / draining `late_execution_receipt_ids` (and late grader ids),
+/// 3. Paginated `__ticket_receipt_scan` for `Invalid` / unlinked receipts
+///    without relying on `audit` rows.
+async fn queue_ticket_formal_receipts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    job_id: &str,
+    ticket_node: &TypedObjectRef,
+    logical_ticket_id: &str,
+    ticket: &serde_json::Value,
+    now: i64,
+) -> Result<bool> {
+    let payload = &ticket["payload"];
+    let Some(targets) = payload["targets"].as_array() else {
+        mark_unknown_scope(
+            tx,
+            ctx,
+            job_id,
+            ticket_node,
+            "blocked_unknown_scope:formal_ticket_targets",
+            now,
+        )
+        .await?;
+        return Ok(false);
+    };
+    let mut receipt_ids = BTreeSet::new();
+    let mut optional_receipt_ids = BTreeSet::new();
+    let mut grader_ids = BTreeSet::new();
+    for target in targets {
+        let Some(state) = target.get("state").and_then(serde_json::Value::as_object) else {
+            mark_unknown_scope(
+                tx,
+                ctx,
+                job_id,
+                ticket_node,
+                "blocked_unknown_scope:formal_ticket_target_state",
+                now,
+            )
+            .await?;
+            return Ok(false);
+        };
+        match state.get("state").and_then(serde_json::Value::as_str) {
+            Some("completed") => {
+                for key in ["candidate_receipt_id", "baseline_receipt_id"] {
+                    let Some(rid) = state.get(key).and_then(serde_json::Value::as_str) else {
+                        mark_unknown_scope(
+                            tx,
+                            ctx,
+                            job_id,
+                            ticket_node,
+                            "blocked_unknown_scope:formal_ticket_target_receipt",
+                            now,
+                        )
+                        .await?;
+                        return Ok(false);
+                    };
+                    if identifier(rid).is_err() {
+                        mark_unknown_scope(
+                            tx,
+                            ctx,
+                            job_id,
+                            ticket_node,
+                            "blocked_unknown_scope:formal_ticket_target_receipt",
+                            now,
+                        )
+                        .await?;
+                        return Ok(false);
+                    }
+                    receipt_ids.insert(rid.to_owned());
+                }
+                if let Some(gid) = state
+                    .get("grader_receipt_id")
+                    .and_then(serde_json::Value::as_str)
+                    && identifier(gid).is_ok()
+                {
+                    grader_ids.insert(gid.to_owned());
+                }
+            }
+            Some("running" | "cancelled_after_dispatch" | "running_usage_unknown") => {
+                for side_key in ["candidate", "baseline"] {
+                    let Some(slot_val) = state.get(side_key) else {
+                        continue;
+                    };
+                    if slot_val.is_null() {
+                        continue;
+                    }
+                    let Some(slot) = slot_val.as_object() else {
+                        mark_unknown_scope(
+                            tx,
+                            ctx,
+                            job_id,
+                            ticket_node,
+                            "blocked_unknown_scope:formal_ticket_slot_shape",
+                            now,
+                        )
+                        .await?;
+                        return Ok(false);
+                    };
+                    if let Some(rid_val) = slot.get("receipt_id")
+                        && !rid_val.is_null()
+                    {
+                        let Some(rid) = rid_val.as_str().filter(|v| identifier(v).is_ok()) else {
+                            mark_unknown_scope(
+                                tx,
+                                ctx,
+                                job_id,
+                                ticket_node,
+                                "blocked_unknown_scope:formal_ticket_slot_receipt",
+                                now,
+                            )
+                            .await?;
+                            return Ok(false);
+                        };
+                        receipt_ids.insert(rid.to_owned());
+                    }
+                    if let Some(phase) = slot.get("phase").and_then(serde_json::Value::as_object)
+                        && phase.get("phase").and_then(serde_json::Value::as_str)
+                            == Some("dispatched")
+                        && let Some(dispatch_id) =
+                            phase.get("dispatch_id").and_then(serde_json::Value::as_str)
+                        && identifier(dispatch_id).is_ok()
+                    {
+                        let derived = format!(
+                            "formal-execution-{}",
+                            &evo_core::hash(dispatch_id.as_bytes())[..32]
+                        );
+                        optional_receipt_ids.insert(derived);
+                    }
+                }
+            }
+            Some("planned" | "planned_failure" | "environment_invalid" | "not_dispatched") => {}
+            _ => {
+                mark_unknown_scope(
+                    tx,
+                    ctx,
+                    job_id,
+                    ticket_node,
+                    "blocked_unknown_scope:formal_ticket_target_state",
+                    now,
+                )
+                .await?;
+                return Ok(false);
+            }
+        }
+    }
+    if let Some(late) = payload.get("late_execution_receipt_ids") {
+        let Some(items) = late.as_array() else {
+            mark_unknown_scope(
+                tx,
+                ctx,
+                job_id,
+                ticket_node,
+                "blocked_unknown_scope:formal_ticket_late_receipts",
+                now,
+            )
+            .await?;
+            return Ok(false);
+        };
+        for item in items {
+            let Some(rid) = item.as_str().filter(|v| identifier(v).is_ok()) else {
+                mark_unknown_scope(
+                    tx,
+                    ctx,
+                    job_id,
+                    ticket_node,
+                    "blocked_unknown_scope:formal_ticket_late_receipts",
+                    now,
+                )
+                .await?;
+                return Ok(false);
+            };
+            receipt_ids.insert(rid.to_owned());
+        }
+    }
+    if let Some(late_graders) = payload.get("late_grader_receipt_ids") {
+        let Some(items) = late_graders.as_array() else {
+            mark_unknown_scope(
+                tx,
+                ctx,
+                job_id,
+                ticket_node,
+                "blocked_unknown_scope:formal_ticket_late_graders",
+                now,
+            )
+            .await?;
+            return Ok(false);
+        };
+        for item in items {
+            let Some(gid) = item.as_str().filter(|v| identifier(v).is_ok()) else {
+                mark_unknown_scope(
+                    tx,
+                    ctx,
+                    job_id,
+                    ticket_node,
+                    "blocked_unknown_scope:formal_ticket_late_graders",
+                    now,
+                )
+                .await?;
+                return Ok(false);
+            };
+            grader_ids.insert(gid.to_owned());
+        }
+    }
+    for rid in receipt_ids {
+        let physical = e05_storage_id("execution_receipt_v2", &rid)?;
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(ctx.namespace())
+        .bind(&physical)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if exists.is_none() {
+            mark_unknown_scope(
+                tx,
+                ctx,
+                job_id,
+                &TypedObjectRef {
+                    kind: "artifact".into(),
+                    id: physical,
+                },
+                "blocked_unknown_scope:execution_receipt_missing",
+                now,
+            )
+            .await?;
+            return Ok(false);
+        }
+        let _ = queue_frontier_artifact(tx, ctx, job_id, &physical).await?;
+    }
+    for rid in optional_receipt_ids {
+        let physical = e05_storage_id("execution_receipt_v2", &rid)?;
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(ctx.namespace())
+        .bind(&physical)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if exists.is_some() {
+            let _ = queue_frontier_artifact(tx, ctx, job_id, &physical).await?;
+        }
+    }
+    for gid in grader_ids {
+        let physical = e05_storage_id("independent_grader_receipt_v2", &gid)?;
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM objects WHERE namespace=? AND kind='artifact' AND id=?",
+        )
+        .bind(ctx.namespace())
+        .bind(&physical)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if exists.is_some() {
+            let _ = queue_frontier_artifact(tx, ctx, job_id, &physical).await?;
+        }
+    }
+    sqlx::query(
+        "INSERT OR IGNORE INTO revoke_cleanup_frontier(namespace,job_id,node_kind,node_id)
+         VALUES(?,?,'__ticket_receipt_scan',?)",
+    )
+    .bind(ctx.namespace())
+    .bind(job_id)
+    .bind(logical_ticket_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    Ok(true)
+}
+
+/// Paginated, resumable keyset scan over `e05-*` artifacts in `ctx.namespace()`
+/// to locate every `execution_receipt_v2` (and any `evaluation_execution_output_v1`)
+/// belonging to `logical_ticket_id`, without relying on `audit` rows
+/// (`plan2:D-124`).
+#[allow(clippy::too_many_arguments)]
+async fn expand_ticket_receipt_scan(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    job_id: &str,
+    logical_ticket_id: &str,
+    seq: i64,
+    cursor: Option<&str>,
+    limit: usize,
+    now: i64,
+) -> Result<()> {
+    let query_limit =
+        i64::try_from(limit.checked_add(1).ok_or(Error::Internal)?).map_err(|_| Error::Internal)?;
+    let rows = sqlx::query(
+        "SELECT id,body FROM objects
+         WHERE namespace=? AND kind='artifact'
+           AND id>='e05-' AND id<'e05.'
+           AND (? IS NULL OR id>?)
+         ORDER BY id LIMIT ?",
+    )
+    .bind(ctx.namespace())
+    .bind(cursor)
+    .bind(cursor)
+    .bind(query_limit)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let has_more = rows.len() > limit;
+    let accepted = rows.iter().take(limit).collect::<Vec<_>>();
+    for row in &accepted {
+        let id: String = row.try_get("id").map_err(internal)?;
+        let body: String = row.try_get("body").map_err(internal)?;
+        let Ok(value) = parse_strict_json(&body) else {
+            mark_unknown_scope(
+                tx,
+                ctx,
+                job_id,
+                &TypedObjectRef {
+                    kind: "artifact".into(),
+                    id,
+                },
+                "blocked_unknown_scope:ticket_receipt_scan_unreadable",
+                now,
+            )
+            .await?;
+            continue;
+        };
+        if value["schema_version"] != "rsia.typed_artifact_envelope.v1" {
+            continue;
+        }
+        let record_kind = value["record_kind"].as_str().unwrap_or("");
+        if matches!(
+            record_kind,
+            "execution_receipt_v2" | "evaluation_execution_output_v1"
+        ) && value["payload"]["ticket_id"].as_str() == Some(logical_ticket_id)
+        {
+            let _ = queue_frontier_artifact(tx, ctx, job_id, &id).await?;
+        }
+    }
+    if has_more {
+        let last = accepted.last().ok_or(Error::Internal)?;
+        let last_id: String = last.try_get("id").map_err(internal)?;
+        sqlx::query(
+            "UPDATE revoke_cleanup_frontier SET cursor_src_kind='e05_object',cursor_src_id=? WHERE seq=?",
+        )
+        .bind(last_id)
+        .bind(seq)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+    } else {
+        sqlx::query("UPDATE revoke_cleanup_frontier SET expanded=1 WHERE seq=?")
+            .bind(seq)
+            .execute(&mut **tx)
+            .await
+            .map_err(internal)?;
+        sqlx::query(
+            "UPDATE revoke_cleanup_jobs SET processed_nodes=processed_nodes+1,updated_at=?
+             WHERE namespace=? AND job_id=?",
+        )
+        .bind(now)
+        .bind(ctx.namespace())
+        .bind(job_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+    }
+    Ok(())
+}
+
+/// Fixpoint recheck for late formal receipts or outputs written after
+/// `__ticket_receipt_scan` expanded for any ticket in this job's frontier.
+async fn queue_late_formal_ticket_outputs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ctx: &Context,
+    job_id: &str,
+    limit: usize,
+    now: i64,
+) -> Result<usize> {
+    let ticket_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT node_id FROM revoke_cleanup_frontier
+         WHERE namespace=? AND job_id=? AND node_kind='__ticket_receipt_scan' AND expanded=1
+         ORDER BY node_id",
+    )
+    .bind(ctx.namespace())
+    .bind(job_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    if ticket_ids.is_empty() {
+        return Ok(0);
+    }
+    let ticket_set: BTreeSet<String> = ticket_ids.into_iter().collect();
+    let mut queued = 0usize;
+    let mut cursor: Option<String> = None;
+    const PAGE: i64 = 64;
+    loop {
+        let rows = sqlx::query(
+            "SELECT o.id,o.body FROM objects o
+             WHERE o.namespace=? AND o.kind='artifact'
+               AND o.id>='e05-' AND o.id<'e05.'
+               AND (? IS NULL OR o.id>?)
+               AND NOT EXISTS (
+                 SELECT 1 FROM revoke_cleanup_frontier g
+                 WHERE g.namespace=o.namespace AND g.job_id=?
+                   AND g.node_kind='artifact' AND g.node_id=o.id
+               )
+             ORDER BY o.id LIMIT ?",
+        )
+        .bind(ctx.namespace())
+        .bind(&cursor)
+        .bind(&cursor)
+        .bind(job_id)
+        .bind(PAGE)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in &rows {
+            let id: String = row.try_get("id").map_err(internal)?;
+            let body: String = row.try_get("body").map_err(internal)?;
+            cursor = Some(id.clone());
+            let Ok(value) = parse_strict_json(&body) else {
+                mark_unknown_scope(
+                    tx,
+                    ctx,
+                    job_id,
+                    &TypedObjectRef {
+                        kind: "artifact".into(),
+                        id,
+                    },
+                    "blocked_unknown_scope:ticket_receipt_scan_unreadable",
+                    now,
+                )
+                .await?;
+                return Ok(queued.saturating_add(1));
+            };
+            if value["schema_version"] != "rsia.typed_artifact_envelope.v1" {
+                continue;
+            }
+            let record_kind = value["record_kind"].as_str().unwrap_or("");
+            if matches!(
+                record_kind,
+                "execution_receipt_v2" | "evaluation_execution_output_v1"
+            ) && value["payload"]["ticket_id"]
+                .as_str()
+                .is_some_and(|tid| ticket_set.contains(tid))
+                && queue_frontier_artifact(tx, ctx, job_id, &id).await?
+            {
+                queued += 1;
+                if queued >= limit {
+                    return Ok(queued);
+                }
+            }
+        }
+        if rows.len() < PAGE as usize {
+            break;
+        }
+    }
+    Ok(queued)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4232,6 +4870,95 @@ async fn cleanup_node_content(
         .await?;
         return Ok(());
     }
+    if node.kind == "artifact" && schema == "rsia.budget_call_ref.v1" {
+        match crate::budget::verified_call_for_budget_ref_in_tx(tx, ctx, node, &body).await? {
+            crate::budget::VerifiedBudgetCallRef::Verified { call, source_ids } => {
+                // Direct-source calls carrying an unredacted request artifact
+                // that arrived after `__budget_scan` are redacted in batched
+                // form by `redact_late_budget_calls` before completion; every
+                // indirect-source call (plan2:D-124 item 9d) and any call
+                // without a request artifact is redacted immediately here.
+                let deferred_to_late_budget_recheck = source.kind == "run"
+                    && source_ids.iter().any(|id| id == &source.id)
+                    && call
+                        .request_artifact
+                        .as_ref()
+                        .is_some_and(|a| a.schema_version != "rsia.redacted.v1");
+                if !deferred_to_late_budget_recheck {
+                    let _ =
+                        crate::budget::redact_budget_call_content_if_needed_in_tx(tx, ctx, &call)
+                            .await?;
+                }
+                insert_cleanup_event(
+                    tx,
+                    ctx.namespace(),
+                    job_id,
+                    Some(node),
+                    "historical_fact_preserved",
+                    now,
+                    json!({"kind":node.kind}),
+                )
+                .await?;
+                return Ok(());
+            }
+            crate::budget::VerifiedBudgetCallRef::Unverifiable {
+                owned_by_live_unredacted_request_call,
+            } => {
+                if owned_by_live_unredacted_request_call {
+                    // `__budget_scan` (for pre-scan calls) or
+                    // `redact_late_budget_calls` (for late calls before
+                    // completion) is guaranteed to visit that live
+                    // unredacted-request `root_budget_calls` row, redact
+                    // healthy neighbor calls, and isolate the reservation with
+                    // `unreadable_budget_call_ref:<schema>` so the job fails
+                    // closed without premature interruption.
+                    return Ok(());
+                }
+                return mark_unknown_scope(
+                    tx,
+                    ctx,
+                    job_id,
+                    node,
+                    "blocked_unknown_scope:budget_call_ref_binding",
+                    now,
+                )
+                .await;
+            }
+        }
+    }
+    if node.kind == "artifact"
+        && schema == "rsia.typed_artifact_envelope.v1"
+        && record_kind == "evaluation_ticket_v2"
+    {
+        let logical_id = value["payload"]["id"].as_str().unwrap_or("");
+        let evaluator = value["payload"]["evaluator_actor"].as_str().unwrap_or("");
+        if !typed_envelope_matches(&value, "evaluation_ticket_v2", &node.id)
+            || identifier(logical_id).is_err()
+            || identifier(evaluator).is_err()
+            || owner != evaluator
+            || node.id != e05_storage_id("evaluation_ticket_v2", logical_id)?
+        {
+            return mark_unknown_scope(
+                tx,
+                ctx,
+                job_id,
+                node,
+                "blocked_unknown_scope:formal_legacy_cleanup_identity",
+                now,
+            )
+            .await;
+        }
+        if !queue_ticket_formal_receipts(tx, ctx, job_id, node, logical_id, &value, now).await? {
+            return Ok(());
+        }
+    }
+    if node.kind == "artifact"
+        && schema == "rsia.typed_artifact_envelope.v1"
+        && record_kind == "execution_receipt_v2"
+        && !queue_execution_receipt_output(tx, ctx, job_id, node, &value, now).await?
+    {
+        return Ok(());
+    }
     if node.kind == "artifact"
         && schema == "rsia.typed_artifact_envelope.v1"
         && record_kind == "formal_evaluation_v2"
@@ -4263,8 +4990,6 @@ async fn cleanup_node_content(
         }
     }
     let preserve = match (node.kind.as_str(), schema, record_kind) {
-        // These historical accounting facts retain their consumer's schema and spent counters.
-        ("artifact", "rsia.budget_call_ref.v1", _) => true,
         // Compiler bindings retain only ids, digests, purposes, ordering and
         // typed dependency metadata; they contain no original input or P/B body.
         (
@@ -4272,6 +4997,24 @@ async fn cleanup_node_content(
             "rsia.persisted_compiler_binding.v1" | "rsia.persisted_compiler_binding.v2",
             _,
         ) => true,
+        // Formal authority and grading metadata records that hold only typed
+        // ids, digests, process/principal metadata and graph references (no
+        // free-text source, prompt, skill, or provider output; plan2:D-124).
+        ("artifact", "rsia.independent_grade_capture.v1", _)
+            if valid_independent_grade_capture(node, &value) =>
+        {
+            true
+        }
+        ("artifact", "rsia.issued_formal_authority.v3", _)
+            if valid_issued_formal_authority_v3(node, &value) =>
+        {
+            true
+        }
+        ("formal_parent", "rsia.formal_parent_selection.v1", _)
+            if valid_formal_parent_selection(node, &value) =>
+        {
+            true
+        }
         (
             "artifact",
             "rsia.typed_artifact_envelope.v1",
@@ -4670,9 +5413,250 @@ fn redacts_content(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
             "rsia.management_private_input.v1" | "rsia.management_private_input.v2",
             _,
         ) => true,
+        ("artifact", "rsia.actual_formal_provider_capture.v1", _) => {
+            value.get("id").and_then(|v| v.as_str()) == Some(node.id.as_str())
+        }
         ("artifact", "rsia.monitoring.environment.v2", "tool_only_diagnostic") => true,
         _ => false,
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedIndependentGradeCapture {
+    id: String,
+    schema_version: String,
+    ticket_id: String,
+    target_id: String,
+    grader_receipt_digest: String,
+    host_registration_id: String,
+    grader_principal: String,
+    grader_pid: u32,
+    #[allow(dead_code)]
+    grader_uid: u32,
+    grader_code_digest: String,
+    grader_workspace: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedTypedContentRef {
+    kind: String,
+    id: String,
+    schema_version: String,
+    content_digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedTypedContentEdge {
+    from_kind: String,
+    from_id: String,
+    to_kind: String,
+    to_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedTypedContentClosure {
+    nodes: Vec<PreservedTypedContentRef>,
+    edges: Vec<PreservedTypedContentEdge>,
+    digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedCurrentCompilerBinding {
+    schema_version: String,
+    namespace: String,
+    profile_registration_id: String,
+    profile_digest: String,
+    parent_digest: String,
+    baseline_digest: String,
+    parent_skill_digest: String,
+    parent_strategy_digest: String,
+    search_parent_skill_digest: String,
+    search_parent_strategy_digest: String,
+    baseline_skill_digest: String,
+    baseline_strategy_digest: String,
+    environment_digest: String,
+    capabilities_digest: String,
+    #[allow(dead_code)]
+    purpose: evo_core::evidence::Purpose,
+    application_order: Vec<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    watermark: Option<(i64, String)>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    live_profile_pointer_digest: Option<String>,
+    closure: PreservedTypedContentClosure,
+    binding_digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedIssuedFormalAuthorityV3 {
+    id: String,
+    schema_version: String,
+    report_id: String,
+    raw_report_digest: String,
+    ticket_digest: String,
+    candidate_id: String,
+    candidate_bundle_digest: String,
+    environment_digest: String,
+    compiler_binding: PreservedCurrentCompilerBinding,
+    billing_scope: String,
+    root_seal_digest: String,
+    episode_cost_digest: String,
+    host_registration_id: String,
+    principal_set_digest: String,
+    report_principal_action_id: String,
+    provider_captures: Vec<PreservedTypedContentRef>,
+    grader_captures: Vec<PreservedTypedContentRef>,
+    closure_roots: Vec<(String, String)>,
+    closure: PreservedTypedContentClosure,
+    #[serde(deserialize_with = "Option::deserialize")]
+    watermark: Option<(i64, String)>,
+    issued_by: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+enum PreservedParentAuthority {
+    EmptyRoot { id: String },
+    ApprovedRelease { release_id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedParentSelection {
+    id: String,
+    schema_version: String,
+    authority: PreservedParentAuthority,
+}
+
+fn valid_typed_content_ref(item: &PreservedTypedContentRef) -> bool {
+    identifier(&item.kind).is_ok()
+        && identifier(&item.id).is_ok()
+        && identifier(&item.schema_version).is_ok()
+        && validate_hex_digest(&item.content_digest).is_ok()
+}
+
+fn valid_typed_content_closure(closure: &PreservedTypedContentClosure) -> bool {
+    validate_hex_digest(&closure.digest).is_ok()
+        && closure.nodes.iter().all(valid_typed_content_ref)
+        && closure.edges.iter().all(|edge| {
+            identifier(&edge.from_kind).is_ok()
+                && identifier(&edge.from_id).is_ok()
+                && identifier(&edge.to_kind).is_ok()
+                && identifier(&edge.to_id).is_ok()
+        })
+}
+
+fn valid_watermark_pair(watermark: Option<&(i64, String)>) -> bool {
+    watermark.is_none_or(|(seq, digest)| *seq >= 0 && validate_hex_digest(digest).is_ok())
+}
+
+fn valid_independent_grade_capture(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
+    if !value.is_object() {
+        return false;
+    }
+    let Ok(record) = PreservedIndependentGradeCapture::deserialize(value) else {
+        return false;
+    };
+    record.id == node.id
+        && record.schema_version == "rsia.independent_grade_capture.v1"
+        && record.grader_pid > 0
+        && identifier(&record.id).is_ok()
+        && identifier(&record.ticket_id).is_ok()
+        && identifier(&record.target_id).is_ok()
+        && identifier(&record.host_registration_id).is_ok()
+        && validate_hex_digest(&record.grader_receipt_digest).is_ok()
+        && validate_hex_digest(&record.grader_principal).is_ok()
+        && validate_hex_digest(&record.grader_code_digest).is_ok()
+        && !record.grader_workspace.is_empty()
+        && record.grader_workspace.len() <= 4096
+        && !record.grader_workspace.chars().any(char::is_control)
+}
+
+fn valid_issued_formal_authority_v3(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
+    if !value.is_object() {
+        return false;
+    }
+    let Ok(record) = PreservedIssuedFormalAuthorityV3::deserialize(value) else {
+        return false;
+    };
+    let b = &record.compiler_binding;
+    record.id == node.id
+        && record.schema_version == "rsia.issued_formal_authority.v3"
+        && record.id == format!("formal-authority-{}", record.report_id)
+        && [
+            record.id.as_str(),
+            record.report_id.as_str(),
+            record.candidate_id.as_str(),
+            record.billing_scope.as_str(),
+            record.host_registration_id.as_str(),
+            record.report_principal_action_id.as_str(),
+            record.issued_by.as_str(),
+            b.namespace.as_str(),
+            b.profile_registration_id.as_str(),
+        ]
+        .iter()
+        .all(|v| identifier(v).is_ok())
+        && [
+            record.raw_report_digest.as_str(),
+            record.ticket_digest.as_str(),
+            record.candidate_bundle_digest.as_str(),
+            record.environment_digest.as_str(),
+            record.root_seal_digest.as_str(),
+            record.episode_cost_digest.as_str(),
+            record.principal_set_digest.as_str(),
+            b.profile_digest.as_str(),
+            b.parent_digest.as_str(),
+            b.baseline_digest.as_str(),
+            b.parent_skill_digest.as_str(),
+            b.parent_strategy_digest.as_str(),
+            b.search_parent_skill_digest.as_str(),
+            b.search_parent_strategy_digest.as_str(),
+            b.baseline_skill_digest.as_str(),
+            b.baseline_strategy_digest.as_str(),
+            b.environment_digest.as_str(),
+            b.capabilities_digest.as_str(),
+            b.binding_digest.as_str(),
+        ]
+        .iter()
+        .all(|d| validate_hex_digest(d).is_ok())
+        && b.schema_version == "rsia.formal_compiler_input_binding.v3"
+        && b.application_order.iter().all(|v| identifier(v).is_ok())
+        && b.live_profile_pointer_digest
+            .as_deref()
+            .is_none_or(|d| validate_hex_digest(d).is_ok())
+        && valid_watermark_pair(b.watermark.as_ref())
+        && valid_typed_content_closure(&b.closure)
+        && record.provider_captures.iter().all(valid_typed_content_ref)
+        && record.grader_captures.iter().all(valid_typed_content_ref)
+        && record
+            .closure_roots
+            .iter()
+            .all(|(kind, id)| identifier(kind).is_ok() && identifier(id).is_ok())
+        && valid_typed_content_closure(&record.closure)
+        && valid_watermark_pair(record.watermark.as_ref())
+}
+
+fn valid_formal_parent_selection(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
+    if !value.is_object() {
+        return false;
+    }
+    let Ok(record) = PreservedParentSelection::deserialize(value) else {
+        return false;
+    };
+    let valid_authority = match &record.authority {
+        PreservedParentAuthority::EmptyRoot { id } => identifier(id).is_ok(),
+        PreservedParentAuthority::ApprovedRelease { release_id } => identifier(release_id).is_ok(),
+    };
+    record.id == node.id
+        && record.schema_version == "rsia.formal_parent_selection.v1"
+        && identifier(&record.id).is_ok()
+        && valid_authority
 }
 
 /// Clears the compiled bundle record of a cleared candidate: it holds the same
