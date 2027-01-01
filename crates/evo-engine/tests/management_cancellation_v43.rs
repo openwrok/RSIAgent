@@ -1285,23 +1285,25 @@ async fn draining_recovery_never_claims_or_reexecutes_request() {
                     .unwrap();
                 s.commit().await.unwrap();
                 let admin = Context::new("n", "admin", Role::Admin).unwrap();
-                let fresh = unclaimed(
-                    fx.store.clone(),
-                    admin.clone(),
-                    "meta.start",
-                    json!({
-                        "schema_version": "rsia.management.meta_start.v1",
-                        "request_key": format!("never-started-{fault}"),
-                    }),
-                )
-                .await;
                 let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fx.path.display()))
                     .await
                     .unwrap();
-                for (ctx, identity, started) in [
-                    (&fx.ctx, damaged.id.clone(), true),
-                    (&admin, fresh.identity().id.to_owned(), false),
-                ] {
+                for started in [true, false] {
+                    let (ctx, identity) = if started {
+                        (&fx.ctx, damaged.id.clone())
+                    } else {
+                        let fresh = unclaimed(
+                            fx.store.clone(),
+                            admin.clone(),
+                            "meta.start",
+                            json!({
+                                "schema_version": "rsia.management.meta_start.v1",
+                                "request_key": format!("never-started-{fault}"),
+                            }),
+                        )
+                        .await;
+                        (&admin, fresh.identity().id.to_owned())
+                    };
                     let record = decode_management_job(&raw_record(&fx.store, ctx, &identity).await)
                         .unwrap();
                     let input = record.identity().private_input_ref;
@@ -1350,7 +1352,10 @@ async fn draining_recovery_never_claims_or_reexecutes_request() {
                     s.commit().await.unwrap();
                     let restart =
                         ManagementDispatcher::new(fx.store.clone(), vec![ctx.clone()]).unwrap();
-                    assert_eq!(restart.recover_pending().await.unwrap(), 1);
+                    assert_eq!(
+                        restart.recover_pending().await.unwrap(),
+                        if started { 1 } else { 2 },
+                    );
                     let expected = if started {
                         ManagementJobState::Draining
                     } else {

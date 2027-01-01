@@ -251,11 +251,29 @@ impl AuthRegistry {
     }
 
     pub fn management_contexts(&self) -> evo_core::Result<Vec<Context>> {
-        self.identities
-            .values()
-            .filter(|identity| identity.role.is_management())
-            .map(AuthIdentity::context)
-            .collect()
+        let mut contexts = Vec::new();
+        let mut management_namespaces = BTreeSet::new();
+        let mut configured_namespaces = BTreeSet::new();
+        for identity in self.identities.values() {
+            configured_namespaces.insert(identity.namespace.as_str());
+            if identity.role.is_management() {
+                management_namespaces.insert(identity.namespace.as_str());
+                contexts.push(identity.context()?);
+            }
+        }
+        // Keep namespace recovery coverage when all management tokens in a
+        // configured namespace were removed before restart without adding any
+        // submittable identity (plan2:AM-22, plan2:MT-12).
+        for namespace in configured_namespaces {
+            if !management_namespaces.contains(namespace) {
+                contexts.push(Context::new(
+                    namespace,
+                    "management-recovery-scope",
+                    Role::Worker,
+                )?);
+            }
+        }
+        Ok(contexts)
     }
 
     /// Returns `true` when loaded from a multi-identity `rsia.identities.v1`
