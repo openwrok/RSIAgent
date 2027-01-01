@@ -274,9 +274,6 @@ impl Walk<'_, '_> {
             return Ok(Some("live"));
         }
         if schema == Some(RUN_ARCHIVE_SCHEMA) {
-            if value.get("id").and_then(Value::as_str) != Some(id) {
-                return Err(broken("an archived run with another id"));
-            }
             return Ok(Some("archived"));
         }
         if service_run_body(&value).is_some() {
