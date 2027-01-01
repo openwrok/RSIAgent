@@ -1,0 +1,19 @@
+# Memory policies released for enabling with benefit evidence (plan2:AM-51).
+# Compiled into the program; an entry is added only by review, after the policy
+# passed its evaluation, and names the report file kept in this repository.
+# No policy is released yet, so the list is empty.
+#
+# Entry shape:
+# [[approvals]]
+# policy_digest = "<64 lowercase hex>"
+# report_sha256 = "<64 lowercase hex>"
+# host_class = "<host class>"
+# ingress = "http"            # or "mcp_bridge"
+# [approvals.policy]
+# schema = "rsia.memory_policy.v1"
+# max_delivered = 5
+# max_context_bytes = 4096
+# [approvals.policy.bm25plus]
+# k1_milli = 1200
+# b_milli = 750
+# delta_milli = 1000
