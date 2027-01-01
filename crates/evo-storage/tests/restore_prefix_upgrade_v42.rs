@@ -55,9 +55,10 @@ const NOT_A_PREFIX: &str =
     "unsupported manifest migrations: not a prefix of the current migration set";
 const PREDATES: &str =
     "backup predates the root budget ledger (0005); protected facts cannot be verified";
-const RECEIPT_KEYS: [&str; 6] = [
+const RECEIPT_KEYS: [&str; 7] = [
     "backup_manifest_sha256",
     "isolated",
+    "new_namespaces",
     "receipt_scope",
     "replayed_revoke_events",
     "schema_version",
@@ -589,6 +590,7 @@ impl Scenario {
             .arg(delta)
             .arg("--trusted-revocations-db")
             .arg(anchor)
+            .arg("--defer-scrub")
             .output()
             .unwrap();
         (dest, output)
@@ -616,10 +618,17 @@ fn assert_restored(output: &Output, events: usize, applied: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stdout} {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
     assert_eq!(
-        stdout,
-        format!("RESTORE_OK events={events} migrations_applied={applied}\n"),
+        lines[0],
+        format!("RESTORE_OK events={events} migrations_applied={applied}"),
         "{stderr}"
+    );
+    assert!(
+        lines[1].starts_with("SCRUB_DEFERRED ")
+            && lines[1].contains("rsia restore-scrub --data-dir "),
+        "{stdout}"
     );
     assert!(stderr.is_empty(), "{stderr}");
 }
@@ -647,7 +656,8 @@ async fn assert_gate_facts_admit(restored: &Path, anchor: &Path) -> ControlPlane
         .collect();
     anchor_keys.sort_unstable();
     assert_eq!(anchor_keys, ANCHOR_KEYS);
-    assert_eq!(receipt["schema_version"], "rsia.restore_receipt.v2");
+    assert_eq!(receipt["schema_version"], "rsia.restore_receipt.v3");
+    assert_eq!(receipt["new_namespaces"], json!([]));
     assert_eq!(receipt["isolated"], json!(false));
     assert_eq!(receipt["receipt_scope"], "local_only_not_for_export");
 
@@ -849,9 +859,15 @@ async fn upgrade_matches_store_open(versions: &[i64], applied: &[i64]) {
         read_control_plane_facts(&restored_db).await.unwrap(),
         read_control_plane_facts(&reference).await.unwrap()
     );
-    // And the product opens it without migrating anything further.
+    // Pending-scrub marker blocks `Store::open`; the scrub opener (`open_for_restore_scrub`)
+    // runs the same `sqlx::migrate!` ledger check and migrates nothing further.
+    assert!(Store::open(&restored_db).await.is_err());
     let before = image(&restored_db).await;
-    Store::open(&restored_db).await.unwrap().close().await;
+    Store::open_for_restore_scrub(&restored_db)
+        .await
+        .unwrap()
+        .close()
+        .await;
     assert_eq!(image(&restored_db).await, before);
 }
 
@@ -935,7 +951,8 @@ async fn a_0005_backup_replays_a_revocation_made_after_the_binary_upgrade() {
         json!(base.seq + 1)
     );
 
-    let restored_store = Store::open(&restored_db).await.unwrap();
+    assert!(Store::open(&restored_db).await.is_err());
+    let restored_store = Store::open_for_restore_scrub(&restored_db).await.unwrap();
     let mut session = restored_store.session().await.unwrap();
     let replayed: RevokeTombstone = session.need(&context, "tombstone", "run-1").await.unwrap();
     assert_eq!(replayed.watermark_digest, revoked.watermark_digest);

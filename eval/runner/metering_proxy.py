@@ -41,7 +41,7 @@ DEFAULT_CANARY_PROBE_OUT_TOKENS = 2_000  # plan2:D-105, plan2:D-121
 DEFAULT_WALL_CLOCK_LIMIT_MS = 3_600_000  # plan2:RV-104 (provisional 60 min)
 DEFAULT_PILOT_INPUT_TOKEN_CAP = 3_000_000  # plan2:P0-6
 DEFAULT_PILOT_OUTPUT_TOKEN_CAP = 80_000  # plan2:P0-6
-MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB (initial value)
 MAX_RESPONSE_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
 CLIENT_SOCKET_TIMEOUT_SECS = 30.0
 
@@ -778,6 +778,64 @@ class SettlementResult:
     usage_by_category: dict[str, int]
 
 
+def _sse_has_first_token(raw_body: bytes) -> bool:
+    """Return True if an SSE response body contains at least one model output token/content delta."""
+    if not raw_body:
+        return False
+    text = raw_body.decode("utf-8", errors="replace")
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload_str = line[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            continue
+        try:
+            evt = json.loads(payload_str)
+        except ValueError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+        etype = evt.get("type")
+        if etype == "content_block_delta":
+            delta = evt.get("delta")
+            if isinstance(delta, dict):
+                for key in ("text", "thinking", "partial_json"):
+                    val = delta.get(key)
+                    if isinstance(val, str) and val:
+                        return True
+        if etype == "content_block_start":
+            cb = evt.get("content_block")
+            if isinstance(cb, dict):
+                if isinstance(cb.get("text"), str) and cb["text"]:
+                    return True
+                if cb.get("type") == "tool_use" and cb.get("name"):
+                    return True
+        usage = evt.get("usage")
+        if isinstance(usage, dict):
+            for ukey in ("output_tokens", "completion_tokens"):
+                uval = usage.get(ukey)
+                if type(uval) is int and uval > 0:
+                    return True
+        choices = evt.get("choices")
+        if isinstance(choices, list):
+            for ch in choices:
+                if not isinstance(ch, dict):
+                    continue
+                delta = ch.get("delta")
+                if isinstance(delta, dict):
+                    for key in ("content", "reasoning_content"):
+                        val = delta.get(key)
+                        if isinstance(val, str) and val:
+                            return True
+                    if delta.get("tool_calls"):
+                        return True
+                txt = ch.get("text")
+                if isinstance(txt, str) and txt:
+                    return True
+    return False
+
+
 def settle_response(
     prices: PriceSnapshot,
     status: int,
@@ -1466,6 +1524,7 @@ class ArmMeteringState:
     sse_delta_after_stop_requests: int = 0
     request_model_mismatch_requests: int = 0
     response_model_mismatch_requests: int = 0
+    upstream_pre_first_token_error_requests: int = 0
     disallowed_request_key_requests: int = 0
     disallowed_tool_type_requests: int = 0
     disallowed_request_header_requests: int = 0
@@ -1477,6 +1536,7 @@ class ArmMeteringState:
     sessions_ms: list[tuple[int, int]] = field(default_factory=list)
     active_session_start_ms: int | None = None
     escalations: list[dict[str, Any]] = field(default_factory=list)
+    gate_refusals: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1497,6 +1557,36 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._serve_lock = threading.Lock()
+        self._stop_requested = False
+        self._serving = False
+        super().__init__(*args, **kwargs)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        with self._serve_lock:
+            if self._stop_requested:
+                return
+            self._serving = True
+        try:
+            super().serve_forever(poll_interval=poll_interval)
+        finally:
+            with self._serve_lock:
+                self._serving = False
+
+    def mark_stop_requested(self) -> bool:
+        """Atomically request stop; return True iff serve_forever is currently active."""
+        with self._serve_lock:
+            self._stop_requested = True
+            return self._serving
+
+    def shutdown(self) -> None:
+        with self._serve_lock:
+            self._stop_requested = True
+            need_super = self._serving
+        if need_super:
+            super().shutdown()
+
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc_val, _ = sys.exc_info()
         if isinstance(exc_val, _CLIENT_DISCONNECT_ERRORS):
@@ -1509,6 +1599,55 @@ def _is_loopback_ip_literal(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _pre_forward_decision_classes() -> tuple[type, ...]:
+    """Return all loaded PreForwardDecision classes originating from this metering_proxy.py."""
+    target = Path(__file__).resolve()
+    classes: list[type] = [PreForwardDecision]
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "PreForwardDecision", None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    return tuple(classes)
+
+
+def _guarded_dispatch_gate_classes() -> tuple[type, ...]:
+    """Return all loaded GuardedDispatchGate classes originating from sibling main_dispatch_verify.py."""
+    target = (Path(__file__).resolve().parent / "main_dispatch_verify.py").resolve()
+    classes: list[type] = []
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, "GuardedDispatchGate", None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    if not classes:
+        spec = importlib.util.spec_from_file_location("rsia_main_dispatch_verify", target)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            prev, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+            try:
+                sys.modules["rsia_main_dispatch_verify"] = mod
+                spec.loader.exec_module(mod)
+            finally:
+                sys.dont_write_bytecode = prev
+            cls = getattr(mod, "GuardedDispatchGate", None)
+            if isinstance(cls, type):
+                classes.append(cls)
+    return tuple(classes)
 
 
 def _parse_host_header(raw_host: str, *, default_port: int) -> tuple[str, int]:
@@ -1620,6 +1759,8 @@ class MeteringProxyServer:
         self._proxy_id = uuid.uuid4().hex
         self._registered_with_gate = False
         self._closing = False
+        self._start_attempted = False
+        self._started_cleanly = False
         self.bind_host = _validate_loopback_bind(config.bind_host)
         if not _is_nonneg_int(config.profile_max_output_tokens):
             raise ValueError("profile_max_output_tokens must be a non-negative integer")
@@ -1635,10 +1776,16 @@ class MeteringProxyServer:
         self._model_scheme, self._model_host, self._model_port, self._model_path = (
             _parse_http_url(config.model_endpoint)
         )
-        if self._model_scheme == "http" and not _is_loopback_ip_literal(self._model_host):
-            raise ValueError(
-                "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
-            )
+        if not _is_loopback_ip_literal(self._model_host):
+            if self._model_scheme == "http":
+                raise ValueError(
+                    "plaintext http:// model_endpoint is forbidden for non-loopback hosts"
+                )
+            gate_classes = _guarded_dispatch_gate_classes()
+            if not gate_classes or not isinstance(config.dispatch_gate, gate_classes):
+                raise ValueError(
+                    "non-loopback model_endpoint requires dispatch_gate to be a GuardedDispatchGate"
+                )
         self._allow_hosts, self._allow_host_ports = _normalize_allowlist(
             config.network_allowlist
         )
@@ -1653,9 +1800,9 @@ class MeteringProxyServer:
 
         self._lock = threading.Lock()
         # Serializes all model dispatches for this bound arm run / call unit.
-        self._dispatch_serial_lock = threading.Lock()
+        self._dispatch_serial_lock = threading.RLock()
         self._close_lock = threading.RLock()
-        self._close_owner_tid: int | None = None
+        self._close_depth = 0
         self._arms: dict[str, ArmMeteringState] = {}
         self._egress_log: list[EgressEvent] = []
         self._disallowed_egress_attempts = 0
@@ -1666,6 +1813,113 @@ class MeteringProxyServer:
     @property
     def bound_context(self) -> BoundDispatchContext:
         return self._bound_context
+
+    @property
+    def upstream_is_loopback(self) -> bool:
+        """Return True iff the configured model_endpoint host is a loopback IP literal."""
+        return _is_loopback_ip_literal(self._model_host)
+
+    def dispatch_stop_status(self, arm_run_id: str | None = None) -> dict[str, Any]:
+        """Read-only snapshot of ledger hard-stop state and per-arm dispatch-gate refusals.
+
+        Reads ledger stopped/stop_reason under the ledger lock (when backed by a
+        HardStopDispatchLedger or GuardedDispatchGate). gate_refusals includes ONLY
+        refusals produced by dispatch_gate.before_forward (disallowed decision,
+        raised exception, or invalid return type), never pre-gate proxy request checks.
+        """
+        target_id = self._resolve_arm_id_arg(arm_run_id)
+        gate = self.config.dispatch_gate
+        snap_fn = getattr(gate, "ledger_stop_snapshot", None)
+        if callable(snap_fn):
+            ledger_stopped, stop_reason = snap_fn()
+            ledger_stopped = bool(ledger_stopped)
+        else:
+            inner = getattr(gate, "_inner_gate", gate)
+            inner_lock = getattr(inner, "_lock", None)
+            if inner_lock is not None and hasattr(inner, "stopped"):
+                with inner_lock:
+                    ledger_stopped = bool(inner.stopped)
+                    stop_reason = getattr(inner, "stop_reason", None)
+            else:
+                ledger_stopped = bool(getattr(inner, "stopped", False))
+                stop_reason = getattr(inner, "stop_reason", None)
+        with self._lock:
+            state = self._get_or_create_arm_locked(target_id)
+            refusals = [
+                {
+                    "http_status": int(item["http_status"]),
+                    "reason": str(item["reason"]),
+                    "layers_hit": [int(x) for x in item["layers_hit"]],
+                }
+                for item in state.gate_refusals
+            ]
+        return {
+            "ledger_stopped": ledger_stopped,
+            "stop_reason": stop_reason,
+            "gate_refusals": refusals,
+        }
+
+    def recorded_arm_run_ids(self) -> frozenset[str]:
+        """Return all arm_run_id values recorded in the backing dispatch ledger (if any)."""
+        gate = self.config.dispatch_gate
+        rec_fn = getattr(gate, "recorded_arm_run_ids", None)
+        if callable(rec_fn):
+            return frozenset(rec_fn())
+        inner = getattr(gate, "_inner_gate", gate)
+        inner_lock = getattr(inner, "_lock", None)
+        if inner_lock is not None and hasattr(inner, "_rows"):
+            with inner_lock:
+                ids: set[str] = set()
+                for row in getattr(inner, "_rows", ()):
+                    val = row.get("arm_run_id") if isinstance(row, Mapping) else None
+                    if isinstance(val, str) and val:
+                        ids.add(val)
+                for row in getattr(inner, "_prior_external_rows", ()):
+                    val = row.get("arm_run_id") if isinstance(row, Mapping) else None
+                    if isinstance(val, str) and val:
+                        ids.add(val)
+                inflight = getattr(inner, "_inflight", None)
+                if isinstance(inflight, Mapping):
+                    for entry in inflight.values():
+                        val = getattr(entry, "arm_run_id", None)
+                        if isinstance(val, str) and val:
+                            ids.add(val)
+                return frozenset(ids)
+        return frozenset()
+
+    def arm_spend_summary(self, arm_run_ids: Sequence[str]) -> dict[str, int]:
+        """Return settled spend summed across ledger rows matching arm_run_ids."""
+        gate = self.config.dispatch_gate
+        sum_fn = getattr(gate, "arm_spend_summary", None)
+        if callable(sum_fn):
+            return dict(sum_fn(arm_run_ids))
+        target = {str(x) for x in arm_run_ids if isinstance(x, str) and x}
+        inner = getattr(gate, "_inner_gate", gate)
+        inner_lock = getattr(inner, "_lock", None)
+        cost_usd_micros = 0
+        row_count = 0
+        usage_incomplete = 0
+        if inner_lock is not None and hasattr(inner, "_rows"):
+            with inner_lock:
+                for row in (
+                    *getattr(inner, "_rows", ()),
+                    *getattr(inner, "_prior_external_rows", ()),
+                ):
+                    if not isinstance(row, Mapping):
+                        continue
+                    if row.get("arm_run_id") not in target:
+                        continue
+                    row_count += 1
+                    settled = row.get("settled_usd_micros")
+                    if type(settled) is int and settled >= 0:
+                        cost_usd_micros += settled
+                    if row.get("terminal_reason") in ("usage_incomplete", "no_response"):
+                        usage_incomplete += 1
+        return {
+            "cost_usd_micros": cost_usd_micros,
+            "row_count": row_count,
+            "usage_incomplete_requests": usage_incomplete,
+        }
 
     def _resolve_arm_id_arg(self, arm_run_id: str | None) -> str:
         if arm_run_id is None:
@@ -1723,6 +1977,7 @@ class MeteringProxyServer:
                 sse_delta_after_stop_requests=state.sse_delta_after_stop_requests,
                 request_model_mismatch_requests=state.request_model_mismatch_requests,
                 response_model_mismatch_requests=state.response_model_mismatch_requests,
+                upstream_pre_first_token_error_requests=state.upstream_pre_first_token_error_requests,
                 disallowed_request_key_requests=state.disallowed_request_key_requests,
                 disallowed_tool_type_requests=state.disallowed_tool_type_requests,
                 disallowed_request_header_requests=state.disallowed_request_header_requests,
@@ -1734,6 +1989,14 @@ class MeteringProxyServer:
                 sessions_ms=list(state.sessions_ms),
                 active_session_start_ms=state.active_session_start_ms,
                 escalations=list(state.escalations),
+                gate_refusals=[
+                    {
+                        "http_status": int(item["http_status"]),
+                        "reason": str(item["reason"]),
+                        "layers_hit": [int(x) for x in item["layers_hit"]],
+                    }
+                    for item in state.gate_refusals
+                ],
             )
 
     @property
@@ -1817,9 +2080,7 @@ class MeteringProxyServer:
             arm.y_forced = 0
         return bool(summary["truncated_wall_clock"])
 
-    def start(self) -> None:
-        if self._server is not None:
-            return
+    def _make_handler_class(self) -> type[BaseHTTPRequestHandler]:
         proxy = self
 
         class _ProxyHandler(BaseHTTPRequestHandler):
@@ -1854,49 +2115,152 @@ class MeteringProxyServer:
             do_PATCH = _handle_any
             do_HEAD = _handle_any
 
-        server = _QuietThreadingHTTPServer((self.bind_host, self.config.bind_port), _ProxyHandler)
-        self._closing = False
-        self._server = server
-        self.port = int(server.server_address[1])
-        reg_fn = getattr(self.config.dispatch_gate, "register_proxy", None)
-        if callable(reg_fn):
-            reg_fn(self._proxy_id)
-            self._registered_with_gate = True
-        self._thread = threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
-        )
-        self._thread.start()
+        return _ProxyHandler
+
+    def start(self) -> None:
+        if self._closing:
+            raise RuntimeError(
+                "metering proxy is closing or closed; complete close() and construct a new instance"
+            )
+        with self._close_lock:
+            if self._closing:
+                raise RuntimeError(
+                    "metering proxy is closing or closed; complete close() and construct a new instance"
+                )
+            if (
+                self._started_cleanly
+                and self._server is not None
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
+                return
+            if (
+                self._start_attempted
+                or self._server is not None
+                or self._thread is not None
+                or self._registered_with_gate
+                or self._gate_has_proxy_registered(self.config.dispatch_gate, self._proxy_id)
+            ):
+                raise RuntimeError(
+                    "metering proxy has incomplete or interrupted lifecycle state; "
+                    "complete close() and construct a new instance"
+                )
+            handler_cls = self._make_handler_class()
+            self._start_attempted = True
+            try:
+                self._server = _QuietThreadingHTTPServer(
+                    (self.bind_host, self.config.bind_port), handler_cls
+                )
+                self.port = int(self._server.server_address[1])
+                if self._closing:
+                    raise RuntimeError("metering proxy was closed during start()")
+                reg_fn = getattr(self.config.dispatch_gate, "register_proxy", None)
+                if callable(reg_fn):
+                    self._registered_with_gate = True
+                    reg_fn(self._proxy_id)
+                if self._closing:
+                    raise RuntimeError("metering proxy was closed during start()")
+                self._thread = threading.Thread(
+                    target=self._server.serve_forever,
+                    kwargs={"poll_interval": 0.05},
+                    daemon=True,
+                )
+                self._thread.start()
+                self._started_cleanly = True
+            except BaseException:
+                self._closing = True
+                self._run_cleanup_locked()
+                raise
+
+    @staticmethod
+    def _gate_ledger_closed(gate: Any) -> bool:
+        inner = getattr(gate, "_inner_gate", gate)
+        return getattr(inner, "_dir_lock_pid", None) == -1
+
+    @staticmethod
+    def _gate_has_proxy_registered(gate: Any, proxy_id: str) -> bool:
+        inner = getattr(gate, "_inner_gate", gate)
+        active = getattr(inner, "_active_proxies", None)
+        if not isinstance(active, (set, frozenset)):
+            return False
+        lock = getattr(inner, "_lock", None)
+        if lock is not None:
+            with lock:
+                return str(proxy_id) in active
+        return str(proxy_id) in active
+
+    @staticmethod
+    def _lock_recursion_count(lock: Any) -> int | None:
+        is_owned_fn = getattr(lock, "_is_owned", None)
+        if callable(is_owned_fn) and not is_owned_fn():
+            return 0
+        rc_fn = getattr(lock, "_recursion_count", None)
+        if callable(rc_fn):
+            return int(rc_fn())
+        raw_count = getattr(lock, "_count", None)
+        if type(raw_count) is int:
+            return raw_count
+        return None
+
+    def _run_cleanup_locked(self) -> None:
+        if self._lock_recursion_count(self._close_lock) == 1:
+            self._close_depth = 0
+        if self._close_depth > 0:
+            return
+        self._close_depth += 1
+        try:
+            if self._server is not None:
+                if self._thread is not None and (
+                    self._thread.is_alive() or self._server.mark_stop_requested()
+                ):
+                    self._server.shutdown()
+                else:
+                    self._server.mark_stop_requested()
+            if self._thread is not None:
+                if self._thread.ident is not None or self._thread.is_alive():
+                    self._thread.join(timeout=5)
+                    if self._thread.is_alive():
+                        raise RuntimeError(
+                            "metering proxy server thread did not exit before close timeout"
+                        )
+                self._thread = None
+            if self._server is not None:
+                self._server.server_close()
+                self._server = None
+            self.port = 0
+            # Drain any in-flight serialized model dispatch before signaling gate unregister.
+            with self._dispatch_serial_lock:
+                pass
+            while (self._lock_recursion_count(self._dispatch_serial_lock) or 0) > 0:
+                self._dispatch_serial_lock.release()
+            if self._registered_with_gate or self._gate_has_proxy_registered(
+                self.config.dispatch_gate, self._proxy_id
+            ):
+                unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
+                if callable(unreg_fn):
+                    try:
+                        unreg_fn(self._proxy_id)
+                    except Exception:
+                        if not self._gate_ledger_closed(self.config.dispatch_gate):
+                            raise
+                if not self._gate_ledger_closed(
+                    self.config.dispatch_gate
+                ) and self._gate_has_proxy_registered(
+                    self.config.dispatch_gate, self._proxy_id
+                ):
+                    raise RuntimeError(
+                        "metering proxy remained registered with dispatch gate after unregister"
+                    )
+                self._registered_with_gate = False
+        finally:
+            self._close_depth -= 1
 
     def close(self) -> None:
         # Mark closing FIRST so any handler acquiring _dispatch_serial_lock after this point
-        # refuses immediately (503, zero outbound, zero gate calls).
+        # refuses immediately (503, zero outbound, zero gate calls) and start() refuses to run.
         self._closing = True
-        tid = threading.get_ident()
         with self._close_lock:
-            if self._close_owner_tid == tid:
-                return
-            self._close_owner_tid = tid
-            try:
-                if self._server is not None:
-                    self._server.shutdown()
-                    self._server.server_close()
-                    self._server = None
-                if self._thread is not None:
-                    self._thread.join(timeout=5)
-                    self._thread = None
-                # Drain any in-flight serialized model dispatch before signaling gate unregister.
-                with self._dispatch_serial_lock:
-                    pass
-                if self._registered_with_gate:
-                    unreg_fn = getattr(self.config.dispatch_gate, "unregister_proxy", None)
-                    if callable(unreg_fn):
-                        try:
-                            unreg_fn(self._proxy_id)
-                        except Exception:
-                            pass
-                    self._registered_with_gate = False
-            finally:
-                self._close_owner_tid = None
+            self._run_cleanup_locked()
 
     @staticmethod
     def _write_json(
@@ -2389,6 +2753,21 @@ class MeteringProxyServer:
                         close_conn=True,
                     )
                     return
+                if (
+                    declared_max_out is not None
+                    and declared_max_out > self.config.profile_max_output_tokens
+                ):
+                    self._write_json(
+                        handler,
+                        400,
+                        {
+                            "error": "declared_output_exceeds_profile",
+                            "declared_max_output_tokens": declared_max_out,
+                            "profile_max_output_tokens": self.config.profile_max_output_tokens,
+                        },
+                        close_conn=True,
+                    )
+                    return
                 reserve_u = compute_general_reserve(
                     self.config.prices,
                     len(raw_body),
@@ -2407,6 +2786,13 @@ class MeteringProxyServer:
                     arm.escalations.append(
                         {"reason": "dispatch_gate_error", "detail": str(exc)}
                     )
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": 503,
+                            "reason": "dispatch_gate_error",
+                            "layers_hit": [],
+                        }
+                    )
                 self._write_json(
                     handler,
                     503,
@@ -2414,13 +2800,20 @@ class MeteringProxyServer:
                     close_conn=True,
                 )
                 return
-            if not isinstance(gate_decision, PreForwardDecision):
+            if not isinstance(gate_decision, _pre_forward_decision_classes()):
                 with self._lock:
                     arm = self._get_or_create_arm_locked(arm_run_id)
                     arm.escalations.append(
                         {
                             "reason": "dispatch_gate_invalid_decision",
                             "got_type": type(gate_decision).__name__,
+                        }
+                    )
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": 503,
+                            "reason": "dispatch_gate_invalid_decision",
+                            "layers_hit": [],
                         }
                     )
                 self._write_json(
@@ -2431,18 +2824,27 @@ class MeteringProxyServer:
                 )
                 return
             if not gate_decision.allowed:
-                layers_hit = gate_decision.layers_hit
-                if 3 in layers_hit:
-                    with self._lock:
-                        arm = self._get_or_create_arm_locked(arm_run_id)
+                layers_hit = [int(x) for x in gate_decision.layers_hit]
+                reason = str(gate_decision.reason or "dispatch_refused")
+                http_status = int(gate_decision.http_status)
+                with self._lock:
+                    arm = self._get_or_create_arm_locked(arm_run_id)
+                    arm.gate_refusals.append(
+                        {
+                            "http_status": http_status,
+                            "reason": reason,
+                            "layers_hit": list(layers_hit),
+                        }
+                    )
+                    if 3 in layers_hit:
                         if arm.truncation_reason == "none":
                             arm.truncation_reason = "truncated_cost_cap"
                             arm.y_forced = 0
                 self._write_json(
                     handler,
-                    gate_decision.http_status,
+                    http_status,
                     {
-                        "error": gate_decision.reason or "dispatch_refused",
+                        "error": reason,
                         "layers_hit": list(layers_hit),
                     },
                 )
@@ -2519,6 +2921,20 @@ class MeteringProxyServer:
                         conn = None
 
                 response_compressed = _is_non_identity_encoding(content_encoding)
+                pre_first_token_error = False
+                if 500 <= status <= 599:
+                    pre_first_token_error = True
+                elif (
+                    200 <= status < 300
+                    and not stream_complete
+                    and not response_too_large
+                    and not response_compressed
+                ):
+                    if is_sse:
+                        if not _sse_has_first_token(resp_body):
+                            pre_first_token_error = True
+                    elif not resp_body:
+                        pre_first_token_error = True
                 usage: Mapping[str, Any] | None = None
                 models_seen_in_resp: list[Any] = []
                 broken_sse = False
@@ -2586,6 +3002,7 @@ class MeteringProxyServer:
                     sse_duplicate_message_start=sse_duplicate_message_start,
                     sse_delta_after_stop=sse_delta_after_stop,
                     sse_decreasing_usage_fields=sse_decreasing_usage_fields,
+                    pre_first_token_error=pre_first_token_error,
                 )
                 arm_recorded = True
 
@@ -2607,7 +3024,9 @@ class MeteringProxyServer:
                     with self._lock:
                         arm = self._get_or_create_arm_locked(arm_run_id)
                         arm.reserve_settled_usd_micros += reserve_u
-                        if not isinstance(exc, (http.client.HTTPException, OSError)):
+                        if isinstance(exc, (http.client.HTTPException, OSError)):
+                            arm.upstream_pre_first_token_error_requests += 1
+                        else:
                             arm.escalations.append(
                                 {"reason": "post_gate_dispatch_exception", "detail": str(exc)}
                             )
@@ -2651,9 +3070,12 @@ class MeteringProxyServer:
         sse_duplicate_message_start: bool = False,
         sse_delta_after_stop: bool = False,
         sse_decreasing_usage_fields: tuple[str, ...] = (),
+        pre_first_token_error: bool = False,
     ) -> None:
         with self._lock:
             arm = self._get_or_create_arm_locked(arm_run_id)
+            if pre_first_token_error:
+                arm.upstream_pre_first_token_error_requests += 1
             # Record usage and cost settlement FIRST so model-name checks can never
             # drop or downgrade usage-based accounting (even on lone surrogate strings).
             if settlement.usage_incomplete:

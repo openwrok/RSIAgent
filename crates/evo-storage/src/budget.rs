@@ -1195,6 +1195,47 @@ fn amend_invalid_input() -> Error {
     Error::Invalid("invalid_input".into())
 }
 
+/// The one-off root a smoke test spends, carved out of `parent_billing_scope`
+/// (plan2:AM-38). Its total and its per-call cap are both `cost_micros`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmokeRootRequest {
+    pub parent_billing_scope: String,
+    pub billing_scope: String,
+    pub pricing_version: String,
+    pub cost_micros: i64,
+}
+
+/// What is known about the cost of the smoke call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmokeCallSettlement {
+    /// Real, complete usage billing.
+    Charged(UsageCharge),
+    /// The call stays `uncertain` with its reservation held, never a zero cost.
+    Unknown,
+}
+
+/// Outcome of closing a one-off smoke root (plan2:AM-38).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmokeRootClose {
+    pub call: BudgetCallRecord,
+    /// Present whenever the call did not finalize with a usable response
+    /// (`cost_accounting_overflow`, `cost_overrun`, `lease_expired`,
+    /// `root_stopped`, `dispatch_group_stopped`, or `smoke_uncertain`).
+    pub block_reason: Option<String>,
+}
+
+impl SmokeRootClose {
+    /// Whether the smoke call finalized with a usable response.
+    pub fn response_usable(&self) -> bool {
+        self.call.state == BudgetCallState::Finalized && self.block_reason.is_none()
+    }
+}
+
+const SMOKE_SCOPE_PREFIX: &str = "smoke:";
+const SMOKE_STOP_REASON: &str = "smoke_complete";
+const SMOKE_UNKNOWN_REASON: &str = "smoke_uncertain";
+const SMOKE_PRE_DISPATCH_ABORT_REASON: &str = "smoke_aborted_before_dispatch";
+
 impl Store {
     pub async fn authorize_root_budget(
         &self,
@@ -2108,35 +2149,7 @@ impl Store {
             .ok_or(Error::NotFound)?;
         require_call_access(&mut tx, ctx, &call).await?;
         fence_call(&call, fence, false)?;
-        if call.state == BudgetCallState::Uncertain {
-            tx.commit().await.map_err(internal)?;
-            return Ok(call);
-        }
-        if call.state != BudgetCallState::Dispatched {
-            return Err(Error::Conflict("uncertain_requires_dispatched_call".into()));
-        }
-        sqlx::query(
-            "UPDATE root_budget_calls SET state='uncertain',terminal_reason=?
-             WHERE billing_scope=? AND call_id=?",
-        )
-        .bind(reason)
-        .bind(&fence.billing_scope)
-        .bind(&fence.call_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-        insert_event(
-            &mut tx,
-            &fence.billing_scope,
-            Some(&fence.call_id),
-            "usage_uncertain",
-            fence.now,
-            json!({"reason": reason}),
-        )
-        .await?;
-        let updated = load_call(&mut tx, &fence.billing_scope, &fence.call_id)
-            .await?
-            .ok_or(Error::Internal)?;
+        let updated = mark_uncertain_in_tx(&mut tx, call, fence.now, reason).await?;
         tx.commit().await.map_err(internal)?;
         Ok(updated)
     }
@@ -2814,6 +2827,51 @@ impl Session {
         })
     }
 
+    /// Read-only remaining total budget (`stage_total - (known_actual + held_reservation)`)
+    /// for `stage` under the active root stage plan in this Session, using
+    /// `root_budget_monetary_snapshot`'s `stage_totals`. Returns `Ok(None)` when
+    /// `billing_scope` has no active stage plan or `stage` has no allocation.
+    pub async fn root_stage_remaining_total_micros(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        stage: BudgetStage,
+    ) -> Result<Option<u128>> {
+        let Some(active) = self.active_root_stage_plan(ctx, billing_scope).await? else {
+            return Ok(None);
+        };
+        let Some((_, stage_total)) = plan_stage_limits_micros(&active.plan, stage)? else {
+            return Ok(None);
+        };
+        let snapshot = root_budget_monetary_snapshot_in_tx(&mut self.tx, billing_scope).await?;
+        let (known_actual, held_reservation) = match snapshot
+            .stage_totals
+            .iter()
+            .find(|entry| entry.stage == stage)
+        {
+            Some(entry) => (
+                entry
+                    .known_actual_micros
+                    .parse::<i128>()
+                    .map_err(|_| Error::Internal)?,
+                entry
+                    .held_reservation_micros
+                    .parse::<i128>()
+                    .map_err(|_| Error::Internal)?,
+            ),
+            None => (0_i128, 0_i128),
+        };
+        let used = known_actual
+            .checked_add(held_reservation)
+            .ok_or(Error::Internal)?;
+        let total = i128::from(stage_total);
+        if used < 0 || total <= used {
+            return Ok(Some(0));
+        }
+        let remaining = u128::try_from(total - used).map_err(|_| Error::Internal)?;
+        Ok(Some(remaining))
+    }
+
     /// Writes the immutable control-to-active-plan relation in the control's
     /// registration Session. The binding itself never stores a control ref.
     /// `created_at` is the same-Session trusted clock. Relation identity
@@ -3094,6 +3152,46 @@ impl Session {
                 .await?;
         }
         Ok(response)
+    }
+
+    /// Starts a smoke test: tightens the parent by the cost, with one
+    /// `limit_amend` that counts like any other, and authorizes the one-off root
+    /// that holds exactly that cost. The caller rolls back on an error.
+    pub async fn open_smoke_root(
+        &mut self,
+        ctx: &Context,
+        request: &SmokeRootRequest,
+        now: i64,
+    ) -> Result<RootBudgetRecord> {
+        open_smoke_root_in_tx(&mut self.tx, ctx, request, now).await
+    }
+
+    /// Ends a smoke test: settles its one dispatched or uncertain call, then
+    /// stops the one-off root. An end that already left its mark is refused
+    /// with `conflict` and nothing is written. The execution is left to
+    /// `close_budget_call_execution`. The caller rolls back on an error.
+    pub async fn close_smoke_root(
+        &mut self,
+        ctx: &Context,
+        fence: &BudgetCallFence,
+        settlement: &SmokeCallSettlement,
+    ) -> Result<SmokeRootClose> {
+        close_smoke_root_in_tx(&mut self.tx, ctx, fence, settlement).await
+    }
+
+    /// Ends a smoke test that failed before any request was dispatched: releases
+    /// an undispatched `Reserved` call named by `fence` (if any), refuses if any
+    /// call was already dispatched or ended (or if an open call exists without
+    /// its fence), and stops the one-off root so its balance cannot be reused.
+    /// The caller rolls back on an error.
+    pub async fn abort_smoke_root(
+        &mut self,
+        ctx: &Context,
+        billing_scope: &str,
+        fence: Option<&BudgetCallFence>,
+        now: i64,
+    ) -> Result<RootBudgetRecord> {
+        abort_smoke_root_in_tx(&mut self.tx, ctx, billing_scope, fence, now).await
     }
 
     /// Stops new reservations and dispatches on the same transaction fence.
@@ -3851,6 +3949,7 @@ async fn authorize_root_budget_in_tx(
     .await
     .map_err(internal)?;
     for namespace in &namespaces {
+        crate::ensure_level0_revoke_watermark_for_write(tx, namespace).await?;
         sqlx::query("INSERT INTO root_budget_namespaces(billing_scope,namespace) VALUES(?,?)")
             .bind(&authorization.billing_scope)
             .bind(namespace)
@@ -5439,6 +5538,44 @@ async fn stop_dispatch_group_in_tx(
         .ok_or(Error::Internal)
 }
 
+/// Turns a dispatched call `uncertain`; an already uncertain one is left as it
+/// is. The caller has checked access and the fence.
+async fn mark_uncertain_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    call: BudgetCallRecord,
+    now: i64,
+    reason: &str,
+) -> Result<BudgetCallRecord> {
+    if call.state == BudgetCallState::Uncertain {
+        return Ok(call);
+    }
+    if call.state != BudgetCallState::Dispatched {
+        return Err(Error::Conflict("uncertain_requires_dispatched_call".into()));
+    }
+    sqlx::query(
+        "UPDATE root_budget_calls SET state='uncertain',terminal_reason=?
+         WHERE billing_scope=? AND call_id=?",
+    )
+    .bind(reason)
+    .bind(&call.billing_scope)
+    .bind(&call.call_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal)?;
+    insert_event(
+        tx,
+        &call.billing_scope,
+        Some(&call.call_id),
+        "usage_uncertain",
+        now,
+        json!({"reason": reason}),
+    )
+    .await?;
+    load_call(tx, &call.billing_scope, &call.call_id)
+        .await?
+        .ok_or(Error::Internal)
+}
+
 async fn release_undispatched_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     ctx: &Context,
@@ -5932,6 +6069,237 @@ async fn write_limit_amend_in_tx(
     Ok(())
 }
 
+async fn open_smoke_root_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    request: &SmokeRootRequest,
+    now: i64,
+) -> Result<RootBudgetRecord> {
+    ctx.require(&[Role::Admin])?;
+    valid_time(now)?;
+    let cost = request.cost_micros;
+    if cost <= 0 || !request.billing_scope.starts_with(SMOKE_SCOPE_PREFIX) {
+        return Err(Error::Invalid("invalid_input".into()));
+    }
+    let exhausted = || Error::Conflict("smoke_parent_exhausted".into());
+    let parent_scope = request.parent_billing_scope.as_str();
+    // A string that is not an identifier names no root.
+    identifier(parent_scope).map_err(|_| exhausted())?;
+    let parent = match root_budget_in_tx(tx, ctx, parent_scope).await {
+        Ok(Some(parent)) => parent,
+        Ok(None) | Err(Error::NotFound) => return Err(exhausted()),
+        Err(error) => return Err(error),
+    };
+    let new_total = parent.total_limit_micros - cost;
+    let committed = parent
+        .spent_micros
+        .checked_add(parent.reserved_micros)
+        .ok_or(Error::Internal)?;
+    if parent.stopped
+        || parent.currency != "USD"
+        || new_total < 1
+        || new_total < committed
+        || count_limit_amends_in_tx(tx, parent_scope).await? >= MAX_LIMIT_AMENDS
+    {
+        return Err(exhausted());
+    }
+    let (old_total, old_cap) = (parent.total_limit_micros, parent.per_call_cap_micros);
+    let new_cap = old_cap.min(new_total);
+    // No request key: this is not an amendment anyone can replay.
+    write_limit_amend_in_tx(
+        tx,
+        parent_scope,
+        now,
+        (new_total, new_cap),
+        json!({
+            "origin": "service.register",
+            "smoke_billing_scope": request.billing_scope,
+            "old_total": old_total,
+            "new_total": new_total,
+            "old_per_call_cap": old_cap,
+            "new_per_call_cap": new_cap,
+        }),
+    )
+    .await?;
+    let taken: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM root_budgets WHERE billing_scope=?)")
+            .bind(&request.billing_scope)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(internal)?;
+    if taken {
+        return Err(Error::Conflict("conflict".into()));
+    }
+    authorize_root_budget_in_tx(
+        tx,
+        ctx,
+        &RootBudgetAuthorization {
+            root_budget_id: request.billing_scope.clone(),
+            billing_scope: request.billing_scope.clone(),
+            allowed_namespaces: vec![ctx.namespace().to_owned()],
+            currency: "USD".into(),
+            pricing_version: request.pricing_version.clone(),
+            payment_subject: parent.payment_subject,
+            authorization_receipt_digest: parent.authorization_receipt_digest,
+            per_call_cap_micros: cost,
+            total_limit_micros: cost,
+            created_at: now,
+        },
+    )
+    .await
+}
+
+async fn close_smoke_root_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    fence: &BudgetCallFence,
+    settlement: &SmokeCallSettlement,
+) -> Result<SmokeRootClose> {
+    ctx.require(&[Role::Admin])?;
+    validate_fence(fence)?;
+    if !fence.billing_scope.starts_with(SMOKE_SCOPE_PREFIX) {
+        return Err(Error::Invalid("invalid_input".into()));
+    }
+    let call = load_call(tx, &fence.billing_scope, &fence.call_id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    require_call_access(tx, ctx, &call).await?;
+    fence_call(&call, fence, false)?;
+    let root = root_budget_in_tx(tx, ctx, &fence.billing_scope)
+        .await?
+        .ok_or(Error::NotFound)?;
+    // A test ends once. A root already stopped for another reason keeps that
+    // reason, so the call's own marks count too.
+    if call.state == BudgetCallState::Finalized
+        || call.terminal_reason.as_deref() == Some(SMOKE_UNKNOWN_REASON)
+        || call.terminal_reason.as_deref() == Some("cost_accounting_overflow")
+        || root.stop_reason.as_deref() == Some(SMOKE_STOP_REASON)
+    {
+        return Err(Error::Conflict("conflict".into()));
+    }
+    if call.stage != BudgetStage::DevelopmentExecution {
+        return Err(Error::Invalid("invalid_input".into()));
+    }
+    let group_stopped: i64 = sqlx::query_scalar(
+        "SELECT stopped FROM root_budget_dispatch_groups
+         WHERE billing_scope=? AND dispatch_group_id=?",
+    )
+    .bind(&fence.billing_scope)
+    .bind(&call.dispatch_group_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(internal)?;
+    let preexisting_block = if fence.now > call.lease_until {
+        Some("lease_expired")
+    } else if root.stopped {
+        Some("root_stopped")
+    } else if group_stopped != 0 {
+        Some("dispatch_group_stopped")
+    } else {
+        None
+    };
+    let (call, block_reason) = match settlement {
+        SmokeCallSettlement::Charged(charge) => {
+            validate_charge(charge)?;
+            let event = match call.state {
+                BudgetCallState::Dispatched => "finalized",
+                BudgetCallState::Uncertain => "cost_reconciled",
+                _ => return Err(Error::Conflict("finalize_requires_dispatched_call".into())),
+            };
+            // An accounting overflow keeps its facts and leaves the call
+            // uncertain; it is not rolled back here. Overrun, overflow, and
+            // preexisting stops/expiry mark the response unusable (plan2:AM-38).
+            let accounting_overflow = apply_charge(tx, &call, charge, fence.now, event).await?;
+            let block_reason = if accounting_overflow {
+                Some("cost_accounting_overflow")
+            } else if charge.amount_micros > call.reserved_micros {
+                Some("cost_overrun")
+            } else {
+                preexisting_block
+            };
+            let updated = load_call(tx, &fence.billing_scope, &fence.call_id)
+                .await?
+                .ok_or(Error::Internal)?;
+            (updated, block_reason)
+        }
+        SmokeCallSettlement::Unknown => (
+            mark_uncertain_in_tx(tx, call, fence.now, SMOKE_UNKNOWN_REASON).await?,
+            Some(SMOKE_UNKNOWN_REASON),
+        ),
+    };
+    stop_root_budget_in_tx(tx, ctx, &fence.billing_scope, SMOKE_STOP_REASON, fence.now).await?;
+    Ok(SmokeRootClose {
+        call,
+        block_reason: block_reason.map(str::to_owned),
+    })
+}
+
+async fn abort_smoke_root_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ctx: &Context,
+    billing_scope: &str,
+    fence: Option<&BudgetCallFence>,
+    now: i64,
+) -> Result<RootBudgetRecord> {
+    ctx.require(&[Role::Admin])?;
+    identifier(billing_scope)?;
+    valid_time(now)?;
+    if !billing_scope.starts_with(SMOKE_SCOPE_PREFIX) {
+        return Err(Error::Invalid("invalid_input".into()));
+    }
+    let root = root_budget_in_tx(tx, ctx, billing_scope)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if root.stop_reason.as_deref() == Some(SMOKE_STOP_REASON) {
+        return Err(Error::Conflict("conflict".into()));
+    }
+    if let Some(fence) = fence {
+        validate_fence(fence)?;
+        if fence.billing_scope != billing_scope {
+            return Err(Error::Invalid("invalid_input".into()));
+        }
+        let call = load_call(tx, billing_scope, &fence.call_id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        require_call_access(tx, ctx, &call).await?;
+        if call.stage != BudgetStage::DevelopmentExecution {
+            return Err(Error::Invalid("invalid_input".into()));
+        }
+        if call.state != BudgetCallState::Reserved {
+            return Err(Error::Conflict("conflict".into()));
+        }
+        let other_open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM root_budget_calls
+             WHERE billing_scope=? AND call_id<>? AND state NOT IN ('released','cancelled')",
+        )
+        .bind(billing_scope)
+        .bind(&fence.call_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if other_open > 0 {
+            return Err(Error::Conflict("conflict".into()));
+        }
+        release_undispatched_in_tx(tx, ctx, fence, SMOKE_PRE_DISPATCH_ABORT_REASON).await?;
+    } else {
+        if root.stopped {
+            return Err(Error::Conflict("conflict".into()));
+        }
+        let open_calls: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM root_budget_calls
+             WHERE billing_scope=? AND state NOT IN ('released','cancelled')",
+        )
+        .bind(billing_scope)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(internal)?;
+        if open_calls > 0 {
+            return Err(Error::Conflict("conflict".into()));
+        }
+    }
+    stop_root_budget_in_tx(tx, ctx, billing_scope, SMOKE_STOP_REASON, now).await
+}
+
 fn validate_authorization(ctx: &Context, value: &RootBudgetAuthorization) -> Result<Vec<String>> {
     identifier(&value.root_budget_id)?;
     identifier(&value.billing_scope)?;
@@ -6146,6 +6514,7 @@ async fn ensure_budget_call_ref_typed(
         }
         return Ok(Ok(old));
     }
+    crate::ensure_level0_revoke_watermark_for_write(tx, ctx.namespace()).await?;
     sqlx::query("INSERT INTO objects(namespace,kind,id,owner,body) VALUES(?,'artifact',?,?,?)")
         .bind(ctx.namespace())
         .bind(&reference.id)

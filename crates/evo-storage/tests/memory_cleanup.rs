@@ -2,6 +2,7 @@
 //! plan2:AM-07, plan2:D-84).
 use evo_core::capacity::{CapacityLimits, MAX_MEMORY_DIFF_EVENTS};
 use evo_core::clock::Clock;
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role};
 use evo_storage::Store;
 use evo_storage::memory::banks::{
@@ -63,9 +64,25 @@ async fn fixture() -> Fixture {
         .configure_memory_bank(&admin("n"), &configure)
         .await
         .unwrap();
-    let body = json!({"host_class": "claude"});
+    let body = json!({
+        "id": "run1",
+        "owner": "agent",
+        "goal": "g",
+        "snapshot_id": "snapshot",
+        "improver_version": "unavailable",
+        "capabilities": [],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": 1,
+        "host_class": "claude",
+        "ingress": "http"
+    });
     session
         .put(&admin("n"), "artifact", "run1", "admin", &body)
+        .await
+        .unwrap();
+    session
+        .put_edge(&admin("n"), "artifact", "run1", "artifact", "snapshot")
         .await
         .unwrap();
     session.commit().await.unwrap();
@@ -186,7 +203,14 @@ async fn ingest(f: &Fixture, ingest_id: &str, summary: &str) -> (String, String,
         code_round: None,
     };
     let mut session = f.store.session().await.unwrap();
-    let out = session.ingest_memory_trace(&host(), &input).await.unwrap();
+    let out = session
+        .ingest_memory_trace(
+            ExtractionPermit::test_only_bypass_kill_switch(),
+            &host(),
+            &input,
+        )
+        .await
+        .unwrap();
     session.commit().await.unwrap();
     let record = out.records[0].clone();
     (record.record_id, record.lineage_id, record.supersedes)
@@ -789,6 +813,25 @@ async fn only_an_admin_of_the_bank_namespace_cleans_it() {
     assert_eq!(state(&f).await, before);
 }
 
+#[tokio::test]
+async fn revoked_record_postings_are_deleted_even_under_a_live_snapshot() {
+    let f = fixture().await;
+    let (id, _, _) = ingest(&f, "i1", "secret token").await;
+    // Mark the record revoked while keeping residual postings and a live snapshot
+    // spanning its [commit_seq, ended_seq) window.
+    execute(
+        &f,
+        &format!(
+            "UPDATE memory_records SET state='revoked', ended_seq=commit_seq+5 WHERE record_id='{id}'"
+        ),
+    )
+    .await;
+    snapshots(&f, "live", 1, 2, NOW + DAY).await;
+    assert!(count(&f, "memory_token_postings").await > 0);
+    assert!(page(&f, Step::Postings).await > 0);
+    assert_eq!(count(&f, "memory_token_postings").await, 0);
+}
+
 /// The write lock must not be held while memory tables are counted.
 #[test]
 fn cleanup_storage_counts_no_table() {
@@ -806,22 +849,6 @@ async fn page_time_probe() {
     let f = fixture().await;
     let (bank, d) = (f.bank.clone(), digest());
     let old = NOW - 100 * DAY;
-    // The items table with the bank in its key, as the pages expect it.
-    let table = texts(
-        &f,
-        "SELECT sql FROM sqlite_master WHERE name='memory_recall_receipt_items'",
-    )
-    .await
-    .remove(0);
-    let keyed = table.replace(
-        "PRIMARY KEY(receipt_id, role, rank)",
-        "PRIMARY KEY(receipt_id, bank_id, role, rank)",
-    );
-    assert_ne!(keyed, table);
-    execute(&f, &format!(
-        "DROP TABLE memory_recall_receipt_items; {keyed}; CREATE INDEX memory_recall_receipt_items_record ON memory_recall_receipt_items(bank_id, record_id)"
-    ))
-    .await;
     // The newest of the records are active; the rest are superseded.
     records(&f, "gone", RECORDS, "project", old).await;
     execute(&f, "UPDATE memory_records SET state='superseded', ended_seq=commit_seq+1; UPDATE memory_banks SET active_count=0").await;

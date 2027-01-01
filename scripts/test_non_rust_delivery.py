@@ -133,6 +133,62 @@ class NonRustDeliveryTests(unittest.TestCase):
         self.assertIn("""          grep -q '^Ran 12 tests in ' "$RUNNER_TEMP/sandbox.txt"
           test "$(tail -n 1 "$RUNNER_TEMP/sandbox.txt")" = OK
 """, job)
+        # Runner bwrap isolation step checks exact count, OK terminator, and every individual test name once.
+        self.assertIn("""          /usr/bin/python3 -B -m unittest -v eval.tests.test_bwrap_isolation_linux 2>&1 | tee "$RUNNER_TEMP/sandbox-runner.txt"
+          grep -q '^Ran 8 tests in ' "$RUNNER_TEMP/sandbox-runner.txt"
+          test "$(tail -n 1 "$RUNNER_TEMP/sandbox-runner.txt")" = OK
+""", job)
+        import ast
+        linux_test_ast = ast.parse((ROOT / "eval/tests/test_bwrap_isolation_linux.py").read_text(encoding="utf-8"))
+        linux_test_names = sorted(
+            fn.name
+            for node in linux_test_ast.body
+            if isinstance(node, ast.ClassDef) and node.name == "LiveBwrapIsolationRunnerTests"
+            for fn in node.body
+            if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_")
+        )
+        self.assertEqual(len(linux_test_names), 8)
+        for name in linux_test_names:
+            self.assertIn(name, job)
+        self.assertIn('grep -c -E "^${name} \\(eval\\.tests\\.test_bwrap_isolation_linux\\.LiveBwrapIsolationRunnerTests\\.${name}\\) \\.\\.\\. ok$" "$RUNNER_TEMP/sandbox-runner.txt")\" = 1', job)
+        # Standalone grader bwrap isolation step checks exact count, OK terminator, and exact test name once.
+        self.assertIn("""          /usr/bin/python3 -B -m unittest -v eval.tests.test_grader_bwrap_linux 2>&1 | tee "$RUNNER_TEMP/sandbox-grader.txt"
+          grep -q '^Ran 1 test in ' "$RUNNER_TEMP/sandbox-grader.txt"
+          test "$(tail -n 1 "$RUNNER_TEMP/sandbox-grader.txt")" = OK
+""", job)
+        grader_test_ast = ast.parse((ROOT / "eval/tests/test_grader_bwrap_linux.py").read_text(encoding="utf-8"))
+        grader_test_names = sorted(
+            fn.name
+            for node in grader_test_ast.body
+            if isinstance(node, ast.ClassDef) and node.name == "LiveGraderBwrapIsolationTests"
+            for fn in node.body
+            if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_")
+        )
+        self.assertEqual(len(grader_test_names), 1)
+        for name in grader_test_names:
+            self.assertIn(
+                f"grep -c -E '^{name} \\(eval\\.tests\\.test_grader_bwrap_linux\\.LiveGraderBwrapIsolationTests\\.{name}\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-grader.txt\")\" = 1",
+                job,
+            )
+        # Standalone LC-02a live bwrap end-to-end smoke step checks exact count, OK terminator, and exact test name once.
+        self.assertIn("""          /usr/bin/python3 -B -m unittest -v eval.tests.test_lc02a_bwrap_e2e_linux 2>&1 | tee "$RUNNER_TEMP/sandbox-lc02a.txt"
+          grep -q '^Ran 1 test in ' "$RUNNER_TEMP/sandbox-lc02a.txt"
+          test "$(tail -n 1 "$RUNNER_TEMP/sandbox-lc02a.txt")" = OK
+""", job)
+        lc02a_test_ast = ast.parse((ROOT / "eval/tests/test_lc02a_bwrap_e2e_linux.py").read_text(encoding="utf-8"))
+        lc02a_test_names = sorted(
+            fn.name
+            for node in lc02a_test_ast.body
+            if isinstance(node, ast.ClassDef) and node.name == "LiveLc02aBwrapEndToEndTests"
+            for fn in node.body
+            if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_")
+        )
+        self.assertEqual(len(lc02a_test_names), 1)
+        for name in lc02a_test_names:
+            self.assertIn(
+                f"grep -c -E '^{name} \\(eval\\.tests\\.test_lc02a_bwrap_e2e_linux\\.LiveLc02aBwrapEndToEndTests\\.{name}\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-lc02a.txt\")\" = 1",
+                job,
+            )
         # The runner keeps its own restriction: only the profile of bwrap allows user namespaces.
         self.assertIn('          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1\n', job)
         self.assertIn("          /usr/bin/unshare --user --map-root-user /usr/bin/true 2>&1 | grep -F 'write failed /proc/self/uid_map: Operation not permitted'\n", job)

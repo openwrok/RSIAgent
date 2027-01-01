@@ -1436,6 +1436,139 @@ class MainDispatchVerifyTests(unittest.TestCase):
         finally:
             upstream.close()
 
+    def test_series_authorization_refuses_duplicate_current_authorization_files_on_main(self) -> None:
+        """Duplicate current authorization files for the same (budget_line, registration_id, seq) on main MUST refuse."""
+        parts = {"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 5_000_000}
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            lr = tmp / "ledger-root"
+            ldir = lr / "reports" / "gate0" / "reg-dup-cur"
+            cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                authorization_seq=1,
+                registration_id="reg-dup-cur",
+                limit_total_usd_micros=9_000_000,
+                part_limits_usd_micros=parts,
+                dispatches_path=ldir / "dispatches.jsonl",
+                inflight_log_path=ldir / "inflight.jsonl",
+                ledger_root=lr,
+            )
+            ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+            try:
+                auth_json = _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="reg-dup-cur",
+                    attempt=1,
+                    authorization_seq=1,
+                    limit_usd_micros=9_000_000,
+                    part_limits=parts,
+                )
+                repo = tmp / "repo-dup-cur"
+                sha = _init_repo_with_files(
+                    repo,
+                    {
+                        "eval/gate0/reg-dup-cur/budget-auth-gate0-reg-dup-cur.json": auth_json,
+                        "eval/gate0/reg-dup-cur/budget-auth-gate0-reg-dup-cur-dup.json": auth_json,
+                    },
+                )
+                before_bytes = (ldir / "dispatches.jsonl").read_bytes()
+                gate = self.mod.GuardedDispatchGate(ledger, repo_root=repo, expected_main_commit=sha)
+                ctx = self.mp.PreForwardContext(
+                    bound_context=self._make_bound_ctx("reg-dup-cur", part="main"),
+                    reserve_u=50_000,
+                )
+                d1 = gate.before_forward(ctx)
+                self.assertFalse(d1.allowed)
+                self.assertEqual(d1.http_status, 403)
+                self.assertIsInstance(gate.refusal_error, self.mod.MainDispatchMismatchError)
+                self.assertIn("expected exactly 1 authorization file", str(gate.refusal_error))
+                self.assertIn("found 2", str(gate.refusal_error))
+                self.assertEqual((ldir / "dispatches.jsonl").read_bytes(), before_bytes)
+                # Latched closed on retry.
+                d2 = gate.before_forward(ctx)
+                self.assertFalse(d2.allowed)
+                self.assertEqual(d2.http_status, 403)
+            finally:
+                ledger.close()
+
+    def test_series_authorization_refuses_duplicate_prior_authorization_files_on_main(self) -> None:
+        """Duplicate prior authorization files for the same (series, prior_seq) on main MUST refuse."""
+        parts = {"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 5_000_000}
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            lr = tmp / "ledger-root"
+            lr.mkdir()
+            p1_path, p1_lines = self._seed_closed_seq1_ledger(
+                lr, "reg-dup-p1", settled_usd_micros=100_000
+            )
+            cur_dir = lr / "reports" / "gate0" / "reg-dup-p2"
+            cfg = self.dl.HardStopConfig(
+                budget_line="B-01",
+                authorization_seq=2,
+                registration_id="reg-dup-p2",
+                limit_total_usd_micros=9_000_000,
+                part_limits_usd_micros=parts,
+                dispatches_path=cur_dir / "dispatches.jsonl",
+                inflight_log_path=cur_dir / "inflight.jsonl",
+                ledger_root=lr,
+                prior_authorizations=(
+                    self.dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=p1_path,
+                        part_names=("smoke", "pilot", "canary", "main"),
+                        registration_id="reg-dup-p1",
+                    ),
+                ),
+            )
+            ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
+            try:
+                prior_auth = _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="reg-dup-p1",
+                    attempt=1,
+                    authorization_seq=1,
+                    limit_usd_micros=9_000_000,
+                    part_limits=parts,
+                )
+                cur_auth = _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="reg-dup-p2",
+                    attempt=1,
+                    authorization_seq=2,
+                    limit_usd_micros=9_000_000,
+                    part_limits=parts,
+                )
+                repo = tmp / "repo-dup-prior"
+                sha = _init_repo_with_main_dispatches(
+                    repo,
+                    "reports/gate0/reg-dup-p1/dispatches.jsonl",
+                    p1_lines,
+                    extra_files={
+                        "eval/gate0/reg-dup-p1/budget-auth-gate0-reg-dup-p1.json": prior_auth,
+                        "eval/gate0/reg-dup-p1/budget-auth-gate0-reg-dup-p1-dup.json": prior_auth,
+                        "eval/gate0/reg-dup-p2/budget-auth-gate0-reg-dup-p2.json": cur_auth,
+                    },
+                )
+                before_bytes = (cur_dir / "dispatches.jsonl").read_bytes()
+                gate = self.mod.GuardedDispatchGate(ledger, repo_root=repo, expected_main_commit=sha)
+                ctx = self.mp.PreForwardContext(
+                    bound_context=self._make_bound_ctx("reg-dup-p2", part="main"),
+                    reserve_u=50_000,
+                )
+                d1 = gate.before_forward(ctx)
+                self.assertFalse(d1.allowed)
+                self.assertEqual(d1.http_status, 403)
+                self.assertIsInstance(gate.refusal_error, self.mod.MainDispatchMismatchError)
+                self.assertIn("expected exactly 1 prior authorization file for seq=1", str(gate.refusal_error))
+                self.assertIn("found 2", str(gate.refusal_error))
+                self.assertEqual((cur_dir / "dispatches.jsonl").read_bytes(), before_bytes)
+                # Latched closed on retry.
+                d2 = gate.before_forward(ctx)
+                self.assertFalse(d2.allowed)
+                self.assertEqual(d2.http_status, 403)
+            finally:
+                ledger.close()
+
     # ------------------------------------------------------------------
     # Trailing-newline, CR, damaged, pinned-inode, settled-total, SHA-format
     # ------------------------------------------------------------------
@@ -3370,6 +3503,813 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     targets=[self.mod.DispatchVerificationTarget(sym_rel, real_file, real_file)],
                     expected_main_commit=sym_sha,
                 )
+
+    def test_loose_object_hash_recomputation_refuses_tampered_blob_tree_commit_and_auth(
+        self,
+    ) -> None:
+        """Recomputing Git object SHA-1 defeats tampered loose blobs, trees, commits, auth files, and corrupt loose files."""
+        import zlib
+
+        def _loose_path(repo_dir: Path, oid: str) -> Path:
+            return repo_dir / ".git" / "objects" / oid[:2] / oid[2:]
+
+        def _overwrite_loose_object(repo_dir: Path, oid: str, raw_compressed: bytes) -> bytes:
+            lp = _loose_path(repo_dir, oid)
+            self.assertTrue(lp.is_file(), f"expected loose object {lp}")
+            orig = lp.read_bytes()
+            lp.chmod(0o644)
+            lp.write_bytes(raw_compressed)
+            return orig
+
+        def _restore_loose_object(repo_dir: Path, oid: str, orig: bytes) -> None:
+            lp = _loose_path(repo_dir, oid)
+            if lp.is_symlink():
+                lp.unlink()
+            lp.write_bytes(orig)
+
+        def _pack_git_obj(obj_type: str, payload: bytes) -> bytes:
+            header = f"{obj_type} {len(payload)}\x00".encode("ascii")
+            return zlib.compress(header + payload)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = _git_env()
+            rel = "reports/gate0/reg-01/dispatches.jsonl"
+            auth_rel = "eval/gate0/budget-auth-reg-01-seq1.json"
+            prior_lines = self._three_prior_lines()
+            full_dispatches = "\n".join(prior_lines) + "\n"
+            shorter_dispatches = "\n".join(prior_lines[:2]) + "\n"
+
+            # Build repo with 2 commits so commit 1 has shorter tree (for commit-tamper test) and
+            # commit 2 (origin/main) has full 3 rows + authorization JSON.
+            auth_doc_1 = {
+                "schema": "rsia.budget_authorization.v1",
+                "budget_line": "B-01",
+                "attempt": 1,
+                "registration_id": "reg-01",
+                "authorization_seq": 1,
+                "limit_usd_micros": 100_000,
+                "parts": [
+                    {"part": "smoke", "limit_usd_micros": 10_000},
+                    {"part": "pilot", "limit_usd_micros": 30_000},
+                    {"part": "canary", "limit_usd_micros": 10_000},
+                    {"part": "main", "limit_usd_micros": 50_000},
+                ],
+            }
+            repo = tmp / "repo"
+            sha_v1 = _init_repo_with_files(
+                repo,
+                {
+                    rel: shorter_dispatches,
+                    auth_rel: json.dumps(auth_doc_1, sort_keys=True) + "\n",
+                },
+            )
+            (repo / rel).write_text(full_dispatches, encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", rel], env=env, check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-q", "-m", "add third dispatch row"],
+                env=env,
+                check=True,
+            )
+            sha_v2 = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", sha_v2],
+                env=env,
+                check=True,
+            )
+
+            proxy_full = tmp / "proxy_full.jsonl"
+            proxy_full.write_text(full_dispatches, encoding="utf-8")
+            proxy_short = tmp / "proxy_short.jsonl"
+            proxy_short.write_text(shorter_dispatches, encoding="utf-8")
+
+            # Baseline passes with intact loose objects.
+            ok = self.mod.verify_prior_dispatches_against_main(
+                repo_root=repo,
+                authorization_seq=3,
+                targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_full)],
+                expected_main_commit=sha_v2,
+            )
+            self.assertTrue(ok["ok"])
+
+            blob_v2 = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{sha_v2}:{rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            blob_v1 = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{sha_v1}:{rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            auth_blob = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{sha_v2}:{auth_rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            leaf_tree_v2 = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{sha_v2}:reports/gate0/reg-01"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            leaf_tree_v1 = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{sha_v1}:reports/gate0/reg-01"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            commit_v1_raw = subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "commit", sha_v1],
+                env=env,
+                capture_output=True,
+                check=True,
+            ).stdout
+
+            # 1) Probe b9: replace loose dispatch blob with shorter 2-row blob content under same OID.
+            (repo / rel).write_text(shorter_dispatches, encoding="utf-8")
+            orig_b = _overwrite_loose_object(
+                repo, blob_v2, _pack_git_obj("blob", shorter_dispatches.encode("utf-8"))
+            )
+            try:
+                with self.assertRaises(self.mod.MainDispatchMismatchError):
+                    self.mod._read_loose_git_object(repo / ".git" / "objects", blob_v2, "blob")
+                with self.assertRaises(self.mod.MainDispatchMismatchError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_short)],
+                        expected_main_commit=sha_v2,
+                    )
+            finally:
+                _restore_loose_object(repo, blob_v2, orig_b)
+                (repo / rel).write_text(full_dispatches, encoding="utf-8")
+
+            # 2) Copy another valid loose Git blob file (blob_v1) directly onto blob_v2's filename.
+            (repo / rel).write_text(shorter_dispatches, encoding="utf-8")
+            orig_b2 = _overwrite_loose_object(repo, blob_v2, _loose_path(repo, blob_v1).read_bytes())
+            try:
+                with self.assertRaises(self.mod.MainDispatchMismatchError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_short)],
+                        expected_main_commit=sha_v2,
+                    )
+            finally:
+                _restore_loose_object(repo, blob_v2, orig_b2)
+                (repo / rel).write_text(full_dispatches, encoding="utf-8")
+
+            # 3) Tamper loose authorization JSON blob to inflate limit_usd_micros 100x ->
+            #    GuardedDispatchGate.before_forward MUST refuse (403 main_dispatch_mismatch, 0 outbound).
+            forged_auth = dict(auth_doc_1)
+            forged_auth["limit_usd_micros"] = 10_000_000
+            forged_auth["parts"] = [
+                {"part": "smoke", "limit_usd_micros": 1_000_000},
+                {"part": "pilot", "limit_usd_micros": 3_000_000},
+                {"part": "canary", "limit_usd_micros": 1_000_000},
+                {"part": "main", "limit_usd_micros": 5_000_000},
+            ]
+            ledger_root_3 = tmp / "ledger3"
+            ldir_3 = ledger_root_3 / "reports" / "gate0" / "reg-01"
+            cfg_forged = self.dl.HardStopConfig(
+                ledger_root=ledger_root_3,
+                budget_line="B-01",
+                authorization_seq=1,
+                registration_id="reg-01",
+                dispatches_path=ldir_3 / "dispatches.jsonl",
+                inflight_log_path=ldir_3 / "inflight.jsonl",
+                limit_total_usd_micros=10_000_000,
+                part_limits_usd_micros={
+                    "smoke": 1_000_000,
+                    "pilot": 3_000_000,
+                    "canary": 1_000_000,
+                    "main": 5_000_000,
+                },
+            )
+            # Prepare matching seq=1 repo where dispatches.jsonl has 0 rows so only auth blob tamper could pass!
+            repo_auth = tmp / "repo_auth"
+            sha_auth = _init_repo_with_files(
+                repo_auth, {auth_rel: json.dumps(auth_doc_1, sort_keys=True) + "\n"}
+            )
+            auth_oid_ra = subprocess.run(
+                ["git", "-C", str(repo_auth), "rev-parse", f"{sha_auth}:{auth_rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            ledger3 = self.dl.HardStopDispatchLedger.initialize_new(cfg_forged)
+            self.addCleanup(ledger3.close)
+            gate3 = self.mod.GuardedDispatchGate(
+                ledger3, repo_root=repo_auth, expected_main_commit=sha_auth
+            )
+            orig_a = _overwrite_loose_object(
+                repo_auth,
+                auth_oid_ra,
+                _pack_git_obj("blob", (json.dumps(forged_auth, sort_keys=True) + "\n").encode("utf-8")),
+            )
+            try:
+                bound3 = self.mp.BoundDispatchContext(
+                    budget_line="B-01",
+                    registration_id="reg-01",
+                    preimage=self.mp.ArmRunPreimage(
+                        registration_id="reg-01",
+                        cluster_id="c-01",
+                        arm="mem_min",
+                        candidate_id=None,
+                        run_index=0,
+                        attempt_no=0,
+                    ),
+                    part="main",
+                    attempt_no=0,
+                    c_cap_usd_micros=500_000,
+                )
+                dec3 = gate3.before_forward(
+                    self.mp.PreForwardContext(bound_context=bound3, reserve_u=1_000)
+                )
+                self.assertFalse(dec3.allowed)
+                self.assertEqual(dec3.http_status, 403)
+                self.assertEqual(dec3.reason, "main_dispatch_mismatch")
+                self.assertIsInstance(gate3.refusal_error, self.mod.MainDispatchMismatchError)
+            finally:
+                _restore_loose_object(repo_auth, auth_oid_ra, orig_a)
+
+            # 4) Tamper loose subtree object (leaf_tree_v2 replaced with leaf_tree_v1 bytes):
+            #    the pointed-to blob_v1 has a valid blob hash, ONLY the loose tree object mismatches its OID!
+            (repo / rel).write_text(shorter_dispatches, encoding="utf-8")
+            orig_t = _overwrite_loose_object(
+                repo, leaf_tree_v2, _loose_path(repo, leaf_tree_v1).read_bytes()
+            )
+            try:
+                with self.assertRaises(self.mod.MainDispatchMismatchError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_short)],
+                        expected_main_commit=sha_v2,
+                    )
+            finally:
+                _restore_loose_object(repo, leaf_tree_v2, orig_t)
+                (repo / rel).write_text(full_dispatches, encoding="utf-8")
+
+            # 5) Tamper loose commit object (sha_v2 replaced with commit_v1 payload):
+            #    all trees and blobs under commit_v1 are valid, ONLY the commit loose object mismatches sha_v2!
+            (repo / rel).write_text(shorter_dispatches, encoding="utf-8")
+            orig_c = _overwrite_loose_object(
+                repo, sha_v2, _pack_git_obj("commit", commit_v1_raw)
+            )
+            try:
+                with self.assertRaises(self.mod.MainDispatchVerifyError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_short)],
+                        expected_main_commit=sha_v2,
+                    )
+                # Also verify our own commit-object SHA-1 recomputation directly (independent of git rev-parse).
+                with self.assertRaises(self.mod.MainDispatchMismatchError):
+                    self.mod._extract_verified_root_tree(
+                        repo, (repo / ".git" / "objects",), sha_v2, {}
+                    )
+            finally:
+                _restore_loose_object(repo, sha_v2, orig_c)
+                (repo / rel).write_text(full_dispatches, encoding="utf-8")
+
+            # 5b) Tamper loose eval/gate0 subtree object to hide a successor seq=2 authorization file:
+            #     all blobs under the forged tree are valid, ONLY the loose subtree mismatches its OID!
+            auth_doc_2 = dict(auth_doc_1)
+            auth_doc_2["registration_id"] = "reg-02"
+            auth_doc_2["authorization_seq"] = 2
+            auth_rel_2 = "eval/gate0/budget-auth-reg-02-seq2.json"
+            repo_succ = tmp / "repo_succ"
+            sha_only_1 = _init_repo_with_files(
+                repo_succ, {auth_rel: json.dumps(auth_doc_1, sort_keys=True) + "\n"}
+            )
+            (repo_succ / auth_rel_2).write_text(
+                json.dumps(auth_doc_2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "-C", str(repo_succ), "add", auth_rel_2], env=env, check=True)
+            subprocess.run(
+                ["git", "-C", str(repo_succ), "commit", "-q", "-m", "add seq2 successor"],
+                env=env,
+                check=True,
+            )
+            sha_with_2 = subprocess.run(
+                ["git", "-C", str(repo_succ), "rev-parse", "HEAD"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(repo_succ), "update-ref", "refs/remotes/origin/main", sha_with_2],
+                env=env,
+                check=True,
+            )
+            gate0_tree_1 = subprocess.run(
+                ["git", "-C", str(repo_succ), "rev-parse", f"{sha_only_1}:eval/gate0"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            gate0_tree_2 = subprocess.run(
+                ["git", "-C", str(repo_succ), "rev-parse", f"{sha_with_2}:eval/gate0"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            ledger_root_5b = tmp / "ledger5b"
+            ldir_5b = ledger_root_5b / "reports" / "gate0" / "reg-01"
+            cfg_5b = self.dl.HardStopConfig(
+                ledger_root=ledger_root_5b,
+                budget_line="B-01",
+                authorization_seq=1,
+                registration_id="reg-01",
+                dispatches_path=ldir_5b / "dispatches.jsonl",
+                inflight_log_path=ldir_5b / "inflight.jsonl",
+                limit_total_usd_micros=100_000,
+                part_limits_usd_micros={
+                    "smoke": 10_000,
+                    "pilot": 30_000,
+                    "canary": 10_000,
+                    "main": 50_000,
+                },
+            )
+            ledger5b = self.dl.HardStopDispatchLedger.initialize_new(cfg_5b)
+            self.addCleanup(ledger5b.close)
+            gate5b = self.mod.GuardedDispatchGate(
+                ledger5b, repo_root=repo_succ, expected_main_commit=sha_with_2
+            )
+            orig_gt = _overwrite_loose_object(
+                repo_succ, gate0_tree_2, _loose_path(repo_succ, gate0_tree_1).read_bytes()
+            )
+            try:
+                dec5b = gate5b.before_forward(
+                    self.mp.PreForwardContext(bound_context=bound3, reserve_u=1_000)
+                )
+                self.assertFalse(dec5b.allowed)
+                self.assertEqual(dec5b.http_status, 403)
+                self.assertEqual(dec5b.reason, "main_dispatch_mismatch")
+                self.assertIsInstance(gate5b.refusal_error, self.mod.MainDispatchMismatchError)
+            finally:
+                _restore_loose_object(repo_succ, gate0_tree_2, orig_gt)
+
+            # 6) Corrupt zlib, trailing junk after zlib stream, symlinked loose object file,
+            #    and symlinked fanout directory MUST refuse!
+            orig_corrupt = _overwrite_loose_object(repo, blob_v2, b"not-valid-zlib")
+            try:
+                with self.assertRaises(self.mod.MainDispatchVerifyError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_full)],
+                        expected_main_commit=sha_v2,
+                    )
+            finally:
+                _restore_loose_object(repo, blob_v2, orig_corrupt)
+
+            orig_trail = _overwrite_loose_object(repo, blob_v2, orig_corrupt + b"TRAILING")
+            try:
+                with self.assertRaises(self.mod.MainDispatchVerifyError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_full)],
+                        expected_main_commit=sha_v2,
+                    )
+            finally:
+                _restore_loose_object(repo, blob_v2, orig_trail)
+
+            lp_blob = _loose_path(repo, blob_v2)
+            orig_sym = lp_blob.read_bytes()
+            external_copy = tmp / "ext_loose_blob"
+            external_copy.write_bytes(orig_sym)
+            lp_blob.unlink()
+            lp_blob.symlink_to(external_copy)
+            try:
+                with self.assertRaises(self.mod.MainDispatchUnreadableError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_full)],
+                        expected_main_commit=sha_v2,
+                    )
+            finally:
+                _restore_loose_object(repo, blob_v2, orig_sym)
+
+            fanout_dir = lp_blob.parent
+            fanout_backup = tmp / "fanout_backup"
+            fanout_dir.rename(fanout_backup)
+            fanout_dir.symlink_to(fanout_backup)
+            try:
+                with self.assertRaises(self.mod.MainDispatchUnreadableError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_full)],
+                        expected_main_commit=sha_v2,
+                    )
+            finally:
+                fanout_dir.unlink()
+                fanout_backup.rename(fanout_dir)
+
+    def test_packed_objects_verified_and_shadowed_tampered_loose_object_refused(self) -> None:
+        """Packed repos pass hash verification; tampered loose shadow, tampered cat-file output, and worktree tamper refuse."""
+        import zlib
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = _git_env()
+            rel = "reports/gate0/reg-01/dispatches.jsonl"
+            auth_rel = "eval/gate0/budget-auth-reg-01-seq1.json"
+            prior_lines = self._three_prior_lines()
+            full_dispatches = "\n".join(prior_lines) + "\n"
+            shorter_dispatches = "\n".join(prior_lines[:2]) + "\n"
+            auth_doc = {
+                "schema": "rsia.budget_authorization.v1",
+                "budget_line": "B-01",
+                "attempt": 1,
+                "registration_id": "reg-01",
+                "authorization_seq": 1,
+                "limit_usd_micros": 100_000,
+                "parts": [
+                    {"part": "smoke", "limit_usd_micros": 10_000},
+                    {"part": "pilot", "limit_usd_micros": 30_000},
+                    {"part": "canary", "limit_usd_micros": 10_000},
+                    {"part": "main", "limit_usd_micros": 50_000},
+                ],
+            }
+            repo = tmp / "repo_packed"
+            head_sha = _init_repo_with_files(
+                repo,
+                {
+                    rel: full_dispatches,
+                    auth_rel: json.dumps(auth_doc, sort_keys=True) + "\n",
+                },
+            )
+            blob_oid = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{head_sha}:{rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            # Pack all objects and prune loose files so ZERO loose objects remain!
+            subprocess.run(["git", "-C", str(repo), "gc", "--aggressive", "--prune=now"], env=env, check=True)
+            loose_files = [
+                p
+                for d in (repo / ".git" / "objects").iterdir()
+                if d.is_dir() and len(d.name) == 2 and all(c in "0123456789abcdef" for c in d.name)
+                for p in d.iterdir()
+            ]
+            self.assertEqual(loose_files, [], "expected zero loose objects after git gc --prune=now")
+
+            proxy_file = tmp / "proxy.jsonl"
+            proxy_file.write_text(full_dispatches, encoding="utf-8")
+
+            # 1) Packed repo passes both dispatch verification and series authorization verification!
+            ok = self.mod.verify_prior_dispatches_against_main(
+                repo_root=repo,
+                authorization_seq=3,
+                targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_file)],
+                expected_main_commit=head_sha,
+            )
+            self.assertTrue(ok["ok"])
+
+            # 2) Tampered loose object planted alongside valid packfile (both when local & proxy
+            #    match the valid packfile -- isolating direct loose verification -- and when local &
+            #    proxy match the tampered 2-row content) MUST BE REFUSED!
+            proxy_short = tmp / "proxy_short.jsonl"
+            proxy_short.write_text(shorter_dispatches, encoding="utf-8")
+            shadow_dir = repo / ".git" / "objects" / blob_oid[:2]
+            shadow_dir.mkdir(parents=True, exist_ok=True)
+            shadow_file = shadow_dir / blob_oid[2:]
+            fake_payload = shorter_dispatches.encode("utf-8")
+            shadow_file.write_bytes(
+                zlib.compress(f"blob {len(fake_payload)}\x00".encode("ascii") + fake_payload)
+            )
+            try:
+                with self.assertRaises(self.mod.MainDispatchMismatchError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_file)],
+                        expected_main_commit=head_sha,
+                    )
+                (repo / rel).write_text(shorter_dispatches, encoding="utf-8")
+                with self.assertRaises(self.mod.MainDispatchMismatchError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=repo,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_short)],
+                        expected_main_commit=head_sha,
+                    )
+            finally:
+                shadow_file.unlink()
+                (repo / rel).write_text(full_dispatches, encoding="utf-8")
+
+            # 3) Tampered cat-file stdout on a packed object (with local & proxy matching the tampered
+            #    2-row content so ONLY SHA-1 recomputation rejects!) MUST BE REFUSED!
+            real_git = self.mod._run_git_readonly
+
+            def _tamper_cat_file(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                res = real_git(repo_root, args, text=text)
+                if len(args) >= 3 and args[0] == "cat-file" and args[1] == "blob" and args[2] == blob_oid:
+                    return subprocess.CompletedProcess(
+                        args=res.args,
+                        returncode=0,
+                        stdout=shorter_dispatches.encode("utf-8"),
+                        stderr=b"",
+                    )
+                return res
+
+            (repo / rel).write_text(shorter_dispatches, encoding="utf-8")
+            try:
+                with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_tamper_cat_file):
+                    with self.assertRaises(self.mod.MainDispatchMismatchError):
+                        self.mod.verify_prior_dispatches_against_main(
+                            repo_root=repo,
+                            authorization_seq=3,
+                            targets=[
+                                self.mod.DispatchVerificationTarget(rel, repo / rel, proxy_short)
+                            ],
+                            expected_main_commit=head_sha,
+                        )
+            finally:
+                (repo / rel).write_text(full_dispatches, encoding="utf-8")
+
+            # 4) Linked worktree passes when intact and catches tampered loose object in common_dir!
+            wt = tmp / "wt"
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "wt-packed", str(wt)],
+                env=env,
+                check=True,
+            )
+            ok_wt = self.mod.verify_prior_dispatches_against_main(
+                repo_root=wt,
+                authorization_seq=3,
+                targets=[self.mod.DispatchVerificationTarget(rel, wt / rel, proxy_file)],
+                expected_main_commit=head_sha,
+            )
+            self.assertTrue(ok_wt["ok"])
+            (wt / rel).write_text(shorter_dispatches, encoding="utf-8")
+            shadow_file.write_bytes(
+                zlib.compress(f"blob {len(fake_payload)}\x00".encode("ascii") + fake_payload)
+            )
+            try:
+                with self.assertRaises(self.mod.MainDispatchMismatchError):
+                    self.mod.verify_prior_dispatches_against_main(
+                        repo_root=wt,
+                        authorization_seq=3,
+                        targets=[self.mod.DispatchVerificationTarget(rel, wt / rel, proxy_short)],
+                        expected_main_commit=head_sha,
+                    )
+            finally:
+                shadow_file.unlink()
+                (wt / rel).write_text(full_dispatches, encoding="utf-8")
+
+    def test_packed_size_cap_compression_bomb_and_hash_crosscheck_negatives(self) -> None:
+        """Verifies packed size cap, 65 MiB compression bomb, sha1 format, header/eof/dup-tree/ls-tree guards."""
+        import hashlib
+        import zlib
+
+        env = _git_env()
+        rel = "reports/gate0/reg-cap/dispatches.jsonl"
+        auth_rel = "eval/gate0/budget-auth-reg-cap-seq1.json"
+        dispatches = "\n".join(self._three_prior_lines()) + "\n"
+        auth_doc = {
+            "schema": "rsia.budget_authorization.v1",
+            "budget_line": "B-01",
+            "attempt": 1,
+            "registration_id": "reg-cap",
+            "authorization_seq": 1,
+            "limit_usd_micros": 100_000,
+            "parts": [
+                {"part": "smoke", "limit_usd_micros": 10_000},
+                {"part": "pilot", "limit_usd_micros": 30_000},
+                {"part": "canary", "limit_usd_micros": 10_000},
+                {"part": "main", "limit_usd_micros": 50_000},
+            ],
+        }
+        auth_bytes = (json.dumps(auth_doc, sort_keys=True) + "\n").encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+
+            # 1) Non-sha1 repository (sha256 object format) MUST be refused fail-closed.
+            sha256_repo = tmp / "repo_sha256"
+            subprocess.run(
+                ["git", "init", "--object-format=sha256", "-q", str(sha256_repo)],
+                env=env,
+                check=True,
+            )
+            with self.assertRaisesRegex(self.mod.MainDispatchUnreadableError, "sha1"):
+                self.mod._verify_git_repo_integrity(sha256_repo)
+
+            # Build a normal sha1 repo and verify loose-object negative cases before packing.
+            repo = tmp / "repo_main"
+            head_sha = _init_repo_with_files(
+                repo,
+                {
+                    rel: dispatches,
+                    auth_rel: auth_bytes.decode("utf-8"),
+                },
+            )
+            objects_dir = (repo / ".git" / "objects").resolve()
+            blob_oid = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{head_sha}:{rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            auth_oid = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", f"{head_sha}:{auth_rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            # 2) Loose object type mismatch (valid SHA-1 blob queried as tree) -> MismatchError.
+            with self.assertRaisesRegex(self.mod.MainDispatchMismatchError, "type mismatch"):
+                self.mod._read_loose_git_object(objects_dir, blob_oid, "tree")
+
+            # 3) Loose object size header mismatch & leading-zero size (with matching SHA-1!) -> MismatchError.
+            for bad_raw in (b"blob 999\x00hello", b"blob 05\x00hello"):
+                bad_oid = hashlib.sha1(bad_raw).hexdigest()
+                bad_path = objects_dir / bad_oid[:2] / bad_oid[2:]
+                bad_path.parent.mkdir(parents=True, exist_ok=True)
+                bad_path.write_bytes(zlib.compress(bad_raw))
+                try:
+                    with self.assertRaisesRegex(
+                        self.mod.MainDispatchMismatchError, "size header mismatch"
+                    ):
+                        self.mod._read_loose_git_object(objects_dir, bad_oid, "blob")
+                finally:
+                    bad_path.unlink()
+
+            # 4) Truncated zlib stream (missing Adler-32 trailer -> dobj.eof is False, bytes/hash valid) -> MismatchError.
+            eof_raw = b"blob 5\x00hello"
+            eof_oid = hashlib.sha1(eof_raw).hexdigest()
+            eof_path = objects_dir / eof_oid[:2] / eof_oid[2:]
+            eof_path.parent.mkdir(parents=True, exist_ok=True)
+            eof_path.write_bytes(zlib.compress(eof_raw)[:-4])
+            try:
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "incomplete or trailing"
+                ):
+                    self.mod._read_loose_git_object(objects_dir, eof_oid, "blob")
+            finally:
+                eof_path.unlink()
+
+            # 5) Real 65 MiB compression bomb (~66 KB on disk) against real unpatched 64 MiB limit -> UnreadableError.
+            bomb_payload_len = 65 * 1024 * 1024
+            bomb_raw = f"blob {bomb_payload_len}\x00".encode("ascii") + (b"\x00" * bomb_payload_len)
+            bomb_oid = hashlib.sha1(bomb_raw).hexdigest()
+            bomb_compressed = zlib.compress(bomb_raw)
+            self.assertLess(len(bomb_compressed), 256 * 1024)
+            bomb_path = objects_dir / bomb_oid[:2] / bomb_oid[2:]
+            bomb_path.parent.mkdir(parents=True, exist_ok=True)
+            bomb_path.write_bytes(bomb_compressed)
+            try:
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchUnreadableError, "exceeds size limit"
+                ):
+                    self.mod._read_loose_git_object(objects_dir, bomb_oid, "blob")
+            finally:
+                bomb_path.unlink()
+
+            # 6) Loose store vs cat-file divergence -> MismatchError.
+            with mock.patch.object(
+                self.mod, "_read_loose_git_object", return_value=b"divergent-loose-bytes"
+            ):
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "diverges between loose store and cat-file"
+                ):
+                    self.mod._read_verified_git_object(repo, (objects_dir,), "blob", blob_oid)
+
+            # 7) Duplicate git tree entry name -> MismatchError.
+            dup_oid_bytes = bytes.fromhex(blob_oid)
+            dup_tree = b"100644 dup.json\x00" + dup_oid_bytes + b"100644 dup.json\x00" + dup_oid_bytes
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError, "duplicate git tree entry name"
+            ):
+                self.mod._parse_git_tree_entries(dup_tree)
+
+            # 8) ls-tree cross-check 1: ls-tree omits entry present in verified Merkle tree -> MismatchError.
+            real_git = self.mod._run_git_readonly
+
+            def _omit_blob_ls_tree(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if args and args[0] == "ls-tree" and rel in args:
+                    return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+                return real_git(repo_root, args, text=text)
+
+            with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_omit_blob_ls_tree):
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "omitted entry"
+                ):
+                    self.mod._read_blob_from_main(repo, head_sha, rel, required=True)
+
+            # 9) ls-tree cross-check 2: ls-tree reports wrong OID vs verified Merkle tree -> MismatchError.
+            def _wrong_oid_ls_tree(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if args and args[0] == "ls-tree" and rel in args:
+                    fake = f"100644 blob {auth_oid}\t{rel}\x00".encode("utf-8")
+                    return subprocess.CompletedProcess(args=args, returncode=0, stdout=fake, stderr=b"")
+                return real_git(repo_root, args, text=text)
+
+            with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_wrong_oid_ls_tree):
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "diverges from hash-verified tree"
+                ):
+                    self.mod._read_blob_from_main(repo, head_sha, rel, required=True)
+
+            # 10) ls-tree cross-check 3: ls-tree -r authorization listing omits verified auth leaf -> MismatchError.
+            def _omit_auth_ls_tree(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if len(args) >= 2 and args[0] == "ls-tree" and args[1] == "-r":
+                    return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+                return real_git(repo_root, args, text=text)
+
+            with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_omit_auth_ls_tree):
+                with self.assertRaisesRegex(
+                    self.mod.MainDispatchMismatchError, "diverges from hash-verified Git tree"
+                ):
+                    self.mod._read_and_parse_main_authorizations(repo, head_sha)
+
+            # 11) Packed object size cap: pack repo (0 loose objects), cap MAX_GIT_OBJECT_BYTES below blob size ->
+            #     cat-file -s rejects BEFORE spawning cat-file blob!
+            subprocess.run(
+                ["git", "-C", str(repo), "gc", "-q", "--aggressive", "--prune=now"],
+                env=env,
+                check=True,
+            )
+            loose_after_gc = [
+                p
+                for d in objects_dir.iterdir()
+                if d.is_dir() and len(d.name) == 2 and all(c in "0123456789abcdef" for c in d.name)
+                for p in d.iterdir()
+            ]
+            self.assertEqual(loose_after_gc, [])
+            cat_blob_calls = [0]
+
+            def _spy_cat_blob(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if len(args) >= 2 and args[0] == "cat-file" and args[1] == "blob":
+                    cat_blob_calls[0] += 1
+                return real_git(repo_root, args, text=text)
+
+            with mock.patch.object(self.mod, "MAX_GIT_OBJECT_BYTES", 32):
+                with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_spy_cat_blob):
+                    with self.assertRaisesRegex(
+                        self.mod.MainDispatchUnreadableError, "exceeds size limit"
+                    ):
+                        self.mod._read_verified_git_object(repo, (objects_dir,), "blob", blob_oid)
+            self.assertEqual(
+                cat_blob_calls[0], 0, "cat-file -s cap must reject before reading packed blob"
+            )
+
+            # 12) Streaming cap defense-in-depth: even if `git cat-file -s` lies with a small size,
+            #     bounded Popen stdout reader aborts mid-stream (calling proc.kill) and refuses!
+            def _lying_size_git(repo_root: Path, args: Any, *, text: bool = False) -> Any:
+                if len(args) >= 3 and args[0] == "cat-file" and args[1] == "-s":
+                    return subprocess.CompletedProcess(args=args, returncode=0, stdout="10\n", stderr="")
+                return real_git(repo_root, args, text=text)
+
+            orig_popen = self.mod.subprocess.Popen
+            kill_calls = [0]
+
+            class _SpyPopen(orig_popen):
+                def kill(self) -> None:
+                    kill_calls[0] += 1
+                    super().kill()
+
+            with mock.patch.object(self.mod, "MAX_GIT_OBJECT_BYTES", 32):
+                with mock.patch.object(self.mod.subprocess, "Popen", _SpyPopen):
+                    with mock.patch.object(self.mod, "_run_git_readonly", side_effect=_lying_size_git):
+                        with self.assertRaisesRegex(
+                            self.mod.MainDispatchUnreadableError, "exceeds size limit"
+                        ):
+                            self.mod._read_verified_git_object(repo, (objects_dir,), "blob", blob_oid)
+            self.assertGreaterEqual(
+                kill_calls[0], 1, "bounded streaming reader must kill oversized git cat-file process"
+            )
 
 
 if __name__ == "__main__":

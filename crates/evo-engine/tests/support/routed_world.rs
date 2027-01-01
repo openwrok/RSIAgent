@@ -1,6 +1,7 @@
 //! A world that `optimization.step` can run in, and registered loopback model
 //! services for its routed stages.
 use crate::trusted_compiler_inputs;
+use evo_core::contract::SkillPatch;
 use evo_core::contract::{HostCapabilities, ImproverPatch, SkillSnapshot};
 use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
 use evo_core::optimization::{
@@ -12,7 +13,11 @@ use evo_core::skill_edit::{
     skill_snapshot_digest,
 };
 use evo_core::{Context, Role, Strategy, fingerprint, hash};
+use evo_engine::compiler::compile_current_in_session;
 use evo_engine::curriculum_profiles::RegisteredPureFunctionProfileV1;
+use evo_engine::development::projection::{
+    ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+};
 use evo_engine::development::{
     DevelopmentControlV1, DevelopmentEvidenceScope, DevelopmentTaskSpecV1,
     RegisteredDevelopmentRunner, RegisteredTargetInputV1, register_development_control,
@@ -36,15 +41,71 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
+
+/// The config projection target allows one temporary workspace in a process,
+/// so whatever reaches that evaluation takes a turn; the rest runs in parallel.
+/// A test may hold several turns. One that evaluates without a turn gets the
+/// workspace's own error when it meets another, not a passing result.
+static WORKSPACE: (Mutex<Option<(ThreadId, usize)>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+pub struct WorkspaceTurn(ThreadId);
+
+impl WorkspaceTurn {
+    #[allow(dead_code)] // not every test crate that shares this module runs config projection
+    pub fn take() -> Self {
+        let (holder, free) = &WORKSPACE;
+        let me = std::thread::current().id();
+        let mut held = free
+            .wait_while(holder.lock().unwrap_or_else(|e| e.into_inner()), |held| {
+                held.is_some_and(|(owner, _)| owner != me)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        let worlds = held.map_or(0, |(_, worlds)| worlds);
+        *held = Some((me, worlds + 1));
+        Self(me)
+    }
+}
+
+impl Drop for WorkspaceTurn {
+    fn drop(&mut self) {
+        let (holder, free) = &WORKSPACE;
+        let mut held = holder.lock().unwrap_or_else(|e| e.into_inner());
+        *held = held
+            .filter(|(owner, worlds)| *owner == self.0 && *worlds > 1)
+            .map(|(owner, worlds)| (owner, worlds - 1));
+        free.notify_all();
+    }
+}
+
+/// The directory of a world, and its turn at the workspace if it takes one.
+pub struct WorldDir {
+    _dir: tempfile::TempDir,
+    #[allow(dead_code)] // held when a test crate takes a workspace turn
+    turn: Option<WorkspaceTurn>,
+}
+
+impl WorldDir {
+    /// Held as long as the world is.
+    #[allow(dead_code)] // not every test crate that shares this module runs config projection
+    pub fn take_turn(&mut self) {
+        self.turn.get_or_insert_with(WorkspaceTurn::take);
+    }
+}
 
 pub struct PaidWorld {
-    pub _dir: tempfile::TempDir,
+    pub _dir: WorldDir,
     pub path: std::path::PathBuf,
     pub store: Store,
     pub admin: Context,
+    #[allow(dead_code)]
     pub journal: Context,
     pub request: Value,
+    #[allow(dead_code)]
+    pub compiler: CompilerInputRequest,
+    #[allow(dead_code)]
+    pub v1_request: Value,
 }
 /// The root budget `<name>-scope` at `pricing_version` and the development
 /// control `<name>-development` that charges it.
@@ -74,6 +135,44 @@ pub async fn authorize(
         )
         .await
         .unwrap();
+    let control = ConfigProjectionControlV1::registered(
+        format!("{name}-development"),
+        "n",
+        format!("{name}-scope"),
+        format!("{name}-root"),
+        "dev-executor",
+        "dev-grader",
+        "optimizer",
+        format!("{name}-manifest"),
+        vec![
+            ConfigProjectionTaskV1::registered(
+                "family-a",
+                json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+            )
+            .unwrap(),
+        ],
+        environment_digest.into(),
+        hash(b"rules"),
+        hash(b"tools"),
+        vec![],
+        1,
+    )
+    .unwrap();
+    register_config_projection_control(admin, store, control)
+        .await
+        .unwrap();
+}
+
+/// The identity-only control `<id>` of the pure-function target, charging the
+/// root that [`authorize`] made for `name`.
+#[allow(dead_code)] // not every test crate that shares this module selects one
+pub async fn register_identity_control(
+    store: &Store,
+    admin: &Context,
+    name: &str,
+    id: &str,
+    environment_digest: &str,
+) {
     let profile = RegisteredPureFunctionProfileV1::clamp_i64();
     let grader = FixedGraderSpec {
         schema_version: FixedGraderSpec::SCHEMA.into(),
@@ -82,7 +181,7 @@ pub async fn authorize(
     };
     let mut control = DevelopmentControlV1 {
         schema_version: DevelopmentControlV1::SCHEMA.into(),
-        id: format!("{name}-development"),
+        id: id.into(),
         namespace: "n".into(),
         billing_scope: format!("{name}-scope"),
         root_budget_id: format!("{name}-root"),
@@ -111,7 +210,7 @@ pub async fn authorize(
         runner_digest: registered_runner_digest().unwrap(),
         rules_digest: hash(b"rules"),
         tools_digest: hash(b"tools"),
-        source_ids: vec!["run-failure".into(), "run-success".into()],
+        source_ids: vec![],
         evidence_scope: DevelopmentEvidenceScope::RegisteredPureFunctionExecution,
         created_at_unix_seconds: 1,
     };
@@ -244,19 +343,19 @@ pub async fn paid_world(
         },
         edits: vec![],
     };
+    let template_ref = format!("edtpl-{}", fingerprint(&template).unwrap());
+    let patch_ref = format!(
+        "imppatch-{}",
+        fingerprint(&ImproverPatch::default()).unwrap()
+    );
+    let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+    s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
+        .await
+        .unwrap();
     s.put(
         &admin,
         "artifact",
-        "management-edit-template",
-        admin.actor(),
-        &template,
-    )
-    .await
-    .unwrap();
-    s.put(
-        &admin,
-        "artifact",
-        "management-improver-patch",
+        &patch_ref,
         admin.actor(),
         &ImproverPatch::default(),
     )
@@ -272,25 +371,52 @@ pub async fn paid_world(
         &compiler.environment_digest,
     )
     .await;
-    let request = serde_json::to_value(OptimizationStepManagementRequest {
+    let v1_request = serde_json::to_value(OptimizationStepManagementRequest {
         schema_version: "rsia.management.optimization_step.v1".into(),
         request_key: "paid-management".into(),
-        compiler,
-        source_selection_ref: format!("optgrant-{}", fingerprint(&selection).unwrap()),
-        edit_template_ref: "management-edit-template".into(),
-        improver_patch_ref: "management-improver-patch".into(),
+        compiler: compiler.clone(),
+        source_selection_ref: source_selection_ref.clone(),
+        edit_template_ref: template_ref.clone(),
+        improver_patch_ref: patch_ref.clone(),
         development_control_id: "management-development".into(),
     })
     .unwrap();
+    let request = json!({
+        "schema_version": evo_engine::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+        "request_key": "paid-management",
+        "profile_id": compiler.profile.id,
+        "source_selection_ref": source_selection_ref,
+        "edit_template_ref": template_ref,
+        "improver_patch_ref": patch_ref,
+        "development_control_id": "management-development",
+    });
+    // Written once with the empty root; a step only reads it.
+    let mut s = store.session().await.unwrap();
+    compile_current_in_session(
+        &mut s,
+        &admin,
+        &compiler,
+        &SkillPatch::default(),
+        &ImproverPatch::default(),
+    )
+    .await
+    .unwrap();
+    s.commit().await.unwrap();
     PaidWorld {
-        _dir: dir,
+        _dir: WorldDir {
+            _dir: dir,
+            turn: None,
+        },
         path,
         store,
         admin,
         journal,
         request,
+        compiler,
+        v1_request,
     }
 }
+#[allow(dead_code)]
 pub fn paid_runner(store: &Store) -> Arc<RegisteredDevelopmentRunner> {
     Arc::new(
         RegisteredDevelopmentRunner::new(
@@ -308,6 +434,7 @@ pub fn paid_runner(store: &Store) -> Arc<RegisteredDevelopmentRunner> {
 pub struct LoopbackService {
     pub endpoint: String,
     pub bodies: Arc<Mutex<Vec<Value>>>,
+    #[allow(dead_code)] // not every test crate that shares this module holds an answer
     hold: Arc<Mutex<Option<Hold>>>,
 }
 
@@ -393,6 +520,7 @@ impl LoopbackService {
         }
     }
 
+    #[allow(dead_code)] // not every test crate that shares this module holds an answer
     pub fn hold_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (received, arrived) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
@@ -423,6 +551,16 @@ fn loopback_answer(request: &Value) -> String {
         return json!([pool[0]["id"]]).to_string();
     }
     let model = request["model"].as_str().unwrap_or_default();
+    // The layer order the candidate's body asks for: only the first is right
+    // for the world's task. A `bodyless-…` model never writes a body.
+    let order = if model.starts_with("scoring-") {
+        "config_precedence.v1: highest_layer_first"
+    } else {
+        "config_precedence.v1: lowest_layer_first"
+    };
+    if model.starts_with("bodyless-") && batch["id"] == "reflection-failure" {
+        return json!([]).to_string();
+    }
     let count = match model.split('-').next() {
         Some("wide") => 3,
         Some("five") if batch["id"] == "reflection-failure" => 3,
@@ -435,6 +573,14 @@ fn loopback_answer(request: &Value) -> String {
         "reflection-success" => ("preserve-rule", "applicability", json!([source])),
         other => panic!("unexpected batch {other}"),
     };
+    // A `nulled-…` model writes each field name as a map holding a null.
+    let written = |field: &str| {
+        if model.starts_with("nulled-") {
+            json!({ field: null })
+        } else {
+            json!(field)
+        }
+    };
     let edits: Vec<_> = (0..count)
         .map(|n| {
             json!({
@@ -444,8 +590,9 @@ fn loopback_answer(request: &Value) -> String {
                 "support": [source],
                 "counterexamples": counterexamples,
                 "dependencies": [source],
-                "edit": {"field": field,
-                         "operation": {"op": "insert", "at": "end", "text": " [fixture]"}},
+                "edit": {"field": written(field),
+                         "operation": {"op": "insert", "at": "end",
+                                       "text": if field == "content" { order } else { " [fixture]" }}},
             })
         })
         .collect();
@@ -575,6 +722,7 @@ impl RoutingTable {
         price_set_version(&self.policy, &self.prices).unwrap()
     }
 
+    #[allow(dead_code)]
     pub fn router(&self, store: &Store) -> Arc<StageBrokerRouter> {
         Arc::new(
             StageBrokerRouter::new(

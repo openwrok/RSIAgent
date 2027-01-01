@@ -103,6 +103,7 @@ async fn t2_only_durations_leases_and_deadlines_after_the_clock_do_not_refuse() 
         &path,
         &[
             &format!("UPDATE _sqlx_migrations SET execution_time={}", i64::MAX),
+            "INSERT INTO revoke_watermark(namespace,seq,digest) VALUES('ns',0,'0000000000000000000000000000000000000000000000000000000000000000')",
             "INSERT INTO root_budgets(billing_scope,root_budget_id,authorizing_namespace,currency,
                  pricing_version,payment_subject,authorization_receipt_digest,per_call_cap_micros,
                  total_limit_micros,created_at)

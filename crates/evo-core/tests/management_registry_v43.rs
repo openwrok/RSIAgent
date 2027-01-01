@@ -647,13 +647,13 @@ fn source_table() -> Vec<ExpectedOp> {
             X::AsyncJob,
             "E09；§7.2.3",
         ),
-        // L839 | service.register | dispatch | Admin | 否 | E04；§4.2
+        // L839 | service.register | dispatch | Admin | Conditional(non_loopback_smoke) (plan2:AM-38)
         e(
             "service.register",
             839,
             Pl::Dispatch,
             R::Admin,
-            P::Never,
+            P::Conditional("non_loopback_smoke"),
             X::AsyncJob,
             "E04；§4.2",
         ),
@@ -903,6 +903,10 @@ fn conditional_paid_policies_are_not_flattened() {
     assert_eq!(paid("formal.cost"), PaidPolicy::Never);
     assert_eq!(paid("exploration.step"), PaidPolicy::Always);
     assert_eq!(paid("optimization.step"), PaidPolicy::Always);
+    assert_eq!(
+        paid("service.register"),
+        PaidPolicy::Conditional("non_loopback_smoke")
+    );
     assert_eq!(paid("control.review"), PaidPolicy::Never);
     assert_eq!(paid("restore"), PaidPolicy::Never);
 }

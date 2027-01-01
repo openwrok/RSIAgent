@@ -3020,32 +3020,6 @@ async fn stored_preparation(fixture: &MaterialFixture<CurrentReleaseCandidateRec
 }
 
 #[tokio::test]
-async fn stored_max_suggestions_is_bounded_by_the_protocol_constant() {
-    let fixture = material_fixture_current(parent()).await;
-    let prepared = stored_preparation(&fixture).await;
-    for (max_suggestions, accepted) in [(0, false), (4, true), (5, true), (8, true), (9, false)] {
-        let mut fact = prepared.clone();
-        fact.payload["context"]["max_suggestions"] = max_suggestions.into();
-        fact.input_digest = fingerprint(&fact.payload).unwrap();
-        let fact = fact.seal().unwrap();
-        replace_fact(&fixture, &fact).await;
-        let response = review(
-            &fixture,
-            ReviewKind::StageFact,
-            &fact.artifact_id,
-            ReviewDetail::Metadata,
-        )
-        .await;
-        assert_eq!(response.payload.is_some(), accepted, "{max_suggestions}");
-        assert_eq!(
-            response.gaps.contains(&ReviewGap::MaterialInvalid),
-            !accepted,
-            "{max_suggestions}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_memory_record_dependency_is_read_from_its_table_and_needs_its_edge() {
     let fixture = material_fixture_current(parent()).await;
     let mut fact = stored_preparation(&fixture).await;
@@ -3117,4 +3091,61 @@ async fn a_memory_record_dependency_that_is_not_stored_is_refused() {
     .await;
     assert!(response.payload.is_none());
     assert!(response.gaps.contains(&ReviewGap::ReferenceUnavailable));
+}
+
+#[tokio::test]
+async fn step_prepared_review_accepts_max_suggestions_up_to_constant_and_refuses_zero_or_above() {
+    let fixture = material_fixture_current(parent()).await;
+    let stored = seed_current_edit(&fixture, head_replace(&fixture.parent)).await;
+
+    for (max_suggestions, should_accept) in
+        [(0usize, false), (4, true), (5, true), (8, true), (9, false)]
+    {
+        let mut prepared = stored.prepared.clone();
+        prepared.payload["context"]["max_suggestions"] = json!(max_suggestions);
+        let mut stripped = prepared.payload.clone();
+        let fields = stripped.as_object_mut().unwrap();
+        fields.remove("compiler_request");
+        fields.remove("compiler_binding");
+        prepared.input_digest =
+            fingerprint(&(fingerprint(&stripped).unwrap(), &stored.binding)).unwrap();
+        let prepared = prepared.seal().unwrap();
+        replace_fact(&fixture, &prepared).await;
+
+        let before = catalog(&fixture.db_path);
+        let response = review(
+            &fixture,
+            ReviewKind::StageFact,
+            &prepared.artifact_id,
+            ReviewDetail::Exact,
+        )
+        .await;
+        assert_eq!(
+            catalog(&fixture.db_path),
+            before,
+            "review changed the catalog for max_suggestions={max_suggestions}"
+        );
+        if should_accept {
+            assert!(
+                !response.gaps.contains(&ReviewGap::MaterialInvalid),
+                "max_suggestions={max_suggestions} should be accepted, got gaps {:?}",
+                response.gaps
+            );
+            assert!(
+                response.payload.is_some(),
+                "max_suggestions={max_suggestions} returned no payload: {:?}",
+                response.gaps
+            );
+        } else {
+            assert!(
+                response.gaps.contains(&ReviewGap::MaterialInvalid),
+                "max_suggestions={max_suggestions} must fail with MaterialInvalid, got {:?}",
+                response.gaps
+            );
+            assert!(
+                response.payload.is_none(),
+                "max_suggestions={max_suggestions} must return no payload"
+            );
+        }
+    }
 }

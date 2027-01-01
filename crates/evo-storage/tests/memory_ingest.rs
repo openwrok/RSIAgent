@@ -4,6 +4,7 @@ use evo_core::capacity::{
     CapacityLimits, MAX_CODE_ROUND_PATCH_BYTES, MAX_CODE_ROUNDS, MAX_CODE_THREADS,
 };
 use evo_core::clock::Clock;
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role, hash};
 use evo_storage::Store;
 use evo_storage::memory::banks::{
@@ -61,12 +62,7 @@ async fn fixture_with(limits: CapacityLimits) -> Fixture {
         epoch: created.bank_epoch_id,
     };
     extraction(&f, "on", true).await;
-    run(
-        &f,
-        "run1",
-        json!({"host_class": "claude", "ingress": "http"}),
-    )
-    .await;
+    run(&f, "run1", Some("claude"), Some("http")).await;
     f
 }
 
@@ -89,10 +85,36 @@ async fn extraction(f: &Fixture, key: &str, enabled: bool) {
     session.commit().await.unwrap();
 }
 
-async fn run(f: &Fixture, id: &str, body: Value) {
+fn service_run_body(id: &str, host_class: Option<&str>, ingress: Option<&str>) -> Value {
+    let mut body = json!({
+        "id": id,
+        "owner": "host-1",
+        "goal": "work",
+        "snapshot_id": "snap-shared",
+        "improver_version": "0.2.0",
+        "capabilities": ["fs_read"],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": 1,
+    });
+    if let Some(host_class) = host_class {
+        body["host_class"] = json!(host_class);
+    }
+    if let Some(ingress) = ingress {
+        body["ingress"] = json!(ingress);
+    }
+    body
+}
+
+async fn run(f: &Fixture, id: &str, host_class: Option<&str>, ingress: Option<&str>) {
     let mut session = f.store.session().await.unwrap();
+    let body = service_run_body(id, host_class, ingress);
     session
         .put(&admin("n"), "artifact", id, "admin", &body)
+        .await
+        .unwrap();
+    session
+        .put_edge(&admin("n"), "artifact", id, "artifact", "snap-shared")
         .await
         .unwrap();
     session.commit().await.unwrap();
@@ -148,7 +170,9 @@ async fn ingest_as(
     input: &IngestInput,
 ) -> Result<IngestResponse, MemoryError> {
     let mut session = f.store.session().await.unwrap();
-    let out = session.ingest_memory_trace(who, input).await;
+    let out = session
+        .ingest_memory_trace(ExtractionPermit::test_only_bypass_kill_switch(), who, input)
+        .await;
     // Commits after a refusal too: the call itself must leave nothing behind.
     session.commit().await.unwrap();
     out
@@ -297,7 +321,7 @@ async fn a_first_ingest_writes_records_events_edges_postings_and_its_row() {
     assert_eq!(
         texts(
             &f,
-            "SELECT json_array(namespace,src_kind,src_id,dst_kind,dst_id) FROM dependencies"
+            "SELECT json_array(namespace,src_kind,src_id,dst_kind,dst_id) FROM dependencies WHERE src_kind='memory_record'"
         )
         .await,
         [json!(["n", "memory_record", id, "artifact", "run1"]).to_string()]
@@ -321,7 +345,7 @@ async fn a_first_ingest_writes_records_events_edges_postings_and_its_row() {
 #[tokio::test]
 async fn an_absent_ingress_stays_null_and_no_candidates_still_writes_the_row() {
     let f = fixture().await;
-    run(&f, "quiet", json!({"host_class": "claude"})).await;
+    run(&f, "quiet", Some("claude"), None).await;
     let mut empty = input(&f, "i1", Vec::new());
     empty.run_id = "quiet".into();
     let response = ingest(&f, &empty).await;
@@ -425,8 +449,8 @@ async fn a_replay_returns_the_first_response_and_another_payload_is_refused() {
 #[tokio::test]
 async fn only_the_owning_host_class_of_the_namespace_reaches_a_run() {
     let f = fixture().await;
-    run(&f, "codex", json!({"host_class": "codex"})).await;
-    run(&f, "nobody", json!({"ingress": "http"})).await;
+    run(&f, "codex", Some("codex"), None).await;
+    run(&f, "nobody", None, Some("http")).await;
     let base = input(&f, "i1", vec![candidate(1, "fact")]);
     for run_id in ["absent", "codex", "nobody"] {
         let mut wrong = base.clone();
@@ -565,16 +589,14 @@ async fn a_lineage_restarts_when_inheriting_would_pass_the_closure_limit() {
     })
     .await;
     let first = ingest(&f, &input(&f, "i1", vec![candidate(1, "one")])).await;
-    // New record, run2, a, the old record and run1: exactly the limit.
-    run(&f, "run2", json!({"host_class": "claude"})).await;
-    chain(&f, &["run2", "a"]).await;
+    // New record, run2, old record, run1 and shared snapshot: exactly the limit.
+    run(&f, "run2", Some("claude"), None).await;
     let mut second = input(&f, "i2", vec![candidate(1, "two")]);
     second.run_id = "run2".into();
     let second = ingest(&f, &second).await;
     assert!(second.gap_reasons.is_empty());
 
-    run(&f, "run3", json!({"host_class": "claude"})).await;
-    chain(&f, &["run3", "b"]).await;
+    run(&f, "run3", Some("claude"), None).await;
     let mut third = input(&f, "i3", vec![candidate(1, "three")]);
     third.run_id = "run3".into();
     let third = ingest(&f, &third).await;
@@ -604,8 +626,8 @@ async fn a_lineage_restarts_when_inheriting_would_pass_the_closure_limit() {
     counters_match(&f).await;
 
     // The run alone is over the limit: the whole write is refused.
-    run(&f, "run4", json!({"host_class": "claude"})).await;
-    chain(&f, &["run4", "c", "d", "e", "g"]).await;
+    run(&f, "run4", Some("claude"), None).await;
+    chain(&f, &["run4", "c", "d", "e"]).await;
     let mut wide = input(&f, "i4", vec![candidate(2, "new"), candidate(1, "four")]);
     wide.run_id = "run4".into();
     refused(&f, &wide, "memory_closure_limit").await;
@@ -614,7 +636,14 @@ async fn a_lineage_restarts_when_inheriting_would_pass_the_closure_limit() {
 #[tokio::test]
 async fn a_revoked_source_is_refused() {
     let f = fixture().await;
-    run(&f, "gone", json!({"schema_version": "rsia.redacted.v1"})).await;
+    put(
+        &f,
+        "n",
+        "artifact",
+        "gone",
+        &json!({"schema_version": "rsia.redacted.v1"}),
+    )
+    .await;
     chain(&f, &["run1", "gone"]).await;
     refused(
         &f,
@@ -1009,36 +1038,272 @@ async fn a_malformed_attachment_is_refused_before_any_write() {
 }
 
 #[tokio::test]
-async fn a_revoked_old_version_about_to_be_inherited_refuses_the_whole_write() {
+async fn a_revoked_old_version_restarts_the_lineage_without_inheriting_it() {
     let f = fixture().await;
-    run(&f, "run2", json!({"host_class": "claude"})).await;
-    let mut old = input(&f, "i1", vec![candidate(1, "old")]);
+    run(&f, "run2", Some("claude"), Some("http")).await;
+    let mut old = input(&f, "i1", vec![candidate(1, "revokedsecret old version")]);
     old.run_id = "run2".into();
-    ingest(&f, &old).await;
-    run(&f, "gone", json!({"schema_version": "rsia.redacted.v1"})).await;
-    chain(&f, &["run2", "gone"]).await;
+    let v1 = ingest(&f, &old).await;
+    let v1_id = v1.records[0].record_id.clone();
+    let lineage = v1.records[0].lineage_id.clone();
+
+    // Revoke run2 with a tombstone only (before cleanup runs).
+    put(
+        &f,
+        "n",
+        "tombstone",
+        "run2",
+        &json!({
+            "id": "run2",
+            "schema_version": "rsia.revoke_tombstone.v1",
+            "source_kind": "artifact",
+            "reason": "source revoked",
+            "watermark_seq": 1,
+            "watermark_digest": "0".repeat(64),
+            "created_at": 1,
+        }),
+    )
+    .await;
+
+    // A fresh unrevoked run writes the same signal with new content plus a new signal.
     let next = with_round(
         &f,
         "i2",
         "s",
-        vec![candidate(2, "new"), candidate(1, "newer")],
+        vec![candidate(1, "fresh replacement"), candidate(2, "new")],
     );
-    refused(&f, &next, "source_revoked").await;
+    let response = ingest(&f, &next).await;
+    assert_eq!(response.status, IngestStatus::Committed);
+    assert_eq!(response.records.len(), 2);
+    assert_eq!(
+        response.gap_reasons,
+        [format!("lineage_restarted:{lineage}")]
+    );
+
+    let v2 = &response.records[0];
+    assert_eq!(v2.supersedes.as_deref(), Some(v1_id.as_str()));
+    assert_eq!(v2.lineage_id, lineage);
+    assert_eq!(
+        texts(
+            &f,
+            &format!(
+                "SELECT json_array(state,parent_record_id,inherited_details_block) FROM memory_records WHERE record_id='{}'",
+                v2.record_id
+            )
+        )
+        .await,
+        [json!(["active", null, null]).to_string()]
+    );
+    assert_eq!(
+        texts(
+            &f,
+            &format!("SELECT state FROM memory_records WHERE record_id='{v1_id}'")
+        )
+        .await,
+        ["superseded"]
+    );
+    assert_eq!(
+        texts(
+            &f,
+            &format!(
+                "SELECT json_array(dst_kind,dst_id) FROM dependencies WHERE src_kind='memory_record' AND src_id='{}'",
+                v2.record_id
+            )
+        )
+        .await,
+        [json!(["artifact", "run1"]).to_string()]
+    );
+    assert_eq!(
+        texts(
+            &f,
+            &format!(
+                "SELECT token FROM memory_token_postings WHERE record_id='{}' AND token='revokedsecret'",
+                v2.record_id
+            )
+        )
+        .await,
+        Vec::<String>::new()
+    );
+    counters_match(&f).await;
 }
 
 #[tokio::test]
 async fn a_response_over_the_byte_limit_refuses_the_whole_write() {
     let f = fixture().await;
     let mut long = with_round(&f, "i1", "s", vec![candidate(1, "a")]);
-    long.gap_reasons = (0..1_000)
-        .map(|n| format!("orphan_tool_result:{n:060}"))
-        .collect();
+    long.redactions = (0..650).map(|n| (format!("rule_{n:0100}"), 1)).collect();
     assert!(matches!(
         store_error(&f, &host("n"), &long).await,
         Error::Invalid(_)
     ));
-    long.gap_reasons.truncate(500);
+    long.redactions = (0..450).map(|n| (format!("rule_{n:0100}"), 1)).collect();
     assert_eq!(ingest(&f, &long).await.round_seq, Some(1));
+}
+
+#[tokio::test]
+async fn extraction_permit_acquire_is_none_while_kill_switch_is_closed() {
+    assert!(ExtractionPermit::acquire().is_none());
+}
+
+#[tokio::test]
+async fn non_strict_or_unlinked_service_run_artifacts_return_not_found_with_zero_writes() {
+    let f = fixture().await;
+
+    // 1. Valid service run fields + host_class + one unknown extra key + snapshot edge -> 404.
+    let mut extra = service_run_body("run-extra", Some("claude"), Some("http"));
+    extra["unexpected_field"] = json!("nope");
+    put(&f, "n", "artifact", "run-extra", &extra).await;
+    chain(&f, &["run-extra", "snap-shared"]).await;
+    let mut with_extra = input(&f, "i-extra", vec![candidate(1, "fact")]);
+    with_extra.run_id = "run-extra".into();
+    assert!(matches!(
+        store_error(&f, &host("n"), &with_extra).await,
+        Error::NotFound
+    ));
+
+    // 2. Exact strict shape + host_class, but missing dependency edge to snapshot_id -> 404.
+    let unlinked = service_run_body("run-unlinked", Some("claude"), Some("http"));
+    put(&f, "n", "artifact", "run-unlinked", &unlinked).await;
+    let mut with_unlinked = input(&f, "i-unlinked", vec![candidate(1, "fact")]);
+    with_unlinked.run_id = "run-unlinked".into();
+    assert!(matches!(
+        store_error(&f, &host("n"), &with_unlinked).await,
+        Error::NotFound
+    ));
+}
+
+#[tokio::test]
+async fn gap_reasons_and_redaction_keys_enforce_whitelist_with_zero_writes() {
+    let f = fixture().await;
+
+    let bad_gap_reasons = [
+        String::new(),
+        "echo_".into(),
+        "echo_residual:".into(),
+        "echo_residual:1:2".into(),
+        "echo_residual:a b".into(),
+        "output_tripwire:has space".into(),
+        "output_tripwire:中文".into(),
+        format!("output_tripwire:{}", "a".repeat(113)),
+        "orphan_tool_result:abc".into(),
+        "candidates_truncated:1x".into(),
+        "fragment_budget_skipped:".into(),
+        "fragment_budget_skipped:a/b".into(),
+        "free_text_reason".into(),
+        "human_record_protected:rec_1".into(),
+        "lineage_restarted:lin_1".into(),
+        "code_round_skipped".into(),
+    ];
+    for bad in bad_gap_reasons {
+        let mut req = input(&f, "i-bad-gap", vec![candidate(1, "fact")]);
+        req.gap_reasons = vec![bad.clone()];
+        assert!(
+            matches!(store_error(&f, &host("n"), &req).await, Error::Invalid(_)),
+            "expected Invalid for gap_reason={bad:?}"
+        );
+    }
+
+    // Over 64 gap_reasons -> 400 zero writes.
+    let mut too_many = input(&f, "i-many-gaps", vec![candidate(1, "fact")]);
+    too_many.gap_reasons = (0..65).map(|n| format!("orphan_tool_result:{n}")).collect();
+    assert!(matches!(
+        store_error(&f, &host("n"), &too_many).await,
+        Error::Invalid(_)
+    ));
+
+    // Bad code_round.gap_reasons -> 400 zero writes.
+    for bad in [
+        String::new(),
+        "has space".into(),
+        "中文".into(),
+        "a".repeat(129),
+        "a:b:c".into(),
+    ] {
+        let mut req = with_round(&f, "i-bad-round-gap", "s", vec![candidate(1, "fact")]);
+        req.code_round.as_mut().unwrap().gap_reasons = vec![bad.clone()];
+        assert!(
+            matches!(store_error(&f, &host("n"), &req).await, Error::Invalid(_)),
+            "expected Invalid for code_round gap_reason={bad:?}"
+        );
+    }
+    let mut too_many_round = with_round(&f, "i-many-round-gaps", "s", vec![candidate(1, "fact")]);
+    too_many_round.code_round.as_mut().unwrap().gap_reasons =
+        (0..65).map(|n| format!("gap_{n}")).collect();
+    assert!(matches!(
+        store_error(&f, &host("n"), &too_many_round).await,
+        Error::Invalid(_)
+    ));
+
+    // Bad redactions keys -> 400 zero writes.
+    for bad in [
+        String::new(),
+        "bad key".into(),
+        "中文".into(),
+        "a:b".into(),
+        "r".repeat(129),
+    ] {
+        let mut req = input(&f, "i-bad-redact", vec![candidate(1, "fact")]);
+        req.redactions = BTreeMap::from([(bad.clone(), 1)]);
+        assert!(
+            matches!(store_error(&f, &host("n"), &req).await, Error::Invalid(_)),
+            "expected Invalid for redaction key={bad:?}"
+        );
+    }
+
+    // One valid example of every whitelisted extraction-stage gap_reason passes,
+    // including an exact 128-byte entry, plus valid code_round.gap_reasons & redactions.
+    let mut ok = with_round(&f, "i-valid-gaps", "s", vec![candidate(1, "fact")]);
+    ok.gap_reasons = vec![
+        "echo_residual:3".into(),
+        "echo_truncated".into(),
+        "orphan_tool_result:0".into(),
+        "candidates_truncated:4".into(),
+        "output_tripwire:aws_access_key".into(),
+        "fragment_budget_skipped:seg-1.a".into(),
+        format!("output_tripwire:{}", "a".repeat(112)),
+    ];
+    ok.code_round.as_mut().unwrap().gap_reasons =
+        vec!["untracked_skipped".into(), "diff_cap:1024".into()];
+    ok.redactions = BTreeMap::from([("aws_access_key".into(), 2), ("rule-1.a".into(), 1)]);
+    let response = ingest(&f, &ok).await;
+    assert_eq!(response.status, IngestStatus::Committed);
+    assert_eq!(response.gap_reasons, ok.gap_reasons);
+    assert_eq!(response.redactions, ok.redactions);
+}
+
+#[tokio::test]
+async fn source_run_upstream_closure_over_10000_nodes_is_refused_with_zero_writes() {
+    let f = fixture().await;
+    run(&f, "run10k", Some("claude"), Some("http")).await;
+    // run10k + snap-shared + 9,998 leaves = exactly 10,000 upstream nodes.
+    execute(
+        &f,
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<9998)
+         INSERT INTO dependencies(namespace,src_kind,src_id,dst_kind,dst_id)
+         SELECT 'n','artifact','run10k','artifact','leaf_'||i FROM n",
+    )
+    .await;
+    let mut at_limit = input(&f, "i-at-10k", Vec::new());
+    at_limit.run_id = "run10k".into();
+    assert_eq!(
+        ingest(&f, &at_limit).await.status,
+        IngestStatus::NoCandidates
+    );
+
+    // One more node reaches 10,001 > MAX_UPSTREAM_CLOSURE_NODES: refused before revocation/planning.
+    execute(
+        &f,
+        "INSERT INTO dependencies(namespace,src_kind,src_id,dst_kind,dst_id)
+         VALUES('n','artifact','run10k','artifact','leaf_9999')",
+    )
+    .await;
+    let mut over_empty = input(&f, "i-over-10k-empty", Vec::new());
+    over_empty.run_id = "run10k".into();
+    refused(&f, &over_empty, "memory_closure_limit").await;
+
+    let mut over_cand = input(&f, "i-over-10k-cand", vec![candidate(1, "fact")]);
+    over_cand.run_id = "run10k".into();
+    refused(&f, &over_cand, "memory_closure_limit").await;
 }
 
 async fn put(f: &Fixture, namespace: &str, kind: &str, id: &str, body: &Value) {

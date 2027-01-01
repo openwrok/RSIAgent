@@ -8,12 +8,20 @@
 //! meanwhile. Memory policies do not exist yet, so none is disabled here.
 use super::banks::new_epoch_id;
 use super::cleanup::{MAX_CLEANUP_PAGE, seen_by_snapshot};
-use crate::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef, clears_run_content};
-use crate::projection::{backfill_projections, projections_complete, revoke_projections};
-use crate::{Store, internal};
+use super::ingest::has_indexable_tokens;
+use crate::lifecycle::{
+    CleanupState, LifecycleStore, TypedObjectRef, clears_run_content, is_unopened_wal_database,
+};
+use crate::projection::{
+    backfill_projections, projections_complete_in_tx, revoke_projections,
+    stale_revoked_projections_in_tx,
+};
+use crate::{RESTORE_SCRUB_PENDING_USER_VERSION, Store, check_restore_scrub_marker_conn, internal};
 use evo_core::{Context, Error, Result, Role};
 use serde::Serialize;
-use sqlx::Row;
+use sqlx::{ConnectOptions, Connection, Row, sqlite::SqliteConnectOptions};
+use std::path::Path;
+use std::time::Duration;
 
 const ACTOR: &str = "restore-scrub";
 const EDGE_PAGE: usize = 128;
@@ -80,6 +88,11 @@ const LEFT_BEHIND: [(&str, &str); 4] = [
 const PATCHED_RUNS: &str = tombstone_closure!(
     "SELECT DISTINCT c.namespace,c.kind,c.id,EXISTS(SELECT 1 FROM objects o WHERE o.namespace=c.namespace AND o.kind='tombstone' AND o.id=c.id AND json_extract(o.body,'$.source_kind')=c.kind) AS is_source FROM closure c JOIN code_threads t ON t.run_id=c.id JOIN memory_banks b ON b.bank_id=t.bank_id AND b.namespace=c.namespace JOIN code_rounds r ON r.thread_id=t.thread_id WHERE c.kind IN ('run','artifact') AND r.patch_blob IS NOT NULL"
 );
+const MISSING_POSTINGS: &str = concat!(
+    "SELECT r.record_id,r.narrative_summary,r.own_details,r.inherited_details_block FROM memory_records r WHERE r.state<>'revoked' AND (r.state='active' OR ",
+    seen_by_snapshot!("r.bank_id", "?1"),
+    ") AND NOT EXISTS(SELECT 1 FROM memory_token_postings p WHERE p.bank_id=r.bank_id AND p.record_id=r.record_id)"
+);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ScrubReport {
@@ -100,8 +113,13 @@ fn incomplete(what: impl std::fmt::Display) -> Error {
 }
 
 /// Erases what the revocations of every namespace reach, rebuilds postings,
-/// counters and projection states, and gives every bank a new epoch.
+/// counters and projection states, gives every bank a new epoch, compacts and
+/// truncates the WAL under `secure_delete`, verifies the final state, and
+/// clears the in-database pending-scrub marker atomically inside the final
+/// verification transaction.
 pub async fn restore_scrub(store: &Store) -> Result<ScrubReport> {
+    enable_secure_delete(store).await?;
+    mark_pending_and_checkpoint(store).await?;
     let backfilled = backfill_projections(store).await?;
     let mut report = ScrubReport {
         projection_rows_added: backfilled.candidates.projected + backfilled.reports.projected,
@@ -112,9 +130,142 @@ pub async fn restore_scrub(store: &Store) -> Result<ScrubReport> {
     report.projection_rows_revoked = revoke_projections(store, true).await?;
     report.banks_recounted = recount_banks(store).await?;
     (report.records_indexed, report.postings_written) = build_postings(store).await?;
-    report.epochs_rotated = rotate_epochs(store).await?;
     verify(store).await?;
+    report.epochs_rotated = rotate_epochs(store).await?;
+    compact_and_checkpoint(store).await?;
+    verify_and_clear_pending_marker(store).await?;
+    checkpoint_wal_truncate(store).await?;
     Ok(report)
+}
+
+/// Read-only check that a restored database has no pending-scrub marker, no
+/// unfinished cleanup jobs, and satisfies every post-scrub invariant
+/// (`plan2:A1-03`, `plan2:AM-47`, `plan2:D-77`).
+pub async fn verify_restored_scrubbed(store: &Store) -> Result<()> {
+    let mut conn = store.pool.acquire().await.map_err(internal)?;
+    check_restore_scrub_marker_conn(&mut conn, false).await?;
+    drop(conn);
+    let open: Option<(String, String)> = sqlx::query_as(OPEN_JOBS)
+        .fetch_optional(&store.pool)
+        .await
+        .map_err(internal)?;
+    if let Some((namespace, job_id)) = open {
+        return Err(incomplete(format!(
+            "unfinished cleanup job {job_id} in namespace {namespace}"
+        )));
+    }
+    verify(store).await
+}
+
+/// Strictly read-only, zero-write preflight check of every post-scrub invariant
+/// against a database file before taking locks or opening `Store` (`plan2:A1-03`,
+/// `plan2:AM-47`, `plan2:D-77`).
+pub async fn verify_restored_scrubbed_readonly(path: &Path) -> Result<()> {
+    crate::check_restore_scrub_header_user_version(path, false)?;
+    let now_ms = evo_core::clock::Clock::process().millis()?;
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(is_unopened_wal_database(path))
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(5))
+        .disable_statement_logging();
+    let mut connection = options
+        .connect()
+        .await
+        .map_err(|error| incomplete(format!("cannot open read-only: {error}")))?;
+    let outcome = async {
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(&mut connection)
+            .await
+            .map_err(internal)?;
+        check_restore_scrub_marker_conn(&mut connection, false).await?;
+        let mut tx = connection.begin().await.map_err(internal)?;
+        let open: Option<(String, String)> = sqlx::query_as(OPEN_JOBS)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?;
+        if let Some((namespace, job_id)) = open {
+            return Err(incomplete(format!(
+                "unfinished cleanup job {job_id} in namespace {namespace}"
+            )));
+        }
+        verify_in_tx(&mut tx, now_ms).await?;
+        tx.rollback().await.map_err(internal)?;
+        Ok(())
+    }
+    .await;
+    let _ = connection.close().await;
+    outcome
+}
+
+async fn mark_pending_and_checkpoint(store: &Store) -> Result<()> {
+    let mut session = store.registered_blob_write_session().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {RESTORE_SCRUB_PENDING_USER_VERSION}"
+    )))
+    .execute(&mut *session.tx)
+    .await
+    .map_err(internal)?;
+    session.commit().await?;
+    checkpoint_wal_truncate(store).await
+}
+
+async fn verify_and_clear_pending_marker(store: &Store) -> Result<()> {
+    let now_ms = store.now_millis()?;
+    let mut session = store.registered_blob_write_session().await?;
+    let open: Option<(String, String)> = sqlx::query_as(OPEN_JOBS)
+        .fetch_optional(&mut *session.tx)
+        .await
+        .map_err(internal)?;
+    if let Some((namespace, job_id)) = open {
+        return Err(incomplete(format!(
+            "unfinished cleanup job {job_id} in namespace {namespace}"
+        )));
+    }
+    verify_in_tx(&mut session.tx, now_ms).await?;
+    sqlx::query("PRAGMA user_version = 0")
+        .execute(&mut *session.tx)
+        .await
+        .map_err(internal)?;
+    session.commit().await
+}
+
+async fn enable_secure_delete(store: &Store) -> Result<()> {
+    sqlx::query("PRAGMA secure_delete = ON")
+        .execute(&store.pool)
+        .await
+        .map_err(internal)?;
+    let enabled: i64 = sqlx::query_scalar("PRAGMA secure_delete")
+        .fetch_one(&store.pool)
+        .await
+        .map_err(internal)?;
+    if enabled != 1 {
+        return Err(incomplete("PRAGMA secure_delete did not stay enabled"));
+    }
+    Ok(())
+}
+
+async fn checkpoint_wal_truncate(store: &Store) -> Result<()> {
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&store.pool)
+            .await
+            .map_err(internal)?;
+    if busy != 0 || log < 0 || checkpointed < 0 {
+        return Err(incomplete(format!(
+            "wal_checkpoint(TRUNCATE) incomplete: busy={busy} log={log} checkpointed={checkpointed}"
+        )));
+    }
+    Ok(())
+}
+
+async fn compact_and_checkpoint(store: &Store) -> Result<()> {
+    sqlx::query("VACUUM")
+        .execute(&store.pool)
+        .await
+        .map_err(internal)?;
+    checkpoint_wal_truncate(store).await
 }
 
 async fn drop_postings(store: &Store) -> Result<u64> {
@@ -263,10 +414,15 @@ async fn rotate_epochs(store: &Store) -> Result<u64> {
 }
 
 async fn verify(store: &Store) -> Result<()> {
+    let now_ms = store.now_millis()?;
     let mut session = store.session().await?;
+    verify_in_tx(&mut session.tx, now_ms).await
+}
+
+async fn verify_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, now_ms: i64) -> Result<()> {
     for (what, probe) in LEFT_BEHIND {
         let found: Option<String> = sqlx::query_scalar(probe)
-            .fetch_optional(&mut *session.tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(internal)?;
         if let Some(id) = found {
@@ -274,7 +430,7 @@ async fn verify(store: &Store) -> Result<()> {
         }
     }
     let runs: Vec<(String, String, String, bool)> = sqlx::query_as(PATCHED_RUNS)
-        .fetch_all(&mut *session.tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(internal)?;
     for (namespace, kind, id, is_source) in runs {
@@ -289,36 +445,54 @@ async fn verify(store: &Store) -> Result<()> {
                 id: String::new(),
             }
         };
-        if clears_run_content(&mut session.tx, &ctx, &source, &node).await? {
+        if clears_run_content(tx, &ctx, &source, &node).await? {
             return Err(incomplete(format!("cleared run with a patch: {}", node.id)));
         }
     }
     let miscounted: Option<String> = sqlx::query_scalar(MISCOUNTED)
-        .fetch_optional(&mut *session.tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(internal)?;
     if let Some(bank) = miscounted {
         return Err(incomplete(format!("counters of bank {bank}")));
     }
+    let unindexed = sqlx::query(MISSING_POSTINGS)
+        .bind(now_ms)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(internal)?;
+    for row in &unindexed {
+        let text = |column: &str| row.try_get::<Option<String>, _>(column).map_err(internal);
+        let record_id: String = row.try_get("record_id").map_err(internal)?;
+        let texts = [
+            text("narrative_summary")?,
+            text("own_details")?,
+            text("inherited_details_block")?,
+        ];
+        if has_indexable_tokens(texts.each_ref().map(Option::as_deref)) {
+            return Err(incomplete(format!(
+                "missing postings for indexed record: {record_id}"
+            )));
+        }
+    }
     let broken = sqlx::query("PRAGMA foreign_key_check")
-        .fetch_all(&mut *session.tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(internal)?;
     if !broken.is_empty() {
         return Err(incomplete("foreign_key_check"));
     }
     let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
-        .fetch_all(&mut *session.tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(internal)?;
     if integrity != ["ok"] {
         return Err(incomplete(format!("integrity_check: {integrity:?}")));
     }
-    drop(session);
-    if revoke_projections(store, false).await? != 0 {
+    if !stale_revoked_projections_in_tx(tx).await?.is_empty() {
         return Err(incomplete("projection states"));
     }
-    if !projections_complete(store).await? {
+    if !projections_complete_in_tx(tx).await? {
         return Err(incomplete("projection rows are missing"));
     }
     Ok(())

@@ -1283,6 +1283,7 @@ impl Scenario {
             .arg(delta)
             .arg("--trusted-revocations-db")
             .arg(&self.live)
+            .arg("--defer-scrub")
             .output()
             .unwrap();
         Restored {
@@ -1299,6 +1300,15 @@ impl Scenario {
         let delta = self.delta(&format!("{name}-delta.json"), &[]);
         self.restore(name, &delta)
     }
+}
+
+async fn scrub_restored_dir(data: &Path) {
+    let store = Store::open_for_restore_scrub(data).await.unwrap();
+    evo_storage::memory::scrub::restore_scrub(&store)
+        .await
+        .unwrap();
+    store.close().await;
+    evo_engine::startup_gate::write_restore_scrub_receipt(data).unwrap();
 }
 
 /// The gate must refuse the directory with `recovery_quarantine` and write nothing.
@@ -1584,6 +1594,7 @@ async fn an_economic_record_the_anchor_took_after_the_restore_quarantines_the_di
         scenario.take_backup().await;
         let restored = scenario.restore_without_events("restored");
         restored.assert_restored(&format!("{step:?}: before the step"), 0);
+        scrub_restored_dir(&restored.data()).await;
 
         // While the anchor still equals the restore the directory verifies ...
         let verified = StartupGate::new(&restored.data(), Some(&scenario.live))
@@ -1611,6 +1622,7 @@ async fn an_equal_economic_history_restores_and_the_gate_admits_the_directory() 
     scenario.take_backup().await;
     let restored = scenario.restore_without_events("restored");
     restored.assert_restored("the economic history is the same on both sides", 0);
+    scrub_restored_dir(&restored.data()).await;
 
     // first start: verified against the anchor, then admitted and recorded
     let decision = StartupGate::new(&restored.data(), Some(&scenario.live))
@@ -1713,6 +1725,7 @@ async fn a_backup_holding_the_history_restores_through_a_later_revocation_of_its
     let delta = scenario.delta("delta.json", &[revocation]);
     let restored = scenario.restore("restored", &delta);
     restored.assert_restored("history in the backup, source revoked after it", 1);
+    scrub_restored_dir(&restored.data()).await;
     let decision = StartupGate::new(&restored.data(), Some(&scenario.live))
         .evaluate()
         .await
@@ -2041,6 +2054,7 @@ async fn actual_parent_and_current_reports_remain_revoked_after_real_backup_rest
         .arg(&delta)
         .arg("--trusted-revocations-db")
         .arg(&live)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     assert!(
@@ -2051,6 +2065,7 @@ async fn actual_parent_and_current_reports_remain_revoked_after_real_backup_rest
         String::from_utf8_lossy(&output.stderr)
     );
     let restored_path = destination.join("rsia.sqlite3");
+    scrub_restored_dir(&restored_path).await;
     let decision = StartupGate::new(&restored_path, Some(&live))
         .evaluate()
         .await

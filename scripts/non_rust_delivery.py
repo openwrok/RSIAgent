@@ -54,12 +54,16 @@ PYTHON_PATHS = (
     'scripts/check_build_inputs.py',
     'scripts/check_dependency_register.py',
     'scripts/check_harness2_v123.py',
+    'scripts/check_lc04_state.py',
     'scripts/check_memory_extractor.py',
+    'scripts/check_non_goals.py',
     'scripts/check_plan2_manifest.py',
     'scripts/check_plan_text.py',
     'scripts/check_private_refs.py',
     'scripts/check_production_store_open.py',
     'scripts/check_record_formats.py',
+    'scripts/check_regression_and_routes.py',
+    'scripts/check_release_debug_flags.py',
     'scripts/check_rustsec_gate.py',
     'scripts/check_support_scope.py',
     'scripts/check_target_decoupling.py',
@@ -73,6 +77,7 @@ PYTHON_PATHS = (
     'scripts/owner_approval.py',
     'scripts/plan2_independent_review.py',
     'scripts/plan2_manifest_lib.py',
+    'scripts/probe_credential_reachability.py',
     'scripts/restore_backup.py',
     'scripts/sampler_sha256_rank.py',
     'scripts/signflip_descriptive.py',
@@ -81,25 +86,37 @@ PYTHON_PATHS = (
     'scripts/smoke_workspace.py',
     'scripts/statistics_reference.py',
     'scripts/test_budget_report.py',
+    'scripts/test_bwrap_isolation.py',
     'scripts/test_check_build_inputs.py',
     'scripts/test_check_dependency_register.py',
     'scripts/test_check_harness2_v123.py',
+    'scripts/test_check_lc04_state.py',
     'scripts/test_check_memory_extractor.py',
+    'scripts/test_check_non_goals.py',
     'scripts/test_check_plan2_manifest.py',
     'scripts/test_check_plan_text.py',
     'scripts/test_check_private_refs.py',
     'scripts/test_check_production_store_open.py',
     'scripts/test_check_record_formats.py',
+    'scripts/test_check_regression_and_routes.py',
+    'scripts/test_check_release_debug_flags.py',
     'scripts/test_check_rustsec_gate.py',
     'scripts/test_check_support_scope.py',
     'scripts/test_check_target_decoupling.py',
     'scripts/test_conformance_vectors.py',
     'scripts/test_credential_scan.py',
     'scripts/test_error_codes.py',
+    'scripts/test_gate0_report.py',
     'scripts/test_gate0_validate.py',
     'scripts/test_gen_anchor_index.py',
     'scripts/test_gen_ledger.py',
+    'scripts/test_grader_bwrap_isolation.py',
     'scripts/test_kernel_fixture.py',
+    'scripts/test_lc02a_smoke.py',
+    'scripts/test_lc02b_budget.py',
+    'scripts/test_lc02b_registrations.py',
+    'scripts/test_lc02b_sampling.py',
+    'scripts/test_lc02b_statistics.py',
     'scripts/test_list_migration_guards.py',
     'scripts/test_main_dispatch_verify.py',
     'scripts/test_mcp_stdio.py',
@@ -109,12 +126,15 @@ PYTHON_PATHS = (
     'scripts/test_owner_approval.py',
     'scripts/test_plan2_independent_review.py',
     'scripts/test_pool_digest.py',
+    'scripts/test_probe_credential_reachability.py',
     'scripts/test_restore_backup.py',
     'scripts/test_revocation_residue_doc.py',
     'scripts/test_runner_contract.py',
+    'scripts/test_runner_resume_and_prod_entry.py',
     'scripts/test_runner_sandbox.py',
     'scripts/test_sampler_sha256_rank.py',
     'scripts/test_signflip_descriptive.py',
+    'scripts/test_two_arm_runner.py',
     'scripts/test_validate_budget_authorization.py',
     'scripts/test_validate_funnel_registration.py',
     'scripts/test_verify_pool.py',
@@ -128,13 +148,15 @@ CI_PATHS = (
     '.github/workflows/dependency-audit.yml',
     '.github/workflows/non-rust-delivery.yml',
     '.github/workflows/offline-build-kit.yml',
+    '.github/workflows/phase1-fixture-manual.yml',
+    '.github/workflows/target-decoupling-manual.yml',
     'docs/ci-egress-register.json',
     'docs/non-rust-delivery-register.json',
 )
 NODE_SOURCES = tuple(path for path in FRONTEND_PATHS if path.endswith(".mjs"))
 HUB_TESTS = tuple(path for path in FRONTEND_PATHS if path.startswith("frontend/hub/tests/") and path.endswith(".test.mjs"))
 WORKFLOW = (
-    "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
+    "name: Non-Rust delivery\non:\n  push:\n    branches: [main]\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  pull_request:\n    paths: ['frontend/**', 'eval/**', 'scripts/**', '.github/workflows/**', 'docs/non-rust-delivery-register.json', 'docs/ci-egress-register.json']\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  frontend:\n    runs-on: ubuntu-latest\n    timeout-minutes: 45\n    env:\n      PYTHONOPTIMIZE: '0'\n      PYTHONDONTWRITEBYTECODE: '1'\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38\n        with:\n          node-version: '26.10.0'\n          package-manager-cache: false\n      - name: Non-Rust commands and complete console receipt\n        run: python3 -B scripts/non_rust_delivery.py\n"
     # Only bwrap may create user namespaces; the runner's own restriction stays on.
     "  sandbox-bwrap:\n"
     "    runs-on: ubuntu-24.04\n"
@@ -156,6 +178,34 @@ WORKFLOW = (
     "          /usr/bin/python3 -B -m unittest -v eval.tests.test_sandbox_bwrap 2>&1 | tee \"$RUNNER_TEMP/sandbox.txt\"\n"
     "          grep -q '^Ran 12 tests in ' \"$RUNNER_TEMP/sandbox.txt\"\n"
     "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox.txt\")\" = OK\n"
+    "      - name: Runner bwrap isolation wrapper verified inside the sandbox\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_bwrap_isolation_linux 2>&1 | tee \"$RUNNER_TEMP/sandbox-runner.txt\"\n"
+    "          grep -q '^Ran 8 tests in ' \"$RUNNER_TEMP/sandbox-runner.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox-runner.txt\")\" = OK\n"
+    "          for name in \\\n"
+    "            test_inside_sandbox_filesystem_hides_forbidden_paths_keyring_fds_and_mounts_only_three_writable_dirs \\\n"
+    "            test_inside_sandbox_network_blocks_external_dns_metadata_and_other_loopback_while_allowing_two_ports \\\n"
+    "            test_inside_sandbox_resolves_symlinked_executable_through_unmounted_etc_like_path \\\n"
+    "            test_inside_sandbox_seccomp_blocks_io_uring_and_clone3_enosys_while_threads_work \\\n"
+    "            test_inside_sandbox_seccomp_blocks_x32_and_32bit_kernel_entries \\\n"
+    "            test_inside_sandbox_setsid_double_fork_orphan_dead_immediately_on_exit_and_timeout \\\n"
+    "            test_self_check_cli_outputs_valid_environment_record \\\n"
+    "            test_unconfirmed_cleanup_raises_bwrap_cleanup_error_and_cleans_bridge_sockets; do\n"
+    "            test \"$(grep -c -E \"^${name} \\(eval\\.tests\\.test_bwrap_isolation_linux\\.LiveBwrapIsolationRunnerTests\\.${name}\\) \\.\\.\\. ok$\" \"$RUNNER_TEMP/sandbox-runner.txt\")\" = 1\n"
+    "          done\n"
+    "      - name: Grader bwrap isolation verified inside the sandbox\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_grader_bwrap_linux 2>&1 | tee \"$RUNNER_TEMP/sandbox-grader.txt\"\n"
+    "          grep -q '^Ran 1 test in ' \"$RUNNER_TEMP/sandbox-grader.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox-grader.txt\")\" = OK\n"
+    "          test \"$(grep -c -E '^test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans \\(eval\\.tests\\.test_grader_bwrap_linux\\.LiveGraderBwrapIsolationTests\\.test_grader_bwrap_blocks_four_attacks_enforces_tmpfs_and_kills_orphans\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-grader.txt\")\" = 1\n"
+    "      - name: LC-02a live bwrap end-to-end smoke verified inside the sandbox\n"
+    "        run: |\n"
+    "          /usr/bin/python3 -B -m unittest -v eval.tests.test_lc02a_bwrap_e2e_linux 2>&1 | tee \"$RUNNER_TEMP/sandbox-lc02a.txt\"\n"
+    "          grep -q '^Ran 1 test in ' \"$RUNNER_TEMP/sandbox-lc02a.txt\"\n"
+    "          test \"$(tail -n 1 \"$RUNNER_TEMP/sandbox-lc02a.txt\")\" = OK\n"
+    "          test \"$(grep -c -E '^test_live_bwrap_session_and_grader_end_to_end_loopback_smoke \\(eval\\.tests\\.test_lc02a_bwrap_e2e_linux\\.LiveLc02aBwrapEndToEndTests\\.test_live_bwrap_session_and_grader_end_to_end_loopback_smoke\\) \\.\\.\\. ok$' \"$RUNNER_TEMP/sandbox-lc02a.txt\")\" = 1\n"
     # Every pull request runs zsh on Linux; the macOS job only runs when started by hand.
     "  zsh-round-trip:\n"
     "    runs-on: ubuntu-24.04\n"
