@@ -348,7 +348,7 @@ pub(super) fn has_indexable_tokens(texts: [Option<&str>; 3]) -> bool {
     memory_tokens_v1(&body).doc_len > 0
 }
 
-fn inherited_block(previous_summary: &str) -> String {
+pub(super) fn inherited_block(previous_summary: &str) -> String {
     let mut block = format!("previous: {previous_summary}");
     let mut end = block.len().min(MAX_INHERITED_BYTES);
     while !block.is_char_boundary(end) {
@@ -386,7 +386,7 @@ impl Session {
         outcome
     }
 
-    async fn savepoint(&mut self, statement: &'static str) -> Result<()> {
+    pub(super) async fn savepoint(&mut self, statement: &'static str) -> Result<()> {
         sqlx::query(statement)
             .execute(&mut *self.tx)
             .await
@@ -603,7 +603,7 @@ impl Session {
 
     /// Whether the upstream closure of `roots` has fewer than `limit` nodes, so
     /// that a record depending on them stays within it.
-    async fn closure_below(
+    pub(super) async fn closure_below(
         &mut self,
         ctx: &Context,
         roots: &[(&str, &str)],
@@ -622,7 +622,7 @@ impl Session {
         Ok((rows.len() as u64) < limit)
     }
 
-    async fn is_revoked(&mut self, ctx: &Context, root: (&str, &str)) -> Result<bool> {
+    pub(super) async fn is_revoked(&mut self, ctx: &Context, root: (&str, &str)) -> Result<bool> {
         let roots = [(root.0.to_string(), root.1.to_string())];
         Ok(self
             .revocation_upstream(ctx, &roots, MAX_UPSTREAM_CLOSURE_NODES)
@@ -641,7 +641,11 @@ impl Session {
     /// A revocation tombstone is keyed by id alone: no record is written under
     /// the id of a tombstone, readable or not, or of another registered source
     /// (plan2:D-104).
-    async fn require_untaken_record_id(&mut self, ctx: &Context, id: &str) -> Result<()> {
+    pub(super) async fn require_untaken_record_id(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+    ) -> Result<()> {
         let taken = |by: &str| {
             Error::Conflict(format!(
                 "memory record {id} cannot be written: {by} already has this id"
