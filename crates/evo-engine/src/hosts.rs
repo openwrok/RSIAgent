@@ -317,7 +317,7 @@ async fn register_certified_host_surface_json_impl(
 }
 
 /// Collects Admin-witnessed, non-expired `rsia.host_certification.v1` rankings
-/// keyed by `host_class` for D-59 item 2 selection (plan2:D-57, plan2:D-59,
+/// keyed by `host_class` for plan2:D-59 item 2 selection (plan2:D-57, plan2:D-59,
 /// plan2:AM-41, plan2:H2-10).
 ///
 /// Must be called only at startup or upon surface registration refresh, never
@@ -450,7 +450,7 @@ pub async fn verify_host_receipt(
     })
 }
 
-/// Pre-validated certification ranking input for D-59 item 2 surface selection
+/// Pre-validated certification ranking input for plan2:D-59 item 2 surface selection
 /// (plan2:D-59, plan2:MT-21).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertifiedSurfaceRank {
@@ -564,7 +564,7 @@ pub async fn resolve_host_surfaces_for_classes(
 }
 
 /// Validates that a multi-identity v2.x [`CompleteHostPrepareConfig`] adheres
-/// to D-59, MT-07, and MT-20 invariants: `capability_level == ToolOnly`,
+/// to plan2:D-59, MT-07, and MT-20 invariants: `capability_level == ToolOnly`,
 /// `host_capabilities == {fs_read}/{fs_read}`, `model_id == "disabled"`, and
 /// no `uncertified-` host prefix.
 pub fn validate_v2_prepare_config(config: &CompleteHostPrepareConfig) -> Result<()> {
