@@ -1,6 +1,8 @@
 //! Rules the draft memory schema carries by itself (plan2:AM-16, plan2:A1-10).
 use evo_storage::sqlx::{self, Connection, SqliteConnection};
 use evo_storage::{PLAN2_MIGRATIONS_FROZEN, Store};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 const DRAFTS: [&str; 2] = [
     include_str!("../migrations/0009_memory_substrate.sql"),
@@ -158,881 +160,699 @@ fn a_frozen_schema_has_no_open_notes() {
     }
 }
 
-/// All fifteen Phase-2 tables protected from destructive SQL operations
-/// (`plan2:AM-07`, `plan2:A1-13`). Rust and script `DELETE FROM` enforcement is
-/// owned by `memory_tables_are_deleted_from_only_on_the_three_paths`; this
-/// suite covers only the incremental surface: `.sql` files (all destructive
-/// verbs including `DELETE FROM`) plus `REPLACE` / `INSERT OR REPLACE` /
-/// `UPDATE OR REPLACE` / `TRUNCATE` / `DROP TABLE` across shipped `.rs`,
-/// `.sql`, and non-test `scripts/*.py` files.
-const PROTECTED_PHASE2_TABLES: [&str; 15] = [
+/// Expected Phase-2 table list matching `memory_tables_are_deleted_from_only_on_the_three_paths`
+/// (`plan2:AM-07`, `plan2:A1-13`). The live inventory is derived from `CREATE TABLE`
+/// statements in `DRAFTS`, never hand-maintained as the source of truth.
+const EXPECTED_PHASE2_TABLES: [&str; 16] = [
     "memory_banks",
     "memory_records",
     "memory_diff_events",
-    "memory_promotions",
-    "memory_snapshots",
-    "memory_recall_receipts",
-    "memory_recall_receipt_items",
     "memory_token_postings",
+    "memory_snapshots",
+    "memory_promotions",
     "memory_ingests",
     "code_threads",
     "code_rounds",
+    "memory_recall_receipts",
+    "memory_recall_receipt_items",
     "view_candidate_index",
     "view_report_index",
     "model_routing_policies",
-    "model_provider_registrations",
+    "model_routing_bindings",
+    "model_service_registrations",
 ];
 
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+/// One reviewed, non-destructive hit allowed by the raw full-text scan.
+/// Any hit outside this list fails, and any unused entry in this list fails.
+#[derive(Clone, Copy, Debug)]
+struct AllowedHit {
+    file: &'static str,
+    line: &'static str,
+    reason: &'static str,
 }
 
-/// Strips `//` and nested `/* */` comments from Rust source while keeping
-/// string literals intact so embedded SQL literals remain inspectable.
-fn strip_rust_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if let Some((_, next)) = parse_rust_string_literal(source, i) {
-            out.push_str(&source[i..next]);
-            i = next;
-            continue;
-        }
-        let ch = source[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
+/// Exhaustive allowlist of all matching lines across shipped `.rs`, non-test `.py`,
+/// and `.sql` files (`plan2:AM-07`, `plan2:A1-13`). Prefer over-reporting; never miss.
+const ALLOWED_DESTRUCTIVE_HITS: &[AllowedHit] = &[
+    AllowedHit {
+        file: "crates/evo-bridge/src/capture/buffer.rs",
+        line: "    opts.read(true).write(true).create(true).truncate(false);",
+        reason: "std::fs::OpenOptions::truncate(false) when opening local capture spool file",
+    },
+    AllowedHit {
+        file: "crates/evo-bridge/src/capture/buffer.rs",
+        line: "        events.truncate(MAX_EVENTS_PER_BATCH);",
+        reason: "Vec::truncate bounding in-memory event batch size",
+    },
+    AllowedHit {
+        file: "crates/evo-bridge/src/capture/trusted_trace.rs",
+        line: "    opts.read(true).write(true).create(true).truncate(false);",
+        reason: "std::fs::OpenOptions::truncate(false) when opening local trusted trace file",
+    },
+    AllowedHit {
+        file: "crates/evo-core/src/strategy.rs",
+        line: "/// exactly this many (they truncate at two), so a stagnation window above it",
+        reason: "Doc comment explaining strategy history cap",
+    },
+    AllowedHit {
+        file: "crates/evo-core/src/strategy.rs",
+        line: "    matching.truncate(HISTORY_MAX_MATCHES);",
+        reason: "Vec::truncate bounding in-memory history matches",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/data_directory_lock.rs",
+        line: "        options.create(true).read(true).write(true).truncate(false);",
+        reason: "std::fs::OpenOptions::truncate(false) when acquiring data directory lock file",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/dispatch/views.rs",
+        line: "        text.truncate(end);",
+        reason: "String::truncate clamping view response text",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/dispatch/views/candidate_diff.rs",
+        line: "        // flip false -> true). Item 0 must remain untruncated while items 1 and 2 truncate.",
+        reason: "Unit test comment about diff size clamping",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/dispatch/views/candidates.rs",
+        line: r#"            .expect("oversized diff must truncate cleanly");"#,
+        reason: "Unit test assertion message for oversized diff truncation",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/dispatch/views/jobs_budget.rs",
+        line: "        // Two oversized items (>446 KiB each): each must truncate to <=446 KiB",
+        reason: "Unit test comment about budget view response size clamping",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/dispatch/views/releases.rs",
+        line: "        scanned.truncate(MAX_REMAINING_SCAN_ROWS);",
+        reason: "Vec::truncate bounding release scan rows in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/dispatch/views/releases.rs",
+        line: "            bad_items.truncate(slots_left);",
+        reason: "Vec::truncate bounding reported invalid items in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/formal_authority.rs",
+        line: r#"c.execute(f"INSERT OR REPLACE INTO objects ({','.join(cols)}) VALUES ({placeholders})", vals)"#,
+        reason: "Inline test helper fixture operating only on Phase-1 objects table",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/import.rs",
+        line: "                ev.content.truncate(trunc_len);",
+        reason: "String::truncate clamping imported event content in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/memory_extract/admit.rs",
+        line: "    details.truncate(cut(&details, FIX_DETAILS_MAX_BYTES).len());",
+        reason: "String::truncate clamping extracted fix details in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/memory_extract/admit.rs",
+        line: "    details.truncate(cut(&details, PATCH_PREFIX_MAX_BYTES).len());",
+        reason: "String::truncate clamping extracted patch prefix in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/memory_extract/echo.rs",
+        line: "        remaining.truncate(found);",
+        reason: "String::truncate slicing in-memory echo check buffer",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/memory_extract/prepare.rs",
+        line: "    /// False once any byte was removed or replaced.",
+        reason: "Doc comment describing byte redaction flag",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/monitoring.rs",
+        line: "        digest.truncate(32);",
+        reason: "String::truncate shortening hex digest prefix in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/monitoring.rs",
+        line: "            found.truncate(CANDIDATES_PER_KIND);",
+        reason: "Vec::truncate capping per-kind findings in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/monitoring.rs",
+        line: "            listed.truncate(LISTED_PER_KIND);",
+        reason: "Vec::truncate capping listed findings per kind in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-engine/src/zip_reader.rs",
+        line: "            bytes.truncate(size);",
+        reason: "Vec::truncate sizing in-memory zip reader buffer",
+    },
+    AllowedHit {
+        file: "crates/evo-http/src/identities.rs",
+        line: "                .truncate(true)",
+        reason: "std::fs::OpenOptions::truncate(true) rewriting local token file in test",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/migrations/0007_formal_parent_kind.sql",
+        line: "DROP TABLE objects;",
+        reason: "Phase-1 migration rebuilding the Phase-1 objects table (not a Phase-2 table)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/budget.rs",
+        line: "            entries.truncate(usize::from(page_size));",
+        reason: "Vec::truncate trimming in-memory budget page results",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/lib.rs",
+        line: "            // An incremental prefix may have been truncated or replaced. The",
+        reason: "Code comment describing WAL/prefix replacement handling",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/lib.rs",
+        line: r#"        assert!(t.search(&c, "\" OR * ; DROP TABLE objects").await.is_ok());"#,
+        reason: "Unit test SQL-injection query string targeting FTS search on Phase-1 objects",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/cleanup.rs",
+        line: "            postings.truncate(MAX_CLEANUP_PAGE);",
+        reason: "Vec::truncate bounding cleanup posting page size in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/ingest.rs",
+        line: "    block.truncate(end);",
+        reason: "String::truncate clamping inherited details block in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/scrub.rs",
+        line: "    checkpoint_wal_truncate(store).await?;",
+        reason: "SQLite PRAGMA wal_checkpoint(TRUNCATE) helper call during offline restore-scrub",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/scrub.rs",
+        line: "    checkpoint_wal_truncate(store).await",
+        reason: "SQLite PRAGMA wal_checkpoint(TRUNCATE) helper call (occurrence 1)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/scrub.rs",
+        line: "async fn checkpoint_wal_truncate(store: &Store) -> Result<()> {",
+        reason: "SQLite PRAGMA wal_checkpoint(TRUNCATE) helper definition",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/scrub.rs",
+        line: r#"        sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")"#,
+        reason: "SQLite WAL checkpoint PRAGMA truncating the WAL file after VACUUM",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/scrub.rs",
+        line: r#"            "wal_checkpoint(TRUNCATE) incomplete: busy={busy} log={log} checkpointed={checkpointed}""#,
+        reason: "Diagnostic message for SQLite PRAGMA wal_checkpoint(TRUNCATE)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/scrub.rs",
+        line: "    checkpoint_wal_truncate(store).await",
+        reason: "SQLite PRAGMA wal_checkpoint(TRUNCATE) helper call (occurrence 2)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/memory/signal.rs",
+        line: "    text.truncate(end);",
+        reason: "String::truncate clamping normalized signal text in memory",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/upgrade_snapshot.rs",
+        line: "//! rows in one transaction, checkpoints WAL with `PRAGMA wal_checkpoint(TRUNCATE)`,",
+        reason: "Module doc comment referencing SQLite PRAGMA wal_checkpoint(TRUNCATE)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/upgrade_snapshot.rs",
+        line: "    /// Invoked right after `PRAGMA wal_checkpoint(TRUNCATE)` returns `busy == 0`",
+        reason: "Doc comment referencing SQLite PRAGMA wal_checkpoint(TRUNCATE)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/upgrade_snapshot.rs",
+        line: "    // Step 8: WAL checkpoint (TRUNCATE) verifying busy == 0 and -wal absent or 0 bytes.",
+        reason: "Code comment referencing SQLite WAL checkpoint(TRUNCATE)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/upgrade_snapshot.rs",
+        line: "        checkpoint_wal_truncate(conn, &handle.db_path, ckpt_hook).await?;",
+        reason: "SQLite PRAGMA wal_checkpoint(TRUNCATE) helper call during upgrade snapshot",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/upgrade_snapshot.rs",
+        line: r#"            "wal_checkpoint(TRUNCATE) did not complete (busy != 0)".into(),"#,
+        reason: "Error message for SQLite PRAGMA wal_checkpoint(TRUNCATE)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/upgrade_snapshot.rs",
+        line: r#"            "wal file {} remained non-empty ({} bytes) after wal_checkpoint(TRUNCATE)","#,
+        reason: "Error message for SQLite PRAGMA wal_checkpoint(TRUNCATE)",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/upgrade_snapshot.rs",
+        line: "async fn checkpoint_wal_truncate(",
+        reason: "SQLite PRAGMA wal_checkpoint(TRUNCATE) helper definition",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/upgrade_snapshot.rs",
+        line: r#"    let row = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")"#,
+        reason: "SQLite WAL checkpoint PRAGMA truncating the WAL file",
+    },
+    AllowedHit {
+        file: "crates/evo-storage/src/views.rs",
+        line: "    rollback_recorded.truncate(FINDING_CANDIDATE_CAP);",
+        reason: "Vec::truncate capping rollback finding candidates in memory",
+    },
+    AllowedHit {
+        file: "crates/rsia-checkpoint/src/private.rs",
+        line: "        .truncate(false)",
+        reason: "std::fs::OpenOptions::truncate(false) opening local checkpoint metadata",
+    },
+    AllowedHit {
+        file: "crates/rsia-checkpoint/src/rollback.rs",
+        line: "        .truncate(false)",
+        reason: "std::fs::OpenOptions::truncate(false) opening local rollback lock file",
+    },
+    AllowedHit {
+        file: "eval/memmin/store.py",
+        line: "    # Residual check on NFKC-folded text: truncate from any remaining wrapper tag start.",
+        reason: "Python comment describing in-memory text truncation",
+    },
+    AllowedHit {
+        file: "eval/memmin/store.py",
+        line: "            # If even the single top record exceeds max_bytes, truncate it safely so <= max_bytes holds.",
+        reason: "Python comment describing in-memory byte budget truncation",
+    },
+    AllowedHit {
+        file: "eval/runner/dispatch_ledger.py",
+        line: "        os.ftruncate(fd, new_size)",
+        reason: "POSIX os.ftruncate repairing torn JSONL ledger tail file",
+    },
+    AllowedHit {
+        file: "eval/runner/dispatch_ledger.py",
+        line: r#"                    "refusing to truncate or backfill at reserve without mutating file""#,
+        reason: "Error string describing JSONL ledger reserve refusal",
+    },
+    AllowedHit {
+        file: "eval/runner/dispatch_ledger.py",
+        line: "            # PHASE 2: All checks passed -> apply eligible torn-tail repairs (backup + truncate + dir fsync).",
+        reason: "Python comment describing JSONL ledger torn-tail repair",
+    },
+    AllowedHit {
+        file: "eval/runner/lc02a_smoke.py",
+        line: "    # --- (4d) token_cap_exceeded: input > cap_in sets flag ONLY, does NOT truncate ---",
+        reason: "Python comment describing token cap behavior",
+    },
+    AllowedHit {
+        file: "scripts/check_production_store_open.py",
+        line: r#"    required = ["gate.evaluate().await?", "DataDirectoryLock::acquire(data)", "letdecision=gate.evaluate().await?", "data_directory(data)", "file.try_lock()", "directory.canonicalize()?", "directory.join(DATA_LOCK_FILE)", ".truncate(false)"]"#,
+        reason: "Governance check asserting DataDirectoryLock uses OpenOptions::truncate(false)",
+    },
+    AllowedHit {
+        file: "scripts/check_support_scope.py",
+        line: r#"        "clause, owner_task and status (pending_recheck, superseded or replaced_by_binding); every entry is pinned as a reviewed (id, ""#,
+        reason: "Python prose describing support-scope status values",
+    },
+];
 
-/// Parses a Rust string literal (`"..."`, `b"..."`, `c"..."`, `r#"..."#`,
-/// `br#"..."#`, `cr#"..."#`) starting at byte offset `start`, returning
-/// `(unescaped_text, next_byte_offset)`.
-fn parse_rust_string_literal(source: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = source.as_bytes();
-    if start >= bytes.len() {
-        return None;
-    }
-    let mut i = start;
-    let mut is_raw = false;
-    if matches!(bytes[i], b'b' | b'c') {
-        if i + 1 < bytes.len() && bytes[i + 1] == b'r' {
-            is_raw = true;
-            i += 2;
-        } else if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-            i += 1;
-        } else {
-            return None;
-        }
-    } else if bytes[i] == b'r' {
-        is_raw = true;
-        i += 1;
-    }
-
-    if is_raw {
-        let mut hashes = 0usize;
-        while i < bytes.len() && bytes[i] == b'#' {
-            hashes += 1;
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'"' {
-            return None;
-        }
-        let body_start = i + 1;
-        let close_marker = format!("\"{}", "#".repeat(hashes));
-        let rel_end = source[body_start..].find(&close_marker)?;
-        let content = source[body_start..body_start + rel_end].to_owned();
-        return Some((content, body_start + rel_end + close_marker.len()));
-    }
-
-    if bytes[i] != b'"' {
-        return None;
-    }
-    i += 1;
-    let mut out = String::new();
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 1;
-            if i >= bytes.len() {
-                break;
-            }
-            match bytes[i] {
-                b'n' => {
-                    out.push('\n');
-                    i += 1;
-                }
-                b'r' => {
-                    out.push('\r');
-                    i += 1;
-                }
-                b't' => {
-                    out.push('\t');
-                    i += 1;
-                }
-                b'"' => {
-                    out.push('"');
-                    i += 1;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 1;
-                }
-                b'\n' | b'\r' => {
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                }
-                _ => {
-                    let ch = source[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-        } else if bytes[i] == b'"' {
-            return Some((out, i + 1));
-        } else {
-            let ch = source[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    None
-}
-
-/// Blanks `#[cfg(test)] mod ... { ... }` blocks in rustfmt-formatted Rust code.
-fn strip_cfg_test_modules(source: &str) -> String {
-    let mut lines: Vec<String> = source.lines().map(ToOwned::to_owned).collect();
-    let mut idx = 0;
-    while idx < lines.len() {
-        if lines[idx].trim() == "#[cfg(test)]" {
-            let mut next = idx + 1;
-            while next < lines.len() && lines[next].trim().starts_with("#[") {
-                next += 1;
-            }
-            if next < lines.len() {
-                let trimmed = lines[next].trim();
-                let is_mod_block = (trimmed.starts_with("mod ")
-                    || trimmed.starts_with("pub mod ")
-                    || trimmed.starts_with("pub(crate) mod "))
-                    && trimmed.ends_with('{');
-                if is_mod_block {
-                    let indent = &lines[next][..lines[next].len() - lines[next].trim_start().len()];
-                    let closing = format!("{indent}}}");
-                    if let Some(end) = ((next + 1)..lines.len()).find(|&n| lines[n] == closing) {
-                        for line in &mut lines[idx..=end] {
-                            line.clear();
-                        }
-                        idx = end + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        idx += 1;
-    }
-    lines.join("\n")
-}
-
-/// Extracts all SQL-candidate string payloads from stripped Rust source,
-/// folding `concat!(...)` invocations (mapping non-literal arguments to
-/// `{dynamic}`) so split SQL tokens are reconstructed before SQL scanning.
-fn extract_rust_sql_candidates(source: &str) -> Vec<String> {
-    let cleaned = strip_rust_comments(&strip_cfg_test_modules(source));
-    let bytes = cleaned.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if cleaned[i..].starts_with("concat!") && (i == 0 || !is_ident_char(bytes[i - 1])) {
-            let mut j = i + "concat!".len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && matches!(bytes[j], b'(' | b'[' | b'{') {
-                let open = bytes[j];
-                let close = match open {
-                    b'(' => b')',
-                    b'[' => b']',
-                    _ => b'}',
-                };
-                j += 1;
-                let mut joined = String::new();
-                let mut depth = 1usize;
-                let mut arg_has_literal = false;
-                let mut arg_has_non_literal = false;
-                while j < bytes.len() && depth > 0 {
-                    if let Some((lit, next)) = parse_rust_string_literal(&cleaned, j) {
-                        if depth == 1 {
-                            joined.push_str(&lit);
-                            arg_has_literal = true;
-                        }
-                        j = next;
-                        continue;
-                    }
-                    let b = bytes[j];
-                    if b == open {
-                        depth += 1;
-                        arg_has_non_literal = true;
-                    } else if b == close {
-                        depth -= 1;
-                        if depth == 0 {
-                            if !arg_has_literal && arg_has_non_literal {
-                                joined.push_str("{dynamic}");
-                            }
-                            j += 1;
-                            break;
-                        }
-                    } else if depth == 1 && b == b',' {
-                        if !arg_has_literal && arg_has_non_literal {
-                            joined.push_str("{dynamic}");
-                        }
-                        arg_has_literal = false;
-                        arg_has_non_literal = false;
-                    } else if depth == 1 && !b.is_ascii_whitespace() {
-                        arg_has_non_literal = true;
-                    }
-                    j += 1;
-                }
-                if !joined.is_empty() {
-                    out.push(joined);
-                }
-                i = j;
-                continue;
-            }
-        }
-        if let Some((lit, next)) = parse_rust_string_literal(&cleaned, i) {
-            out.push(lit);
-            i = next;
-            continue;
-        }
-        let ch = cleaned[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Extracts string literals from a Python script while skipping `#` comments.
-fn extract_python_sql_candidates(source: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            let triple = i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q;
-            i += if triple { 3 } else { 1 };
-            let mut lit = String::new();
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    match bytes[i + 1] {
-                        b'n' => lit.push('\n'),
-                        b'r' => lit.push('\r'),
-                        b't' => lit.push('\t'),
-                        b'\n' => {}
-                        other => lit.push(other as char),
-                    }
-                    i += 2;
-                    continue;
-                }
-                if triple {
-                    if i + 2 < bytes.len()
-                        && bytes[i] == q
-                        && bytes[i + 1] == q
-                        && bytes[i + 2] == q
-                    {
-                        i += 3;
-                        break;
-                    }
-                } else if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                let ch = source[i..].chars().next().unwrap();
-                lit.push(ch);
-                i += ch.len_utf8();
-            }
-            out.push(lit);
-            continue;
-        }
-        let ch = source[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Strips SQL `--` line comments and `/* */` block comments, replacing each
-/// comment with whitespace so adjacent tokens stay separated.
-fn strip_sql_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push(' ');
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            out.push(' ');
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push(' ');
-            continue;
-        }
-        let ch = source[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SqlTok {
-    Word(String),
-    Quoted(String),
-    Dynamic,
-    Dot,
-    LParen,
-    RParen,
-    Other,
-}
-
-fn tokenize_sql(sql: &str) -> Vec<SqlTok> {
-    let cleaned = strip_sql_comments(sql);
-    let bytes = cleaned.as_bytes();
-    let mut toks = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if matches!(b, b'"' | b'`' | b'\'' | b'[') {
-            let close = if b == b'[' { b']' } else { b };
-            i += 1;
-            let mut inner = String::new();
-            while i < bytes.len() {
-                if bytes[i] == close {
-                    if i + 1 < bytes.len() && bytes[i + 1] == close && close != b']' {
-                        inner.push(close as char);
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                let ch = cleaned[i..].chars().next().unwrap();
-                inner.push(ch);
-                i += ch.len_utf8();
-            }
-            if inner.contains('{')
-                || inner.contains('}')
-                || inner.contains("%s")
-                || inner.starts_with('$')
+/// Extracts all table names created by `CREATE TABLE [IF NOT EXISTS] <name>`
+/// across the given migration SQL texts.
+fn extract_created_tables(migrations: &[&str]) -> BTreeSet<String> {
+    let mut tables = BTreeSet::new();
+    for sql in migrations {
+        let stripped: String = sql
+            .lines()
+            .map(|line| line.split_once("--").map_or(line, |(head, _)| head))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tokens: Vec<&str> = stripped
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        let mut i = 0;
+        while i + 2 < tokens.len() {
+            if tokens[i].eq_ignore_ascii_case("create")
+                && tokens[i + 1].eq_ignore_ascii_case("table")
             {
-                toks.push(SqlTok::Dynamic);
+                let mut name_idx = i + 2;
+                if name_idx + 3 < tokens.len()
+                    && tokens[name_idx].eq_ignore_ascii_case("if")
+                    && tokens[name_idx + 1].eq_ignore_ascii_case("not")
+                    && tokens[name_idx + 2].eq_ignore_ascii_case("exists")
+                {
+                    name_idx += 3;
+                }
+                if let Some(name) = tokens.get(name_idx) {
+                    tables.insert(name.to_ascii_lowercase());
+                }
+                i = name_idx + 1;
             } else {
-                toks.push(SqlTok::Quoted(inner.to_ascii_lowercase()));
+                i += 1;
             }
-            continue;
         }
-        if b == b'{' {
+    }
+    tables
+}
+
+fn verify_phase2_table_inventory(
+    derived: &BTreeSet<String>,
+    expected: &[&str],
+) -> Result<(), String> {
+    let expected_set: BTreeSet<String> = expected.iter().map(|t| (*t).to_owned()).collect();
+    if derived.len() != expected_set.len() || derived != &expected_set {
+        let missing: Vec<&String> = expected_set.difference(derived).collect();
+        let extra: Vec<&String> = derived.difference(&expected_set).collect();
+        return Err(format!(
+            "Phase-2 table inventory mismatch: derived_count={} expected_count={} missing={missing:?} extra={extra:?}",
+            derived.len(),
+            expected_set.len()
+        ));
+    }
+    Ok(())
+}
+
+fn matches_ascii_ci(bytes: &[u8], at: usize, word: &[u8]) -> bool {
+    bytes
+        .get(at..at + word.len())
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(word))
+}
+
+/// Consumes one or more ASCII whitespace characters (including `\n`, `\r`, `\t`
+/// escape sequences and Rust `\<newline>` continuations inside raw text).
+fn consume_ws_plus(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let start = i;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
             i += 1;
-            while i < bytes.len() && bytes[i] != b'}' {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            toks.push(SqlTok::Dynamic);
-            continue;
-        }
-        if b == b'%' && i + 1 < bytes.len() && matches!(bytes[i + 1], b's' | b'(') {
+        } else if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'n' | b'r' | b't' | b'\n' | b'\r')
+        {
             i += 2;
-            if bytes[i - 1] == b'(' {
-                while i < bytes.len() && bytes[i] != b')' {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            toks.push(SqlTok::Dynamic);
-            continue;
+        } else {
+            break;
         }
-        if b == b'$' && i + 1 < bytes.len() && is_ident_char(bytes[i + 1]) {
-            i += 1;
-            while i < bytes.len() && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            toks.push(SqlTok::Dynamic);
-            continue;
-        }
-        if b == b'.' {
-            toks.push(SqlTok::Dot);
-            i += 1;
-            continue;
-        }
-        if b == b'(' {
-            toks.push(SqlTok::LParen);
-            i += 1;
-            continue;
-        }
-        if b == b')' {
-            toks.push(SqlTok::RParen);
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            toks.push(SqlTok::Word(cleaned[start..i].to_ascii_lowercase()));
-            continue;
-        }
-        let ch = cleaned[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-        toks.push(SqlTok::Other);
     }
-    toks
+    (i > start).then_some(i)
 }
 
-/// Parses `[schema .] table` or `<dynamic>` starting at `tokens[idx]`.
-fn parse_sql_target(tokens: &[SqlTok], idx: usize) -> Option<String> {
-    let first = tokens.get(idx)?;
-    match first {
-        SqlTok::Word(name) | SqlTok::Quoted(name) => {
-            if tokens.get(idx + 1) == Some(&SqlTok::Dot) {
-                match tokens.get(idx + 2) {
-                    Some(SqlTok::Word(tbl) | SqlTok::Quoted(tbl)) => Some(tbl.clone()),
-                    _ => Some("<dynamic>".to_owned()),
-                }
-            } else {
-                Some(name.clone())
-            }
-        }
-        SqlTok::Dynamic => {
-            if tokens.get(idx + 1) == Some(&SqlTok::Dot) {
-                match tokens.get(idx + 2) {
-                    Some(SqlTok::Word(tbl) | SqlTok::Quoted(tbl)) => Some(tbl.clone()),
-                    _ => Some("<dynamic>".to_owned()),
-                }
-            } else {
-                Some("<dynamic>".to_owned())
-            }
-        }
-        _ => None,
+fn match_two_words(bytes: &[u8], at: usize, first: &[u8], second: &[u8]) -> Option<usize> {
+    if !matches_ascii_ci(bytes, at, first) {
+        return None;
+    }
+    let after_ws = consume_ws_plus(bytes, at + first.len())?;
+    if matches_ascii_ci(bytes, after_ws, second) {
+        Some(after_ws + second.len())
+    } else {
+        None
     }
 }
 
-fn is_forbidden_target(target: &str) -> bool {
-    target == "<dynamic>" || PROTECTED_PHASE2_TABLES.contains(&target)
-}
+/// Raw full-text case-insensitive scanner with zero lexical analysis (no quote,
+/// comment, or character-literal state). Matches `REPLACE\s+INTO`, `OR\s+REPLACE`,
+/// `DROP\s+TABLE`, `TRUNCATE` (not followed by `[A-Za-z0-9_]`), and (for `.sql`
+/// files) `DELETE\s+FROM`. Returns the exact raw line(s) for each hit.
+fn scan_destructive_lines(source: &str, include_delete_from: bool) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut line_starts = vec![0usize];
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    let line_of = |byte_pos: usize| -> usize {
+        line_starts
+            .partition_point(|&start| start <= byte_pos)
+            .saturating_sub(1)
+    };
 
-/// Scans one SQL snippet for forbidden destructive statements targeting any
-/// protected Phase-2 table or a dynamic table name.
-fn find_destructive_sql_in_snippet(sql: &str, include_delete: bool) -> Vec<(String, &'static str)> {
-    let tokens = tokenize_sql(sql);
+    let mut seen_spans = BTreeSet::new();
     let mut hits = Vec::new();
-    let is_word = |idx: usize, expected: &str| matches!(tokens.get(idx), Some(SqlTok::Word(w)) if w == expected);
-
-    for i in 0..tokens.len() {
-        if include_delete && is_word(i, "delete") && is_word(i + 1, "from") {
-            if let Some(target) = parse_sql_target(&tokens, i + 2)
-                && is_forbidden_target(&target)
-            {
-                hits.push((target, "delete from"));
-            }
-            continue;
-        }
-        if is_word(i, "replace") && is_word(i + 1, "into") {
-            if let Some(target) = parse_sql_target(&tokens, i + 2)
-                && is_forbidden_target(&target)
-            {
-                hits.push((target, "replace into"));
-            }
-            continue;
-        }
-        if is_word(i, "update") && is_word(i + 1, "or") && is_word(i + 2, "replace") {
-            if let Some(target) = parse_sql_target(&tokens, i + 3)
-                && is_forbidden_target(&target)
-            {
-                hits.push((target, "update or replace"));
-            }
-            continue;
-        }
-        if is_word(i, "truncate") {
-            if i > 0 && tokens[i - 1] == SqlTok::LParen {
-                continue;
-            }
-            if matches!(tokens.get(i + 1), Some(SqlTok::LParen | SqlTok::RParen)) {
-                continue;
-            }
-            let target_idx = if is_word(i + 1, "table") {
-                i + 2
-            } else {
-                i + 1
-            };
-            if let Some(target) = parse_sql_target(&tokens, target_idx)
-                && is_forbidden_target(&target)
-            {
-                hits.push((target, "truncate"));
-            }
-            continue;
-        }
-        if is_word(i, "drop") && is_word(i + 1, "table") {
-            let target_idx = if is_word(i + 2, "if") && is_word(i + 3, "exists") {
-                i + 4
-            } else {
-                i + 2
-            };
-            if let Some(target) = parse_sql_target(&tokens, target_idx)
-                && is_forbidden_target(&target)
-            {
-                hits.push((target, "drop table"));
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched_end = match_two_words(bytes, i, b"replace", b"into")
+            .or_else(|| match_two_words(bytes, i, b"or", b"replace"))
+            .or_else(|| match_two_words(bytes, i, b"drop", b"table"))
+            .or_else(|| {
+                include_delete_from
+                    .then(|| match_two_words(bytes, i, b"delete", b"from"))
+                    .flatten()
+            })
+            .or_else(|| {
+                if matches_ascii_ci(bytes, i, b"truncate") {
+                    let end = i + b"truncate".len();
+                    let next_is_ident = bytes
+                        .get(end)
+                        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
+                    (!next_is_ident).then_some(end)
+                } else {
+                    None
+                }
+            });
+        if let Some(end) = matched_end {
+            let start_line = line_of(i);
+            let end_line = line_of(end.saturating_sub(1));
+            if seen_spans.insert((start_line, end_line)) && end_line < lines.len() {
+                let text = lines[start_line..=end_line].join("\n");
+                hits.push(text);
             }
         }
+        i += 1;
     }
     hits
 }
 
-fn find_incremental_destructive_sql(source: &str, kind: &str) -> Vec<(String, &'static str)> {
-    match kind {
-        "sql" => find_destructive_sql_in_snippet(source, true),
-        "rs" => extract_rust_sql_candidates(source)
-            .into_iter()
-            .flat_map(|s| find_destructive_sql_in_snippet(&s, false))
-            .collect(),
-        "py" => extract_python_sql_candidates(source)
-            .into_iter()
-            .flat_map(|s| find_destructive_sql_in_snippet(&s, false))
-            .collect(),
-        other => panic!("unexpected source kind {other}"),
-    }
-}
-
-fn collect_shipped_files(
-    directory: &std::path::Path,
-    ext: &str,
-    found: &mut Vec<std::path::PathBuf>,
-) {
-    if !directory.is_dir() {
+fn walk_files(dir: &Path, predicate: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
+    if !dir.is_dir() {
         return;
     }
-    for entry in std::fs::read_dir(directory).unwrap() {
+    for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            collect_shipped_files(&path, ext, found);
-        } else if path.extension().is_some_and(|e| e == ext) {
+            let skip = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| matches!(n, ".git" | "target" | "out"));
+            if !skip {
+                walk_files(&path, predicate, out);
+            }
+        } else if predicate(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_repo_scan_targets(root: &Path) -> Vec<(String, PathBuf, bool)> {
+    let mut rs_paths = Vec::new();
+    for top in ["crates", "apps"] {
+        let group = root.join(top);
+        if !group.is_dir() {
+            continue;
+        }
+        for member in std::fs::read_dir(&group).unwrap() {
+            let pkg = member.unwrap().path();
+            if !pkg.is_dir() {
+                continue;
+            }
+            let build_rs = pkg.join("build.rs");
+            if build_rs.is_file() {
+                rs_paths.push(build_rs);
+            }
+            walk_files(
+                &pkg.join("src"),
+                &|p| p.extension().is_some_and(|e| e == "rs"),
+                &mut rs_paths,
+            );
+        }
+    }
+
+    let mut py_sql_paths = Vec::new();
+    walk_files(
+        root,
+        &|p| p.extension().is_some_and(|e| e == "py" || e == "sql"),
+        &mut py_sql_paths,
+    );
+
+    let mut targets = Vec::new();
+    for path in rs_paths {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        targets.push((rel, path, false));
+    }
+    for path in py_sql_paths {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.ends_with(".sql") {
+            targets.push((rel, path, true));
+        } else if rel.ends_with(".py") {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if ext == "rs" && (name == "tests.rs" || name.ends_with("_tests.rs")) {
-                continue;
+            let is_test = name.starts_with("test_")
+                || name.ends_with("_test.py")
+                || format!("/{rel}").contains("/tests/");
+            if !is_test {
+                targets.push((rel, path, false));
             }
-            if ext == "py" && name.starts_with("test_") {
-                continue;
-            }
-            found.push(path);
         }
     }
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+    targets
 }
 
-fn collect_cfg_test_path_files(
-    files: &[std::path::PathBuf],
-) -> std::collections::BTreeSet<std::path::PathBuf> {
-    let mut skipped = std::collections::BTreeSet::new();
-    for file in files {
-        let parent = file.parent().unwrap();
-        let text = std::fs::read_to_string(file).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        for w in lines.windows(2) {
-            if w[0].trim() == "#[cfg(test)]"
-                && let Some(rest) = w[1].trim().strip_prefix("#[path = \"")
-                && let Some(rel) = rest.strip_suffix("\"]")
-            {
-                skipped.insert(parent.join(rel));
+fn verify_destructive_hits(
+    observed: &[(String, String)],
+    allowed: &[AllowedHit],
+    derived_tables: &BTreeSet<String>,
+) -> Result<(), String> {
+    let mut allowed_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for entry in allowed {
+        if entry.reason.trim().is_empty() {
+            return Err(format!(
+                "allowlist entry {}: `{}` is missing a reason",
+                entry.file, entry.line
+            ));
+        }
+        let lower_line = entry.line.to_ascii_lowercase();
+        for table in derived_tables {
+            if lower_line.contains(table) {
+                return Err(format!(
+                    "allowlist entry {}: `{}` must not target Phase-2 table `{table}`",
+                    entry.file, entry.line
+                ));
             }
         }
+        *allowed_counts
+            .entry((entry.file.to_owned(), entry.line.to_owned()))
+            .or_insert(0) += 1;
     }
-    skipped
+
+    let mut observed_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (file, line) in observed {
+        *observed_counts
+            .entry((file.clone(), line.clone()))
+            .or_insert(0) += 1;
+    }
+
+    let mut unlisted = Vec::new();
+    let mut unused = Vec::new();
+    for (key, &obs) in &observed_counts {
+        let allow = allowed_counts.get(key).copied().unwrap_or(0);
+        if obs > allow {
+            unlisted.push(format!("{}: `{}` (extra={})", key.0, key.1, obs - allow));
+        }
+    }
+    for (key, &allow) in &allowed_counts {
+        let obs = observed_counts.get(key).copied().unwrap_or(0);
+        if allow > obs {
+            unused.push(format!("{}: `{}` (unused={})", key.0, key.1, allow - obs));
+        }
+    }
+
+    if !unlisted.is_empty() || !unused.is_empty() {
+        return Err(format!(
+            "destructive SQL allowlist mismatch: unlisted={unlisted:?}; unused_allowlist={unused:?}"
+        ));
+    }
+    Ok(())
 }
 
-/// Incremental destructive-SQL guard complementing
-/// `memory_tables_are_deleted_from_only_on_the_three_paths`:
-/// - Scans all `.sql` migrations for `DELETE FROM`, `REPLACE INTO`,
-///   `INSERT OR REPLACE INTO`, `UPDATE OR REPLACE`, `TRUNCATE`, and `DROP TABLE`.
-/// - Scans all shipped `.rs` and non-test `scripts/*.py` files for `REPLACE INTO`,
-///   `INSERT OR REPLACE INTO`, `UPDATE OR REPLACE`, `TRUNCATE`, and `DROP TABLE`
-///   (deferring Rust/script `DELETE FROM` enforcement to the companion check).
-#[test]
-fn memory_tables_have_no_unapproved_sql_delete_or_destructive_verbs() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut sql_files = Vec::new();
-    let mut rs_files = Vec::new();
-    let mut py_files = Vec::new();
+#[tokio::test]
+async fn phase2_tables_and_destructive_sql_allowlist_hold() {
+    let derived_tables = extract_created_tables(&DRAFTS);
+    verify_phase2_table_inventory(&derived_tables, &EXPECTED_PHASE2_TABLES).unwrap();
 
-    for group in ["crates", "apps"] {
-        for package in std::fs::read_dir(root.join(group)).unwrap() {
-            let package = package.unwrap().path();
-            collect_shipped_files(&package.join("migrations"), "sql", &mut sql_files);
-            collect_shipped_files(&package.join("src"), "rs", &mut rs_files);
-        }
-    }
-    collect_shipped_files(&root.join("scripts"), "py", &mut py_files);
+    // Cross-check derived CREATE TABLE list against a freshly migrated SQLite store.
+    let (_dir, mut conn) = receipt().await;
+    let migrated_tables: BTreeSet<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type='table' \
+         AND (name LIKE 'memory_%' OR name LIKE 'code_%' \
+              OR name LIKE 'view_%' OR name LIKE 'model_%')",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect();
+    assert_eq!(
+        derived_tables, migrated_tables,
+        "derived CREATE TABLE list from DRAFTS must match migrated Phase-2 tables"
+    );
 
-    sql_files.sort();
-    rs_files.sort();
-    py_files.sort();
-    assert!(!sql_files.is_empty(), "expected SQL migration files");
-    assert!(!rs_files.is_empty(), "expected shipped Rust source files");
-    assert!(!py_files.is_empty(), "expected non-test Python scripts");
-
-    let cfg_test_files = collect_cfg_test_path_files(&rs_files);
-    let mut violations = Vec::new();
-
-    for (files, kind) in [(&sql_files, "sql"), (&rs_files, "rs"), (&py_files, "py")] {
-        for file in files {
-            if kind == "rs" && cfg_test_files.contains(file) {
-                continue;
-            }
-            let rel = file
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            let source = std::fs::read_to_string(file).unwrap();
-            for (target, verb) in find_incremental_destructive_sql(&source, kind) {
-                violations.push(format!("{rel}: forbidden `{verb}` targeting `{target}`"));
-            }
-        }
-    }
-
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let targets = collect_repo_scan_targets(&root);
     assert!(
-        violations.is_empty(),
-        "forbidden destructive SQL found:\n{}",
-        violations.join("\n")
+        targets
+            .iter()
+            .any(|(rel, _, _)| rel == "crates/evo-storage/src/upgrade_scan.rs"),
+        "expected shipped Rust files in scan targets"
     );
+    assert!(
+        targets
+            .iter()
+            .any(|(rel, _, _)| rel == "scripts/check_production_store_open.py"),
+        "expected non-test Python files in scan targets"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|(rel, _, is_sql)| *is_sql && rel.ends_with(".sql")),
+        "expected SQL migration files in scan targets"
+    );
+
+    let mut observed = Vec::new();
+    for (rel, path, is_sql) in targets {
+        let source = std::fs::read_to_string(&path).unwrap();
+        for line in scan_destructive_lines(&source, is_sql) {
+            observed.push((rel.clone(), line));
+        }
+    }
+    verify_destructive_hits(&observed, ALLOWED_DESTRUCTIVE_HITS, &derived_tables).unwrap();
 }
 
 #[test]
-fn destructive_sql_recognizer_catches_concat_quoted_schema_comments_and_dynamic_targets() {
-    // 1. `concat!` macro in Rust (split across pieces and with non-literal variable).
-    for (label, rust_src, expected_target, expected_verb) in [
-        (
-            "concat_insert_or_replace",
-            r#"sqlx::query(concat!("INSERT OR ", "REPLACE INTO ", "memory_", "records", "(id) VALUES (?)"))"#,
-            "memory_records",
-            "replace into",
-        ),
-        (
-            "concat_update_or_replace",
-            r#"sqlx::query(concat!("UPDATE OR ", "REPLACE ", "memory_banks", " SET label=?"))"#,
-            "memory_banks",
-            "update or replace",
-        ),
-        (
-            "concat_dynamic_drop_table",
-            r#"sqlx::query(concat!("DROP TABLE ", table_ident))"#,
-            "<dynamic>",
-            "drop table",
-        ),
-        // 2. Quoted and schema-qualified table names.
-        (
-            "quoted_schema_replace_into",
-            r#"sqlx::query("REPLACE INTO main.\"memory_records\" VALUES (?)")"#,
-            "memory_records",
-            "replace into",
-        ),
-        (
-            "quoted_schema_update_or_replace",
-            r#"sqlx::query("UPDATE OR REPLACE `temp`.`code_threads` SET state = 'x'")"#,
-            "code_threads",
-            "update or replace",
-        ),
-        (
-            "bracket_schema_truncate",
-            r#"sqlx::query("TRUNCATE TABLE [main].[code_rounds]")"#,
-            "code_rounds",
-            "truncate",
-        ),
-        (
-            "single_quoted_schema_drop_if_exists",
-            r#"sqlx::query("DROP TABLE IF EXISTS 'main'.'memory_ingests'")"#,
-            "memory_ingests",
-            "drop table",
-        ),
-        // 3. SQL inline comments inside Rust string literals.
-        (
-            "sql_inline_comments_update_or_replace",
-            r#"sqlx::query("UPDATE /* c1 */ OR /* c2 */ REPLACE /* c3 */ main./* c4 */\"memory_promotions\" SET x=1")"#,
-            "memory_promotions",
-            "update or replace",
-        ),
-        (
-            "sql_line_and_block_comments_replace_into",
-            "sqlx::query(\"INSERT OR -- hidden\\n REPLACE INTO /* block */ memory_snapshots VALUES (?)\")",
-            "memory_snapshots",
-            "replace into",
-        ),
-        (
-            "sql_no_space_block_comments_drop_table",
-            r#"sqlx::query("DROP/*x*/TABLE/*y*/IF/*z*/EXISTS/*w*/memory_recall_receipts")"#,
-            "memory_recall_receipts",
-            "drop table",
-        ),
-        // 4. `{t}` / `{}` dynamic variable table names.
-        (
-            "dynamic_braces_replace_into",
-            r#"format!("REPLACE INTO {t} VALUES (?)")"#,
-            "<dynamic>",
-            "replace into",
-        ),
-        (
-            "dynamic_quoted_schema_insert_or_replace",
-            r#"format!("INSERT OR REPLACE INTO main.\"{t}\" VALUES (?)")"#,
-            "<dynamic>",
-            "replace into",
-        ),
-        (
-            "dynamic_braces_update_or_replace",
-            r#"format!("UPDATE OR REPLACE {t} SET label = ?")"#,
-            "<dynamic>",
-            "update or replace",
-        ),
-        (
-            "dynamic_empty_braces_truncate",
-            r#"format!("TRUNCATE TABLE {}", tbl)"#,
-            "<dynamic>",
-            "truncate",
-        ),
-        (
-            "dynamic_braces_drop_table_if_exists",
-            r#"format!("DROP TABLE IF EXISTS {t}")"#,
-            "<dynamic>",
-            "drop table",
-        ),
-    ] {
-        let hits = find_incremental_destructive_sql(rust_src, "rs");
-        assert_eq!(
-            hits,
-            vec![(expected_target.to_owned(), expected_verb)],
-            "Rust case `{label}` failed: {hits:?}"
-        );
-    }
+fn adding_an_unlisted_destructive_line_fails() {
+    let derived_tables = extract_created_tables(&DRAFTS);
+    // Regression: a Rust char literal containing `"` before an unauthorized
+    // destructive SQL statement must still be caught with zero lexer state.
+    let rs_with_char_literal = "fn probe(c: char) -> bool { c == '\"' }\n\
+                                const SQL: &str = \"REPLACE INTO memory_records VALUES (1)\";\n";
+    let rs_hits: Vec<(String, String)> = scan_destructive_lines(rs_with_char_literal, false)
+        .into_iter()
+        .map(|line| ("crates/evo-storage/src/upgrade_scan.rs".to_owned(), line))
+        .collect();
+    assert_eq!(rs_hits.len(), 1, "expected raw scan hit: {rs_hits:?}");
+    let err = verify_destructive_hits(&rs_hits, &[], &derived_tables).unwrap_err();
+    assert!(err.contains("unlisted="), "{err}");
 
-    // 5. `.sql` migrations catch DELETE FROM (direct, CTE, commented, schema-qualified, dynamic)
-    //    plus REPLACE / UPDATE OR REPLACE / TRUNCATE / DROP TABLE.
-    for (label, sql_src, expected_target, expected_verb) in [
-        (
-            "sql_delete_with_inline_comments_and_schema",
-            "WITH doomed AS (SELECT 1) DELETE /* c */ FROM /* c */ \"main\".\"memory_records\" WHERE bank_id=?;",
-            "memory_records",
-            "delete from",
-        ),
-        (
-            "sql_update_or_replace",
-            "UPDATE /* c */ OR REPLACE main.memory_token_postings SET df = 0;",
-            "memory_token_postings",
-            "update or replace",
-        ),
-        (
-            "sql_truncate_bare",
-            "TRUNCATE memory_diff_events;",
-            "memory_diff_events",
-            "truncate",
-        ),
-        (
-            "sql_drop_table_dynamic",
-            "DROP TABLE IF EXISTS {t};",
-            "<dynamic>",
-            "drop table",
-        ),
-    ] {
-        let hits = find_incremental_destructive_sql(sql_src, "sql");
-        assert_eq!(
-            hits,
-            vec![(expected_target.to_owned(), expected_verb)],
-            "SQL case `{label}` failed: {hits:?}"
-        );
-    }
+    // `.sql` scan additionally catches `DELETE FROM`.
+    let sql_hits: Vec<(String, String)> =
+        scan_destructive_lines("DELETE\n  FROM memory_records WHERE record_id = ?;\n", true)
+            .into_iter()
+            .map(|line| ("crates/evo-storage/migrations/fake.sql".to_owned(), line))
+            .collect();
+    assert_eq!(sql_hits.len(), 1, "expected SQL DELETE hit: {sql_hits:?}");
+    let sql_err = verify_destructive_hits(&sql_hits, &[], &derived_tables).unwrap_err();
+    assert!(sql_err.contains("unlisted="), "{sql_err}");
+}
 
-    // 6. Python scripts catch quoted/dynamic destructive SQL inside string literals.
-    assert_eq!(
-        find_incremental_destructive_sql("conn.execute(f'UPDATE OR REPLACE {t} SET x=1')\n", "py"),
-        vec![("<dynamic>".to_owned(), "update or replace")]
-    );
-    assert_eq!(
-        find_incremental_destructive_sql(
-            "conn.execute(\"DROP /* c */ TABLE main.`view_candidate_index`\")\n",
-            "py"
-        ),
-        vec![("view_candidate_index".to_owned(), "drop table")]
-    );
+#[test]
+fn an_extra_allowlist_entry_fails() {
+    let derived_tables = extract_created_tables(&DRAFTS);
+    let extra = [AllowedHit {
+        file: "crates/evo-storage/src/nonexistent.rs",
+        line: "    stale.truncate(1);",
+        reason: "stale unused allowlist entry",
+    }];
+    let err = verify_destructive_hits(&[], &extra, &derived_tables).unwrap_err();
+    assert!(err.contains("unused_allowlist="), "{err}");
+}
 
-    // 7. Benign constructs produce zero false positives.
-    for (kind, ok_src) in [
-        (
-            "rs",
-            r#"sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)"); vec.truncate(0); // DROP TABLE memory_records"#,
-        ),
-        (
-            "rs",
-            r#"sqlx::query("SELECT 1 FROM memory_records WHERE bank_id = ?")"#,
-        ),
-        (
-            "sql",
-            "-- DELETE FROM memory_records;\nCREATE TABLE t (x INT REFERENCES memory_banks(bank_id) ON DELETE RESTRICT);\nDROP TABLE objects;\n",
-        ),
-        (
-            "py",
-            "# UPDATE OR REPLACE memory_records SET x=1\nconn.execute('SELECT 1 FROM memory_banks')\n",
-        ),
-    ] {
-        let hits = find_incremental_destructive_sql(ok_src, kind);
-        assert!(
-            hits.is_empty(),
-            "false positive on ({kind}) `{ok_src}`: {hits:?}"
-        );
-    }
+#[test]
+fn a_missing_table_in_derived_inventory_fails() {
+    let mut derived_tables = extract_created_tables(&DRAFTS);
+    assert!(derived_tables.remove("model_routing_bindings"));
+    let err = verify_phase2_table_inventory(&derived_tables, &EXPECTED_PHASE2_TABLES).unwrap_err();
+    assert!(err.contains("model_routing_bindings"), "{err}");
 }
