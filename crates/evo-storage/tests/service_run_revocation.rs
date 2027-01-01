@@ -689,3 +689,112 @@ async fn a_failed_job_of_an_older_build_completes_on_feedback_and_a_proposal() {
         );
     }
 }
+
+/// MT-21(2): Legacy schema-less `evaluation` facts and `SourceSelection`
+/// artifacts are classified via strict typed deserialization rather than JSON
+/// map key counts, so objects with matching key names/counts but invalid field
+/// types or mismatched ids stop at `blocked_unknown_scope` instead of silently
+/// preserving or redacting malformed data.
+#[tokio::test]
+async fn mt21_item2_evaluation_and_source_selection_use_strict_typed_deserialization() {
+    async fn put_as_worker(store: &Store, kind: &str, id: &str, body: &Value) {
+        let worker = ctx("n", "worker", Role::Worker);
+        let mut session = store.session().await.unwrap();
+        session
+            .put(&worker, kind, id, worker.actor(), body)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    // Positive path: valid evaluation fact is preserved, valid SourceSelection is redacted.
+    {
+        let (_dir, _path, store) = database().await;
+        put_service_run(&store, &run_body(RUN)).await;
+        let eval_body = json!({"id": "eval-ok", "score": 7, "state": "failed"});
+        let sel_body = json!({
+            "roots": [],
+            "run_ids": [RUN],
+            "purpose": "development",
+            "allow_model_excerpts": false
+        });
+        put_as_worker(&store, "evaluation", "eval-ok", &eval_body).await;
+        edge(&store, "evaluation", "eval-ok", "artifact", RUN).await;
+        put(&store, "artifact", "sel-ok", &sel_body).await;
+        edge(&store, "artifact", "sel-ok", "artifact", RUN).await;
+
+        let status = begin_revoke(&store, &admin(), RUN).await.unwrap();
+        let done = finish(&store, status).await;
+        assert_eq!(done.state, CleanupState::Complete, "{done:?}");
+        assert_eq!(get(&store, "evaluation", "eval-ok").await, eval_body);
+        assert_eq!(
+            get(&store, "artifact", "sel-ok").await["schema_version"],
+            "rsia.redacted.v1"
+        );
+    }
+
+    // Negative paths: same key count & exact key names, but invalid field types or extra keys
+    // must fail strict typed deserialization and stop at blocked_unknown_scope.
+    let malformed_cases: Vec<(&str, &str, Value)> = vec![
+        (
+            "evaluation",
+            "eval-bad-types",
+            json!({"id": "eval-bad-types", "score": "not-a-number", "state": true}),
+        ),
+        (
+            "evaluation",
+            "eval-null-score",
+            json!({"id": "eval-null-score", "score": null, "state": "failed"}),
+        ),
+        (
+            "evaluation",
+            "eval-extra-key",
+            json!({"id": "eval-extra-key", "score": 7, "state": "failed", "extra": 1}),
+        ),
+        (
+            "artifact",
+            "sel-bad-types",
+            json!({
+                "roots": "not-a-vec",
+                "run_ids": 42,
+                "purpose": "unknown_purpose",
+                "allow_model_excerpts": "false"
+            }),
+        ),
+        (
+            "artifact",
+            "sel-extra-key",
+            json!({
+                "roots": [],
+                "run_ids": [RUN],
+                "purpose": "development",
+                "allow_model_excerpts": false,
+                "extra": true
+            }),
+        ),
+    ];
+
+    for (kind, id, body) in malformed_cases {
+        let (_dir, _path, store) = database().await;
+        put_service_run(&store, &run_body(RUN)).await;
+        if kind == "evaluation" {
+            put_as_worker(&store, kind, id, &body).await;
+        } else {
+            put(&store, kind, id, &body).await;
+        }
+        edge(&store, kind, id, "artifact", RUN).await;
+        let status = begin_revoke(&store, &admin(), RUN).await.unwrap();
+        let done = finish(&store, status).await;
+        assert_eq!(
+            done.state,
+            CleanupState::Failed,
+            "malformed {kind}/{id} must block cleanup: {body}"
+        );
+        assert_eq!(
+            done.last_error,
+            Some(format!("blocked_unknown_scope:{kind}::")),
+            "malformed {kind}/{id}: {done:?}"
+        );
+        assert_eq!(get(&store, kind, id).await, body);
+    }
+}

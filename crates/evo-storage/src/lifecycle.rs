@@ -4354,12 +4354,10 @@ async fn cleanup_node_content(
             | "replay_economic_report_v1"
             | "replay_economic_report_v2",
         ) => true,
-        ("evaluation", "", _) => value.as_object().is_some_and(|m| {
-            m.len() == 3
-                && ["id", "score", "state"]
-                    .iter()
-                    .all(|key| m.contains_key(*key))
-        }),
+        ("evaluation", "", _) => {
+            serde_json::from_value::<PreservedEvaluationFact>(value.clone())
+                .is_ok_and(|fact| fact.id == node.id)
+        }
         // E07 management jobs are the audit record of an action that already
         // happened: who asked for which operation, how far it got and how it
         // ended. `ManagementJob` and its `ManagementResult` hold ids, digests,
@@ -4474,6 +4472,18 @@ async fn cleanup_node_content(
         Box::pin(redact_candidate_bundle(tx, ctx, job_id, digest, now)).await?;
     }
     Ok(())
+}
+
+/// Strict typed schema for historical bare `evaluation` facts preserved across
+/// source revocation (plan2:MT-21).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedEvaluationFact {
+    id: String,
+    #[expect(dead_code, reason = "validated by serde typed deserialization")]
+    score: serde_json::Number,
+    #[expect(dead_code, reason = "validated by serde typed deserialization")]
+    state: String,
 }
 
 /// The content of this node is a row that the cleanup deletes.
@@ -4654,13 +4664,11 @@ fn redacts_content(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
         // What that run's caller reported and proposed, in the same bare form.
         ("feedback", "", _) if service_feedback_body(&node.id, value) => true,
         ("candidate", "", _) if service_proposal_body(&node.id, value) => true,
-        // E03's persisted SourceSelection predates a schema field; exact fields define its shape.
-        ("artifact", "", _) => value.as_object().is_some_and(|m| {
-            m.len() == 4
-                && ["roots", "run_ids", "purpose", "allow_model_excerpts"]
-                    .iter()
-                    .all(|key| m.contains_key(*key))
-        }),
+        // E03's persisted SourceSelection predates a schema field; deserialize
+        // strictly through its typed deny_unknown_fields struct (plan2:MT-21).
+        ("artifact", "", _) => {
+            serde_json::from_value::<evo_core::evidence::SourceSelection>(value.clone()).is_ok()
+        }
         // E07 management private input: the complete request payload of a
         // management job (for exploration.start the whole world and its run
         // closure). It is content derived from sources and is redacted; the
