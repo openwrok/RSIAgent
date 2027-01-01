@@ -871,6 +871,7 @@ fn release_body(
         expected_parent_release_id: None,
         expected_pointer_epoch: 0,
         state,
+        delivery_environment_digest: None,
     };
     serde_json::to_value(release).unwrap()
 }

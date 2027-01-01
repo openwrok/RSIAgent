@@ -1882,6 +1882,7 @@ async fn parent_source_set_l_walks_release_chain_iteratively_and_rejects_missing
         expected_parent_release_id: None,
         expected_pointer_epoch: 0,
         state: PersistentReleaseState::Active,
+        delivery_environment_digest: None,
     };
     let rel2 = PersistentRelease {
         id: "rel-g2".into(),
@@ -1900,6 +1901,7 @@ async fn parent_source_set_l_walks_release_chain_iteratively_and_rejects_missing
         expected_parent_release_id: Some("rel-g1".into()),
         expected_pointer_epoch: 1,
         state: PersistentReleaseState::Active,
+        delivery_environment_digest: None,
     };
     let bind1_id = format!(
         "compiler-binding-{}",
