@@ -1,6 +1,6 @@
 //! End-to-end HTTP tests for `POST /v1/host/memory/ingest_trace`, the 2 MiB
 //! sub-router, unified 413 JSON responses, domain 409/410 code preservation,
-//! and D-38 write-lock timeout handling (plan2:A1-05, plan2:A1-11, plan2:A1-15,
+//! and `plan2:D-38` write-lock timeout handling (plan2:A1-05, plan2:A1-11, plan2:A1-15,
 //! plan2:AM-42, plan2:D-38, plan2:D-64, plan2:RV-61, plan2:RV-69).
 
 use axum::{

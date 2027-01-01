@@ -1,4 +1,4 @@
-//! Integration tests for the memory ingest orchestration pipeline, D-38 deadline
+//! Integration tests for the memory ingest orchestration pipeline, `plan2:D-38` deadline
 //! boundaries, echo truncation, and diff redaction (`plan2:A1-05`, `plan2:D-38`,
 //! `plan2:D-64`, `plan2:AM-42`).
 use evo_core::extraction_permit::ExtractionPermit;

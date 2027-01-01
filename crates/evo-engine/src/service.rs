@@ -186,7 +186,7 @@ impl HostService {
     }
 
     /// Orchestrate `POST /v1/host/memory/ingest_trace` with read-only preflight,
-    /// off-lock extraction, and D-38 deadline budget (plan2:A1-05, plan2:D-38,
+    /// off-lock extraction, and `plan2:D-38` deadline budget (plan2:A1-05, plan2:D-38,
     /// plan2:AM-42).
     pub async fn ingest_trace(
         &self,

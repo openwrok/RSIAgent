@@ -1,4 +1,4 @@
-//! Orchestration and D-38 deadline budget for `POST /v1/host/memory/ingest_trace`
+//! Orchestration and `plan2:D-38` deadline budget for `POST /v1/host/memory/ingest_trace`
 //! (plan2:AM-11, plan2:AM-32, plan2:AM-42, plan2:D-38, plan2:D-64, plan2:RV-61,
 //! plan2:RV-69, plan2:D-121, plan2:A1-05, plan2:A1-11).
 //!
