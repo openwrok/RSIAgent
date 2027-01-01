@@ -100,6 +100,15 @@ pub struct PostingPage {
     pub next: Option<u64>,
 }
 
+/// One page result of explicit `memory.records.archive` (plan2:AM-16, plan2:D-84).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveRecordsPage {
+    pub archived: u64,
+    /// Requested IDs in this page that were not `active` in the bank, in request order.
+    pub not_active: Vec<String>,
+}
+
 /// The latest time that is a full `days` days before `now`.
 fn days_before(now: i64, days: u64) -> i64 {
     now.saturating_sub_unsigned(days.saturating_mul(DAY_MS))
@@ -312,6 +321,101 @@ impl Session {
             .await
             .map_err(internal)?;
         self.archive_records(ctx, &bank, &ids).await
+    }
+
+    /// Archives one explicit page (1..=`MAX_CLEANUP_PAGE`) of `record_ids` in
+    /// `bank_id` (plan2:AM-16, plan2:D-84, plan2:A1-13).
+    ///
+    /// Refuses missing/cross-namespace banks with `NotFound` and archived banks
+    /// with `bank_archived` before writing anything. Active records are moved
+    /// to `archived` with one `archive` diff event each (exempt from the
+    /// `diff_events` ceiling); any requested ID that is absent or not `active`
+    /// is returned in `not_active` in request order.
+    pub async fn archive_memory_records(
+        &mut self,
+        ctx: &Context,
+        bank_id: &str,
+        record_ids: &[String],
+    ) -> MemoryResult<ArchiveRecordsPage> {
+        let bank = self.cleanup_bank(ctx, bank_id).await?;
+        if bank.archived {
+            return Err(MemoryError::refused("bank_archived"));
+        }
+        if record_ids.is_empty() || record_ids.len() > MAX_CLEANUP_PAGE {
+            return Err(Error::Invalid("record_ids page must contain 1..=500 items".into()).into());
+        }
+        let rows = sqlx::query(
+            "SELECT record_id,scope_id FROM memory_records WHERE record_id IN (SELECT value FROM json_each(?)) AND +bank_id=? AND +state='active' ORDER BY commit_seq",
+        )
+        .bind(serde_json::to_string(record_ids).map_err(internal)?)
+        .bind(&bank.bank_id)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        let mut active_ids = Vec::with_capacity(rows.len());
+        let mut active_set = std::collections::HashSet::with_capacity(rows.len());
+        let mut session_active = 0i64;
+        for row in rows {
+            let id: String = row.try_get("record_id").map_err(internal)?;
+            let scope: String = row.try_get("scope_id").map_err(internal)?;
+            session_active -= i64::from(is_session_scope(&scope));
+            active_set.insert(id.clone());
+            active_ids.push(id);
+        }
+        let mut not_active = Vec::new();
+        for requested in record_ids {
+            if !active_set.remove(requested) {
+                not_active.push(requested.clone());
+            }
+        }
+        if active_ids.is_empty() {
+            return Ok(ArchiveRecordsPage {
+                archived: 0,
+                not_active,
+            });
+        }
+        let count = active_ids.len() as u64;
+        let delta = CountDelta {
+            records: 0,
+            active: -i64::try_from(count).map_err(internal)?,
+            session_active,
+        };
+        let sequence = self
+            .advance_bank(
+                ctx.namespace(),
+                &bank.bank_id,
+                DiffOp::Archive,
+                count,
+                delta,
+            )
+            .await?;
+        let first = i64::try_from(*sequence.start()).map_err(internal)?;
+        let list = serde_json::to_string(&active_ids).map_err(internal)?;
+        sqlx::query(
+            "UPDATE memory_records SET state='archived', ended_seq=?1+j.key FROM json_each(?2) j WHERE memory_records.record_id=j.value AND +memory_records.bank_id=?3",
+        )
+        .bind(first)
+        .bind(&list)
+        .bind(&bank.bank_id)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query(
+            "INSERT INTO memory_diff_events(bank_id,commit_seq,op,record_id,actor,payload_sha256,occurred_at_ms) SELECT ?1,?2+key,'archive',value,?3,?4,?5 FROM json_each(?6)",
+        )
+        .bind(&bank.bank_id)
+        .bind(first)
+        .bind(ctx.actor())
+        .bind(page_digest(&bank.bank_id, "archive", &active_ids)?)
+        .bind(self.now_millis()?)
+        .bind(&list)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(internal)?;
+        Ok(ArchiveRecordsPage {
+            archived: count,
+            not_active,
+        })
     }
 
     /// Archives those of `record_ids` that are active records of the bank, one

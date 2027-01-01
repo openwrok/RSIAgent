@@ -4907,4 +4907,116 @@ mod tests {
             )
         );
     }
+
+    #[tokio::test]
+    async fn preconditions_enforce_serve_actor_policy_before_reservation_and_before_receipt_reuse()
+    {
+        use crate::dispatch::ServeActorPolicy;
+
+        let srv = UnitLoopback::spawn("ANSWER: unit-ok".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let grader = Context::new("n", "dev-grader", Role::Evaluator).unwrap();
+        let invalid_policy = ServeActorPolicy {
+            dev_bootstrap_enabled: false,
+            proposer_actor: "revoked-formal-worker".into(),
+            executor_actor: "rsia-engine-dev-executor".into(),
+            grader_actor: "rsia-engine-dev-grader".into(),
+        };
+        let dev_reg = make_service_registration(
+            "svc-dev",
+            &srv.endpoint,
+            "unit-dev-model",
+            "temperature_zero_v1",
+        );
+        let transport = Arc::new(
+            RoutedServiceTransport::new(
+                "n",
+                &dev_reg,
+                SamplingProfile::TemperatureZeroV1,
+                "unit-price-v1",
+            )
+            .unwrap(),
+        );
+
+        // 1. PreconditionMode::Reserve: before any budget reservation exists, invalid
+        //    serve_actor_policy must refuse inside verify_live_execution_preconditions
+        //    with zero budget rows written and zero HTTP requests sent.
+        let guarded_runner = ModelProjectionDevelopmentRunner::with_result_clock(
+            w.store.clone(),
+            w.executor.clone(),
+            grader.clone(),
+            "unit-control",
+            60,
+            Arc::clone(&transport),
+            Arc::new(|| Ok(100)),
+        )
+        .unwrap()
+        .with_serve_actor_policy(invalid_policy.clone());
+        let reserve_err = guarded_runner
+            .run(w.request.clone())
+            .await
+            .expect_err("reserve-side preconditions must reject invalid serve_actor_policy");
+        assert!(
+            matches!(reserve_err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+            "expected configuration_mismatch before reservation, got {reserve_err:?}"
+        );
+        assert_eq!(
+            srv.count(),
+            0,
+            "pre-reservation refusal must send 0 requests"
+        );
+        assert_eq!(
+            w.snapshot().await,
+            (0, 0, 0),
+            "pre-reservation refusal must write 0 budget rows"
+        );
+
+        // 2. PreconditionMode::Reuse (adopt_side): run once without policy to commit real
+        //    parent/candidate execution receipts, then verify adopt_side refuses receipt
+        //    reuse when serve_actor_policy fails inside verify_live_execution_preconditions.
+        let open_runner = ModelProjectionDevelopmentRunner::with_result_clock(
+            w.store.clone(),
+            w.executor.clone(),
+            grader,
+            "unit-control",
+            60,
+            transport,
+            Arc::new(|| Ok(100)),
+        )
+        .unwrap();
+        open_runner
+            .run(w.request.clone())
+            .await
+            .expect("baseline run must commit execution receipts");
+        let snap_after_commit = w.snapshot().await;
+        let srv_after_commit = srv.count();
+        assert_eq!(snap_after_commit.0, 2);
+        assert_eq!(srv_after_commit, 2);
+
+        let reuse_err = adopt_side(
+            &w.store,
+            &w.executor,
+            &w.control,
+            &w.request,
+            (
+                &w.control.record.tasks[0],
+                &w.control.cases[0],
+                DevelopmentSide::Parent,
+            ),
+            &w.transport,
+            DispatchAuthority {
+                claim: None,
+                clock: None,
+                serve_actor_policy: Some(&invalid_policy),
+            },
+        )
+        .await
+        .expect_err("reuse-side preconditions must reject invalid serve_actor_policy");
+        assert!(
+            matches!(reuse_err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+            "expected configuration_mismatch before receipt reuse, got {reuse_err:?}"
+        );
+        assert_eq!(srv.count(), srv_after_commit);
+        assert_eq!(w.snapshot().await, snap_after_commit);
+    }
 }

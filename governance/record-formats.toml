@@ -701,19 +701,19 @@ occurrence_time = ""
 
 [[format]]
 schema = "rsia.delivery_surface.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "delivery_surface_records"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.delivery_surface_selection.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "delivery_surface_selections"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.formal_registration_version.v1"
@@ -880,6 +880,8 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 6
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
+"crates/evo-engine/src/formal_authority.rs::execute_commit_grade_at" = 1
+"crates/evo-engine/src/formal_authority.rs::execute_prepare_grade" = 1
 "crates/evo-engine/src/formal_authority.rs::execute_status" = 7
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
 "crates/evo-engine/src/formal_authority.rs::new" = 3
@@ -908,9 +910,11 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
 "crates/evo-engine/src/formal_authority.rs::validate_serving_socket_parent" = 1
-"crates/evo-engine/src/formal_authority.rs::validate_shape" = 1
+"crates/evo-engine/src/formal_authority.rs::validate_shape" = 3
 "crates/evo-engine/src/formal_authority.rs::verify_issue_authority_principal_and_pids" = 3
 "crates/evo-engine/src/formal_authority.rs::verify_per_target_grader_pid_independence" = 4
+"crates/evo-engine/src/formal_authority.rs::verify_stored_independent_grade_capture_in_session" = 5
+"crates/evo-engine/src/formal_authority.rs::verify_v3_grader_operator_peer" = 9
 "crates/evo-engine/src/formal_authority.rs::verify_v3_host_operator_peer" = 6
 "crates/evo-engine/src/formal_authority.rs::verify_v3_worker_stage_credential" = 6
 
