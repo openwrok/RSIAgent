@@ -421,6 +421,35 @@ impl PrepareConfigTable {
         Ok(())
     }
 
+    /// Recomputes the cached table, synchronizes delivery surface records, and
+    /// updates `/v2/health`'s `delivery_mismatch` cache after a
+    /// `host_surface.register` event (plan2:D-59, plan2:MT-10).
+    pub async fn refresh_and_sync_delivery_surfaces(
+        &self,
+        admin: &Context,
+        store: &evo_storage::Store,
+        base_profile_id: &str,
+        pairs: &BTreeSet<(String, String)>,
+        health: &HealthControl,
+    ) -> evo_core::Result<evo_engine::delivery_surface::DeliverySurfaceSyncOutcome> {
+        self.refresh_from_store(admin, store, base_profile_id, pairs)
+            .await?;
+        let configs: Vec<CompleteHostPrepareConfig> =
+            self.entries_snapshot().into_values().collect();
+        let sync = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+            admin, store, &configs,
+        )
+        .await?;
+        let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
+            admin,
+            store,
+            &sync.current_digests,
+        )
+        .await?;
+        health.set_delivery_mismatches(mismatches);
+        Ok(sync)
+    }
+
     async fn compute_entries(
         admin: &Context,
         store: &evo_storage::Store,
@@ -541,6 +570,8 @@ pub struct HealthControl {
     shutting_down: Arc<AtomicBool>,
     reachability: Option<ReachabilityState>,
     eval_arm_sha256: Option<String>,
+    delivery_mismatches:
+        Arc<std::sync::RwLock<Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>>>>,
 }
 
 impl HealthControl {
@@ -557,6 +588,50 @@ impl HealthControl {
             shutting_down: Arc::new(AtomicBool::new(false)),
             reachability: Some(reachability),
             eval_arm_sha256: None,
+            delivery_mismatches: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Creates a [`HealthControl`] carrying both startup reachability state and
+    /// cached delivery mismatch entries reported to Admin, Evaluator, and
+    /// Observer callers on `/v2/health` (plan2:AM-34, plan2:MT-10).
+    #[must_use]
+    pub fn with_reachability_and_delivery_mismatches(
+        reachability: ReachabilityState,
+        mismatches: Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>,
+    ) -> Self {
+        Self {
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            reachability: Some(reachability),
+            eval_arm_sha256: None,
+            delivery_mismatches: Arc::new(std::sync::RwLock::new(Some(mismatches))),
+        }
+    }
+
+    /// Atomically updates the cached delivery mismatch list served on
+    /// `GET /v2/health` (plan2:MT-10).
+    pub fn set_delivery_mismatches(
+        &self,
+        mismatches: Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>,
+    ) {
+        let mut guard = self
+            .delivery_mismatches
+            .write()
+            .expect("delivery mismatch lock poisoned");
+        *guard = Some(mismatches);
+    }
+
+    pub(crate) fn delivery_mismatches_for_role(
+        &self,
+        role: AuthRole,
+    ) -> Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>> {
+        match role {
+            AuthRole::Core(Role::Admin | Role::Evaluator) | AuthRole::Observer => self
+                .delivery_mismatches
+                .read()
+                .expect("delivery mismatch lock poisoned")
+                .clone(),
+            AuthRole::Core(Role::Agent | Role::Host | Role::Worker) => None,
         }
     }
 
@@ -642,7 +717,7 @@ pub struct HealthResponseV2 {
     pub credential_reachability: CredentialReachability,
     pub eval_arm_sha256: Option<String>,
     pub memory_banks: Option<Vec<Value>>,
-    pub delivery_mismatch: Option<Vec<Value>>,
+    pub delivery_mismatch: Option<Vec<evo_engine::delivery_surface::DeliveryMismatchEntry>>,
 }
 
 /// The authenticated caller as `GET /v2/health` reports it.
@@ -653,6 +728,232 @@ pub struct HealthCaller {
     pub role: AuthRole,
     pub host_class: Option<String>,
     pub ingress: Option<String>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshDbWriteFault {
+    ErrorBefore,
+    ErrorAfter,
+    PanicBefore,
+    PanicAfter,
+}
+
+#[cfg(test)]
+type RefreshStepHook = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[derive(Clone)]
+struct HostSurfaceDeliverySync {
+    http: HttpState,
+    health: HealthControl,
+    prepare_configs: Option<PrepareConfigTable>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    inject_fault: Arc<std::sync::Mutex<Option<RefreshDbWriteFault>>>,
+    #[cfg(test)]
+    before_lock_hook: Arc<std::sync::Mutex<Option<RefreshStepHook>>>,
+    #[cfg(test)]
+    after_read_config_hook: Arc<std::sync::Mutex<Option<RefreshStepHook>>>,
+}
+
+impl HostSurfaceDeliverySync {
+    fn new(
+        http: HttpState,
+        health: HealthControl,
+        prepare_configs: Option<PrepareConfigTable>,
+    ) -> Self {
+        Self {
+            http,
+            health,
+            prepare_configs,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            inject_fault: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            before_lock_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            after_read_config_hook: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_failure_hook(
+        http: HttpState,
+        health: HealthControl,
+        prepare_configs: Option<PrepareConfigTable>,
+        inject_fault: Arc<std::sync::Mutex<Option<RefreshDbWriteFault>>>,
+    ) -> Self {
+        Self {
+            http,
+            health,
+            prepare_configs,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            inject_fault,
+            before_lock_hook: Arc::new(std::sync::Mutex::new(None)),
+            after_read_config_hook: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_lock_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: RefreshStepHook = Arc::new(move |job_id| Box::pin(hook(job_id)));
+        *self
+            .before_lock_hook
+            .lock()
+            .expect("before lock refresh hook lock poisoned") = Some(wrapped);
+    }
+
+    #[cfg(test)]
+    fn set_after_read_config_hook<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let wrapped: RefreshStepHook = Arc::new(move |job_id| Box::pin(hook(job_id)));
+        *self
+            .after_read_config_hook
+            .lock()
+            .expect("after read config refresh hook lock poisoned") = Some(wrapped);
+    }
+
+    #[cfg(test)]
+    async fn run_test_hook(slot: &Arc<std::sync::Mutex<Option<RefreshStepHook>>>, job_id: &str) {
+        let hook = slot
+            .lock()
+            .expect("refresh test hook lock poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            hook(job_id.to_owned()).await;
+        }
+    }
+
+    #[cfg(test)]
+    fn maybe_inject_fault_before_db_write(&self) -> evo_core::Result<()> {
+        let fault = {
+            let mut guard = self
+                .inject_fault
+                .lock()
+                .expect("refresh fault hook lock poisoned");
+            match *guard {
+                Some(f @ (RefreshDbWriteFault::ErrorBefore | RefreshDbWriteFault::PanicBefore)) => {
+                    *guard = None;
+                    Some(f)
+                }
+                _ => None,
+            }
+        };
+        match fault {
+            Some(RefreshDbWriteFault::ErrorBefore) => Err(Error::Conflict(
+                "injected refresh failure BeforeDbWrite".into(),
+            )),
+            Some(RefreshDbWriteFault::PanicBefore) => {
+                panic!("injected refresh panic BeforeDbWrite")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn maybe_inject_fault_after_db_write(&self) -> evo_core::Result<()> {
+        let fault = {
+            let mut guard = self
+                .inject_fault
+                .lock()
+                .expect("refresh fault hook lock poisoned");
+            match *guard {
+                Some(f @ (RefreshDbWriteFault::ErrorAfter | RefreshDbWriteFault::PanicAfter)) => {
+                    *guard = None;
+                    Some(f)
+                }
+                _ => None,
+            }
+        };
+        match fault {
+            Some(RefreshDbWriteFault::ErrorAfter) => Err(Error::Conflict(
+                "injected refresh failure AfterDbWrite".into(),
+            )),
+            Some(RefreshDbWriteFault::PanicAfter) => {
+                panic!("injected refresh panic AfterDbWrite")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Serializes prepare-table refresh, delivery-surface persistence,
+    /// `/v2/health` mismatch computation, live-digest gate update, and health
+    /// state update under a single `tokio::sync::Mutex` when an in-process
+    /// `host_surface.register` job commits in `Succeeded` state (plan2:D-59,
+    /// plan2:MT-10). Marks the live gate unavailable immediately upon entering
+    /// the mutex and re-opens it only after the entire refresh succeeds, so any
+    /// mid-refresh error or panic leaves ticket issuance closed.
+    async fn refresh_after_register(&self, caller: &Context, job_id: &str) {
+        if caller.role() != Role::Admin {
+            return;
+        }
+        #[cfg(test)]
+        Self::run_test_hook(&self.before_lock_hook, job_id).await;
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        self.http
+            .management
+            .mark_live_delivery_digests_unavailable();
+
+        let result: evo_core::Result<()> = async {
+            let configs = if let Some(table) = &self.prepare_configs {
+                let pairs = self.http.auth.agent_host_ingress_pairs();
+                table
+                    .refresh_from_store(
+                        caller,
+                        self.http.service.store(),
+                        &self.http.prepare_config.profile_id,
+                        &pairs,
+                    )
+                    .await?;
+                table
+                    .entries_snapshot()
+                    .into_values()
+                    .collect::<Vec<CompleteHostPrepareConfig>>()
+            } else {
+                vec![self.http.prepare_config.clone()]
+            };
+            #[cfg(test)]
+            Self::run_test_hook(&self.after_read_config_hook, job_id).await;
+            #[cfg(test)]
+            self.maybe_inject_fault_before_db_write()?;
+            let sync = evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+                caller,
+                self.http.service.store(),
+                &configs,
+            )
+            .await?;
+            #[cfg(test)]
+            self.maybe_inject_fault_after_db_write()?;
+            let mismatches = evo_engine::delivery_surface::compute_delivery_mismatches(
+                caller,
+                self.http.service.store(),
+                &sync.current_digests,
+            )
+            .await?;
+            self.http
+                .management
+                .set_live_delivery_digests(sync.current_digests);
+            self.health.set_delivery_mismatches(mismatches);
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            self.http
+                .management
+                .mark_live_delivery_digests_unavailable();
+            eprintln!("delivery_surface_sync_error job_id={job_id} error={error}");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -696,6 +997,17 @@ pub fn router_with_health_and_prepare_configs(
     health: HealthControl,
     prepare_configs: Option<PrepareConfigTable>,
 ) -> Router {
+    let host_surface_sync =
+        HostSurfaceDeliverySync::new(state.clone(), health.clone(), prepare_configs.clone());
+    build_router_with_sync(state, health, prepare_configs, host_surface_sync)
+}
+
+fn build_router_with_sync(
+    state: HttpState,
+    health: HealthControl,
+    prepare_configs: Option<PrepareConfigTable>,
+    host_surface_sync: HostSurfaceDeliverySync,
+) -> Router {
     // The typed routes and this state's configuration are fixed once the
     // server is built, so their complete sources are compared once here.
     let http_tool_source = typed_route_tool_source().ok();
@@ -723,6 +1035,14 @@ pub fn router_with_health_and_prepare_configs(
     let router = router.route_layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES));
     let router = register_memory_ingest_routes(router);
     let router = router.layer(middleware::from_fn(normalize_payload_too_large));
+    state
+        .management
+        .set_on_host_surface_registered(move |ctx, job_id| {
+            let sync = host_surface_sync.clone();
+            async move {
+                sync.refresh_after_register(&ctx, &job_id).await;
+            }
+        });
     router.with_state(AppState {
         http: state,
         health,
@@ -912,7 +1232,7 @@ async fn v2_health(
         credential_reachability,
         eval_arm_sha256: health.eval_arm_sha256.clone(),
         memory_banks: None,
-        delivery_mismatch: None,
+        delivery_mismatch: health.delivery_mismatches_for_role(caller.role()),
     }))
 }
 
@@ -1030,7 +1350,8 @@ async fn prepare(
                     eval_arm_sha256: None,
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?;
         return to_json(result);
     }
 
@@ -1071,12 +1392,14 @@ async fn prepare(
                     eval_arm_sha256: None,
                 },
             )
-            .await?
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?
     } else {
         state
             .service
             .prepare_complete(&caller, request, &state.prepare_config)
-            .await?
+            .await
+            .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?
     };
     to_json(result)
 }
@@ -1398,6 +1721,11 @@ fn management_response(
         Err(Error::Invalid(message)) if message == "management_operation_not_wired" => {
             HttpError::new(StatusCode::BAD_REQUEST, "management_operation_not_wired")
         }
+        Err(Error::Conflict(code))
+            if operation == "memory.records.archive" && code == "bank_archived" =>
+        {
+            HttpError::new(StatusCode::CONFLICT, "bank_archived")
+        }
         Err(Error::Invalid(message))
             if operation == "service.register" && message == "credential_kind_forbidden" =>
         {
@@ -1433,7 +1761,13 @@ async fn management_status(
     _body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let caller = state.auth.authenticate(&headers)?;
-    to_json(state.management.status_view(&caller, &job_id).await?)
+    let view = state.management.status_view(&caller, &job_id).await?;
+    if view.operation == "host_surface.register"
+        && view.state == evo_engine::dispatch::ManagementJobState::Succeeded
+    {
+        state.management.wait_for_host_surface_sync(&view.id).await;
+    }
+    to_json(view)
 }
 
 async fn management_cancel(
@@ -1583,6 +1917,45 @@ fn to_json<T: Serialize>(value: T) -> std::result::Result<Json<Value>, HttpError
         .map_err(|_| HttpError::from(Error::Internal))
 }
 
+/// Prepare request protocol version used to keep v1 `409 conflict` frozen
+/// while exposing `409 delivery_environment_mismatch` for v2 prepare
+/// (plan2:MT-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareProtocolVersion {
+    V1,
+    V2,
+}
+
+/// Returns `(status, error_code)` for a prepare error under `version`
+/// (plan2:MT-10).
+#[must_use]
+pub fn prepare_error_status_and_code(
+    error: Error,
+    version: PrepareProtocolVersion,
+) -> (StatusCode, &'static str) {
+    let mapped = prepare_error_to_http(error, version);
+    (mapped.status, mapped.code)
+}
+
+pub(crate) fn prepare_error_to_http(error: Error, version: PrepareProtocolVersion) -> HttpError {
+    match (version, &error) {
+        (PrepareProtocolVersion::V1, Error::Conflict(message))
+            if message == evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE =>
+        {
+            HttpError::new(StatusCode::CONFLICT, "conflict")
+        }
+        (PrepareProtocolVersion::V2, Error::Conflict(message))
+            if message == evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE =>
+        {
+            HttpError::new(
+                StatusCode::CONFLICT,
+                evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE,
+            )
+        }
+        _ => HttpError::from(error),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct HttpError {
     pub(crate) status: StatusCode,
@@ -1652,6 +2025,9 @@ impl IntoResponse for HttpError {
         (self.status, Json(body)).into_response()
     }
 }
+
+#[cfg(test)]
+mod delivery_refresh_tests;
 
 #[cfg(test)]
 mod tests {

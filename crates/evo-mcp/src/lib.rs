@@ -113,10 +113,16 @@ impl McpHost {
         Box::pin(async move {
             match self
                 .service
-                .prepare_complete(&self.caller, request, &self.prepare_config)
+                .prepare_complete_standalone_mcp(&self.caller, request, &self.prepare_config)
                 .await
             {
                 Ok(value) => structured(value),
+                Err(Error::Conflict(message))
+                    if message
+                        == evo_engine::delivery_surface::DELIVERY_ENVIRONMENT_MISMATCH_CODE =>
+                {
+                    structured_error(Error::Conflict("conflict".into()))
+                }
                 Err(error) => structured_error(error),
             }
         })
