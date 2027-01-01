@@ -70,7 +70,7 @@ _ALLOWED_LEDGER_CONFIG_KEYS = frozenset(
         "prior_authorizations",
     }
 )
-_ALLOWED_PRIOR_AUTH_KEYS = frozenset({"authorization_seq", "part_names", "registration_id"})
+_ALLOWED_PRIOR_AUTH_KEYS = frozenset({"authorization_seq", "registration_id"})
 
 
 def _strict_json_object_pairs_hook(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
@@ -226,7 +226,14 @@ def derive_fixed_init_marker_path(budget_line: str, registration_id: str | None)
     return marker_dir / dispatch_ledger.LEDGER_INIT_MARKER_NAME
 
 
-def _write_init_marker_atomic(marker_path: Path, ledger_cfg: Any) -> bool:
+def _write_init_marker_atomic(
+    marker_path: Path,
+    ledger_cfg: Any,
+    *,
+    ledger_instance_id: str,
+    authorization_seq: int | None = None,
+    limit_digest: str | None = None,
+) -> bool:
     """Atomically create ledger-init.json beneath FIXED_LEDGER_INIT_ROOT without creating the root."""
     init_root = dispatch_ledger.FIXED_LEDGER_INIT_ROOT
     dispatch_ledger.verify_fixed_root_ownership(init_root)
@@ -248,14 +255,15 @@ def _write_init_marker_atomic(marker_path: Path, ledger_cfg: Any) -> bool:
                 f"non-directory path blocks init marker directory: {nxt}"
             )
         cur = nxt
-    payload_obj = {
-        "schema": dispatch_ledger.LEDGER_INIT_MARKER_SCHEMA,
-        "budget_line": ledger_cfg.budget_line,
-        "registration_id": ledger_cfg.registration_id,
-        "authorization_seq": ledger_cfg.authorization_seq,
-        "limit_digest": dispatch_ledger._compute_limit_digest(ledger_cfg),
-        "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
+    try:
+        payload_obj = dispatch_ledger.build_ledger_init_marker_payload(
+            ledger_cfg,
+            ledger_instance_id=ledger_instance_id,
+            authorization_seq=authorization_seq,
+            limit_digest=limit_digest,
+        )
+    except ValueError as exc:
+        raise runner_mod.PreDispatchCheckError(str(exc)) from exc
     payload = dispatch_ledger.canonical_jcs_bytes(payload_obj) + b"\n"
     return dispatch_ledger._publish_marker_exclusive_atomic(
         marker_path,
@@ -398,6 +406,7 @@ def build_hard_stop_config_from_run_config(
             raise runner_mod.PreDispatchCheckError(
                 "ledger.prior_authorizations must be a list"
             )
+        parsed_prior_meta: list[tuple[int, str | None, str | None, Path, Path]] = []
         for idx, item in enumerate(raw_priors):
             if not isinstance(item, Mapping):
                 raise runner_mod.PreDispatchCheckError(
@@ -409,6 +418,11 @@ def build_hard_stop_config_from_run_config(
                         f"ledger.prior_authorizations[{idx}] must not specify {forbidden!r}; "
                         "prior ledger paths are derived from FIXED_EVAL_ROOT"
                     )
+            if "part_names" in item:
+                raise runner_mod.PreDispatchCheckError(
+                    f"ledger.prior_authorizations[{idx}] must not specify 'part_names'; "
+                    "prior part_names are derived exclusively from authorization files on refs/remotes/origin/main"
+                )
             unknown_prior = sorted(set(item.keys()) - _ALLOWED_PRIOR_AUTH_KEYS)
             if unknown_prior:
                 raise runner_mod.PreDispatchCheckError(
@@ -436,25 +450,43 @@ def build_hard_stop_config_from_run_config(
             _, _, p_dispatches, p_inflight = derive_fixed_ledger_paths(
                 budget_line, eff_prior_reg, is_loopback=is_loopback
             )
-            raw_p_parts = item.get("part_names", ())
-            if not isinstance(raw_p_parts, (list, tuple)) or any(
-                type(x) is not str for x in raw_p_parts
-            ):
+            parsed_prior_meta.append((p_seq, p_reg, eff_prior_reg, p_dispatches, p_inflight))
+
+        if parsed_prior_meta:
+            raw_repo_root = cfg.get("repo_root")
+            if type(raw_repo_root) is not str or not raw_repo_root:
                 raise runner_mod.PreDispatchCheckError(
-                    f"ledger.prior_authorizations[{idx}].part_names must be a list of strings"
+                    "run configuration requires 'repo_root' to load prior part_names from refs/remotes/origin/main"
                 )
             try:
-                prior_specs.append(
-                    dispatch_ledger.PriorAuthorizationSpec(
-                        authorization_seq=p_seq,
-                        dispatches_path=p_dispatches,
-                        inflight_log_path=p_inflight,
-                        part_names=tuple(raw_p_parts),
-                        registration_id=p_reg,
-                    )
+                main_parts_by_seq, _ = main_dispatch_verify_mod.load_prior_part_names_from_main(
+                    repo_root=Path(raw_repo_root),
+                    budget_line=budget_line,
+                    registration_id=registration_id,
+                    authorization_seq=authorization_seq,
+                    authorization_file=cfg.get("authorization_file"),
+                    prior_entries=[
+                        (p_seq, eff_prior_reg)
+                        for p_seq, _p_reg, eff_prior_reg, _pd, _pi in parsed_prior_meta
+                    ],
                 )
-            except ValueError as exc:
-                raise runner_mod.PreDispatchCheckError(str(exc)) from exc
+            except main_dispatch_verify_mod.MainDispatchVerifyError as exc:
+                raise runner_mod.PreDispatchCheckError(
+                    f"failed to load prior part_names from refs/remotes/origin/main: {exc}"
+                ) from exc
+            for p_seq, p_reg, _eff_prior_reg, p_dispatches, p_inflight in parsed_prior_meta:
+                try:
+                    prior_specs.append(
+                        dispatch_ledger.PriorAuthorizationSpec(
+                            authorization_seq=p_seq,
+                            dispatches_path=p_dispatches,
+                            inflight_log_path=p_inflight,
+                            part_names=main_parts_by_seq[p_seq],
+                            registration_id=p_reg,
+                        )
+                    )
+                except ValueError as exc:
+                    raise runner_mod.PreDispatchCheckError(str(exc)) from exc
 
     ledger_cfg = dispatch_ledger.HardStopConfig(
         budget_line=budget_line,
@@ -874,7 +906,76 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if args.init_ledger:
+            raw_repo_root = cfg.get("repo_root")
+            raw_auth_file = cfg.get("authorization_file")
+            if type(raw_repo_root) is not str or not raw_repo_root:
+                raise runner_mod.PreDispatchCheckError(
+                    "--init-ledger requires 'repo_root' to verify origin/main authorization series"
+                )
+            if type(raw_auth_file) is not str or not raw_auth_file:
+                raise runner_mod.PreDispatchCheckError(
+                    "--init-ledger requires 'authorization_file' to verify origin/main authorization series"
+                )
+            repo_root_p = Path(raw_repo_root)
+            main_marker_rel = dispatch_ledger.expected_ledger_init_marker_rel_path(
+                ledger_cfg.budget_line, ledger_cfg.registration_id
+            )
+
+            def _check_main_series_for_init(
+                *,
+                require_marker_absent: bool,
+                existing_inst: str | None = None,
+                existing_hdr_seq: int | None = None,
+                existing_hdr_limit: str | None = None,
+            ) -> None:
+                try:
+                    main_dispatch_verify_mod.verify_main_authorization_series_for_init(
+                        repo_root=repo_root_p,
+                        config=ledger_cfg,
+                        authorization_file=raw_auth_file,
+                        require_marker_absent_on_main=require_marker_absent,
+                        existing_ledger_instance_id=existing_inst,
+                        existing_wal_header_seq=existing_hdr_seq,
+                        existing_wal_header_limit_sha256=existing_hdr_limit,
+                    )
+                except main_dispatch_verify_mod.MainDispatchVerifyError as exc:
+                    raise runner_mod.PreDispatchCheckError(str(exc)) from exc
+
             if both_present and marker_exists and not sentinel_exists:
+                try:
+                    wal_hdr = dispatch_ledger.read_wal_header_from_disk(
+                        ledger_cfg.inflight_log_path,
+                        expected_budget_line=ledger_cfg.budget_line,
+                    )
+                    raw_local_marker = dispatch_ledger._read_regular_bytes(marker_path)
+                    local_marker_doc = dispatch_ledger._strict_json_loads(
+                        raw_local_marker.decode("utf-8")
+                    )
+                    dispatch_ledger.validate_ledger_init_marker_doc(
+                        local_marker_doc,
+                        expected_budget_line=ledger_cfg.budget_line,
+                        expected_registration_id=ledger_cfg.registration_id,
+                        expected_max_seq=ledger_cfg.authorization_seq,
+                        expected_wal_header_seq=wal_hdr["authorization_seq"],
+                        expected_wal_header_limit_sha256=wal_hdr["limit_sha256"],
+                        expected_ledger_instance_id=wal_hdr["ledger_instance_id"],
+                        source_label=str(marker_path),
+                    )
+                except (
+                    OSError,
+                    UnicodeDecodeError,
+                    ValueError,
+                    dispatch_ledger.LedgerError,
+                ) as exc:
+                    raise runner_mod.PreDispatchCheckError(
+                        f"cannot confirm already-initialized ledger: {exc}"
+                    ) from exc
+                _check_main_series_for_init(
+                    require_marker_absent=False,
+                    existing_inst=str(wal_hdr["ledger_instance_id"]),
+                    existing_hdr_seq=int(wal_hdr["authorization_seq"]),
+                    existing_hdr_limit=str(wal_hdr["limit_sha256"]),
+                )
                 print(
                     json.dumps(
                         {
@@ -883,6 +984,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "budget_line": ledger_cfg.budget_line,
                             "registration_id": ledger_cfg.registration_id,
                             "authorization_seq": ledger_cfg.authorization_seq,
+                            "ledger_instance_id": wal_hdr["ledger_instance_id"],
+                            "main_init_marker_rel_path": main_marker_rel,
                             "dispatches_path": str(ledger_cfg.dispatches_path),
                             "inflight_log_path": str(ledger_cfg.inflight_log_path),
                             "init_marker_path": str(marker_path),
@@ -894,7 +997,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             if both_present and not marker_exists and not sentinel_exists:
                 with dispatch_ledger.HardStopDispatchLedger(ledger_cfg) as ledger_ctx:
                     ledger_ctx.recover()
-                    _write_init_marker_atomic(marker_path, ledger_cfg)
+                    inst_id = ledger_ctx.ledger_instance_id
+                    assert isinstance(inst_id, str)
+                    _check_main_series_for_init(
+                        require_marker_absent=False,
+                        existing_inst=inst_id,
+                        existing_hdr_seq=ledger_ctx.wal_header_authorization_seq,
+                        existing_hdr_limit=ledger_ctx.wal_header_limit_sha256,
+                    )
+                    _write_init_marker_atomic(
+                        marker_path,
+                        ledger_cfg,
+                        ledger_instance_id=inst_id,
+                        authorization_seq=ledger_ctx.wal_header_authorization_seq,
+                        limit_digest=ledger_ctx.wal_header_limit_sha256,
+                    )
                 print(
                     json.dumps(
                         {
@@ -903,6 +1020,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "budget_line": ledger_cfg.budget_line,
                             "registration_id": ledger_cfg.registration_id,
                             "authorization_seq": ledger_cfg.authorization_seq,
+                            "ledger_instance_id": inst_id,
+                            "main_init_marker_rel_path": main_marker_rel,
                             "dispatches_path": str(ledger_cfg.dispatches_path),
                             "inflight_log_path": str(ledger_cfg.inflight_log_path),
                             "init_marker_path": str(marker_path),
@@ -912,8 +1031,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return 0
             if neither_present and not traces:
-                with dispatch_ledger.HardStopDispatchLedger.initialize_new(ledger_cfg):
-                    _write_init_marker_atomic(marker_path, ledger_cfg)
+                _check_main_series_for_init(require_marker_absent=True)
+                with dispatch_ledger.HardStopDispatchLedger.initialize_new(ledger_cfg) as ledger_ctx:
+                    inst_id = ledger_ctx.ledger_instance_id
+                    assert isinstance(inst_id, str)
+                    _write_init_marker_atomic(
+                        marker_path,
+                        ledger_cfg,
+                        ledger_instance_id=inst_id,
+                        authorization_seq=ledger_ctx.wal_header_authorization_seq,
+                        limit_digest=ledger_ctx.wal_header_limit_sha256,
+                    )
                 print(
                     json.dumps(
                         {
@@ -922,6 +1050,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "budget_line": ledger_cfg.budget_line,
                             "registration_id": ledger_cfg.registration_id,
                             "authorization_seq": ledger_cfg.authorization_seq,
+                            "ledger_instance_id": inst_id,
+                            "main_init_marker_rel_path": main_marker_rel,
                             "dispatches_path": str(ledger_cfg.dispatches_path),
                             "inflight_log_path": str(ledger_cfg.inflight_log_path),
                             "init_marker_path": str(marker_path),
@@ -946,8 +1076,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise runner_mod.PreDispatchCheckError(
                     f"cannot resume interrupted ledger initialization ({why}); manual remediation required"
                 )
-            with dispatch_ledger.HardStopDispatchLedger.resume_interrupted_init(ledger_cfg):
-                _write_init_marker_atomic(marker_path, ledger_cfg)
+            _check_main_series_for_init(require_marker_absent=True)
+            with dispatch_ledger.HardStopDispatchLedger.resume_interrupted_init(ledger_cfg) as ledger_ctx:
+                inst_id = ledger_ctx.ledger_instance_id
+                assert isinstance(inst_id, str)
+                _write_init_marker_atomic(
+                    marker_path,
+                    ledger_cfg,
+                    ledger_instance_id=inst_id,
+                    authorization_seq=ledger_ctx.wal_header_authorization_seq,
+                    limit_digest=ledger_ctx.wal_header_limit_sha256,
+                )
             print(
                 json.dumps(
                     {
@@ -956,6 +1095,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "budget_line": ledger_cfg.budget_line,
                         "registration_id": ledger_cfg.registration_id,
                         "authorization_seq": ledger_cfg.authorization_seq,
+                        "ledger_instance_id": inst_id,
+                        "main_init_marker_rel_path": main_marker_rel,
                         "dispatches_path": str(ledger_cfg.dispatches_path),
                         "inflight_log_path": str(ledger_cfg.inflight_log_path),
                         "init_marker_path": str(marker_path),
@@ -981,7 +1122,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     with ledger_ctx as ledger:
         if backfill_marker_path is not None:
-            _write_init_marker_atomic(backfill_marker_path, ledger_cfg)
+            inst_id = ledger.ledger_instance_id
+            assert isinstance(inst_id, str)
+            _write_init_marker_atomic(
+                backfill_marker_path,
+                ledger_cfg,
+                ledger_instance_id=inst_id,
+                authorization_seq=ledger.wal_header_authorization_seq,
+                limit_digest=ledger.wal_header_limit_sha256,
+            )
         summary = run_production_evaluation(
             ledger=ledger,
             repo_root=Path(cfg["repo_root"]),

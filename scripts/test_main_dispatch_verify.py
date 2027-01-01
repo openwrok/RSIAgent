@@ -167,6 +167,50 @@ def _init_repo_with_main_dispatches(
     return _init_repo_with_files(repo_dir, files, set_origin_main=set_origin_main)
 
 
+def _commit_ledger_markers_on_main(
+    repo_dir: Path, dl_mod: Any, *items: tuple[Any, Path]
+) -> str:
+    """Commit rsia.ledger_init.v1 markers derived from on-disk WAL headers onto origin/main."""
+    env = _git_env()
+    added_rels: list[str] = []
+    for cfg, inflight_path in items:
+        hdr = dl_mod.read_wal_header_from_disk(
+            inflight_path, expected_budget_line=cfg.budget_line
+        )
+        rel = dl_mod.expected_ledger_init_marker_rel_path(
+            cfg.budget_line, cfg.registration_id
+        )
+        doc = dl_mod.build_ledger_init_marker_payload(
+            cfg,
+            ledger_instance_id=hdr["ledger_instance_id"],
+            authorization_seq=hdr["authorization_seq"],
+            limit_digest=hdr["limit_sha256"],
+        )
+        target = repo_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(dl_mod.canonical_jcs_bytes(doc) + b"\n")
+        added_rels.append(rel)
+    subprocess.run(["git", "-C", str(repo_dir), "add", "--", *added_rels], env=env, check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-q", "-m", "commit ledger-init markers"],
+        env=env,
+        check=True,
+    )
+    sha = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "update-ref", "refs/remotes/origin/main", sha],
+        env=env,
+        check=True,
+    )
+    return sha
+
+
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -617,9 +661,10 @@ class MainDispatchVerifyTests(unittest.TestCase):
                         proxy_c.close()
 
                     # --- Controls: local behind proxy (main==local<proxy) and all 3 equal MUST PASS! ---
+                    sha_b_m = _commit_ledger_markers_on_main(repo_b, self.dl, (cfg_b, cfg_b.inflight_log_path))
                     (repo_b / rel1).write_text(proxy_lines_c[0] + "\n", encoding="utf-8")
                     gate_behind = self.mod.GuardedDispatchGate(
-                        ledger_b, repo_root=repo_b, expected_main_commit=sha_b
+                        ledger_b, repo_root=repo_b, expected_main_commit=sha_b_m
                     )
                     proxy_beh = self._make_proxy(
                         upstream, dispatch_gate=gate_behind, cred=cred, registration_id="reg-p1", run_index=3
@@ -635,7 +680,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     all_cur = (d_b / "dispatches.jsonl").read_text(encoding="utf-8")
                     (repo_b / rel1).write_text(all_cur, encoding="utf-8")
                     gate_eq = self.mod.GuardedDispatchGate(
-                        ledger_b, repo_root=repo_b, expected_main_commit=sha_b
+                        ledger_b, repo_root=repo_b, expected_main_commit=sha_b_m
                     )
                     proxy_eq = self._make_proxy(
                         upstream, dispatch_gate=gate_eq, cred=cred, registration_id="reg-p1", run_index=4
@@ -789,6 +834,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 )
                 ledger = self.dl.HardStopDispatchLedger.initialize_new(cfg)
                 try:
+                    sha = _commit_ledger_markers_on_main(repo, self.dl, (cfg, cfg.inflight_log_path))
                     # 1) Separate ledger_root, main absent, local absent -> MUST PASS and forward 1 request!
                     gate = self.mod.GuardedDispatchGate(ledger, repo_root=repo, expected_main_commit=sha)
                     proxy = self._make_proxy(upstream, dispatch_gate=gate, cred=cred, registration_id="reg-fresh")
@@ -932,6 +978,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 )
                 led_b07 = self.dl.HardStopDispatchLedger.initialize_new(cfg_b07)
                 try:
+                    sha_b07 = _commit_ledger_markers_on_main(repo_b07, self.dl, (cfg_b07, cfg_b07.inflight_log_path))
                     g_b07 = self.mod.GuardedDispatchGate(led_b07, repo_root=repo_b07, expected_main_commit=sha_b07)
                     ctx_b07 = self.mp.PreForwardContext(
                         bound_context=self._make_bound_ctx("reg-a", part="arms", budget_line="B-07"),
@@ -987,6 +1034,7 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 )
                 led_b12 = self.dl.HardStopDispatchLedger.initialize_new(cfg_b12)
                 try:
+                    sha_b12 = _commit_ledger_markers_on_main(repo_b12, self.dl, (cfg_b12, cfg_b12.inflight_log_path))
                     g_b12 = self.mod.GuardedDispatchGate(led_b12, repo_root=repo_b12, expected_main_commit=sha_b12)
                     p_b12 = self._make_proxy(
                         upstream, dispatch_gate=g_b12, cred=cred, registration_id="reg-03", budget_line="B-12"
@@ -1033,6 +1081,22 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 )
                 led_rr = self.dl.HardStopDispatchLedger.initialize_new(cfg_rr)
                 try:
+                    cfg_rr_p1 = self.dl.HardStopConfig(
+                        budget_line="B-01",
+                        authorization_seq=1,
+                        registration_id="reg-01",
+                        limit_total_usd_micros=10_000_000,
+                        part_limits_usd_micros={"smoke": 1_000_000, "pilot": 2_000_000, "canary": 1_000_000, "main": 6_000_000},
+                        dispatches_path=p1_path,
+                        inflight_log_path=p1_path.parent / "inflight.jsonl",
+                        ledger_root=lr_rr,
+                    )
+                    sha_rr = _commit_ledger_markers_on_main(
+                        repo_rr,
+                        self.dl,
+                        (cfg_rr_p1, p1_path.parent / "inflight.jsonl"),
+                        (cfg_rr, cfg_rr.inflight_log_path),
+                    )
                     g_rr = self.mod.GuardedDispatchGate(led_rr, repo_root=repo_rr, expected_main_commit=sha_rr)
                     p_rr = self._make_proxy(upstream, dispatch_gate=g_rr, cred=cred, registration_id="reg-02")
                     p_rr.start()
@@ -1420,6 +1484,9 @@ class MainDispatchVerifyTests(unittest.TestCase):
                             **b02_auth1,
                             **self._auth_files_for_seq2_same_reg("reg-01"),
                         },
+                    )
+                    sha_b02_ok = _commit_ledger_markers_on_main(
+                        repo_b02_ok, self.dl, (led_b02.config, led_b02.config.inflight_log_path)
                     )
                     g_b02_ok = self.mod.GuardedDispatchGate(led_b02, repo_root=repo_b02_ok, expected_main_commit=sha_b02_ok)
                     d_b02_ok = g_b02_ok.before_forward(ctx_b02)
@@ -2588,8 +2655,11 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     self.assertEqual(d_exc2.reason, "main_dispatch_verify_error")
 
                     # Two threads sending first dispatch concurrently must run verification exactly once.
+                    head_sha_m = _commit_ledger_markers_on_main(
+                        repo, self.dl, (ledger1.config, ledger1.config.inflight_log_path)
+                    )
                     g_conc = self.mod.GuardedDispatchGate(
-                        ledger1, repo_root=repo, expected_main_commit=head_sha
+                        ledger1, repo_root=repo, expected_main_commit=head_sha_m
                     )
                     real_verify = self.mod._verify_targets_against_main
                     call_count = 0
@@ -3294,6 +3364,9 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     finally:
                         proxy.close()
 
+                    head_sha = _commit_ledger_markers_on_main(
+                        repo, self.dl, (seq2_cfg, seq2_cfg.inflight_log_path)
+                    )
                     guarded_ok = self.mod.GuardedDispatchGate(
                         ledger2, repo_root=repo, expected_main_commit=head_sha
                     )
@@ -4470,6 +4543,307 @@ class MainDispatchVerifyTests(unittest.TestCase):
                     if p.poll() is None:
                         p.kill()
                         p.wait(timeout=5)
+
+    def test_ledger_instance_id_on_main_enforced_and_rejects_missing_mismatch_reinit_symlink_and_prior_parts(
+        self,
+    ) -> None:
+        """Layer 2: GuardedDispatchGate enforces WAL ledger_instance_id == main ledger-init.json and prior part_names == main."""
+        mp = self.mp
+        dl = self.dl
+
+        def _make_marker_json(
+            cfg: Any,
+            *,
+            instance_id: str,
+            auth_seq: int | None = None,
+            limit_digest: str | None = None,
+            budget_line: str | None = None,
+            registration_id: Any = ...,
+            extra_key: dict[str, Any] | None = None,
+        ) -> str:
+            doc: dict[str, Any] = {
+                "schema": "rsia.ledger_init.v1",
+                "budget_line": cfg.budget_line if budget_line is None else budget_line,
+                "registration_id": cfg.registration_id if registration_id is ... else registration_id,
+                "authorization_seq": cfg.authorization_seq if auth_seq is None else auth_seq,
+                "limit_digest": dl._compute_limit_digest(cfg) if limit_digest is None else limit_digest,
+                "ledger_instance_id": instance_id,
+                "created_at_utc": "2027-01-01T00:00:00Z",
+            }
+            if extra_key:
+                doc.update(extra_key)
+            return json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            lroot = tmp / "ledgers"
+            ldir1 = lroot / "reports" / "gate0" / "g0-inst-1"
+            cfg1 = dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-inst-1",
+                authorization_seq=1,
+                limit_total_usd_micros=10_000_000,
+                part_limits_usd_micros={"smoke": 1_000_000, "main": 9_000_000},
+                dispatches_path=ldir1 / "dispatches.jsonl",
+                inflight_log_path=ldir1 / "inflight.jsonl",
+                ledger_root=lroot,
+            )
+            ld1 = dl.HardStopDispatchLedger.initialize_new(cfg1)
+            self.addCleanup(ld1.close)
+            inst1 = ld1.ledger_instance_id
+            self.assertIsNotNone(inst1)
+            assert isinstance(inst1, str)
+            self.assertEqual(len(inst1), 64)
+            self.assertTrue(dl.is_valid_ledger_instance_id(inst1))
+
+            # Second fresh ledger gets a distinct random ledger_instance_id.
+            ldir1b = lroot / "reports" / "gate0" / "g0-inst-1b"
+            cfg1b = dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-inst-1b",
+                authorization_seq=1,
+                limit_total_usd_micros=10_000_000,
+                part_limits_usd_micros={"smoke": 1_000_000, "main": 9_000_000},
+                dispatches_path=ldir1b / "dispatches.jsonl",
+                inflight_log_path=ldir1b / "inflight.jsonl",
+                ledger_root=lroot,
+            )
+            with dl.HardStopDispatchLedger.initialize_new(cfg1b) as ld1b:
+                self.assertNotEqual(ld1b.ledger_instance_id, inst1)
+
+            auth1_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-inst-1", authorization_seq=1)
+            auth1_json = _make_auth_json(
+                budget_line="B-01",
+                registration_id="g0-inst-1",
+                attempt=1,
+                authorization_seq=1,
+                limit_usd_micros=10_000_000,
+                part_limits={"smoke": 1_000_000, "main": 9_000_000},
+            )
+            marker1_rel = "reports/gate0/g0-inst-1/ledger-init.json"
+            ctx1 = mp.PreForwardContext(
+                bound_context=mp.BoundDispatchContext(
+                    budget_line="B-01",
+                    registration_id="g0-inst-1",
+                    preimage=mp.ArmRunPreimage("g0-inst-1", "c1", "Mem-Min", None, 0, 0),
+                    part="main",
+                    attempt_no=0,
+                    c_cap_usd_micros=1_000_000,
+                ),
+                reserve_u=50_000,
+            )
+
+            # 1) Missing ledger-init.json on origin/main MUST refuse.
+            repo_missing = tmp / "repo-missing"
+            sha_missing = _init_repo_with_files(repo_missing, {auth1_rel: auth1_json})
+            g_missing = self.mod.GuardedDispatchGate(ld1, repo_root=repo_missing, expected_main_commit=sha_missing)
+            d_missing = g_missing.before_forward(ctx1)
+            self.assertFalse(d_missing.allowed)
+            self.assertEqual(d_missing.http_status, 403)
+            self.assertEqual(d_missing.reason, "main_dispatch_mismatch")
+
+            # 2) Matching ledger-init.json on origin/main MUST allow and record ledger_instance.
+            repo_ok = tmp / "repo-ok"
+            sha_ok = _init_repo_with_files(
+                repo_ok,
+                {
+                    auth1_rel: auth1_json,
+                    marker1_rel: _make_marker_json(cfg1, instance_id=inst1),
+                },
+            )
+            g_ok = self.mod.GuardedDispatchGate(ld1, repo_root=repo_ok, expected_main_commit=sha_ok)
+            d_ok = g_ok.before_forward(ctx1)
+            self.assertTrue(d_ok.allowed, f"expected allow, got refusal={g_ok.refusal_error!r}")
+            assert g_ok.verification_report is not None
+            self.assertEqual(g_ok.verification_report["ledger_instance"]["ledger_instance_id"], inst1)
+            g_ok.after_settle(ctx1, d_ok.token, settled_usd_micros=100, settled_by="usage", terminal_reason="completed")
+
+            # 3) Machine-replacement attack: fresh initialize_new produces a different ledger_instance_id -> REFUSED!
+            lroot_fresh = tmp / "fresh-machine-ledgers"
+            ldir_fresh = lroot_fresh / "reports" / "gate0" / "g0-inst-1"
+            cfg_fresh = dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-inst-1",
+                authorization_seq=1,
+                limit_total_usd_micros=10_000_000,
+                part_limits_usd_micros={"smoke": 1_000_000, "main": 9_000_000},
+                dispatches_path=ldir_fresh / "dispatches.jsonl",
+                inflight_log_path=ldir_fresh / "inflight.jsonl",
+                ledger_root=lroot_fresh,
+            )
+            with dl.HardStopDispatchLedger.initialize_new(cfg_fresh) as ld_fresh:
+                self.assertNotEqual(ld_fresh.ledger_instance_id, inst1)
+                g_fresh = self.mod.GuardedDispatchGate(ld_fresh, repo_root=repo_ok, expected_main_commit=sha_ok)
+                d_fresh = g_fresh.before_forward(ctx1)
+                self.assertFalse(d_fresh.allowed)
+                self.assertEqual(d_fresh.http_status, 403)
+                self.assertIn("ledger_instance_id", str(g_fresh.refusal_error))
+
+            # 4) Tampered ledger-init.json variants on origin/main MUST all refuse.
+            bad_markers = {
+                "wrong_instance": _make_marker_json(cfg1, instance_id=("0" if inst1[0] != "0" else "1") + inst1[1:]),
+                "wrong_limit_digest": _make_marker_json(cfg1, instance_id=inst1, limit_digest="0" * 64),
+                "wrong_seq": _make_marker_json(cfg1, instance_id=inst1, auth_seq=2),
+                "wrong_line": _make_marker_json(cfg1, instance_id=inst1, budget_line="B-02"),
+                "wrong_reg": _make_marker_json(cfg1, instance_id=inst1, registration_id="g0-other"),
+                "extra_key": _make_marker_json(cfg1, instance_id=inst1, extra_key={"extra": 1}),
+                "corrupt_json": "{not-json\n",
+            }
+            for tag, bad_content in bad_markers.items():
+                with self.subTest(bad_main_marker=tag):
+                    r_bad = tmp / f"repo-bad-{tag}"
+                    s_bad = _init_repo_with_files(r_bad, {auth1_rel: auth1_json, marker1_rel: bad_content})
+                    g_bad = self.mod.GuardedDispatchGate(ld1, repo_root=r_bad, expected_main_commit=s_bad)
+                    dec = g_bad.before_forward(ctx1)
+                    self.assertFalse(dec.allowed)
+                    self.assertEqual(dec.http_status, 403)
+
+            # 5) Symlinked ledger-init.json on origin/main MUST refuse.
+            repo_sym = tmp / "repo-sym-marker"
+            env = _git_env()
+            repo_sym.mkdir()
+            subprocess.run(["git", "init", "-b", "main", "-q", str(repo_sym)], env=env, check=True)
+            (repo_sym / auth1_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo_sym / auth1_rel).write_text(auth1_json, encoding="utf-8")
+            (repo_sym / "real-marker.json").write_text(_make_marker_json(cfg1, instance_id=inst1), encoding="utf-8")
+            sym_m = repo_sym / marker1_rel
+            sym_m.parent.mkdir(parents=True, exist_ok=True)
+            sym_m.symlink_to("../../../real-marker.json")
+            subprocess.run(["git", "-C", str(repo_sym), "add", "-A"], env=env, check=True)
+            subprocess.run(["git", "-C", str(repo_sym), "commit", "-q", "-m", "sym marker"], env=env, check=True)
+            sha_sym = subprocess.run(
+                ["git", "-C", str(repo_sym), "rev-parse", "HEAD"], env=env, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            subprocess.run(["git", "-C", str(repo_sym), "update-ref", "refs/remotes/origin/main", sha_sym], env=env, check=True)
+            g_sym = self.mod.GuardedDispatchGate(ld1, repo_root=repo_sym, expected_main_commit=sha_sym)
+            d_sym = g_sym.before_forward(ctx1)
+            self.assertFalse(d_sym.allowed)
+            self.assertEqual(d_sym.http_status, 403)
+
+            # 6) Prior part_names mismatch against origin/main prior authorization MUST refuse.
+            ld1.stop_dispatch(reason="reauth")
+            ld1.prior_sum()
+            ld1.close()
+            ldir2 = lroot / "reports" / "gate0" / "g0-inst-2"
+            cfg2_bad_parts = dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-inst-2",
+                authorization_seq=2,
+                limit_total_usd_micros=10_000_000,
+                part_limits_usd_micros={"smoke": 1_000_000, "main": 9_000_000},
+                dispatches_path=ldir2 / "dispatches.jsonl",
+                inflight_log_path=ldir2 / "inflight.jsonl",
+                ledger_root=lroot,
+                prior_authorizations=(
+                    dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=ldir1 / "dispatches.jsonl",
+                        part_names=("main",),  # Missing "smoke" from main's seq=1 auth!
+                        registration_id="g0-inst-1",
+                    ),
+                ),
+            )
+            with dl.HardStopDispatchLedger.initialize_new(cfg2_bad_parts) as ld2_bp:
+                inst2 = ld2_bp.ledger_instance_id
+                assert isinstance(inst2, str)
+                auth2_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-inst-2", authorization_seq=2)
+                auth2_json = _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="g0-inst-2",
+                    attempt=1,
+                    authorization_seq=2,
+                    limit_usd_micros=10_000_000,
+                    part_limits={"smoke": 1_000_000, "main": 9_000_000},
+                )
+                repo_s2 = tmp / "repo-s2-parts"
+                sha_s2 = _init_repo_with_files(
+                    repo_s2,
+                    {
+                        auth1_rel: auth1_json,
+                        auth2_rel: auth2_json,
+                        "reports/gate0/g0-inst-1/dispatches.jsonl": (ldir1 / "dispatches.jsonl").read_text(encoding="utf-8"),
+                        marker1_rel: _make_marker_json(cfg1, instance_id=inst1),
+                        "reports/gate0/g0-inst-2/ledger-init.json": _make_marker_json(cfg2_bad_parts, instance_id=inst2),
+                    },
+                )
+                ctx2 = mp.PreForwardContext(
+                    bound_context=mp.BoundDispatchContext(
+                        budget_line="B-01",
+                        registration_id="g0-inst-2",
+                        preimage=mp.ArmRunPreimage("g0-inst-2", "c2", "Mem-Min", None, 0, 0),
+                        part="main",
+                        attempt_no=0,
+                        c_cap_usd_micros=1_000_000,
+                    ),
+                    reserve_u=50_000,
+                )
+                g_bp = self.mod.GuardedDispatchGate(ld2_bp, repo_root=repo_s2, expected_main_commit=sha_s2)
+                d_bp = g_bp.before_forward(ctx2)
+                self.assertFalse(d_bp.allowed)
+                self.assertEqual(d_bp.http_status, 403)
+                self.assertIn("part_names", str(g_bp.refusal_error))
+
+            # 7) External prior directory with missing or mismatched prior ledger-init.json on origin/main MUST refuse!
+            ldir2_ok = lroot / "reports" / "gate0" / "g0-inst-2-ok"
+            cfg2_ok = dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-inst-2-ok",
+                authorization_seq=2,
+                limit_total_usd_micros=10_000_000,
+                part_limits_usd_micros={"smoke": 1_000_000, "main": 9_000_000},
+                dispatches_path=ldir2_ok / "dispatches.jsonl",
+                inflight_log_path=ldir2_ok / "inflight.jsonl",
+                ledger_root=lroot,
+                prior_authorizations=(
+                    dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=ldir1 / "dispatches.jsonl",
+                        part_names=("main", "smoke"),
+                        registration_id="g0-inst-1",
+                    ),
+                ),
+            )
+            # Clear prior successor marker from step 6 so cfg2_ok can claim g0-inst-1 cleanly.
+            for sm in ldir1.glob(".dispatch-successor-*"):
+                sm.unlink()
+            with dl.HardStopDispatchLedger.initialize_new(cfg2_ok) as ld2_ok:
+                inst2_ok = ld2_ok.ledger_instance_id
+                assert isinstance(inst2_ok, str)
+                auth2_ok_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-inst-2-ok", authorization_seq=2)
+                auth2_ok_json = _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="g0-inst-2-ok",
+                    attempt=1,
+                    authorization_seq=2,
+                    limit_usd_micros=10_000_000,
+                    part_limits={"smoke": 1_000_000, "main": 9_000_000},
+                )
+                repo_no_prior_m = tmp / "repo-s2-no-prior-marker"
+                sha_npm = _init_repo_with_files(
+                    repo_no_prior_m,
+                    {
+                        auth1_rel: auth1_json,
+                        auth2_ok_rel: auth2_ok_json,
+                        "reports/gate0/g0-inst-1/dispatches.jsonl": (ldir1 / "dispatches.jsonl").read_text(encoding="utf-8"),
+                        "reports/gate0/g0-inst-2-ok/ledger-init.json": _make_marker_json(cfg2_ok, instance_id=inst2_ok),
+                    },
+                )
+                ctx2_ok = mp.PreForwardContext(
+                    bound_context=mp.BoundDispatchContext(
+                        budget_line="B-01",
+                        registration_id="g0-inst-2-ok",
+                        preimage=mp.ArmRunPreimage("g0-inst-2-ok", "c2b", "Mem-Min", None, 0, 0),
+                        part="main",
+                        attempt_no=0,
+                        c_cap_usd_micros=1_000_000,
+                    ),
+                    reserve_u=50_000,
+                )
+                g_npm = self.mod.GuardedDispatchGate(ld2_ok, repo_root=repo_no_prior_m, expected_main_commit=sha_npm)
+                d_npm = g_npm.before_forward(ctx2_ok)
+                self.assertFalse(d_npm.allowed)
+                self.assertEqual(d_npm.http_status, 403)
+                self.assertIn("prior ledger-init.json", str(g_npm.refusal_error))
 
 
 if __name__ == "__main__":

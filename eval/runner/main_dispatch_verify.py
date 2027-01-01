@@ -52,6 +52,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import hmac
 import importlib.util
 import os
 from pathlib import Path, PurePosixPath
@@ -1202,10 +1203,13 @@ def _verify_series_authorizations_on_main(
                 f"on {MAIN_REF} ({rel}); refusing dispatch under superseded seq={config.authorization_seq}"
             )
 
-    # Step 4: Every prior j in 1..k-1 of the same series MUST exist uniquely and match config registration_id.
+    # Step 4: Every prior j in 1..k-1 of the same series MUST exist uniquely and match config registration_id and part_names.
     prior_reg_by_seq = {
         spec.authorization_seq: _prior_registration_id(config, spec)
         for spec in config.prior_authorizations
+    }
+    prior_spec_by_seq = {
+        spec.authorization_seq: spec for spec in config.prior_authorizations
     }
     for prior_seq in range(1, config.authorization_seq):
         prior_matches = [
@@ -1224,6 +1228,20 @@ def _verify_series_authorizations_on_main(
             raise MainDispatchMismatchError(
                 f"series {series!r} prior seq={prior_seq} authorization on {MAIN_REF} ({prior_rel}) "
                 f"has registration_id={prior_doc['registration_id']!r}, expected {expected_reg!r}"
+            )
+        prior_parts = _parse_authorization_parts(prior_doc, rel=prior_rel)
+        prior_spec = prior_spec_by_seq.get(prior_seq)
+        if prior_spec is None:
+            raise MainDispatchMismatchError(
+                f"missing prior authorization spec for seq={prior_seq}"
+            )
+        if len(prior_spec.part_names) != len(set(prior_spec.part_names)) or set(
+            prior_spec.part_names
+        ) != set(prior_parts.keys()):
+            raise MainDispatchMismatchError(
+                f"series {series!r} prior seq={prior_seq} part_names {prior_spec.part_names!r} "
+                f"do not match authorization on {MAIN_REF} ({prior_rel}): "
+                f"{sorted(prior_parts.keys())!r}"
             )
 
     # Step 5: Current authorization file total limit and parts MUST match HardStopConfig exactly.
@@ -1244,6 +1262,497 @@ def _verify_series_authorizations_on_main(
         "series": series,
         "current_authorization_path": current_rel,
         "checked_authorization_files": len(auth_docs),
+    }
+
+
+def _normalize_repo_rel_auth_path(repo_root: Path, authorization_file: Path | str) -> str:
+    repo_root_resolved = Path(repo_root).resolve()
+    raw = Path(authorization_file)
+    if raw.is_absolute():
+        try:
+            rel = raw.resolve().relative_to(repo_root_resolved).as_posix()
+        except ValueError as exc:
+            raise MainDispatchUnreadableError(
+                f"authorization_file {authorization_file!r} is outside repo_root {repo_root_resolved}"
+            ) from exc
+    else:
+        rel = raw.as_posix().lstrip("./")
+    return _validate_rel_path(rel)
+
+
+def _read_local_authorization_doc(repo_root: Path, auth_rel: str) -> dict[str, Any]:
+    local_path = Path(repo_root).resolve() / auth_rel
+    raw = _read_regular_file_bytes(local_path, label="local authorization file")
+    try:
+        doc = dispatch_ledger._strict_json_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise MainDispatchMismatchError(
+            f"local:{auth_rel}: invalid strict JSON in authorization file: {exc}"
+        ) from exc
+    if not isinstance(doc, dict):
+        raise MainDispatchMismatchError(
+            f"local:{auth_rel}: authorization file must be a JSON object"
+        )
+    for key in ("budget_line", "attempt", "registration_id", "authorization_seq"):
+        if key not in doc:
+            raise MainDispatchMismatchError(
+                f"local:{auth_rel}: authorization file missing required key {key!r}"
+            )
+    line = doc["budget_line"]
+    attempt = doc["attempt"]
+    reg_id = doc["registration_id"]
+    seq = doc["authorization_seq"]
+    if type(line) is not str or not line:
+        raise MainDispatchMismatchError(f"local:{auth_rel}: invalid budget_line {line!r}")
+    if line in dispatch_ledger.GATE0_BUDGET_LINES:
+        if type(attempt) is not int or attempt < 1:
+            raise MainDispatchMismatchError(
+                f"local:{auth_rel}: Gate 0 authorization requires positive integer attempt, got {attempt!r}"
+            )
+    else:
+        if attempt is not None:
+            raise MainDispatchMismatchError(
+                f"local:{auth_rel}: non-Gate0 authorization requires attempt=null, got {attempt!r}"
+            )
+    if reg_id is not None and (type(reg_id) is not str or not reg_id):
+        raise MainDispatchMismatchError(f"local:{auth_rel}: invalid registration_id {reg_id!r}")
+    if type(seq) is not int or seq < 1:
+        raise MainDispatchMismatchError(f"local:{auth_rel}: invalid authorization_seq {seq!r}")
+    return doc
+
+
+def _resolve_series_for_auth(
+    *,
+    repo_root: Path,
+    auth_docs: Sequence[tuple[str, dict[str, Any]]],
+    budget_line: str,
+    registration_id: str | None,
+    authorization_seq: int,
+    authorization_file: Path | str | None,
+) -> tuple[tuple[str, int | None], tuple[str, dict[str, Any]] | None]:
+    main_matches = [
+        (rel, doc)
+        for rel, doc in auth_docs
+        if doc["budget_line"] == budget_line
+        and doc["registration_id"] == registration_id
+        and doc["authorization_seq"] == authorization_seq
+    ]
+    if len(main_matches) > 1:
+        raise MainDispatchMismatchError(
+            f"multiple authorization files on {MAIN_REF} for "
+            f"({budget_line}, {registration_id!r}, seq={authorization_seq}): {len(main_matches)}"
+        )
+    if len(main_matches) == 1:
+        return _series_key(main_matches[0][1]), main_matches[0]
+    if budget_line not in dispatch_ledger.GATE0_BUDGET_LINES:
+        return (budget_line, None), None
+    if authorization_file is None:
+        raise MainDispatchUnreadableError(
+            f"authorization_file is required to resolve Gate 0 series attempt for "
+            f"({budget_line}, {registration_id!r}, seq={authorization_seq})"
+        )
+    auth_rel = _normalize_repo_rel_auth_path(repo_root, authorization_file)
+    local_doc = _read_local_authorization_doc(repo_root, auth_rel)
+    if (
+        local_doc["budget_line"] != budget_line
+        or local_doc["registration_id"] != registration_id
+        or local_doc["authorization_seq"] != authorization_seq
+    ):
+        raise MainDispatchMismatchError(
+            f"local:{auth_rel}: authorization identity does not match "
+            f"({budget_line}, {registration_id!r}, seq={authorization_seq})"
+        )
+    return _series_key(local_doc), None
+
+
+def load_prior_part_names_from_main(
+    *,
+    repo_root: Path,
+    budget_line: str,
+    registration_id: str | None,
+    authorization_seq: int,
+    authorization_file: Path | str | None,
+    prior_entries: Sequence[tuple[int, str | None]],
+) -> tuple[dict[int, tuple[str, ...]], str]:
+    """Derive prior authorization part_names exclusively from authorization files on origin/main."""
+    repo_p = Path(repo_root)
+    object_dirs = _verify_git_repo_integrity(repo_p)
+    main_commit = _resolve_main_commit(repo_p)
+    tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
+    root_tree_oid = _extract_verified_root_tree(repo_p, object_dirs, main_commit, tree_cache)
+    auth_docs = _read_and_parse_main_authorizations(
+        repo_p,
+        main_commit,
+        object_dirs=object_dirs,
+        root_tree_oid=root_tree_oid,
+        tree_cache=tree_cache,
+    )
+    series, _main_cur = _resolve_series_for_auth(
+        repo_root=repo_p,
+        auth_docs=auth_docs,
+        budget_line=budget_line,
+        registration_id=registration_id,
+        authorization_seq=authorization_seq,
+        authorization_file=authorization_file,
+    )
+    parts_by_seq: dict[int, tuple[str, ...]] = {}
+    for prior_seq, expected_prior_reg in prior_entries:
+        prior_matches = [
+            (rel, doc)
+            for rel, doc in auth_docs
+            if _series_key(doc) == series and doc["authorization_seq"] == prior_seq
+        ]
+        if len(prior_matches) != 1:
+            raise MainDispatchMismatchError(
+                f"series {series!r} expected exactly 1 prior authorization file for seq={prior_seq} "
+                f"on {MAIN_REF}, found {len(prior_matches)}"
+            )
+        prior_rel, prior_doc = prior_matches[0]
+        if prior_doc["registration_id"] != expected_prior_reg:
+            raise MainDispatchMismatchError(
+                f"series {series!r} prior seq={prior_seq} authorization on {MAIN_REF} ({prior_rel}) "
+                f"has registration_id={prior_doc['registration_id']!r}, expected {expected_prior_reg!r}"
+            )
+        prior_parts = _parse_authorization_parts(prior_doc, rel=prior_rel)
+        parts_by_seq[prior_seq] = tuple(sorted(prior_parts.keys()))
+    return parts_by_seq, main_commit
+
+
+def verify_main_authorization_series_for_init(
+    *,
+    repo_root: Path,
+    config: Any,
+    authorization_file: Path | str,
+    require_marker_absent_on_main: bool,
+    existing_ledger_instance_id: str | None = None,
+    existing_wal_header_seq: int | None = None,
+    existing_wal_header_limit_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Verify origin/main authorization series and marker state BEFORE ledger initialization/backfill."""
+    repo_p = Path(repo_root)
+    object_dirs = _verify_git_repo_integrity(repo_p)
+    main_commit = _resolve_main_commit(repo_p)
+    tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
+    root_tree_oid = _extract_verified_root_tree(repo_p, object_dirs, main_commit, tree_cache)
+    auth_docs = _read_and_parse_main_authorizations(
+        repo_p,
+        main_commit,
+        object_dirs=object_dirs,
+        root_tree_oid=root_tree_oid,
+        tree_cache=tree_cache,
+    )
+    auth_rel = _normalize_repo_rel_auth_path(repo_p, authorization_file)
+    main_matches = [
+        (rel, doc)
+        for rel, doc in auth_docs
+        if doc["budget_line"] == config.budget_line
+        and doc["registration_id"] == config.registration_id
+        and doc["authorization_seq"] == config.authorization_seq
+    ]
+    if len(main_matches) > 1:
+        raise MainDispatchMismatchError(
+            f"expected at most 1 authorization file on {MAIN_REF} for "
+            f"({config.budget_line}, {config.registration_id!r}, seq={config.authorization_seq}), "
+            f"found {len(main_matches)}"
+        )
+
+    if len(main_matches) == 1:
+        current_rel, current_doc = main_matches[0]
+        if current_rel != auth_rel:
+            raise MainDispatchMismatchError(
+                f"authorization_file {auth_rel!r} does not match {MAIN_REF} authorization path {current_rel!r}"
+            )
+        series = _series_key(current_doc)
+        auth_src_label = f"main:{current_rel}"
+    else:
+        current_doc = _read_local_authorization_doc(repo_p, auth_rel)
+        if (
+            current_doc["budget_line"] != config.budget_line
+            or current_doc["registration_id"] != config.registration_id
+            or current_doc["authorization_seq"] != config.authorization_seq
+        ):
+            raise MainDispatchMismatchError(
+                f"local:{auth_rel}: authorization identity does not match ledger config "
+                f"({config.budget_line}, {config.registration_id!r}, seq={config.authorization_seq})"
+            )
+        series = _series_key(current_doc)
+        auth_src_label = f"local:{auth_rel}"
+        for rel, doc in auth_docs:
+            if _series_key(doc) == series and doc["authorization_seq"] == config.authorization_seq:
+                raise MainDispatchMismatchError(
+                    f"series {series!r} already has authorization seq={config.authorization_seq} "
+                    f"on {MAIN_REF} ({rel}, registration_id={doc['registration_id']!r}); refusing init"
+                )
+
+    auth_limit = current_doc.get("limit_usd_micros")
+    if type(auth_limit) is not int or auth_limit < 1 or auth_limit != config.limit_total_usd_micros:
+        raise MainDispatchMismatchError(
+            f"{auth_src_label}: limit_usd_micros={auth_limit!r} does not match "
+            f"ledger config limit_total_usd_micros={config.limit_total_usd_micros}"
+        )
+    auth_parts = _parse_authorization_parts(current_doc, rel=auth_src_label)
+    if auth_parts != dict(config.part_limits_usd_micros):
+        raise MainDispatchMismatchError(
+            f"{auth_src_label}: authorization parts {auth_parts!r} do not match "
+            f"ledger config part_limits_usd_micros {dict(config.part_limits_usd_micros)!r}"
+        )
+
+    # Refuse if ANY successor (> k) already exists in this series on origin/main.
+    for rel, doc in auth_docs:
+        if _series_key(doc) == series and doc["authorization_seq"] > config.authorization_seq:
+            raise MainDispatchMismatchError(
+                f"series {series!r} already has successor authorization seq={doc['authorization_seq']} "
+                f"on {MAIN_REF} ({rel}); refusing init for superseded seq={config.authorization_seq}"
+            )
+
+    # Require every prior 1..k-1 in this series to exist uniquely on origin/main with matching reg & parts.
+    prior_reg_by_seq = {
+        spec.authorization_seq: _prior_registration_id(config, spec)
+        for spec in config.prior_authorizations
+    }
+    prior_spec_by_seq = {
+        spec.authorization_seq: spec for spec in config.prior_authorizations
+    }
+    for prior_seq in range(1, config.authorization_seq):
+        prior_matches = [
+            (rel, doc)
+            for rel, doc in auth_docs
+            if _series_key(doc) == series and doc["authorization_seq"] == prior_seq
+        ]
+        if len(prior_matches) != 1:
+            raise MainDispatchMismatchError(
+                f"series {series!r} expected exactly 1 prior authorization file for seq={prior_seq} "
+                f"on {MAIN_REF} before init, found {len(prior_matches)}"
+            )
+        prior_rel, prior_doc = prior_matches[0]
+        expected_reg = prior_reg_by_seq.get(prior_seq)
+        if prior_doc["registration_id"] != expected_reg:
+            raise MainDispatchMismatchError(
+                f"series {series!r} prior seq={prior_seq} on {MAIN_REF} ({prior_rel}) "
+                f"has registration_id={prior_doc['registration_id']!r}, expected {expected_reg!r}"
+            )
+        prior_parts = _parse_authorization_parts(prior_doc, rel=prior_rel)
+        prior_spec = prior_spec_by_seq.get(prior_seq)
+        if prior_spec is None or set(prior_spec.part_names) != set(prior_parts.keys()):
+            raise MainDispatchMismatchError(
+                f"series {series!r} prior seq={prior_seq} part_names do not match {MAIN_REF} ({prior_rel})"
+            )
+
+    # Check ledger-init.json and dispatches.jsonl on origin/main.
+    marker_rel = dispatch_ledger.expected_ledger_init_marker_rel_path(
+        config.budget_line, config.registration_id
+    )
+    main_marker_blob = _read_blob_from_main(
+        repo_p,
+        main_commit,
+        marker_rel,
+        required=False,
+        object_dirs=object_dirs,
+        root_tree_oid=root_tree_oid,
+        tree_cache=tree_cache,
+    )
+    if require_marker_absent_on_main:
+        if main_marker_blob is not None:
+            raise MainDispatchMismatchError(
+                f"ledger lost: {marker_rel} is already registered on {MAIN_REF}; "
+                "refusing to initialize a fresh ledger instance; "
+                "stop dispatch under this authorization and escalate for ruling"
+            )
+        disp_rel = (
+            dispatch_ledger.expected_dispatch_relative_dir(
+                config.budget_line, config.registration_id
+            )
+            / "dispatches.jsonl"
+        ).as_posix()
+        main_disp_blob = _read_blob_from_main(
+            repo_p,
+            main_commit,
+            disp_rel,
+            required=False,
+            object_dirs=object_dirs,
+            root_tree_oid=root_tree_oid,
+            tree_cache=tree_cache,
+        )
+        if main_disp_blob is not None:
+            _prior, main_rows = _parse_dispatch_lines(
+                main_disp_blob,
+                authorization_seq=config.authorization_seq,
+                label=f"main:{disp_rel}",
+                allow_current_seq_rows=True,
+            )
+            if any(r["authorization_seq"] >= config.authorization_seq for r in main_rows):
+                raise MainDispatchMismatchError(
+                    f"ledger lost: {MAIN_REF}:{disp_rel} already contains spend for "
+                    f"authorization_seq >= {config.authorization_seq}; "
+                    "stop dispatch under this authorization and escalate for ruling"
+                )
+    elif main_marker_blob is not None and existing_ledger_instance_id is not None:
+        try:
+            marker_doc = dispatch_ledger._strict_json_loads(main_marker_blob.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise MainDispatchMismatchError(
+                f"main:{marker_rel}: invalid strict JSON in init marker: {exc}"
+            ) from exc
+        try:
+            dispatch_ledger.validate_ledger_init_marker_doc(
+                marker_doc,
+                expected_budget_line=config.budget_line,
+                expected_registration_id=config.registration_id,
+                expected_max_seq=config.authorization_seq,
+                expected_wal_header_seq=existing_wal_header_seq,
+                expected_wal_header_limit_sha256=existing_wal_header_limit_sha256,
+                expected_ledger_instance_id=existing_ledger_instance_id,
+                source_label=f"main:{marker_rel}",
+            )
+        except _dispatch_ledger_classes("LedgerError") as exc:
+            raise MainDispatchMismatchError(str(exc)) from exc
+
+    return {
+        "main_commit": main_commit,
+        "series": series,
+        "authorization_on_main": len(main_matches) == 1,
+        "marker_on_main": main_marker_blob is not None,
+        "marker_rel_path": marker_rel,
+    }
+
+
+def _verify_ledger_instance_on_main(
+    *,
+    repo_root: Path,
+    main_commit: str,
+    inner_ledger: Any,
+    object_dirs: Sequence[Path],
+    root_tree_oid: str,
+    tree_cache: dict[str, dict[str, tuple[str, str]]],
+) -> dict[str, Any]:
+    """Verify local WAL header ledger_instance_id matches committed ledger-init.json on origin/main."""
+    cfg = inner_ledger.config
+    with inner_ledger._lock:
+        if inner_ledger.damaged or not inner_ledger.backfill_done:
+            raise MainDispatchUnreadableError(
+                "inner HardStopDispatchLedger is damaged or has not completed recover()"
+            )
+        try:
+            inner_ledger._verify_pinned_locked(inner_ledger._pinned_inflight, "inflight.jsonl")
+        except _dispatch_ledger_classes("LedgerError") as exc:
+            raise MainDispatchMismatchError(
+                f"inner ledger pinned inflight.jsonl changed on disk: {exc}"
+            ) from exc
+        mem_instance_id = inner_ledger._ledger_instance_id
+        mem_hdr_seq = inner_ledger._wal_header_authorization_seq
+        mem_hdr_limit = inner_ledger._wal_header_limit_sha256
+
+    if not dispatch_ledger.is_valid_ledger_instance_id(mem_instance_id):
+        raise MainDispatchMismatchError(
+            "inner ledger missing valid in-memory WAL ledger_instance_id"
+        )
+    assert isinstance(mem_instance_id, str)
+    try:
+        disk_hdr = dispatch_ledger.read_wal_header_from_disk(
+            cfg.inflight_log_path, expected_budget_line=cfg.budget_line
+        )
+    except _dispatch_ledger_classes("LedgerError") as exc:
+        raise MainDispatchMismatchError(f"local WAL header unreadable/invalid: {exc}") from exc
+
+    if (
+        not hmac.compare_digest(disk_hdr["ledger_instance_id"], mem_instance_id)
+        or disk_hdr["authorization_seq"] != mem_hdr_seq
+        or not hmac.compare_digest(disk_hdr["limit_sha256"], str(mem_hdr_limit))
+    ):
+        raise MainDispatchMismatchError(
+            "on-disk WAL header ledger_instance_id diverges from inner ledger memory"
+        )
+
+    marker_rel = dispatch_ledger.expected_ledger_init_marker_rel_path(
+        cfg.budget_line, cfg.registration_id
+    )
+    marker_blob = _read_blob_from_main(
+        repo_root,
+        main_commit,
+        marker_rel,
+        required=False,
+        object_dirs=object_dirs,
+        root_tree_oid=root_tree_oid,
+        tree_cache=tree_cache,
+    )
+    if marker_blob is None:
+        raise MainDispatchMismatchError(
+            f"missing committed ledger-init.json on {MAIN_REF} ({main_commit[:12]}): {marker_rel}"
+        )
+    try:
+        marker_doc = dispatch_ledger._strict_json_loads(marker_blob.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise MainDispatchMismatchError(
+            f"main:{marker_rel}: invalid strict JSON in committed init marker: {exc}"
+        ) from exc
+    try:
+        dispatch_ledger.validate_ledger_init_marker_doc(
+            marker_doc,
+            expected_budget_line=cfg.budget_line,
+            expected_registration_id=cfg.registration_id,
+            expected_max_seq=cfg.authorization_seq,
+            expected_wal_header_seq=disk_hdr["authorization_seq"],
+            expected_wal_header_limit_sha256=disk_hdr["limit_sha256"],
+            expected_ledger_instance_id=disk_hdr["ledger_instance_id"],
+            source_label=f"main:{marker_rel}",
+        )
+    except _dispatch_ledger_classes("LedgerError") as exc:
+        raise MainDispatchMismatchError(str(exc)) from exc
+
+    # Also verify external prior directories' committed ledger-init.json against their WAL headers.
+    current_dir_resolved = cfg.dispatches_path.parent.resolve()
+    checked_prior_markers: set[str] = set()
+    for spec in sorted(cfg.prior_authorizations, key=lambda s: s.authorization_seq):
+        if spec.dispatches_path.parent.resolve() == current_dir_resolved:
+            continue
+        prior_reg = _prior_registration_id(cfg, spec)
+        prior_marker_rel = dispatch_ledger.expected_ledger_init_marker_rel_path(
+            cfg.budget_line, prior_reg
+        )
+        if prior_marker_rel in checked_prior_markers:
+            continue
+        prior_blob = _read_blob_from_main(
+            repo_root,
+            main_commit,
+            prior_marker_rel,
+            required=False,
+            object_dirs=object_dirs,
+            root_tree_oid=root_tree_oid,
+            tree_cache=tree_cache,
+        )
+        if prior_blob is None:
+            raise MainDispatchMismatchError(
+                f"missing committed prior ledger-init.json on {MAIN_REF}: {prior_marker_rel}"
+            )
+        try:
+            prior_marker_doc = dispatch_ledger._strict_json_loads(prior_blob.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise MainDispatchMismatchError(
+                f"main:{prior_marker_rel}: invalid strict JSON in prior init marker: {exc}"
+            ) from exc
+        try:
+            prior_wal_hdr = dispatch_ledger.read_wal_header_from_disk(
+                spec.resolved_inflight_path, expected_budget_line=cfg.budget_line
+            )
+            dispatch_ledger.validate_ledger_init_marker_doc(
+                prior_marker_doc,
+                expected_budget_line=cfg.budget_line,
+                expected_registration_id=prior_reg,
+                expected_max_seq=spec.authorization_seq,
+                expected_wal_header_seq=prior_wal_hdr["authorization_seq"],
+                expected_wal_header_limit_sha256=prior_wal_hdr["limit_sha256"],
+                expected_ledger_instance_id=prior_wal_hdr["ledger_instance_id"],
+                source_label=f"main:{prior_marker_rel}",
+            )
+        except _dispatch_ledger_classes("LedgerError") as exc:
+            raise MainDispatchMismatchError(str(exc)) from exc
+        checked_prior_markers.add(prior_marker_rel)
+
+    return {
+        "marker_path": marker_rel,
+        "ledger_instance_id": disk_hdr["ledger_instance_id"],
+        "wal_header_authorization_seq": disk_hdr["authorization_seq"],
+        "checked_prior_markers": sorted(checked_prior_markers),
     }
 
 
@@ -1612,6 +2121,20 @@ class GuardedDispatchGate:
                         config=self._inner_gate.config,
                     )
                     report["series_authorization"] = series_info
+                    obj_dirs = _verify_git_repo_integrity(self._repo_root)
+                    t_cache: dict[str, dict[str, tuple[str, str]]] = {}
+                    r_tree = _extract_verified_root_tree(
+                        self._repo_root, obj_dirs, report["main_commit"], t_cache
+                    )
+                    ledger_inst_info = _verify_ledger_instance_on_main(
+                        repo_root=self._repo_root,
+                        main_commit=report["main_commit"],
+                        inner_ledger=self._inner_gate,
+                        object_dirs=obj_dirs,
+                        root_tree_oid=r_tree,
+                        tree_cache=t_cache,
+                    )
+                    report["ledger_instance"] = ledger_inst_info
                     self._verify_inner_ledger_matches_disk(proxy_rows_by_resolved)
                 except MainDispatchUnreadableError as exc:
                     self._refusal_error = exc
