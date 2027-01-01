@@ -593,7 +593,7 @@ occurrence_time = "issued_at_ms:ms"
 
 [[format]]
 schema = "rsia.memory_policy_enablement.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "policy_enablements"
 cleanup = "keep_metadata"
@@ -1113,3 +1113,8 @@ anchor = "plan2:RV-115"
 name = "rsia.non_goals_check.v1"
 reason = "read-only CLI JSON report emitted to stdout by scripts/check_non_goals.py; never stored as a record"
 anchor = "plan2:D-61"
+
+[[not_a_format_added]]
+name = "rsia.memory_policy_enablement_id.v1"
+reason = "identity preimage of a policy enablement record; only its digest is kept"
+anchor = "plan2:AM-51"

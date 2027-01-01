@@ -75,7 +75,7 @@ impl Fixture {
             "SELECT COUNT(*) FROM objects",
             "SELECT COUNT(*) FROM idempotency",
             "SELECT COUNT(*) FROM audit",
-            "SELECT COUNT(*) FROM job_private",
+            "SELECT COUNT(*) FROM objects WHERE kind IN ('job','management_private_input')",
         ]) {
             *slot = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
         }
