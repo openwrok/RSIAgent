@@ -19,6 +19,7 @@ use std::{
 };
 
 mod findings_cli;
+mod init_cli;
 mod manage_cli;
 mod mcp_config_cli;
 
@@ -280,6 +281,10 @@ fn main() -> Result<()> {
             .build()?
             .block_on(evo_bridge::capture::run_capture_cli(&raw_args[2..]));
         std::process::exit(code);
+    }
+    // `rsia init` is a pure client command with its own parser (plan2:A2-30).
+    if raw_args.get(1).map(String::as_str) == Some("init") {
+        std::process::exit(init_cli::run(&raw_args[1..]));
     }
     // Parse diagnostics can contain arbitrary argv values, including a rejected
     // credential. Help/version contain only the fixed argument model.
