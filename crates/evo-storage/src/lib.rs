@@ -4532,6 +4532,7 @@ impl Store {
                 .map_err(internal)?,
             blob_write: None,
             audit_chain: self.audit_chain.clone(),
+            blocked_release_profiles: self.blocked_release_profiles.clone(),
             host_surface_audit_scans: self.host_surface_audit_scans.clone(),
             clock: self.clock.clone(),
             limits: self.limits,
@@ -12854,6 +12855,14 @@ mod q03_publication_tests {
         {
             let s = store.registered_blob_write_session().await.unwrap();
             assert!(s.is_release_profile_blocked("ns-a", "prof-1").unwrap());
+            drop(s);
+        }
+        {
+            let s = store.write_session().await.unwrap();
+            assert!(s.is_release_profile_blocked("ns-a", "default").unwrap());
+            assert!(s.is_release_profile_blocked("ns-a", "prof-1").unwrap());
+            assert!(!s.is_release_profile_blocked("ns-a", "prof-2").unwrap());
+            assert!(s.is_release_profile_blocked("ns-b", "prof-2").unwrap());
             drop(s);
         }
 
