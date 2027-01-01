@@ -12,6 +12,7 @@ use evo_engine::development::projection::{
     ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
 };
 use evo_engine::development::{CONTROL_KIND, RegisteredDevelopmentRunner, storage_id};
+use evo_engine::development_evaluator::{process_uid_is_refused, uid_is_refused};
 use evo_engine::dispatch::{
     ManagementDispatcher, ManagementFeeKnowledge, ManagementJobState, ManagementJobStatusV1,
     ManagementJobV2, VersionedManagementJob,
@@ -19,7 +20,7 @@ use evo_engine::dispatch::{
 use evo_engine::optimization::{
     ManagementOptimizationRuntime, RoutedOptimizationSettings, StageFact,
 };
-use evo_storage::sqlx;
+use evo_storage::{OwnedConfigWorkspace, sqlx};
 use routed_world::{
     PaidWorld, ROUTED_CAP, ROUTED_SLOTS, RoutingTable, authorize, paid_runner, paid_world,
     register_identity_control,
@@ -938,20 +939,70 @@ async fn a_tampered_zero_skill_credential_is_blocked_before_any_reservation() {
     assert_unspent(&world, &table, &job).await;
 }
 
-/// Run as root this is the refusal; run otherwise, the same world evaluates.
+/// Verifies both UID 0 refusal (before any reservation or request) and non-zero
+/// UID evaluation deterministically on every host via injectable process UIDs
+/// (`plan2:H2-11`).
 #[tokio::test]
 async fn a_root_process_is_unconfigured_before_any_reservation() {
+    for (real_uid, effective_uid) in [(0, 0), (0, 1000), (1000, 0), (1000, 1001)] {
+        assert!(
+            uid_is_refused(real_uid, effective_uid),
+            "expected UID refusal for ({real_uid}, {effective_uid})"
+        );
+    }
+    for (real_uid, effective_uid) in [(1, 1), (1000, 1000)] {
+        assert!(
+            !uid_is_refused(real_uid, effective_uid),
+            "expected UID acceptance for ({real_uid}, {effective_uid})"
+        );
+    }
+    let (live_real, live_effective) = OwnedConfigWorkspace::current_process_uids();
+    assert_eq!(
+        process_uid_is_refused(),
+        uid_is_refused(live_real, live_effective)
+    );
+
+    for refused_uids in [(|| (0, 0)) as fn() -> (u32, u32), || (0, 1000)] {
+        let (world, table) = world("losing").await;
+        let runner = std::sync::Arc::new(
+            RegisteredDevelopmentRunner::new(
+                world.store.clone(),
+                Context::new("n", "dev-executor", Role::Worker).unwrap(),
+                Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
+                "management-development",
+                180,
+            )
+            .unwrap()
+            .with_process_uids(refused_uids),
+        );
+        let (job, view) = run_with_runner(&world, &table, runner).await;
+        assert_eq!(outcome(&job), blocked("optimization_backend_unconfigured"));
+        assert!(matches!(
+            view.fee_knowledge,
+            ManagementFeeKnowledge::KnownNone
+        ));
+        assert!(view.pending_fees.as_ref().is_some_and(Vec::is_empty));
+        assert_unspent(&world, &table, &job).await;
+    }
+
     let (world, table) = world("losing").await;
-    let job = run(&world, &table).await;
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let root = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))
-        .is_some_and(|ids| ids.split_whitespace().take(2).any(|id| id == "0"));
-    if root {
+    if uid_is_refused(live_real, live_effective) {
+        let job = run(&world, &table).await;
         assert_eq!(outcome(&job), blocked("optimization_backend_unconfigured"));
         assert_unspent(&world, &table, &job).await;
     } else {
+        let runner = std::sync::Arc::new(
+            RegisteredDevelopmentRunner::new(
+                world.store.clone(),
+                Context::new("n", "dev-executor", Role::Worker).unwrap(),
+                Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
+                "management-development",
+                180,
+            )
+            .unwrap()
+            .with_process_uids(OwnedConfigWorkspace::current_process_uids),
+        );
+        let (job, _) = run_with_runner(&world, &table, runner).await;
         assert_evaluated(&world, &job).await;
     }
 }

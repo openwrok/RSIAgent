@@ -84,10 +84,21 @@ impl SelectedEvaluator {
     }
 }
 
-/// Whether the local config target refuses this process: it runs in an
-/// `OwnedConfigWorkspace`, so that type's condition is the answer.
-pub(crate) fn process_uid_is_refused() -> bool {
-    !OwnedConfigWorkspace::process_is_supported()
+/// Pure UID refusal predicate for the local config target (`plan2:H2-11`).
+pub fn uid_is_refused(real_uid: u32, effective_uid: u32) -> bool {
+    !OwnedConfigWorkspace::uids_are_supported(real_uid, effective_uid)
+}
+
+/// Thin OS UID reader used as the default source for [`process_uid_is_refused`].
+pub(crate) fn current_process_uids() -> (u32, u32) {
+    OwnedConfigWorkspace::current_process_uids()
+}
+
+/// Whether the local config target refuses this process: thin OS UID fetch
+/// delegating directly to [`uid_is_refused`].
+pub fn process_uid_is_refused() -> bool {
+    let (real_uid, effective_uid) = current_process_uids();
+    uid_is_refused(real_uid, effective_uid)
 }
 
 /// Picks by the record's own `schema_version` through the unified control

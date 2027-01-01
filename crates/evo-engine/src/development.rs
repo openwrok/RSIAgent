@@ -2815,7 +2815,7 @@ pub struct RegisteredDevelopmentRunner {
     control_id: String,
     lease_seconds: i64,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
-    uid_refused: fn() -> bool,
+    process_uids: fn() -> (u32, u32),
     management: Option<Arc<crate::dispatch::ManagementOptimizationClaim>>,
     serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
 }
@@ -2881,7 +2881,7 @@ impl RegisteredDevelopmentRunner {
             control_id,
             lease_seconds,
             clock,
-            uid_refused: crate::development_evaluator::process_uid_is_refused,
+            process_uids: crate::development_evaluator::current_process_uids,
             management: None,
             serve_actor_policy: None,
         })
@@ -2895,9 +2895,9 @@ impl RegisteredDevelopmentRunner {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_uid_refusal(mut self, uid_refused: fn() -> bool) -> Self {
-        self.uid_refused = uid_refused;
+    #[doc(hidden)]
+    pub fn with_process_uids(mut self, process_uids: fn() -> (u32, u32)) -> Self {
+        self.process_uids = process_uids;
         self
     }
 
@@ -2913,7 +2913,7 @@ impl RegisteredDevelopmentRunner {
             control_id: self.control_id.clone(),
             lease_seconds: self.lease_seconds,
             clock: self.clock.clone(),
-            uid_refused: self.uid_refused,
+            process_uids: self.process_uids,
             management: Some(claim),
             serve_actor_policy: self.serve_actor_policy.clone(),
         }
@@ -2940,7 +2940,8 @@ impl RegisteredDevelopmentRunner {
         }
         let model_transport = match &selected {
             SelectedEvaluator::ConfigProjection(_) => {
-                if (self.uid_refused)() {
+                let (real_uid, effective_uid) = (self.process_uids)();
+                if crate::development_evaluator::uid_is_refused(real_uid, effective_uid) {
                     return Ok(Err("optimization_backend_unconfigured"));
                 }
                 None
@@ -4414,20 +4415,27 @@ mod runner_contract_tests {
         .await
         .unwrap();
 
-        let refused_uid_runner = RegisteredDevelopmentRunner::new(
-            store.clone(),
-            executor.clone(),
-            grader.clone(),
-            "matching-control",
-            60,
-        )
-        .unwrap()
-        .with_uid_refusal(|| true);
-        let refused = refused_uid_runner
-            .job_evaluator("matching-control", Ok(None))
-            .await
-            .unwrap();
-        assert_eq!(refused.err(), Some("optimization_backend_unconfigured"));
+        for refused_uids in [
+            (|| (0, 0)) as fn() -> (u32, u32),
+            || (0, 1000),
+            || (1000, 0),
+            || (1000, 1001),
+        ] {
+            let refused_uid_runner = RegisteredDevelopmentRunner::new(
+                store.clone(),
+                executor.clone(),
+                grader.clone(),
+                "matching-control",
+                60,
+            )
+            .unwrap()
+            .with_process_uids(refused_uids);
+            let refused = refused_uid_runner
+                .job_evaluator("matching-control", Ok(None))
+                .await
+                .unwrap();
+            assert_eq!(refused.err(), Some("optimization_backend_unconfigured"));
+        }
 
         let allowed_uid_runner = RegisteredDevelopmentRunner::new(
             store.clone(),
@@ -4437,7 +4445,7 @@ mod runner_contract_tests {
             60,
         )
         .unwrap()
-        .with_uid_refusal(|| false);
+        .with_process_uids(|| (1000, 1000));
         let selected = allowed_uid_runner
             .job_evaluator("matching-control", Ok(None))
             .await
