@@ -536,6 +536,9 @@ pattern = 'rsia\.authenticated_bundle\.v4|\bAUTHENTICATED_BUNDLE_SCHEMA_V4\b|\bA
 "crates/evo-engine/src/compiler.rs::validate_and_replay" = 1
 "crates/evo-engine/src/compiler.rs::validate_binding_closure_v4" = 1
 "crates/evo-engine/src/compiler.rs::validate_self_contained" = 2
+"crates/evo-engine/src/formal_authority.rs::build_authenticated_bundle_v4_in_session" = 4
+"crates/evo-engine/src/formal_authority.rs::replay_current_record_material" = 1
+"crates/evo-engine/src/formal_authority.rs::replay_v4_record_material_in_session" = 1
 
 [[format]]
 schema = "rsia.dev_authenticated_bundle.v1"

@@ -2,6 +2,9 @@
 //! `rsia.authenticated_bundle.v4` (plan2:A1-18, plan2:AM-48, plan2:D-56,
 //! plan2:D-81, plan2:D-107, plan2:D-122).
 
+#[path = "support/trusted_compiler_inputs.rs"]
+mod trusted_compiler_inputs;
+
 use evo_core::contract::{
     BUNDLE_COMPILER_VERSION_V4, BUNDLE_SCHEMA_V3, BUNDLE_SCHEMA_V4, CompleteCompilePartsV3,
     CompleteProfileContentProofV3, EmptyRootContentV1, HostCapabilities, ImproverPatch,
@@ -10,7 +13,7 @@ use evo_core::contract::{
 };
 use evo_core::evidence::Purpose;
 use evo_core::memory_policy::{Bm25PlusV1, MemoryPolicyPatch, MemoryPolicyV1};
-use evo_core::{Error, Strategy, fingerprint, hash};
+use evo_core::{Context, Error, Role, Strategy, fingerprint, hash};
 use evo_engine::candidate_id::{bundle_credential_id, derive_candidate_id};
 use evo_engine::compiler::{
     AUTHENTICATED_BUNDLE_SCHEMA_V3, AUTHENTICATED_BUNDLE_SCHEMA_V4, ApprovedReleaseParentBundle,
@@ -19,11 +22,13 @@ use evo_engine::compiler::{
     validate_credential_id_for_scope, validate_credential_id_shape,
 };
 use evo_engine::formal_authority::{
-    CURRENT_BINDING_SCHEMA, CurrentFormalCompilerInputBinding, CurrentParentMaterial,
-    EmptyRootAuthorization, FrozenCompilerProfileV2, PROFILE_SCHEMA_V2, ROOT_SCHEMA,
-    TypedContentClosure, TypedContentEdge, TypedContentRef, empty_root_strategy,
-    project_complete_frozen_profile,
+    CURRENT_BINDING_SCHEMA, CompilerInputRequest, CurrentFormalCompilerInputBinding,
+    CurrentParentMaterial, EmptyRootAuthorization, FrozenCompilerProfileV2, PROFILE_SCHEMA_V2,
+    ROOT_SCHEMA, TypedContentClosure, TypedContentEdge, TypedContentRef,
+    build_authenticated_bundle_v4_in_session, empty_root_strategy, project_complete_frozen_profile,
+    replay_v4_record_material_in_session, resolve_current_compiler_inputs,
 };
+use evo_storage::Store;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -622,8 +627,14 @@ fn negative_tamper_schema_id_scope_and_strict_json_checks_are_rejected() {
     bad_binding_digest["binding"]["binding_digest"] = json!("0".repeat(64));
     assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_binding_digest).is_err());
 
+    // Tamper closure digest AND re-seal binding_digest so closure verification
+    // itself (not just the outer binding seal) must reject the credential.
+    let mut bad_closure_binding = record.binding.clone();
+    bad_closure_binding.closure.digest = "0".repeat(64);
+    bad_closure_binding.binding_digest.clear();
+    bad_closure_binding.binding_digest = fingerprint(&bad_closure_binding).unwrap();
     let mut bad_closure_digest = good.clone();
-    bad_closure_digest["binding"]["closure"]["digest"] = json!("0".repeat(64));
+    bad_closure_digest["binding"] = serde_json::to_value(&bad_closure_binding).unwrap();
     assert!(serde_json::from_value::<AuthenticatedBundleRecordV4>(bad_closure_digest).is_err());
 
     let mut bad_watermark = good.clone();
@@ -916,4 +927,261 @@ fn checked_in_vectors_deserialize_replay_and_match_compiler_output() {
         );
         assert_eq!(raw, expected_text, "checked-in JSON drifted for {name}");
     }
+}
+
+#[tokio::test]
+async fn session_compile_and_replay_v4_credentials_with_live_store_and_legacy_profile_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("v4-session.sqlite3"))
+        .await
+        .unwrap();
+
+    // 1) Complete FrozenCompilerProfileV2 + EmptyRoot -> zero-skill and candidate V4 credentials.
+    let complete = trusted_compiler_inputs::complete_v2_inputs(
+        "v4-session-ns",
+        "v4-profile",
+        SkillSnapshot::empty(),
+        Strategy::default(),
+        HostCapabilities {
+            available: ["cap.read".into()].into_iter().collect(),
+            granted: ["cap.read".into()].into_iter().collect(),
+        },
+        &hash(b"v4-session-env"),
+    );
+    trusted_compiler_inputs::install_complete_v2(&store, &complete)
+        .await
+        .unwrap();
+    let worker = Context::new("v4-session-ns", "worker", Role::Worker).unwrap();
+    let request = CompilerInputRequest {
+        profile: complete.profile.clone(),
+        search_parent: complete.root.skill.clone(),
+        baseline: complete.frozen.baseline_skill.clone(),
+        search_parent_strategy: complete.root.strategy.clone(),
+        expected_parent_strategy_digest: Some(fingerprint(&complete.root.strategy).unwrap()),
+        baseline_strategy: complete.frozen.baseline_strategy.clone(),
+        capabilities: complete.frozen.capabilities.clone(),
+        environment_digest: complete.frozen.environment_digest.clone(),
+        purpose: Purpose::Development,
+        revoke_watermark: 0,
+    };
+
+    let mut session = store.session().await.unwrap();
+    let (zero_bundle, zero_record, _) = build_authenticated_bundle_v4_in_session(
+        &mut session,
+        &worker,
+        &request,
+        &SkillPatch::default(),
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Inherit),
+        CredentialIdScope::ZeroSkill,
+    )
+    .await
+    .unwrap();
+    assert!(zero_bundle.memory_policy.is_none());
+    assert_eq!(
+        zero_record.id,
+        bundle_credential_id(&zero_bundle.digest, None).unwrap()
+    );
+    // Nothing was persisted to objects before candidate v3 / cleanup wiring.
+    assert!(
+        session
+            .get::<Value>(&worker, "artifact", &zero_record.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut visiting = BTreeSet::new();
+    replay_v4_record_material_in_session(
+        &mut session,
+        &worker,
+        &zero_record,
+        CredentialIdScope::ZeroSkill,
+        &mut visiting,
+    )
+    .await
+    .unwrap();
+
+    // Candidate-scoped V4 bundle with non-null memory_policy + compile_search_edit_v4.
+    let cand_id = "cand_fedcba9876543210fedcba9876543210";
+    let policy = sample_policy(4, 3072);
+    let (cand_bundle, cand_record, output_inputs) = build_authenticated_bundle_v4_in_session(
+        &mut session,
+        &worker,
+        &request,
+        &SkillPatch {
+            content: PatchOp::Set {
+                value: "Session-compiled V4 candidate.".into(),
+            },
+            ..SkillPatch::default()
+        },
+        &ImproverPatch::default(),
+        &MemoryPolicyPatch::new(PatchOp::Set {
+            value: Some(policy.clone()),
+        }),
+        CredentialIdScope::Candidate(cand_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cand_bundle.memory_policy.as_ref(), Some(&policy));
+    assert_eq!(
+        cand_record.id,
+        bundle_credential_id(&cand_bundle.digest, Some(cand_id)).unwrap()
+    );
+    output_inputs.replay_v4(&cand_bundle).unwrap();
+    let edit_bundle = output_inputs
+        .compile_search_edit_v4(
+            &SkillSnapshot {
+                content: "Search-edit V4 candidate.".into(),
+                ..SkillSnapshot::empty()
+            },
+            &ImproverPatch::default(),
+            &MemoryPolicyPatch::new(PatchOp::Set {
+                value: Some(policy.clone()),
+            }),
+        )
+        .unwrap();
+    assert_eq!(edit_bundle.schema_version, BUNDLE_SCHEMA_V4);
+    assert_eq!(edit_bundle.memory_policy.as_ref(), Some(&policy));
+    output_inputs.replay_v4(&edit_bundle).unwrap();
+
+    replay_v4_record_material_in_session(
+        &mut session,
+        &worker,
+        &cand_record,
+        CredentialIdScope::Candidate(cand_id),
+        &mut visiting,
+    )
+    .await
+    .unwrap();
+
+    // Wrong scope, wrong namespace, or tampered live profile must fail closed.
+    assert!(matches!(
+        replay_v4_record_material_in_session(
+            &mut session,
+            &worker,
+            &cand_record,
+            CredentialIdScope::ZeroSkill,
+            &mut visiting,
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    let other_ns = Context::new("other-v4-ns", "worker", Role::Worker).unwrap();
+    assert!(matches!(
+        replay_v4_record_material_in_session(
+            &mut session,
+            &other_ns,
+            &cand_record,
+            CredentialIdScope::Candidate(cand_id),
+            &mut visiting,
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+
+    // Unattested live profile mutation in the uncommitted session must fail closed.
+    let mut tampered_profile = complete.frozen.clone();
+    tampered_profile.baseline_skill.content = "Tampered live profile.".into();
+    session
+        .put(
+            &worker,
+            "artifact",
+            &complete.frozen.id,
+            worker.actor(),
+            &tampered_profile,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay_v4_record_material_in_session(
+            &mut session,
+            &worker,
+            &cand_record,
+            CredentialIdScope::Candidate(cand_id),
+            &mut visiting,
+        )
+        .await,
+        Err(Error::Conflict(ref msg))
+            if msg == "missing authenticated content authorization; quarantine"
+    ));
+    drop(session);
+
+    // Install a validly attested fixture on a second store with the same frozen
+    // profile and empty-root id, differing only in `root.authorized_by` (which
+    // passes both `attested_read` and `EmptyRootAuthorization::validate`), so
+    // `exact_root_projection` must reject with `full empty root projection differs`.
+    {
+        let store_b = Store::open(&dir.path().join("v4-session-alt-root.sqlite3"))
+            .await
+            .unwrap();
+        let mut alt_complete = complete.clone();
+        alt_complete.root.authorized_by = "other-fixture-admin".into();
+        alt_complete.profile.parent_digest = alt_complete.root.digest().unwrap();
+        trusted_compiler_inputs::install_complete_v2(&store_b, &alt_complete)
+            .await
+            .unwrap();
+        let mut s_alt = store_b.session().await.unwrap();
+        assert!(matches!(
+            replay_v4_record_material_in_session(
+                &mut s_alt,
+                &worker,
+                &cand_record,
+                CredentialIdScope::Candidate(cand_id),
+                &mut visiting,
+            )
+            .await,
+            Err(Error::Conflict(ref msg)) if msg == "full empty root projection differs"
+        ));
+        drop(s_alt);
+        store_b.close().await;
+    }
+
+    // 2) Legacy v1 FrozenCompilerProfile must refuse V4 compilation.
+    let legacy = trusted_compiler_inputs::inputs(
+        "legacy-v1-ns",
+        "legacy-v1-profile",
+        SkillSnapshot::empty(),
+        Strategy::default(),
+        HostCapabilities {
+            available: Default::default(),
+            granted: Default::default(),
+        },
+        &hash(b"legacy-v1-env"),
+    );
+    trusted_compiler_inputs::install(&store, &legacy)
+        .await
+        .unwrap();
+    let legacy_worker = Context::new("legacy-v1-ns", "worker", Role::Worker).unwrap();
+    let legacy_request = CompilerInputRequest {
+        profile: legacy.profile.clone(),
+        search_parent: legacy.root.skill.clone(),
+        baseline: legacy.frozen.baseline_skill.clone(),
+        search_parent_strategy: legacy.root.strategy.clone(),
+        expected_parent_strategy_digest: Some(fingerprint(&legacy.root.strategy).unwrap()),
+        baseline_strategy: legacy.frozen.baseline_strategy.clone(),
+        capabilities: legacy.frozen.capabilities.clone(),
+        environment_digest: legacy.frozen.environment_digest.clone(),
+        purpose: Purpose::Development,
+        revoke_watermark: 0,
+    };
+    let mut legacy_session = store.session().await.unwrap();
+    let legacy_verified =
+        resolve_current_compiler_inputs(&mut legacy_session, &legacy_worker, &legacy_request)
+            .await
+            .unwrap();
+    assert!(matches!(
+        legacy_verified.compile_v4(
+            &SkillPatch::default(),
+            &ImproverPatch::default(),
+            &MemoryPolicyPatch::new(PatchOp::Inherit),
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        legacy_verified.original_material_v4(),
+        Err(Error::Conflict(_))
+    ));
+    drop(legacy_session);
+    store.close().await;
 }

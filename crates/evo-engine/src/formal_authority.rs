@@ -12441,7 +12441,7 @@ pub(crate) fn require_builtin_default_strategy(strategy: &Strategy) -> Result<()
 }
 
 /// The fixed empty-root value may only be inherited from authenticated P.
-fn require_resolved_strategy(strategy: &Strategy, parent: &Strategy) -> Result<()> {
+pub(crate) fn require_resolved_strategy(strategy: &Strategy, parent: &Strategy) -> Result<()> {
     strategy.validate()?;
     if require_builtin_default_strategy(strategy).is_ok() {
         return Ok(());
@@ -19346,6 +19346,87 @@ impl CurrentVerifiedCompilerInputs {
         let content = self.content()?;
         content.replay(bundle, &BTreeSet::new())
     }
+    pub fn content_v4(&self) -> Result<evo_core::contract::CompleteProfileContentProofV4> {
+        let complete = self.profile.complete().ok_or_else(|| {
+            Error::Conflict("v4 bundle requires frozen compiler profile v2".into())
+        })?;
+        let parent = match &self.parent {
+            CurrentParentBody::EmptyRoot(root) => {
+                evo_core::contract::ParentContentV4::EmptyRoot(project_empty_root(root)?)
+            }
+            CurrentParentBody::Bundle { bundle, .. } => {
+                evo_core::contract::ParentContentV4::BundleV3(bundle.clone())
+            }
+        };
+        evo_core::contract::CompleteProfileContentProofV4::from_content(
+            Profile {
+                id: self.profile.profile_id.clone(),
+                evolution_enabled: true,
+                parent_digest: self.binding.parent_digest.clone(),
+                baseline_digest: self.binding.baseline_digest.clone(),
+            },
+            parent,
+            project_complete_frozen_profile(complete)?,
+        )
+    }
+    pub fn compile_v4(
+        &self,
+        skill_patch: &SkillPatch,
+        improver_patch: &ImproverPatch,
+        memory_policy_patch: &evo_core::memory_policy::MemoryPolicyPatch,
+    ) -> Result<evo_core::contract::ResolvedBundleV4> {
+        let content = self.content_v4()?;
+        let bundle = evo_core::contract::compile_complete_bundle_v4(
+            evo_core::contract::CompleteCompilePartsV4 {
+                content: &content,
+                skill_patch,
+                improver_patch,
+                memory_policy_patch,
+                revoked: &BTreeSet::new(),
+            },
+        )?;
+        require_resolved_strategy(&bundle.improver, self.parent_values().1)?;
+        Ok(bundle)
+    }
+    pub fn compile_search_edit_v4(
+        &self,
+        desired: &SkillSnapshot,
+        patch: &ImproverPatch,
+        memory_policy_patch: &evo_core::memory_policy::MemoryPolicyPatch,
+    ) -> Result<evo_core::contract::ResolvedBundleV4> {
+        let profile = Profile {
+            id: self.profile.profile_id.clone(),
+            evolution_enabled: true,
+            parent_digest: self.binding.parent_digest.clone(),
+            baseline_digest: self.binding.baseline_digest.clone(),
+        };
+        let (strategy, _) = evo_core::contract::compile_improver(
+            &profile,
+            &self.search_parent_strategy,
+            &self.profile.baseline_strategy,
+            patch,
+        )?;
+        self.compile_v4(
+            &rebase_skill_patch(self.parent_skill(), desired)?,
+            &ImproverPatch {
+                instruction: evo_core::contract::PatchOp::Set {
+                    value: strategy.instruction,
+                },
+                max_candidates: evo_core::contract::PatchOp::Set {
+                    value: strategy.max_candidates,
+                },
+                max_rounds: evo_core::contract::PatchOp::Set {
+                    value: strategy.max_rounds,
+                },
+            },
+            memory_policy_patch,
+        )
+    }
+    pub fn replay_v4(&self, bundle: &evo_core::contract::ResolvedBundleV4) -> Result<()> {
+        require_resolved_strategy(&bundle.improver, self.parent_values().1)?;
+        let content = self.content_v4()?;
+        evo_core::contract::replay_complete_resolved_bundle_v4(bundle, &content, &BTreeSet::new())
+    }
 }
 
 pub async fn resolve_current_compiler_inputs(
@@ -20704,6 +20785,8 @@ pub enum CurrentParentMaterial {
         bundle: ResolvedBundleV3,
     },
 }
+pub use crate::compiler::{ApprovedReleaseParentBundle, ParentMaterialV4};
+
 impl CurrentVerifiedCompilerInputs {
     pub(crate) fn original_material(&self) -> (LoadedFrozenCompilerProfile, CurrentParentMaterial) {
         let parent = match &self.parent {
@@ -20718,6 +20801,21 @@ impl CurrentVerifiedCompilerInputs {
             }
         };
         (self.profile.clone(), parent)
+    }
+    pub fn original_material_v4(&self) -> Result<(FrozenCompilerProfileV2, ParentMaterialV4)> {
+        let complete = self.profile.complete().cloned().ok_or_else(|| {
+            Error::Conflict("v4 bundle requires frozen compiler profile v2".into())
+        })?;
+        let parent = match &self.parent {
+            CurrentParentBody::EmptyRoot(root) => {
+                ParentMaterialV4::EmptyRoot { root: root.clone() }
+            }
+            CurrentParentBody::Bundle { release_id, bundle } => ParentMaterialV4::ApprovedRelease {
+                release_id: release_id.clone(),
+                bundle: ApprovedReleaseParentBundle::V3(bundle.clone()),
+            },
+        };
+        Ok((complete, parent))
     }
 }
 pub(crate) async fn replay_current_record_material(
@@ -20868,6 +20966,162 @@ pub(crate) async fn replay_current_record_material(
     // Liveness of these original immutable dependencies is current. Historical
     // profile-selection/pointer/watermark observations are not rewritten as new input.
     let roots = baseline
+        .dependencies
+        .iter()
+        .map(|d| (d.kind.clone(), d.id.clone()))
+        .collect::<Vec<_>>();
+    read_typed_closure(s, ctx, &roots).await?;
+    Ok(())
+}
+
+/// Resolves live compiler inputs in `s`, compiles a `ResolvedBundleV4`, re-resolves
+/// canonical output inputs, and returns a validated `AuthenticatedBundleRecordV4`
+/// without persisting to `objects` (persistence lands with candidate v3 and cleanup).
+pub async fn build_authenticated_bundle_v4_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    input: &CompilerInputRequest,
+    skill_patch: &SkillPatch,
+    improver_patch: &ImproverPatch,
+    memory_policy_patch: &evo_core::memory_policy::MemoryPolicyPatch,
+    scope: crate::compiler::CredentialIdScope<'_>,
+) -> Result<(
+    evo_core::contract::ResolvedBundleV4,
+    crate::compiler::AuthenticatedBundleRecordV4,
+    CurrentVerifiedCompilerInputs,
+)> {
+    let verified = resolve_current_compiler_inputs(s, ctx, input).await?;
+    let bundle = verified.compile_v4(skill_patch, improver_patch, memory_policy_patch)?;
+    let mut output = verified.request_for_search_parent(bundle.skill.clone());
+    output.search_parent_strategy = bundle.improver.clone();
+    let output_inputs = resolve_current_compiler_inputs(s, ctx, &output).await?;
+    output_inputs.replay_v4(&bundle)?;
+    let (original_baseline, original_parent) = output_inputs.original_material_v4()?;
+    let record = crate::compiler::AuthenticatedBundleRecordV4 {
+        id: crate::compiler::credential_id_for_scope(&bundle.digest, scope)?,
+        schema_version: crate::compiler::AUTHENTICATED_BUNDLE_SCHEMA_V4.into(),
+        bundle: bundle.clone(),
+        input: output,
+        binding: output_inputs.binding().clone(),
+        original_baseline,
+        original_parent,
+    };
+    record.validate_and_replay(scope)?;
+    Ok((bundle, record, output_inputs))
+}
+
+/// Replays an `AuthenticatedBundleRecordV4` against live attested storage in `s`,
+/// verifying profile v2 equality, parent selection and authority, and dependency closure.
+pub async fn replay_v4_record_material_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    record: &crate::compiler::AuthenticatedBundleRecordV4,
+    scope: crate::compiler::CredentialIdScope<'_>,
+    visiting: &mut BTreeSet<String>,
+) -> Result<()> {
+    record.validate_and_replay(scope)?;
+    if record.binding.namespace != ctx.namespace() {
+        return Err(Error::Conflict(
+            "authenticated v4 namespace differs from context".into(),
+        ));
+    }
+    let baseline: LoadedFrozenCompilerProfile = attested_read(
+        s,
+        ctx,
+        "artifact",
+        &record.original_baseline.id,
+        Role::Admin,
+    )
+    .await?;
+    baseline.validate(ctx)?;
+    let baseline_v2 = baseline
+        .complete()
+        .ok_or_else(|| Error::Conflict("v4 bundle requires frozen compiler profile v2".into()))?;
+    if serde_json::to_vec(baseline_v2).map_err(|_| Error::Internal)?
+        != serde_json::to_vec(&record.original_baseline).map_err(|_| Error::Internal)?
+    {
+        return Err(Error::Conflict(
+            "full frozen profile original differs".into(),
+        ));
+    }
+    match &record.original_parent {
+        ParentMaterialV4::EmptyRoot { root: stored } => {
+            let original: EmptyRootAuthorization =
+                attested_read(s, ctx, "artifact", &stored.id, Role::Admin).await?;
+            original.validate(ctx, &baseline)?;
+            exact_root_projection(&original, &project_empty_root(stored)?)?;
+            match parent_selection(s, ctx, &record.bundle.parent_digest).await? {
+                ParentAuthority::EmptyRoot { id } if id == original.id => {}
+                _ => return Err(Error::Forbidden),
+            }
+        }
+        ParentMaterialV4::ApprovedRelease {
+            release_id,
+            bundle: stored,
+        } => {
+            match parent_selection(s, ctx, &record.bundle.parent_digest).await? {
+                ParentAuthority::ApprovedRelease { release_id: id } if id == *release_id => {}
+                _ => return Err(Error::Forbidden),
+            }
+            let release: crate::release_store::PersistentRelease =
+                attested_read(s, ctx, "release", release_id, Role::Admin).await?;
+            if !matches!(
+                release.state,
+                crate::release_store::PersistentReleaseState::Approved
+                    | crate::release_store::PersistentReleaseState::Canary
+                    | crate::release_store::PersistentReleaseState::Active
+                    | crate::release_store::PersistentReleaseState::Superseded
+            ) {
+                return Err(Error::Forbidden);
+            }
+            if release.bundle_digest != stored.digest()
+                || release.profile_id != baseline_v2.profile_id
+                || release.environment_digest != baseline_v2.environment_digest
+            {
+                return Err(Error::Conflict(
+                    "authenticated v4 parent release metadata differs".into(),
+                ));
+            }
+            match stored {
+                ApprovedReleaseParentBundle::V3(stored_v3) => {
+                    let wire: crate::release_store::ReadCandidate =
+                        s.need(ctx, "artifact", &release.candidate_id).await?;
+                    let candidate = wire.current()?;
+                    verify_current_release_principal(s, ctx, &release, candidate).await?;
+                    verify_current_issued_authority(s, ctx, &release.report_id, candidate).await?;
+                    if serde_json::to_vec(&candidate.bundle).map_err(|_| Error::Internal)?
+                        != serde_json::to_vec(stored_v3).map_err(|_| Error::Internal)?
+                    {
+                        return Err(Error::Conflict(
+                            "authenticated parent original differs".into(),
+                        ));
+                    }
+                    let parent = Box::pin(crate::compiler::read_current_parent_bundle_in_session(
+                        s,
+                        ctx,
+                        &stored_v3.digest,
+                        &release.environment_digest,
+                        candidate.revoke_watermark,
+                        visiting,
+                    ))
+                    .await?;
+                    if serde_json::to_vec(&parent.bundle).map_err(|_| Error::Internal)?
+                        != serde_json::to_vec(stored_v3).map_err(|_| Error::Internal)?
+                    {
+                        return Err(Error::Conflict(
+                            "authenticated parent material differs".into(),
+                        ));
+                    }
+                }
+                ApprovedReleaseParentBundle::V4(_) => {
+                    return Err(Error::Conflict(
+                        "v4 parent release candidate lookup requires v3 candidate reader".into(),
+                    ));
+                }
+            }
+        }
+    }
+    let roots = baseline_v2
         .dependencies
         .iter()
         .map(|d| (d.kind.clone(), d.id.clone()))
