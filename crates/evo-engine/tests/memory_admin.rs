@@ -901,3 +901,408 @@ async fn memory_bank_archive_refuses_with_zero_writes() {
     ));
     assert_eq!(db_state(&f).await, after_first_archive);
 }
+
+async fn wait_job_terminal(
+    dispatcher: &ManagementDispatcher,
+    ctx: &Context,
+    job_id: &str,
+) -> evo_engine::dispatch::ManagementJobStatusV1 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = dispatcher.status_view(ctx, job_id).await.unwrap();
+        if matches!(
+            view.state,
+            evo_storage::ManagementJobState::Succeeded
+                | evo_storage::ManagementJobState::Failed
+                | evo_storage::ManagementJobState::Cancelled
+                | evo_storage::ManagementJobState::Blocked
+        ) {
+            return view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "job {job_id} did not reach terminal state: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn seed_memory_record(
+    f: &Fixture,
+    bank_id: &str,
+    record_id: &str,
+    scope_id: &str,
+    state: &str,
+    commit_seq: i64,
+    ended_seq: Option<i64>,
+) {
+    let mut conn = raw(&f.path).await;
+    let digest = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO memory_records(
+            record_id,bank_id,lineage_id,signal_sha256,parent_record_id,
+            scope_id,kind,origin,state,narrative_summary,own_details,
+            inherited_details_block,content_sha256,run_id,ingest_id,
+            promoted_from,promotion_intent_id,commit_seq,ended_seq,created_at_ms
+         ) VALUES(?,?,?,?,NULL,?,'working_fact','extracted',?,?,?,'',?,'run-1',NULL,NULL,NULL,?,?,1000)",
+    )
+    .bind(record_id)
+    .bind(bank_id)
+    .bind(format!("lin-{record_id}"))
+    .bind(&digest)
+    .bind(scope_id)
+    .bind(state)
+    .bind(format!("summary {record_id}"))
+    .bind(format!("details {record_id}"))
+    .bind(&digest)
+    .bind(commit_seq)
+    .bind(ended_seq)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+async fn sync_bank_counters_from_rows(f: &Fixture, bank_id: &str, current_seq: i64) {
+    let mut conn = raw(&f.path).await;
+    sqlx::query(
+        "UPDATE memory_banks
+         SET current_seq=?1,
+             record_count=(SELECT COUNT(*) FROM memory_records WHERE bank_id=?2),
+             active_count=(SELECT COUNT(*) FROM memory_records WHERE bank_id=?2 AND state='active'),
+             session_active_count=(SELECT COUNT(*) FROM memory_records WHERE bank_id=?2 AND state='active' AND scope_id GLOB 'sess:*')
+         WHERE bank_id=?2",
+    )
+    .bind(current_seq)
+    .bind(bank_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn memory_records_archive_applies_and_audits_once() {
+    let f = fixture().await;
+    let created = create_bank(&f, "mra-bank", "main", "development").await;
+    let bank_id = created["bank_id"].as_str().unwrap().to_owned();
+
+    // Seed 605 active records (> 500 MAX_CLEANUP_PAGE so pagination across
+    // multiple write transactions is exercised), mixing project and session
+    // scopes, plus 1 already-archived and 1 superseded record.
+    let mut active_ids = Vec::with_capacity(605);
+    for i in 0..605i64 {
+        let id = format!("rec-act-{i:04}");
+        let scope = if i % 5 == 0 { "sess:s1" } else { "proj:p1" };
+        seed_memory_record(&f, &bank_id, &id, scope, "active", i + 1, None).await;
+        active_ids.push(id);
+    }
+    seed_memory_record(
+        &f,
+        &bank_id,
+        "rec-old-arch",
+        "proj:p1",
+        "archived",
+        606,
+        Some(607),
+    )
+    .await;
+    seed_memory_record(
+        &f,
+        &bank_id,
+        "rec-old-sup",
+        "proj:p1",
+        "superseded",
+        608,
+        Some(609),
+    )
+    .await;
+    sync_bank_counters_from_rows(&f, &bank_id, 610).await;
+
+    // Interleave non-active / missing IDs to verify `not_active` preserves request order.
+    let mut requested = Vec::with_capacity(608);
+    requested.push("rec-missing-first".to_owned());
+    requested.extend(active_ids[..300].iter().cloned());
+    requested.push("rec-old-arch".to_owned());
+    requested.extend(active_ids[300..].iter().cloned());
+    requested.push("rec-old-sup".to_owned());
+
+    let accept_before = audit_rows(&f, "management.accept").await;
+    let finish_before = audit_rows(&f, "management.job.finish").await;
+    let outcome = f
+        .dispatcher
+        .execute(
+            &f.admin,
+            "memory.records.archive",
+            json!({
+                "request_key": "mra-ok-1",
+                "bank_id": bank_id,
+                "record_ids": requested,
+            }),
+        )
+        .await
+        .unwrap();
+    let accepted = match outcome {
+        ManagementOutcome::Job(view) => view,
+        ManagementOutcome::Command(_) => panic!("memory.records.archive must run as AsyncJob"),
+    };
+    let done = wait_job_terminal(&f.dispatcher, &f.admin, &accepted.id).await;
+    assert_eq!(
+        done.state,
+        evo_storage::ManagementJobState::Succeeded,
+        "{done:?}"
+    );
+    let result_json = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        result_json,
+        json!({
+            "result": "memory_records_archived",
+            "archived": 605,
+            "not_active": ["rec-missing-first", "rec-old-arch", "rec-old-sup"],
+        })
+    );
+    assert_eq!(audit_rows(&f, "management.accept").await, accept_before + 1);
+    assert_eq!(
+        audit_rows(&f, "management.job.finish").await,
+        finish_before + 1
+    );
+    f.store.verify_audit(&f.admin).await.unwrap();
+
+    // Verify every archived record, bank counters, and archive diff events.
+    let mut conn = raw(&f.path).await;
+    let (active_cnt, arch_cnt, diff_cnt): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COUNT(*) FROM memory_records WHERE bank_id=?1 AND state='active'),
+            (SELECT COUNT(*) FROM memory_records WHERE bank_id=?1 AND state='archived' AND ended_seq IS NOT NULL),
+            (SELECT COUNT(*) FROM memory_diff_events WHERE bank_id=?1 AND op='archive')",
+    )
+    .bind(&bank_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(active_cnt, 0);
+    assert_eq!(arch_cnt, 606);
+    assert_eq!(diff_cnt, 605);
+    let (b_rec, b_act, b_sess): (i64, i64, i64) = sqlx::query_as(
+        "SELECT record_count, active_count, session_active_count FROM memory_banks WHERE bank_id=?",
+    )
+    .bind(&bank_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!((b_rec, b_act, b_sess), (607, 0, 0));
+
+    // Replaying the same request_key returns the same terminal job with zero extra writes.
+    let snapshot_after = db_state(&f).await;
+    let replay = match f
+        .dispatcher
+        .execute(
+            &f.admin,
+            "memory.records.archive",
+            json!({
+                "request_key": "mra-ok-1",
+                "bank_id": bank_id,
+                "record_ids": requested,
+            }),
+        )
+        .await
+        .unwrap()
+    {
+        ManagementOutcome::Job(view) => view,
+        ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+    };
+    assert_eq!(replay.id, done.id);
+    assert_eq!(replay.state, evo_storage::ManagementJobState::Succeeded);
+    assert_eq!(db_state(&f).await, snapshot_after);
+
+    // plan2:A1-13(3): even when memory_diff_events is at the 1,000,000 bound,
+    // memory.records.archive still completes and records its archive event.
+    seed_memory_record(
+        &f,
+        &bank_id,
+        "rec-at-cap",
+        "proj:p1",
+        "active",
+        1_000_000,
+        None,
+    )
+    .await;
+    sync_bank_counters_from_rows(&f, &bank_id, 1_000_000).await;
+    let cap_job = match f
+        .dispatcher
+        .execute(
+            &f.admin,
+            "memory.records.archive",
+            json!({
+                "request_key": "mra-at-event-cap",
+                "bank_id": bank_id,
+                "record_ids": ["rec-at-cap"],
+            }),
+        )
+        .await
+        .unwrap()
+    {
+        ManagementOutcome::Job(view) => view,
+        ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+    };
+    let cap_done = wait_job_terminal(&f.dispatcher, &f.admin, &cap_job.id).await;
+    assert_eq!(cap_done.state, evo_storage::ManagementJobState::Succeeded);
+    assert_eq!(
+        serde_json::to_value(cap_done.result.as_ref().unwrap()).unwrap(),
+        json!({
+            "result": "memory_records_archived",
+            "archived": 1,
+            "not_active": [],
+        })
+    );
+    let seq_after: i64 = sqlx::query_scalar("SELECT current_seq FROM memory_banks WHERE bank_id=?")
+        .bind(&bank_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(seq_after, 1_000_001);
+
+    // All-not-active request succeeds with archived=0 and writes 0 diff events.
+    let noop_job = match f
+        .dispatcher
+        .execute(
+            &f.admin,
+            "memory.records.archive",
+            json!({
+                "request_key": "mra-noop",
+                "bank_id": bank_id,
+                "record_ids": ["rec-at-cap", "rec-never-existed"],
+            }),
+        )
+        .await
+        .unwrap()
+    {
+        ManagementOutcome::Job(view) => view,
+        ManagementOutcome::Command(_) => panic!("expected AsyncJob"),
+    };
+    let noop_done = wait_job_terminal(&f.dispatcher, &f.admin, &noop_job.id).await;
+    assert_eq!(noop_done.state, evo_storage::ManagementJobState::Succeeded);
+    assert_eq!(
+        serde_json::to_value(noop_done.result.as_ref().unwrap()).unwrap(),
+        json!({
+            "result": "memory_records_archived",
+            "archived": 0,
+            "not_active": ["rec-at-cap", "rec-never-existed"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn memory_records_archive_refuses_with_zero_writes() {
+    let f = fixture().await;
+    let created = create_bank(&f, "mra-ref-bank", "main", "development").await;
+    let bank_id = created["bank_id"].as_str().unwrap().to_owned();
+    seed_memory_record(&f, &bank_id, "rec-1", "proj:p1", "active", 1, None).await;
+    sync_bank_counters_from_rows(&f, &bank_id, 1).await;
+
+    let before = db_state(&f).await;
+
+    // Non-Admin roles are refused with Forbidden and write nothing.
+    for role in [Role::Agent, Role::Host, Role::Evaluator, Role::Worker] {
+        let actor = if role == Role::Evaluator {
+            "evaluator"
+        } else {
+            "other"
+        };
+        let ctx = Context::new("ns-a", actor, role).unwrap();
+        let err = f
+            .dispatcher
+            .execute(
+                &ctx,
+                "memory.records.archive",
+                json!({
+                    "request_key": "mra-bad-role",
+                    "bank_id": bank_id,
+                    "record_ids": ["rec-1"],
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CommandError::Engine(Error::Forbidden)));
+    }
+    assert_eq!(db_state(&f).await, before);
+
+    // Invalid inputs: empty object, unknown field, empty list, >1000 items,
+    // duplicate record_ids, bad request_key, empty bank_id -> 400 invalid_input.
+    let too_many: Vec<String> = (0..1_001).map(|i| format!("r-{i}")).collect();
+    for bad in [
+        json!({}),
+        json!({"request_key": "k1", "bank_id": bank_id, "record_ids": ["rec-1"], "extra": 1}),
+        json!({"request_key": "k1", "bank_id": bank_id, "record_ids": []}),
+        json!({"request_key": "k1", "bank_id": bank_id, "record_ids": too_many}),
+        json!({"request_key": "k1", "bank_id": bank_id, "record_ids": ["rec-1", "rec-1"]}),
+        json!({"request_key": "bad key", "bank_id": bank_id, "record_ids": ["rec-1"]}),
+        json!({"request_key": "k1", "bank_id": "", "record_ids": ["rec-1"]}),
+    ] {
+        let err = f
+            .dispatcher
+            .execute(&f.admin, "memory.records.archive", bad)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CommandError::Engine(Error::Invalid(ref code)) if code == "invalid_input"
+            ),
+            "expected invalid_input, got {err:?}"
+        );
+    }
+    assert_eq!(db_state(&f).await, before);
+
+    // Missing bank and cross-namespace bank -> NotFound, zero writes.
+    for (who, id) in [
+        (&f.admin, "bank_missing"),
+        (&f.other_admin, bank_id.as_str()),
+    ] {
+        let err = f
+            .dispatcher
+            .execute(
+                who,
+                "memory.records.archive",
+                json!({
+                    "request_key": "mra-nf",
+                    "bank_id": id,
+                    "record_ids": ["rec-1"],
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CommandError::Engine(Error::NotFound)));
+    }
+    assert_eq!(db_state(&f).await, before);
+
+    // Archived bank -> 409 bank_archived, zero writes.
+    f.dispatcher
+        .execute(
+            &f.admin,
+            "memory.bank.archive",
+            json!({"request_key": "arch-for-mra", "bank_id": bank_id}),
+        )
+        .await
+        .unwrap();
+    let after_bank_arch = db_state(&f).await;
+    let err = f
+        .dispatcher
+        .execute(
+            &f.admin,
+            "memory.records.archive",
+            json!({
+                "request_key": "mra-on-archived",
+                "bank_id": bank_id,
+                "record_ids": ["rec-1"],
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CommandError::Engine(Error::Conflict(ref code)) if code == "bank_archived"
+        ),
+        "expected bank_archived, got {err:?}"
+    );
+    assert_eq!(db_state(&f).await, after_bank_arch);
+}
