@@ -59,11 +59,13 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Mapping, Sequence
 import zlib
 
 MAIN_REF = "refs/remotes/origin/main"
 MAX_GIT_OBJECT_BYTES = 64 * 1024 * 1024
+_GIT_COMMAND_TIMEOUT_SECS = 30.0
 _HEX_LOWER = frozenset("0123456789abcdef")
 _TREE_MODE_NORMALIZE: Mapping[str, str] = {
     "40000": "040000",
@@ -282,6 +284,13 @@ def _run_git_readonly(
         *args,
     ]
     if not text and len(args) == 3 and args[0] == "cat-file" and args[1] in ("blob", "tree", "commit"):
+        timeout_secs = float(_GIT_COMMAND_TIMEOUT_SECS)
+        deadline = time.monotonic() + timeout_secs
+        timed_out = threading.Event()
+        chunks: list[bytes] = []
+        total = 0
+        proc: subprocess.Popen[bytes] | None = None
+        timer: threading.Timer | None = None
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -289,13 +298,24 @@ def _run_git_readonly(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-        except OSError as exc:
-            raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
-        assert proc.stdout is not None and proc.stderr is not None
-        chunks: list[bytes] = []
-        total = 0
-        try:
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+            timer = threading.Timer(timeout_secs, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+            assert proc.stdout is not None and proc.stderr is not None
             while True:
+                if timed_out.is_set() or time.monotonic() > deadline:
+                    proc.kill()
+                    raise MainDispatchUnreadableError(
+                        f"git {args[1]} object {args[2]} read timed out"
+                    )
                 buf = proc.stdout.read(65536)
                 if not buf:
                     break
@@ -307,7 +327,11 @@ def _run_git_readonly(
                     )
                 chunks.append(buf)
             err_bytes = proc.stderr.read(65536)
-            rc = proc.wait(timeout=30)
+            rc = proc.wait()
+            if timed_out.is_set() or time.monotonic() > deadline:
+                raise MainDispatchUnreadableError(
+                    f"git {args[1]} object {args[2]} read timed out"
+                )
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=rc,
@@ -316,24 +340,34 @@ def _run_git_readonly(
             )
         except MainDispatchUnreadableError:
             raise
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            proc.kill()
+        except OSError as exc:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
         finally:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
-            if proc.poll() is None:
-                proc.kill()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+            if timer is not None:
+                timer.cancel()
+                timer.join(timeout=1.0)
+            if proc is not None:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
     try:
         return subprocess.run(
             cmd,
@@ -341,7 +375,7 @@ def _run_git_readonly(
             capture_output=True,
             text=text,
             check=False,
-            timeout=30,
+            timeout=float(_GIT_COMMAND_TIMEOUT_SECS),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
