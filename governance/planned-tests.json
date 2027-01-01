@@ -593,7 +593,7 @@
       "asserts": [
         "with the count one below 1000, one more write succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-2"
     },
     {
@@ -605,7 +605,7 @@
         "the 1001st enable answers 409 memory_capacity_exceeded, limit_name policy_enablements",
         "disable still succeeds"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-2"
     },
     {
