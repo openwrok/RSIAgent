@@ -1748,3 +1748,77 @@ async fn step_terminal_staging_enforces_validate_current_candidate_sources_zero_
     assert_eq!(edge_b, 0);
     pool.close().await;
 }
+
+/// Step-terminal staging via `StoreOptimizationJournal::commit(TerminalCandidate)`
+/// MUST verify that `staging.job_id` refers to an existing `optimization.step` or
+/// `exploration.step` job record; absent job ids and non-step jobs must fail with
+/// `Error::Conflict` and leave zero writes (plan2:D-122, plan2:H2-11).
+#[tokio::test]
+async fn step_terminal_staging_verifies_producing_step_job_record() {
+    let f = setup_terminal_stage_fixture().await;
+    let path = f.world._directory.path().join("claim.sqlite3");
+    let pool = evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+
+    // Case A: staging.job_id does not exist in objects (`kind = 'job'`).
+    let mut absent_staging = f.staging.clone();
+    absent_staging.job_id = "management-job-absent-producer".into();
+    let before_absent = written(&f.world).await;
+    let journal_absent = f
+        .base_journal
+        .clone()
+        .for_management_with_staging(f.world.job.claim.clone(), absent_staging);
+    let err_absent = journal_absent
+        .commit(f.candidate_fact.clone())
+        .await
+        .expect_err("step terminal staging with absent job_id must be refused");
+    assert!(
+        matches!(err_absent, Error::Conflict(_)),
+        "expected Conflict for absent producing job, got {err_absent:?}"
+    );
+    assert_eq!(written(&f.world).await, before_absent);
+
+    // Case B: staging.job_id points to a valid ManagementJobV2 whose operation is NOT
+    // `optimization.step` / `exploration.step` (e.g. `development.control.register`).
+    let admin = Context::new(NS, "admin", Role::Admin).unwrap();
+    let real_job_id = f.world.job.claim.job_id().to_owned();
+    let non_step_job_id = "management-job-non-step-producer".to_owned();
+    {
+        let mut s = f.world.store.session().await.unwrap();
+        let mut job: crate::dispatch::ManagementJobV2 =
+            s.need(&admin, "job", &real_job_id).await.unwrap();
+        job.id = non_step_job_id.clone();
+        job.operation = "development.control.register".into();
+        job.request_key = "non-step-producer".into();
+        job.optimization = None;
+        s.put(&admin, "job", &non_step_job_id, admin.actor(), &job)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+    let mut non_step_staging = f.staging.clone();
+    non_step_staging.job_id = non_step_job_id;
+    let before_non_step = written(&f.world).await;
+    let journal_non_step = f
+        .base_journal
+        .clone()
+        .for_management_with_staging(f.world.job.claim.clone(), non_step_staging);
+    let err_non_step = journal_non_step
+        .commit(f.candidate_fact.clone())
+        .await
+        .expect_err("step terminal staging with non-step job_id must be refused");
+    assert!(
+        matches!(err_non_step, Error::Conflict(_)),
+        "expected Conflict for non-step producing job, got {err_non_step:?}"
+    );
+    assert_eq!(written(&f.world).await, before_non_step);
+
+    let proj_count: i64 =
+        evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM view_candidate_index")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(proj_count, 0);
+    pool.close().await;
+}
