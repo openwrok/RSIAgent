@@ -10,6 +10,7 @@ pub mod clock;
 pub mod contract;
 pub mod curriculum;
 pub mod direction_hint;
+pub mod error_codes;
 pub mod evaluation;
 pub mod evidence;
 pub mod extraction_permit;

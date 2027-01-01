@@ -43,7 +43,10 @@ mod tests {
         HTTP_GATEWAY_HOST_ID, HTTP_GATEWAY_SURFACE_ID, MCP_GATEWAY_HOST_ID, MCP_GATEWAY_SURFACE_ID,
         register_reviewed_host_surface_json,
     };
-    use evo_engine::release_store::{CurrentStageBundleRequest, ReleaseStore, TypedSourceRef};
+    use evo_engine::release_store::{
+        CurrentStageBundleRequest, PERSISTENT_RELEASE_SCHEMA, PersistentProfilePointer,
+        PersistentRelease, PersistentReleaseState, ReleaseStore, TypedSourceRef,
+    };
     use evo_engine::service::HostService;
     use evo_engine::streaming_evaluator::{
         EvaluationEvidenceScope, FixedGraderMethod, FixedGraderSpec, FrozenOracleEntry,
@@ -978,7 +981,7 @@ with tempfile.TemporaryDirectory() as td:
         // 1. Inject failure BEFORE DB write on host_surface.register (changing hc-a to v2).
         //    Because DB write did not run, DB selection STILL equals d1; ONLY closing the gate
         //    blocks cand_v1's evaluation.start!
-        *fault.lock().unwrap() = Some(RefreshFailurePoint::BeforeDbWrite);
+        *fault.lock().unwrap() = Some(RefreshDbWriteFault::ErrorBefore);
         submit_hsr_and_wait(
             &app,
             "rf-hsr-before-db",
@@ -1055,7 +1058,7 @@ with tempfile.TemporaryDirectory() as td:
         // verify AfterDbWrite on cand_v1 AFTER restoring hc-a back to v1 ("disabled", digest d1)!
         // Wait: restoring hc-a to "disabled" (version 1.0.2) gives digest_v1 again, which matches
         // cand_v1 in BOTH DB AND live map right before AfterDbWrite trips!
-        *fault.lock().unwrap() = Some(RefreshFailurePoint::AfterDbWrite);
+        *fault.lock().unwrap() = Some(RefreshDbWriteFault::ErrorAfter);
         submit_hsr_and_wait(
             &app,
             "rf-hsr-after-db",
@@ -1159,7 +1162,7 @@ with tempfile.TemporaryDirectory() as td:
         profile_a: String,
         digest_v1: String,
         management: ManagementDispatcher,
-        fault: Arc<std::sync::Mutex<Option<RefreshFailurePoint>>>,
+        fault: Arc<std::sync::Mutex<Option<RefreshDbWriteFault>>>,
         sync_hook: HostSurfaceDeliverySync,
         app: axum::Router,
         cand_v1: FormalCandidateSetup,
@@ -1349,7 +1352,7 @@ with tempfile.TemporaryDirectory() as td:
         // DB selection stays `d1` (matching `cand_v1`), and ONLY the live table
         // closes to `Unavailable`. A stale job-start snapshot would wrongly
         // issue a ticket.
-        *env.fault.lock().unwrap() = Some(RefreshFailurePoint::BeforeDbWrite);
+        *env.fault.lock().unwrap() = Some(RefreshDbWriteFault::ErrorBefore);
         env.sync_hook
             .refresh_after_register(&env.admin, "concurrent-post-commit-hsr")
             .await;
@@ -1388,121 +1391,389 @@ with tempfile.TemporaryDirectory() as td:
         env.store.close().await;
     }
 
-    /// When two post-`host_surface.register` refreshes interleave, an older
-    /// refresh finishing successfully after a newer refresh failed must NOT
-    /// re-open the closed live delivery gate; only a newer generation refresh
-    /// may re-open it (plan2:MT-10).
+    async fn write_active_release_for_health(
+        admin: &Context,
+        store: &Store,
+        profile_id: &str,
+        release_id: &str,
+        delivery_digest: String,
+    ) {
+        let release = PersistentRelease {
+            id: release_id.into(),
+            schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+            candidate_id: format!("cand-{release_id}"),
+            bundle_digest: hash(format!("bundle-{release_id}").as_bytes()),
+            environment_digest: hash(format!("env-{release_id}").as_bytes()),
+            profile_id: profile_id.into(),
+            parent_digest: hash(format!("parent-{release_id}").as_bytes()),
+            baseline_bundle_digest: hash(b"baseline"),
+            report_id: format!("report-{release_id}"),
+            report_digest: hash(format!("report-{release_id}").as_bytes()),
+            proposer_actor: "proposer".into(),
+            evaluator_actor: GRADER_ACTOR.into(),
+            approved_by: admin.actor().into(),
+            expected_parent_release_id: None,
+            expected_pointer_epoch: 0,
+            state: PersistentReleaseState::Active,
+            delivery_environment_digest: Some(delivery_digest),
+        };
+        let pointer = PersistentProfilePointer {
+            id: format!("profile-pointer-{profile_id}"),
+            schema_version: "rsia.profile_pointer.v1".into(),
+            profile_id: profile_id.into(),
+            active_release_id: Some(release.id.clone()),
+            active_bundle_digest: Some(release.bundle_digest.clone()),
+            epoch: 1,
+        };
+        let mut session = store.session().await.unwrap();
+        session
+            .put(admin, "release", &release.id, admin.actor(), &release)
+            .await
+            .unwrap();
+        session
+            .put(admin, "pointer", &pointer.id, admin.actor(), &pointer)
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    async fn fetch_v2_health(app: &axum::Router) -> Value {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v2/health")
+                    .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// When two `host_surface.register` refreshes interleave — the older refresh
+    /// reads v1 config and pauses before writing the DB while a newer refresh
+    /// commits v2 — serializing the entire refresh flow under a single
+    /// `tokio::sync::Mutex` prevents the older refresh from overwriting DB
+    /// `delivery-current-<profile_id>`, in-memory digests, or `/v2/health` back
+    /// to v1: all three end up at v2 (plan2:MT-10).
     #[tokio::test]
-    async fn interleaved_older_refresh_cannot_reopen_gate_closed_by_newer_failed_refresh() {
-        let env = build_refresh_test_env("interleave").await;
-        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<u64>();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let paused_tx = Arc::new(std::sync::Mutex::new(Some(paused_tx)));
-        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
-        env.sync_hook
-            .set_before_complete_hook(move |generation, _job_id| {
-                let paused_tx = Arc::clone(&paused_tx);
-                let release_rx = Arc::clone(&release_rx);
-                async move {
-                    let tx = paused_tx.lock().unwrap().take();
-                    if let Some(tx) = tx {
-                        let _ = tx.send(generation);
-                        let rx = release_rx.lock().await.take();
-                        if let Some(rx) = rx {
-                            let _ = rx.await;
-                        }
+    async fn interleaved_refreshes_serialize_so_db_memory_and_health_all_keep_newest_surface() {
+        let env = build_refresh_test_env("interleave-mutex").await;
+        let release_id = "rel-interleave-active";
+        write_active_release_for_health(
+            &env.admin,
+            &env.store,
+            &env.profile_a,
+            release_id,
+            env.digest_v1.clone(),
+        )
+        .await;
+
+        let (paused_r1_tx, paused_r1_rx) = tokio::sync::oneshot::channel::<String>();
+        let (release_r1_tx, release_r1_rx) = tokio::sync::oneshot::channel::<()>();
+        let paused_r1_tx = Arc::new(std::sync::Mutex::new(Some(paused_r1_tx)));
+        let release_r1_rx = Arc::new(tokio::sync::Mutex::new(Some(release_r1_rx)));
+        env.sync_hook.set_after_read_config_hook(move |job_id| {
+            let paused_r1_tx = Arc::clone(&paused_r1_tx);
+            let release_r1_rx = Arc::clone(&release_r1_rx);
+            async move {
+                let tx = paused_r1_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(job_id);
+                    let rx = release_r1_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
                     }
                 }
-            });
+            }
+        });
 
-        // 1. Start older refresh #1 (keeps "disabled" -> d1) and pause it right
-        //    before `complete_live_delivery_refresh`.
+        let enter_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_r2_tx, entered_r2_rx) = tokio::sync::oneshot::channel::<String>();
+        let entered_r2_tx = Arc::new(std::sync::Mutex::new(Some(entered_r2_tx)));
+        env.sync_hook.set_before_lock_hook(move |job_id| {
+            let enter_count = Arc::clone(&enter_count);
+            let entered_r2_tx = Arc::clone(&entered_r2_tx);
+            async move {
+                let n = enter_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 1
+                    && let Some(tx) = entered_r2_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(job_id);
+                }
+            }
+        });
+
+        // 1. Start older refresh #1 (`surface-v1`) and pause it right after it
+        //    has read `configs` (v1) and before DB write.
         let app_for_r1 = env.app.clone();
         let r1_task = tokio::spawn(async move {
             submit_hsr_and_wait(
                 &app_for_r1,
-                "interleave-hsr-1",
-                "hc-a-interleave-v1-r1",
+                "interleave-hsr-v1",
+                "hc-a-interleave-s1",
                 "1.0.1",
-                "disabled",
+                "surface-v1",
             )
             .await;
         });
-        let gen1 = tokio::time::timeout(Duration::from_secs(5), paused_rx)
+        let _r1_job_id = tokio::time::timeout(Duration::from_secs(5), paused_r1_rx)
             .await
-            .expect("older refresh must pause before complete_live_delivery_refresh")
+            .expect("older refresh must pause after reading config and before DB write")
             .unwrap();
-        assert!(
-            gen1 >= 2,
-            "expected generation >= 2 after startup, got {gen1}"
+
+        // While refresh #1 holds the mutex mid-refresh, the live gate MUST
+        // already be closed (`Unavailable`).
+        assert_eq!(
+            env.management.live_delivery_digests_snapshot(),
+            LiveDeliveryDigests::Unavailable,
+            "live delivery gate must be Unavailable while a refresh holds the mutex"
         );
 
-        // 2. While older refresh #1 is paused, run newer refresh #2 that fails
-        //    before DB write (DB stays d1, live table becomes Unavailable).
-        *env.fault.lock().unwrap() = Some(RefreshFailurePoint::BeforeDbWrite);
+        // 2. While refresh #1 is paused, commit newer `host_surface.register` #2
+        //    (`surface-v2`). Job #2 commits `surface-v2` to SQLite and reaches
+        //    `refresh_after_register`, where the mutex serializes it behind #1.
+        let app_for_r2 = env.app.clone();
+        let mut r2_task = tokio::spawn(async move {
+            submit_hsr_and_wait(
+                &app_for_r2,
+                "interleave-hsr-v2",
+                "hc-a-interleave-s2",
+                "1.0.2",
+                "surface-v2",
+            )
+            .await;
+        });
+        let _r2_job_id = tokio::time::timeout(Duration::from_secs(5), entered_r2_rx)
+            .await
+            .expect("newer refresh must reach refresh_after_register while older is paused")
+            .unwrap();
+
+        // Give an unserialized buggy implementation time to finish #2 ahead of #1;
+        // with the mutex in place, #2 must remain queued until #1 releases the lock.
+        let r2_finished_early = tokio::time::timeout(Duration::from_millis(50), &mut r2_task).await;
+        assert!(
+            r2_finished_early.is_err(),
+            "newer refresh must serialize behind older refresh on refresh_lock"
+        );
+
+        // 3. Release #1 and await both refreshes.
+        release_r1_tx.send(()).unwrap();
+        r1_task.await.unwrap();
+        r2_task.await.unwrap();
+
+        // Compute the expected digest for `surface-v2` directly from a fresh
+        // table build (which reflects latest SQLite state `hc-a-interleave-s2`).
+        let expected_v2_digest = {
+            let pairs = BTreeSet::from([("hc-a".to_owned(), "http".to_owned())]);
+            let fresh_table =
+                PrepareConfigTable::build_from_store(&env.admin, &env.store, BASE_PROFILE, &pairs)
+                    .await
+                    .unwrap();
+            let cfg_v2 = fresh_table.get("hc-a", "http").unwrap();
+            assert_eq!(cfg_v2.host_surface_id, "hc-a-interleave-s2");
+            let sync_check = sync_delivery_surfaces_for_configs(&env.admin, &env.store, &[cfg_v2])
+                .await
+                .unwrap();
+            let d2 = sync_check.current_digests[&env.profile_a].clone();
+            assert_ne!(d2, env.digest_v1);
+            d2
+        };
+
+        // 4. Assert ALL THREE state locations hold the newest `surface-v2`
+        //    digest (no v1 writeback in DB, memory, or `/v2/health`).
+        {
+            let mut s = env.store.session().await.unwrap();
+            let db_sel = load_selected_delivery_surface_digest_in_session(
+                &mut s,
+                &env.admin,
+                &env.profile_a,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db_sel.as_deref(),
+                Some(expected_v2_digest.as_str()),
+                "DB delivery-current selection must hold newest v2 digest, not stale v1"
+            );
+            s.commit().await.unwrap();
+        }
+        assert!(
+            matches!(
+                env.management.live_delivery_digests_snapshot(),
+                LiveDeliveryDigests::Available(ref map)
+                    if map.get(&env.profile_a) == Some(&expected_v2_digest)
+            ),
+            "in-memory live digest table must hold newest v2 digest, got {:?}",
+            env.management.live_delivery_digests_snapshot()
+        );
+        let health = fetch_v2_health(&env.app).await;
+        assert_eq!(
+            health["delivery_mismatch"],
+            json!([{
+                "profile_id": env.profile_a,
+                "release_id": release_id,
+                "release_delivery_environment_digest": env.digest_v1,
+                "current_delivery_environment_digest": expected_v2_digest,
+            }]),
+            "/v2/health delivery_mismatch must reflect newest v2 digest: {health}"
+        );
+
+        env.store.close().await;
+    }
+
+    /// If a post-`host_surface.register` refresh panics mid-flight (either
+    /// before OR after writing the DB), the live delivery gate opened only on
+    /// full success remains `Unavailable`, refusing subsequent
+    /// `evaluation.start` calls with `delivery_surface_changed` (0 tickets,
+    /// 0 budget calls, unchanged DB), while `tokio::sync::Mutex` remains
+    /// unpoisoned for later recovery (plan2:MT-10).
+    #[tokio::test]
+    async fn mid_refresh_panic_leaves_live_gate_closed_and_refuses_ticket_issuance() {
+        let env = build_refresh_test_env("panic-gate").await;
+
+        // 1. Panic BEFORE DB write: DB selection stays at `digest_v1` (matching
+        //    `cand_v1`), yet marking the gate Unavailable on lock entry keeps
+        //    the gate closed after unwind and refuses `evaluation.start`.
+        *env.fault.lock().unwrap() = Some(RefreshDbWriteFault::PanicBefore);
         submit_hsr_and_wait(
             &env.app,
-            "interleave-hsr-2-fail",
-            "hc-a-interleave-v2-fail",
-            "1.0.2",
-            "changed-v2",
+            "panic-before-hsr",
+            "hc-a-panic-before",
+            "1.0.1",
+            "panic-v2",
         )
         .await;
         assert_eq!(
             env.management.live_delivery_digests_snapshot(),
             LiveDeliveryDigests::Unavailable,
-            "newer failed refresh must close gate"
+            "panic before DB write must leave live delivery gate Unavailable"
         );
-
-        // 3. Resume older refresh #1; it completes without error, yet because
-        //    gen1 < latest_generation the gate MUST stay Unavailable!
-        release_tx.send(()).unwrap();
-        r1_task.await.unwrap();
-        assert_eq!(
-            env.management.live_delivery_digests_snapshot(),
-            LiveDeliveryDigests::Unavailable,
-            "stale older refresh must not re-open gate closed by newer failure"
-        );
-
-        let (tickets_before, calls_before, dump_before) = sqlite_eval_invariants(&env.db_path);
-        let term = submit_eval_start_and_wait(
+        {
+            let mut s = env.store.session().await.unwrap();
+            let db_sel = load_selected_delivery_surface_digest_in_session(
+                &mut s,
+                &env.admin,
+                &env.profile_a,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db_sel.as_deref(),
+                Some(env.digest_v1.as_str()),
+                "panic before DB write must leave DB selection at d1"
+            );
+            s.commit().await.unwrap();
+        }
+        let (t0, c0, dump0) = sqlite_eval_invariants(&env.db_path);
+        let term_before = submit_eval_start_and_wait(
             &env.app,
-            "interleave-eval-blocked",
-            "interleave-ticket-blocked",
+            "panic-before-eval",
+            "panic-before-ticket",
             &env.cand_v1,
             100,
         )
         .await;
-        assert_eq!(term["state"], "failed", "got {term}");
+        assert_eq!(term_before["state"], "failed", "got {term_before}");
         assert_eq!(
-            term["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
-            "evaluation.start must stay refused after stale refresh finishes: {term}"
+            term_before["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
+            "panic before DB write must refuse ticket issuance: {term_before}"
         );
-        let (tickets_after, calls_after, dump_after) = sqlite_eval_invariants(&env.db_path);
-        assert_eq!(tickets_after, tickets_before);
-        assert_eq!(calls_after, calls_before);
-        assert_eq!(dump_after, dump_before);
+        assert_eq!(sqlite_eval_invariants(&env.db_path), (t0, c0, dump0));
 
-        // 4. A subsequent newer clean refresh (#3) DOES re-open the gate and
-        //    allows evaluation.start to issue a ticket.
+        // 2. Clean refresh succeeds (proving `tokio::sync::Mutex` is not
+        //    poisoned after panic) and moves surface to `panic-v2`.
         submit_hsr_and_wait(
             &env.app,
-            "interleave-hsr-3-ok",
-            "hc-a-interleave-v1-r3",
+            "panic-clean-v2",
+            "hc-a-panic-v2-clean",
+            "1.0.2",
+            "panic-v2",
+        )
+        .await;
+        assert!(matches!(
+            env.management.live_delivery_digests_snapshot(),
+            LiveDeliveryDigests::Available(ref map)
+                if map.get(&env.profile_a).map(String::as_str) != Some(env.digest_v1.as_str())
+        ));
+
+        // 3. Panic AFTER DB write while restoring `"disabled"` (`digest_v1`):
+        //    DB selection IS updated back to `digest_v1` (matching `cand_v1`!),
+        //    yet because the gate opens only after full success, the panic
+        //    leaves the gate Unavailable and refuses `evaluation.start`.
+        *env.fault.lock().unwrap() = Some(RefreshDbWriteFault::PanicAfter);
+        submit_hsr_and_wait(
+            &env.app,
+            "panic-after-hsr",
+            "hc-a-panic-after",
             "1.0.3",
+            "disabled",
+        )
+        .await;
+        assert_eq!(
+            env.management.live_delivery_digests_snapshot(),
+            LiveDeliveryDigests::Unavailable,
+            "panic after DB write must leave live delivery gate Unavailable"
+        );
+        {
+            let mut s = env.store.session().await.unwrap();
+            let db_sel = load_selected_delivery_surface_digest_in_session(
+                &mut s,
+                &env.admin,
+                &env.profile_a,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db_sel.as_deref(),
+                Some(env.digest_v1.as_str()),
+                "panic after DB write must happen after DB selection updated back to d1"
+            );
+            s.commit().await.unwrap();
+        }
+        let (t1, c1, dump1) = sqlite_eval_invariants(&env.db_path);
+        let term_after = submit_eval_start_and_wait(
+            &env.app,
+            "panic-after-eval",
+            "panic-after-ticket",
+            &env.cand_v1,
+            101,
+        )
+        .await;
+        assert_eq!(term_after["state"], "failed", "got {term_after}");
+        assert_eq!(
+            term_after["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
+            "panic after DB write must refuse ticket issuance: {term_after}"
+        );
+        assert_eq!(sqlite_eval_invariants(&env.db_path), (t1, c1, dump1));
+
+        // 4. Subsequent clean refresh re-acquires the mutex, re-opens the gate,
+        //    and allows matching `evaluation.start` to issue a ticket.
+        submit_hsr_and_wait(
+            &env.app,
+            "panic-recover-hsr",
+            "hc-a-panic-recover",
+            "1.0.4",
             "disabled",
         )
         .await;
         assert!(matches!(
             env.management.live_delivery_digests_snapshot(),
-            LiveDeliveryDigests::Available(_)
+            LiveDeliveryDigests::Available(ref map) if map.get(&env.profile_a) == Some(&env.digest_v1)
         ));
         let term_ok = submit_eval_start_and_wait(
             &env.app,
-            "interleave-eval-ok",
-            "interleave-ticket-ok",
+            "panic-recover-eval",
+            "panic-recover-ticket",
             &env.cand_v1,
-            101,
+            102,
         )
         .await;
         assert_eq!(term_ok["state"], "blocked", "got {term_ok}");

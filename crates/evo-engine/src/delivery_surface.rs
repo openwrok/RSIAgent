@@ -62,24 +62,19 @@ pub enum LiveDeliveryDigests {
     Unavailable,
 }
 
-#[derive(Debug)]
-struct LiveDeliveryDigestInner {
-    latest_generation: u64,
-    state: LiveDeliveryDigests,
-}
-
-/// Shared, generation-fenced in-memory table of `rsia serve`'s current
-/// delivery environment digests (plan2:MT-10).
+#[derive(Debug, Clone)]
+/// Shared in-memory table of `rsia serve`'s current delivery environment
+/// digests (plan2:MT-10).
 ///
 /// Readers (`evaluation.start` inside its final ticket-issuance write session)
 /// call [`Self::snapshot`] at the exact moment of checking instead of holding a
-/// snapshot captured when the management job started. Writers allocate a
-/// monotonically increasing generation via [`Self::begin_refresh`] and may open
-/// or update the gate via [`Self::complete_refresh`] only if no newer refresh
-/// generation has started in the meantime.
-#[derive(Debug, Clone)]
+/// snapshot captured when the management job started. Writers serialize
+/// post-`host_surface.register` refreshes under a single async mutex, mark the
+/// gate [`LiveDeliveryDigests::Unavailable`] immediately upon entering the
+/// mutex, and re-open it via [`Self::set_all`] only after the full refresh
+/// succeeds.
 pub struct LiveDeliveryDigestTable {
-    inner: std::sync::Arc<std::sync::RwLock<LiveDeliveryDigestInner>>,
+    inner: std::sync::Arc<std::sync::RwLock<LiveDeliveryDigests>>,
 }
 
 impl Default for LiveDeliveryDigestTable {
@@ -93,80 +88,28 @@ impl LiveDeliveryDigestTable {
     #[must_use]
     pub fn unconfigured() -> Self {
         Self {
-            inner: std::sync::Arc::new(std::sync::RwLock::new(LiveDeliveryDigestInner {
-                latest_generation: 0,
-                state: LiveDeliveryDigests::Unconfigured,
-            })),
+            inner: std::sync::Arc::new(std::sync::RwLock::new(LiveDeliveryDigests::Unconfigured)),
         }
     }
 
-    /// Installs an initial or explicit digest map, advancing the generation.
+    /// Installs an initial or refreshed digest map, opening the live gate.
     pub fn set_all(&self, digests: BTreeMap<String, String>) {
         let mut guard = self
             .inner
             .write()
             .expect("live delivery digests lock poisoned");
-        guard.latest_generation = guard
-            .latest_generation
-            .checked_add(1)
-            .expect("live delivery digest generation overflow");
-        guard.state = LiveDeliveryDigests::Available(digests);
+        *guard = LiveDeliveryDigests::Available(digests);
     }
 
-    /// Allocates and returns a monotonically increasing generation number at
-    /// the start of a post-`host_surface.register` refresh.
-    #[must_use]
-    pub fn begin_refresh(&self) -> u64 {
-        let mut guard = self
-            .inner
-            .write()
-            .expect("live delivery digests lock poisoned");
-        guard.latest_generation = guard
-            .latest_generation
-            .checked_add(1)
-            .expect("live delivery digest generation overflow");
-        guard.latest_generation
-    }
-
-    /// Opens or updates the live delivery digest gate only if `generation` is
-    /// still the latest started refresh generation. Returns `true` when applied
-    /// and `false` when superseded by a newer refresh.
-    pub fn complete_refresh(&self, generation: u64, digests: BTreeMap<String, String>) -> bool {
-        let mut guard = self
-            .inner
-            .write()
-            .expect("live delivery digests lock poisoned");
-        if guard.latest_generation == generation {
-            guard.state = LiveDeliveryDigests::Available(digests);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Marks the gate unavailable after a refresh failure without bumping
-    /// `latest_generation`, so any older refresh (`< latest_generation`) remains
-    /// fenced out while a newer already-started refresh can still complete.
-    pub fn fail_refresh(&self, _generation: u64) {
-        let mut guard = self
-            .inner
-            .write()
-            .expect("live delivery digests lock poisoned");
-        guard.state = LiveDeliveryDigests::Unavailable;
-    }
-
-    /// Explicitly marks the gate unavailable and advances the generation so no
-    /// prior refresh can re-open it.
+    /// Marks the gate unavailable while a refresh is in progress or after a
+    /// refresh error/panic so subsequent `evaluation.start` calls are refused
+    /// until a later refresh succeeds or the process restarts.
     pub fn mark_unavailable(&self) {
         let mut guard = self
             .inner
             .write()
             .expect("live delivery digests lock poisoned");
-        guard.latest_generation = guard
-            .latest_generation
-            .checked_add(1)
-            .expect("live delivery digest generation overflow");
-        guard.state = LiveDeliveryDigests::Unavailable;
+        *guard = LiveDeliveryDigests::Unavailable;
     }
 
     /// Returns a cloned snapshot of the current gate state at the moment of
@@ -176,7 +119,6 @@ impl LiveDeliveryDigestTable {
         self.inner
             .read()
             .expect("live delivery digests lock poisoned")
-            .state
             .clone()
     }
 
@@ -6114,6 +6056,27 @@ con.close()
             Some(digest_v1.as_str())
         );
 
+        // Stage an evaluation candidate pinned to `digest_v1` BEFORE hitting the
+        // capacity ceiling so `bind2` below proves `rsia serve` startup loaded
+        // the unstored live `digest_v2` into `ManagementDispatcher`'s live table
+        // even though persisted `delivery-current-<profile_a>` stayed at `digest_v1`.
+        let (state1, eval_d1_cap) = register_evaluation_candidate_over_socket(
+            &h.db_path,
+            &h.profile_a,
+            None,
+            "skill content pinned to d1 for startup live table check at capacity cap",
+            &h.workspace,
+            h.grader_uid,
+            h.host_uid,
+            h.admin_uid,
+            h.worker_uid,
+            &h.grader_code,
+            "f1c",
+            Some(state1),
+            None,
+        )
+        .await;
+
         let current_surface_count = {
             let store = Store::open(&h.db_path).await.unwrap();
             let mut s = store.session().await.unwrap();
@@ -6153,6 +6116,8 @@ con.close()
 
         let bind2 = free_bind_addr();
         let stderr2 = h.root_dir.join("serve2.stderr");
+        let (tickets_before_cap_eval, calls_before_cap_eval, _) =
+            sqlite_eval_invariants(&h.db_path);
         {
             let _serve = spawn_serve(
                 &h.db_path,
@@ -6183,6 +6148,45 @@ con.close()
                 }])
             );
 
+            // Without any `host_surface.register` call on `bind2`, persisted
+            // `delivery-current-<profile_a>` is still `digest_v1` (matching
+            // `eval_d1_cap`), so refusing `evaluation.start` depends directly on
+            // `rsia serve` startup loading `delivery_sync.current_digests` into
+            // `ManagementDispatcher`.
+            let eval_cap_resp = client
+                .post(format!("http://{bind2}/v1/manage/evaluation.start"))
+                .bearer_auth(&h.eval_tok)
+                .json(&json!({
+                    "schema_version": "rsia.management.evaluation_start.v1",
+                    "request_key": "mt10-5f-startup-live-table-refusal",
+                    "ticket": {
+                        "ticket_id": "ticket-mt10-5f-startup-live-refusal",
+                        "registration_id": eval_d1_cap.control_id,
+                        "holdout_id": eval_d1_cap.holdout_id,
+                        "issued_at_unix_seconds": 100
+                    }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(eval_cap_resp.status().as_u16(), 200);
+            let eval_cap_job: Value = eval_cap_resp.json().await.unwrap();
+            let eval_cap_term = poll_http_job_terminal(
+                &client,
+                &bind2,
+                &h.eval_tok,
+                eval_cap_job["id"].as_str().unwrap(),
+            )
+            .await;
+            assert_eq!(
+                eval_cap_term["state"], "failed",
+                "startup live delivery table must refuse evaluation.start when DB selection stayed at d1: {eval_cap_term}"
+            );
+            assert_eq!(
+                eval_cap_term["error_code"], DELIVERY_SURFACE_CHANGED_CODE,
+                "expected delivery_surface_changed from startup live delivery table: {eval_cap_term}"
+            );
+
             let prep_b = client
                 .post(format!("http://{bind2}/v1/tools/prepare"))
                 .bearer_auth(&h.agent_b_tok)
@@ -6196,6 +6200,15 @@ con.close()
                 .unwrap();
             assert_eq!(prep_b.status().as_u16(), 200);
         }
+        let (tickets_after_cap_eval, calls_after_cap_eval, _) = sqlite_eval_invariants(&h.db_path);
+        assert_eq!(
+            tickets_after_cap_eval, tickets_before_cap_eval,
+            "startup live-table refusal must issue zero tickets"
+        );
+        assert_eq!(
+            calls_after_cap_eval, calls_before_cap_eval,
+            "startup live-table refusal must record zero budget calls"
+        );
         let stderr2_text = std::fs::read_to_string(&stderr2).unwrap();
         assert!(
             stderr2_text.contains(DELIVERY_SURFACE_CAPACITY_EXCEEDED_CLASS),

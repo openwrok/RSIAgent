@@ -181,6 +181,35 @@ impl HostService {
         self.trusted_host.namespace()
     }
 
+    pub fn trusted_host_actor(&self) -> &str {
+        self.trusted_host.actor()
+    }
+
+    /// Orchestrate `POST /v1/host/memory/ingest_trace` with read-only preflight,
+    /// off-lock extraction, and `plan2:D-38` deadline budget (plan2:A1-05, plan2:D-38,
+    /// plan2:AM-42).
+    pub async fn ingest_trace(
+        &self,
+        caller: &Context,
+        attribution: &crate::memory_ingest::HostAttribution,
+        request: crate::memory_ingest::ParsedIngestRequest,
+        received_at: std::time::Instant,
+    ) -> std::result::Result<
+        evo_storage::memory::ingest::IngestResponse,
+        crate::memory_ingest::IngestError,
+    > {
+        self.authorize_host_caller(caller)?;
+        crate::memory_ingest::execute_ingest_trace(
+            &self.store,
+            caller,
+            attribution,
+            request,
+            received_at,
+            crate::memory_ingest::IngestDeadlineConfig::PRODUCTION,
+        )
+        .await
+    }
+
     fn authorize_model_caller(&self, caller: &Context) -> Result<()> {
         caller.require(&[Role::Agent])?;
         if caller.namespace() != self.trusted_host.namespace() {

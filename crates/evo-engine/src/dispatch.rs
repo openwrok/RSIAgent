@@ -1062,34 +1062,11 @@ impl ManagementDispatcher {
         self.live_delivery_digests.set_all(digests);
     }
 
-    /// Starts a new post-`host_surface.register` refresh generation and returns
-    /// its monotonically increasing generation number (plan2:MT-10).
-    #[must_use]
-    pub fn begin_live_delivery_refresh(&self) -> u64 {
-        self.live_delivery_digests.begin_refresh()
-    }
-
-    /// Opens or updates the live delivery digest gate only if `generation` is
-    /// still the latest refresh generation (plan2:MT-10).
-    pub fn complete_live_delivery_refresh(
-        &self,
-        generation: u64,
-        digests: BTreeMap<String, String>,
-    ) -> bool {
-        self.live_delivery_digests
-            .complete_refresh(generation, digests)
-    }
-
-    /// Closes the live delivery digest gate after a refresh failure for
-    /// `generation` without allowing older refreshes to re-open it (plan2:MT-10).
-    pub fn fail_live_delivery_refresh(&self, generation: u64) {
-        self.live_delivery_digests.fail_refresh(generation);
-    }
-
-    /// Marks the in-memory delivery digest table unavailable after a failed
-    /// post-`host_surface.register` refresh so every subsequent
-    /// `evaluation.start` refuses with `delivery_surface_changed` until a later
-    /// refresh succeeds or the process restarts (plan2:MT-10).
+    /// Marks the in-memory delivery digest table unavailable while a refresh is
+    /// in progress or after a failed/panicking post-`host_surface.register`
+    /// refresh so every subsequent `evaluation.start` refuses with
+    /// `delivery_surface_changed` until a later refresh succeeds or the process
+    /// restarts (plan2:MT-10).
     pub fn mark_live_delivery_digests_unavailable(&self) {
         self.live_delivery_digests.mark_unavailable();
     }
