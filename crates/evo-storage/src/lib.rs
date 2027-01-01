@@ -6270,6 +6270,25 @@ impl Session {
         u64::try_from(count).map_err(|_| Error::Internal)
     }
 
+    /// Every stored `rsia.instance_kind.v1` artifact in any namespace, plus any
+    /// artifact holding its fixed id, as `(id, body)`. An instance holds at
+    /// most one (plan2:D-36); the bounded read lets the caller refuse more.
+    pub async fn instance_kind_records_instance(&mut self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(
+            "SELECT id, body FROM objects
+             WHERE kind = 'artifact' AND (
+                 id = 'rsia-instance-kind'
+                 OR CASE WHEN json_valid(body)
+                    THEN json_extract(body, '$.schema_version') IS 'rsia.instance_kind.v1'
+                    ELSE 0 END
+             )
+             ORDER BY namespace, id LIMIT 2",
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(internal)
+    }
+
     /// Reads all live artifacts in `ctx.namespace()` whose physical `id` starts
     /// with `prefix`, paginated in ascending `id` order without truncation
     /// (plan2:D-57, plan2:AM-41).

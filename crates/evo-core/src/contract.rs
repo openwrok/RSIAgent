@@ -4399,6 +4399,11 @@ fn replay_leaf_patches(
     };
     Ok((skill, improver))
 }
+/// Read validation of a V3 bundle's own content, the counterpart of
+/// [`validate_resolved_bundle_v4`] for historical records (plan2:D-56).
+pub fn validate_resolved_bundle_v3(bundle: &ResolvedBundleV3) -> Result<()> {
+    validate_current_bundle_content_v3(bundle)
+}
 fn validate_current_bundle_content_v3(bundle: &ResolvedBundleV3) -> Result<()> {
     if bundle.schema_version != BUNDLE_SCHEMA_V3
         || bundle.compiler_version != BUNDLE_COMPILER_VERSION_V3

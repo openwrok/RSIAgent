@@ -574,6 +574,14 @@ async fn write_operator_outcome_response<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Every formal command on an evaluation instance answers this, after
+/// authentication and before execution (plan2:D-56, plan2:D-113).
+fn eval_instance_refusal() -> OperatorOutcome {
+    OperatorOutcome::Coded(FormalOperatorRefusal::Code(
+        FormalRefusalCode::EvalArmModeForbidsFormal,
+    ))
+}
+
 fn operator_outcome_after_response(
     outcome: OperatorOutcome,
     response: Result<()>,
@@ -1074,6 +1082,7 @@ fn supported_node_schema(kind: &str, id: &str, body: &Value) -> Result<String> {
                 | "rsia.monitoring.consolidation_run.v1"
                 | "rsia.monitoring.environment_drift.v1"
                 | "rsia.finding_ack.v1"
+                | "rsia.instance_kind.v1"
                 | "rsia.authenticated_bundle.v1"
                 | "rsia.authenticated_bundle.v2"
                 | "rsia.authenticated_bundle.v3"
@@ -5504,12 +5513,16 @@ impl PrincipalAuthorityService {
             }
             PreExecuteResolution::CloseSilently(err) => return Err(err),
         };
-        let outcome = OPERATOR_CREDENTIAL
-            .scope(
-                auth.cap,
-                Box::pin(self.execute_outcome(store, &auth.ctx, auth.command)),
-            )
-            .await;
+        let outcome = if crate::instance_kind::forbids_formal(store).await {
+            eval_instance_refusal()
+        } else {
+            OPERATOR_CREDENTIAL
+                .scope(
+                    auth.cap,
+                    Box::pin(self.execute_outcome(store, &auth.ctx, auth.command)),
+                )
+                .await
+        };
         let response = write_operator_outcome_response(stream, &outcome).await;
         operator_outcome_after_response(outcome, response)
     }
@@ -20746,12 +20759,16 @@ impl OwnedPrincipalAuthority {
             }
             PreExecuteResolution::CloseSilently(err) => return Err(err),
         };
-        let outcome = OPERATOR_CREDENTIAL
-            .scope(
-                auth.cap,
-                Box::pin(self.execute_outcome(&auth.ctx, auth.command)),
-            )
-            .await;
+        let outcome = if crate::instance_kind::forbids_formal(&self.store).await {
+            eval_instance_refusal()
+        } else {
+            OPERATOR_CREDENTIAL
+                .scope(
+                    auth.cap,
+                    Box::pin(self.execute_outcome(&auth.ctx, auth.command)),
+                )
+                .await
+        };
         let response = write_operator_outcome_response(stream, &outcome).await;
         operator_outcome_after_response(outcome, response)
     }

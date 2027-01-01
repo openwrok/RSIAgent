@@ -643,11 +643,11 @@ occurrence_time = "none"
 
 [[format]]
 schema = "rsia.instance_kind.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "instance_kind_records"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "created_at_ms:ms"
 
 [[format]]
 schema = "rsia.meta_holdout.v1"
@@ -1113,3 +1113,8 @@ anchor = "plan2:RV-115"
 name = "rsia.non_goals_check.v1"
 reason = "read-only CLI JSON report emitted to stdout by scripts/check_non_goals.py; never stored as a record"
 anchor = "plan2:D-61"
+
+[[not_a_format_added]]
+name = "rsia.eval_arm.v1"
+reason = "operator-supplied evaluation arm file read once at ephemeral_eval startup; never stored in RSIA server storage"
+anchor = "plan2:D-56"
