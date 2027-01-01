@@ -514,7 +514,7 @@ async fn an_archived_bank_and_a_full_bank_refuse() {
         .await
         .unwrap();
     session.commit().await.unwrap();
-    refused(&f, &request(&f, "k1", &old, "x"), "bank_archived").await;
+    refused(&f, &request(&f, "k1", &old, "x"), "source_not_active").await;
 }
 
 #[tokio::test]

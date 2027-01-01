@@ -97,8 +97,10 @@ impl Session {
             return Ok(first);
         }
         let bank = self.memory_bank(ctx, &request.bank_id).await?;
+        // An archived bank takes no write; `bank_archived` is not a registered
+        // refusal of this operation.
         if bank.archived {
-            return Err(MemoryError::refused("bank_archived"));
+            return Err(MemoryError::refused("source_not_active"));
         }
         let old = request.record_id.as_str();
         let Some(target) = self.correction_target(&bank.bank_id, old).await? else {

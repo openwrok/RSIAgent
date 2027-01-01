@@ -104,6 +104,11 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("memory.bank.configure", "write_deadline_exceeded", 503),
     ("memory.bank.archive", "invalid_input", 400),
     ("memory.bank.archive", "write_deadline_exceeded", 503),
+    ("memory.records.correct", "invalid_input", 400),
+    ("memory.records.correct", "source_not_active", 409),
+    ("memory.records.correct", "memory_capacity_exceeded", 409),
+    ("memory.records.correct", "memory_closure_limit", 409),
+    ("memory.records.correct", "write_deadline_exceeded", 503),
     ("budget.root.amend", "invalid_input", 400),
     ("budget.root.amend", "invalid_budget_amend_payload", 400),
     ("budget.root.amend", "root_budget_stopped", 409),
@@ -390,11 +395,7 @@ mod tests {
 
     /// The families whose `run` still refuses. Wiring one takes it out of this
     /// list, and the register check then asks for all of its codes.
-    const UNWIRED: [&[&str]; 3] = [
-        &memory_records_correct::OPERATIONS,
-        &memory_policy::OPERATIONS,
-        &dev_channel::OPERATIONS,
-    ];
+    const UNWIRED: [&[&str]; 2] = [&memory_policy::OPERATIONS, &dev_channel::OPERATIONS];
 
     /// A missing family arm answers `Internal`, so it fails both branches.
     #[tokio::test]
