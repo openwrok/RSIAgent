@@ -548,6 +548,7 @@ dependencies = [
 name = "evo-core"
 version = "0.2.0"
 dependencies = [
+ "regex-automata",
  "schemars",
  "serde",
  "serde_json",
