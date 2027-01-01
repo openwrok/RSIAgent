@@ -9628,38 +9628,38 @@ impl PrincipalAuthorityService {
                     Err(err) => return OperatorOutcome::Error(err),
                 };
 
+            let allow_missing_captures = control.evidence_scope
+                == crate::streaming_evaluator::EvaluationEvidenceScope::ProgramFixture;
+
             if let Some(existing) = existing_receipt {
                 if existing.ticket_id != ticket.id || existing.target_id != input.target_id {
                     return OperatorOutcome::Error(Error::Conflict(
                         "stored grader receipt disagrees with ticket/target".into(),
                     ));
                 }
-                if control.evidence_scope
-                    == crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
+                let (cand_rcpt, base_rcpt) = match load_execution_receipt_pair(
+                    &mut s,
+                    ctx,
+                    &existing.candidate_execution_receipt_id,
+                    &existing.baseline_execution_receipt_id,
+                )
+                .await
                 {
-                    let (cand_rcpt, base_rcpt) = match load_execution_receipt_pair(
-                        &mut s,
-                        ctx,
-                        &existing.candidate_execution_receipt_id,
-                        &existing.baseline_execution_receipt_id,
-                    )
-                    .await
-                    {
-                        Ok(pair) => pair,
-                        Err(err) => return OperatorOutcome::Error(err),
-                    };
-                    if let Err(outcome) = verify_grader_pid_independent_of_target_captures(
-                        &mut s,
-                        ctx,
-                        &control.billing_scope,
-                        &cand_rcpt,
-                        &base_rcpt,
-                        peer_pid,
-                    )
-                    .await
-                    {
-                        return outcome;
-                    }
+                    Ok(pair) => pair,
+                    Err(err) => return OperatorOutcome::Error(err),
+                };
+                if let Err(outcome) = verify_grader_pid_independent_of_target_captures(
+                    &mut s,
+                    ctx,
+                    &control.billing_scope,
+                    &cand_rcpt,
+                    &base_rcpt,
+                    peer_pid,
+                    allow_missing_captures,
+                )
+                .await
+                {
+                    return outcome;
                 }
                 if existing.candidate_execution_receipt_id != input.candidate_execution_receipt_id
                     || existing.baseline_execution_receipt_id != input.baseline_execution_receipt_id
@@ -9787,17 +9787,16 @@ impl PrincipalAuthorityService {
                 return OperatorOutcome::Error(err);
             }
 
-            if control.evidence_scope
-                == crate::streaming_evaluator::EvaluationEvidenceScope::RegisteredExternalHost
-                && let Err(outcome) = verify_grader_pid_independent_of_target_captures(
-                    &mut s,
-                    ctx,
-                    &control.billing_scope,
-                    &candidate_receipt,
-                    &baseline_receipt,
-                    peer_pid,
-                )
-                .await
+            if let Err(outcome) = verify_grader_pid_independent_of_target_captures(
+                &mut s,
+                ctx,
+                &control.billing_scope,
+                &candidate_receipt,
+                &baseline_receipt,
+                peer_pid,
+                allow_missing_captures,
+            )
+            .await
             {
                 return outcome;
             }
@@ -10861,6 +10860,7 @@ async fn verify_grader_pid_independent_of_target_captures(
     candidate_receipt: &crate::streaming_evaluator::ExecutionReceiptV2,
     baseline_receipt: &crate::streaming_evaluator::ExecutionReceiptV2,
     grader_peer_pid: u32,
+    allow_missing: bool,
 ) -> std::result::Result<(), OperatorOutcome> {
     for receipt in [candidate_receipt, baseline_receipt] {
         let call = match s
@@ -10883,6 +10883,7 @@ async fn verify_grader_pid_independent_of_target_captures(
         let capture: FormalProviderCaptureRecord =
             match attested_read(s, ctx, "artifact", &cap_id, Role::Host).await {
                 Ok(cap) => cap,
+                Err(Error::NotFound) if allow_missing => continue,
                 Err(err) => return Err(OperatorOutcome::Error(err)),
             };
         if capture.host_pid == 0 || capture.host_pid == grader_peer_pid {
@@ -71060,8 +71061,8 @@ print(json.dumps(None if row is None else row[0]))
                 let db_before = dump_sqlite_all_tables(&db_path);
                 let (res, raw) = send_wire(grader_peer.clone(), grader_secret, cmd).await;
                 assert!(
-                    matches!(res, Err(Error::Internal)),
-                    "duplicate-key PersistedCompilerBinding JSON must fail closed with Error::Internal, got {res:?}"
+                    matches!(&res, Err(Error::Invalid(msg)) if msg.contains("invalid compiler binding JSON")),
+                    "duplicate-key PersistedCompilerBinding JSON must fail closed with Error::Invalid(\"invalid compiler binding JSON\"), got {res:?}"
                 );
                 assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
                 assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
@@ -71365,6 +71366,588 @@ print(json.dumps(None if row is None else row[0]))
                 1
             );
             restore_object_row_pcg(&db_path, &orig_binding_1_row);
+        }
+
+        // SECTION 3.5: ProgramFixture capture-present grader PID independence (fresh & replay),
+        // one-side missing capture tolerance on ProgramFixture vs fail-closed on RegisteredExternalHost,
+        // and attested Role::Host content-witness enforcement on execution capture reads.
+        {
+            let lookup_exec_capture_id = |billing_scope: &str, receipt_id: &str| {
+                let store = store.clone();
+                let host_ctx = host_ctx.clone();
+                let billing_scope = billing_scope.to_owned();
+                let receipt_id = receipt_id.to_owned();
+                async move {
+                    let mut s = store.session().await.unwrap();
+                    let rcpt: crate::streaming_evaluator::ExecutionReceiptV2 =
+                        crate::streaming_evaluator::need_record(
+                            &mut s,
+                            &host_ctx,
+                            "execution_receipt_v2",
+                            &receipt_id,
+                        )
+                        .await
+                        .unwrap();
+                    let call = s
+                        .budget_call(&host_ctx, &billing_scope, &rcpt.budget_call_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let disp = call.dispatch_id.unwrap();
+                    formal_capture_id(&disp).unwrap()
+                }
+            };
+
+            // 3.5a) ProgramFixture ticket executed through socket PrepareExecution + CommitExecution
+            // writes FormalProviderCaptureRecord rows: CommitGrade MUST refuse peer_pid == host_pid
+            // on BOTH fresh grading and replay (for either side), while succeeding for distinct PID
+            // with grade_capture_id == None.
+            let (ticket_pf_sock, _) = issue_ticket_for(
+                "pcghpfsock",
+                "billing-pcgh-pfsock",
+                "ctrl-pcgh-pfsock",
+                EvaluationEvidenceScope::ProgramFixture,
+                cid_1.clone(),
+                root_v1.digest().unwrap(),
+                bundle_1.digest.clone(),
+                sbr_1.baseline_bundle_digest.clone(),
+                prof_v1.environment_digest.clone(),
+            )
+            .await;
+            let pfs_t0 = ticket_pf_sock.targets[0].target_id.clone();
+            let pfs_t1 = ticket_pf_sock.targets[1].target_id.clone();
+            let pfs_r0_c = exec_side(
+                &ticket_pf_sock.id,
+                "pcghpfsock",
+                &pfs_t0,
+                ExecutionSide::Candidate,
+                host_peer_1.clone(),
+                "req-pcghpfsock-r0-c",
+                r#"{"answer":"ok"}"#,
+            )
+            .await;
+            let pfs_r0_b = exec_side(
+                &ticket_pf_sock.id,
+                "pcghpfsock",
+                &pfs_t0,
+                ExecutionSide::Baseline,
+                host_peer_2.clone(),
+                "req-pcghpfsock-r0-b",
+                r#"{"answer":"ok"}"#,
+            )
+            .await;
+            let cg_pfs_r0 = FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_pf_sock.id.clone(),
+                target_id: pfs_t0.clone(),
+                candidate_execution_receipt_id: pfs_r0_c.clone(),
+                baseline_execution_receipt_id: pfs_r0_b.clone(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            };
+            for colliding_pid in [host_peer_1.pid().unwrap(), host_peer_2.pid().unwrap()] {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) = send_wire(
+                    peer_for(set.grader.uid, colliding_pid),
+                    grader_secret,
+                    cg_pfs_r0.clone(),
+                )
+                .await;
+                assert!(
+                    res.is_err(),
+                    "ProgramFixture fresh CommitGrade with colliding capture host_pid {colliding_pid} must refuse, got {res:?}"
+                );
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["code"],
+                    "formal_grader_not_independent",
+                    "ProgramFixture fresh CommitGrade same-pid refusal must emit formal_grader_not_independent, wire={}",
+                    decode_framed_wire(&raw)
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+            let (res_pfs_ok, _) =
+                send_wire(grader_peer.clone(), grader_secret, cg_pfs_r0.clone()).await;
+            let pfs_resp: CommitGradeResponse =
+                serde_json::from_value(res_pfs_ok.unwrap()).unwrap();
+            assert_eq!(pfs_resp.grade_capture_id, None);
+            for colliding_pid in [host_peer_1.pid().unwrap(), host_peer_2.pid().unwrap()] {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) = send_wire(
+                    peer_for(set.grader.uid, colliding_pid),
+                    grader_secret,
+                    cg_pfs_r0.clone(),
+                )
+                .await;
+                assert!(
+                    res.is_err(),
+                    "ProgramFixture replay CommitGrade with colliding capture host_pid {colliding_pid} must refuse, got {res:?}"
+                );
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["code"],
+                    "formal_grader_not_independent",
+                    "ProgramFixture replay CommitGrade same-pid refusal must emit formal_grader_not_independent, wire={}",
+                    decode_framed_wire(&raw)
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+            let db_before = dump_sqlite_all_tables(&db_path);
+            let (res_pfs_replay, _) =
+                send_wire(grader_peer.clone(), grader_secret, cg_pfs_r0).await;
+            let pfs_replay_resp: CommitGradeResponse =
+                serde_json::from_value(res_pfs_replay.unwrap()).unwrap();
+            assert_eq!(pfs_replay_resp, pfs_resp);
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+
+            // 3.5b) ProgramFixture with only ONE side missing a capture MUST still check the
+            // present side's capture host_pid (both fresh and replay); ProgramFixture with NO
+            // captures on either side grades and replays normally; RegisteredExternalHost with a
+            // missing capture MUST still fail closed with NotFound.
+            let pfs_r1_c = exec_side(
+                &ticket_pf_sock.id,
+                "pcghpfsock",
+                &pfs_t1,
+                ExecutionSide::Candidate,
+                host_peer_1.clone(),
+                "req-pcghpfsock-r1-c",
+                r#"{"answer":"ok"}"#,
+            )
+            .await;
+            let pfs_r1_b = exec_side(
+                &ticket_pf_sock.id,
+                "pcghpfsock",
+                &pfs_t1,
+                ExecutionSide::Baseline,
+                host_peer_2.clone(),
+                "req-pcghpfsock-r1-b",
+                r#"{"answer":"ok"}"#,
+            )
+            .await;
+            let pfs_r1_c_cap_id = lookup_exec_capture_id("billing-pcgh-pfsock", &pfs_r1_c).await;
+            assert_eq!(
+                exec_sqlite_pcg(
+                    &db_path,
+                    "DELETE FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+                    &[&pfs_r1_c_cap_id],
+                ),
+                1
+            );
+            let cg_pfs_r1 = FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_pf_sock.id.clone(),
+                target_id: pfs_t1.clone(),
+                candidate_execution_receipt_id: pfs_r1_c,
+                baseline_execution_receipt_id: pfs_r1_b,
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            };
+            {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) = send_wire(
+                    peer_for(set.grader.uid, host_peer_2.pid().unwrap()),
+                    grader_secret,
+                    cg_pfs_r1.clone(),
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["code"],
+                    "formal_grader_not_independent",
+                    "ProgramFixture with missing candidate capture must still reject colliding baseline capture PID"
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+            let (res_r1_ok, _) =
+                send_wire(grader_peer.clone(), grader_secret, cg_pfs_r1.clone()).await;
+            let pfs_r1_resp: CommitGradeResponse =
+                serde_json::from_value(res_r1_ok.unwrap()).unwrap();
+            assert_eq!(pfs_r1_resp.grade_capture_id, None);
+            {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) = send_wire(
+                    peer_for(set.grader.uid, host_peer_2.pid().unwrap()),
+                    grader_secret,
+                    cg_pfs_r1,
+                )
+                .await;
+                assert!(res.is_err());
+                assert_eq!(
+                    decode_framed_wire(&raw)["error"]["code"],
+                    "formal_grader_not_independent"
+                );
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+
+            // ProgramFixture without captures on either side (ticket_pf) replays normally with zero writes.
+            for peer_pid_ok in [grader_peer.pid().unwrap(), host_peer_1.pid().unwrap()] {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res_pf_re, _) = send_wire(
+                    peer_for(set.grader.uid, peer_pid_ok),
+                    grader_secret,
+                    cg_pf_cmd.clone(),
+                )
+                .await;
+                let pf_re: CommitGradeResponse =
+                    serde_json::from_value(res_pf_re.unwrap()).unwrap();
+                assert_eq!(pf_re, cg_pf_resp);
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+
+            // RegisteredExternalHost with a missing execution capture MUST still refuse (NotFound, zero writes)
+            // on both fresh CommitGrade (ticket_1 r1) and replay CommitGrade (ticket_1 r0).
+            let t1_r0_c_cap_id = lookup_exec_capture_id("billing-pcgh-1", &r0_c).await;
+            let t1_r1_c_cap_id = lookup_exec_capture_id("billing-pcgh-1", &r1_c).await;
+            let orig_t1_r0_c_cap_row = backup_object_row_pcg(&db_path, &t1_r0_c_cap_id);
+            let orig_t1_r1_c_cap_row = backup_object_row_pcg(&db_path, &t1_r1_c_cap_id);
+            let cg_t1_r1_cmd = FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_1.id.clone(),
+                target_id: "r1".into(),
+                candidate_execution_receipt_id: r1_c.clone(),
+                baseline_execution_receipt_id: r1_b.clone(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            };
+            for (cap_id, cmd) in [
+                (&t1_r0_c_cap_id, cg_r0_cmd.clone()),
+                (&t1_r1_c_cap_id, cg_t1_r1_cmd),
+            ] {
+                assert_eq!(
+                    exec_sqlite_pcg(
+                        &db_path,
+                        "DELETE FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+                        &[cap_id],
+                    ),
+                    1
+                );
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) = send_wire(grader_peer.clone(), grader_secret, cmd).await;
+                assert!(
+                    matches!(res, Err(Error::NotFound)),
+                    "RegisteredExternalHost with missing execution capture {cap_id} must refuse with NotFound, got {res:?}"
+                );
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+            restore_object_row_pcg(&db_path, &orig_t1_r0_c_cap_row);
+            restore_object_row_pcg(&db_path, &orig_t1_r1_c_cap_row);
+
+            // 3.5c) Execution capture read used for grader PID verification MUST enforce a genuine
+            // Role::Host content witness (attested_read): intact capture body with absent,
+            // mismatched-digest, or wrong-role witness MUST refuse with zero writes on BOTH
+            // fresh CommitGrade (RegisteredExternalHost) and replay CommitGrade (ProgramFixture),
+            // and MUST succeed once the genuine Role::Host witness is written for that untouched body.
+            let template_cap_body = query_sqlite_scalar_pcg(
+                &db_path,
+                "SELECT body FROM objects WHERE namespace='n' AND kind='artifact' AND id=?",
+                &[&t1_r0_c_cap_id],
+            )
+            .unwrap();
+            let template_cap: FormalProviderCaptureRecord =
+                serde_json::from_str(&template_cap_body).unwrap();
+
+            let (ticket_wit, _) = issue_ticket_for(
+                "pcghwit",
+                "billing-pcgh-wit",
+                "ctrl-pcgh-wit",
+                EvaluationEvidenceScope::RegisteredExternalHost,
+                cid_1.clone(),
+                root_v1.digest().unwrap(),
+                bundle_1.digest.clone(),
+                sbr_1.baseline_bundle_digest.clone(),
+                prof_v1.environment_digest.clone(),
+            )
+            .await;
+            let wit_t0 = ticket_wit.targets[0].target_id.clone();
+            let mut wit_rcpts = Vec::new();
+            let mut wit_disps = Vec::new();
+            for side in [ExecutionSide::Candidate, ExecutionSide::Baseline] {
+                let task = broker_view_for_ticket(&ticket_wit, &wit_t0, side).unwrap();
+                let cid = formal_call_id(&task.request_digest).unwrap();
+                let mut s = store.session().await.unwrap();
+                let tw = StagePlanAttribution::E05Ticket(E05TicketWitness {
+                    ticket_kind: TICKET_KIND.into(),
+                    ticket_id: ticket_wit.id.clone(),
+                    ticket_storage_id: crate::streaming_evaluator::storage_id(
+                        TICKET_KIND,
+                        &ticket_wit.id,
+                    )
+                    .unwrap(),
+                    ticket_digest: stored_formal_ticket_digest(&mut s, &host_ctx, &ticket_wit.id)
+                        .await
+                        .unwrap(),
+                });
+                let c = s
+                    .reserve_budget_call_with_stage_plan_typed(
+                        &host_ctx,
+                        &BudgetCallReservation {
+                            billing_scope: "billing-pcgh-wit".into(),
+                            call_id: cid.clone(),
+                            dispatch_group_id: ticket_wit.id.clone(),
+                            stage: BudgetStage::TaskExecution,
+                            actual_input_digest: task.request_digest.clone(),
+                            request_artifact: None,
+                            max_cost_micros: 10,
+                            lease_token: format!("pcgh-wit-tok-{side:?}"),
+                            lease_until: 50_000,
+                            now: 40_020,
+                        },
+                        &[src_1_id.to_owned()],
+                        &tw,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                s.commit().await.unwrap();
+                let dec = IndependentEvaluationControl::start_execution(
+                    &host_ctx,
+                    &store,
+                    crate::streaming_evaluator::StartExecutionRequest {
+                        ticket_id: ticket_wit.id.clone(),
+                        target_id: wit_t0.clone(),
+                        side,
+                        fence: BudgetCallFence {
+                            billing_scope: "billing-pcgh-wit".into(),
+                            call_id: c.call_id.clone(),
+                            actual_input_digest: c.actual_input_digest.clone(),
+                            lease_token: c.lease_token.clone(),
+                            lease_epoch: c.lease_epoch,
+                            now: 40_020,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+                let disp = dec.call.dispatch_id.unwrap();
+                let rcpt_id = formal_execution_receipt_id(&disp).unwrap();
+                let fence = BudgetCallFence {
+                    billing_scope: "billing-pcgh-wit".into(),
+                    call_id: c.call_id.clone(),
+                    actual_input_digest: c.actual_input_digest.clone(),
+                    lease_token: c.lease_token.clone(),
+                    lease_epoch: c.lease_epoch,
+                    now: 40_025,
+                };
+                store
+                    .finalize_budget_call(
+                        &host_ctx,
+                        &fence,
+                        &UsageCharge {
+                            amount_micros: 1,
+                            currency: "USD".into(),
+                            pricing_version: "pricing-v1".into(),
+                            provider_request_id: format!("pcgh-wit-req-{side:?}"),
+                            usage_record_id: format!("pcgh-wit-usage-{side:?}"),
+                            output_digest: Some(hash(br#"{"answer":"ok"}"#)),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .close_budget_call_execution(
+                        &host_ctx,
+                        "billing-pcgh-wit",
+                        &c.call_id,
+                        &disp,
+                        "wit_done",
+                        40_025,
+                    )
+                    .await
+                    .unwrap();
+                IndependentEvaluationControl::record_execution_receipt(
+                    &host_ctx,
+                    &store,
+                    ExecutionReceiptRequest {
+                        receipt_id: rcpt_id.clone(),
+                        ticket_id: ticket_wit.id.clone(),
+                        target_id: wit_t0.clone(),
+                        side,
+                        request_digest: task.request_digest,
+                        output_artifact_id: formal_output_artifact_id(&disp).unwrap(),
+                        output_utf8: r#"{"answer":"ok"}"#.into(),
+                        budget_call_id: cid,
+                        latency_micros: 100,
+                        issued_at_unix_seconds: 40_025,
+                    },
+                )
+                .await
+                .unwrap();
+                wit_rcpts.push(rcpt_id);
+                wit_disps.push(disp);
+            }
+            let wit_c_cap_id = formal_capture_id(&wit_disps[0]).unwrap();
+            let wit_b_cap_id = formal_capture_id(&wit_disps[1]).unwrap();
+            let mut wit_c_cap = template_cap.clone();
+            wit_c_cap.id = wit_c_cap_id.clone();
+            wit_c_cap.dispatch_id = wit_disps[0].clone();
+            wit_c_cap.host_pid = host_peer_1.pid().unwrap();
+            wit_c_cap.provider_request_id = "pcgh-wit-req-Candidate".into();
+            wit_c_cap.usage_record_id = "pcgh-wit-usage-Candidate".into();
+            let mut wit_b_cap = template_cap.clone();
+            wit_b_cap.id = wit_b_cap_id.clone();
+            wit_b_cap.dispatch_id = wit_disps[1].clone();
+            wit_b_cap.host_pid = host_peer_2.pid().unwrap();
+            wit_b_cap.provider_request_id = "pcgh-wit-req-Baseline".into();
+            wit_b_cap.usage_record_id = "pcgh-wit-usage-Baseline".into();
+
+            // Store baseline capture WITH valid Role::Host witness; store candidate capture body
+            // intact in `objects` WITHOUT any witness.
+            {
+                let mut s = store.session().await.unwrap();
+                s.put(
+                    &host_ctx,
+                    "artifact",
+                    &wit_b_cap_id,
+                    "rsia.actual_formal_provider_capture.v1",
+                    &wit_b_cap,
+                )
+                .await
+                .unwrap();
+                write_content_witness(&mut s, &host_ctx, "artifact", &wit_b_cap_id, &wit_b_cap)
+                    .await
+                    .unwrap();
+                s.put(
+                    &host_ctx,
+                    "artifact",
+                    &wit_c_cap_id,
+                    "rsia.actual_formal_provider_capture.v1",
+                    &wit_c_cap,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            let cg_wit_cmd = FormalOperatorCommand::CommitGrade {
+                ticket_id: ticket_wit.id.clone(),
+                target_id: wit_t0.clone(),
+                candidate_execution_receipt_id: wit_rcpts[0].clone(),
+                baseline_execution_receipt_id: wit_rcpts[1].clone(),
+                client_code_digest: host.grader_code_digest.clone(),
+                client_workspace: host.grader_workspace.clone(),
+            };
+            // Absent witness (capture body untouched) -> refuse with zero writes!
+            {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) =
+                    send_wire(grader_peer.clone(), grader_secret, cg_wit_cmd.clone()).await;
+                assert!(
+                    matches!(res, Err(Error::Conflict(ref msg)) if msg.contains("missing authenticated content authorization")),
+                    "fresh CommitGrade must refuse execution capture missing Role::Host witness, got {res:?}"
+                );
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+            // Corrupted/mismatched Role::Host witness + wrong-role Role::Admin witness (capture body untouched) -> still refuse with zero writes!
+            {
+                let mut wrong_body = wit_c_cap.clone();
+                wrong_body.provider_request_id = "pcgh-wit-tampered-witness-digest".into();
+                let mut s = store.session().await.unwrap();
+                write_content_witness(&mut s, &host_ctx, "artifact", &wit_c_cap_id, &wrong_body)
+                    .await
+                    .unwrap();
+                write_content_witness(&mut s, &admin_ctx, "artifact", &wit_c_cap_id, &wit_c_cap)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) =
+                    send_wire(grader_peer.clone(), grader_secret, cg_wit_cmd.clone()).await;
+                assert!(
+                    matches!(res, Err(Error::Conflict(ref msg)) if msg.contains("missing authenticated content authorization")),
+                    "fresh CommitGrade must refuse execution capture with mismatched/wrong-role witness, got {res:?}"
+                );
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+            // Add genuine Role::Host witness for the exact untouched body -> fresh CommitGrade succeeds!
+            {
+                let mut s = store.session().await.unwrap();
+                write_content_witness(&mut s, &host_ctx, "artifact", &wit_c_cap_id, &wit_c_cap)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            let (res_wit_ok, _) = send_wire(grader_peer.clone(), grader_secret, cg_wit_cmd).await;
+            let wit_resp: CommitGradeResponse =
+                serde_json::from_value(res_wit_ok.unwrap()).unwrap();
+            assert_eq!(
+                wit_resp.grade_capture_id.as_deref(),
+                Some(
+                    formal_grade_capture_id(&ticket_wit.id, &wit_t0)
+                        .unwrap()
+                        .as_str()
+                )
+            );
+
+            // Replay path witness enforcement (also verifies allow_missing == true does NOT skip
+            // missing/corrupted witnesses when a capture object exists on ProgramFixture!):
+            let pf_c_cap_id = lookup_exec_capture_id("billing-pcgh-pf", &pf_rcpts[0]).await;
+            let mut pf_c_cap = template_cap;
+            pf_c_cap.id = pf_c_cap_id.clone();
+            pf_c_cap.host_pid = host_peer_1.pid().unwrap();
+            pf_c_cap.provider_request_id = "pcgh-pf-replay-wit".into();
+            pf_c_cap.usage_record_id = "pcgh-pf-replay-wit-usage".into();
+            {
+                let mut s = store.session().await.unwrap();
+                s.put(
+                    &host_ctx,
+                    "artifact",
+                    &pf_c_cap_id,
+                    "rsia.actual_formal_provider_capture.v1",
+                    &pf_c_cap,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+            {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) =
+                    send_wire(grader_peer.clone(), grader_secret, cg_pf_cmd.clone()).await;
+                assert!(
+                    matches!(res, Err(Error::Conflict(ref msg)) if msg.contains("missing authenticated content authorization")),
+                    "replay CommitGrade on ProgramFixture with present capture lacking Role::Host witness must refuse, got {res:?}"
+                );
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+            {
+                let mut wrong_pf = pf_c_cap.clone();
+                wrong_pf.provider_request_id = "pcgh-pf-replay-wrong-witness".into();
+                let mut s = store.session().await.unwrap();
+                write_content_witness(&mut s, &host_ctx, "artifact", &pf_c_cap_id, &wrong_pf)
+                    .await
+                    .unwrap();
+                write_content_witness(&mut s, &admin_ctx, "artifact", &pf_c_cap_id, &pf_c_cap)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res, raw) =
+                    send_wire(grader_peer.clone(), grader_secret, cg_pf_cmd.clone()).await;
+                assert!(
+                    matches!(res, Err(Error::Conflict(ref msg)) if msg.contains("missing authenticated content authorization")),
+                    "replay CommitGrade on ProgramFixture with present capture carrying mismatched/wrong-role witness must refuse, got {res:?}"
+                );
+                assert_eq!(decode_framed_wire(&raw), json!({"status": "refused"}));
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
+            {
+                let mut s = store.session().await.unwrap();
+                write_content_witness(&mut s, &host_ctx, "artifact", &pf_c_cap_id, &pf_c_cap)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+            {
+                let db_before = dump_sqlite_all_tables(&db_path);
+                let (res_pf_wit_ok, _) =
+                    send_wire(grader_peer.clone(), grader_secret, cg_pf_cmd).await;
+                let pf_wit_resp: CommitGradeResponse =
+                    serde_json::from_value(res_pf_wit_ok.unwrap()).unwrap();
+                assert_eq!(pf_wit_resp, cg_pf_resp);
+                assert_eq!(dump_sqlite_all_tables(&db_path), db_before);
+            }
         }
 
         // 3e) Append prof_v2 (prof_v2.id > prof_v1.id); verify 1-node fallback + check_profile_id sync.
