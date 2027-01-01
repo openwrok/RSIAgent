@@ -4345,7 +4345,7 @@ async fn execute_request_with_smoke_and_approval(
             .await;
         }
         ParsedRequest::MemoryTaintTrace(request) => {
-            memory_taint::execute(ctx, store, claimed.clone(), *request, control).await
+            return memory_taint::execute(ctx, store, claimed.clone(), *request, control).await;
         }
         ParsedRequest::MemoryCleanupRun(request) => {
             return crate::boxed(|| {
