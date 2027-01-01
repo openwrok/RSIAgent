@@ -19,7 +19,6 @@ pub(crate) async fn ingest_trace(
     State(state): State<HttpState>,
     request: Request,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let received_at = Instant::now();
     // Authenticate and authorize the Host identity before buffering up to 2 MiB
     // of request body so unauthenticated or non-Host traffic reads zero body bytes.
     let identity = state.auth.authenticate_identity(request.headers())?;
@@ -57,6 +56,8 @@ pub(crate) async fn ingest_trace(
             ));
         }
     };
+    // Start the processing deadline once the full request body has been received (plan2:D-38).
+    let received_at = Instant::now();
     let raw = parse_unique_value(&body, "invalid_memory_ingest_trace_payload")?;
     reject_body_identity(&raw)?;
     let request = parse_ingest_request(&raw).map_err(ingest_error_to_http)?;

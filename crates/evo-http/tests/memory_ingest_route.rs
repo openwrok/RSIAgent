@@ -1172,3 +1172,230 @@ async fn ingest_trace_authenticates_before_reading_request_body_and_enforces_chu
     assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 0);
     assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
 }
+
+async fn raw_http_exchange_delayed(
+    addr: std::net::SocketAddr,
+    header_block: &str,
+    first_chunk: &[u8],
+    delay: std::time::Duration,
+    second_chunk: &[u8],
+) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(header_block.as_bytes()).await.unwrap();
+    stream.write_all(first_chunk).await.unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(delay).await;
+    stream.write_all(second_chunk).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut buf = Vec::new();
+        let mut header_end = None;
+        let mut content_len: Option<usize> = None;
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let head = std::str::from_utf8(&buf[..pos]).unwrap();
+                for line in head.lines().skip(1) {
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = val.trim().parse::<usize>().ok();
+                    }
+                }
+            }
+            if let (Some(end), Some(len)) = (header_end, content_len)
+                && buf.len() >= end + len
+            {
+                break;
+            }
+        }
+        buf
+    })
+    .await
+    .expect("server must respond promptly once the full body is received");
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid HTTP response");
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body_bytes = &raw[split + 4..];
+    let body: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|e| {
+        panic!(
+            "expected JSON body (status={status}), got {:?}: {e}",
+            String::from_utf8_lossy(body_bytes)
+        )
+    });
+    (status, body)
+}
+
+#[tokio::test]
+async fn slow_body_delivery_does_not_consume_d38_deadline_for_fresh_or_replayed_ingest() {
+    let f = build_multi_identity_fixture().await;
+    let admin_ctx = Context::new(NS, "service-admin", Role::Admin).unwrap();
+
+    // Seed one committed ingest so same-key replay can be tested over a slow TCP body stream,
+    // and also seed one unlinked service run (missing run -> snapshot edge) to verify HTTP preflight 404.
+    let replay_req = sample_ingest_payload(&f, "ing-slow-replay", "run-claude-session", "@session");
+    let parsed_replay = evo_engine::memory_ingest::parse_ingest_request(&replay_req).unwrap();
+    let want_scope = session_scope_id(NS, "agent-a", "00000000000000000000000000000000").unwrap();
+    let seeded_response = serde_json::to_string(&evo_storage::memory::ingest::IngestResponse {
+        ingest_id: "ing-slow-replay".into(),
+        status: evo_storage::memory::ingest::IngestStatus::NoCandidates,
+        bank_epoch_id: f.bank_epoch_id.clone(),
+        commit_seq_range: None,
+        records: Vec::new(),
+        thread_id: None,
+        round_seq: None,
+        redactions: Default::default(),
+        echo_spans_truncated: false,
+        gap_reasons: Vec::new(),
+        replayed: false,
+    })
+    .unwrap();
+    {
+        let mut conn = SqliteConnection::connect(&format!("sqlite://{}", f.db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_ingests(\
+             bank_id,bank_epoch_id,ingest_id,actor_host,actor_host_class,source_ingress,\
+             run_id,scope_id,role_tag,payload_sha256,candidate_ids_json,echo_spans_json,\
+             echo_spans_truncated,status,first_response_json,recorded_at_ms\
+             ) VALUES(?,?,?,?,?,'mcp_bridge',?,?,?,?,'[]','[]',0,'no_candidates',?,1)",
+        )
+        .bind(&f.bank_id)
+        .bind(&f.bank_epoch_id)
+        .bind("ing-slow-replay")
+        .bind("claude-code-host")
+        .bind("claude-code")
+        .bind("run-claude-session")
+        .bind(&want_scope)
+        .bind("main")
+        .bind(&parsed_replay.payload_sha256)
+        .bind(&seeded_response)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    {
+        let mut session = f.store.session().await.unwrap();
+        session
+            .put(
+                &admin_ctx,
+                "artifact",
+                "run-claude-unlinked",
+                "agent-a",
+                &json!({
+                    "id": "run-claude-unlinked",
+                    "owner": "agent-a",
+                    "goal": "g",
+                    "snapshot_id": "snapshot",
+                    "improver_version": "unavailable",
+                    "capabilities": [],
+                    "status": "prepared",
+                    "source": "trusted_host_snapshot",
+                    "created_at": 1,
+                    "host_class": "claude-code",
+                    "ingress": "http"
+                }),
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let app = f.app.clone();
+        async move {
+            let _ = axum::serve(listener, app).await;
+        }
+    });
+
+    // Exceeds the 1,400 ms hard processing deadline (plan2:D-38) while streaming the request body.
+    let slow_delay = std::time::Duration::from_millis(1_550);
+
+    // 1. Slow-sent same-key replay succeeds with 200 OK (not 503 extraction_budget_exceeded).
+    let replay_bytes = replay_req.to_string().into_bytes();
+    let mid_replay = replay_bytes.len() / 2;
+    let replay_head = format!(
+        "POST /v1/host/memory/ingest_trace HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {HOST_CLAUDE_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        replay_bytes.len()
+    );
+    let (s, b) = raw_http_exchange_delayed(
+        addr,
+        &replay_head,
+        &replay_bytes[..mid_replay],
+        slow_delay,
+        &replay_bytes[mid_replay..],
+    )
+    .await;
+    assert_eq!(s, 200, "slow same-key replay must not hit 503; body={b}");
+    assert_eq!(b["replayed"], true);
+    assert_eq!(b["status"], "no_candidates");
+
+    // 2. Slow-sent fresh valid request completes preflight cleanly and reaches the kill-switch
+    //    (409 extraction_disabled, not 503 extraction_budget_exceeded).
+    let fresh_req = sample_ingest_payload(&f, "ing-slow-fresh", "run-claude-session", "proj:slow");
+    let fresh_bytes = fresh_req.to_string().into_bytes();
+    let mid_fresh = fresh_bytes.len() / 2;
+    let fresh_head = format!(
+        "POST /v1/host/memory/ingest_trace HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {HOST_CLAUDE_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        fresh_bytes.len()
+    );
+    let (s, b) = raw_http_exchange_delayed(
+        addr,
+        &fresh_head,
+        &fresh_bytes[..mid_fresh],
+        slow_delay,
+        &fresh_bytes[mid_fresh..],
+    )
+    .await;
+    assert_eq!(
+        s, 409,
+        "slow fresh request must reach kill-switch instead of 503; body={b}"
+    );
+    assert_eq!(b, json!({"error": {"code": "extraction_disabled"}}));
+
+    // 3. Unlinked service run (missing run -> snapshot edge) fails preflight with 404 not_found
+    //    rather than falling through to 409 extraction_disabled.
+    let unlinked_req =
+        sample_ingest_payload(&f, "ing-unlinked-edge", "run-claude-unlinked", "proj:edge");
+    let (s, _, b) = send_raw(
+        &f.app,
+        "POST",
+        "/v1/host/memory/ingest_trace",
+        Some(HOST_CLAUDE_TOKEN),
+        &[],
+        unlinked_req.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "body={b}");
+    assert_eq!(b, json!({"error": {"code": "not_found"}}));
+
+    server.abort();
+    assert_eq!(count_rows(&f.db_path, "memory_ingests").await, 1);
+    assert_eq!(count_rows(&f.db_path, "root_budget_calls").await, 0);
+}

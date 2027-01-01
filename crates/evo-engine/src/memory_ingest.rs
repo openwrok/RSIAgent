@@ -702,14 +702,11 @@ where
     let ingest_input = build_ingest_input(&request, attribution, resolved_scope_id, extraction)?;
 
     // 3. Write phase budget = min(1,000 ms, D - t_write_start).
-    // If remaining time <= 0 at write entry, return 503 with zero writes.
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(IngestError::BudgetExceeded);
-    }
+    // Check before polling `write_session()` so an expired budget returns 503
+    // immediately without touching the SQLite pool.
     let write_budget = config
         .write_timeout
-        .min(deadline.saturating_duration_since(now));
+        .min(deadline.saturating_duration_since(Instant::now()));
     if write_budget.is_zero() {
         return Err(IngestError::BudgetExceeded);
     }

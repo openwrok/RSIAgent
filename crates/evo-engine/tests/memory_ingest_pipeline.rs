@@ -658,3 +658,49 @@ async fn extraction_concurrency_cap_bounds_timed_out_spawn_blocking_threads() {
     assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
     assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
 }
+
+#[tokio::test]
+async fn zero_remaining_write_budget_returns_budget_exceeded_without_polling_write_session() {
+    let env = setup().await;
+    let req = parse_ingest_request(&sample_payload(
+        &env,
+        "ing-zero-write-budget",
+        "run-with-session",
+        "proj:zero-write",
+    ))
+    .unwrap();
+    let store_for_close = env.service.store().clone();
+    let err = execute_ingest_trace_with_permit(
+        ExtractionPermit::test_only_bypass_kill_switch(),
+        env.service.store(),
+        &env.host,
+        &env.attribution,
+        req,
+        Instant::now(),
+        IngestDeadlineConfig {
+            hard_deadline: Duration::from_secs(5),
+            extract_timeout: Duration::from_millis(500),
+            write_timeout: Duration::ZERO,
+        },
+        move |events, diff| {
+            // Close the pool after preflight succeeds and before the write phase starts:
+            // if the pre-write budget check is bypassed and `write_session()` is polled
+            // inside `timeout(Duration::ZERO, ...)`, sqlx returns `PoolClosed` (`Store(Internal)`)
+            // synchronously on the first poll instead of `BudgetExceeded`.
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(store_for_close.close());
+            prepare_only_extractor(events, diff)
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, IngestError::BudgetExceeded),
+        "expected BudgetExceeded before polling write_session, got {err:?}"
+    );
+    assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
+    assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+}
