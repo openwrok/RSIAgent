@@ -602,6 +602,41 @@ async fn pre_upgrade_v1_job_replay_stop_and_precedence() {
         done1.error_code.as_deref(),
         Some("optimization_backend_unconfigured")
     );
+    // Must be blocked BEFORE claim (`PreUpgradeV1Blocked` pre-claim gate), never claimed
+    // by a worker (generation remains 0, no lease token, zero `management.job.claim` audit
+    // rows, zero reservations, zero HTTP requests).
+    assert_eq!(
+        done1.generation, 0,
+        "pre-upgrade queued v1 job must be blocked before claim, got {done1:?}"
+    );
+    assert!(done1.lease_token.is_none(), "{done1:?}");
+    assert_eq!(table.services.values().map(|s| s.count()).sum::<usize>(), 0);
+    {
+        let pool =
+            evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", world.path.display()))
+                .await
+                .unwrap();
+        let claim_audits: i64 = evo_storage::sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit \
+             WHERE json_extract(payload, '$.operation') = 'management.job.claim' \
+               AND json_extract(payload, '$.subject_id') = ?",
+        )
+        .bind(&job_id_1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let budget_rows: i64 =
+            evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        pool.close().await;
+        assert_eq!(
+            claim_audits, 0,
+            "pre-upgrade queued v1 job must never emit a management.job.claim audit row"
+        );
+        assert_eq!(budget_rows, 0);
+    }
 
     // 2. Cancelled pre-upgrade v1 job -> Cancelled / cancelled wins over optimization_backend_unconfigured.
     let mut r2 = world.v1_request.clone();
@@ -907,6 +942,7 @@ async fn parent_selection_formal_dev_refusals_and_edit_template_bind() {
             expected_parent_release_id: None,
             expected_pointer_epoch: 0,
             state: PersistentReleaseState::Active,
+            delivery_environment_digest: None,
         };
         let rel_val = serde_json::to_value(&release).unwrap();
         s.put(

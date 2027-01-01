@@ -363,6 +363,7 @@ async fn releases_chain_walks_active_rollback_remaining_and_defaults_presence_an
                 expected_parent_release_id: parent.map(str::to_owned),
                 expected_pointer_epoch: epoch,
                 state,
+                delivery_environment_digest: None,
             }
         };
 
@@ -578,6 +579,7 @@ async fn releases_chain_handles_tampered_candidate_tampered_release_tampered_poi
                 expected_parent_release_id: parent.map(str::to_owned),
                 expected_pointer_epoch: epoch,
                 state,
+                delivery_environment_digest: None,
             }
         };
 

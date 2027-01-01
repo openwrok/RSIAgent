@@ -468,6 +468,9 @@ async fn async_main(command: Command) -> Result<()> {
                     }
                     AuthRegistry::from_plaintext(entries)?
                 };
+                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
+                let approval_reachability = reachability.clone();
+                let approval_host_classes = auth.identity_host_classes();
                 // Assemble routed optimization per claimed job from the bound
                 // routing policy, control record, and built-in serve actors
                 // (plan2:D-97, plan2:H2-09). Without a binding or matching
@@ -477,28 +480,15 @@ async fn async_main(command: Command) -> Result<()> {
                         service.store().clone(),
                         auth.management_contexts()?,
                         false,
-                    )?;
-                management.recover_pending().await?;
-                // Settled model calls whose execution close a crash lost and that carry
-                // their persisted response; those without one were closed above, through
-                // the lock's evidence, so none is left open here.
-                let budget = service
-                    .store()
-                    .recover_settled_open_executions(
-                        &Context::new(&namespace, "service-admin", Role::Admin)?,
-                        evo_core::now()?,
-                    )
-                    .await?;
-                eprintln!(
-                    "rsia startup budget recovery: closed={} open_without_artifact={}",
-                    budget.closed.len(),
-                    budget.open_without_artifact.len()
-                );
+                    )?
+                    .with_approval_presence_provider(move || {
+                        approval_reachability.evaluate_approval_presence(&approval_host_classes)
+                    });
                 if !auth.is_configured() {
                     eprintln!("authentication is not configured; sensitive routes will return 503");
                 }
+                let admin = Context::new(&namespace, "service-admin", Role::Admin)?;
                 let prepare_configs = if auth.is_multi_identity() {
-                    let admin = Context::new(&namespace, "service-admin", Role::Admin)?;
                     register_structural_gateway_surface(
                         &admin,
                         service.store(),
@@ -518,6 +508,56 @@ async fn async_main(command: Command) -> Result<()> {
                 } else {
                     None
                 };
+                let delivery_configs: Vec<CompleteHostPrepareConfig> = match &prepare_configs {
+                    Some(table) => table.entries_snapshot().into_values().collect(),
+                    None => vec![prepare_config.clone()],
+                };
+                let delivery_sync =
+                    evo_engine::delivery_surface::sync_delivery_surfaces_for_configs(
+                        &admin,
+                        service.store(),
+                        &delivery_configs,
+                    )
+                    .await?;
+                management.set_live_delivery_digests(delivery_sync.current_digests.clone());
+                let delivery_mismatches =
+                    evo_engine::delivery_surface::compute_delivery_mismatches(
+                        &admin,
+                        service.store(),
+                        &delivery_sync.current_digests,
+                    )
+                    .await?;
+                let health = evo_http::HealthControl::with_reachability_and_delivery_mismatches(
+                    reachability,
+                    delivery_mismatches,
+                );
+                let recovery_management = management.clone();
+                let recovery_store = service.store().clone();
+                // Wire router hooks (including post-commit host_surface.register
+                // refresh) before recovering pending workers so no recovered job
+                // can observe uninitialized digests or callbacks (plan2:MT-10).
+                let router = evo_http::router_with_health_and_prepare_configs(
+                    HttpState {
+                        service,
+                        prepare_config,
+                        auth,
+                        management,
+                    },
+                    health.clone(),
+                    prepare_configs,
+                );
+                recovery_management.recover_pending().await?;
+                // Settled model calls whose execution close a crash lost and that carry
+                // their persisted response; those without one were closed above, through
+                // the lock's evidence, so none is left open here.
+                let budget = recovery_store
+                    .recover_settled_open_executions(&admin, evo_core::now()?)
+                    .await?;
+                eprintln!(
+                    "rsia startup budget recovery: closed={} open_without_artifact={}",
+                    budget.closed.len(),
+                    budget.open_without_artifact.len()
+                );
                 let (registered_signals, listener) = register_signals_then_bind(|| async {
                     tokio::net::TcpListener::bind(bind)
                         .await
@@ -526,30 +566,8 @@ async fn async_main(command: Command) -> Result<()> {
                 .await?;
                 let signals_ref = signals.insert(registered_signals);
                 eprintln!("rsia http listening on {}", listener.local_addr()?);
-                let reachability = evo_http::ReachabilityState::load_from_env(&namespace);
-                let approval_reachability = reachability.clone();
-                let approval_host_classes = auth.identity_host_classes();
-                let management = management.with_approval_presence_provider(move || {
-                    approval_reachability.evaluate_approval_presence(&approval_host_classes)
-                });
-                let health = evo_http::HealthControl::with_reachability(reachability);
-                serve_with_graceful_shutdown(
-                    listener,
-                    evo_http::router_with_health_and_prepare_configs(
-                        HttpState {
-                            service,
-                            prepare_config,
-                            auth,
-                            management,
-                        },
-                        health.clone(),
-                        prepare_configs,
-                    ),
-                    health,
-                    signals_ref,
-                    drain_timeout,
-                )
-                .await
+                serve_with_graceful_shutdown(listener, router, health, signals_ref, drain_timeout)
+                    .await
             }
             .await;
             let exit_code = finalize_serve_shutdown(
@@ -1237,7 +1255,20 @@ async fn bootstrap(
             evolution_enabled: true,
             capability_level: CapabilityLevel::ToolOnly,
         };
-        Ok((HostService::new(store.clone(), host)?, prepare_config))
+        let service = HostService::new(store.clone(), host)?;
+        // Walk each active profile pointer's formal registration version chain
+        // once during shared startup bootstrap (used by both `rsia serve` before
+        // binding/serving and `rsia mcp` before serving stdio) with zero writes;
+        // failing pointers log one stderr line and stay undeliverable until
+        // repaired and restarted without refusing startup (plan2:RV-180,
+        // plan2:UV-38).
+        let (service, pointer_chain_report) = service
+            .validate_startup_pointer_registration_chains(&admin)
+            .await?;
+        for failure in &pointer_chain_report.failures {
+            eprintln!("{}", failure.stderr_line());
+        }
+        Ok((service, prepare_config))
     }
     .await;
     if initialized.is_err() {
@@ -2098,5 +2129,75 @@ mod ag168_complete_binding_tests {
             objects_after, objects_before,
             "refused bootstrap re-verification must not write any structural surface rows"
         );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_mcp_runs_startup_pointer_chain_check_and_blocks_broken_pointer() {
+        let directory = Directory::new();
+        let data = directory.0.join("bootstrap-mcp-chain.sqlite3");
+        let ns = "bootstrap-mcp-chain-ns";
+        let admin = Context::new(ns, "service-admin", Role::Admin).unwrap();
+        {
+            let store = Store::open(&data).await.unwrap();
+            let pointer = evo_engine::release_store::PersistentProfilePointer {
+                id: "profile-pointer-default".into(),
+                schema_version: evo_engine::release_store::PROFILE_POINTER_SCHEMA.into(),
+                profile_id: "default".into(),
+                active_release_id: Some("rel-missing-for-mcp-startup".into()),
+                active_bundle_digest: Some(hash(b"missing-bundle")),
+                epoch: 1,
+            };
+            let mut session = store.session().await.unwrap();
+            session
+                .put(&admin, "pointer", &pointer.id, admin.actor(), &pointer)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+            store.close().await;
+        }
+        // `bootstrap(..., StructuralProtocol::Mcp, false)` must NOT refuse
+        // startup and must record the failing active pointer on the
+        // process-local Store so `rsia mcp` refuses delivery of `default`
+        // until repaired and restarted.
+        let (mcp_service, mcp_cfg) = bootstrap(&data, ns, StructuralProtocol::Mcp, false)
+            .await
+            .expect("mcp bootstrap must not fail startup on broken active pointer chain");
+        assert!(
+            mcp_service.is_release_profile_blocked("default"),
+            "mcp bootstrap must block failing active pointer `default` on Store"
+        );
+        assert!(
+            mcp_service
+                .store()
+                .is_release_profile_blocked(ns, "default")
+                .unwrap(),
+            "blocked profile must be recorded on Store for ReleaseStore gates"
+        );
+        assert!(
+            !mcp_service.is_release_profile_blocked("other-profile"),
+            "unrelated profile_id must remain unblocked"
+        );
+        let agent = Context::new(ns, "stdio-agent", Role::Agent).unwrap();
+        let err = mcp_service
+            .prepare(
+                &agent,
+                evo_core::Prepare {
+                    request_key: "mcp-blocked-default".into(),
+                    goal: "must be refused by ReleaseStore".into(),
+                    capabilities: vec![],
+                },
+                &mcp_cfg,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                evo_core::Error::Conflict(ref msg)
+                    if msg == "active release registration chain failed startup validation"
+            ),
+            "mcp prepare on blocked default must fail with startup conflict, got {err:?}"
+        );
+        mcp_service.store().close().await;
     }
 }

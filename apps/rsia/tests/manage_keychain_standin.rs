@@ -20,9 +20,10 @@ mod unix_standin_tests {
     };
     use std::{
         ffi::OsString,
-        io,
+        io::{self, Write as _},
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        process::{Command, Stdio},
         sync::{
             Mutex,
             atomic::{AtomicU64, Ordering},
@@ -98,10 +99,26 @@ mod unix_standin_tests {
         }
     }
 
+    /// Write the stand-in through a helper process that has exited before this returns.
+    ///
+    /// This process must never hold the script open for writing: the tests run in
+    /// parallel, and a child forked by another test inherits such a descriptor until its
+    /// own `exec`, which makes starting the script fail with "text file busy".
     fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
         path
     }
 
