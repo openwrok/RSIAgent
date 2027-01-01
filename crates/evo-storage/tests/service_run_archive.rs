@@ -11,7 +11,10 @@ use evo_storage::memory::banks::{
     ArchiveBankRequest, ConfigureBankRequest, CreateBankRequest, DataUse, InstanceKind,
 };
 use evo_storage::memory::error::MemoryError;
-use evo_storage::memory::ingest::{CodeRoundInput, IngestCandidate, IngestInput, IngestStatus};
+use evo_storage::memory::ingest::{
+    CodeRoundInput, IngestCandidate, IngestInput, IngestPreflight, IngestPreflightRequest,
+    IngestStatus,
+};
 use evo_storage::memory::run_archive::{ArchivedPage, ServiceRunArchive};
 use evo_storage::sqlx::{self, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use serde_json::{Value, json};
@@ -704,6 +707,75 @@ async fn an_archived_run_takes_no_new_ingest_but_replays_the_first() {
         ingested(&f, &ingest(&b, "second", "run1")).await,
         refused("run_archived")
     );
+}
+
+#[tokio::test]
+async fn preflight_memory_ingest_on_archived_run_replays_first_and_refuses_new_with_run_archived() {
+    let f = fixture().await;
+    let b = written_then_archived(&f, "run1").await;
+    let before = f.everything().await;
+    let first = ingest(&b, "first", "run1");
+    let make_req = |input: &IngestInput| IngestPreflightRequest {
+        bank_id: input.bank_id.clone(),
+        bank_epoch_id: input.bank_epoch_id.clone(),
+        ingest_id: input.ingest_id.clone(),
+        run_id: input.run_id.clone(),
+        scope_id: input.scope_id.clone(),
+        payload_sha256: input.payload_sha256.clone(),
+        actor_host_class: input.actor_host_class.clone(),
+    };
+
+    // 1. Replay of an ingest committed before archival returns Replayed with replayed=true.
+    match f
+        .store
+        .preflight_memory_ingest(&host(), &make_req(&first))
+        .await
+    {
+        Ok(IngestPreflight::Replayed(resp)) => {
+            assert!(resp.replayed);
+            assert_eq!(resp.status, IngestStatus::Committed);
+        }
+        other => panic!("expected Replayed for pre-archive ingest, got {other:?}"),
+    }
+
+    // 2. New ingest on the archived run returns run_archived (410), not 404.
+    let second = ingest(&b, "second", "run1");
+    match f
+        .store
+        .preflight_memory_ingest(&host(), &make_req(&second))
+        .await
+    {
+        Err(MemoryError::Refused(refusal)) => assert_eq!(refusal.code, "run_archived"),
+        other => panic!("expected run_archived, got {other:?}"),
+    }
+
+    // 3. Cross-host caller against an archived run still returns 404 NotFound.
+    let mut other_host = make_req(&second);
+    other_host.actor_host_class = "codex".into();
+    assert!(matches!(
+        f.store.preflight_memory_ingest(&host(), &other_host).await,
+        Err(MemoryError::Store(Error::NotFound))
+    ));
+
+    // 4. Stale bank_epoch_id returns epoch_mismatch.
+    let mut other_epoch = make_req(&second);
+    other_epoch.bank_epoch_id = "another".into();
+    assert!(matches!(
+        f.store.preflight_memory_ingest(&host(), &other_epoch).await,
+        Err(MemoryError::Refused(ref r)) if r.code == "epoch_mismatch"
+    ));
+
+    // 5. Same ingest_id with mismatched payload digest returns ingest_payload_mismatch.
+    let mut other_payload = make_req(&first);
+    other_payload.payload_sha256 = "b".repeat(64);
+    assert!(matches!(
+        f.store
+            .preflight_memory_ingest(&host(), &other_payload)
+            .await,
+        Err(MemoryError::Refused(ref r)) if r.code == "ingest_payload_mismatch"
+    ));
+
+    assert_eq!(f.everything().await, before);
 }
 
 #[tokio::test]

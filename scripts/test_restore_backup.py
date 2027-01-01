@@ -2453,6 +2453,87 @@ class UncomparedStoredSchemasTests(unittest.TestCase):
         self.assertTrue(uncompared.isdisjoint(protected), f"overlap: {uncompared & protected}")
 
 
+class CleanupExportRestoreTests(unittest.TestCase):
+    def test_restore_backup_rejects_cleanup_export_in_backup_and_omits_it_from_clean_restore(self):
+        scenario = Scenario(self, CURRENT)
+        anchor = scenario.anchor("live", upgrade=False)
+
+        # 1. Clean backup restores cleanly and has no `exports/` directory.
+        clean_backup = scenario.backup("clean")
+        clean_dest = scenario.base / "restored-clean"
+        out, err = io.StringIO(), io.StringIO()
+        argv = [
+            str(SCRIPT),
+            "--backup", str(clean_backup),
+            "--dest", str(clean_dest),
+            "--revoke-delta", str(scenario.delta(clean_backup)),
+            "--trusted-revocations-db", str(anchor),
+            "--defer-scrub",
+        ]
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+            code = restore.main()
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        self.assertFalse((clean_dest / "exports").exists())
+
+        # 2. A backup directory carrying an unlisted `exports/cleanup-<job_id>.jsonl` is refused
+        #    before creating the target directory.
+        exports_backup = scenario.backup("with-cleanup-export")
+        exports_dir = exports_backup / "exports"
+        exports_dir.mkdir(mode=0o700)
+        export_file = exports_dir / "cleanup-management-job-0123456789abcdef01234567.jsonl"
+        export_file.write_bytes(b'{"receipt_id":"rcpt-1"}\n')
+        os.chmod(export_file, 0o600)
+
+        bad_dest = scenario.base / "restored-with-exports"
+        out, err = io.StringIO(), io.StringIO()
+        argv = [
+            str(SCRIPT),
+            "--backup", str(exports_backup),
+            "--dest", str(bad_dest),
+            "--revoke-delta", str(scenario.delta(exports_backup)),
+            "--trusted-revocations-db", str(anchor),
+            "--defer-scrub",
+        ]
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+            code = restore.main()
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertIn("linked or unlisted backup directory", err.getvalue())
+        self.assertFalse(bad_dest.exists())
+
+        # 3. Listing `exports/cleanup-<job_id>.jsonl` inside manifest `blobs` is also refused.
+        data = export_file.read_bytes()
+        listed_backup = scenario.backup(
+            "with-cleanup-listed",
+            manifest=lambda doc: doc["blobs"].append(
+                {
+                    "path": "exports/cleanup-management-job-0123456789abcdef01234567.jsonl",
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "bytes": len(data),
+                }
+            ),
+        )
+        (listed_backup / "exports").mkdir(mode=0o700)
+        listed_file = listed_backup / "exports/cleanup-management-job-0123456789abcdef01234567.jsonl"
+        listed_file.write_bytes(data)
+        os.chmod(listed_file, 0o600)
+
+        bad_dest2 = scenario.base / "restored-with-listed-exports"
+        out, err = io.StringIO(), io.StringIO()
+        argv = [
+            str(SCRIPT),
+            "--backup", str(listed_backup),
+            "--dest", str(bad_dest2),
+            "--revoke-delta", str(scenario.delta(listed_backup)),
+            "--trusted-revocations-db", str(anchor),
+            "--defer-scrub",
+        ]
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+            code = restore.main()
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertIn("duplicate or invalid backup member", err.getvalue())
+        self.assertFalse(bad_dest2.exists())
+
+
 class RestoreScrubInvocationTests(unittest.TestCase):
     """scripts/restore_backup.py requires --rsia-bin / RSIA_BIN (or explicit --defer-scrub) and enforces in-DB pending-scrub marker clearing."""
 

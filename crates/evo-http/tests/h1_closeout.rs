@@ -447,6 +447,7 @@ async fn seed_candidate_release_and_pointer(
         } else {
             PersistentReleaseState::RolledBack
         },
+        delivery_environment_digest: None,
     };
 
     let mut session = store.session().await.unwrap();

@@ -217,6 +217,7 @@ fn make_release(
         expected_parent_release_id: None,
         expected_pointer_epoch: epoch,
         state,
+        delivery_environment_digest: None,
     }
 }
 
