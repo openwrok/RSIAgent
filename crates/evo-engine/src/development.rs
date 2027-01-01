@@ -122,6 +122,13 @@ pub(crate) fn validate_content_envelope(id: &str, body: &serde_json::Value) -> R
     }
     let (payload_id, schema) = match e.record_kind.as_str() {
         CONTROL_KIND => {
+            if e.payload["schema_version"] == crate::step_control::STEP_CONTROL_SCHEMA {
+                return crate::step_control::validate_step_control_envelope(
+                    id,
+                    &e.record_kind,
+                    e.payload,
+                );
+            }
             if e.payload["schema_version"] == projection::CONFIG_PROJECTION_CONTROL_SCHEMA {
                 return projection::validate_control_envelope(id, &e.record_kind, e.payload);
             }
@@ -207,9 +214,6 @@ fn valid_time(value: i64) -> Result<()> {
 }
 
 fn canonical_ids(values: &[String], name: &str) -> Result<()> {
-    if values.is_empty() {
-        return Err(Error::Invalid(format!("{name} must not be empty")));
-    }
     for value in values {
         identifier(value)?;
     }
@@ -1359,13 +1363,21 @@ async fn need_control(
     ctx: &Context,
     control_id: &str,
 ) -> Result<DevelopmentControlV1> {
-    identifier(control_id)?;
-    let control: DevelopmentControlV1 = need_record(session, ctx, CONTROL_KIND, control_id).await?;
-    control.validate()?;
-    if control.id != control_id || control.namespace != ctx.namespace() {
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        session,
+        ctx,
+        control_id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::IdentityOnly(mut control) = resolved.base else {
         return Err(Error::Forbidden);
+    };
+    if let Some(step) = resolved.step_control {
+        control.id = step.id;
+        control.source_ids = step.source_ids;
     }
-    Ok(control)
+    Ok(*control)
 }
 
 fn budget_call_ref_id(ctx: &Context, billing_scope: &str, call_id: &str) -> Result<String> {
@@ -2567,9 +2579,12 @@ pub(crate) struct ManagementControl {
     pub rules_digest: String,
     pub tools_digest: String,
     pub manifest: DevelopmentManifest,
+    pub source_ids: Vec<String>,
+    pub step_control: Option<crate::step_control::DevelopmentStepControlV1>,
 }
 
-/// Each type is read by its own strict parser.
+/// Each type is read by its own strict parser through the unified control
+/// resolver (plan2:D-123).
 pub(crate) async fn management_control_in_session(
     session: &mut Session,
     ctx: &Context,
@@ -2581,7 +2596,20 @@ pub(crate) async fn management_control_in_session(
     if model_projection::is_model_control(session, ctx, id).await? {
         return model_projection::management_control_in_session(session, ctx, id).await;
     }
-    let control = need_control(session, ctx, id).await?;
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        session,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::IdentityOnly(mut control) = resolved.base else {
+        return Err(Error::Forbidden);
+    };
+    if let Some(step) = &resolved.step_control {
+        control.id = step.id.clone();
+        control.source_ids = step.source_ids.clone();
+    }
     Ok(ManagementControl {
         manifest: control.manifest()?,
         id: control.id,
@@ -2595,6 +2623,8 @@ pub(crate) async fn management_control_in_session(
         grader_digest: control.grader_digest,
         rules_digest: control.rules_digest,
         tools_digest: control.tools_digest,
+        source_ids: control.source_ids,
+        step_control: resolved.step_control,
     })
 }
 
@@ -2787,6 +2817,7 @@ pub struct RegisteredDevelopmentRunner {
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
     uid_refused: fn() -> bool,
     management: Option<Arc<crate::dispatch::ManagementOptimizationClaim>>,
+    serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
 }
 
 impl RegisteredDevelopmentRunner {
@@ -2852,7 +2883,16 @@ impl RegisteredDevelopmentRunner {
             clock,
             uid_refused: crate::development_evaluator::process_uid_is_refused,
             management: None,
+            serve_actor_policy: None,
         })
+    }
+
+    pub(crate) fn with_serve_actor_policy(
+        mut self,
+        policy: crate::dispatch::ServeActorPolicy,
+    ) -> Self {
+        self.serve_actor_policy = Some(policy);
+        self
     }
 
     #[cfg(test)]
@@ -2875,6 +2915,7 @@ impl RegisteredDevelopmentRunner {
             clock: self.clock.clone(),
             uid_refused: self.uid_refused,
             management: Some(claim),
+            serve_actor_policy: self.serve_actor_policy.clone(),
         }
     }
 
@@ -2934,17 +2975,22 @@ impl RegisteredDevelopmentRunner {
                     self.clock.clone(),
                 )?,
             ),
-            SelectedEvaluator::ModelProjection(_) => JobDevRunner::ModelProjection(
-                model_projection::ModelProjectionDevelopmentRunner::with_result_clock(
-                    self.store.clone(),
-                    self.executor.clone(),
-                    self.grader.clone(),
-                    control_id,
-                    self.lease_seconds,
-                    model_transport.ok_or(Error::Internal)?,
-                    self.clock.clone(),
-                )?,
-            ),
+            SelectedEvaluator::ModelProjection(_) => {
+                let mut runner =
+                    model_projection::ModelProjectionDevelopmentRunner::with_result_clock(
+                        self.store.clone(),
+                        self.executor.clone(),
+                        self.grader.clone(),
+                        control_id,
+                        self.lease_seconds,
+                        model_transport.ok_or(Error::Internal)?,
+                        self.clock.clone(),
+                    )?;
+                if let Some(policy) = &self.serve_actor_policy {
+                    runner = runner.with_serve_actor_policy(policy.clone());
+                }
+                JobDevRunner::ModelProjection(runner)
+            }
             SelectedEvaluator::IdentityOnly(_) | SelectedEvaluator::OtherType => {
                 return Ok(Err("development_runner_identity_only"));
             }

@@ -163,9 +163,26 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
 ];
 
 /// Submit-time structured refusals for wired `AsyncJob` operations whose
-/// registered codes carry typed `details` (plan2:D-123).
-const ASYNC_SUBMIT_ERROR_CODES: &[(&str, &str, u16)] =
-    &[("development.control.register", "invalid_input", 400)];
+/// registered codes carry typed `details` (plan2:D-122, plan2:D-123).
+const ASYNC_SUBMIT_ERROR_CODES: &[(&str, &str, u16)] = &[
+    ("development.control.register", "invalid_input", 400),
+    ("optimization.step", "invalid_input", 400),
+    (
+        "optimization.step",
+        "dev_channel_forbidden_formal_instance",
+        409,
+    ),
+    ("optimization.step", "dev_channel_not_enabled", 409),
+    ("optimization.step", "dev_parent_revoked", 409),
+    ("optimization.step", "zero_skill_bundle_missing", 409),
+    ("optimization.step", "parent_ambiguous", 409),
+    ("optimization.step", "parent_release_unusable", 409),
+    ("optimization.step", "step_inputs_mismatch", 409),
+    ("optimization.step", "lineage_limit_exceeded", 409),
+    ("optimization.step", "trace_content_in_use", 409),
+    ("optimization.step", "development_control_code_changed", 409),
+    ("optimization.step", "source_revoked", 409),
+];
 
 /// The refusal an error of `operation` answers with: a registered refusal, or
 /// an `Error::Invalid` (400) or `Error::Conflict` (409) whose text is exactly a
@@ -285,9 +302,8 @@ impl ManagementDispatcher {
         let Some(entry) =
             lookup(operation).filter(|entry| entry.execution == ExecutionKind::SyncCommand)
         else {
-            let view = self
-                .submit_status_view_detailed(ctx, operation, payload)
-                .await?;
+            let view =
+                crate::boxed(|| self.submit_status_view_detailed(ctx, operation, payload)).await?;
             return Ok(ManagementOutcome::Job(Box::new(view)));
         };
         if entry.plane != Plane::Dispatch {
@@ -296,7 +312,7 @@ impl ManagementDispatcher {
         authorize_command(ctx, entry.name)?;
         self.require_trusted(ctx)?;
         let store = self.store.clone();
-        family(ctx.clone(), store, self.command_config, entry.name, payload)
+        crate::boxed(|| family(ctx.clone(), store, self.command_config, entry.name, payload))
             .await
             .map(ManagementOutcome::Command)
     }

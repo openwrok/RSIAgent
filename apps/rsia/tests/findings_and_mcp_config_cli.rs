@@ -569,6 +569,181 @@ fn mcp_config_cli_matches_claude_code_and_generic_conformance_vectors_byte_for_b
         ]
     );
 
+    // 4. All six additional listed tools render their documented `--part mcp` formats.
+    let codex_out = rsia_cmd(&scratch)
+        .args([
+            "mcp-config",
+            "--tool",
+            "codex",
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://[::1]:7788",
+            "--token-file",
+            "/tmp/fake dir/fake \"agent\"\\token.txt",
+            "--bank-id",
+            "bank_vec",
+            "--scope",
+            "proj:00000000000000000000000000000000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        codex_out.status.code(),
+        Some(0),
+        "codex stderr: {}",
+        String::from_utf8_lossy(&codex_out.stderr)
+    );
+    assert!(codex_out.stderr.is_empty());
+    let codex_stdout = String::from_utf8(codex_out.stdout).unwrap();
+    assert_eq!(
+        codex_stdout,
+        concat!(
+            "[mcp_servers.rsiagent]\n",
+            "command = \"rsia\"\n",
+            "args = [\n",
+            "  \"mcp-bridge\",\n",
+            "  \"--tool\",\n",
+            "  \"codex\",\n",
+            "  \"--endpoint\",\n",
+            "  \"http://[::1]:7788\",\n",
+            "  \"--token-file\",\n",
+            "  \"/tmp/fake dir/fake \\\"agent\\\"\\\\token.txt\",\n",
+            "  \"--bank-id\",\n",
+            "  \"bank_vec\",\n",
+            "  \"--scope\",\n",
+            "  \"proj:00000000000000000000000000000000\"\n",
+            "]\n",
+        )
+    );
+
+    for tool in ["gemini-cli", "antigravity", "cursor", "pi"] {
+        let out = rsia_cmd(&scratch)
+            .args([
+                "mcp-config",
+                "--tool",
+                tool,
+                "--part",
+                "mcp",
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake dir/fake agent token.txt",
+                "--bank-id",
+                "bank_vec",
+                "--scope",
+                "proj:00000000000000000000000000000000",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tool {tool} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "tool {tool}");
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 1, "tool {tool}");
+        let entry = parsed["mcpServers"]["rsiagent"].as_object().unwrap();
+        assert_eq!(entry.len(), 2, "tool {tool} must omit alwaysLoad");
+        assert_eq!(entry["command"], "rsia");
+        assert_eq!(
+            entry["args"],
+            serde_json::json!([
+                "mcp-bridge",
+                "--tool",
+                tool,
+                "--endpoint",
+                "http://127.0.0.1:7788",
+                "--token-file",
+                "/tmp/fake dir/fake agent token.txt",
+                "--bank-id",
+                "bank_vec",
+                "--scope",
+                "proj:00000000000000000000000000000000",
+            ])
+        );
+    }
+
+    let opencode_default = rsia_cmd(&scratch)
+        .args([
+            "mcp-config",
+            "--tool",
+            "opencode",
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "/tmp/fake dir/fake agent token.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(opencode_default.status.code(), Some(0));
+    assert!(opencode_default.stderr.is_empty());
+
+    let opencode_v1 = rsia_cmd(&scratch)
+        .args([
+            "mcp-config",
+            "--tool",
+            "opencode",
+            "--part",
+            "mcp",
+            "--opencode-generation",
+            "v1",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "/tmp/fake dir/fake agent token.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(opencode_v1.status.code(), Some(0));
+    assert!(opencode_v1.stderr.is_empty());
+    assert_eq!(opencode_default.stdout, opencode_v1.stdout);
+    let parsed_oc_v1: Value = serde_json::from_slice(&opencode_v1.stdout).unwrap();
+    assert_eq!(parsed_oc_v1["mcp"]["rsiagent"]["type"], "local");
+    assert_eq!(
+        parsed_oc_v1["mcp"]["rsiagent"]["command"],
+        serde_json::json!([
+            "rsia",
+            "mcp-bridge",
+            "--tool",
+            "opencode",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "/tmp/fake dir/fake agent token.txt",
+        ])
+    );
+
+    let opencode_v2 = rsia_cmd(&scratch)
+        .args([
+            "mcp-config",
+            "--tool",
+            "opencode",
+            "--part",
+            "mcp",
+            "--opencode-generation",
+            "v2",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "/tmp/fake dir/fake agent token.txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(opencode_v2.status.code(), Some(0));
+    assert!(opencode_v2.stderr.is_empty());
+    let parsed_oc_v2: Value = serde_json::from_slice(&opencode_v2.stdout).unwrap();
+    assert!(parsed_oc_v2["mcp"].get("rsiagent").is_none());
+    assert_eq!(parsed_oc_v2["mcp"]["servers"]["rsiagent"]["type"], "local");
+    assert_eq!(
+        parsed_oc_v2["mcp"]["servers"]["rsiagent"]["command"],
+        parsed_oc_v1["mcp"]["rsiagent"]["command"]
+    );
+
     assert_eq!(
         scratch.snapshot_work_dir(),
         before,
@@ -581,12 +756,21 @@ fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
     let scratch = Scratch::new("mcp-config-reject");
     let before = scratch.snapshot_work_dir();
 
-    // Exit 1 (valid args, unavailable in v1): `--part hooks` with `--state-dir`.
-    let hooks_out = rsia_cmd(&scratch)
-        .args([
+    // Exit 1 (valid args, unavailable in v1): `--part hooks` with `--state-dir` across all listed tools.
+    for (tool, extra) in [
+        ("claude-code", vec![]),
+        ("codex", vec![]),
+        ("gemini-cli", vec![]),
+        ("opencode", vec!["--opencode-generation", "v2"]),
+        ("antigravity", vec![]),
+        ("cursor", vec![]),
+        ("pi", vec![]),
+        ("generic", vec![]),
+    ] {
+        let mut args = vec![
             "mcp-config",
             "--tool",
-            "claude-code",
+            tool,
             "--part",
             "hooks",
             "--endpoint",
@@ -595,45 +779,22 @@ fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
             "/tmp/fake-agent.token",
             "--state-dir",
             "/tmp/fake-state",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(hooks_out.status.code(), Some(1));
-    assert!(hooks_out.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&hooks_out.stderr).contains("hooks_not_available_before_v2"),
-        "stderr: {}",
-        String::from_utf8_lossy(&hooks_out.stderr)
-    );
-
-    // Exit 1: listed tools whose MCP format is not yet available (including valid `--opencode-generation`).
-    for (tool, extra) in [
-        ("codex", vec![]),
-        ("gemini-cli", vec![]),
-        ("opencode", vec!["--opencode-generation", "v2"]),
-        ("antigravity", vec![]),
-        ("cursor", vec![]),
-        ("pi", vec![]),
-    ] {
-        let mut args = vec![
-            "mcp-config",
-            "--tool",
-            tool,
-            "--part",
-            "mcp",
-            "--endpoint",
-            "http://127.0.0.1:7788",
-            "--token-file",
-            "/tmp/fake-agent.token",
         ];
         args.extend(extra);
-        let out = rsia_cmd(&scratch).args(&args).output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "tool {tool} must exit 1");
-        assert!(out.stdout.is_empty(), "tool {tool} stdout must be empty");
+        let hooks_out = rsia_cmd(&scratch).args(&args).output().unwrap();
+        assert_eq!(
+            hooks_out.status.code(),
+            Some(1),
+            "tool {tool} hooks must exit 1"
+        );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("mcp_format_not_available"),
+            hooks_out.stdout.is_empty(),
+            "tool {tool} hooks stdout must be empty"
+        );
+        assert!(
+            String::from_utf8_lossy(&hooks_out.stderr).contains("hooks_not_available_before_v2"),
             "tool {tool} stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&hooks_out.stderr)
         );
     }
 

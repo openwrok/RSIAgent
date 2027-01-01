@@ -467,3 +467,38 @@ fn a_bad_trace_answers_before_the_batch_limit() {
     let spoiled = batches_of(9, |traces| traces[8].purpose = Purpose::Inspection);
     assert!(matches!(spoiled, Err(evo_core::Error::Forbidden)));
 }
+
+#[test]
+fn parse_model_suggestions_refuses_array_encoded_operation_and_support_refs() {
+    use evo_core::optimization::parse_model_suggestions;
+
+    let zero_digest = "0".repeat(64);
+    let valid_ref = serde_json::json!({"id": "r", "digest": zero_digest});
+    let base = serde_json::json!({
+        "id": "edit-1",
+        "hypothesis": "h",
+        "batch_ids": ["reflection-failure"],
+        "support": [valid_ref],
+        "counterexamples": [],
+        "dependencies": [valid_ref],
+        "edit": {
+            "field": "content",
+            "operation": {"op": "insert", "at": "end", "text": "x"}
+        }
+    });
+    assert!(parse_model_suggestions(&serde_json::json!([base]).to_string()).is_ok());
+
+    let mut array_op = base.clone();
+    array_op["edit"]["operation"] = serde_json::json!(["insert", "end", "x"]);
+    assert!(matches!(
+        parse_model_suggestions(&serde_json::json!([array_op]).to_string()),
+        Err(evo_core::Error::Invalid(reason)) if reason == "not a model suggestion list"
+    ));
+
+    let mut array_support = base;
+    array_support["support"] = serde_json::json!([["r", zero_digest]]);
+    assert!(matches!(
+        parse_model_suggestions(&serde_json::json!([array_support]).to_string()),
+        Err(evo_core::Error::Invalid(reason)) if reason == "not a model suggestion list"
+    ));
+}

@@ -2893,7 +2893,7 @@ class _AncestryRepo:
 
 
 class GitAncestryTests(unittest.TestCase):
-    """A0A-03a / A0A-04 (D-12, D-62)."""
+    """plan2:A0A-03a / plan2:A0A-04 (plan2:D-12, plan2:D-62)."""
 
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory(prefix="rsia-ancestry-")

@@ -127,6 +127,7 @@ struct Fixture {
     blobs: Vec<String>,
     import_result: String,
     authority: StoredTraceAuthority,
+    pending_scrub: bool,
 }
 
 async fn fixture(outcome: TraceOutcome, empty_excerpt: bool) -> Fixture {
@@ -229,12 +230,19 @@ async fn fixture(outcome: TraceOutcome, empty_excerpt: bool) -> Fixture {
         blobs,
         import_result: result.id,
         authority: native,
+        pending_scrub: false,
     }
 }
 
 async fn reopen(fixture: &mut Fixture) {
     fixture.store.close().await;
-    fixture.store = Store::open(&fixture.database).await.unwrap();
+    fixture.store = if fixture.pending_scrub {
+        Store::open_for_restore_scrub(&fixture.database)
+            .await
+            .unwrap()
+    } else {
+        Store::open(&fixture.database).await.unwrap()
+    };
 }
 
 async fn begin_secondary(fixture: &Fixture) -> CleanupStatus {
@@ -864,6 +872,7 @@ async fn complete_backup_with_authority_and_edges_restores_pending_and_continues
         .arg(&delta_path)
         .arg("--trusted-revocations-db")
         .arg(&fixture.database)
+        .arg("--defer-scrub")
         .output()
         .unwrap();
     println!(
@@ -874,7 +883,11 @@ async fn complete_backup_with_authority_and_edges_restores_pending_and_continues
     );
     assert!(output.status.success());
     fixture.database = destination.join("rsia.sqlite3");
-    fixture.store = Store::open(&fixture.database).await.unwrap();
+    assert!(Store::open(&fixture.database).await.is_err());
+    fixture.pending_scrub = true;
+    fixture.store = Store::open_for_restore_scrub(&fixture.database)
+        .await
+        .unwrap();
     let pending =
         LifecycleStore::cleanup_status(&context(NS, Role::Admin), &fixture.store, &status.job_id)
             .await

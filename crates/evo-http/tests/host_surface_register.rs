@@ -508,7 +508,7 @@ async fn seed_admin_witnessed_expired_certified_surface(
     session.commit().await.unwrap();
 }
 
-/// D-59 item 2 & 3 through `PrepareConfigTable` + HTTP `/v1/tools/prepare`:
+/// plan2:D-59 item 2 & 3 through `PrepareConfigTable` + HTTP `/v1/tools/prepare`:
 /// valid certifications beat higher-audit-seq uncertified surfaces, expired
 /// certifications fall back to uncertified non-claude surfaces or gateway,
 /// expired `claude-code` surfaces are never selected, and the audit scan

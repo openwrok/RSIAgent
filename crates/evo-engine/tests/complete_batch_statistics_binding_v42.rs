@@ -1,5 +1,7 @@
 //! Public machine-contract fixtures for CompleteBatch statistics readback.
 //! These are local ProgramFixture receipts, not provider or production proof.
+#[path = "support/historical_catalog.rs"]
+mod historical_catalog;
 #[path = "support/trusted_compiler_inputs.rs"]
 mod trusted_compiler_inputs;
 
@@ -328,9 +330,10 @@ print(json.dumps({key:value for key,value in source.items() if key!='files'}))
     assert_eq!(money.known_actual_micros, "915");
     let evaluator = Context::new(NAMESPACE, "evaluator", Role::Evaluator).unwrap();
     let worker = Context::new(NAMESPACE, "executor", Role::Worker).unwrap();
+    let historical = catalog(&db_path);
     let store = Store::open(&db_path).await.unwrap();
     let before = catalog(&db_path);
-    assert_eq!(before["tables"].as_array().unwrap().len(), 41);
+    historical_catalog::assert_historical_objects_preserved(&historical, &before);
     let objects = before["tables"]
         .as_array()
         .unwrap()
