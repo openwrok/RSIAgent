@@ -2,7 +2,9 @@
 //! detection separating evaluation and serving environments (plan2:MT-10,
 //! plan2:AM-07, plan2:AM-41).
 use crate::formal_authority::{
-    LoadedFrozenCompilerProfile, TypedContentRef, attest_content, require_content_witness,
+    DeliverySurfaceIncompatibleCause, DeliverySurfaceMissingCause, DeliverySurfaceNotCurrentCause,
+    FormalOperatorRefusal, LoadedFrozenCompilerProfile, LoadedRegisteredFormalHost,
+    TypedContentRef, attest_content, require_content_witness,
 };
 use crate::host_certification::{capability_surface_digest, capability_surface_from_manifest};
 use crate::release_store::{
@@ -557,6 +559,250 @@ pub async fn compute_delivery_mismatches(
     }
     session.commit().await?;
     Ok(mismatches)
+}
+/// Registered host kind relevant to `FreezeProfile` delivery-surface checks
+/// (plan2:UV-42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezeProfileHostKind {
+    /// Legacy V1 or V2 host registration (not a V3 serving host).
+    LegacyV1V2,
+    /// V3 serving host registration (`host.serving().is_some()`).
+    V3,
+}
+
+impl FreezeProfileHostKind {
+    /// Classifies a loaded formal host registration for `FreezeProfile`
+    /// delivery-surface verification.
+    #[must_use]
+    pub fn from_host(host: &LoadedRegisteredFormalHost) -> Self {
+        if host.serving().is_some() {
+            Self::V3
+        } else {
+            Self::LegacyV1V2
+        }
+    }
+}
+
+/// Failure returned by [`verify_freeze_profile_delivery_surface_in_session`].
+#[derive(Debug)]
+pub enum FreezeProfileDeliverySurfaceError {
+    /// Coded operator refusal (`delivery_surface_missing`,
+    /// `delivery_surface_not_current`, or `delivery_surface_incompatible`) with
+    /// its closed-set `details.cause` value (plan2:UV-42).
+    Refusal(FormalOperatorRefusal),
+    /// Non-refusal storage or internal error that must not be downgraded.
+    Other(Error),
+}
+
+impl std::fmt::Display for FreezeProfileDeliverySurfaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refusal(refusal) => {
+                write!(f, "freeze profile delivery surface refusal: {refusal:?}")
+            }
+            Self::Other(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for FreezeProfileDeliverySurfaceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Refusal(_) => None,
+            Self::Other(err) => Some(err),
+        }
+    }
+}
+
+impl From<Error> for FreezeProfileDeliverySurfaceError {
+    fn from(err: Error) -> Self {
+        Self::Other(err)
+    }
+}
+
+/// Verifies the delivery-surface dependency rules `(a)` through `(h)` for
+/// `FreezeProfile` in fixed order with zero writes (plan2:UV-42, plan2:D-107,
+/// plan2:D-124).
+///
+/// Intended to run at `FreezeProfile` step (3) strictly after step (2) replay
+/// handling and strictly before generic dependency verification and step (4)
+/// version checks. Returns `Ok(None)` for non-V3 hosts with no delivery-surface
+/// reference, and `Ok(Some(delivery_environment_digest))` for V3 hosts whose
+/// single referenced delivery surface satisfies all checks `(a)`-`(h)`.
+///
+/// # Caller contract
+///
+/// - `session` must be the exact same write transaction that subsequently
+///   persists the profile registration, version record, and selection update,
+///   so no concurrent pointer or object mutation can slip between verification
+///   and registration writes.
+/// - `host_kind` must be derived solely from the formal host registration
+///   referenced by `profile` (for example via
+///   [`FreezeProfileHostKind::from_host`]).
+/// - [`FreezeProfileDeliverySurfaceError::Refusal`] must be translated
+///   verbatim into the corresponding coded operator refusal, while
+///   [`FreezeProfileDeliverySurfaceError::Other`] must propagate as an
+///   internal/storage failure and never be downgraded into an operator
+///   refusal.
+pub async fn verify_freeze_profile_delivery_surface_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    host_kind: FreezeProfileHostKind,
+    profile: &LoadedFrozenCompilerProfile,
+) -> std::result::Result<Option<String>, FreezeProfileDeliverySurfaceError> {
+    let refs: Vec<&TypedContentRef> = profile
+        .dependencies
+        .iter()
+        .filter(|dep| dep.kind == "artifact" && dep.schema_version == DELIVERY_SURFACE_SCHEMA)
+        .collect();
+
+    // (a) Non-V3 host registration must not cite any delivery surface record;
+    // when it cites none, skip (b)-(h) and follow Phase-1 rules.
+    if host_kind == FreezeProfileHostKind::LegacyV1V2 {
+        if !refs.is_empty() {
+            return Err(FreezeProfileDeliverySurfaceError::Refusal(
+                FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                    DeliverySurfaceIncompatibleCause::HostNotV3,
+                ),
+            ));
+        }
+        return Ok(None);
+    }
+
+    // (b) V3 host registration must cite at least one delivery surface record.
+    if refs.is_empty() {
+        return Err(FreezeProfileDeliverySurfaceError::Refusal(
+            FormalOperatorRefusal::DeliverySurfaceMissing(DeliverySurfaceMissingCause::NoReference),
+        ));
+    }
+
+    // (c) At most one delivery surface reference (including duplicates).
+    if refs.len() > 1 {
+        return Err(FreezeProfileDeliverySurfaceError::Refusal(
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::MultipleReferences,
+            ),
+        ));
+    }
+
+    let dep = refs[0];
+
+    // (d) Referenced object must exist in the current namespace.
+    let Some(row) = session.object_row(ctx, "artifact", &dep.id).await? else {
+        return Err(FreezeProfileDeliverySurfaceError::Refusal(
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordAbsent,
+            ),
+        ));
+    };
+
+    // (e) Stored object must parse strictly as a valid, Admin-attested
+    // delivery surface record in ctx.namespace() whose recomputed id matches
+    // dep.id and whose stored content digest matches dep.content_digest.
+    let unreadable = || {
+        FreezeProfileDeliverySurfaceError::Refusal(FormalOperatorRefusal::DeliverySurfaceMissing(
+            DeliverySurfaceMissingCause::RecordUnreadable,
+        ))
+    };
+    let Ok(raw_val) =
+        serde_json::from_str::<evo_core::contract::StrictJsonValue>(&row.body).map(|v| v.0)
+    else {
+        return Err(unreadable());
+    };
+    match require_content_witness(session, ctx, "artifact", &dep.id, &raw_val, Role::Admin).await {
+        Ok(()) => {}
+        Err(Error::Conflict(_) | Error::Forbidden | Error::NotFound) => return Err(unreadable()),
+        Err(err) => return Err(FreezeProfileDeliverySurfaceError::Other(err)),
+    }
+    let Ok(record) = serde_json::from_value::<DeliverySurfaceRecordV1>(raw_val.clone()) else {
+        return Err(unreadable());
+    };
+    if serde_json::to_value(&record).map_err(|_| Error::Internal)? != raw_val {
+        return Err(unreadable());
+    }
+    if record.id != dep.id {
+        return Err(unreadable());
+    }
+    match record.validate(ctx.namespace()) {
+        Ok(()) => {}
+        Err(Error::Conflict(_) | Error::Invalid(_) | Error::Forbidden | Error::NotFound) => {
+            return Err(unreadable());
+        }
+        Err(err) => return Err(FreezeProfileDeliverySurfaceError::Other(err)),
+    }
+    if fingerprint(&raw_val)? != dep.content_digest {
+        return Err(unreadable());
+    }
+
+    // (f) Referenced delivery surface record must belong to profile.profile_id.
+    if record.profile_id != profile.profile_id {
+        return Err(FreezeProfileDeliverySurfaceError::Refusal(
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::ProfileIdDiffers,
+            ),
+        ));
+    }
+
+    // (g) Referenced record must be the current target of
+    // delivery-current-<profile_id> (missing or unreadable selection also
+    // returns not_selected).
+    let not_selected = || {
+        FreezeProfileDeliverySurfaceError::Refusal(
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+        )
+    };
+    let selection_id = delivery_surface_selection_id(&profile.profile_id);
+    let Some(sel_row) = session.object_row(ctx, "artifact", &selection_id).await? else {
+        return Err(not_selected());
+    };
+    let Ok(sel_val) =
+        serde_json::from_str::<evo_core::contract::StrictJsonValue>(&sel_row.body).map(|v| v.0)
+    else {
+        return Err(not_selected());
+    };
+    match require_content_witness(
+        session,
+        ctx,
+        "artifact",
+        &selection_id,
+        &sel_val,
+        Role::Admin,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(Error::Conflict(_) | Error::Forbidden | Error::NotFound) => {
+            return Err(not_selected());
+        }
+        Err(err) => return Err(FreezeProfileDeliverySurfaceError::Other(err)),
+    }
+    let Ok(selection) = serde_json::from_value::<DeliverySurfaceSelectionV1>(sel_val) else {
+        return Err(not_selected());
+    };
+    match selection.validate_self() {
+        Ok(()) => {}
+        Err(Error::Conflict(_) | Error::Invalid(_) | Error::Forbidden | Error::NotFound) => {
+            return Err(not_selected());
+        }
+        Err(err) => return Err(FreezeProfileDeliverySurfaceError::Other(err)),
+    }
+    if selection.profile_id != profile.profile_id || selection.record_id != record.id {
+        return Err(not_selected());
+    }
+
+    // (h) Delivery surface host_capabilities must equal profile.capabilities;
+    // host_id, model_id, tool_source, and mandatory_context_digest may differ.
+    if record.host_capabilities != profile.capabilities {
+        return Err(FreezeProfileDeliverySurfaceError::Refusal(
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::CapabilitiesDiffer,
+            ),
+        ));
+    }
+
+    Ok(Some(record.delivery_environment_digest()?))
 }
 
 /// Extracts the delivery environment digest referenced by a frozen compiler
@@ -6212,6 +6458,2245 @@ con.close()
             full_sqlite_export(&h.db_path),
             snap_before_replay,
             "refused prepare replay must perform zero writes"
+        );
+        store.close().await;
+    }
+
+    fn eval_test_tool_source() -> ToolSourceV1 {
+        ToolSourceV1 {
+            schema_version: evo_core::contract::TOOL_SOURCE_SCHEMA.into(),
+            domain: "registered_chat_wire_v1_adapter".into(),
+            producer_id: "evo-engine.RegisteredExternalTransport".into(),
+            producer_version: "rsia.chat_wire_v1.native_tool_contract.v1".into(),
+            definitions: vec![],
+        }
+    }
+
+    fn make_delivery_surface_test_profile(
+        profile_id: &str,
+        capabilities: HostCapabilities,
+        dependencies: Vec<TypedContentRef>,
+        host_id: &str,
+        model_id: &str,
+        mandatory_context_digest: String,
+    ) -> LoadedFrozenCompilerProfile {
+        let snapshot = SystemSnapshotV3 {
+            schema_version: "rsia.system_snapshot.v3".into(),
+            profile_id: profile_id.into(),
+            host_id: host_id.into(),
+            host_version: "1.0.0".into(),
+            model_id: model_id.into(),
+            tools: vec![],
+            tool_source: eval_test_tool_source(),
+            mandatory_context_digest,
+        };
+        let env_digest = snapshot.environment_digest(&capabilities).unwrap();
+        let mut frozen = FrozenCompilerProfileV2 {
+            id: String::new(),
+            schema_version: crate::formal_authority::PROFILE_SCHEMA_V2.into(),
+            namespace: NS.into(),
+            profile_id: profile_id.into(),
+            version: 1,
+            host_registration_id: "formal-host-v3-test".into(),
+            provider_registration_id: "provider-v3-test".into(),
+            resource_instrumentation_id: Some("meter-v3-test".into()),
+            system_snapshot: snapshot,
+            capabilities,
+            environment_digest: env_digest,
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies,
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: ADMIN_ACTOR.into(),
+        };
+        frozen.id = frozen.recompute_id().unwrap();
+        frozen.into()
+    }
+
+    struct TestDeliveryRecordSpec<'a> {
+        namespace: &'a str,
+        profile_id: &'a str,
+        host_id: &'a str,
+        model_id: &'a str,
+        mandatory_context_digest: String,
+        tool_source: ToolSourceV1,
+        capabilities: HostCapabilities,
+        projection_label: &'a str,
+    }
+
+    fn make_test_delivery_record(
+        spec: TestDeliveryRecordSpec<'_>,
+    ) -> (DeliverySurfaceRecordV1, String, TypedContentRef) {
+        let mut record = DeliverySurfaceRecordV1 {
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            id: String::new(),
+            namespace: spec.namespace.into(),
+            profile_id: spec.profile_id.into(),
+            host_id: spec.host_id.into(),
+            host_surface_projection_digest: d(spec.projection_label),
+            model_id: spec.model_id.into(),
+            mandatory_context_digest: spec.mandatory_context_digest,
+            tool_source: spec.tool_source,
+            host_capabilities: spec.capabilities,
+            capability_level: CapabilityLevel::Attached,
+        };
+        let digest = record.delivery_environment_digest().unwrap();
+        record.id = delivery_surface_record_id(&digest);
+        let record_val = serde_json::to_value(&record).unwrap();
+        let dep = TypedContentRef {
+            kind: "artifact".into(),
+            id: record.id.clone(),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: fingerprint(&record_val).unwrap(),
+        };
+        (record, digest, dep)
+    }
+
+    fn make_default_delivery_record(
+        namespace: &str,
+        profile_id: &str,
+        host_id: &str,
+        capabilities: HostCapabilities,
+        projection_label: &str,
+    ) -> (DeliverySurfaceRecordV1, String, TypedContentRef) {
+        make_test_delivery_record(TestDeliveryRecordSpec {
+            namespace,
+            profile_id,
+            host_id,
+            model_id: "serve-model",
+            mandatory_context_digest: d("serve-mc"),
+            tool_source: sample_http_tool_source(),
+            capabilities,
+            projection_label,
+        })
+    }
+
+    async fn put_attested_admin_artifact(store: &Store, admin: &Context, id: &str, body: &Value) {
+        let mut s = store.session().await.unwrap();
+        s.put(admin, "artifact", id, admin.actor(), body)
+            .await
+            .unwrap();
+        attest_content(&mut s, admin, "artifact", id, body)
+            .await
+            .unwrap();
+        s.commit().await.unwrap();
+    }
+
+    async fn put_delivery_selection(
+        store: &Store,
+        admin: &Context,
+        profile_id: &str,
+        record_id: &str,
+    ) {
+        let sel = DeliverySurfaceSelectionV1 {
+            id: delivery_surface_selection_id(profile_id),
+            schema_version: DELIVERY_SURFACE_SELECTION_SCHEMA.into(),
+            profile_id: profile_id.into(),
+            record_id: record_id.into(),
+        };
+        let body = serde_json::to_value(&sel).unwrap();
+        put_attested_admin_artifact(store, admin, &sel.id, &body).await;
+    }
+
+    async fn run_freeze_check(
+        store: &Store,
+        admin: &Context,
+        host_kind: FreezeProfileHostKind,
+        profile: &LoadedFrozenCompilerProfile,
+    ) -> std::result::Result<Option<String>, FreezeProfileDeliverySurfaceError> {
+        let mut s = store.session().await.unwrap();
+        let res =
+            verify_freeze_profile_delivery_surface_in_session(&mut s, admin, host_kind, profile)
+                .await;
+        s.commit().await.unwrap();
+        res
+    }
+
+    fn assert_freeze_refusal(
+        res: std::result::Result<Option<String>, FreezeProfileDeliverySurfaceError>,
+        expected: FormalOperatorRefusal,
+        expected_cause_json: &str,
+        label: &str,
+    ) {
+        match res {
+            Err(FreezeProfileDeliverySurfaceError::Refusal(got)) => {
+                assert_eq!(got, expected, "{label}: refusal mismatch");
+                let cause_json = match got {
+                    FormalOperatorRefusal::DeliverySurfaceMissing(c) => {
+                        serde_json::to_value(c).unwrap()
+                    }
+                    FormalOperatorRefusal::DeliverySurfaceNotCurrent(c) => {
+                        serde_json::to_value(c).unwrap()
+                    }
+                    FormalOperatorRefusal::DeliverySurfaceIncompatible(c) => {
+                        serde_json::to_value(c).unwrap()
+                    }
+                    other => panic!("{label}: unexpected refusal variant {other:?}"),
+                };
+                assert_eq!(
+                    cause_json,
+                    Value::String(expected_cause_json.into()),
+                    "{label}: serialized details.cause mismatch"
+                );
+            }
+            other => panic!("{label}: expected refusal {expected:?}, got {other:?}"),
+        }
+    }
+
+    fn sqlite_audit_count_and_objects_digest(db_path: &Path) -> (u64, String) {
+        let script = r#"
+import hashlib, os, shutil, sqlite3, sys, tempfile
+src = sys.argv[1]
+with tempfile.TemporaryDirectory() as td:
+    dst = os.path.join(td, "inv.sqlite3")
+    shutil.copy2(src, dst)
+    for suf in ("-wal", "-shm"):
+        if os.path.exists(src + suf):
+            shutil.copy2(src + suf, dst + suf)
+    con = sqlite3.connect(dst)
+    audit_count = con.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+    rows = con.execute(
+        "SELECT namespace, kind, id, owner, body, revision FROM objects ORDER BY namespace, kind, id"
+    ).fetchall()
+    con.close()
+    digest = hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()
+    print(audit_count)
+    print(digest)
+"#;
+        let out = Command::new("python3")
+            .args(["-B", "-c", script, db_path.to_str().unwrap()])
+            .output()
+            .expect("sqlite3 audit count and objects digest");
+        assert!(
+            out.status.success(),
+            "sqlite3 audit count and objects digest failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut lines = text.lines();
+        let audit_count: u64 = lines.next().unwrap().trim().parse().unwrap();
+        let objects_digest = lines.next().unwrap().trim().to_string();
+        (audit_count, objects_digest)
+    }
+
+    fn overwrite_sqlite_object_body_ignoring_check(
+        db_path: &Path,
+        namespace: &str,
+        kind: &str,
+        id: &str,
+        raw_body: &str,
+    ) {
+        let script = r#"
+import sqlite3, sys
+db, ns, kind, oid, body = sys.argv[1:6]
+con = sqlite3.connect(db)
+con.execute("PRAGMA ignore_check_constraints = ON")
+cur = con.execute("UPDATE objects SET body=? WHERE namespace=? AND kind=? AND id=?", (body, ns, kind, oid))
+assert cur.rowcount == 1, f"expected 1 updated row, got {cur.rowcount}"
+con.commit()
+con.close()
+"#;
+        let out = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                script,
+                db_path.to_str().unwrap(),
+                namespace,
+                kind,
+                id,
+                raw_body,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite overwrite ignoring check constraints failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    async fn put_attested_admin_artifact_bypassing_id_check(
+        db_path: &Path,
+        admin: &Context,
+        storage_id: &str,
+        body: &Value,
+    ) {
+        {
+            let store = Store::open(db_path).await.unwrap();
+            let mut s = store.session().await.unwrap();
+            let placeholder = json!({
+                "id": storage_id,
+                "schema_version": "rsia.note.v1",
+            });
+            s.put(admin, "artifact", storage_id, admin.actor(), &placeholder)
+                .await
+                .unwrap();
+            attest_content(&mut s, admin, "artifact", storage_id, body)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+            store.close().await;
+        }
+        let raw_body = serde_json::to_string(body).unwrap();
+        overwrite_sqlite_object_body_ignoring_check(
+            db_path,
+            admin.namespace(),
+            "artifact",
+            storage_id,
+            &raw_body,
+        );
+    }
+
+    fn overwrite_sqlite_object_body(
+        db_path: &Path,
+        namespace: &str,
+        kind: &str,
+        id: &str,
+        raw_body: &str,
+    ) {
+        let script = r#"
+import sqlite3, sys
+db, ns, kind, oid, body = sys.argv[1:6]
+con = sqlite3.connect(db)
+cur = con.execute("UPDATE objects SET body=? WHERE namespace=? AND kind=? AND id=?", (body, ns, kind, oid))
+assert cur.rowcount == 1, f"expected 1 updated row, got {cur.rowcount}"
+con.commit()
+con.close()
+"#;
+        let out = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                script,
+                db_path.to_str().unwrap(),
+                namespace,
+                kind,
+                id,
+                raw_body,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite overwrite failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    const V3_SERVING_KEY: &str = "RSIA_V3_SERVING_CRED";
+    const V3_SERVING_SECRET: &str = "uv42-v3-serving-private-credential-0123456789abcdef";
+
+    #[derive(Clone, Copy)]
+    struct TestRoleUids {
+        grader: u32,
+        host: u32,
+        admin: u32,
+        worker: u32,
+    }
+
+    fn make_v3_formal_host_and_principals(
+        profile_id: &str,
+        workspace: &Path,
+        serving_workspace: &Path,
+        serving_code_digest: &str,
+        uids: TestRoleUids,
+        grader_code: &str,
+    ) -> (LoadedRegisteredFormalHost, RegisteredPrincipalSet) {
+        let TestRoleUids {
+            grader: grader_uid,
+            host: host_uid,
+            admin: admin_uid,
+            worker: worker_uid,
+        } = uids;
+        let host_ws = workspace.join("host-v3");
+        let grader_ws = workspace.join("grader-v3");
+        std::fs::create_dir_all(&host_ws).unwrap();
+        std::fs::create_dir_all(&grader_ws).unwrap();
+
+        let host_p = RegisteredPrincipal {
+            uid: host_uid,
+            actor: HOST_ACTOR.into(),
+            principal: d("v3-host-principal-id"),
+            credential_digest: hash(HOST_SECRET.as_bytes()),
+        };
+        let grader_p = RegisteredPrincipal {
+            uid: grader_uid,
+            actor: GRADER_ACTOR.into(),
+            principal: d("v3-grader-principal-id"),
+            credential_digest: hash(GRADER_SECRET.as_bytes()),
+        };
+        let admin_p = RegisteredPrincipal {
+            uid: admin_uid,
+            actor: ADMIN_ACTOR.into(),
+            principal: d("v3-admin-principal-id"),
+            credential_digest: hash(ADMIN_SECRET.as_bytes()),
+        };
+        let worker_p = RegisteredPrincipal {
+            uid: worker_uid,
+            actor: WORKER_ACTOR.into(),
+            principal: d("v3-worker-principal-id"),
+            credential_digest: hash(WORKER_SECRET.as_bytes()),
+        };
+
+        let mut set = RegisteredPrincipalSet {
+            id: String::new(),
+            schema_version: PRINCIPALS_SCHEMA.into(),
+            namespace: NS.into(),
+            host_registration_id: String::new(),
+            version: 1,
+            host: host_p.clone(),
+            grader: grader_p.clone(),
+            administrator: admin_p.clone(),
+            worker: worker_p.clone(),
+        };
+        let cred_binding = set.credential_binding_digest_v2().unwrap();
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+        let snap = SystemSnapshotV3 {
+            schema_version: "rsia.system_snapshot.v3".into(),
+            profile_id: profile_id.into(),
+            host_id: "eval-v3-host".into(),
+            host_version: "1.0.0".into(),
+            model_id: "eval-v3-model".into(),
+            tools: vec![],
+            tool_source: eval_test_tool_source(),
+            mandatory_context_digest: d(MANDATORY_CTX),
+        };
+        let mut host_v3 = crate::formal_authority::RegisteredFormalHostV3 {
+            id: String::new(),
+            schema_version: crate::formal_authority::HOST_SCHEMA_V3.into(),
+            namespace: NS.into(),
+            host_id: "eval-v3-host".into(),
+            host_version: "1.0.0".into(),
+            code_digest: d("v3-host-code"),
+            grader_code_digest: grader_code.into(),
+            host_uid,
+            grader_uid,
+            administrator_uid: admin_uid,
+            host_workspace: host_ws.display().to_string(),
+            grader_workspace: grader_ws.display().to_string(),
+            grader_credential_environment_key: GRADER_KEY.into(),
+            host_principal: host_p.principal.clone(),
+            grader_principal: grader_p.principal.clone(),
+            administrator_principal: admin_p.principal.clone(),
+            worker_principal: worker_p.principal.clone(),
+            credential_binding_digest: cred_binding,
+            isolated_workspace_digest: d("v3-isolated-ws"),
+            grader_workspace_digest: d("v3-grader-ws"),
+            snapshot: snap,
+            capabilities: caps,
+            host_surface_digest: d("v3-host-surface"),
+            adapter_digest: d("v3-adapter"),
+            authorized_by: ADMIN_ACTOR.into(),
+            serving_principal: crate::formal_authority::ServingPrincipal {
+                uid: worker_uid,
+                actor: "formal-serving-actor".into(),
+                code_digest: serving_code_digest.into(),
+                workspace: serving_workspace.display().to_string(),
+                principal: hash(V3_SERVING_SECRET.as_bytes()),
+                credential_environment_key: V3_SERVING_KEY.into(),
+            },
+        };
+        host_v3.id = host_v3.recompute_id().unwrap();
+        set.host_registration_id = host_v3.id.clone();
+        set.id = format!("formal-principals-{}", host_v3.id);
+        (LoadedRegisteredFormalHost::from(host_v3), set)
+    }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_all_eight_causes_and_happy_paths() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-causes.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let other_ns_admin = Context::new("other-ns", ADMIN_ACTOR, Role::Admin).unwrap();
+        let profile_id = "default--hc-a--mcp-bridge";
+
+        // Verify FreezeProfileHostKind::from_host distinguishes V2 vs V3.
+        let (v2_host, _) = make_formal_host_and_principals(
+            profile_id,
+            dir.path(),
+            12_001,
+            12_002,
+            12_003,
+            12_004,
+            &d("grader-v2"),
+        );
+        let serving_ws = dir.path().join("serving-v3-unit");
+        std::fs::create_dir_all(&serving_ws).unwrap();
+        let (v3_host, _) = make_v3_formal_host_and_principals(
+            profile_id,
+            dir.path(),
+            &serving_ws,
+            &d("serving-v3"),
+            TestRoleUids {
+                grader: 12_101,
+                host: 12_102,
+                admin: 12_103,
+                worker: 12_104,
+            },
+            &d("grader-v3"),
+        );
+        assert_eq!(
+            FreezeProfileHostKind::from_host(&v2_host),
+            FreezeProfileHostKind::LegacyV1V2
+        );
+        assert_eq!(
+            FreezeProfileHostKind::from_host(&v3_host),
+            FreezeProfileHostKind::V3
+        );
+
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+        let (rec_ok, digest_ok, dep_ok) = make_test_delivery_record(TestDeliveryRecordSpec {
+            namespace: NS,
+            profile_id,
+            host_id: "serve-host-different",
+            model_id: "serve-model-different",
+            mandatory_context_digest: d("serve-mc-different"),
+            tool_source: sample_http_tool_source(),
+            capabilities: caps.clone(),
+            projection_label: "proj-v1",
+        });
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_ok.id,
+            &serde_json::to_value(&rec_ok).unwrap(),
+        )
+        .await;
+        put_delivery_selection(&store, &admin, profile_id, &rec_ok.id).await;
+
+        let non_delivery_artifact = TypedContentRef {
+            kind: "artifact".into(),
+            id: "unrelated-note".into(),
+            schema_version: "rsia.note.v1".into(),
+            content_digest: d("unrelated-note"),
+        };
+        let wrong_kind_delivery_schema = TypedContentRef {
+            kind: "skill".into(),
+            id: "not-an-artifact".into(),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: d("wrong-kind"),
+        };
+
+        // Prepare additional fixtures before snapshotting DB so both happy-path
+        // and refusal checks are verified for zero writes (equal audit row count
+        // and objects-table digest before and after).
+        let (rec_second, _, dep_second) = make_test_delivery_record(TestDeliveryRecordSpec {
+            namespace: NS,
+            profile_id,
+            host_id: "serve-host-2",
+            model_id: "serve-model-2",
+            mandatory_context_digest: d("serve-mc-2"),
+            tool_source: sample_http_tool_source(),
+            capabilities: caps.clone(),
+            projection_label: "proj-v2",
+        });
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_second.id,
+            &serde_json::to_value(&rec_second).unwrap(),
+        )
+        .await;
+
+        // Record existing only in another namespace (for (d) record_absent).
+        let (rec_other_ns, _, dep_other_ns) = make_default_delivery_record(
+            "other-ns",
+            profile_id,
+            "serve-host-other-ns",
+            caps.clone(),
+            "proj-other-ns",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &other_ns_admin,
+            &rec_other_ns.id,
+            &serde_json::to_value(&rec_other_ns).unwrap(),
+        )
+        .await;
+
+        // Fixtures for all (e) record_unreadable failure modes:
+        // (e1) valid JSON artifact with wrong schema/fields (cannot parse as DeliverySurfaceRecordV1)
+        let wrong_schema_id = format!("delivery-surface-{}", d("wrong-schema"));
+        let wrong_schema_val = json!({
+            "id": wrong_schema_id,
+            "schema_version": "rsia.note.v1",
+            "body": "not a delivery surface record"
+        });
+        put_attested_admin_artifact(&store, &admin, &wrong_schema_id, &wrong_schema_val).await;
+        // (e2) valid Admin-attested selected record whose raw JSON has a duplicate key
+        // (collapses to identical valid JSON if StrictJsonValue were weakened to serde_json::Value)
+        let prof_dup_rec = "prof-dup-rec";
+        let (rec_dup_key, _, dep_dup_key) = make_default_delivery_record(
+            NS,
+            prof_dup_rec,
+            "serve-dup-rec",
+            caps.clone(),
+            "proj-dup-rec",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_dup_key.id,
+            &serde_json::to_value(&rec_dup_key).unwrap(),
+        )
+        .await;
+        put_delivery_selection(&store, &admin, prof_dup_rec, &rec_dup_key.id).await;
+        // (e3) unknown extra field in attested DeliverySurfaceRecordV1 artifact
+        let unknown_field_id = format!("delivery-surface-{}", d("unknown-field"));
+        let mut unknown_val = serde_json::to_value(&rec_ok).unwrap();
+        unknown_val
+            .as_object_mut()
+            .unwrap()
+            .insert("id".into(), Value::String(unknown_field_id.clone()));
+        unknown_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".into(), json!(1));
+        put_attested_admin_artifact(&store, &admin, &unknown_field_id, &unknown_val).await;
+        // (e4) valid record JSON missing Admin content witness
+        let (rec_unwitnessed, _, dep_unwitnessed) = make_default_delivery_record(
+            NS,
+            profile_id,
+            "serve-unwitnessed",
+            caps.clone(),
+            "proj-unwitnessed",
+        );
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &rec_unwitnessed.id,
+                ADMIN_ACTOR,
+                &rec_unwitnessed,
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        // (e5) record whose id != delivery-surface-<recomputed digest>
+        let mut rec_tampered_id = rec_ok.clone();
+        rec_tampered_id.id = format!("delivery-surface-{}", d("tampered-id"));
+        let tampered_id_val = serde_json::to_value(&rec_tampered_id).unwrap();
+        put_attested_admin_artifact(&store, &admin, &rec_tampered_id.id, &tampered_id_val).await;
+        // (e6) record stored in NS whose internal `namespace` field is "other-ns"
+        let (rec_wrong_ns_body, _, dep_wrong_ns_body) = make_default_delivery_record(
+            "other-ns",
+            profile_id,
+            "serve-wrong-ns-body",
+            caps.clone(),
+            "proj-wrong-ns-body",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_wrong_ns_body.id,
+            &serde_json::to_value(&rec_wrong_ns_body).unwrap(),
+        )
+        .await;
+
+        // Fixture for (f) profile_id_differs: valid record belonging to another profile
+        let (rec_other_prof, _, dep_other_prof) = make_default_delivery_record(
+            NS,
+            "default--hc-other--mcp-bridge",
+            "serve-other-prof",
+            caps.clone(),
+            "proj-other-prof",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_other_prof.id,
+            &serde_json::to_value(&rec_other_prof).unwrap(),
+        )
+        .await;
+
+        // Fixture for (g) unreadable selection (corrupt JSON & missing witness) on dedicated profiles
+        let prof_absent_sel = "prof-absent-sel";
+        let (rec_absent_sel, _, dep_absent_sel) = make_default_delivery_record(
+            NS,
+            prof_absent_sel,
+            "serve-absent-sel",
+            caps.clone(),
+            "proj-absent-sel",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_absent_sel.id,
+            &serde_json::to_value(&rec_absent_sel).unwrap(),
+        )
+        .await;
+
+        let prof_bad_sel = "prof-bad-sel";
+        let (rec_bad_sel, _, dep_bad_sel) = make_default_delivery_record(
+            NS,
+            prof_bad_sel,
+            "serve-bad-sel",
+            caps.clone(),
+            "proj-bad-sel",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_bad_sel.id,
+            &serde_json::to_value(&rec_bad_sel).unwrap(),
+        )
+        .await;
+        put_delivery_selection(&store, &admin, prof_bad_sel, &rec_bad_sel.id).await;
+
+        let prof_unwitnessed_sel = "prof-unwitnessed-sel";
+        let (rec_unwitnessed_sel, _, dep_unwitnessed_sel) = make_default_delivery_record(
+            NS,
+            prof_unwitnessed_sel,
+            "serve-unwitnessed-sel",
+            caps.clone(),
+            "proj-unwitnessed-sel",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_unwitnessed_sel.id,
+            &serde_json::to_value(&rec_unwitnessed_sel).unwrap(),
+        )
+        .await;
+        {
+            let sel = DeliverySurfaceSelectionV1 {
+                id: delivery_surface_selection_id(prof_unwitnessed_sel),
+                schema_version: DELIVERY_SURFACE_SELECTION_SCHEMA.into(),
+                profile_id: prof_unwitnessed_sel.into(),
+                record_id: rec_unwitnessed_sel.id.clone(),
+            };
+            let mut s = store.session().await.unwrap();
+            s.put(&admin, "artifact", &sel.id, ADMIN_ACTOR, &sel)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        let prof_wrong_schema_sel = "prof-wrong-schema-sel";
+        let (rec_wrong_schema_sel, _, dep_wrong_schema_sel) = make_default_delivery_record(
+            NS,
+            prof_wrong_schema_sel,
+            "serve-wrong-schema-sel",
+            caps.clone(),
+            "proj-wrong-schema-sel",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_wrong_schema_sel.id,
+            &serde_json::to_value(&rec_wrong_schema_sel).unwrap(),
+        )
+        .await;
+        let wrong_schema_sel_id = delivery_surface_selection_id(prof_wrong_schema_sel);
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &wrong_schema_sel_id,
+            &json!({"id": wrong_schema_sel_id, "schema_version": "rsia.note.v1"}),
+        )
+        .await;
+
+        // Inject raw duplicate-key JSON directly in SQLite (valid SQLite JSON that
+        // collapses to the exact Admin-attested body under plain serde_json::Value,
+        // so only StrictJsonValue catches it) before taking the zero-write snapshot.
+        let rec_dup_orig = serde_json::to_string(&rec_dup_key).unwrap();
+        let rec_dup_raw = rec_dup_orig.replacen(
+            &format!("\"namespace\":\"{NS}\""),
+            &format!("\"namespace\":\"{NS}\",\"namespace\":\"{NS}\""),
+            1,
+        );
+        assert_ne!(rec_dup_raw, rec_dup_orig);
+        overwrite_sqlite_object_body(&db_path, NS, "artifact", &rec_dup_key.id, &rec_dup_raw);
+        let bad_sel_id = delivery_surface_selection_id(prof_bad_sel);
+        let bad_sel_orig = serde_json::to_string(&DeliverySurfaceSelectionV1 {
+            id: bad_sel_id.clone(),
+            schema_version: DELIVERY_SURFACE_SELECTION_SCHEMA.into(),
+            profile_id: prof_bad_sel.into(),
+            record_id: rec_bad_sel.id.clone(),
+        })
+        .unwrap();
+        let bad_sel_raw = bad_sel_orig.replacen(
+            &format!("\"profile_id\":\"{prof_bad_sel}\""),
+            &format!("\"profile_id\":\"{prof_bad_sel}\",\"profile_id\":\"{prof_bad_sel}\""),
+            1,
+        );
+        assert_ne!(bad_sel_raw, bad_sel_orig);
+        overwrite_sqlite_object_body(&db_path, NS, "artifact", &bad_sel_id, &bad_sel_raw);
+
+        let inv_before = sqlite_audit_count_and_objects_digest(&db_path);
+        let snap_before = full_sqlite_export(&db_path);
+
+        // Positive 1: Legacy V1/V2 with zero delivery-surface refs (non-delivery refs ignored) -> Ok(None).
+        let legacy_ok = make_delivery_surface_test_profile(
+            "legacy-no-selection",
+            caps.clone(),
+            vec![
+                non_delivery_artifact.clone(),
+                wrong_kind_delivery_schema.clone(),
+            ],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_eq!(
+            run_freeze_check(
+                &store,
+                &admin,
+                FreezeProfileHostKind::LegacyV1V2,
+                &legacy_ok
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "LegacyV1V2 success path must preserve audit row count and objects-table digest"
+        );
+
+        // Positive 2: V3 with valid selected delivery surface where non-compared fields
+        // (host_id, model_id, tool_source, mandatory_context_digest) all differ -> Ok(Some(digest_ok)).
+        let v3_ok = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![non_delivery_artifact.clone(), dep_ok.clone()],
+            "eval-host-other",
+            "eval-model-other",
+            d("eval-mc-other"),
+        );
+        assert_eq!(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &v3_ok)
+                .await
+                .unwrap(),
+            Some(digest_ok.clone())
+        );
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "V3 success path must preserve audit row count and objects-table digest"
+        );
+
+        // (a) host_not_v3
+        let p_a = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_ok.clone()],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::LegacyV1V2, &p_a).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::HostNotV3,
+            ),
+            "host_not_v3",
+            "(a) host_not_v3",
+        );
+
+        // (b) no_reference (even with non-delivery artifact + wrong-kind ref)
+        let p_b = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![
+                non_delivery_artifact.clone(),
+                wrong_kind_delivery_schema.clone(),
+            ],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_b).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(DeliverySurfaceMissingCause::NoReference),
+            "no_reference",
+            "(b) no_reference",
+        );
+
+        // (c) multiple_references: two distinct refs and two identical refs
+        let p_c_distinct = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_ok.clone(), dep_second.clone()],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_c_distinct).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::MultipleReferences,
+            ),
+            "multiple_references",
+            "(c) multiple_references distinct",
+        );
+        let p_c_dup = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_ok.clone(), dep_ok.clone()],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_c_dup).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::MultipleReferences,
+            ),
+            "multiple_references",
+            "(c) multiple_references identical",
+        );
+
+        // (d) record_absent: missing everywhere and present only in another namespace
+        let dep_missing = TypedContentRef {
+            kind: "artifact".into(),
+            id: format!("delivery-surface-{}", d("does-not-exist")),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: d("does-not-exist-body"),
+        };
+        let p_d_missing = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_missing],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_d_missing).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordAbsent,
+            ),
+            "record_absent",
+            "(d) record_absent missing",
+        );
+        let p_d_other_ns = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_other_ns],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_d_other_ns).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordAbsent,
+            ),
+            "record_absent",
+            "(d) record_absent other namespace",
+        );
+
+        // (e) record_unreadable: all invalid stored-object variants
+        let unreadable_cases = vec![
+            (
+                "(e1) wrong schema / non-delivery-surface JSON",
+                profile_id,
+                TypedContentRef {
+                    kind: "artifact".into(),
+                    id: wrong_schema_id,
+                    schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+                    content_digest: fingerprint(&wrong_schema_val).unwrap(),
+                },
+            ),
+            ("(e2) duplicate JSON keys", prof_dup_rec, dep_dup_key),
+            (
+                "(e3) unknown field",
+                profile_id,
+                TypedContentRef {
+                    kind: "artifact".into(),
+                    id: unknown_field_id,
+                    schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+                    content_digest: fingerprint(&unknown_val).unwrap(),
+                },
+            ),
+            (
+                "(e4) missing admin content witness",
+                profile_id,
+                dep_unwitnessed,
+            ),
+            (
+                "(e5) id mismatch vs recomputed digest",
+                profile_id,
+                TypedContentRef {
+                    kind: "artifact".into(),
+                    id: rec_tampered_id.id.clone(),
+                    schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+                    content_digest: fingerprint(&tampered_id_val).unwrap(),
+                },
+            ),
+            (
+                "(e6) record namespace != ctx.namespace",
+                profile_id,
+                dep_wrong_ns_body,
+            ),
+            (
+                "(e7) content_digest mismatch",
+                profile_id,
+                TypedContentRef {
+                    kind: "artifact".into(),
+                    id: rec_ok.id.clone(),
+                    schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+                    content_digest: d("wrong-content-digest"),
+                },
+            ),
+        ];
+        for (label, target_profile_id, dep) in unreadable_cases {
+            let p_e = make_delivery_surface_test_profile(
+                target_profile_id,
+                caps.clone(),
+                vec![dep],
+                "eval-host",
+                "eval-model",
+                d("eval-mc"),
+            );
+            assert_freeze_refusal(
+                run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_e).await,
+                FormalOperatorRefusal::DeliverySurfaceMissing(
+                    DeliverySurfaceMissingCause::RecordUnreadable,
+                ),
+                "record_unreadable",
+                label,
+            );
+        }
+
+        // (f) profile_id_differs
+        let p_f = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_other_prof],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_f).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::ProfileIdDiffers,
+            ),
+            "profile_id_differs",
+            "(f) profile_id_differs",
+        );
+
+        // (g) not_selected: wrong target, missing selection, corrupt selection, unwitnessed selection
+        let p_g_stale = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_second],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_g_stale).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g1) not_selected points elsewhere",
+        );
+        let p_g_absent = make_delivery_surface_test_profile(
+            prof_absent_sel,
+            caps.clone(),
+            vec![dep_absent_sel],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_g_absent).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g2) not_selected selection absent",
+        );
+        let p_g_corrupt = make_delivery_surface_test_profile(
+            prof_bad_sel,
+            caps.clone(),
+            vec![dep_bad_sel],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_g_corrupt).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g3) not_selected selection unreadable",
+        );
+        let p_g_unwitnessed = make_delivery_surface_test_profile(
+            prof_unwitnessed_sel,
+            caps.clone(),
+            vec![dep_unwitnessed_sel],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_g_unwitnessed).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g4) not_selected selection unwitnessed",
+        );
+        let p_g_wrong_schema = make_delivery_surface_test_profile(
+            prof_wrong_schema_sel,
+            caps.clone(),
+            vec![dep_wrong_schema_sel],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_g_wrong_schema).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g5) not_selected selection wrong schema",
+        );
+
+        // (h) capabilities_differ: available differs and granted differs
+        let mut caps_diff_avail = caps.clone();
+        caps_diff_avail.available.insert("net_fetch".into());
+        let p_h_avail = make_delivery_surface_test_profile(
+            profile_id,
+            caps_diff_avail,
+            vec![dep_ok.clone()],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_h_avail).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::CapabilitiesDiffer,
+            ),
+            "capabilities_differ",
+            "(h1) capabilities_differ available",
+        );
+        let mut caps_diff_granted = caps.clone();
+        caps_diff_granted.granted.insert("shell".into());
+        let p_h_granted = make_delivery_surface_test_profile(
+            profile_id,
+            caps_diff_granted,
+            vec![dep_ok],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_h_granted).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::CapabilitiesDiffer,
+            ),
+            "capabilities_differ",
+            "(h2) capabilities_differ granted",
+        );
+
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "all FreezeProfile delivery-surface successes and refusals must preserve audit row count and objects-table digest"
+        );
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            snap_before,
+            "all FreezeProfile delivery-surface successes and refusals must perform zero writes"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_adjacent_order_precedence() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-order.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--order--mcp-bridge";
+
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+        let mut other_caps = caps.clone();
+        other_caps.granted.insert("shell".into());
+
+        let (rec_selected, _, _dep_selected) = make_default_delivery_record(
+            NS,
+            profile_id,
+            "serve-selected",
+            caps.clone(),
+            "proj-sel",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_selected.id,
+            &serde_json::to_value(&rec_selected).unwrap(),
+        )
+        .await;
+        put_delivery_selection(&store, &admin, profile_id, &rec_selected.id).await;
+
+        let (rec_unselected_bad_caps, _, dep_unselected_bad_caps) = make_default_delivery_record(
+            NS,
+            profile_id,
+            "serve-unselected",
+            other_caps.clone(),
+            "proj-unsel",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_unselected_bad_caps.id,
+            &serde_json::to_value(&rec_unselected_bad_caps).unwrap(),
+        )
+        .await;
+
+        let (rec_other_prof, _, dep_other_prof) = make_default_delivery_record(
+            NS,
+            "default--other--mcp-bridge",
+            "serve-other",
+            other_caps.clone(),
+            "proj-other-prof",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_other_prof.id,
+            &serde_json::to_value(&rec_other_prof).unwrap(),
+        )
+        .await;
+
+        let dep_absent_1 = TypedContentRef {
+            kind: "artifact".into(),
+            id: format!("delivery-surface-{}", d("absent-1")),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: d("absent-1-body"),
+        };
+        let dep_absent_2 = TypedContentRef {
+            kind: "artifact".into(),
+            id: format!("delivery-surface-{}", d("absent-2")),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: d("absent-2-body"),
+        };
+
+        let inv_before = sqlite_audit_count_and_objects_digest(&db_path);
+        let snap_before = full_sqlite_export(&db_path);
+
+        // (a) before (c): non-V3 + two delivery-surface refs -> host_not_v3 (NOT multiple_references).
+        let p_ac = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_absent_1.clone(), dep_absent_2.clone()],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::LegacyV1V2, &p_ac).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::HostNotV3,
+            ),
+            "host_not_v3",
+            "(a)+(c) host_not_v3 beats multiple_references",
+        );
+
+        // (a) before (d): non-V3 + one absent delivery-surface ref -> host_not_v3 (NOT record_absent).
+        let p_ad = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_absent_1.clone()],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::LegacyV1V2, &p_ad).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::HostNotV3,
+            ),
+            "host_not_v3",
+            "(a)+(d) host_not_v3 beats record_absent",
+        );
+
+        // (c) before (d): V3 + two absent refs (distinct and identical) -> multiple_references (NOT record_absent).
+        let p_cd_distinct = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_absent_1.clone(), dep_absent_2],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_cd_distinct).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::MultipleReferences,
+            ),
+            "multiple_references",
+            "(c)+(d) multiple_references distinct beats record_absent",
+        );
+        let p_cd_dup = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_absent_1.clone(), dep_absent_1.clone()],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_cd_dup).await,
+            FormalOperatorRefusal::DeliverySurfaceIncompatible(
+                DeliverySurfaceIncompatibleCause::MultipleReferences,
+            ),
+            "multiple_references",
+            "(c)+(d) multiple_references identical beats record_absent",
+        );
+
+        // (d) before (g): V3 + absent record on profile with no selection -> record_absent (NOT not_selected).
+        let p_dg = make_delivery_surface_test_profile(
+            "prof-without-selection",
+            caps.clone(),
+            vec![dep_absent_1],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_dg).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordAbsent,
+            ),
+            "record_absent",
+            "(d)+(g) record_absent beats not_selected",
+        );
+
+        // (e) before (f): stored record belongs to another profile AND dep.content_digest is wrong -> record_unreadable (NOT profile_id_differs).
+        let mut dep_other_prof_bad_digest = dep_other_prof.clone();
+        dep_other_prof_bad_digest.content_digest = d("bad-digest-for-other-prof");
+        let p_ef = make_delivery_surface_test_profile(
+            profile_id,
+            caps.clone(),
+            vec![dep_other_prof_bad_digest],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_ef).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordUnreadable,
+            ),
+            "record_unreadable",
+            "(e)+(f) record_unreadable beats profile_id_differs",
+        );
+
+        // (f) before (g): valid record belongs to another profile AND current profile has no selection -> profile_id_differs (NOT not_selected).
+        let p_fg = make_delivery_surface_test_profile(
+            "prof-without-selection",
+            caps.clone(),
+            vec![dep_other_prof],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_fg).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::ProfileIdDiffers,
+            ),
+            "profile_id_differs",
+            "(f)+(g) profile_id_differs beats not_selected",
+        );
+
+        // (g) before (h): valid record for profile_id is NOT selected AND has different host_capabilities -> not_selected (NOT capabilities_differ).
+        let p_gh = make_delivery_surface_test_profile(
+            profile_id,
+            caps,
+            vec![dep_unselected_bad_caps],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &p_gh).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g)+(h) not_selected beats capabilities_differ",
+        );
+
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "all adjacent-order refusals must preserve audit row count and objects-table digest"
+        );
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            snap_before,
+            "all adjacent-order refusals must perform zero writes"
+        );
+        store.close().await;
+    }
+
+    #[test]
+    fn freeze_profile_replay_succeeds_without_rechecking_changed_delivery_surface() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let workspace_dir = TempDir::new().unwrap();
+            let workspace = std::fs::canonicalize(workspace_dir.path()).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "delivery_surface::tests::freeze_profile_replay_succeeds_without_rechecking_changed_delivery_surface",
+                    "--nocapture",
+                ])
+                .current_dir(&workspace)
+                .env(CHILD_ENV, "1")
+                .env(V3_SERVING_KEY, V3_SERVING_SECRET)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "v3 replay child test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(freeze_profile_replay_child_body());
+    }
+
+    async fn freeze_profile_replay_child_body() {
+        let serving_workspace = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let serving_code = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+        #[cfg(unix)]
+        let current_uid = std::fs::metadata(&serving_workspace).unwrap().uid();
+        #[cfg(not(unix))]
+        let current_uid = 13_004u32;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = serving_workspace.join("uv42-replay.sqlite3");
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--v3-replay--mcp-bridge";
+
+        let worker_uid = current_uid;
+        let grader_uid = current_uid.saturating_add(101);
+        let host_uid = current_uid.saturating_add(102);
+        let admin_uid = current_uid.saturating_add(103);
+        let (host, set) = make_v3_formal_host_and_principals(
+            profile_id,
+            dir.path(),
+            &serving_workspace,
+            &serving_code,
+            TestRoleUids {
+                grader: grader_uid,
+                host: host_uid,
+                admin: admin_uid,
+                worker: worker_uid,
+            },
+            &d("v3-replay-grader"),
+        );
+        assert_eq!(
+            FreezeProfileHostKind::from_host(&host),
+            FreezeProfileHostKind::V3
+        );
+        let admin_peer =
+            crate::executor::ObservedPeerIdentity::for_test(admin_uid, 100, Some(44_001));
+        let authority =
+            test_socket_authority::SocketAuthoritySession::new(host.clone(), set).unwrap();
+        authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::Bootstrap,
+            )
+            .await
+            .unwrap();
+
+        let protocol_id = evo_core::model_protocol::ModelProtocolId::ChatCompletionsNonstreamV1;
+        let sampling_profile = evo_core::model_protocol::SamplingProfileId::TemperatureZeroV1;
+        let provider =
+            RegisteredExternalProviderV3::from_configuration(RegisteredExternalProviderV2 {
+                id: "provider-v3-replay".into(),
+                schema_version: PROVIDER_CURRENT_SCHEMA.into(),
+                namespace: NS.into(),
+                host_registration_id: host.id.clone(),
+                endpoint: "https://provider.fixture.invalid/v1/chat/completions".into(),
+                provider_model: "eval-v3-model".into(),
+                model_digest: hash(b"eval-v3-model"),
+                transport_code_digest: hash(include_bytes!("bounded_chat.rs")),
+                credential_environment_key: "RSIA_V3_REPLAY_PROVIDER_CRED".into(),
+                credential_principal: host.host_principal.clone(),
+                currency: "USD".into(),
+                pricing_version: "pricing-v3-replay".into(),
+                input_micros_per_million_tokens: 1_000_000,
+                output_micros_per_million_tokens: 1_000_000,
+                max_output_tokens: 64,
+                authorized_by: ADMIN_ACTOR.into(),
+                service_category: ExternalServiceCategory::Model,
+                protocol_id,
+                sampling_profile,
+                sampling_digest: evo_core::model_protocol::sampling_digest_v1(
+                    protocol_id,
+                    sampling_profile,
+                )
+                .unwrap(),
+                request_timeout_seconds: 5,
+            })
+            .unwrap();
+        authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::RegisterProviderSource {
+                    provider: Box::new(provider.clone()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let meter = RegisteredResourceInstrumentation {
+            id: "meter-v3-replay".into(),
+            schema_version: METER_SCHEMA.into(),
+            namespace: NS.into(),
+            host_registration_id: host.id.clone(),
+            endpoint: "https://meter.fixture.invalid/v1/episodes".into(),
+            credential_environment_key: "RSIA_V3_REPLAY_METER_CRED".into(),
+            credential_principal: d("v3-replay-meter-cred"),
+            instrumentation_code_digest: d("v3-replay-meter-code"),
+            authorized_by: ADMIN_ACTOR.into(),
+        };
+        authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::RegisterMeter {
+                    meter: Box::new(meter.clone()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let v3_snap = host.serving().unwrap().snapshot.clone();
+        let eval_env_digest = v3_snap.environment_digest(&host.capabilities).unwrap();
+
+        // Write delivery surface d1 and select it.
+        let (rec1, digest1, dep1) = make_test_delivery_record(TestDeliveryRecordSpec {
+            namespace: NS,
+            profile_id,
+            host_id: "serve-replay-host",
+            model_id: "serve-replay-model",
+            mandatory_context_digest: d("serve-replay-mc"),
+            tool_source: sample_http_tool_source(),
+            capabilities: host.capabilities.clone(),
+            projection_label: "replay-proj-1",
+        });
+        let (rec2, digest2, dep2) = make_test_delivery_record(TestDeliveryRecordSpec {
+            namespace: NS,
+            profile_id,
+            host_id: "serve-replay-host",
+            model_id: "serve-replay-model",
+            mandatory_context_digest: d("serve-replay-mc"),
+            tool_source: sample_http_tool_source(),
+            capabilities: host.capabilities.clone(),
+            projection_label: "replay-proj-2",
+        });
+        let (rec3, digest3, _dep3) = make_test_delivery_record(TestDeliveryRecordSpec {
+            namespace: NS,
+            profile_id,
+            host_id: "serve-replay-host",
+            model_id: "serve-replay-model",
+            mandatory_context_digest: d("serve-replay-mc"),
+            tool_source: sample_http_tool_source(),
+            capabilities: host.capabilities.clone(),
+            projection_label: "replay-proj-3",
+        });
+        assert_ne!(digest1, digest2);
+        assert_ne!(digest2, digest3);
+
+        let mut frozen_v1 = FrozenCompilerProfileV2 {
+            id: String::new(),
+            schema_version: crate::formal_authority::PROFILE_SCHEMA_V2.into(),
+            namespace: NS.into(),
+            profile_id: profile_id.into(),
+            version: 1,
+            host_registration_id: host.id.clone(),
+            provider_registration_id: provider.id.clone(),
+            resource_instrumentation_id: Some(meter.id.clone()),
+            system_snapshot: v3_snap.clone(),
+            capabilities: host.capabilities.clone(),
+            environment_digest: eval_env_digest.clone(),
+            baseline_skill: SkillSnapshot::empty(),
+            baseline_strategy: Strategy::default(),
+            dependencies: vec![dep1],
+            purpose: Purpose::Development,
+            application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+            authorized_by: ADMIN_ACTOR.into(),
+        };
+        frozen_v1.id = frozen_v1.recompute_id().unwrap();
+        let loaded_v1: LoadedFrozenCompilerProfile = frozen_v1.clone().into();
+
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            put_attested_admin_artifact(
+                &store,
+                &admin,
+                &rec1.id,
+                &serde_json::to_value(&rec1).unwrap(),
+            )
+            .await;
+            put_delivery_selection(&store, &admin, profile_id, &rec1.id).await;
+            assert_eq!(
+                run_freeze_check(
+                    &store,
+                    &admin,
+                    FreezeProfileHostKind::from_host(&host),
+                    &loaded_v1
+                )
+                .await
+                .unwrap(),
+                Some(digest1)
+            );
+            store.close().await;
+        }
+
+        // Freeze v1 over the real formal socket.
+        authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(frozen_v1.clone()),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Advance delivery-current-<profile_id> to d2 so step (3) would now reject v1.
+        let mut frozen_v2 = frozen_v1.clone();
+        frozen_v2.version = 2;
+        frozen_v2.dependencies = vec![dep2];
+        frozen_v2.id = frozen_v2.recompute_id().unwrap();
+        let loaded_v2: LoadedFrozenCompilerProfile = frozen_v2.clone().into();
+
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            put_attested_admin_artifact(
+                &store,
+                &admin,
+                &rec2.id,
+                &serde_json::to_value(&rec2).unwrap(),
+            )
+            .await;
+            put_delivery_selection(&store, &admin, profile_id, &rec2.id).await;
+            assert_freeze_refusal(
+                run_freeze_check(
+                    &store,
+                    &admin,
+                    FreezeProfileHostKind::from_host(&host),
+                    &loaded_v1,
+                )
+                .await,
+                FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                    DeliverySurfaceNotCurrentCause::NotSelected,
+                ),
+                "not_selected",
+                "step (3) rejects v1 once delivery-current moves to d2",
+            );
+            assert_eq!(
+                run_freeze_check(
+                    &store,
+                    &admin,
+                    FreezeProfileHostKind::from_host(&host),
+                    &loaded_v2
+                )
+                .await
+                .unwrap(),
+                Some(digest2)
+            );
+            store.close().await;
+        }
+
+        // Step (2) replay of v1 must still succeed with zero writes without re-running step (3).
+        let snap_after_d2 = full_sqlite_export(&db_path);
+        let replay_v1 = authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(frozen_v1.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_v1, Value::Null);
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            snap_after_d2,
+            "v1 FreezeProfile replay after delivery-surface change must perform zero writes"
+        );
+
+        // Append v2 citing d2, then advance delivery-current to d3 so step (3) would reject both v1 and v2.
+        authority
+            .send(
+                &db_path,
+                admin_peer.clone(),
+                ADMIN_SECRET,
+                FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(frozen_v2.clone()),
+                },
+            )
+            .await
+            .unwrap();
+
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            put_attested_admin_artifact(
+                &store,
+                &admin,
+                &rec3.id,
+                &serde_json::to_value(&rec3).unwrap(),
+            )
+            .await;
+            put_delivery_selection(&store, &admin, profile_id, &rec3.id).await;
+            assert_freeze_refusal(
+                run_freeze_check(
+                    &store,
+                    &admin,
+                    FreezeProfileHostKind::from_host(&host),
+                    &loaded_v1,
+                )
+                .await,
+                FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                    DeliverySurfaceNotCurrentCause::NotSelected,
+                ),
+                "not_selected",
+                "step (3) rejects historical v1 once delivery-current moves to d3",
+            );
+            assert_freeze_refusal(
+                run_freeze_check(
+                    &store,
+                    &admin,
+                    FreezeProfileHostKind::from_host(&host),
+                    &loaded_v2,
+                )
+                .await,
+                FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                    DeliverySurfaceNotCurrentCause::NotSelected,
+                ),
+                "not_selected",
+                "step (3) rejects latest v2 once delivery-current moves to d3",
+            );
+            store.close().await;
+        }
+
+        // Both historical v1 and latest v2 replays must succeed with zero writes.
+        let snap_after_d3 = full_sqlite_export(&db_path);
+        for (label, prof) in [("historical v1", frozen_v1), ("latest v2", frozen_v2)] {
+            let resp = authority
+                .send(
+                    &db_path,
+                    admin_peer.clone(),
+                    ADMIN_SECRET,
+                    FormalOperatorCommand::FreezeProfileComplete {
+                        profile: Box::new(prof),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp, Value::Null, "{label} replay response");
+            assert_eq!(
+                full_sqlite_export(&db_path),
+                snap_after_d3,
+                "{label} replay must perform zero writes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_rejects_valid_record_stored_under_alias_id() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-alias-id.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--hc-a--mcp-bridge";
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+
+        let (rec_real, _digest_real, dep_real) =
+            make_default_delivery_record(NS, profile_id, "serve-host", caps.clone(), "proj-real");
+        let rec_real_val = serde_json::to_value(&rec_real).unwrap();
+        put_attested_admin_artifact(&store, &admin, &rec_real.id, &rec_real_val).await;
+        put_delivery_selection(&store, &admin, profile_id, &rec_real.id).await;
+
+        // Store the exact valid DeliverySurfaceRecordV1 JSON under a distinct
+        // objects.id alias key with a matching Admin content witness on that
+        // alias key. Every other step (d), witness, StrictJsonValue,
+        // validate(), content_digest, (f) profile_id, (g) selection.record_id,
+        // and (h) host_capabilities passes, isolating step (e)'s
+        // `record.id != dep.id` guard.
+        let alias_id = format!("delivery-surface-{}", d("alias-storage-key"));
+        assert_ne!(alias_id, rec_real.id);
+        {
+            let mut s = store.session().await.unwrap();
+            let placeholder = json!({
+                "id": alias_id,
+                "schema_version": "rsia.note.v1",
+            });
+            s.put(&admin, "artifact", &alias_id, admin.actor(), &placeholder)
+                .await
+                .unwrap();
+            attest_content(&mut s, &admin, "artifact", &alias_id, &rec_real_val)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        store.close().await;
+
+        let alias_body = serde_json::to_string(&rec_real_val).unwrap();
+        let script = r#"
+import sqlite3, sys
+db, ns, kind, oid, body = sys.argv[1:6]
+con = sqlite3.connect(db)
+con.execute("PRAGMA ignore_check_constraints = ON")
+cur = con.execute("UPDATE objects SET body=? WHERE namespace=? AND kind=? AND id=?", (body, ns, kind, oid))
+assert cur.rowcount == 1, f"expected 1 updated row, got {cur.rowcount}"
+con.commit()
+con.close()
+"#;
+        let out = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                script,
+                db_path.to_str().unwrap(),
+                NS,
+                "artifact",
+                &alias_id,
+                &alias_body,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite alias-id overwrite failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let dep_alias = TypedContentRef {
+            kind: "artifact".into(),
+            id: alias_id,
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: dep_real.content_digest,
+        };
+        let profile_alias = make_delivery_surface_test_profile(
+            profile_id,
+            caps,
+            vec![dep_alias],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+
+        let before = full_sqlite_export(&db_path);
+        let store = Store::open(&db_path).await.unwrap();
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &profile_alias).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordUnreadable,
+            ),
+            "record_unreadable",
+            "(e) valid record stored under alias objects.id must be rejected",
+        );
+        store.close().await;
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            before,
+            "alias-id refusal must perform zero writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_rejects_duplicate_capability_array_entries() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-noncanon-dup.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--noncanon-dup--mcp-bridge";
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+
+        // Build a valid canonical record whose `id` is derived from deduplicated
+        // BTreeSet capabilities, then store a non-canonical JSON body with a
+        // duplicate array entry (`["fs_read", "fs_read", "shell"]`), Admin
+        // witness on that stored body, matching selection, and dep.content_digest
+        // equal to the stored raw JSON's fingerprint.
+        let (rec_canon, _, _) =
+            make_default_delivery_record(NS, profile_id, "serve-host", caps.clone(), "proj-dup");
+        let mut dup_val = serde_json::to_value(&rec_canon).unwrap();
+        dup_val["host_capabilities"]["available"] = json!(["fs_read", "fs_read", "shell"]);
+        put_attested_admin_artifact(&store, &admin, &rec_canon.id, &dup_val).await;
+        put_delivery_selection(&store, &admin, profile_id, &rec_canon.id).await;
+
+        let dep_dup = TypedContentRef {
+            kind: "artifact".into(),
+            id: rec_canon.id.clone(),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: fingerprint(&dup_val).unwrap(),
+        };
+        let profile = make_delivery_surface_test_profile(
+            profile_id,
+            caps,
+            vec![dep_dup],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+
+        let inv_before = sqlite_audit_count_and_objects_digest(&db_path);
+        let snap_before = full_sqlite_export(&db_path);
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &profile).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordUnreadable,
+            ),
+            "record_unreadable",
+            "(e) duplicate capability array items must be rejected as non-canonical",
+        );
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "duplicate-array refusal must preserve audit row count and objects-table digest"
+        );
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            snap_before,
+            "duplicate-array refusal must perform zero writes"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_rejects_unsorted_capability_array_entries() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-noncanon-order.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--noncanon-order--mcp-bridge";
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+
+        let (rec_canon, _, _) =
+            make_default_delivery_record(NS, profile_id, "serve-host", caps.clone(), "proj-order");
+        let mut unsorted_val = serde_json::to_value(&rec_canon).unwrap();
+        unsorted_val["host_capabilities"]["available"] = json!(["shell", "fs_read"]);
+        put_attested_admin_artifact(&store, &admin, &rec_canon.id, &unsorted_val).await;
+        put_delivery_selection(&store, &admin, profile_id, &rec_canon.id).await;
+
+        let dep_unsorted = TypedContentRef {
+            kind: "artifact".into(),
+            id: rec_canon.id.clone(),
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: fingerprint(&unsorted_val).unwrap(),
+        };
+        let profile = make_delivery_surface_test_profile(
+            profile_id,
+            caps,
+            vec![dep_unsorted],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+
+        let inv_before = sqlite_audit_count_and_objects_digest(&db_path);
+        let snap_before = full_sqlite_export(&db_path);
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &profile).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordUnreadable,
+            ),
+            "record_unreadable",
+            "(e) out-of-order capability array items must be rejected as non-canonical",
+        );
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "unsorted-array refusal must preserve audit row count and objects-table digest"
+        );
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            snap_before,
+            "unsorted-array refusal must perform zero writes"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_rejects_selection_for_other_profile_id() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-sel-other-profile.sqlite3");
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--sel-target--mcp-bridge";
+        let other_profile_id = "default--sel-foreign--mcp-bridge";
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+
+        let (rec_ok, _, dep_ok) = make_default_delivery_record(
+            NS,
+            profile_id,
+            "serve-host",
+            caps.clone(),
+            "proj-sel-other",
+        );
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            put_attested_admin_artifact(
+                &store,
+                &admin,
+                &rec_ok.id,
+                &serde_json::to_value(&rec_ok).unwrap(),
+            )
+            .await;
+            store.close().await;
+        }
+
+        // Store a self-valid selection belonging to `other_profile_id` (so
+        // `selection.validate_self()` passes and `selection.record_id == rec_ok.id`)
+        // under `delivery-current-<profile_id>` with a valid Admin content witness.
+        let selection_storage_id = delivery_surface_selection_id(profile_id);
+        let foreign_selection = json!({
+            "id": delivery_surface_selection_id(other_profile_id),
+            "schema_version": DELIVERY_SURFACE_SELECTION_SCHEMA,
+            "profile_id": other_profile_id,
+            "record_id": rec_ok.id,
+        });
+        put_attested_admin_artifact_bypassing_id_check(
+            &db_path,
+            &admin,
+            &selection_storage_id,
+            &foreign_selection,
+        )
+        .await;
+
+        let profile = make_delivery_surface_test_profile(
+            profile_id,
+            caps,
+            vec![dep_ok],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+
+        let inv_before = sqlite_audit_count_and_objects_digest(&db_path);
+        let snap_before = full_sqlite_export(&db_path);
+        let store = Store::open(&db_path).await.unwrap();
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &profile).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g) selection whose profile_id belongs to another profile must be rejected",
+        );
+        store.close().await;
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "selection profile_id mismatch refusal must preserve audit row count and objects-table digest"
+        );
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            snap_before,
+            "selection profile_id mismatch refusal must perform zero writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_rejects_selection_with_mismatched_id_field() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-sel-bad-id.sqlite3");
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--sel-id-target--mcp-bridge";
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+
+        let (rec_ok, _, dep_ok) = make_default_delivery_record(
+            NS,
+            profile_id,
+            "serve-host",
+            caps.clone(),
+            "proj-sel-bad-id",
+        );
+        {
+            let store = Store::open(&db_path).await.unwrap();
+            put_attested_admin_artifact(
+                &store,
+                &admin,
+                &rec_ok.id,
+                &serde_json::to_value(&rec_ok).unwrap(),
+            )
+            .await;
+            store.close().await;
+        }
+
+        // Store an Admin-attested selection whose `profile_id` and `record_id`
+        // both match, but whose `id` field is not `delivery-current-<profile_id>`.
+        let selection_storage_id = delivery_surface_selection_id(profile_id);
+        let bad_id_selection = json!({
+            "id": "delivery-current-wrong-id",
+            "schema_version": DELIVERY_SURFACE_SELECTION_SCHEMA,
+            "profile_id": profile_id,
+            "record_id": rec_ok.id,
+        });
+        put_attested_admin_artifact_bypassing_id_check(
+            &db_path,
+            &admin,
+            &selection_storage_id,
+            &bad_id_selection,
+        )
+        .await;
+
+        let profile = make_delivery_surface_test_profile(
+            profile_id,
+            caps,
+            vec![dep_ok],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+
+        let inv_before = sqlite_audit_count_and_objects_digest(&db_path);
+        let snap_before = full_sqlite_export(&db_path);
+        let store = Store::open(&db_path).await.unwrap();
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &profile).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g) selection whose id != delivery-current-<profile_id> must be rejected",
+        );
+        store.close().await;
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "selection id mismatch refusal must preserve audit row count and objects-table digest"
+        );
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            snap_before,
+            "selection id mismatch refusal must perform zero writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_rejects_selection_failing_validate_self_when_three_fields_match()
+     {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-sel-validate-self.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--sel-vself--mcp-bridge";
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+
+        let (rec_ok, _, dep_ok) = make_default_delivery_record(
+            NS,
+            profile_id,
+            "serve-host",
+            caps.clone(),
+            "proj-sel-vself",
+        );
+        put_attested_admin_artifact(
+            &store,
+            &admin,
+            &rec_ok.id,
+            &serde_json::to_value(&rec_ok).unwrap(),
+        )
+        .await;
+
+        // Store an Admin-attested 4-field selection where `id`, `profile_id`,
+        // and `record_id` all match the expected values and serde deserializes
+        // cleanly into `DeliverySurfaceSelectionV1`, but `schema_version` is
+        // invalid so only `selection.validate_self()` rejects it.
+        let selection_id = delivery_surface_selection_id(profile_id);
+        let invalid_schema_sel = json!({
+            "id": selection_id,
+            "schema_version": "rsia.delivery_surface_selection.v0",
+            "profile_id": profile_id,
+            "record_id": rec_ok.id,
+        });
+        put_attested_admin_artifact(&store, &admin, &selection_id, &invalid_schema_sel).await;
+
+        let profile = make_delivery_surface_test_profile(
+            profile_id,
+            caps,
+            vec![dep_ok],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+
+        let inv_before = sqlite_audit_count_and_objects_digest(&db_path);
+        let snap_before = full_sqlite_export(&db_path);
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &profile).await,
+            FormalOperatorRefusal::DeliverySurfaceNotCurrent(
+                DeliverySurfaceNotCurrentCause::NotSelected,
+            ),
+            "not_selected",
+            "(g) selection with matching id/profile_id/record_id that fails validate_self must be rejected",
+        );
+        assert_eq!(
+            sqlite_audit_count_and_objects_digest(&db_path),
+            inv_before,
+            "selection validate_self refusal must preserve audit row count and objects-table digest"
+        );
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            snap_before,
+            "selection validate_self refusal must perform zero writes"
         );
         store.close().await;
     }

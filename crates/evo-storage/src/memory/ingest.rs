@@ -8,6 +8,7 @@ use super::banks::{CountDelta, DiffOp, MemoryBank, admit, is_session_scope};
 use super::error::MemoryError;
 use super::ids::{content_sha256, extracted_record_id, lineage_id, session_scope_id, thread_id};
 use super::tokens::memory_tokens_v1;
+use crate::memory::run_archive::{SERVICE_RUN_ARCHIVE_SCHEMA, service_run_archive_body};
 use crate::revocation::{
     MAX_UPSTREAM_CLOSURE_NODES, ServiceRunIngress, registered_source_in_tx, service_run_body,
     valid_service_run_source,
@@ -236,9 +237,10 @@ pub enum IngestPreflight {
     Proceed { resolved_scope_id: String },
 }
 
-/// The store has no archived form of a service run yet, so this is false today.
-fn run_is_archived(_run: &Value) -> bool {
-    false
+/// Valid archived service runs reach this check after `valid_service_run_source`
+/// admits them; malformed archive-shaped rows are already refused with 404.
+fn run_is_archived(run: &Value) -> bool {
+    run["schema_version"] == SERVICE_RUN_ARCHIVE_SCHEMA
 }
 
 impl Store {
@@ -284,8 +286,14 @@ async fn preflight_memory_ingest_in_tx(
     if !valid_service_run_source(tx, ctx.namespace(), &request.run_id, &run_value).await? {
         return Err(Error::NotFound.into());
     }
-    let run = service_run_body(&run_value).ok_or(Error::NotFound)?;
-    if run.host_class.as_deref() != Some(request.actor_host_class.as_str()) {
+    let run_host_class = if let Some(run) = service_run_body(&run_value) {
+        run.host_class
+    } else if let Some(archived) = service_run_archive_body(&run_value) {
+        archived.host_class
+    } else {
+        return Err(Error::NotFound.into());
+    };
+    if run_host_class.as_deref() != Some(request.actor_host_class.as_str()) {
         return Err(Error::NotFound.into());
     }
     let bank_row = sqlx::query(
@@ -415,7 +423,7 @@ impl Session {
         outcome
     }
 
-    async fn savepoint(&mut self, statement: &'static str) -> Result<()> {
+    pub(super) async fn savepoint(&mut self, statement: &'static str) -> Result<()> {
         sqlx::query(statement)
             .execute(&mut *self.tx)
             .await
@@ -466,8 +474,17 @@ impl Session {
         {
             return Err(Error::NotFound.into());
         }
-        let run = service_run_body(&run_value).ok_or(Error::NotFound)?;
-        if run.host_class.as_deref() != Some(input.actor_host_class.as_str()) {
+        let (run_host_class, source_ingress) = if let Some(run) = service_run_body(&run_value) {
+            (run.host_class, run.ingress.map(ServiceRunIngress::as_str))
+        } else if let Some(archived) = service_run_archive_body(&run_value) {
+            (
+                archived.host_class,
+                archived.ingress.map(ServiceRunIngress::as_str),
+            )
+        } else {
+            return Err(Error::NotFound.into());
+        };
+        if run_host_class.as_deref() != Some(input.actor_host_class.as_str()) {
             return Err(Error::NotFound.into());
         }
         let bank = self.memory_bank(ctx, &input.bank_id).await?;
@@ -486,7 +503,6 @@ impl Session {
         if !bank.extraction_enabled {
             return Err(MemoryError::refused("extraction_disabled"));
         }
-        let source_ingress = run.ingress.map(ServiceRunIngress::as_str);
         let run_root = ("artifact", input.run_id.as_str());
         // A closure too large to walk cannot be shown to be free of revocation.
         if !self

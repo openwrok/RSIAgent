@@ -165,7 +165,10 @@ database file itself; `rsia restore-scrub` clears `PRAGMA user_version = 0` atom
 final post-verification transaction and also writes `restore.scrub.json` as a local receipt. While
 `PRAGMA user_version` is non-zero, every production opener (`rsia serve`, `rsia mcp`,
 `formal_local_host`, `rsia upgrade-snapshot`, `Store::open`) and `backup.create` refuse with a
-non-zero exit code and zero writes.
+non-zero exit code and zero writes. Do not open a restored data directory with an older
+intermediate build that includes migration `0010` without this in-database pending-scrub check:
+such builds do not recognize `PRAGMA user_version = 1` and would bypass the pending-scrub refusal
+(`plan2:AM-47`).
 
 `rsia restore-scrub` also rotates `bank_epoch_id` for every memory bank; clients holding cached
 epochs must re-fetch the current bank epoch after a restore.
@@ -190,6 +193,18 @@ Running `scripts/restore_backup.py`:
   directory next to `--dest` may still contain unscrubbed revoked text. Subsequent runs of
   `scripts/restore_backup.py` warn on `stderr` when `.dest.restore-*` directories exist next to
   `--dest`; remove them once you confirm no restore is active.
+
+## Fresh backup after service-run archiving
+
+Only archiving old service runs writes `rsia.service_run_archive.v1` records, which are protected
+control-plane facts checked during restore and startup recovery (`plan2:A1-17`, `plan2:AM-50`).
+Service-run archiving has no command entry point yet: passing `run_archive_after_days` to
+`memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command
+currently produces `rsia.service_run_archive.v1` records. Once wired, in any namespace that has a
+revocation watermark in the backup, if any service run was archived after the backup,
+`scripts/restore_backup.py` and the startup recovery gate reject that backup against the newer
+trusted database (namespaces without a watermark in the backup are outside this check). Take a
+fresh backup after service-run archiving runs in a watermarked namespace.
 
 ## Memory cleanup (`memory.cleanup.run`)
 

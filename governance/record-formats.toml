@@ -579,7 +579,7 @@ occurrence_time = "none"
 schema = "rsia.service_run_archive.v1"
 kind = "artifact"
 class = "stored"
-capacity = ""
+capacity = "archived_service_runs"
 cleanup = "keep_metadata"
 occurrence_time = "archived_at_ms:ms"
 

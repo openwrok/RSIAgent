@@ -13267,6 +13267,117 @@ mod q03_publication_tests {
         }
     }
 
+    fn write_synthetic_db_and_wal(
+        db_path: &Path,
+        main_user_version: i32,
+        frames: &[(u32, u32, Option<i32>)],
+    ) {
+        const PAGE_SIZE: usize = 4096;
+        let mut page1 = vec![0u8; PAGE_SIZE];
+        page1[..16].copy_from_slice(b"SQLite format 3\0");
+        page1[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+        page1[60..64].copy_from_slice(&main_user_version.to_be_bytes());
+        std::fs::write(db_path, &page1).unwrap();
+
+        let salt1: u32 = 0x1122_3344;
+        let salt2: u32 = 0x5566_7788;
+        let mut wal = Vec::new();
+        let mut hdr = [0u8; 32];
+        hdr[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes()); // little-endian WAL checksums
+        hdr[4..8].copy_from_slice(&3_007_000u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
+        hdr[12..16].copy_from_slice(&1u32.to_be_bytes());
+        hdr[16..20].copy_from_slice(&salt1.to_be_bytes());
+        hdr[20..24].copy_from_slice(&salt2.to_be_bytes());
+        let (mut s0, mut s1) = wal_checksum(&hdr[..24], false, 0, 0);
+        hdr[24..28].copy_from_slice(&s0.to_be_bytes());
+        hdr[28..32].copy_from_slice(&s1.to_be_bytes());
+        wal.extend_from_slice(&hdr);
+
+        for &(page_no, commit_db_pages, user_version) in frames {
+            let mut frame_hdr = [0u8; 24];
+            frame_hdr[0..4].copy_from_slice(&page_no.to_be_bytes());
+            frame_hdr[4..8].copy_from_slice(&commit_db_pages.to_be_bytes());
+            frame_hdr[8..12].copy_from_slice(&salt1.to_be_bytes());
+            frame_hdr[12..16].copy_from_slice(&salt2.to_be_bytes());
+            let mut payload = vec![0u8; PAGE_SIZE];
+            if page_no == 1 {
+                payload[..16].copy_from_slice(b"SQLite format 3\0");
+                payload[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+                if let Some(version) = user_version {
+                    payload[60..64].copy_from_slice(&version.to_be_bytes());
+                }
+            }
+            let (mid_s0, mid_s1) = wal_checksum(&frame_hdr[..8], false, s0, s1);
+            let (next_s0, next_s1) = wal_checksum(&payload, false, mid_s0, mid_s1);
+            frame_hdr[16..20].copy_from_slice(&next_s0.to_be_bytes());
+            frame_hdr[20..24].copy_from_slice(&next_s1.to_be_bytes());
+            s0 = next_s0;
+            s1 = next_s1;
+            wal.extend_from_slice(&frame_hdr);
+            wal.extend_from_slice(&payload);
+        }
+
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        std::fs::write(PathBuf::from(wal_os), wal).unwrap();
+    }
+
+    #[test]
+    fn wal_multi_page_tx_commits_page1_user_version_from_non_commit_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("multi-page.sqlite3");
+
+        // Multi-page transaction: frame 1 writes page 1 (user_version = 1) with
+        // commit_db_pages = 0, then frame 2 writes page 2 with commit_db_pages = 2.
+        write_synthetic_db_and_wal(&db_path, 0, &[(1, 0, Some(1)), (2, 2, None)]);
+        assert_eq!(read_wal_committed_user_version(&db_path).unwrap(), Some(1));
+        let err = check_restore_scrub_header_user_version(&db_path, false).expect_err(
+            "committed multi-page WAL transaction with page-1 user_version=1 must refuse",
+        );
+        assert!(
+            err.to_string().contains("restore_scrub_required"),
+            "unexpected error: {err:?}"
+        );
+
+        // An uncommitted page-1 frame without a following commit frame must not refuse.
+        let uncommitted_path = dir.path().join("uncommitted-page1.sqlite3");
+        write_synthetic_db_and_wal(&uncommitted_path, 0, &[(1, 0, Some(1))]);
+        assert_eq!(
+            read_wal_committed_user_version(&uncommitted_path).unwrap(),
+            None
+        );
+        check_restore_scrub_header_user_version(&uncommitted_path, false).unwrap();
+    }
+
+    #[test]
+    fn wal_multiple_committed_page1_transactions_use_last_committed_value() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Same WAL commits 0 first and then 1: the last committed value (1) must win and refuse.
+        let zero_then_one = dir.path().join("zero-then-one.sqlite3");
+        write_synthetic_db_and_wal(&zero_then_one, 0, &[(1, 1, Some(0)), (1, 1, Some(1))]);
+        assert_eq!(
+            read_wal_committed_user_version(&zero_then_one).unwrap(),
+            Some(1)
+        );
+        let err = check_restore_scrub_header_user_version(&zero_then_one, false)
+            .expect_err("same WAL committing 0 then 1 must refuse using last committed value");
+        assert!(
+            err.to_string().contains("restore_scrub_required"),
+            "unexpected error: {err:?}"
+        );
+
+        // Same WAL commits 1 first and then 0 (with clean main header 0): last committed 0 allows.
+        let one_then_zero = dir.path().join("one-then-zero.sqlite3");
+        write_synthetic_db_and_wal(&one_then_zero, 0, &[(1, 1, Some(1)), (1, 1, Some(0))]);
+        assert_eq!(
+            read_wal_committed_user_version(&one_then_zero).unwrap(),
+            Some(0)
+        );
+        check_restore_scrub_header_user_version(&one_then_zero, false).unwrap();
+    }
+
     #[tokio::test]
     async fn blocked_release_profiles_are_process_local_per_namespace_and_visible_to_sessions() {
         let dir = tempfile::tempdir().unwrap();

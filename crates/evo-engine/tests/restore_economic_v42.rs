@@ -64,8 +64,8 @@ use evo_storage::budget::{
 };
 use evo_storage::lifecycle::{
     BackupManifest, BackupWatermarkEntry, CleanupState, ControlPlaneFacts, LifecycleStore,
-    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_SCHEMA_VERSIONS, RevokeTombstone, TypedObjectRef,
-    read_control_plane_facts,
+    PROTECTED_ACTION_SCHEMA_VERSIONS, PROTECTED_ARCHIVE_SCHEMA_VERSIONS, PROTECTED_SCHEMA_VERSIONS,
+    RevokeTombstone, TypedObjectRef, read_control_plane_facts,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1392,6 +1392,7 @@ fn the_economic_envelope_is_listed_once_in_rust_and_once_in_the_restore_script()
     let rust: BTreeSet<&str> = PROTECTED_SCHEMA_VERSIONS
         .iter()
         .chain(PROTECTED_ACTION_SCHEMA_VERSIONS.iter())
+        .chain(PROTECTED_ARCHIVE_SCHEMA_VERSIONS.iter())
         .copied()
         .collect();
     let script_set: BTreeSet<&str> = in_script.iter().map(String::as_str).collect();
