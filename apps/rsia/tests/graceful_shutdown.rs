@@ -48,6 +48,7 @@ impl Drop for Scratch {
 struct ServeChild {
     child: Child,
     addr: SocketAddr,
+    stderr_buf: Arc<std::sync::Mutex<String>>,
     stderr_reader: std::thread::JoinHandle<String>,
 }
 
@@ -62,6 +63,33 @@ impl ServeChild {
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         self.child.try_wait()
+    }
+
+    fn wait_stderr_contains(&mut self, needle: &str, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        loop {
+            if self.stderr_buf.lock().unwrap().contains(needle) {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                let flush_deadline = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < flush_deadline {
+                    if self.stderr_buf.lock().unwrap().contains(needle) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let snapshot = self.stderr_buf.lock().unwrap().clone();
+                panic!(
+                    "rsia serve exited ({status}) before emitting {needle:?}; stderr={snapshot}"
+                );
+            }
+            if Instant::now() >= deadline {
+                let snapshot = self.stderr_buf.lock().unwrap().clone();
+                panic!("timed out waiting {limit:?} for stderr {needle:?}; stderr={snapshot}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn kill_and_wait(mut self) {
@@ -94,6 +122,8 @@ fn spawn_serve_cmd_ready(mut cmd: Command) -> ServeChild {
     let mut child = cmd.spawn().expect("spawn rsia serve");
     let stderr_pipe = child.stderr.take().expect("child stderr");
     let (addr_tx, addr_rx) = std::sync::mpsc::channel::<SocketAddr>();
+    let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr_buf_writer = Arc::clone(&stderr_buf);
     let stderr_reader = std::thread::spawn(move || {
         let mut collected = String::new();
         let mut reader = BufReader::new(stderr_pipe);
@@ -111,6 +141,7 @@ fn spawn_serve_cmd_ready(mut cmd: Command) -> ServeChild {
                         let _ = addr_tx.send(parsed);
                         sent = true;
                     }
+                    stderr_buf_writer.lock().unwrap().push_str(&line);
                     collected.push_str(&line);
                 }
                 Err(_) => break,
@@ -151,6 +182,7 @@ fn spawn_serve_cmd_ready(mut cmd: Command) -> ServeChild {
                     return ServeChild {
                         child,
                         addr,
+                        stderr_buf,
                         stderr_reader,
                     };
                 }
@@ -164,6 +196,51 @@ fn spawn_serve_cmd_ready(mut cmd: Command) -> ServeChild {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn read_http_100_continue(stream: &mut TcpStream) -> Result<(), String> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(format!(
+                    "connection closed before HTTP/1.1 100 Continue: {:?}",
+                    String::from_utf8_lossy(&head)
+                ));
+            }
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+                if head.len() > 4096 {
+                    return Err(format!(
+                        "oversized interim response waiting for 100 Continue: {:?}",
+                        String::from_utf8_lossy(&head)
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "read error waiting for HTTP/1.1 100 Continue ({err}): {:?}",
+                    String::from_utf8_lossy(&head)
+                ));
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    if !text.starts_with("HTTP/1.1 100") {
+        return Err(format!("expected HTTP/1.1 100 Continue, got: {text:?}"));
+    }
+    Ok(())
+}
+
+fn wait_http_100_continue(stream: &mut TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout for 100 Continue");
+    read_http_100_continue(stream).expect("must receive HTTP/1.1 100 Continue before SIGTERM");
 }
 
 fn spawn_serve_ready(data: &Path, timeout_ms: Option<&str>, with_admin: bool) -> ServeChild {
@@ -283,21 +360,23 @@ fn in_flight_request_completes_cleanly_while_new_connections_refused_and_healthz
     let addr = child.addr();
 
     // Open connection A and start an in-flight POST (headers sent, body pending).
-    // Using `prepare` ensures a real SQLite write completes during drain before
-    // the clean store close checkpoints the WAL.
+    // `Expect: 100-continue` guarantees hyper has accepted the connection and
+    // Axum has started reading the request body before SIGTERM is sent.
     let mut in_flight = TcpStream::connect(addr).unwrap();
     let body = br#"{"request_key":"drain-ok-1","goal":"verify clean drain"}"#;
     let headers = format!(
-        "POST /v1/tools/prepare HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /v1/tools/prepare HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
         body.len()
     );
     in_flight.write_all(headers.as_bytes()).unwrap();
     in_flight.flush().unwrap();
+    wait_http_100_continue(&mut in_flight);
 
     // Open connection B, confirm `/healthz` is 200 before shutdown, then start
-    // an in-flight `GET /healthz` with `Transfer-Encoding: chunked` (headers
-    // complete so hyper dispatches the request to Axum, while Axum awaits the
-    // terminating `0\r\n\r\n` zero-byte chunk before invoking `healthz`).
+    // an in-flight `GET /healthz` with `Transfer-Encoding: chunked` and
+    // `Expect: 100-continue` (reading `HTTP/1.1 100 Continue` proves Axum's
+    // `Bytes` body extractor is already awaiting the terminating `0\r\n\r\n`
+    // chunk before SIGTERM is sent).
     let mut health_probe = TcpStream::connect(addr).unwrap();
     let probe_before =
         format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: keep-alive\r\n\r\n");
@@ -309,12 +388,11 @@ fn in_flight_request_completes_cleanly_while_new_connections_refused_and_healthz
         "expected 200 before shutdown: {before_resp}"
     );
     let in_flight_probe = format!(
-        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
     );
     health_probe.write_all(in_flight_probe.as_bytes()).unwrap();
     health_probe.flush().unwrap();
-    // Allow hyper to accept the headers and hand the request to Axum before SIGTERM.
-    std::thread::sleep(Duration::from_millis(50));
+    wait_http_100_continue(&mut health_probe);
 
     // Send 1st SIGTERM: listener must stop accepting new connections immediately.
     send_signal(child.id(), "-TERM");
@@ -357,13 +435,15 @@ fn stalled_in_flight_request_times_out_and_forces_exit_code_124() {
     let child = spawn_serve_ready(&data, Some("400"), false);
     let addr = child.addr();
 
-    // Hold a partial HTTP request open forever.
+    // Hold a partial HTTP request open forever. Wait for `HTTP/1.1 100 Continue`
+    // so the request is guaranteed in-flight inside Axum before SIGTERM is sent.
     let mut stalled = TcpStream::connect(addr).unwrap();
     let headers = format!(
-        "POST /v1/tools/inspect HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
+        "POST /v1/tools/inspect HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
     );
     stalled.write_all(headers.as_bytes()).unwrap();
     stalled.flush().unwrap();
+    wait_http_100_continue(&mut stalled);
 
     let started = Instant::now();
     send_signal(child.id(), "-TERM");
@@ -395,12 +475,15 @@ fn second_signal_during_drain_forces_immediate_exit() {
         let child = spawn_serve_ready(&data, None, false);
         let addr = child.addr();
 
+        // Wait for `HTTP/1.1 100 Continue` so hyper has accepted the socket and
+        // Axum has started reading the request body before SIGTERM is delivered.
         let mut stalled = TcpStream::connect(addr).unwrap();
         let headers = format!(
-            "POST /v1/tools/inspect HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
+            "POST /v1/tools/inspect HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
         );
         stalled.write_all(headers.as_bytes()).unwrap();
         stalled.flush().unwrap();
+        wait_http_100_continue(&mut stalled);
 
         send_signal(child.id(), "-TERM");
         wait_listener_closed(addr);
@@ -477,16 +560,30 @@ fn send_prepare_write_with_timeout(
         .map_err(|e| format!("connect: {e}"))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_read_timeout(Some(read_timeout));
-    let req = format!(
-        "POST /v1/tools/prepare HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
-    stream.flush().map_err(|e| format!("flush: {e}"))?;
     if let Some(flag) = on_flushed {
+        let headers = format!(
+            "POST /v1/tools/prepare HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(headers.as_bytes())
+            .map_err(|e| format!("write headers: {e}"))?;
+        stream.flush().map_err(|e| format!("flush headers: {e}"))?;
+        read_http_100_continue(&mut stream)?;
+        stream
+            .write_all(body.as_bytes())
+            .map_err(|e| format!("write body: {e}"))?;
+        stream.flush().map_err(|e| format!("flush body: {e}"))?;
         flag.store(true, Ordering::SeqCst);
+    } else {
+        let req = format!(
+            "POST /v1/tools/prepare HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("write: {e}"))?;
+        stream.flush().map_err(|e| format!("flush: {e}"))?;
     }
     let mut out = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -835,9 +932,8 @@ fn start_prepare_blocked_on_sqlite_lock(
     }
     assert!(
         flushed.load(Ordering::SeqCst),
-        "in-flight prepare request must finish writing HTTP request bytes"
+        "in-flight prepare request must finish HTTP 100-continue handshake and write request bytes"
     );
-    std::thread::sleep(Duration::from_millis(40));
     assert!(
         healthz_is_200(addr),
         "rsia serve HTTP loop must still answer /healthz 200 while prepare is blocked on SQLite lock"
@@ -875,12 +971,15 @@ fn forced_exit_paths_still_close_store_and_checkpoint_wal() {
         );
 
         // Hold an unparsed partial request open so HTTP drain cannot finish cleanly.
+        // Wait for `HTTP/1.1 100 Continue` so hyper has accepted the socket and
+        // Axum has started reading the request body before SIGTERM is delivered.
         let mut stalled = TcpStream::connect(addr).unwrap();
         let headers = format!(
-            "POST /v1/tools/inspect HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n"
+            "POST /v1/tools/inspect HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 64\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
         );
         stalled.write_all(headers.as_bytes()).unwrap();
         stalled.flush().unwrap();
+        wait_http_100_continue(&mut stalled);
 
         send_signal(child.id(), "-TERM");
         wait_listener_closed(addr);
@@ -936,6 +1035,9 @@ fn forced_exit_during_active_writes_recovers_cleanly_on_restart_without_partial_
             "unblocked-control-prepare",
             "proves service.prepare genuinely blocks on locked store",
         );
+        // Fixed 80ms hold is required to prove a negative property: the blocked
+        // control `service.prepare` stays unfinished while external `BEGIN IMMEDIATE`
+        // holds the SQLite write lock before `ctrl_release` unblocks it.
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             !ctrl_finished.load(Ordering::SeqCst),
@@ -967,18 +1069,26 @@ fn forced_exit_during_active_writes_recovers_cleanly_on_restart_without_partial_
         start_prepare_blocked_on_sqlite_lock(addr1, stalled_key, stalled_goal);
 
     // Also hold a half-written prepare request body open to verify it never persists.
+    // Wait for `HTTP/1.1 100 Continue` before writing the partial body so the
+    // request is guaranteed in-flight inside Axum before SIGTERM is sent.
     let mut half_stream = TcpStream::connect(addr1).unwrap();
     let half_body = br#"{"request_key":"half-written-req","goal":"truncated mid-json"#;
     let half_headers = format!(
-        "POST /v1/tools/prepare HTTP/1.1\r\nHost: {addr1}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 160\r\nConnection: close\r\n\r\n"
+        "POST /v1/tools/prepare HTTP/1.1\r\nHost: {addr1}\r\nAuthorization: Bearer {AGENT_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 160\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
     );
     half_stream.write_all(half_headers.as_bytes()).unwrap();
+    half_stream.flush().unwrap();
+    wait_http_100_continue(&mut half_stream);
     half_stream.write_all(half_body).unwrap();
     half_stream.flush().unwrap();
 
     // 3. Send 1st SIGTERM and prove the stalled write keeps HTTP drain open.
     send_signal(child1.id(), "-TERM");
     wait_listener_closed(addr1);
+    child1.wait_stderr_contains("rsia http shutdown requested", Duration::from_secs(5));
+    // Fixed 100ms hold after shutdown begins is required to prove a negative
+    // property: rsia serve remains parked in HTTP drain rather than exiting 0
+    // while `service.prepare` is blocked on the SQLite write lock.
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         child1.try_wait().unwrap().is_none(),
@@ -1624,15 +1734,20 @@ fn process_registers_shutdown_signals_before_tcp_bind() {
     let occupied = TcpListener::bind("127.0.0.1:0").expect("bind occupied probe port");
     let occupied_addr = occupied.local_addr().expect("occupied local_addr");
 
-    let run_occupied_trial = |trial_dir: &Path,
-                              sigterm_delay: Option<Duration>|
-     -> (bool, std::process::ExitStatus, String, Option<Duration>) {
+    // 1. Wait deterministically for `rsia shutdown signals registered` on stderr
+    // before delivering SIGTERM across 3 occupied-port trials.
+    // - Correct order (`register` before `bind`): `rsia shutdown signals registered`
+    //   is emitted first, SIGTERM is caught cleanly, and bind failure exits with
+    //   code 1 (`failed to bind`).
+    // - Mutated order (`bind` before `register`): bind fails and exits BEFORE
+    //   emitting `rsia shutdown signals registered`, failing the test immediately.
+    let run_occupied_trial = |trial_dir: &Path| -> (bool, std::process::ExitStatus, String) {
         copy_seed_into(trial_dir);
         let trial_db = trial_dir.join("rsia.sqlite3");
         let mut child = spawn_multi(occupied_addr, &trial_db);
         let pid = child.id();
         let stderr_pipe = child.stderr.take().expect("child stderr");
-        let (budget_tx, budget_rx) = std::sync::mpsc::channel::<Instant>();
+        let (reg_tx, reg_rx) = std::sync::mpsc::channel::<()>();
         let stderr_reader = std::thread::spawn(move || {
             let mut collected = String::new();
             let mut reader = BufReader::new(stderr_pipe);
@@ -1643,8 +1758,8 @@ fn process_registers_shutdown_signals_before_tcp_bind() {
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
                     Ok(_) => {
-                        if !notified && line.contains("rsia startup budget recovery:") {
-                            let _ = budget_tx.send(Instant::now());
+                        if !notified && line.trim() == "rsia shutdown signals registered" {
+                            let _ = reg_tx.send(());
                             notified = true;
                         }
                         collected.push_str(&line);
@@ -1655,13 +1770,17 @@ fn process_registers_shutdown_signals_before_tcp_bind() {
             collected
         });
 
-        let t_budget = budget_rx.recv_timeout(Duration::from_secs(10)).ok();
-        let mut sent = false;
-        if let (Some(_), Some(delay)) = (t_budget, sigterm_delay) {
-            std::thread::sleep(delay);
-            if child.try_wait().unwrap().is_none() {
-                send_signal(pid, "-TERM");
-                sent = true;
+        let saw_registered = reg_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        if saw_registered && child.try_wait().unwrap().is_none() {
+            let kill_status = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .expect("run kill -TERM");
+            if !kill_status.success() {
+                assert!(
+                    child.try_wait().unwrap().is_some(),
+                    "kill -TERM {pid} failed while child was still alive"
+                );
             }
         }
 
@@ -1676,59 +1795,33 @@ fn process_registers_shutdown_signals_before_tcp_bind() {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        let park_dur = t_budget.map(|t| t.elapsed());
         let stderr = stderr_reader.join().unwrap_or_default();
         let _ = fs::remove_dir_all(trial_dir);
-        (sent, status, stderr, park_dur)
+        (saw_registered, status, stderr)
     };
 
-    // 1. Calibrate the post-budget-recovery `mounted_store.close()` park window.
-    let cal_dir = scratch.0.join("cal");
-    let (_, cal_status, cal_stderr, cal_park) = run_occupied_trial(&cal_dir, None);
-    assert_eq!(
-        cal_status.code(),
-        Some(1),
-        "calibration run must fail bind cleanly with code 1; stderr={cal_stderr}"
-    );
-    assert!(
-        cal_stderr.contains("failed to bind"),
-        "calibration run must hit bind failure; stderr={cal_stderr}"
-    );
-    let park_dur = cal_park.expect("calibration run must emit startup budget recovery line");
-    let mut delay = (park_dur * 2 / 5).max(Duration::from_millis(18));
-
-    // 2. Deliver SIGTERM during the park window across 3 confirmed deliveries.
-    let mut delivered = 0_u32;
-    for attempt in 0..8_u32 {
-        let trial_dir = scratch.0.join(format!("trial-{attempt}"));
-        let (sent, status, stderr, _) = run_occupied_trial(&trial_dir, Some(delay));
-        if !sent {
-            delay = (delay / 2).max(Duration::from_millis(5));
-            continue;
-        }
-        delivered += 1;
+    for trial in 0..3_u32 {
+        let trial_dir = scratch.0.join(format!("trial-{trial}"));
+        let (saw_registered, status, stderr) = run_occupied_trial(&trial_dir);
+        assert!(
+            saw_registered,
+            "trial {trial}: rsia serve exited before emitting 'rsia shutdown signals registered' (TcpListener::bind ran before ShutdownSignals::register); status={status:?}; stderr={stderr}"
+        );
         assert_eq!(
             status.signal(),
             None,
-            "attempt {attempt}: SIGTERM killed rsia serve with default disposition (TcpListener::bind failed before ShutdownSignals::register); status={status:?}; stderr={stderr}"
+            "trial {trial}: SIGTERM killed rsia serve with default disposition after registration line; status={status:?}; stderr={stderr}"
         );
         assert_eq!(
             status.code(),
             Some(1),
-            "attempt {attempt}: expected clean exit code 1 after catching SIGTERM on bind failure; status={status:?}; stderr={stderr}"
+            "trial {trial}: expected clean exit code 1 after catching SIGTERM on bind failure; status={status:?}; stderr={stderr}"
         );
         assert!(
             stderr.contains("failed to bind"),
-            "attempt {attempt}: expected failed-to-bind diagnostic after catching SIGTERM; stderr={stderr}"
+            "trial {trial}: expected failed-to-bind diagnostic after catching SIGTERM; stderr={stderr}"
         );
-        if delivered >= 3 {
-            break;
-        }
     }
-    assert_eq!(
-        delivered, 3,
-        "expected 3 SIGTERM deliveries during occupied-port mounted_store.close() park window (calibrated park_dur={park_dur:?})"
-    );
     drop(occupied);
 
     // 3. Also verify normal startup on a free port still exits 0 gracefully on SIGTERM.
@@ -1767,12 +1860,15 @@ fn second_signal_during_post_drain_store_close_forces_immediate_exit() {
             "stall store close after drain timeout",
         );
 
-        // 1st SIGTERM: 150ms HTTP drain times out -> enters `finalize_serve_shutdown`
-        // `close_store_bounded(..., FORCED_STORE_CLOSE_TIMEOUT=2s)` while SQLite
-        // worker is still blocked in 5s busy_timeout.
+        // 1st SIGTERM: 150ms HTTP drain times out -> logs timeout line and enters
+        // `finalize_serve_shutdown` `close_store_bounded(..., FORCED_STORE_CLOSE_TIMEOUT=2s)`
+        // while SQLite worker is still blocked in 5s busy_timeout.
         send_signal(child.id(), "-TERM");
         wait_listener_closed(addr);
-        std::thread::sleep(Duration::from_millis(240));
+        child.wait_stderr_contains(
+            "rsia http shutdown timed out after 150ms; forcing exit",
+            Duration::from_secs(5),
+        );
         assert!(
             child.try_wait().unwrap().is_none(),
             "{label}: rsia serve must still be inside post-drain store close"

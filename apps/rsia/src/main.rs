@@ -959,6 +959,7 @@ where
     Fut: std::future::Future<Output = Result<tokio::net::TcpListener>>,
 {
     let signals = ShutdownSignals::register()?;
+    eprintln!("rsia shutdown signals registered");
     let listener = bind_fn().await?;
     Ok((signals, listener))
 }
