@@ -646,7 +646,17 @@ fn mcp_config_cli_matches_claude_code_and_generic_conformance_vectors_byte_for_b
         let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(parsed.as_object().unwrap().len(), 1, "tool {tool}");
         let entry = parsed["mcpServers"]["rsiagent"].as_object().unwrap();
-        assert_eq!(entry.len(), 2, "tool {tool} must omit alwaysLoad");
+        if tool == "cursor" {
+            assert_eq!(entry.len(), 3, "cursor must emit type, command, and args");
+            assert_eq!(entry["type"], "stdio");
+        } else {
+            assert_eq!(entry.len(), 2, "tool {tool} must omit alwaysLoad and type");
+            assert!(entry.get("type").is_none(), "tool {tool} must omit type");
+        }
+        assert!(
+            entry.get("alwaysLoad").is_none(),
+            "tool {tool} must omit alwaysLoad"
+        );
         assert_eq!(entry["command"], "rsia");
         assert_eq!(
             entry["args"],
@@ -749,6 +759,170 @@ fn mcp_config_cli_matches_claude_code_and_generic_conformance_vectors_byte_for_b
         before,
         "rsia mcp-config must never touch filesystem or open data dir"
     );
+}
+
+#[test]
+fn mcp_config_cli_opencode_bank_scopes_and_codex_del_escape() {
+    let scratch = Scratch::new("mcp-config-oc-codex");
+    let before = scratch.snapshot_work_dir();
+
+    // OpenCode V1 and V2 must preserve `--bank-id` and `--scope` in `command`.
+    for (label, extra) in [("v1", vec![]), ("v2", vec!["--opencode-generation", "v2"])] {
+        let mut args = vec![
+            "mcp-config",
+            "--tool",
+            "opencode",
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://[::1]:7788",
+            "--token-file",
+            "/tmp/fake-opencode.token",
+            "--bank-id",
+            "bank_vec",
+            "--scope",
+            "proj:00000000000000000000000000000000",
+            "--scope",
+            "team:alpha",
+        ];
+        args.extend(extra);
+        let out = rsia_cmd(&scratch).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "opencode {label} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "opencode {label}");
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let entry = if label == "v1" {
+            &parsed["mcp"]["rsiagent"]
+        } else {
+            &parsed["mcp"]["servers"]["rsiagent"]
+        };
+        assert_eq!(entry["type"], "local");
+        assert_eq!(
+            entry["command"],
+            serde_json::json!([
+                "rsia",
+                "mcp-bridge",
+                "--tool",
+                "opencode",
+                "--endpoint",
+                "http://[::1]:7788",
+                "--token-file",
+                "/tmp/fake-opencode.token",
+                "--bank-id",
+                "bank_vec",
+                "--scope",
+                "proj:00000000000000000000000000000000",
+                "--scope",
+                "team:alpha",
+            ]),
+            "opencode {label} must append --bank-id and --scope"
+        );
+    }
+
+    // Codex TOML must escape ASCII DEL (0x7F) as `\u007F` in CLI stdout.
+    let del_path = "/tmp/del\u{007F}token.txt";
+    let codex_del = rsia_cmd(&scratch)
+        .args([
+            "mcp-config",
+            "--tool",
+            "codex",
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            del_path,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        codex_del.status.code(),
+        Some(0),
+        "codex DEL stderr: {}",
+        String::from_utf8_lossy(&codex_del.stderr)
+    );
+    assert!(codex_del.stderr.is_empty());
+    let codex_stdout = String::from_utf8(codex_del.stdout).unwrap();
+    assert!(
+        codex_stdout.contains("\"/tmp/del\\u007Ftoken.txt\""),
+        "codex CLI stdout must escape 0x7F as \\u007F, got:\n{codex_stdout}"
+    );
+    assert!(
+        !codex_stdout.contains('\u{007F}'),
+        "codex CLI stdout must not emit raw 0x7F"
+    );
+
+    assert_eq!(scratch.snapshot_work_dir(), before);
+}
+
+#[test]
+fn mcp_config_cli_never_prints_real_token_file_contents_across_all_eight_tools() {
+    const TOKEN_BODY_SENTINEL: &str = "CLI_REAL_TOKEN_FILE_SENTINEL_NEVER_ECHO_998877";
+
+    let scratch = Scratch::new("mcp-config-token-sentinel");
+    let before = scratch.snapshot_work_dir();
+    let token_path = scratch.root.join("real-agent.token");
+    {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&token_path).unwrap();
+        file.write_all(TOKEN_BODY_SENTINEL.as_bytes()).unwrap();
+    }
+    let token_path_str = token_path.to_str().unwrap();
+
+    for (tool, extra) in [
+        ("claude-code", vec![]),
+        ("codex", vec![]),
+        ("gemini-cli", vec![]),
+        ("opencode", vec![]),
+        ("opencode", vec!["--opencode-generation", "v2"]),
+        ("antigravity", vec![]),
+        ("cursor", vec![]),
+        ("pi", vec![]),
+        ("generic", vec![]),
+    ] {
+        let mut args = vec![
+            "mcp-config",
+            "--tool",
+            tool,
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            token_path_str,
+        ];
+        args.extend(extra);
+        let out = rsia_cmd(&scratch).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tool {tool} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains(token_path_str),
+            "tool {tool} output must reference token path"
+        );
+        assert!(
+            !stdout.contains(TOKEN_BODY_SENTINEL),
+            "tool {tool} stdout leaked real token file contents"
+        );
+        assert!(
+            !stderr.contains(TOKEN_BODY_SENTINEL),
+            "tool {tool} stderr leaked real token file contents"
+        );
+    }
+
+    assert_eq!(scratch.snapshot_work_dir(), before);
 }
 
 #[test]
@@ -963,6 +1137,40 @@ fn mcp_config_cli_unavailable_and_reject_exit_codes_with_empty_stdout() {
             "team:s8",
             "--scope",
             "team:s9",
+        ],
+        // Host interpolation syntax in paths must be rejected with exit 2.
+        vec![
+            "mcp-config",
+            "--tool",
+            "cursor",
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "${userHome}/agent.token",
+        ],
+        vec![
+            "mcp-config",
+            "--tool",
+            "opencode",
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "{env:HOME}/agent.token",
+        ],
+        vec![
+            "mcp-config",
+            "--tool",
+            "opencode",
+            "--part",
+            "mcp",
+            "--endpoint",
+            "http://127.0.0.1:7788",
+            "--token-file",
+            "{file:/tmp/secret.token}",
         ],
         // Credential flag rejected without echo.
         vec![
