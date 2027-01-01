@@ -953,7 +953,20 @@ async fn bootstrap(
             evolution_enabled: true,
             capability_level: CapabilityLevel::ToolOnly,
         };
-        Ok((HostService::new(store.clone(), host)?, prepare_config))
+        let service = HostService::new(store.clone(), host)?;
+        // Walk each active profile pointer's formal registration version chain
+        // once during shared startup bootstrap (used by both `rsia serve` before
+        // binding/serving and `rsia mcp` before serving stdio) with zero writes;
+        // failing pointers log one stderr line and stay undeliverable until
+        // repaired and restarted without refusing startup (plan2:RV-180,
+        // plan2:UV-38).
+        let (service, pointer_chain_report) = service
+            .validate_startup_pointer_registration_chains(&admin)
+            .await?;
+        for failure in &pointer_chain_report.failures {
+            eprintln!("{}", failure.stderr_line());
+        }
+        Ok((service, prepare_config))
     }
     .await;
     if initialized.is_err() {
@@ -1624,5 +1637,75 @@ mod ag168_complete_binding_tests {
             objects_after, objects_before,
             "refused bootstrap re-verification must not write any structural surface rows"
         );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_mcp_runs_startup_pointer_chain_check_and_blocks_broken_pointer() {
+        let directory = Directory::new();
+        let data = directory.0.join("bootstrap-mcp-chain.sqlite3");
+        let ns = "bootstrap-mcp-chain-ns";
+        let admin = Context::new(ns, "service-admin", Role::Admin).unwrap();
+        {
+            let store = Store::open(&data).await.unwrap();
+            let pointer = evo_engine::release_store::PersistentProfilePointer {
+                id: "profile-pointer-default".into(),
+                schema_version: evo_engine::release_store::PROFILE_POINTER_SCHEMA.into(),
+                profile_id: "default".into(),
+                active_release_id: Some("rel-missing-for-mcp-startup".into()),
+                active_bundle_digest: Some(hash(b"missing-bundle")),
+                epoch: 1,
+            };
+            let mut session = store.session().await.unwrap();
+            session
+                .put(&admin, "pointer", &pointer.id, admin.actor(), &pointer)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+            store.close().await;
+        }
+        // `bootstrap(..., StructuralProtocol::Mcp, false)` must NOT refuse
+        // startup and must record the failing active pointer on the
+        // process-local Store so `rsia mcp` refuses delivery of `default`
+        // until repaired and restarted.
+        let (mcp_service, mcp_cfg) = bootstrap(&data, ns, StructuralProtocol::Mcp, false)
+            .await
+            .expect("mcp bootstrap must not fail startup on broken active pointer chain");
+        assert!(
+            mcp_service.is_release_profile_blocked("default"),
+            "mcp bootstrap must block failing active pointer `default` on Store"
+        );
+        assert!(
+            mcp_service
+                .store()
+                .is_release_profile_blocked(ns, "default")
+                .unwrap(),
+            "blocked profile must be recorded on Store for ReleaseStore gates"
+        );
+        assert!(
+            !mcp_service.is_release_profile_blocked("other-profile"),
+            "unrelated profile_id must remain unblocked"
+        );
+        let agent = Context::new(ns, "stdio-agent", Role::Agent).unwrap();
+        let err = mcp_service
+            .prepare(
+                &agent,
+                evo_core::Prepare {
+                    request_key: "mcp-blocked-default".into(),
+                    goal: "must be refused by ReleaseStore".into(),
+                    capabilities: vec![],
+                },
+                &mcp_cfg,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                evo_core::Error::Conflict(ref msg)
+                    if msg == "active release registration chain failed startup validation"
+            ),
+            "mcp prepare on blocked default must fail with startup conflict, got {err:?}"
+        );
+        mcp_service.store().close().await;
     }
 }
