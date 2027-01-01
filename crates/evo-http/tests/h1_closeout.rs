@@ -2255,9 +2255,17 @@ async fn h1_04_concurrent_writes_between_pages_zero_duplicates_zero_omissions() 
         }
     }
 
-    // 1b. `view.candidates.pending` with its own concurrent pending/non-pending writes between pages.
+    // 1b. `view.candidates.pending` with tied timestamps spanning BOTH Page 1 -> Page 2
+    //     and Page 2 -> Page 3 boundaries, plus concurrent pending/non-pending writes
+    //     between Page 1 -> Page 2 and between Page 2 -> Page 3.
     {
-        let baseline_all: BTreeSet<String> = {
+        // At this point `view_candidate_index` has 3 newer head rows (503, 502, 501)
+        // followed by `cand-cw-30..27` (4 rows) = 7 rows above `base_ts_ms + 2_650_000`.
+        // Seed 6 tied `pending` rows at `pending_tie1_ts_ms = base_ts_ms + 2_650_000`
+        // (seqs 610..660 in ascending insert order) so positions 8..=13 share one
+        // timestamp and straddle `.pending`'s Page 1 -> Page 2 boundary (10 -> 11).
+        let pending_tie1_ts_ms = base_ts_ms + 2_650_000;
+        let mut baseline_all: BTreeSet<String> = {
             let mut set = cand_s0.clone();
             for extra in [
                 "cand-cw-head-a",
@@ -2271,18 +2279,42 @@ async fn h1_04_concurrent_writes_between_pages_zero_duplicates_zero_omissions() 
             }
             set
         };
-        let mut all_ids = Vec::new();
-        let p1 = fetch_page_zero_writes("view.candidates.pending", json!({"page_size": 10})).await;
-        for it in p1["items"].as_array().unwrap() {
-            all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+        for seq in [610i64, 620, 630, 640, 650, 660] {
+            let cid = format!("cand-pend-tie1-{seq}");
+            insert_candidate(&rw_pool, seq, cid.clone(), "pending", pending_tie1_ts_ms).await;
+            baseline_all.insert(cid);
         }
-        let mut cursor = p1["next_cursor"].as_str().map(str::to_owned);
-        assert!(cursor.is_some());
 
-        // Concurrent newer head pending + non-pending distractor + older ahead-of-cursor pending.
+        let mut all_ids = Vec::new();
+        let mut order_ts = Vec::new();
+        let p1 = fetch_page_zero_writes("view.candidates.pending", json!({"page_size": 10})).await;
+        let items1 = p1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 10);
+        for it in items1 {
+            all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+            order_ts.push(it["created_at_ms"].as_i64().unwrap());
+        }
+        assert_eq!(
+            items1.last().unwrap()["created_at_ms"].as_i64().unwrap(),
+            pending_tie1_ts_ms,
+            "Page 1 of view.candidates.pending must end inside tie1 cluster"
+        );
+        assert_eq!(
+            items1.last().unwrap()["candidate_id"].as_str().unwrap(),
+            "cand-pend-tie1-640",
+            "Page 1 of view.candidates.pending must tie-break by seq DESC"
+        );
+        let cur1 = p1["next_cursor"]
+            .as_str()
+            .expect("Page 1 cursor")
+            .to_owned();
+
+        // Between Page 1 and Page 2: insert a newer head pending row (behind cursor),
+        // an approved distractor at `pending_tie1_ts_ms`, a pending tie row strictly
+        // ahead of `cur1` (`seq=635 < 640`), and an older ahead-of-cursor tail row.
         insert_candidate(
             &rw_pool,
-            601,
+            701,
             "cand-pend-head-a".into(),
             "pending",
             base_ts_ms + 9_500_000,
@@ -2290,16 +2322,84 @@ async fn h1_04_concurrent_writes_between_pages_zero_duplicates_zero_omissions() 
         .await;
         insert_candidate(
             &rw_pool,
-            602,
+            636,
             "cand-pend-approved".into(),
             "approved",
-            base_ts_ms + 100,
+            pending_tie1_ts_ms,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            635,
+            "cand-pend-tie1-mid".into(),
+            "pending",
+            pending_tie1_ts_ms,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            4,
+            "cand-pend-ahead-tail-1".into(),
+            "pending",
+            base_ts_ms + 200,
+        )
+        .await;
+
+        let p2 = fetch_page_zero_writes(
+            "view.candidates.pending",
+            json!({"page_size": 10, "cursor": cur1}),
+        )
+        .await;
+        let items2 = p2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 10);
+        for it in items2 {
+            all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+            order_ts.push(it["created_at_ms"].as_i64().unwrap());
+        }
+        assert_eq!(
+            items2.last().unwrap()["created_at_ms"].as_i64().unwrap(),
+            tie_ts_ms,
+            "Page 2 of view.candidates.pending must end inside tie2 cluster"
+        );
+        assert_eq!(
+            items2.last().unwrap()["candidate_id"].as_str().unwrap(),
+            "cand-cw-21",
+            "Page 2 of view.candidates.pending must tie-break by seq DESC"
+        );
+        let mut cursor = p2["next_cursor"].as_str().map(str::to_owned);
+        assert!(cursor.is_some());
+
+        // Between Page 2 and Page 3: insert another newer head pending row, a rejected
+        // distractor at `tie_ts_ms`, a pending tie row strictly ahead of `cur2`
+        // (`seq=206 < 210`), and another older tail pending row.
+        insert_candidate(
+            &rw_pool,
+            702,
+            "cand-pend-head-b".into(),
+            "pending",
+            base_ts_ms + 9_600_000,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            207,
+            "cand-pend-rejected".into(),
+            "rejected",
+            tie_ts_ms,
+        )
+        .await;
+        insert_candidate(
+            &rw_pool,
+            206,
+            "cand-pend-tie2-mid".into(),
+            "pending",
+            tie_ts_ms,
         )
         .await;
         insert_candidate(
             &rw_pool,
             1,
-            "cand-pend-ahead-tail".into(),
+            "cand-pend-ahead-tail-2".into(),
             "pending",
             base_ts_ms + 100,
         )
@@ -2313,6 +2413,7 @@ async fn h1_04_concurrent_writes_between_pages_zero_duplicates_zero_omissions() 
             .await;
             for it in page["items"].as_array().unwrap() {
                 all_ids.push(it["candidate_id"].as_str().unwrap().to_owned());
+                order_ts.push(it["created_at_ms"].as_i64().unwrap());
             }
             cursor = page["next_cursor"].as_str().map(str::to_owned);
         }
@@ -2321,15 +2422,27 @@ async fn h1_04_concurrent_writes_between_pages_zero_duplicates_zero_omissions() 
         assert_eq!(
             all_ids.len(),
             unique.len(),
-            "view.candidates.pending duplicates"
+            "view.candidates.pending duplicates: {all_ids:?}"
         );
         let mut expected = baseline_all;
-        expected.insert("cand-pend-ahead-tail".into());
+        expected.insert("cand-pend-tie1-mid".into());
+        expected.insert("cand-pend-tie2-mid".into());
+        expected.insert("cand-pend-ahead-tail-1".into());
+        expected.insert("cand-pend-ahead-tail-2".into());
         assert_eq!(
             unique, expected,
             "view.candidates.pending exact set mismatch"
         );
         assert!(!unique.contains("cand-pend-approved"));
+        assert!(!unique.contains("cand-pend-rejected"));
+        assert!(!unique.contains("cand-pend-head-a"));
+        assert!(!unique.contains("cand-pend-head-b"));
+        for pair in order_ts.windows(2) {
+            assert!(
+                pair[0] >= pair[1],
+                "view.candidates.pending descending timestamp violated: {pair:?}"
+            );
+        }
     }
 
     // 1c. `view.reports.list` (DESC by created_at_ms, seq, report_id).

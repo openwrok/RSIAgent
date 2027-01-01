@@ -43,6 +43,7 @@ fn skills_search_subcommand_reports_exact_1000_skill_corpus_and_monotone_latenci
     assert_eq!(report["skills"], 1_000);
     assert_eq!(report["content_chars"], 1_365);
     assert_eq!(report["content_bytes"], 4_095);
+    assert_eq!(report["distinct_contents"], 1_000);
     assert_eq!(report["query_chars"], 85);
     assert_eq!(report["query_bytes"], 255);
     assert_eq!(report["samples"], 10);

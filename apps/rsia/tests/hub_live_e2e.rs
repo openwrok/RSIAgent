@@ -1379,25 +1379,15 @@ async fn full_db_snapshot(db_path: &Path) -> (i64, String) {
     (data_ver, hash(out.as_bytes()))
 }
 
-fn assert_serve_has_no_outbound_tcp_sockets(
+fn verify_lsof_tcp_output(
+    stdout: &str,
+    stderr: &str,
     serve_pid: u32,
     serve_port: u16,
     forbidden_ports: &[u16],
 ) {
-    let lsof_bin = if Path::new("/usr/sbin/lsof").is_file() {
-        "/usr/sbin/lsof"
-    } else {
-        "lsof"
-    };
-    let Ok(output) = Command::new(lsof_bin)
-        .args(["-Pan", "-p", &serve_pid.to_string(), "-iTCP"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return;
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let expected_local = format!("127.0.0.1:{serve_port}");
+    let mut saw_own_listen = false;
     for line in stdout.lines().skip(1) {
         let Some(tcp_pos) = line.find("TCP ") else {
             continue;
@@ -1425,15 +1415,56 @@ fn assert_serve_has_no_outbound_tcp_sockets(
                 endpoint_desc.starts_with(&expected_local),
                 "unexpected listening/unbound TCP socket on rsia serve: {line}"
             );
+            if endpoint_desc.contains("(LISTEN)") {
+                saw_own_listen = true;
+            }
         }
     }
+    assert!(
+        saw_own_listen,
+        "lsof did not observe rsia serve listening socket on {expected_local} (pid {serve_pid}); stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+fn assert_serve_has_no_outbound_tcp_sockets(
+    serve_pid: u32,
+    serve_port: u16,
+    forbidden_ports: &[u16],
+) {
+    let lsof_bin = if Path::new("/usr/bin/lsof").is_file() {
+        "/usr/bin/lsof"
+    } else if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let output = Command::new(lsof_bin)
+        .args(["-Pan", "-p", &serve_pid.to_string(), "-iTCP"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to launch {lsof_bin} to inspect rsia serve TCP sockets (pid {serve_pid}): {err}"
+            )
+        });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{lsof_bin} exited with {:?} for pid {serve_pid}; stdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    verify_lsof_tcp_output(&stdout, &stderr, serve_pid, serve_port, forbidden_ports);
 }
 
 /// H3-02(4): mount a live loopback fake model server and bind it in the active
 /// routing policy of a running `rsia serve` process, wire proxy tripwires and
-/// inspect child TCP sockets, trigger all 8 currently wired H-3 finding checks
-/// via `view.findings.list`, and assert zero model requests, zero outbound
-/// connections, and zero DB writes (`plan2:H3-02`, `plan2:N-17`).
+/// fail-closed `lsof` TCP socket inspection (requiring `rsia serve`'s own
+/// listening socket row to be observed), trigger all 8 currently wired H-3
+/// finding checks via `view.findings.list`, and assert zero model requests,
+/// zero proxy-routed outbound calls, zero persistent/active outbound TCP
+/// sockets observed on `rsia serve`, and zero DB writes (`plan2:H3-02`,
+/// `plan2:N-17`).
 #[tokio::test]
 async fn h3_02_findings_list_with_mounted_loopback_model_makes_zero_outbound_connections() {
     let scratch = Scratch::new("h3-02-zero-egress");
@@ -1885,6 +1916,16 @@ async fn h3_02_findings_list_with_mounted_loopback_model_makes_zero_outbound_con
     assert_eq!(
         snapshot_after, snapshot_before,
         "view.findings.list must leave SQLite database byte-for-byte unchanged"
+    );
+
+    // Self-check fail-closed lsof verification: empty stdout must panic rather
+    // than silently passing.
+    assert!(
+        std::panic::catch_unwind(|| {
+            verify_lsof_tcp_output("", "", serve_pid, serve_port, &forbidden_ports)
+        })
+        .is_err(),
+        "empty lsof output must fail closed when listening row is missing"
     );
 
     // Stop `rsia serve`, then run positive control probes proving both tripwires
