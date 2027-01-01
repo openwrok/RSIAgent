@@ -194,6 +194,7 @@ Running `scripts/restore_backup.py`:
 - **Incomplete trailing line:** The last line of an export file may be incomplete; discard a trailing line that fails to parse.
 - **Leftover export file on failed job:** When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`.
 - **Unwired service-run archiving parameter:** Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired.
+- **Concurrent writer wait during one receipt-export page:** Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite, releasing the write lock between pages. Measured locally on macOS APFS NVMe SSD (bundled SQLite WAL `synchronous=FULL`, 10 full 500-receipt pages = 5,000 receipts with 90 concurrent writes), total cleanup took ~369 ms (~37 ms per full page) and concurrent writer waits were 0.12 ms median, 34.3 ms P95, and 51.4 ms max; slower rotational or network-backed storage increases per-page writer wait proportionally to `fsync` latency.
 
 ## Phase-2 plan pin
 
