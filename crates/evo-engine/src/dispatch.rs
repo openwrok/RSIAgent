@@ -2115,6 +2115,13 @@ impl ManagementDispatcher {
                     .admit(usage.concurrent_dispatches, 1)?;
             }
             evo_core::capacity::CapacityItem::ActiveLease.admit(usage.active_leases, 1)?;
+            if job.operation == "optimization.step" {
+                let active_opt = session
+                    .capacity_used(evo_core::capacity::CapacityItem::ConcurrentOptimizationJob)
+                    .await?
+                    .max(session.unclosed_optimization_management_jobs().await?);
+                evo_core::capacity::CapacityItem::ConcurrentOptimizationJob.admit(active_opt, 1)?;
+            }
             let claim_at = now()?;
             job.generation = job
                 .generation
@@ -15399,6 +15406,509 @@ print(json.dumps(result,sort_keys=True))
                 .unwrap(),
             Err("step_error_conflict")
         );
+
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn optimization_step_queues_in_accepted_at_claim_when_optimization_slot_busy_and_runs_after_release()
+     {
+        use crate::broker::{
+            BrokerConfig, ModelTransport, PersistentModelBroker, TransportCompletion,
+        };
+        use crate::compiler::compile_current_in_session;
+        use crate::development::RegisteredDevelopmentRunner;
+        use crate::development::projection::{
+            ConfigProjectionControlV1, ConfigProjectionTaskV1, register_config_projection_control,
+        };
+        use crate::evidence::{
+            StoredRunRecord, StoredTraceAuthority, store_source_selection, store_trace_authority,
+        };
+        use crate::formal_authority::CompilerInputRequest;
+        use crate::model::ModelExecutionProvenance;
+        use crate::optimization::{
+            ManagementOptimizationRuntime, ManagementOptimizationSettings,
+            OPTIMIZATION_STAGE_FACT_SCHEMA_V2,
+        };
+        use async_trait::async_trait;
+        use evo_core::capacity::CapacityItem;
+        use evo_core::contract::{HostCapabilities, ImproverPatch, SkillPatch, SkillSnapshot};
+        use evo_core::evidence::{ExecutionAttestation, Purpose, SourceSelection, TaskOrigin};
+        use evo_core::optimization::{ModelRequest, OptimizationTrace, TraceOutcome};
+        use evo_core::skill_edit::{
+            EvidenceClosure, SKILL_EDIT_COMPILER_VERSION, SKILL_EDIT_SCHEMA, SkillEditBatch,
+            skill_snapshot_digest,
+        };
+        use evo_storage::budget::RootBudgetAuthorization;
+        use std::collections::BTreeSet;
+        use std::time::{Duration, Instant};
+
+        struct ImmediateNoSuggestionTransport;
+        #[async_trait]
+        impl ModelTransport for ImmediateNoSuggestionTransport {
+            fn provenance(&self) -> Option<ModelExecutionProvenance> {
+                Some(ModelExecutionProvenance::Fixture)
+            }
+
+            async fn execute(
+                &self,
+                request: &ModelRequest,
+                dispatch_id: &str,
+            ) -> Result<TransportCompletion> {
+                Ok(TransportCompletion {
+                    response_id: format!("resp-{dispatch_id}"),
+                    provider_request_id: format!("provider-{dispatch_id}"),
+                    usage_record_id: format!("usage-{dispatch_id}"),
+                    actual_model_digest: request.model_digest.clone(),
+                    output: "[]".into(),
+                    actual_cost_micros: 1,
+                    currency: "USD".into(),
+                    pricing_version: "claim-gate-price-v1".into(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("claim-gate.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let host = Context::new("n", "trusted-host", Role::Host).unwrap();
+        let worker = Context::new("n", "optimizer", Role::Worker).unwrap();
+        let journal = worker.clone();
+
+        let env_digest = hash(b"claim-gate-env");
+        let caps = HostCapabilities {
+            available: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        };
+        let fixture = super::late_cancel_tests::compiler_fixture::inputs(
+            "n",
+            "claim-gate-profile",
+            SkillSnapshot::empty(),
+            evo_core::Strategy::default(),
+            caps.clone(),
+            &env_digest,
+        );
+        super::late_cancel_tests::compiler_fixture::install(&store, &fixture)
+            .await
+            .unwrap();
+        let compiler = CompilerInputRequest {
+            profile: fixture.profile.clone(),
+            search_parent: fixture.root.skill.clone(),
+            baseline: fixture.frozen.baseline_skill.clone(),
+            search_parent_strategy: fixture.root.strategy.clone(),
+            expected_parent_strategy_digest: None,
+            baseline_strategy: fixture.frozen.baseline_strategy.clone(),
+            capabilities: caps,
+            environment_digest: env_digest.clone(),
+            purpose: Purpose::Development,
+            revoke_watermark: 1,
+        };
+        let trace_bytes = b"claim gate trace".to_vec();
+        store_trace_authority(
+            &store,
+            &host,
+            &StoredTraceAuthority {
+                schema_version: "rsia.optimization.source.v1".into(),
+                record: StoredRunRecord {
+                    id: "run-claim-gate".into(),
+                    body: trace_bytes.clone(),
+                    parent_family: "family-a".into(),
+                    task_origin: TaskOrigin::TrustedRun,
+                    execution_attestation: ExecutionAttestation::TrustedHost,
+                    purpose: Purpose::Development,
+                },
+                trace: OptimizationTrace {
+                    run_id: "run-claim-gate".into(),
+                    parent_family: "family-a".into(),
+                    source_digest: hash(&trace_bytes),
+                    purpose: Purpose::Development,
+                    outcome: TraceOutcome::Success,
+                    diagnosis: None,
+                    excerpt: String::from_utf8(trace_bytes.clone()).unwrap(),
+                    seed: 1,
+                },
+                excerpt_start: 0,
+                excerpt_end: trace_bytes.len(),
+            },
+        )
+        .await
+        .unwrap();
+        let selection = SourceSelection {
+            roots: vec![],
+            run_ids: vec!["run-claim-gate".into()],
+            purpose: Purpose::Development,
+            allow_model_excerpts: true,
+        };
+        store_source_selection(&store, &host, &selection)
+            .await
+            .unwrap();
+        let template = SkillEditBatch {
+            schema_version: SKILL_EDIT_SCHEMA.into(),
+            compiler_version: SKILL_EDIT_COMPILER_VERSION.into(),
+            namespace: "n".into(),
+            profile_id: compiler.profile.id.clone(),
+            skill_id: "skill-a".into(),
+            skill_version: "v1".into(),
+            input_digest: skill_snapshot_digest(&compiler.search_parent).unwrap(),
+            approved_parent_digest: compiler.profile.parent_digest.clone(),
+            safe_baseline_digest: compiler.profile.baseline_digest.clone(),
+            evidence: EvidenceClosure {
+                support: vec![],
+                counterexamples: vec![],
+                dependencies: vec![],
+            },
+            edits: vec![],
+        };
+        let template_ref = format!("edtpl-{}", fingerprint(&template).unwrap());
+        let patch_ref = format!(
+            "imppatch-{}",
+            fingerprint(&ImproverPatch::default()).unwrap()
+        );
+        let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
+        {
+            let mut s = store.session().await.unwrap();
+            s.bump_watermark(&admin, &hash(b"claim-gate-wm"))
+                .await
+                .unwrap();
+            s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
+                .await
+                .unwrap();
+            s.put(
+                &admin,
+                "artifact",
+                &patch_ref,
+                admin.actor(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            compile_current_in_session(
+                &mut s,
+                &admin,
+                &compiler,
+                &SkillPatch::default(),
+                &ImproverPatch::default(),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    root_budget_id: "claim-gate-root".into(),
+                    billing_scope: "claim-gate-scope".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "claim-gate-price-v1".into(),
+                    payment_subject: "fixture".into(),
+                    authorization_receipt_digest: hash(b"auth"),
+                    per_call_cap_micros: 1_000,
+                    total_limit_micros: 10_000,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let control = ConfigProjectionControlV1::registered(
+            "claim-gate-control",
+            "n",
+            "claim-gate-scope",
+            "claim-gate-root",
+            "dev-executor",
+            "dev-grader",
+            "optimizer",
+            "claim-gate-manifest",
+            vec![
+                ConfigProjectionTaskV1::registered(
+                    "family-a",
+                    serde_json::json!({
+                        "template": "F",
+                        "layer_count": 2,
+                        "key_type": "B",
+                        "placement": "E",
+                        "seed": 1,
+                    }),
+                )
+                .unwrap(),
+            ],
+            env_digest,
+            hash(b"rules"),
+            hash(b"tools"),
+            vec![],
+            1,
+        )
+        .unwrap();
+        register_config_projection_control(&admin, &store, control)
+            .await
+            .unwrap();
+
+        // Occupy ConcurrentOptimizationJob with an active persisted step_prepared claim.
+        let busy_input_digest = hash(b"busy-opt-input");
+        let busy_prepared_id = format!(
+            "optstage-{}",
+            fingerprint(&(
+                OPTIMIZATION_STAGE_FACT_SCHEMA_V2,
+                "n",
+                "busy-ep",
+                0_u64,
+                0_u64,
+                "merge",
+                "step_prepared",
+                "busy-req",
+            ))
+            .unwrap()
+        );
+        let busy_scope = serde_json::json!({
+            "job_id": format!("optjob-{}", hash(b"busy-opt-job")),
+            "groups": [{
+                "episode_id": "busy-ep",
+                "request_id": "busy-req",
+                "step": 0_u64,
+                "attempt": 0_u64,
+                "input_digest": busy_input_digest,
+            }],
+        });
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(
+                &worker,
+                "artifact",
+                &busy_prepared_id,
+                worker.actor(),
+                &serde_json::json!({
+                    "schema_version": OPTIMIZATION_STAGE_FACT_SCHEMA_V2,
+                    "artifact_id": busy_prepared_id,
+                    "namespace": "n",
+                    "episode_id": "busy-ep",
+                    "step": 0_u64,
+                    "attempt": 0_u64,
+                    "stage": "merge",
+                    "kind": "step_prepared",
+                    "request_id": "busy-req",
+                    "input_digest": busy_input_digest,
+                    "output_digest": null,
+                    "dependencies": [],
+                    "payload": {"job_scope": busy_scope},
+                }),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        let broker = Arc::new(
+            PersistentModelBroker::new(
+                store.clone(),
+                ImmediateNoSuggestionTransport,
+                BrokerConfig {
+                    billing_scope: "claim-gate-scope".into(),
+                    actor: "optimizer".into(),
+                    currency: "USD".into(),
+                    pricing_version: "claim-gate-price-v1".into(),
+                    max_cost_micros: 100,
+                    lease_seconds: 60,
+                },
+            )
+            .unwrap(),
+        );
+        let runner = Arc::new(
+            RegisteredDevelopmentRunner::new(
+                store.clone(),
+                Context::new("n", "dev-executor", Role::Worker).unwrap(),
+                Context::new("n", "dev-grader", Role::Evaluator).unwrap(),
+                "claim-gate-control",
+                60,
+            )
+            .unwrap(),
+        );
+        let runtime = ManagementOptimizationRuntime::new(
+            broker,
+            runner,
+            journal,
+            ManagementOptimizationSettings {
+                model_digest: hash(b"fixture-model"),
+                sampling_digest: hash(b"sampling"),
+                max_suggestions: 1,
+                protected_ranges: vec![],
+                allow_rank_call: false,
+            },
+        )
+        .unwrap();
+        let dispatcher = ManagementDispatcher::with_optimization_runtime(
+            store.clone(),
+            vec![admin.clone()],
+            Some(runtime),
+        )
+        .unwrap();
+
+        let step_payload = serde_json::json!({
+            "schema_version": crate::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
+            "request_key": "claim-gate-queued-step",
+            "profile_id": compiler.profile.id,
+            "source_selection_ref": source_selection_ref,
+            "edit_template_ref": template_ref,
+            "improver_patch_ref": patch_ref,
+            "development_control_id": "claim-gate-control",
+        });
+
+        // 1. Direct claim_or_close refuses with Capacity(ConcurrentOptimizationJob)
+        //    and leaves the persisted job untouched in Queued / accepted.
+        let persisted =
+            persist_management(&admin, &store, "optimization.step", step_payload.clone())
+                .await
+                .unwrap();
+        let job_id = persisted.identity().id.to_owned();
+        let claim_err = match dispatcher.claim_or_close(&job_id).await {
+            Err(err) => err,
+            Ok(_) => panic!("expected ConcurrentOptimizationJob capacity deferral"),
+        };
+        assert!(
+            matches!(
+                claim_err,
+                Error::Capacity(ref c)
+                    if c.item == CapacityItem::ConcurrentOptimizationJob
+                        && c.used == 1
+                        && c.limit == 1
+                        && c.delta == 1
+            ),
+            "expected ConcurrentOptimizationJob capacity deferral, got {claim_err:?}"
+        );
+        let untouched: ManagementJobV2 = {
+            let mut s = store.session().await.unwrap();
+            let j: ManagementJobV2 = s.need(&admin, "job", &job_id).await.unwrap();
+            s.commit().await.unwrap();
+            j
+        };
+        assert_eq!(untouched.state, ManagementJobState::Queued);
+        assert_eq!(untouched.step, "accepted");
+        assert_eq!(untouched.generation, 0);
+        assert!(untouched.lease_token.is_none());
+        assert!(untouched.diagnostics.is_empty());
+        assert!(untouched.error_code.is_none());
+
+        // 2. Submitting through ManagementDispatcher keeps the job in Queued/accepted
+        //    while the slot is busy (via retry_claim_later), never failing with conflict.
+        let replayed = dispatcher
+            .submit(&admin, "optimization.step", step_payload)
+            .await
+            .unwrap();
+        assert_eq!(replayed.identity().id, job_id);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let still_queued = dispatcher.status_view(&admin, &job_id).await.unwrap();
+        assert_eq!(still_queued.state, ManagementJobState::Queued);
+        assert_eq!(still_queued.step, "accepted");
+        assert!(still_queued.error_code.is_none());
+
+        // 3. Also prove an unclosed Running optimization.step management job blocks
+        //    claim even after step_prepared closes (no race window before step_prepared).
+        let sibling_id = stable_id(
+            "management-job",
+            &admin,
+            "optimization.step",
+            "busy-sibling",
+        );
+        let sibling_priv = stable_id(
+            "management-input",
+            &admin,
+            "optimization.step",
+            "busy-sibling",
+        );
+        let mut sibling_job = ManagementJobV2 {
+            id: sibling_id.clone(),
+            schema_version: evo_storage::MANAGEMENT_JOB_V2_SCHEMA.into(),
+            operation: "optimization.step".into(),
+            request_key: "busy-sibling".into(),
+            payload_digest: hash(b"sibling"),
+            owner_actor: admin.actor().into(),
+            owner_role: admin.role(),
+            state: ManagementJobState::Running,
+            step: "claimed".into(),
+            private_input_ref: sibling_priv,
+            result: None,
+            error_code: None,
+            cancel_requested: false,
+            lease_token: Some(hash(b"sibling-lease")),
+            lease_until: now().unwrap() + 60,
+            generation: 1,
+            diagnostics: vec![],
+            created_at: 10,
+            finished_at: None,
+            cancel_arrival: None,
+            pending_terminal_state: None,
+            optimization: None,
+            backup: None,
+            routing_policy_digest: None,
+            routing_model_digest: None,
+            development_control_id: None,
+        };
+        {
+            let mut s = store.session().await.unwrap();
+            let completed_id = format!("optstage-{}", hash(b"busy-completed"));
+            s.put(
+                &worker,
+                "artifact",
+                &completed_id,
+                worker.actor(),
+                &serde_json::json!({
+                    "schema_version": "rsia.optimization.stage_fact.v1",
+                    "artifact_id": completed_id,
+                    "namespace": "n",
+                    "episode_id": "busy-ep",
+                    "step": 0_u64,
+                    "attempt": 0_u64,
+                    "stage": "merge",
+                    "kind": "step_completed",
+                    "request_id": "busy-req",
+                    "input_digest": busy_input_digest,
+                    "output_digest": null,
+                    "dependencies": [],
+                    "payload": {"status": "completed"},
+                }),
+            )
+            .await
+            .unwrap();
+            s.put(&admin, "job", &sibling_id, admin.actor(), &sibling_job)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let still_queued_for_sibling = dispatcher.status_view(&admin, &job_id).await.unwrap();
+        assert_eq!(still_queued_for_sibling.state, ManagementJobState::Queued);
+        assert_eq!(still_queued_for_sibling.step, "accepted");
+
+        // 4. Releasing the sibling lets retry_claim_later claim and finish the queued job.
+        sibling_job.state = ManagementJobState::Failed;
+        sibling_job.step = "worker_exited_before_commit".into();
+        sibling_job.error_code = Some("management_worker_exited".into());
+        sibling_job.lease_token = None;
+        sibling_job.lease_until = 0;
+        {
+            let mut s = store.session().await.unwrap();
+            s.put(&admin, "job", &sibling_id, admin.actor(), &sibling_job)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+
+        let start = Instant::now();
+        let settled = loop {
+            let view = dispatcher.status_view(&admin, &job_id).await.unwrap();
+            if is_terminal(view.state) {
+                break view;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "queued optimization.step did not run after slot release: {view:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(settled.state, ManagementJobState::Succeeded, "{settled:?}");
+        assert_eq!(settled.step, "optimization_completed", "{settled:?}");
 
         store.close().await;
     }
