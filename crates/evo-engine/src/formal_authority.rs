@@ -4883,6 +4883,7 @@ pub const HOST_METER_MAX_BODY_BYTES: usize = 512 * 1024;
 /// querying the registered resource meter (`plan2:D-121`, `plan2:H2-12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostMeterFailureKind {
+    InvalidCaptureShape,
     MeterCredentialMissingOrDigestMismatch,
     ConnectFailed,
     Timeout,
@@ -4895,6 +4896,7 @@ pub enum HostMeterFailureKind {
 impl HostMeterFailureKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::InvalidCaptureShape => "invalid_capture_shape",
             Self::MeterCredentialMissingOrDigestMismatch => {
                 "meter_credential_missing_or_digest_mismatch"
             }
@@ -4922,14 +4924,20 @@ pub fn format_host_meter_failure_stderr_line(
     now_unix_seconds: i64,
     kind: HostMeterFailureKind,
 ) -> String {
-    let tid: String = ticket_id
-        .chars()
-        .filter(|c| !matches!(c, '\r' | '\n'))
-        .collect();
-    let dig: String = request_digest
-        .chars()
-        .filter(|c| !matches!(c, '\r' | '\n'))
-        .collect();
+    let tid = if identifier(ticket_id).is_ok() {
+        ticket_id
+    } else {
+        "invalid"
+    };
+    let dig = if request_digest.len() == 64
+        && request_digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        request_digest
+    } else {
+        "invalid"
+    };
     format!(
         "formal_meter_failure ticket_id={tid} request_digest={dig} time={now_unix_seconds} failure_kind={}",
         kind.as_str()
@@ -5027,39 +5035,6 @@ async fn fetch_host_meter_response_inner(
     validate_host_meter_response_bytes(&bytes, &all_secrets).map_err(make_err)
 }
 
-#[doc(hidden)]
-pub async fn fetch_host_meter_response_with_transport_override(
-    ticket_id: &str,
-    capture: &CaptureCostResponse,
-    endpoint_override: &str,
-    timeout: std::time::Duration,
-    meter_credential: Option<&str>,
-    forbidden_secrets: &[&str],
-    now_unix_seconds: i64,
-) -> std::result::Result<String, HostMeterClientError> {
-    if capture.validate_shape().is_err() {
-        return Err(HostMeterClientError {
-            kind: HostMeterFailureKind::ConnectFailed,
-            stderr_line: format_host_meter_failure_stderr_line(
-                ticket_id,
-                &capture.request_digest,
-                now_unix_seconds,
-                HostMeterFailureKind::ConnectFailed,
-            ),
-        });
-    }
-    fetch_host_meter_response_inner(
-        ticket_id,
-        capture,
-        endpoint_override,
-        timeout,
-        meter_credential,
-        forbidden_secrets,
-        now_unix_seconds,
-    )
-    .await
-}
-
 pub async fn fetch_host_meter_response(
     ticket_id: &str,
     capture: &CaptureCostResponse,
@@ -5067,7 +5042,18 @@ pub async fn fetch_host_meter_response(
     forbidden_secrets: &[&str],
     now_unix_seconds: i64,
 ) -> std::result::Result<String, HostMeterClientError> {
-    fetch_host_meter_response_with_transport_override(
+    if capture.validate_shape().is_err() {
+        return Err(HostMeterClientError {
+            kind: HostMeterFailureKind::InvalidCaptureShape,
+            stderr_line: format_host_meter_failure_stderr_line(
+                ticket_id,
+                &capture.request_digest,
+                now_unix_seconds,
+                HostMeterFailureKind::InvalidCaptureShape,
+            ),
+        });
+    }
+    fetch_host_meter_response_inner(
         ticket_id,
         capture,
         &capture.meter.endpoint,
@@ -5089,7 +5075,18 @@ async fn fetch_host_meter_response_for_test(
     forbidden_secrets: &[&str],
     now_unix_seconds: i64,
 ) -> std::result::Result<String, HostMeterClientError> {
-    fetch_host_meter_response_with_transport_override(
+    if capture.validate_shape().is_err() {
+        return Err(HostMeterClientError {
+            kind: HostMeterFailureKind::InvalidCaptureShape,
+            stderr_line: format_host_meter_failure_stderr_line(
+                ticket_id,
+                &capture.request_digest,
+                now_unix_seconds,
+                HostMeterFailureKind::InvalidCaptureShape,
+            ),
+        });
+    }
+    fetch_host_meter_response_inner(
         ticket_id,
         capture,
         endpoint_override,
@@ -78670,6 +78667,64 @@ mod capture_record_cost_tests {
         )
     }
 
+    async fn spawn_redirect_http_server(location: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 8192];
+                let _ = sock.read(&mut req_buf).await;
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (
+            format!("http://127.0.0.1:{}/v1/measure", addr.port()),
+            handle,
+        )
+    }
+
+    async fn spawn_counting_http_server(
+        status: u16,
+        body: Vec<u8>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_clone = hit.clone();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut req_buf = [0u8; 8192];
+                let _ = sock.read(&mut req_buf).await;
+                let reason = if status == 200 {
+                    "OK"
+                } else {
+                    "Service Unavailable"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (
+            format!("http://127.0.0.1:{}/v1/measure", addr.port()),
+            hit,
+            handle,
+        )
+    }
+
     #[tokio::test]
     async fn capture_record_cost_split_six_failures_replay_reregistration_and_refusals() {
         const CHILD: &str = "RSIA_TEST_CAPTURE_RECORD_COST_CHILD";
@@ -79290,6 +79345,7 @@ mod capture_record_cost_tests {
 
         drive_to_ready(&ticket_1, "crc1", true).await;
         let audit_ready = store.verify_audit(&admin_ctx).await.unwrap();
+        let db_ready = dump_sqlite_all_tables(&db_path);
 
         for cmd in [
             FormalOperatorCommand::CaptureCost {
@@ -79469,6 +79525,11 @@ mod capture_record_cost_tests {
             }
         }
         assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_ready);
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            db_ready,
+            "pre-seal CaptureCost/RecordCost refusals must perform zero SQLite writes"
+        );
 
         // PART 2: SealBudget -> read-only CaptureCost -> all 6+ meter failures.
         {
@@ -79486,6 +79547,7 @@ mod capture_record_cost_tests {
             res.unwrap();
         }
         let audit_sealed = store.verify_audit(&admin_ctx).await.unwrap();
+        let db_sealed = dump_sqlite_all_tables(&db_path);
         let capture: CaptureCostResponse = {
             let (res, _) = send_wire_with(
                 service.clone(),
@@ -79505,6 +79567,11 @@ mod capture_record_cost_tests {
             resp
         };
         assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_sealed);
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            db_sealed,
+            "read-only CaptureCost must perform zero persistent SQLite writes across all tables"
+        );
         assert_eq!(
             capture.request.schema_version,
             "rsia.episode_resource_measurement_request.v1"
@@ -79553,7 +79620,7 @@ mod capture_record_cost_tests {
             let mut bad_userinfo = capture.clone();
             bad_userinfo.meter.endpoint = "https://user@meter.invalid/v1/measure".into();
             let mut bad_digest = capture.clone();
-            bad_digest.request_digest = "not-a-64-hex-digest".into();
+            bad_digest.request_digest = format!("not-a-64-hex-digest-{meter_secret}");
             let mut bad_schema = capture.clone();
             bad_schema.request.schema_version =
                 "rsia.episode_resource_measurement_request.v0".into();
@@ -79576,7 +79643,7 @@ mod capture_record_cost_tests {
             for bad_cap in [
                 bad_http.clone(),
                 bad_userinfo,
-                bad_digest,
+                bad_digest.clone(),
                 bad_schema,
                 bad_decimal,
             ] {
@@ -79589,12 +79656,39 @@ mod capture_record_cost_tests {
                 )
                 .await
                 .unwrap_err();
-                assert_eq!(err.kind, HostMeterFailureKind::ConnectFailed);
+                assert_eq!(err.kind, HostMeterFailureKind::InvalidCaptureShape);
+                assert_ne!(err.kind, HostMeterFailureKind::ConnectFailed);
                 assert_eq!(err.stderr_line.lines().count(), 1);
                 assert!(err.stderr_line.contains(&ticket_1.id));
+                assert!(
+                    err.stderr_line
+                        .contains("failure_kind=invalid_capture_shape")
+                );
+                assert!(!err.stderr_line.contains("not-a-64-hex-digest"));
+                assert!(!err.stderr_line.contains("http://127.0.0.1"));
+                assert!(!err.stderr_line.contains("user@meter.invalid"));
                 assert!(!err.stderr_line.contains(meter_secret));
                 assert!(!err.stderr_line.contains(provider_secret));
             }
+            let err_raw_dig = fetch_host_meter_response(
+                &ticket_1.id,
+                &bad_digest,
+                Some(meter_secret),
+                &forbidden,
+                999,
+            )
+            .await
+            .unwrap_err();
+            assert!(err_raw_dig.stderr_line.contains("request_digest=invalid"));
+            assert_eq!(
+                format_host_meter_failure_stderr_line(
+                    "bad\nticket secret",
+                    "raw-unvalidated-digest-secret",
+                    42,
+                    HostMeterFailureKind::InvalidCaptureShape,
+                ),
+                "formal_meter_failure ticket_id=invalid request_digest=invalid time=42 failure_kind=invalid_capture_shape"
+            );
             // Test seam must also enforce capture.validate_shape() before dialing.
             let (url, h) = spawn_one_shot_http_server(200, b"{}".to_vec(), None).await;
             let err = fetch_host_meter_response_for_test(
@@ -79608,7 +79702,7 @@ mod capture_record_cost_tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(err.kind, HostMeterFailureKind::ConnectFailed);
+            assert_eq!(err.kind, HostMeterFailureKind::InvalidCaptureShape);
             h.abort();
 
             for bad_cred in [None, Some(""), Some("wrong-meter-credential")] {
@@ -79892,6 +79986,96 @@ mod capture_record_cost_tests {
             assert_stderr_sanitized(&err, "\\u00");
             let _ = h.await;
         }
+        // Redirects must be refused without following Location or forwarding bearer credentials.
+        {
+            let target_body =
+                make_meter_json("meter-redirect-target", false, &capture.request_digest)
+                    .to_string()
+                    .into_bytes();
+            let (target_url, target_hit, target_handle) =
+                spawn_counting_http_server(200, target_body).await;
+            let (redirect_url, redirect_handle) = spawn_redirect_http_server(target_url).await;
+            let err = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &redirect_url,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden,
+                1007,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind, HostMeterFailureKind::HttpNon2xx);
+            assert_stderr_sanitized(&err, "meter-redirect-target");
+            assert!(
+                !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+                "meter client must not follow HTTP redirects"
+            );
+            let _ = redirect_handle.await;
+            target_handle.abort();
+        }
+        // Meter credential itself must always be merged into secret scanning even when the caller
+        // omits it from forbidden_secrets (raw and \\uXXXX-escaped forms).
+        {
+            let forbidden_without_meter = [provider_secret];
+            let raw_leak_body = make_meter_json(
+                &format!("m-auto-{meter_secret}"),
+                false,
+                &capture.request_digest,
+            )
+            .to_string()
+            .into_bytes();
+            let (url_raw, h_raw) = spawn_one_shot_http_server(200, raw_leak_body, None).await;
+            let err_raw = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url_raw,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_without_meter,
+                1007,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_raw.kind, HostMeterFailureKind::BodyContainsSecret);
+            assert_stderr_sanitized(&err_raw, "m-auto-");
+            let _ = h_raw.await;
+
+            let escaped_secret: String = meter_secret
+                .bytes()
+                .map(|b| format!("\\u{b:04x}"))
+                .collect();
+            let escaped_leak_json = format!(
+                "{{\"id\":\"{escaped_secret}\",\"schema_version\":\"rsia.episode_resource_measurements.v1\",\"request_digest\":\"{}\",\"episode_id\":\"{}\",\"root_budget_id\":\"{}\",\"root_snapshot_digest\":\"{}\",\"complete_episode_root\":true,\"instrumentation_code_digest\":\"{}\",\"cpu_nanoseconds\":1,\"storage_byte_seconds\":2,\"retained_history_bytes\":3,\"human_nanoseconds\":4,\"gray_release_nanoseconds\":5}}",
+                capture.request_digest,
+                capture.request.episode_id,
+                capture.request.root_budget_id,
+                capture.request.root_snapshot_digest,
+                meter.instrumentation_code_digest,
+            );
+            let (url_esc, h_esc) =
+                spawn_one_shot_http_server(200, escaped_leak_json.into_bytes(), None).await;
+            let err_esc = fetch_host_meter_response_for_test(
+                &ticket_1.id,
+                &capture,
+                &url_esc,
+                std::time::Duration::from_secs(2),
+                Some(meter_secret),
+                &forbidden_without_meter,
+                1007,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_esc.kind, HostMeterFailureKind::BodyContainsSecret);
+            assert_stderr_sanitized(&err_esc, "\\u00");
+            let _ = h_esc.await;
+        }
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            db_sealed,
+            "all meter client failures must perform zero persistent SQLite writes across all tables"
+        );
         // Verify streaming secret scanner parity on validate_host_meter_response_bytes
         // (duplicate keys, escaped keys, nested JSON up to depth 4, empty secret list).
         {
@@ -80014,6 +80198,11 @@ mod capture_record_cost_tests {
             }
         }
         assert_eq!(store.verify_audit(&admin_ctx).await.unwrap(), audit_sealed);
+        assert_eq!(
+            dump_sqlite_all_tables(&db_path),
+            db_sealed,
+            "meter client failures and refused RecordCost inputs must perform zero persistent SQLite writes across all tables"
+        );
 
         // PART 3: Recovery, happy RecordCost, Status, replay, idempotency conflict, Finalize.
         let good_meter_body =
@@ -80105,6 +80294,7 @@ mod capture_record_cost_tests {
             assert!(tv.cost_recorded);
         }
         let audit_after_cost = store.verify_audit(&admin_ctx).await.unwrap();
+        let db_after_cost = dump_sqlite_all_tables(&db_path);
         {
             let (res, _) = send_wire_with(
                 service.clone(),
@@ -80126,6 +80316,7 @@ mod capture_record_cost_tests {
                 store.verify_audit(&admin_ctx).await.unwrap(),
                 audit_after_cost
             );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_after_cost);
         }
         {
             let other_body =
@@ -80153,6 +80344,7 @@ mod capture_record_cost_tests {
                 store.verify_audit(&admin_ctx).await.unwrap(),
                 audit_after_cost
             );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_after_cost);
         }
         {
             let (res, raw) = send_wire_with(
@@ -80178,6 +80370,7 @@ mod capture_record_cost_tests {
                 store.verify_audit(&admin_ctx).await.unwrap(),
                 audit_after_cost
             );
+            assert_eq!(dump_sqlite_all_tables(&db_path), db_after_cost);
         }
         // RecordCost replay must still enforce host peer PID checks before returning cached result (plan2:D-113).
         {
