@@ -1,9 +1,9 @@
 //! `rsia init files` (plan2:A2-30 item 1 and 2).
 #![cfg(unix)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -211,22 +211,157 @@ fn symlinks_files_and_bad_arguments_are_refused() {
 }
 
 #[test]
-fn the_printed_command_starts_serve() {
+fn help_lists_the_command() {
     let (_guard, root) = setup();
-    let output = rsia(&root, &["init", "files", "--dir", "cfg"]);
-    let text = String::from_utf8(output.stdout).unwrap();
-    let line = text.lines().find(|l| l.starts_with("RSIA_")).unwrap();
-    let (assignments, rest) = line.split_once(" rsia serve ").unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rsia"));
-    command.env_clear().env("HOME", &root).current_dir(&root);
-    for assignment in assignments.split(' ') {
-        let (name, value) = assignment.split_once('=').unwrap();
-        command.env(name, value);
+    for (args, word) in [
+        (&["--help"][..], "init"),
+        (&["init", "--help"][..], "files"),
+        (&["init", "files", "--help"][..], "--tools"),
+    ] {
+        let output = rsia(&root, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            text.lines().any(|line| line.trim_start().starts_with(word)),
+            "{args:?}: {text}"
+        );
     }
-    let mut child = command
-        .arg("serve")
-        .args(rest.split(' '))
-        .args(["--bind", "127.0.0.1:0"])
+    assert!(listing(&root).is_empty());
+}
+
+/// Every entry under `dir` with its mode and content, skipping `except`.
+fn tree(dir: &Path, except: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path == except {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let content = if meta.is_dir() {
+            pending.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+            Vec::new()
+        } else if meta.is_symlink() {
+            std::fs::read_link(&path)
+                .unwrap()
+                .into_os_string()
+                .into_encoded_bytes()
+        } else {
+            std::fs::read(&path).unwrap()
+        };
+        found.insert(path, (meta.permissions().mode(), content));
+    }
+    found
+}
+
+fn succeeds(program: &str, args: &[String]) -> bool {
+    Command::new(program)
+        .args(args)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// A command prefix that runs the rest in a network namespace with no
+/// configured interface, keeping the current user's identity.
+fn without_network(root: &Path) -> Vec<String> {
+    let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let meta = std::fs::metadata(root).unwrap();
+    let candidates = [
+        words("unshare --map-root-user --net --"),
+        // Hosts that forbid unprivileged user namespaces but allow sudo.
+        words(&format!(
+            "sudo -n unshare --net -- setpriv --reuid={} --regid={} --clear-groups --",
+            meta.uid(),
+            meta.gid()
+        )),
+    ];
+    candidates
+        .into_iter()
+        .find(|prefix| {
+            let mut probe = prefix[1..].to_vec();
+            probe.push("true".to_owned());
+            succeeds(&prefix[0], &probe)
+        })
+        .expect("this test needs `unshare --net`, unprivileged or through sudo")
+}
+
+#[test]
+fn runs_without_network_and_leaves_home_and_cwd_unchanged() {
+    let (_guard, root) = setup();
+    let (home, work) = (root.join("home"), root.join("work"));
+    std::fs::create_dir_all(home.join(".config/host")).unwrap();
+    std::fs::write(home.join(".config/host/settings.json"), b"{}").unwrap();
+    std::fs::write(home.join(".profile"), b"# mine\n").unwrap();
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("keep"), b"mine").unwrap();
+    let dir = work.join("cfg");
+    let before = (tree(&home, &dir), tree(&work, &dir));
+
+    let mut prefix = without_network(&root);
+    // Where strace exists, also require that no socket call is even attempted.
+    let trace = root.join("network.trace");
+    if succeeds("strace", &["-V".to_owned()]) {
+        prefix.extend(["strace", "-f", "-qq", "-e", "trace=%network", "-o"].map(str::to_owned));
+        prefix.push(trace.to_str().unwrap().to_owned());
+    }
+    let output = Command::new(&prefix[0])
+        .args(&prefix[1..])
+        .arg(env!("CARGO_BIN_EXE_rsia"))
+        .args(["init", "files", "--dir", "cfg"])
+        .current_dir(&work)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(listing(&dir).len(), 13);
+    assert_eq!((tree(&home, &dir), tree(&work, &dir)), before);
+    if let Ok(calls) = std::fs::read_to_string(&trace) {
+        assert!(!calls.contains('('), "{calls}");
+    }
+}
+
+#[test]
+fn the_printed_commands_start_serve() {
+    let (_guard, root) = setup();
+    // A working directory other users can read, and a path that needs quoting.
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = rsia(&work, &["init", "files", "--dir", "my cfg's $HOME"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text
+        .lines()
+        .skip_while(|line| *line != "Start the server with these two commands:")
+        .skip(1);
+    let prepare = lines.next().unwrap();
+    let serve = lines.next().unwrap();
+    assert!(prepare.starts_with("mkdir "), "{text}");
+    assert!(serve.starts_with("RSIA_"), "{text}");
+    assert_eq!(
+        listing(&work),
+        BTreeSet::from(["my cfg's $HOME".to_owned()])
+    );
+
+    let bin = Path::new(env!("CARGO_BIN_EXE_rsia")).parent().unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let shell = |script: &str| {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", script])
+            .current_dir(&work)
+            .env_clear()
+            .env("HOME", &work)
+            .env("PATH", &path);
+        command
+    };
+    assert!(shell(prepare).status().unwrap().success(), "{prepare}");
+    // The printed line as it is, plus a free port; `exec` so that the child can be killed.
+    let mut child = shell(&format!("exec env {serve} --bind 127.0.0.1:0"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -248,7 +383,12 @@ fn the_printed_command_starts_serve() {
     let mut tail = String::new();
     let _ = reader.read_to_string(&mut tail);
     assert!(listening, "{log}");
-    for token in tokens(&root.join("cfg")) {
+    let data_dir = work.join("my cfg's $HOME-data");
+    assert_eq!(mode(&data_dir), 0o700);
+    assert!(data_dir.join("rsia.sqlite3").is_file());
+    let dir = work.join("my cfg's $HOME");
+    assert_eq!(listing(&dir).len(), 13);
+    for token in tokens(&dir) {
         assert!(!log.contains(&token) && !tail.contains(&token));
     }
 }

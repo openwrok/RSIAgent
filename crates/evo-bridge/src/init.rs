@@ -19,6 +19,8 @@ pub const IDENTITIES_FILE: &str = "identities.json";
 pub const ADMIN_TOKEN_FILE: &str = "admin.token";
 /// Namespace written to the identities file (the `rsia serve` default).
 pub const NAMESPACE: &str = "default";
+/// Database file name inside the data directory that the next steps create.
+const DATA_FILE: &str = "rsia.sqlite3";
 /// The required tool set used when `--tools` is omitted.
 pub const REQUIRED_TOOLS: [Tool; 5] = [
     Tool::ClaudeCode,
@@ -106,12 +108,20 @@ impl FilesReport {
     #[must_use]
     pub fn next_steps(&self) -> String {
         let identities = quote(&self.identities_file.to_string_lossy());
+        // A sibling of `dir`, so that `dir` holds only the listed files. Serve
+        // refuses a data directory that other users can read.
+        let mut data_dir = self.dir.clone().into_os_string();
+        data_dir.push("-data");
+        let data_dir = PathBuf::from(data_dir);
+        let data = quote(&data_dir.join(DATA_FILE).to_string_lossy());
+        let data_dir = quote(&data_dir.to_string_lossy());
         format!(
             "Created {dir}\n\
              Admin token file: {admin}\n\
-             Start the server with:\n\
+             Start the server with these two commands:\n\
+             mkdir -m 0700 {data_dir}\n\
              RSIA_AGENT_IDENTITIES_FILE={identities} RSIA_ADMIN_TOKEN_SHA256={digest} \
-             rsia serve --namespace {NAMESPACE}\n\
+             rsia serve --namespace {NAMESPACE} --data {data}\n\
              Development context names (built into serve, no token files): {actors}\n",
             dir = self.dir.display(),
             admin = self.admin_token_file.display(),
@@ -350,6 +360,22 @@ mod tests {
                 assert!(names(&dir).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_non_empty_target_is_refused_before_anything_is_generated() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cfg");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("keep"), b"mine").unwrap();
+        let mut calls = 0;
+        let mut source = || {
+            calls += 1;
+            os_random_token()
+        };
+        let result = init_files_with(&dir, &REQUIRED_TOOLS, &mut source);
+        assert_eq!(result, Err(InitError::DirNotEmpty));
+        assert_eq!(calls, 0);
     }
 
     #[test]
