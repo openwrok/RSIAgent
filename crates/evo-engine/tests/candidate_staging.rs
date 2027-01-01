@@ -1546,7 +1546,7 @@ async fn pre_reservation_skill_capacity_probe_blocks_with_zero_reservations_and_
     let limit = evo_core::capacity::CapacityItem::Skill.limit();
 
     // Case 1: 1000/1000 skill slots occupied before job execution -> pre-first-reservation
-    // read-only probe blocks with skill_capacity_full, 0 reservations, 0 HTTP requests,
+    // read-only probe blocks with step_error_conflict, 0 reservations, 0 HTTP requests,
     // 0 stage facts, 0 candidate index rows, and KnownNone fee knowledge.
     let table_full = RoutingTable::named("n", "capfull", "scoring", &ROUTED_SLOTS, 200, 1_000_000);
     let world_full = paid_world(
@@ -1590,10 +1590,10 @@ async fn pre_reservation_skill_capacity_probe_blocks_with_zero_reservations_and_
     let job_id = submitted.identity().id.to_owned();
     let done = wait_terminal(&dispatcher_full, &world_full.admin, &job_id).await;
     assert_eq!(done.state, ManagementJobState::Blocked, "{done:?}");
-    assert_eq!(done.step, "skill_capacity_full", "{done:?}");
+    assert_eq!(done.step, "step_error_conflict", "{done:?}");
     assert_eq!(
         done.error_code.as_deref(),
-        Some("skill_capacity_full"),
+        Some("step_error_conflict"),
         "{done:?}"
     );
     assert!(done.result.is_none(), "{done:?}");
@@ -1842,7 +1842,7 @@ async fn terminal_staging_failure_after_paid_calls_uses_distinct_error_code_and_
     assert_eq!(still_full_done.state, ManagementJobState::Blocked);
     assert_eq!(
         still_full_done.error_code.as_deref(),
-        Some("skill_capacity_full")
+        Some("step_error_conflict")
     );
     let (calls_after_full_retry, charged_after_full_retry, _) =
         budget_call_counts_and_charges(&world.path).await;
