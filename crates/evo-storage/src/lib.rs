@@ -9283,6 +9283,8 @@ mod current_host_raw_tests {
 
 // A finite, ephemeral issuer. It does not modify Store/Session or grant a role.
 pub use owned_config_workspace::{OwnedConfigSnapshot, OwnedConfigWorkspace, OwnedWorkspaceError};
+#[cfg(feature = "test-seams")]
+pub use owned_config_workspace::{SnapshotSeam, SnapshotSeamGuard, install_snapshot_seam};
 mod owned_config_workspace {
     use evo_core::evaluation::config_precedence_generator::{
         ClosedCaseSelector, ConfigIntent, GeneratedConfigCase, KeyType, Layers, Template,
@@ -10433,17 +10435,86 @@ mod owned_config_workspace {
             }
         }
     }
+    /// Test-only snapshot alterations matching the target-decoupling refusal
+    /// cases (`plan2:D-97`, `plan2:H2-14`). Compiled only under `test-seams`.
+    #[cfg(feature = "test-seams")]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SnapshotSeam {
+        ExtraFile,
+        ReorderLayers,
+    }
+    #[cfg(feature = "test-seams")]
+    static SNAPSHOT_SEAM: std::sync::Mutex<Option<SnapshotSeam>> = std::sync::Mutex::new(None);
+    #[cfg(feature = "test-seams")]
+    #[derive(Debug)]
+    pub struct SnapshotSeamGuard(());
+    #[cfg(feature = "test-seams")]
+    impl Drop for SnapshotSeamGuard {
+        fn drop(&mut self) {
+            *SNAPSHOT_SEAM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    #[cfg(feature = "test-seams")]
+    pub fn install_snapshot_seam(seam: SnapshotSeam) -> SnapshotSeamGuard {
+        *SNAPSHOT_SEAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(seam);
+        SnapshotSeamGuard(())
+    }
+    #[cfg(feature = "test-seams")]
+    fn apply_snapshot_seam(mut snapshot: OwnedConfigSnapshot) -> OwnedConfigSnapshot {
+        let active = *SNAPSHOT_SEAM.lock().unwrap_or_else(|e| e.into_inner());
+        match active {
+            Some(SnapshotSeam::ExtraFile) => {
+                if let Some(first) = snapshot.files.first() {
+                    let extra = SnapshotFile {
+                        logical_id: "extra",
+                        source_path: "extra",
+                        format: first.format,
+                        bytes: first.bytes.clone(),
+                    };
+                    snapshot.files.push(extra);
+                }
+            }
+            Some(SnapshotSeam::ReorderLayers) => {
+                snapshot.files.reverse();
+            }
+            None => {}
+        }
+        snapshot
+    }
+    impl OwnedConfigWorkspace {
+        /// Whether [`Self::create`] accepts `(real_uid, effective_uid)` on this
+        /// platform (`plan2:H2-11`).
+        pub const fn uids_are_supported(real_uid: u32, effective_uid: u32) -> bool {
+            cfg!(any(target_os = "macos", target_os = "linux"))
+                && real_uid != 0
+                && real_uid == effective_uid
+        }
+
+        /// Thin OS UID fetch returning `(real_uid, effective_uid)`.
+        #[cfg(unix)]
+        pub fn current_process_uids() -> (u32, u32) {
+            (
+                rustix::process::getuid().as_raw(),
+                rustix::process::geteuid().as_raw(),
+            )
+        }
+
+        /// Non-Unix fallback UID pair (refused by [`Self::uids_are_supported`]).
+        #[cfg(not(unix))]
+        pub fn current_process_uids() -> (u32, u32) {
+            (0, 0)
+        }
+    }
     /// The UID of a process that may own a workspace.
     #[cfg(unix)]
     fn workspace_uid() -> WsResult<u32> {
         if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return Err(OwnedWorkspaceError::Unsupported("platform"));
         }
-        let uid = rustix::process::getuid().as_raw();
-        let effective = rustix::process::geteuid().as_raw();
+        let (uid, effective) = OwnedConfigWorkspace::current_process_uids();
         #[cfg(test)]
         let (uid, effective) = test_uids(uid, effective)?;
-        if uid == 0 || uid != effective {
+        if !OwnedConfigWorkspace::uids_are_supported(uid, effective) {
             return Err(OwnedWorkspaceError::Unsupported(
                 "real/effective UID must match and be nonzero",
             ));
@@ -10503,10 +10574,14 @@ mod owned_config_workspace {
             Ok(workspace)
         }
         pub fn read_once(&mut self) -> WsResult<OwnedConfigSnapshot> {
-            self.state
+            let snapshot = self
+                .state
                 .as_mut()
                 .ok_or(OwnedWorkspaceError::Identity("workspace finished"))?
-                .snapshot()
+                .snapshot()?;
+            #[cfg(feature = "test-seams")]
+            let snapshot = apply_snapshot_seam(snapshot);
+            Ok(snapshot)
         }
         pub fn finish(mut self) -> WsResult<()> {
             match self.state.take() {

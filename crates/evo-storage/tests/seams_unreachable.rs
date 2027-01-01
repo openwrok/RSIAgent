@@ -118,6 +118,10 @@ fn shipped_sources_do_not_open_a_store_with_seams() {
                 !text.contains("open_with_seams"),
                 "{relative} names open_with_seams"
             );
+            assert!(
+                !text.contains("install_snapshot_seam"),
+                "{relative} names install_snapshot_seam"
+            );
         } else {
             assert_eq!(
                 text.matches("open_with_seams").count(),
