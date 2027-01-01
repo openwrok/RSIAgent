@@ -275,6 +275,8 @@ def _write_init_marker_atomic(
 
 def build_hard_stop_config_from_run_config(
     cfg: Mapping[str, Any],
+    *,
+    require_fresh_origin_main: bool = False,
 ) -> tuple[Path, Any]:
     """Validate run config and build (fixed_eval_root, HardStopConfig) strictly from FIXED_EVAL_ROOT.
 
@@ -458,6 +460,13 @@ def build_hard_stop_config_from_run_config(
                 raise runner_mod.PreDispatchCheckError(
                     "run configuration requires 'repo_root' to load prior part_names from refs/remotes/origin/main"
                 )
+            if require_fresh_origin_main and not is_loopback:
+                try:
+                    main_dispatch_verify_mod.verify_repo_not_shallow_and_origin_main_fresh(
+                        Path(raw_repo_root)
+                    )
+                except main_dispatch_verify_mod.MainDispatchVerifyError as exc:
+                    raise runner_mod.PreDispatchCheckError(str(exc)) from exc
             try:
                 main_parts_by_seq, _ = main_dispatch_verify_mod.load_prior_part_names_from_main(
                     repo_root=Path(raw_repo_root),
@@ -860,7 +869,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     cfg = _load_run_config_json(args.config)
-    fixed_eval_root, ledger_cfg = build_hard_stop_config_from_run_config(cfg)
+    fixed_eval_root, ledger_cfg = build_hard_stop_config_from_run_config(
+        cfg,
+        require_fresh_origin_main=bool(args.init_ledger),
+    )
     is_loopback = _is_loopback_model_endpoint(cfg["model_endpoint"])
 
     if is_loopback:

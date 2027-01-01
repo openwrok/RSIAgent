@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -4844,6 +4845,621 @@ class MainDispatchVerifyTests(unittest.TestCase):
                 self.assertFalse(d_npm.allowed)
                 self.assertEqual(d_npm.http_status, 403)
                 self.assertIn("prior ledger-init.json", str(g_npm.refusal_error))
+
+    def test_external_prior_rebuilt_ledger_instance_id_refused_on_reregistration_renewal(
+        self,
+    ) -> None:
+        """Re-registration renewal (seq=2 in new dir) MUST refuse when external prior dir is rebuilt with a new ledger_instance_id."""
+        mp = self.mp
+        dl = self.dl
+
+        def _marker_json(cfg: Any, instance_id: str) -> str:
+            doc = dl.build_ledger_init_marker_payload(
+                cfg,
+                ledger_instance_id=instance_id,
+                authorization_seq=cfg.authorization_seq,
+                limit_digest=dl._compute_limit_digest(cfg),
+            )
+            return dl.canonical_jcs_bytes(doc).decode("utf-8") + "\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            lroot = tmp / "ledgers"
+            ldir1 = lroot / "reports" / "gate0" / "g0-prior-rb-1"
+            cfg1 = dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-prior-rb-1",
+                authorization_seq=1,
+                limit_total_usd_micros=10_000_000,
+                part_limits_usd_micros={"smoke": 1_000_000, "main": 9_000_000},
+                dispatches_path=ldir1 / "dispatches.jsonl",
+                inflight_log_path=ldir1 / "inflight.jsonl",
+                ledger_root=lroot,
+            )
+            ctx1 = mp.PreForwardContext(
+                bound_context=mp.BoundDispatchContext(
+                    budget_line="B-01",
+                    registration_id="g0-prior-rb-1",
+                    preimage=mp.ArmRunPreimage("g0-prior-rb-1", "c1", "Mem-Min", None, 0, 0),
+                    part="main",
+                    attempt_no=0,
+                    c_cap_usd_micros=1_000_000,
+                ),
+                reserve_u=50_000,
+            )
+            with dl.HardStopDispatchLedger.initialize_new(cfg1) as ld1:
+                inst1 = ld1.ledger_instance_id
+                assert isinstance(inst1, str)
+                dec1 = ld1.before_forward(ctx1)
+                self.assertTrue(dec1.allowed)
+                ld1.after_settle(
+                    ctx1,
+                    dec1.token,
+                    settled_usd_micros=100,
+                    settled_by="usage",
+                    terminal_reason="completed",
+                )
+                ld1.stop_dispatch(reason="reauth")
+                ld1.prior_sum()
+
+            orig_disp1_bytes = (ldir1 / "dispatches.jsonl").read_bytes()
+
+            ldir2 = lroot / "reports" / "gate0" / "g0-prior-rb-2"
+            cfg2 = dl.HardStopConfig(
+                budget_line="B-01",
+                registration_id="g0-prior-rb-2",
+                authorization_seq=2,
+                limit_total_usd_micros=10_000_000,
+                part_limits_usd_micros={"smoke": 1_000_000, "main": 9_000_000},
+                dispatches_path=ldir2 / "dispatches.jsonl",
+                inflight_log_path=ldir2 / "inflight.jsonl",
+                ledger_root=lroot,
+                prior_authorizations=(
+                    dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=ldir1 / "dispatches.jsonl",
+                        part_names=("main", "smoke"),
+                        registration_id="g0-prior-rb-1",
+                    ),
+                ),
+            )
+            with dl.HardStopDispatchLedger.initialize_new(cfg2) as ld2_init:
+                inst2 = ld2_init.ledger_instance_id
+                assert isinstance(inst2, str)
+
+            auth1_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-prior-rb-1", authorization_seq=1)
+            auth2_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-prior-rb-2", authorization_seq=2)
+            auth1_json = _make_auth_json(
+                budget_line="B-01",
+                registration_id="g0-prior-rb-1",
+                attempt=1,
+                authorization_seq=1,
+                limit_usd_micros=10_000_000,
+                part_limits={"smoke": 1_000_000, "main": 9_000_000},
+            )
+            auth2_json = _make_auth_json(
+                budget_line="B-01",
+                registration_id="g0-prior-rb-2",
+                attempt=1,
+                authorization_seq=2,
+                limit_usd_micros=10_000_000,
+                part_limits={"smoke": 1_000_000, "main": 9_000_000},
+            )
+            repo = tmp / "repo-prior-rb"
+            sha = _init_repo_with_files(
+                repo,
+                {
+                    auth1_rel: auth1_json,
+                    auth2_rel: auth2_json,
+                    "reports/gate0/g0-prior-rb-1/dispatches.jsonl": orig_disp1_bytes.decode("utf-8"),
+                    "reports/gate0/g0-prior-rb-1/ledger-init.json": _marker_json(cfg1, inst1),
+                    "reports/gate0/g0-prior-rb-2/ledger-init.json": _marker_json(cfg2, inst2),
+                },
+            )
+            ctx2 = mp.PreForwardContext(
+                bound_context=mp.BoundDispatchContext(
+                    budget_line="B-01",
+                    registration_id="g0-prior-rb-2",
+                    preimage=mp.ArmRunPreimage("g0-prior-rb-2", "c2", "Mem-Min", None, 0, 0),
+                    part="main",
+                    attempt_no=0,
+                    c_cap_usd_micros=1_000_000,
+                ),
+                reserve_u=50_000,
+            )
+
+            # Positive baseline: intact prior WAL with inst1 MUST allow and report checked_prior_markers.
+            with dl.HardStopDispatchLedger(cfg2) as ld2_ok:
+                ld2_ok.recover()
+                g_ok = self.mod.GuardedDispatchGate(ld2_ok, repo_root=repo, expected_main_commit=sha)
+                d_ok = g_ok.before_forward(ctx2)
+                self.assertTrue(d_ok.allowed, f"expected allow, got refusal={g_ok.refusal_error!r}")
+                assert g_ok.verification_report is not None
+                self.assertEqual(
+                    g_ok.verification_report["ledger_instance"]["checked_prior_markers"],
+                    ["reports/gate0/g0-prior-rb-1/ledger-init.json"],
+                )
+                g_ok.after_settle(
+                    ctx2,
+                    d_ok.token,
+                    settled_usd_micros=0,
+                    settled_by="usage",
+                    terminal_reason="http_error",
+                )
+
+            # Attack: rebuild external prior directory with a fresh WAL header (new ledger_instance_id),
+            # reproducing byte-identical dispatches.jsonl, budget_line, registration_id, authorization_seq, and limit_sha256!
+            shutil.rmtree(ldir1)
+            with dl.HardStopDispatchLedger.initialize_new(cfg1) as ld1_rebuilt:
+                inst1_rebuilt = ld1_rebuilt.ledger_instance_id
+                assert isinstance(inst1_rebuilt, str)
+                self.assertNotEqual(inst1_rebuilt, inst1)
+                dec1_rb = ld1_rebuilt.before_forward(ctx1)
+                self.assertTrue(dec1_rb.allowed)
+                ld1_rebuilt.after_settle(
+                    ctx1,
+                    dec1_rb.token,
+                    settled_usd_micros=100,
+                    settled_by="usage",
+                    terminal_reason="completed",
+                )
+                ld1_rebuilt.stop_dispatch(reason="reauth")
+                ld1_rebuilt.prior_sum()
+            self.assertEqual((ldir1 / "dispatches.jsonl").read_bytes(), orig_disp1_bytes)
+
+            with dl.HardStopDispatchLedger(cfg2) as ld2_attack:
+                ld2_attack.recover()
+                g_attack = self.mod.GuardedDispatchGate(
+                    ld2_attack, repo_root=repo, expected_main_commit=sha
+                )
+                d_attack = g_attack.before_forward(ctx2)
+                self.assertFalse(d_attack.allowed)
+                self.assertEqual(d_attack.http_status, 403)
+                self.assertEqual(d_attack.reason, "main_dispatch_mismatch")
+                err_text = str(g_attack.refusal_error)
+                self.assertIn("ledger_instance_id", err_text)
+                self.assertIn("reports/gate0/g0-prior-rb-1/ledger-init.json", err_text)
+
+    def test_pre_init_main_series_prior_parts_and_freshness_single_layer_rejections(
+        self,
+    ) -> None:
+        """Single-layer tests for all load_prior_part_names_from_main, verify_main_authorization_series_for_init, shallow, and stale-origin rejections."""
+        dl = self.dl
+        env = _git_env()
+
+        def _init_repo_with_origin(
+            work_dir: Path, bare_dir: Path, files: dict[str, str]
+        ) -> str:
+            bare_dir.mkdir(parents=True, exist_ok=True)
+            work_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "--bare", "-b", "main", "-q", str(bare_dir)], env=env, check=True)
+            subprocess.run(["git", "init", "-b", "main", "-q", str(work_dir)], env=env, check=True)
+            for rel_p, content in files.items():
+                fp = work_dir / rel_p
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_dir), "add", "-A"], env=env, check=True)
+            subprocess.run(["git", "-C", str(work_dir), "commit", "-q", "-m", "init"], env=env, check=True)
+            subprocess.run(["git", "-C", str(work_dir), "remote", "add", "origin", str(bare_dir)], env=env, check=True)
+            subprocess.run(["git", "-C", str(work_dir), "push", "-q", "origin", "main"], env=env, check=True)
+            subprocess.run(["git", "-C", str(work_dir), "fetch", "-q", "origin"], env=env, check=True)
+            return subprocess.run(
+                ["git", "-C", str(work_dir), "rev-parse", "refs/remotes/origin/main"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+        def _mk_cfg(
+            lroot: Path,
+            *,
+            budget_line: str = "B-01",
+            reg_id: str | None = "g0-s1",
+            seq: int = 1,
+            limit_total: int = 10_000_000,
+            parts: dict[str, int] | None = None,
+            priors: tuple[Any, ...] = (),
+        ) -> Any:
+            p_map = {"smoke": 1_000_000, "main": 9_000_000} if parts is None else parts
+            rel_dir = dl.expected_dispatch_relative_dir(budget_line, reg_id)
+            ldir = lroot / rel_dir
+            return dl.HardStopConfig(
+                budget_line=budget_line,
+                registration_id=reg_id,
+                authorization_seq=seq,
+                limit_total_usd_micros=limit_total,
+                part_limits_usd_micros=p_map,
+                dispatches_path=ldir / "dispatches.jsonl",
+                inflight_log_path=ldir / "inflight.jsonl",
+                ledger_root=lroot,
+                prior_authorizations=priors,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            lroot = tmp / "ledgers"
+
+            # ---- Part A: load_prior_part_names_from_main (2 checks + positive control) ----
+            auth1_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-p1-real", authorization_seq=1)
+            auth1_json = _make_auth_json(
+                budget_line="B-01",
+                registration_id="g0-p1-real",
+                attempt=1,
+                authorization_seq=1,
+                limit_usd_micros=10_000_000,
+                part_limits={"smoke": 1_000_000, "main": 9_000_000},
+            )
+            auth2_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-p2-cur", authorization_seq=2)
+            auth2_json = _make_auth_json(
+                budget_line="B-01",
+                registration_id="g0-p2-cur",
+                attempt=1,
+                authorization_seq=2,
+                limit_usd_micros=10_000_000,
+                part_limits={"smoke": 1_000_000, "main": 9_000_000},
+            )
+            repo_a = tmp / "repo-a"
+            _init_repo_with_origin(repo_a, tmp / "bare-a.git", {auth1_rel: auth1_json})
+            (repo_a / auth2_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo_a / auth2_rel).write_text(auth2_json, encoding="utf-8")
+
+            # Positive control.
+            parts_ok, _ = self.mod.load_prior_part_names_from_main(
+                repo_root=repo_a,
+                budget_line="B-01",
+                registration_id="g0-p2-cur",
+                authorization_seq=2,
+                authorization_file=auth2_rel,
+                prior_entries=[(1, "g0-p1-real")],
+            )
+            self.assertEqual(parts_ok, {1: ("main", "smoke")})
+
+            # A1a: missing prior seq on origin/main (0 matches).
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "expected exactly 1 prior authorization file for seq=2.*found 0",
+            ):
+                self.mod.load_prior_part_names_from_main(
+                    repo_root=repo_a,
+                    budget_line="B-01",
+                    registration_id="g0-p2-cur",
+                    authorization_seq=2,
+                    authorization_file=auth2_rel,
+                    prior_entries=[(2, "g0-p2-cur")],
+                )
+
+            # A1b: duplicate prior seq=1 in same series on origin/main (2 matches).
+            repo_a_dup = tmp / "repo-a-dup"
+            auth1_dup_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-p1-dup", authorization_seq=1)
+            auth1_dup_json = _make_auth_json(
+                budget_line="B-01",
+                registration_id="g0-p1-dup",
+                attempt=1,
+                authorization_seq=1,
+                limit_usd_micros=10_000_000,
+                part_limits={"smoke": 1_000_000, "main": 9_000_000},
+            )
+            _init_repo_with_origin(
+                repo_a_dup,
+                tmp / "bare-a-dup.git",
+                {auth1_rel: auth1_json, auth1_dup_rel: auth1_dup_json},
+            )
+            (repo_a_dup / auth2_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo_a_dup / auth2_rel).write_text(auth2_json, encoding="utf-8")
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "expected exactly 1 prior authorization file for seq=1.*found 2",
+            ):
+                self.mod.load_prior_part_names_from_main(
+                    repo_root=repo_a_dup,
+                    budget_line="B-01",
+                    registration_id="g0-p2-cur",
+                    authorization_seq=2,
+                    authorization_file=auth2_rel,
+                    prior_entries=[(1, "g0-p1-real")],
+                )
+
+            # A2: prior registration_id mismatch on origin/main.
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "has registration_id='g0-p1-real', expected 'g0-p1-wrong'",
+            ):
+                self.mod.load_prior_part_names_from_main(
+                    repo_root=repo_a,
+                    budget_line="B-01",
+                    registration_id="g0-p2-cur",
+                    authorization_seq=2,
+                    authorization_file=auth2_rel,
+                    prior_entries=[(1, "g0-p1-wrong")],
+                )
+
+            # ---- Part B: verify_main_authorization_series_for_init (7 checks + positive control) ----
+            prior1_spec_ok = dl.PriorAuthorizationSpec(
+                authorization_seq=1,
+                dispatches_path=lroot / "reports" / "gate0" / "g0-p1-real" / "dispatches.jsonl",
+                part_names=("main", "smoke"),
+                registration_id="g0-p1-real",
+            )
+            cfg2_valid = _mk_cfg(
+                lroot, reg_id="g0-p2-cur", seq=2, priors=(prior1_spec_ok,)
+            )
+            res_ok = self.mod.verify_main_authorization_series_for_init(
+                repo_root=repo_a,
+                config=cfg2_valid,
+                authorization_file=auth2_rel,
+                require_marker_absent_on_main=True,
+            )
+            self.assertFalse(res_ok["authorization_on_main"])
+            self.assertFalse(res_ok["marker_on_main"])
+
+            # B1: current_path mismatch when auth IS on origin/main.
+            cfg1_on_main = _mk_cfg(lroot, reg_id="g0-p1-real", seq=1)
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "does not match refs/remotes/origin/main authorization path",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=repo_a,
+                    config=cfg1_on_main,
+                    authorization_file="eval/gate0/g0-p1-real/wrong-file.json",
+                    require_marker_absent_on_main=True,
+                )
+
+            # B2: local authorization identity mismatch (budget_line, registration_id, authorization_seq).
+            for field_name, bad_kwargs in (
+                ("budget_line", {"budget_line": "B-12", "registration_id": "g0-id-chk", "attempt": 2, "authorization_seq": 1}),
+                ("registration_id", {"budget_line": "B-01", "registration_id": "g0-other", "attempt": 2, "authorization_seq": 1}),
+                ("authorization_seq", {"budget_line": "B-01", "registration_id": "g0-id-chk", "attempt": 2, "authorization_seq": 2}),
+            ):
+                with self.subTest(local_identity_mismatch=field_name):
+                    bad_rel = f"eval/gate0/g0-id-chk/bad-{field_name}.json"
+                    (repo_a / bad_rel).parent.mkdir(parents=True, exist_ok=True)
+                    (repo_a / bad_rel).write_text(
+                        _make_auth_json(
+                            limit_usd_micros=10_000_000,
+                            part_limits={"smoke": 1_000_000, "main": 9_000_000},
+                            **bad_kwargs,
+                        ),
+                        encoding="utf-8",
+                    )
+                    cfg_id = _mk_cfg(lroot, reg_id="g0-id-chk", seq=1)
+                    with self.assertRaisesRegex(
+                        self.mod.MainDispatchMismatchError,
+                        "authorization identity does not match ledger config",
+                    ):
+                        self.mod.verify_main_authorization_series_for_init(
+                            repo_root=repo_a,
+                            config=cfg_id,
+                            authorization_file=bad_rel,
+                            require_marker_absent_on_main=True,
+                        )
+
+            # B3: same (series, seq) already occupied on origin/main by a different registration_id.
+            occ_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-p1-intruder", authorization_seq=1)
+            (repo_a / occ_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo_a / occ_rel).write_text(
+                _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="g0-p1-intruder",
+                    attempt=1,  # Same series (B-01, attempt=1), seq=1 occupied by g0-p1-real on origin/main!
+                    authorization_seq=1,
+                    limit_usd_micros=10_000_000,
+                    part_limits={"smoke": 1_000_000, "main": 9_000_000},
+                ),
+                encoding="utf-8",
+            )
+            cfg_occ = _mk_cfg(lroot, reg_id="g0-p1-intruder", seq=1)
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "already has authorization seq=1 on refs/remotes/origin/main",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=repo_a,
+                    config=cfg_occ,
+                    authorization_file=occ_rel,
+                    require_marker_absent_on_main=True,
+                )
+
+            # B4: limit_usd_micros mismatch (identity & parts match config exactly).
+            lim_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-lim-bad", authorization_seq=1)
+            (repo_a / lim_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo_a / lim_rel).write_text(
+                _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="g0-lim-bad",
+                    attempt=3,
+                    authorization_seq=1,
+                    limit_usd_micros=12_000_000,
+                    part_limits={"smoke": 1_000_000, "main": 9_000_000},
+                ),
+                encoding="utf-8",
+            )
+            cfg_lim = _mk_cfg(lroot, reg_id="g0-lim-bad", seq=1, limit_total=10_000_000)
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "limit_usd_micros=12000000 does not match ledger config limit_total_usd_micros=10000000",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=repo_a,
+                    config=cfg_lim,
+                    authorization_file=lim_rel,
+                    require_marker_absent_on_main=True,
+                )
+
+            # B5: parts mismatch (identity & limit_usd_micros match config exactly).
+            parts_rel = _auth_rel_path(budget_line="B-01", registration_id="g0-parts-bad", authorization_seq=1)
+            (repo_a / parts_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo_a / parts_rel).write_text(
+                _make_auth_json(
+                    budget_line="B-01",
+                    registration_id="g0-parts-bad",
+                    attempt=4,
+                    authorization_seq=1,
+                    limit_usd_micros=10_000_000,
+                    part_limits={"smoke": 2_000_000, "main": 8_000_000},
+                ),
+                encoding="utf-8",
+            )
+            cfg_parts = _mk_cfg(
+                lroot,
+                reg_id="g0-parts-bad",
+                seq=1,
+                limit_total=10_000_000,
+                parts={"smoke": 1_000_000, "main": 9_000_000},
+            )
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "authorization parts .* do not match ledger config part_limits_usd_micros",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=repo_a,
+                    config=cfg_parts,
+                    authorization_file=parts_rel,
+                    require_marker_absent_on_main=True,
+                )
+
+            # B6: prior registration_id mismatch against origin/main.
+            cfg2_wrong_preg = _mk_cfg(
+                lroot,
+                reg_id="g0-p2-cur",
+                seq=2,
+                priors=(
+                    dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=lroot / "reports" / "gate0" / "g0-p1-wrong" / "dispatches.jsonl",
+                        part_names=("main", "smoke"),
+                        registration_id="g0-p1-wrong",
+                    ),
+                ),
+            )
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "has registration_id='g0-p1-real', expected 'g0-p1-wrong'",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=repo_a,
+                    config=cfg2_wrong_preg,
+                    authorization_file=auth2_rel,
+                    require_marker_absent_on_main=True,
+                )
+
+            # B7: prior part_names mismatch against origin/main.
+            cfg2_wrong_pparts = _mk_cfg(
+                lroot,
+                reg_id="g0-p2-cur",
+                seq=2,
+                priors=(
+                    dl.PriorAuthorizationSpec(
+                        authorization_seq=1,
+                        dispatches_path=lroot / "reports" / "gate0" / "g0-p1-real" / "dispatches.jsonl",
+                        part_names=("main",),
+                        registration_id="g0-p1-real",
+                    ),
+                ),
+            )
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "prior seq=1 part_names do not match",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=repo_a,
+                    config=cfg2_wrong_pparts,
+                    authorization_file=auth2_rel,
+                    require_marker_absent_on_main=True,
+                )
+
+            # ---- Part C: shallow clone, stale origin/main, missing origin, & unsafe origin config ----
+            # C1: stale refs/remotes/origin/main (bare origin advances without fetch in repo_a).
+            pusher = tmp / "pusher-a"
+            subprocess.run(["git", "clone", "-q", str(tmp / "bare-a.git"), str(pusher)], env=env, check=True)
+            (pusher / "note.txt").write_text("remote-advanced\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(pusher), "add", "note.txt"], env=env, check=True)
+            subprocess.run(["git", "-C", str(pusher), "commit", "-q", "-m", "advance remote main"], env=env, check=True)
+            subprocess.run(["git", "-C", str(pusher), "push", "-q", "origin", "main"], env=env, check=True)
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchMismatchError,
+                "refs/remotes/origin/main is stale.*git fetch origin main",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=repo_a,
+                    config=cfg2_valid,
+                    authorization_file=auth2_rel,
+                    require_marker_absent_on_main=True,
+                )
+            # After git fetch origin, freshness passes again.
+            subprocess.run(["git", "-C", str(repo_a), "fetch", "-q", "origin"], env=env, check=True)
+            self.mod.verify_main_authorization_series_for_init(
+                repo_root=repo_a,
+                config=cfg2_valid,
+                authorization_file=auth2_rel,
+                require_marker_absent_on_main=True,
+            )
+
+            # C2: real shallow clone (git clone --depth=1) MUST be refused with unshallow/fetch guidance.
+            shallow_repo = tmp / "shallow-a"
+            subprocess.run(
+                ["git", "clone", "--depth=1", "-q", f"file://{tmp / 'bare-a.git'}", str(shallow_repo)],
+                env=env,
+                check=True,
+            )
+            (shallow_repo / auth2_rel).parent.mkdir(parents=True, exist_ok=True)
+            (shallow_repo / auth2_rel).write_text(auth2_json, encoding="utf-8")
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchUnreadableError,
+                "shallow clone.*git fetch --unshallow",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=shallow_repo,
+                    config=cfg2_valid,
+                    authorization_file=auth2_rel,
+                    require_marker_absent_on_main=True,
+                )
+
+            # C3: repo with NO origin remote configured MUST be refused fail-closed.
+            repo_no_origin = tmp / "repo-no-origin"
+            _init_repo_with_files(repo_no_origin, {auth1_rel: auth1_json})
+            (repo_no_origin / auth2_rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo_no_origin / auth2_rel).write_text(auth2_json, encoding="utf-8")
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchUnreadableError,
+                "remote 'origin' URL is missing.*git fetch origin main",
+            ):
+                self.mod.verify_main_authorization_series_for_init(
+                    repo_root=repo_no_origin,
+                    config=cfg2_valid,
+                    authorization_file=auth2_rel,
+                    require_marker_absent_on_main=True,
+                )
+
+            # C4: forbidden local git config overrides and unsafe origin URLs MUST be refused.
+            repo_bad_cfg = tmp / "repo-bad-cfg"
+            _init_repo_with_origin(repo_bad_cfg, tmp / "bare-bad-cfg.git", {auth1_rel: auth1_json})
+            subprocess.run(
+                ["git", "-C", str(repo_bad_cfg), "config", "--local", "core.sshCommand", "echo pwn"],
+                env=env,
+                check=True,
+            )
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchUnreadableError,
+                "forbidden local git config override 'core.sshcommand'",
+            ):
+                self.mod.verify_repo_not_shallow_and_origin_main_fresh(repo_bad_cfg)
+            subprocess.run(
+                ["git", "-C", str(repo_bad_cfg), "config", "--local", "--unset", "core.sshCommand"],
+                env=env,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_bad_cfg), "remote", "set-url", "origin", "ext::sh -c true"],
+                env=env,
+                check=True,
+            )
+            with self.assertRaisesRegex(
+                self.mod.MainDispatchUnreadableError,
+                "unsafe or unsupported remote 'origin' URL",
+            ):
+                self.mod.verify_repo_not_shallow_and_origin_main_fresh(repo_bad_cfg)
 
 
 if __name__ == "__main__":

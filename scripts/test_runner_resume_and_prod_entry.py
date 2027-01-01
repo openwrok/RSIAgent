@@ -76,6 +76,13 @@ def _sample_prices() -> dict[str, Any]:
     }
 
 
+def _sync_origin_main(repo: Path) -> str:
+    """Push current main to local bare origin and fetch so refs/remotes/origin/main is fresh."""
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "fetch", "-q", "origin")
+    return _git(repo, "rev-parse", "refs/remotes/origin/main")
+
+
 def _make_git_auth_repo(
     root: Path,
     *,
@@ -85,7 +92,10 @@ def _make_git_auth_repo(
     part_main: int = 40_000_000,
 ) -> tuple[Path, str, str]:
     repo = root / "auth-repo"
+    bare = root / "auth-origin.git"
     repo.mkdir(parents=True, exist_ok=True)
+    bare.mkdir(parents=True, exist_ok=True)
+    _git(bare, "init", "--bare", "-b", "main", "-q")
     _git(repo, "init", "-b", "main")
     (repo / "governance").mkdir()
     (repo / "governance" / "host-config-paths.txt").write_bytes(
@@ -111,8 +121,8 @@ def _make_git_auth_repo(
     auth_path.write_text(json.dumps(auth_doc, indent=2) + "\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "initial budget auth")
-    sha = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "update-ref", "refs/remotes/origin/main", sha)
+    _git(repo, "remote", "add", "origin", str(bare))
+    sha = _sync_origin_main(repo)
     return repo, sha, auth_rel
 
 
@@ -133,9 +143,7 @@ def _commit_marker_for_ledger(auth_repo: Path, dl_mod: Any, ledger: Any) -> str:
     target.write_bytes(dl_mod.canonical_jcs_bytes(doc) + b"\n")
     _git(auth_repo, "add", rel)
     _git(auth_repo, "commit", "-m", f"commit ledger-init marker for {cfg.registration_id}")
-    sha = _git(auth_repo, "rev-parse", "HEAD")
-    _git(auth_repo, "update-ref", "refs/remotes/origin/main", sha)
-    return sha
+    return _sync_origin_main(auth_repo)
 
 
 def _make_task_repo(root: Path, name: str = "task-repo") -> tuple[Path, str]:
@@ -2965,8 +2973,7 @@ raise SystemExit(int(st["rc"]))
             marker_in_repo.write_bytes(Path(init_out["init_marker_path"]).read_bytes())
             _git(auth_repo, "add", init_out["main_init_marker_rel_path"])
             _git(auth_repo, "commit", "-m", "commit fixedroot ledger-init marker")
-            active_main_sha[0] = _git(auth_repo, "rev-parse", "HEAD")
-            _git(auth_repo, "update-ref", "refs/remotes/origin/main", active_main_sha[0])
+            active_main_sha[0] = _sync_origin_main(auth_repo)
 
             # Run 1 from dir_a: recovers initialized ledger under FIXED_LEDGER_ROOT and spends 18_000 micros.
             with contextlib.redirect_stdout(io.StringIO()):
@@ -3115,8 +3122,7 @@ raise SystemExit(int(st["rc"]))
                 if commit_on_main:
                     _git(auth_repo, "add", use_auth_rel)
                     _git(auth_repo, "commit", "-m", f"commit auth {reg_id} seq={auth_seq}")
-                    new_sha = _git(auth_repo, "rev-parse", "HEAD")
-                    _git(auth_repo, "update-ref", "refs/remotes/origin/main", new_sha)
+                    _sync_origin_main(auth_repo)
             cfg = self._base_cli_run_config(
                 work_dir=root / f"work-{name}",
                 auth_repo=auth_repo,
@@ -4247,8 +4253,7 @@ raise SystemExit(int(st["rc"]))
             main_m_path.write_text(marker_p.read_text(encoding="utf-8"), encoding="utf-8")
             _git(auth_repo, "add", "reports/gate0/g0-l2-1/ledger-init.json")
             _git(auth_repo, "commit", "-m", "commit seq1 ledger-init marker")
-            sha_with_marker = _git(auth_repo, "rev-parse", "HEAD")
-            _git(auth_repo, "update-ref", "refs/remotes/origin/main", sha_with_marker)
+            sha_with_marker = _sync_origin_main(auth_repo)
 
             # First test item 5 direct factory & gate calls BEFORE deleting local marker:
             # Delete local ledger dir while keeping local marker, call initialize_new() directly ->
@@ -4352,8 +4357,7 @@ raise SystemExit(int(st["rc"]))
             )
             _git(auth_repo, "add", auth_sup_s2_rel)
             _git(auth_repo, "commit", "-m", "commit attempt=7 seq=2 auth without marker")
-            sha_sup = _git(auth_repo, "rev-parse", "HEAD")
-            _git(auth_repo, "update-ref", "refs/remotes/origin/main", sha_sup)
+            sha_sup = _sync_origin_main(auth_repo)
 
             auth_sup_s1_rel = "eval/gate0/g0-sup-s1/budget-auth-gate0-g0-sup-s1.json"
             auth_sup_s1_p = auth_repo / auth_sup_s1_rel
@@ -4499,8 +4503,7 @@ raise SystemExit(int(st["rc"]))
             )
             _git(auth_repo, "add", auth_sp_rel, disp_sp_rel)
             _git(auth_repo, "commit", "-m", "commit spent dispatches without marker")
-            sha_sp = _git(auth_repo, "rev-parse", "HEAD")
-            _git(auth_repo, "update-ref", "refs/remotes/origin/main", sha_sp)
+            sha_sp = _sync_origin_main(auth_repo)
             cfg_sp = json.loads(json.dumps(cfg1))
             cfg_sp["registration_id"] = "g0-spent-nomarker"
             cfg_sp["authorization_file"] = auth_sp_rel
@@ -4510,6 +4513,223 @@ raise SystemExit(int(st["rc"]))
             with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "already contains spend"):
                 self.run_eval.main(["--config", str(cfg_sp_p), "--init-ledger"])
             self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-spent-nomarker").exists())
+
+    def test_init_ledger_main_checks_on_already_backfill_resume_and_stale_shallow_refusal(
+        self,
+    ) -> None:
+        """--init-ledger enforces origin/main checks on already_initialized, marker_backfilled, resumed_initialized, and refuses stale origin/main & shallow clones."""
+        import contextlib, io
+
+        root = self._make_owned_temp_base("rsia-init-checks-")
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        auth_repo, main_sha, _auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-base-1", limit_total=10_045_000, part_main=45_000
+        )
+        bare_origin = root / "auth-origin.git"
+
+        def _write_auth_and_cfg(
+            name: str,
+            *,
+            reg_id: str,
+            attempt: int,
+            auth_seq: int = 1,
+            priors: list[dict[str, Any]] | None = None,
+            commit_on_main: bool = True,
+            use_repo_root: Path | None = None,
+        ) -> tuple[Path, str]:
+            target_repo = auth_repo if use_repo_root is None else use_repo_root
+            sfx = "" if auth_seq == 1 else f"-s{auth_seq}"
+            a_rel = f"eval/gate0/{reg_id}/budget-auth-gate0-{reg_id}{sfx}.json"
+            a_path = target_repo / a_rel
+            a_path.parent.mkdir(parents=True, exist_ok=True)
+            a_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "rsia.budget_authorization.v1",
+                        "budget_line": "B-01",
+                        "attempt": attempt,
+                        "registration_id": reg_id,
+                        "authorization_seq": auth_seq,
+                        "limit_usd_micros": 10_045_000,
+                        "parts": [
+                            {"part": "canary", "limit_usd_micros": 4_000_000},
+                            {"part": "main", "limit_usd_micros": 45_000},
+                            {"part": "pilot", "limit_usd_micros": 4_000_000},
+                            {"part": "smoke", "limit_usd_micros": 2_000_000},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            if commit_on_main:
+                _git(target_repo, "add", a_rel)
+                _git(target_repo, "commit", "-m", f"commit auth {reg_id}")
+                _sync_origin_main(target_repo)
+            cfg = self._base_cli_run_config(
+                work_dir=root / f"work-{name}",
+                auth_repo=target_repo,
+                main_sha=main_sha,
+                auth_rel=a_rel,
+                task_repo=task_repo,
+                base_commit=base_commit,
+                cfg_dir=cfg_dir,
+                hook_sha=hook_sha,
+                agent_tok=agent_tok,
+                exp_ans=exp_ans,
+                endpoint="https://api.example.invalid/v1/messages",
+                allowlist=["api.example.invalid"],
+                reg_id=reg_id,
+                limit_total=10_045_000,
+                part_main=45_000,
+            )
+            cfg["ledger"]["authorization_seq"] = auth_seq
+            if priors is not None:
+                cfg["ledger"]["prior_authorizations"] = priors
+            cfg_p = root / f"cfg-{name}.json"
+            cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+            return cfg_p, a_rel
+
+        patch_stack, roots = self._patch_fixed_roots(root, create_persistent_roots=True)
+        fixed_ledger_root = roots["fixed_ledger_root"]
+        fixed_init_root = roots["fixed_init_root"]
+
+        with patch_stack:
+            # 1) run_eval.py already_initialized path: local ledger + local marker intact,
+            #    but origin/main ledger-init.json has a DIFFERENT ledger_instance_id -> MUST REFUSE!
+            cfg_alr, _ = _write_auth_and_cfg("alr", reg_id="g0-alr-1", attempt=11)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_alr), "--init-ledger"]), 0)
+            local_m_alr = fixed_init_root / "reports" / "gate0" / "g0-alr-1" / "ledger-init.json"
+            local_doc_alr = json.loads(local_m_alr.read_text(encoding="utf-8"))
+            other_inst = ("0" if local_doc_alr["ledger_instance_id"][0] != "0" else "1") + local_doc_alr["ledger_instance_id"][1:]
+            bad_main_m_alr = dict(local_doc_alr, ledger_instance_id=other_inst)
+            main_m_alr = auth_repo / "reports" / "gate0" / "g0-alr-1" / "ledger-init.json"
+            main_m_alr.parent.mkdir(parents=True, exist_ok=True)
+            main_m_alr.write_bytes(self.dl.canonical_jcs_bytes(bad_main_m_alr) + b"\n")
+            _git(auth_repo, "add", "reports/gate0/g0-alr-1/ledger-init.json")
+            _git(auth_repo, "commit", "-m", "commit conflicting marker for g0-alr-1")
+            _sync_origin_main(auth_repo)
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_instance_id"):
+                self.run_eval.main(["--config", str(cfg_alr), "--init-ledger"])
+
+            # 2) run_eval.py marker_backfilled path: local ledger intact, local marker deleted,
+            #    but origin/main ledger-init.json has a DIFFERENT ledger_instance_id -> MUST REFUSE without writing local marker!
+            local_m_alr.unlink()
+            self.assertFalse(os.path.lexists(local_m_alr))
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_instance_id"):
+                self.run_eval.main(["--config", str(cfg_alr), "--init-ledger"])
+            self.assertFalse(
+                os.path.lexists(local_m_alr),
+                "marker_backfilled path must not write local marker when origin/main check fails",
+            )
+
+            # 3) run_eval.py resumed_initialized path: provably interrupted zero-spend init (sentinel + empty dispatches),
+            #    but origin/main ALREADY has ledger-init.json -> MUST REFUSE without resuming!
+            cfg_res, _ = _write_auth_and_cfg("res", reg_id="g0-res-1", attempt=12)
+            res_dir = fixed_ledger_root / "reports" / "gate0" / "g0-res-1"
+            res_marker = fixed_init_root / "reports" / "gate0" / "g0-res-1" / "ledger-init.json"
+            orig_init_new = self.dl.HardStopDispatchLedger.initialize_new
+
+            def _interrupt_after_dispatches(config: Any, **kw: Any) -> Any:
+                def _hook(stage: str) -> None:
+                    if stage == "after_fsync:init_dispatches":
+                        raise RuntimeError("interrupted after init_dispatches")
+
+                return orig_init_new(config, _write_hook=_hook)
+
+            with mock.patch.object(
+                self.dl.HardStopDispatchLedger, "initialize_new", side_effect=_interrupt_after_dispatches
+            ):
+                with self.assertRaisesRegex(RuntimeError, "interrupted after init_dispatches"):
+                    self.run_eval.main(["--config", str(cfg_res), "--init-ledger"])
+            _, hcfg_res = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(cfg_res.read_text(encoding="utf-8"))
+            )
+            prov_res, _, _ = self.dl.HardStopDispatchLedger._can_prove_interrupted_zero_spend_init(hcfg_res)
+            self.assertTrue(prov_res)
+            self.assertFalse(os.path.lexists(res_marker))
+            # Commit a registered ledger-init.json for g0-res-1 on origin/main.
+            main_m_res = auth_repo / "reports" / "gate0" / "g0-res-1" / "ledger-init.json"
+            main_m_res.parent.mkdir(parents=True, exist_ok=True)
+            main_m_res_doc = self.dl.build_ledger_init_marker_payload(
+                hcfg_res,
+                ledger_instance_id=self.dl.generate_ledger_instance_id(),
+                authorization_seq=1,
+                limit_digest=self.dl._compute_limit_digest(hcfg_res),
+            )
+            main_m_res.write_bytes(self.dl.canonical_jcs_bytes(main_m_res_doc) + b"\n")
+            _git(auth_repo, "add", "reports/gate0/g0-res-1/ledger-init.json")
+            _git(auth_repo, "commit", "-m", "commit marker for g0-res-1 on main")
+            _sync_origin_main(auth_repo)
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
+                self.run_eval.main(["--config", str(cfg_res), "--init-ledger"])
+            self.assertFalse((res_dir / "inflight.jsonl").exists())
+            self.assertFalse(os.path.lexists(res_marker))
+
+            # 4) Stale refs/remotes/origin/main at --init-ledger (both seq=1 and seq=2):
+            #    Advance bare origin from a separate clone without running git fetch in auth_repo!
+            cfg_stale1, _ = _write_auth_and_cfg("stale1", reg_id="g0-stale-1", attempt=13, commit_on_main=False)
+            cfg_stale2, _ = _write_auth_and_cfg(
+                "stale2",
+                reg_id="g0-stale-2",
+                attempt=14,
+                auth_seq=2,
+                priors=[{"authorization_seq": 1, "registration_id": "g0-unfetched-p1"}],
+                commit_on_main=False,
+            )
+            pusher = root / "remote-pusher"
+            _git(root, "clone", "-q", str(bare_origin), str(pusher))
+            (pusher / "remote-advance.txt").write_text("ahead\n", encoding="utf-8")
+            _git(pusher, "add", "remote-advance.txt")
+            _git(pusher, "commit", "-m", "advance origin main")
+            _git(pusher, "push", "-q", "origin", "main")
+
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "refs/remotes/origin/main is stale.*git fetch origin main"
+            ):
+                self.run_eval.main(["--config", str(cfg_stale1), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-stale-1").exists())
+
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "refs/remotes/origin/main is stale.*git fetch origin main"
+            ):
+                self.run_eval.main(["--config", str(cfg_stale2), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-stale-2").exists())
+
+            # Fetching origin resolves staleness and lets --init-ledger succeed.
+            _git(auth_repo, "fetch", "-q", "origin")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_stale1), "--init-ledger"]), 0)
+
+            # 5) Real shallow clone at --init-ledger MUST refuse until unshallowed!
+            shallow_repo = root / "shallow-auth-repo"
+            _git(root, "clone", "--depth=1", "-q", f"file://{bare_origin}", str(shallow_repo))
+            cfg_sh, _ = _write_auth_and_cfg(
+                "shallow",
+                reg_id="g0-shallow-1",
+                attempt=15,
+                commit_on_main=False,
+                use_repo_root=shallow_repo,
+            )
+            with self.assertRaisesRegex(
+                self.runner.PreDispatchCheckError, "shallow clone.*git fetch --unshallow"
+            ):
+                self.run_eval.main(["--config", str(cfg_sh), "--init-ledger"])
+            self.assertFalse((fixed_ledger_root / "reports" / "gate0" / "g0-shallow-1").exists())
+
+            _git(shallow_repo, "fetch", "--unshallow", "-q", "origin")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_eval.main(["--config", str(cfg_sh), "--init-ledger"]), 0)
 
     def test_zzz_real_host_fixed_roots_untouched_after_suite(self) -> None:
         """Test (k): real /var/lib/rsia-eval-ledger, /var/lib/rsia-eval-ledger-init, and /var/tmp/rsia-eval-root/ledger existence matches pre-suite snapshot."""

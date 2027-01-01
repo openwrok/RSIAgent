@@ -181,6 +181,31 @@ class DispatchVerificationTarget:
             raise ValueError("allow_current_seq_rows must be a bool")
 
 
+_FORBIDDEN_REMOTE_GIT_CONFIG_KEYS = frozenset(
+    {
+        "core.hookspath",
+        "core.fsmonitor",
+        "core.sshcommand",
+        "core.attributesfile",
+        "core.askpass",
+        "http.sslverify",
+        "http.proxy",
+        "http.extraheader",
+        "http.cookiefile",
+        "remote.origin.uploadpack",
+        "remote.origin.receivepack",
+        "remote.origin.proxy",
+    }
+)
+_FORBIDDEN_REMOTE_GIT_CONFIG_PREFIXES = (
+    "filter.",
+    "replace.",
+    "protocol.",
+    "url.",
+    "uploadpack.",
+)
+
+
 def _safe_git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
@@ -192,6 +217,218 @@ def _safe_git_env() -> dict[str, str]:
         GIT_NO_REPLACE_OBJECTS="1",
     )
     return env
+
+
+def _safe_git_ls_remote_env() -> dict[str, str]:
+    env = _safe_git_env()
+    env["GIT_ALLOW_PROTOCOL"] = "https:ssh:file"
+    return env
+
+
+def _verify_repo_not_shallow(repo_root: Path) -> None:
+    """Refuse shallow clones fail-closed before ledger initialization."""
+    res = _run_git_readonly(
+        repo_root,
+        ("rev-parse", "--git-dir", "--git-common-dir", "--is-shallow-repository"),
+        text=True,
+    )
+    lines = res.stdout.splitlines() if res.returncode == 0 else []
+    if res.returncode != 0 or len(lines) != 3 or any(not ln.strip() for ln in lines):
+        raise MainDispatchUnreadableError(
+            f"cannot verify repository shallow status at {repo_root}; "
+            "ensure a full clone and run 'git fetch --unshallow origin main' first"
+        )
+    git_dir_raw, common_dir_raw, is_shallow_raw = lines
+    seen: set[Path] = set()
+    for raw_dir in (git_dir_raw, common_dir_raw):
+        d = Path(raw_dir)
+        if not d.is_absolute():
+            d = repo_root / d
+        if d in seen:
+            continue
+        seen.add(d)
+        shallow_marker = d / "shallow"
+        try:
+            os.lstat(shallow_marker)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise MainDispatchUnreadableError(
+                f"cannot inspect git shallow marker {shallow_marker}: {exc}; "
+                "run 'git fetch --unshallow origin main' first"
+            ) from exc
+        raise MainDispatchUnreadableError(
+            f"repository is a shallow clone ({shallow_marker} present); "
+            "run 'git fetch --unshallow origin main' first"
+        )
+    if is_shallow_raw.strip() != "false":
+        raise MainDispatchUnreadableError(
+            f"repository is a shallow clone (is-shallow-repository={is_shallow_raw.strip()!r}); "
+            "run 'git fetch --unshallow origin main' first"
+        )
+
+
+def _validate_origin_url(origin_url: str, *, repo_root: Path) -> None:
+    if (
+        not origin_url
+        or "\x00" in origin_url
+        or "\n" in origin_url
+        or "\r" in origin_url
+        or origin_url.startswith("-")
+        or "::" in origin_url
+    ):
+        raise MainDispatchUnreadableError(
+            f"unsafe or unsupported remote 'origin' URL {origin_url!r}; "
+            "configure origin cleanly and run 'git fetch origin main' first"
+        )
+    lower = origin_url.lower()
+    if lower.startswith(("https://", "ssh://", "file://")):
+        return
+    if "://" in origin_url:
+        raise MainDispatchUnreadableError(
+            f"unsupported protocol in remote 'origin' URL {origin_url!r}; "
+            "only https://, ssh://, file://, SCP-style SSH, or local paths are permitted"
+        )
+    if ":" in origin_url:
+        host_part, _, path_part = origin_url.partition(":")
+        if (
+            host_part
+            and path_part
+            and "/" not in host_part
+            and not any(ch.isspace() for ch in origin_url)
+        ):
+            return
+        raise MainDispatchUnreadableError(
+            f"unsafe or unsupported remote 'origin' URL {origin_url!r}; "
+            "configure origin cleanly and run 'git fetch origin main' first"
+        )
+    cand = Path(origin_url)
+    if not cand.is_absolute():
+        cand = repo_root / cand
+    if not cand.exists():
+        raise MainDispatchUnreadableError(
+            f"local remote 'origin' path does not exist: {origin_url!r}; "
+            "configure origin and run 'git fetch origin main' first"
+        )
+
+
+def _verify_origin_git_config_safe(repo_root: Path) -> str:
+    """Reject dangerous local git config overrides and return the sole remote.origin.url."""
+    cfg_res = _run_git_readonly(
+        repo_root, ("config", "--show-scope", "--list", "--null"), text=False
+    )
+    if cfg_res.returncode != 0:
+        raise MainDispatchUnreadableError(
+            f"cannot inspect local git configuration at {repo_root}"
+        )
+    tokens = cfg_res.stdout.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens = tokens[:-1]
+    if len(tokens) % 2 != 0:
+        raise MainDispatchUnreadableError(
+            f"malformed git config output at {repo_root}"
+        )
+    origin_urls: list[str] = []
+    for idx in range(0, len(tokens), 2):
+        raw_scope = tokens[idx]
+        entry = tokens[idx + 1]
+        nl = entry.find(b"\n")
+        raw_key = entry if nl < 0 else entry[:nl]
+        raw_val = b"" if nl < 0 else entry[nl + 1 :]
+        try:
+            scope = raw_scope.decode("utf-8")
+            key = raw_key.decode("utf-8")
+            val = raw_val.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MainDispatchUnreadableError(
+                f"non-UTF-8 entry in local git configuration at {repo_root}: {exc}"
+            ) from exc
+        if scope == "command":
+            continue
+        key_l = key.lower()
+        if key_l in _FORBIDDEN_REMOTE_GIT_CONFIG_KEYS or any(
+            key_l.startswith(pfx) for pfx in _FORBIDDEN_REMOTE_GIT_CONFIG_PREFIXES
+        ):
+            raise MainDispatchUnreadableError(
+                f"repository contains forbidden local git config override {key!r}"
+            )
+        if key_l == "remote.origin.url":
+            origin_urls.append(val)
+    if len(origin_urls) != 1 or not origin_urls[0]:
+        raise MainDispatchUnreadableError(
+            f"remote 'origin' URL is missing or ambiguous ({len(origin_urls)} entries); "
+            "configure origin and run 'git fetch origin main' first"
+        )
+    origin_url = origin_urls[0]
+    _validate_origin_url(origin_url, repo_root=repo_root)
+    return origin_url
+
+
+def _verify_origin_main_fresh(repo_root: Path, main_commit: str) -> None:
+    """Verify local refs/remotes/origin/main matches remote origin's live refs/heads/main."""
+    _verify_origin_git_config_safe(repo_root)
+    cmd = [
+        "git",
+        "-C",
+        str(repo_root),
+        "-c",
+        "core.hooksPath=" + os.devnull,
+        "-c",
+        "core.fsmonitor=false",
+        "ls-remote",
+        "--refs",
+        "origin",
+        "refs/heads/main",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            env=_safe_git_ls_remote_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=float(_GIT_COMMAND_TIMEOUT_SECS),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MainDispatchUnreadableError(
+            f"cannot verify {MAIN_REF} freshness against remote 'origin': {exc}; "
+            "run 'git fetch origin main' first"
+        ) from exc
+    if res.returncode != 0:
+        detail = (res.stderr or "").strip() or f"exit {res.returncode}"
+        raise MainDispatchUnreadableError(
+            f"cannot verify {MAIN_REF} freshness against remote 'origin' ({detail}); "
+            "run 'git fetch origin main' first"
+        )
+    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise MainDispatchUnreadableError(
+            f"remote 'origin' did not return a unique refs/heads/main commit (got {len(lines)} lines); "
+            "run 'git fetch origin main' first"
+        )
+    parts = lines[0].split("\t")
+    if len(parts) != 2 or not _is_hex_sha1(parts[0]) or parts[1] != "refs/heads/main":
+        raise MainDispatchUnreadableError(
+            f"unexpected git ls-remote output for origin refs/heads/main: {lines[0]!r}; "
+            "run 'git fetch origin main' first"
+        )
+    remote_sha = parts[0]
+    if remote_sha != main_commit:
+        raise MainDispatchMismatchError(
+            f"{MAIN_REF} is stale (local {main_commit}, remote origin refs/heads/main is {remote_sha}); "
+            "run 'git fetch origin main' first"
+        )
+
+
+def verify_repo_not_shallow_and_origin_main_fresh(repo_root: Path) -> str:
+    """Verify repo integrity, non-shallow history, and live origin/main freshness."""
+    repo_p = Path(repo_root)
+    _verify_git_repo_integrity(repo_p)
+    _verify_repo_not_shallow(repo_p)
+    main_commit = _resolve_main_commit(repo_p)
+    _verify_origin_main_fresh(repo_p, main_commit)
+    return main_commit
 
 
 def _is_authorization_path(rel: str) -> bool:
@@ -1428,10 +1665,12 @@ def verify_main_authorization_series_for_init(
     existing_wal_header_seq: int | None = None,
     existing_wal_header_limit_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Verify origin/main authorization series and marker state BEFORE ledger initialization/backfill."""
+    """Verify origin/main freshness, non-shallow history, authorization series, and marker state BEFORE ledger init."""
     repo_p = Path(repo_root)
     object_dirs = _verify_git_repo_integrity(repo_p)
+    _verify_repo_not_shallow(repo_p)
     main_commit = _resolve_main_commit(repo_p)
+    _verify_origin_main_fresh(repo_p, main_commit)
     tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
     root_tree_oid = _extract_verified_root_tree(repo_p, object_dirs, main_commit, tree_cache)
     auth_docs = _read_and_parse_main_authorizations(
