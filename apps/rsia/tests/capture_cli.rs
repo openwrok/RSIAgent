@@ -448,13 +448,11 @@ fn engine_and_bridge_produce_byte_identical_redaction_across_corpus() {
     // Multi-pass cascade: removing the inner AWS key joins the surrounding `ghp_` prefix + suffix.
     let cascade_secret = format!("start {split_gh_left}{aws}{split_gh_right} end");
 
-    // 5-pass exhaustion fallback: nested secrets whose removal keeps revealing another secret.
-    let nested_prefix = "ghp_aB3dE5fG7hJ9kL1m";
-    let nested_suffix = "N2pQ4rS6tU8vW0xYz123";
-    let mut five_pass = aws.clone();
-    for _ in 0..5 {
-        five_pass = format!("{nested_prefix}{five_pass}{nested_suffix}");
-    }
+    // Item 6: genuine 4-pass exhaustion (`"gold patch".repeat(5)` reveals one
+    // new `\bgold patch` word boundary per pass -> whole-text fallback), plus
+    // a 4-repeat control that finishes within PASSES=4.
+    let five_pass = format!("{} keep", "gold patch".repeat(5));
+    let four_pass = format!("{} keep", "gold patch".repeat(4));
 
     let plain_corpus: Vec<(&str, String)> = vec![
         ("plain_benign", "cargo test --locked passed in 0.4s".into()),
@@ -501,6 +499,7 @@ fn engine_and_bridge_produce_byte_identical_redaction_across_corpus() {
             format!("中文前缀 😀 {gh} 中间 {stripe} 结尾"),
         ),
         ("overlapping_and_cascade", cascade_secret),
+        ("four_pass_control", four_pass),
         ("five_pass_whole_fallback", five_pass),
     ];
 
@@ -513,9 +512,18 @@ fn engine_and_bridge_produce_byte_identical_redaction_across_corpus() {
     let pem_begin_echo = format!(
         "<rsia_memory_context watermark=\"rsia-derived:{pem_begin_echo_digest}\">{pem_begin_in_echo_inner}</rsia_memory_context>"
     );
+    let pem_body_64 = &format!("{random}{random}")[..64];
     let pem_surviving_after_echo = format!(
-        "{pem_begin_echo}{}\n{dashes}END PRIVATE {}{dashes}",
-        &format!("{random}{random}")[..64],
+        "{pem_begin_echo}{pem_body_64}\n{dashes}END PRIVATE {}{dashes}",
+        "KEY"
+    );
+    let valid_echo_2_inner = "\nsecond valid wrapper\n";
+    let valid_echo_2_digest = evo_core::hash(valid_echo_2_inner.as_bytes());
+    let valid_echo_2 = format!(
+        "<rsia_skill_context watermark=\"rsia-derived:{valid_echo_2_digest}\">{valid_echo_2_inner}</rsia_skill_context>"
+    );
+    let pem_step3_tail = format!(
+        "{pem_body_64}\n＜RSIA_NOTICE＞\n{dashes}END PRIVATE {}{dashes}",
         "KEY"
     );
 
@@ -531,6 +539,68 @@ fn engine_and_bridge_produce_byte_identical_redaction_across_corpus() {
             "nfkc_echo_variant",
             format!("ok {stripe} ＜RSIA_NOTICE＞tail"),
         ),
+        // Item 4: Step 3 offset-remapping cases (a), (b), (c).
+        ("step3_case_a", format!("{pem_begin_echo}{pem_step3_tail}")),
+        (
+            "step3_case_b",
+            format!("{valid_echo} mid {pem_begin_echo}{pem_step3_tail}"),
+        ),
+        (
+            "step3_case_c",
+            format!("ok {valid_echo}{valid_echo_2}{pem_begin_echo}{pem_step3_tail}"),
+        ),
+        // Item 5: unclosed closing tags without `>`.
+        ("unclosed_close_tag", "ok </rsia_notice".into()),
+        (
+            "unclosed_close_tag_space",
+            "ok </RSIA_MEMORY_CONTEXT ".into(),
+        ),
+        // Item 11: uppercase tag variant followed by combining acute accent U+0301.
+        (
+            "uppercase_tag_combining_mark",
+            "keep <RSIA_NOTICE\u{301}> tail".into(),
+        ),
+        // Item 1: multi-byte UTF-8 straddling byte 64 of watermark digest.
+        (
+            "multibyte_utf8_watermark_64",
+            format!(
+                "keep <rsia_notice watermark=\"rsia-derived:{}中\">tail</rsia_notice>",
+                "a".repeat(63)
+            ),
+        ),
+    ];
+
+    let absolute_expectations: Vec<(&str, String)> = vec![
+        ("plain_benign", "cargo test --locked passed in 0.4s".into()),
+        ("github_token", "token=[REDACTED:github_token] done".into()),
+        ("stripe_key", "pay with [REDACTED:stripe_key] now".into()),
+        ("aws_access_key", "key [REDACTED:aws_access_key] end".into()),
+        ("aws_example_unless", "AKIAIOSFODNN7EXAMPLE stays".into()),
+        // Item 7: standalone weak corroborated rubric markers MUST NOT be redacted.
+        (
+            "corroborated_rubric_alone",
+            "hidden_check(el) HiddenServiceTest grading/answer.tsx".into(),
+        ),
+        // Item 6: genuine 4-pass vs 5-pass whole-text fallback absolute outputs.
+        (
+            "four_pass_control",
+            format!("{} keep", "[REDACTED:rubric_gold_marker]".repeat(4)),
+        ),
+        (
+            "five_pass_whole_fallback",
+            "[REDACTED:rubric_gold_marker]".into(),
+        ),
+        ("surviving_pem_after_echo", "[REDACTED:private_key]".into()),
+        ("step3_case_a", "[REDACTED:private_key]".into()),
+        ("step3_case_b", " mid [REDACTED:private_key]".into()),
+        ("step3_case_c", "ok [REDACTED:private_key]".into()),
+        ("unclosed_close_tag", "ok ".into()),
+        ("unclosed_close_tag_space", "ok ".into()),
+        (
+            "uppercase_tag_combining_mark",
+            "keep <RSIA_NOTICE\u{301}> tail".into(),
+        ),
+        ("multibyte_utf8_watermark_64", "keep ".into()),
     ];
 
     let tripwire = TripwireSet::compiled();
@@ -580,6 +650,13 @@ fn engine_and_bridge_produce_byte_identical_redaction_across_corpus() {
             e_ev.path.as_deref().unwrap().as_bytes(),
             "case `{name}` path diverged between bridge and engine"
         );
+        if let Some((_, expected)) = absolute_expectations.iter().find(|(k, _)| k == name) {
+            assert_eq!(
+                b_ev.content.as_deref().unwrap(),
+                expected,
+                "case `{name}` failed absolute expected output"
+            );
+        }
     }
 
     // For all plain-text cases (no echo tags), direct `TripwireSet::redact`,
@@ -641,4 +718,203 @@ fn engine_and_bridge_produce_byte_identical_redaction_across_corpus() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn real_rsia_capture_end_handles_multibyte_utf8_watermark_64_without_panicking() {
+    // Item 1 CLI regression: real `rsia capture --phase event` + `--phase end`
+    // against a mock serve endpoint must exercise `build_trusted_trace_submission`
+    // and `opening_tag` without panicking (exit 0, never 101), submit a clean
+    // stripped trace, and finish session-end cleanup.
+    let trace_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tb = trace_bodies.clone();
+
+    let app = Router::new()
+        .route(
+            "/v2/health",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "caller": {"role": "host"},
+                        "memory_banks": [
+                            {"bank_id": "bank_mb64", "bank_epoch_id": "epoch_mb64_1", "state": "active"}
+                        ]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/host/memory/ingest_trace",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({"status": "no_candidates", "records": []})),
+                )
+            }),
+        )
+        .route(
+            "/v1/host/trace",
+            post(move |body: Bytes| {
+                let tb = tb.clone();
+                async move {
+                    tb.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&body).into_owned());
+                    (
+                        StatusCode::OK,
+                        Json(json!({"id": "strace-mb64-1", "stored": true})),
+                    )
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("rsia-capture-mb64-{}-{nonce}", std::process::id()));
+    let state_dir = root.join("state");
+    let work_dir = root.join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    let session_raw = "sess-mb-watermark-64";
+    let sid =
+        evo_bridge::scope::derive_session_id(evo_bridge::mcp_config::Tool::ClaudeCode, session_raw)
+            .unwrap();
+    let paths = evo_bridge::capture::StatePaths::new(
+        &state_dir,
+        evo_bridge::mcp_config::Tool::ClaudeCode,
+        &sid,
+    );
+    fs::create_dir_all(&paths.tool_dir).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&paths.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let tok_file = root.join("host.tok");
+    write_mode_0600(&tok_file, b"capture-cli-mb64-token-0123456789\n");
+    write_mode_0600(
+        &paths.recall_all,
+        serde_json::to_vec(&json!({
+            "schema": "rsia.hook_recall_state.v1",
+            "n": 1,
+            "attempts": 1,
+            "consecutive_failures": 0,
+            "status": "delivered",
+            "delivered_parts": ["skills"],
+            "output_finding_keys": [],
+            "run_id": "run-cap-mb64",
+            "receipt_id": null
+        }))
+        .unwrap()
+        .as_slice(),
+    );
+
+    let bad_output = format!(
+        "prefix <rsia_notice watermark=\"rsia-derived:{}中\">tail</rsia_notice>",
+        "a".repeat(63)
+    );
+
+    let event_payload = json!({
+        "session_id": session_raw,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": "call-mb-1",
+        "tool_input": {"command": "echo hi"},
+        "tool_response": {"stdout": bad_output, "exit_code": 0},
+        "cwd": work_dir.to_str().unwrap(),
+    })
+    .to_string();
+
+    let state_s = state_dir.to_string_lossy().into_owned();
+    let work_ev = work_dir.clone();
+    let (ev_code, _, ev_stderr) = tokio::task::spawn_blocking(move || {
+        run_rsia_capture(
+            &[
+                "--tool",
+                "claude-code",
+                "--phase",
+                "event",
+                "--state-dir",
+                &state_s,
+            ],
+            event_payload.as_bytes(),
+            &work_ev,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(ev_code, 0, "event phase failed: stderr={ev_stderr}");
+
+    let end_payload = json!({
+        "session_id": session_raw,
+        "hook_event_name": "SessionEnd",
+        "cwd": work_dir.to_str().unwrap(),
+    })
+    .to_string();
+
+    let state_s2 = state_dir.to_string_lossy().into_owned();
+    let tok_s = tok_file.to_string_lossy().into_owned();
+    let ep = endpoint.clone();
+    let work_end = work_dir.clone();
+    let (end_code, _, end_stderr) = tokio::task::spawn_blocking(move || {
+        run_rsia_capture(
+            &[
+                "--tool",
+                "claude-code",
+                "--phase",
+                "end",
+                "--endpoint",
+                &ep,
+                "--host-token-file",
+                &tok_s,
+                "--scope",
+                "proj:test-mb64",
+                "--no-diff",
+                "--state-dir",
+                &state_s2,
+            ],
+            end_payload.as_bytes(),
+            &work_end,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        end_code, 0,
+        "end phase panicked or failed: stderr={end_stderr}"
+    );
+
+    let traces = trace_bodies.lock().unwrap().clone();
+    assert_eq!(
+        traces.len(),
+        1,
+        "expected /v1/host/trace submission (stderr={end_stderr})"
+    );
+    let trace_val: Value = serde_json::from_str(&traces[0]).unwrap();
+    let excerpt = trace_val["trace"]["excerpt"].as_str().unwrap();
+    assert!(
+        excerpt.contains("\"content\":\"prefix \""),
+        "expected malformed watermark tag stripped to prefix in excerpt: {excerpt}"
+    );
+    assert!(
+        !excerpt.contains("<rsia_notice"),
+        "malformed watermark tag must not survive in trace excerpt: {excerpt}"
+    );
+
+    let state_val: Value =
+        serde_json::from_str(&fs::read_to_string(paths.capture_state()).unwrap()).unwrap();
+    assert_eq!(state_val["ended"], json!(true));
+    assert!(!paths.events.exists(), "events buffer must be cleaned up");
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
 }

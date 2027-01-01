@@ -172,7 +172,8 @@ pub fn format_source_header(
 }
 
 /// Applies client-side four-step echo stripping to `content`, `command`, and
-/// `path`, followed by tripwire redaction on retained bytes (plan2:AM-32,
+/// `path`, followed by tripwire redaction on retained bytes and per-field
+/// tripwire redaction on `call_id` and `role` (plan2:AM-11, plan2:AM-32,
 /// plan2:D-120).
 #[must_use]
 pub fn strip_and_redact_trace_event(event: &TraceEvent, tripwire: &TripwireSet) -> TraceEvent {
@@ -183,7 +184,7 @@ pub fn strip_and_redact_trace_event(event: &TraceEvent, tripwire: &TripwireSet) 
         })
     };
     TraceEvent {
-        call_id: event.call_id.clone(),
+        call_id: event.call_id.as_ref().map(|s| tripwire.redact(s)),
         command: clean(&event.command),
         content: clean(&event.content),
         event_index: event.event_index,
@@ -191,9 +192,19 @@ pub fn strip_and_redact_trace_event(event: &TraceEvent, tripwire: &TripwireSet) 
         kind: event.kind,
         outcome: event.outcome,
         path: clean(&event.path),
-        role: event.role.clone(),
+        role: event.role.as_ref().map(|s| tripwire.redact(s)),
         tool_class: event.tool_class,
     }
+}
+
+fn is_valid_single_json_event_line(line: &str) -> bool {
+    let Some(body) = line.strip_suffix('\n') else {
+        return false;
+    };
+    if body.is_empty() || body.contains(['\n', '\r']) {
+        return false;
+    }
+    serde_json::from_str::<TraceEvent>(body).is_ok_and(|ev| ev.to_event_line_utf8() == line)
 }
 
 /// Selects whole event lines from the tail without re-adding shorter earlier
@@ -280,24 +291,38 @@ pub fn build_trusted_trace_submission(
         return Err(TrustedTraceBuildError::HeaderTripwireHit);
     }
 
-    let processed_lines: Vec<String> = events
-        .iter()
-        .map(|ev| {
-            let cleaned = strip_and_redact_trace_event(ev, tripwire);
-            let line = cleaned.to_event_line_utf8();
-            // Safety pass on serialized event line in case a secret appears in another field.
-            tripwire.redact(&line)
-        })
-        .collect();
+    let mut processed_lines = Vec::with_capacity(events.len());
+    let mut pre_dropped_lines = 0usize;
+    for ev in events {
+        let cleaned = strip_and_redact_trace_event(ev, tripwire);
+        let line = cleaned.to_event_line_utf8();
+        // Safety pass on serialized event line in case JSON escaping or field
+        // boundaries introduce a tripwire match. If the safety pass destroys
+        // single-line JSONL framing, drop the line fail-closed and count it.
+        let redacted_line = tripwire.redact(&line);
+        if is_valid_single_json_event_line(&redacted_line) {
+            processed_lines.push(redacted_line);
+        } else {
+            pre_dropped_lines += 1;
+        }
+    }
 
-    assemble_trusted_trace_from_lines(
+    if processed_lines.is_empty() {
+        return Ok(None);
+    }
+
+    let mut built = assemble_trusted_trace_from_lines(
         session_id,
         batch,
         &header_line,
         &processed_lines,
         TRUSTED_TRACE_BODY_MAX_BYTES,
         TRUSTED_TRACE_REQUEST_MAX_BYTES,
-    )
+    )?;
+    if let Some(build) = &mut built {
+        build.dropped_event_lines += pre_dropped_lines;
+    }
+    Ok(built)
 }
 
 /// Lower-level assembler taking a preformatted header line and pre-cleaned

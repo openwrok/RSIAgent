@@ -24,7 +24,8 @@ use evo_bridge::capture::{
     compute_promotion_payload_sha256, contains_forbidden_echo_tag, derive_ingest_id,
     derive_intent_id, derive_trace_id, format_source_header, parse_capture_cli_args,
     prune_unlinked_buffers, quarantine_rejected_pending, resolve_session_run_id, run_capture,
-    strip_and_redact_trace_event, strip_echo_field, try_consume_trace_quota,
+    strip_and_redact_trace_event, strip_echo_field, strip_echo_field_with_ranges,
+    try_consume_trace_quota,
 };
 use evo_bridge::mcp_config::Tool;
 use evo_bridge::recall::HOOK_RECALL_STATE_SCHEMA;
@@ -6268,4 +6269,337 @@ async fn extract_error_code_reads_nested_error_code_and_ignores_legacy_top_level
         }
         srv.abort();
     }
+}
+
+#[test]
+fn echo_multibyte_utf8_watermark_unclosed_close_and_combining_mark_match_engine() {
+    // Item 1: multi-byte UTF-8 straddling byte 64 of the watermark digest must
+    // never panic and must drop from the malformed tag to end of field.
+    let multibyte = format!(
+        "keep <rsia_notice watermark=\"rsia-derived:{}中\">tail</rsia_notice>",
+        "a".repeat(63)
+    );
+    let (kept_mb, removed_mb) = strip_echo_field_with_ranges(&multibyte);
+    assert_eq!(kept_mb, "keep ");
+    assert_eq!(removed_mb, vec![5..multibyte.len()]);
+    assert_eq!(strip_echo_field(&multibyte), "keep ");
+
+    // Item 5: unclosed closing tags without trailing `>` are stripped and
+    // rejected as forbidden echo tags identically to engine `contains_wrapper_tag`.
+    for input in [
+        "ok </rsia_notice",
+        "ok </rsia_notice >",
+        "ok </RSIA_MEMORY_CONTEXT ",
+    ] {
+        assert!(
+            contains_forbidden_echo_tag(input),
+            "expected forbidden tag in {input:?}"
+        );
+        assert_eq!(strip_echo_field(input), "ok ", "input={input:?}");
+    }
+
+    // Item 11: uppercase tag variant followed by combining acute accent U+0301
+    // composes `E + U+0301 -> é` under NFKC, so it is NOT a wrapper tag.
+    for input in [
+        "keep <RSIA_NOTICE\u{301}> tail",
+        "keep <rsia_notice\u{301} tail",
+    ] {
+        assert!(
+            !contains_forbidden_echo_tag(input),
+            "combining accent must prevent tag match for {input:?}"
+        );
+        assert_eq!(strip_echo_field(input), input);
+    }
+}
+
+#[test]
+fn echo_step3_offset_remapping_preserves_pre_strip_redaction_for_cases_a_b_c() {
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
+    let dashes = "-".repeat(5);
+    let key_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+    let make_valid_wrapper = |tag: &str, body: &str| {
+        let digest = evo_core::hash(body.as_bytes());
+        format!("<{tag} watermark=\"rsia-derived:{digest}\">{body}</{tag}>")
+    };
+
+    let valid_echo_1 = make_valid_wrapper("rsia_notice", "\nwrapper one\n");
+    let valid_echo_2 = make_valid_wrapper("rsia_skill_context", "\nwrapper two\n");
+    let pem_begin_body = format!("\n{dashes}BEGIN PRIVATE {}{dashes}\n", "KEY");
+    let pem_begin_echo = make_valid_wrapper("rsia_memory_context", &pem_begin_body);
+    let pem_tail = format!(
+        "{key_line}\n＜RSIA_NOTICE＞\n{dashes}END PRIVATE {}{dashes}",
+        "KEY"
+    );
+
+    // (a) Single preceding valid wrapper holding PEM BEGIN + surviving body cut
+    //     at Step 3 folded tag with PEM END after the cut.
+    let case_a = format!("{pem_begin_echo}{pem_tail}");
+    let (kept_a, removed_a) = strip_echo_field_with_ranges(&case_a);
+    assert_eq!(kept_a, format!("{key_line}\n"));
+    let redacted_a = tripwire.redact_stripped(&case_a, &kept_a, &removed_a);
+    assert_eq!(redacted_a, "[REDACTED:private_key]");
+    assert!(!redacted_a.contains(key_line));
+
+    // (b) Preceding valid wrapper + literal prefix + PEM BEGIN wrapper +
+    //     surviving body cut at Step 3 folded tag.
+    let case_b = format!("{valid_echo_1} mid {pem_begin_echo}{pem_tail}");
+    let (kept_b, removed_b) = strip_echo_field_with_ranges(&case_b);
+    assert_eq!(kept_b, format!(" mid {key_line}\n"));
+    let redacted_b = tripwire.redact_stripped(&case_b, &kept_b, &removed_b);
+    assert_eq!(redacted_b, " mid [REDACTED:private_key]");
+    assert!(!redacted_b.contains(key_line));
+
+    // (c) Two consecutive valid wrappers followed by PEM BEGIN wrapper and
+    //     surviving body cut at Step 3 folded tag.
+    let case_c = format!("ok {valid_echo_1}{valid_echo_2}{pem_begin_echo}{pem_tail}");
+    let (kept_c, removed_c) = strip_echo_field_with_ranges(&case_c);
+    assert_eq!(kept_c, format!("ok {key_line}\n"));
+    let redacted_c = tripwire.redact_stripped(&case_c, &kept_c, &removed_c);
+    assert_eq!(redacted_c, "ok [REDACTED:private_key]");
+    assert!(!redacted_c.contains(key_line));
+}
+
+#[test]
+fn large_inputs_take_linear_time() {
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
+    let digest = "0".repeat(64);
+    let open = format!("<rsia_notice watermark=\"rsia-derived:{digest}\">\n");
+    let valid_body = "\nlinear check\n";
+    let valid_digest = evo_core::hash(valid_body.as_bytes());
+    let valid = format!(
+        "<rsia_notice watermark=\"rsia-derived:{valid_digest}\">{valid_body}</rsia_notice>"
+    );
+    let inputs = [
+        format!("{}<RSIA_NOTICE>tail", "a".repeat(1 << 20)),
+        open.repeat(20_000),
+        "<rsia_notic ".repeat(120_000),
+        format!(
+            "<<<<<<<<<<<<<<<<<<<<<<<<{}",
+            "\u{301}\u{316}".repeat(300_000)
+        ),
+        valid.repeat(15_000),
+    ];
+
+    let start = std::time::Instant::now();
+    for input in &inputs {
+        assert!(input.len() >= (1 << 20), "input len {}", input.len());
+        let (kept, removed) = strip_echo_field_with_ranges(input);
+        assert!(!contains_forbidden_echo_tag(&kept));
+        // Ensure removed ranges stay ordered, disjoint, and within bounds.
+        let mut prev_end = 0;
+        for range in &removed {
+            assert!(
+                range.start >= prev_end && range.start <= range.end && range.end <= input.len()
+            );
+            prev_end = range.end;
+        }
+    }
+    // Also exercise full strip_and_redact_trace_event on a >1 MiB folded-variant input.
+    let big_event = TraceEvent {
+        call_id: Some("c-linear".into()),
+        command: None,
+        content: Some(format!("{}<RSIA_NOTICE>tail", "a".repeat(1 << 20))),
+        event_index: 0,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let cleaned = strip_and_redact_trace_event(&big_event, &tripwire);
+    assert_eq!(cleaned.content.as_deref().unwrap().len(), 1 << 20);
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "linear echo stripping took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn trusted_trace_redacts_call_id_and_role_guards_whole_line_pass_and_drops_corrupt_lines() {
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
+    let sid = "0123456789abcdef0123456789abcdef";
+    let five_gold = "gold patch".repeat(5);
+
+    // 1. Item 3 (per-field call_id & role redaction): 5-pass exhaustion inside
+    //    `call_id` and `role` replaces ONLY those fields, keeping valid JSONL.
+    let ev_call_role = TraceEvent {
+        call_id: Some(five_gold.clone()),
+        command: Some("cargo test".into()),
+        content: Some("ok".into()),
+        event_index: 0,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: Some(five_gold),
+        tool_class: Some(ToolClass::Exec),
+    };
+    let ev_clean = TraceEvent {
+        call_id: Some("c2".into()),
+        command: Some("echo done".into()),
+        content: Some("ok".into()),
+        event_index: 1,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: Some("assistant".into()),
+        tool_class: Some(ToolClass::Exec),
+    };
+    let built = build_trusted_trace_submission(
+        sid,
+        1,
+        "proj:test-trace",
+        "run-trace-1",
+        Tool::ClaudeCode,
+        &[ev_call_role, ev_clean.clone()],
+        &tripwire,
+    )
+    .expect("build succeeds")
+    .expect("non-empty trace");
+    assert_eq!(built.dropped_event_lines, 0);
+    let body_text = std::str::from_utf8(&built.body_bytes).unwrap();
+    let lines: Vec<&str> = body_text.lines().collect();
+    assert_eq!(lines.len(), 3, "header + 2 valid JSONL events: {body_text}");
+    let ev0_json: Value = serde_json::from_str(lines[1]).expect("event 0 must be valid JSON");
+    assert_eq!(ev0_json["call_id"], json!("[REDACTED:rubric_gold_marker]"));
+    assert_eq!(ev0_json["role"], json!("[REDACTED:rubric_gold_marker]"));
+    let ev1_json: Value = serde_json::from_str(lines[2]).expect("event 1 must be valid JSON");
+    assert_eq!(ev1_json["call_id"], json!("c2"));
+
+    // 2. Item 10 (guards whole-line safety pass `tripwire.redact(&line)`):
+    //    Literal LF after `"` escapes field-level `assignment_double_quoted`,
+    //    then `serde_json` turns LF into `\n` so the whole-line safety pass
+    //    catches and redacts it while preserving valid single-line JSON.
+    let secret_val = format!("aB3dE5fG7hJ9kL1m{}", "N2pQ4rS6");
+    let ev_whole_line_valid = TraceEvent {
+        call_id: Some("c-json-escape".into()),
+        command: None,
+        content: Some(format!("api_key = \"\n{secret_val}")),
+        event_index: 0,
+        exit_code: Some(0),
+        kind: EventKind::ToolResult,
+        outcome: Some(Outcome::Ok),
+        path: None,
+        role: None,
+        tool_class: Some(ToolClass::Exec),
+    };
+    let field_only = strip_and_redact_trace_event(&ev_whole_line_valid, &tripwire);
+    assert!(
+        field_only.content.as_deref().unwrap().contains(&secret_val),
+        "precondition: raw LF after quote must bypass field-level rule so this test guards the whole-line safety pass"
+    );
+    let built_wl = build_trusted_trace_submission(
+        sid,
+        2,
+        "proj:test-trace",
+        "run-trace-2",
+        Tool::ClaudeCode,
+        &[ev_whole_line_valid],
+        &tripwire,
+    )
+    .expect("build succeeds")
+    .expect("event survives valid whole-line redaction");
+    assert_eq!(built_wl.dropped_event_lines, 0);
+    let wl_text = std::str::from_utf8(&built_wl.body_bytes).unwrap();
+    assert!(
+        !wl_text.contains(&secret_val),
+        "whole-line safety pass must redact JSON-escaped secret: {wl_text}"
+    );
+    let wl_lines: Vec<&str> = wl_text.lines().collect();
+    assert_eq!(wl_lines.len(), 2);
+    let wl_ev: Value =
+        serde_json::from_str(wl_lines[1]).expect("redacted line must stay valid JSON");
+    assert!(
+        wl_ev["content"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED:assignment_double_quoted]")
+    );
+
+    // 3. Item 3 fallback (post-whole-line single-line JSON guard + dropped_event_lines):
+    //    `\npm_<36 alnum>` + 4x `gold patch` bypasses field-level redaction,
+    //    then `serde_json` escapes `\n` -> `\n` creating `npm_<36>` which
+    //    cascades through 4 passes and replaces the entire line with
+    //    `[REDACTED:rubric_gold_marker]` (destroying JSON and `\n`). Also test
+    //    single-pass `\npm_<36>` which produces invalid JSON escape `\[REDACTED:npm_token]`.
+    let alnum36 = format!("aB3dE5fG7hJ9kL1mN2pQ4rS6{}", "tU8vW0xYz123");
+    for (label, raw_content) in [
+        (
+            "whole_line_4pass_exhaustion",
+            format!("\npm_{alnum36}{}", "gold patch".repeat(4)),
+        ),
+        ("broken_json_escape_pass1", format!("\npm_{alnum36}")),
+    ] {
+        let corrupt_ev = TraceEvent {
+            call_id: Some("c-corrupt".into()),
+            command: None,
+            content: Some(raw_content),
+            event_index: 0,
+            exit_code: Some(0),
+            kind: EventKind::ToolResult,
+            outcome: Some(Outcome::Ok),
+            path: None,
+            role: None,
+            tool_class: Some(ToolClass::Exec),
+        };
+        // Precondition: field-level redaction does not match raw bytes.
+        let pre = strip_and_redact_trace_event(&corrupt_ev, &tripwire);
+        assert!(
+            pre.content.as_deref().unwrap().contains(&alnum36),
+            "{label}: precondition failed"
+        );
+
+        // Paired with a clean event: corrupt line dropped, dropped_event_lines == 1, clean line intact.
+        let built_mixed = build_trusted_trace_submission(
+            sid,
+            3,
+            "proj:test-trace",
+            "run-trace-3",
+            Tool::ClaudeCode,
+            &[corrupt_ev.clone(), ev_clean.clone()],
+            &tripwire,
+        )
+        .expect("build succeeds")
+        .expect("clean neighbor event survives");
+        assert_eq!(built_mixed.dropped_event_lines, 1, "{label}");
+        let mixed_text = std::str::from_utf8(&built_mixed.body_bytes).unwrap();
+        assert!(!mixed_text.contains(&alnum36), "{label} leaked secret");
+        let mixed_lines: Vec<&str> = mixed_text.lines().collect();
+        assert_eq!(mixed_lines.len(), 2, "{label}: {mixed_text}");
+        let kept_ev: Value =
+            serde_json::from_str(mixed_lines[1]).expect("remaining line must be valid JSON");
+        assert_eq!(kept_ev["call_id"], json!("c2"), "{label}");
+
+        // Alone: all event lines dropped -> Ok(None) (skip_if_no_event_line).
+        let built_only = build_trusted_trace_submission(
+            sid,
+            4,
+            "proj:test-trace",
+            "run-trace-4",
+            Tool::ClaudeCode,
+            &[corrupt_ev],
+            &tripwire,
+        )
+        .expect("build succeeds");
+        assert!(
+            built_only.is_none(),
+            "{label}: dropping sole event line must return Ok(None)"
+        );
+    }
+}
+
+#[test]
+fn tripwire_parse_failure_emits_whole_field_fallback_placeholder() {
+    // Item 12: when compiled rule parsing fails, fallback emits the exact
+    // whole-field placeholder and leaks zero plaintext.
+    let err = evo_core::tripwire::parse_rules("not_a_valid_rule_table = 1").unwrap_err();
+    let placeholder = evo_bridge::capture::TripwireSet::redact_or_fallback(Err(err));
+    assert_eq!(placeholder, "[REDACTED:tripwire_internal_error]");
+    assert_eq!(
+        evo_bridge::capture::TripwireSet::redact_or_fallback(Ok("clean text".into())),
+        "clean text"
+    );
 }
