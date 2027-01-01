@@ -69,12 +69,33 @@ pub(crate) fn bounded_chat_request(
     Ok(request)
 }
 
+pub(crate) fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    let ipv6_candidate = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = ipv6_candidate.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
+    }
+    let domain = host.strip_suffix('.').unwrap_or(host);
+    domain.eq_ignore_ascii_case("localhost")
+        || (domain.len() > ".localhost".len()
+            && domain[domain.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+}
+
 pub(crate) async fn send_bounded_chat(call: BoundedChatCall<'_>) -> Result<BoundedChatResponse> {
     let request = bounded_chat_request(call.endpoint, call.credential, call.wire, call.timeout_ms)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| Error::Internal)?;
+    let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if is_loopback_url(request.url()) {
+        client = client.no_proxy();
+    }
+    let client = client.build().map_err(|_| Error::Internal)?;
     let mut response = client.execute(request).await.map_err(|_| Error::Internal)?;
     if !response.status().is_success() {
         return Err(Error::Conflict(
