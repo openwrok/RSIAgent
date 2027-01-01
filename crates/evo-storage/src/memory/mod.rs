@@ -8,4 +8,5 @@ pub mod ingest;
 mod revoke;
 pub mod scrub;
 pub mod signal;
+pub mod taint;
 pub mod tokens;
