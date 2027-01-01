@@ -537,6 +537,14 @@ print(json.dumps(report))
                 self.assertNotIn(host_home_real, src_root)
         self.assertEqual((self.worktree / "written.txt").read_text(encoding="utf-8"), "ok\n")
 
+        # Live Linux kernel grader bwrap isolation checks (host secret, outcomes table,
+        # loopback proxy port, sibling hidden dir, bounded tmpfs, forged JSON, orphan kill).
+        from eval.tests.test_grader_bwrap_linux import (
+            run_live_grader_bwrap_isolation_assertions,
+        )
+
+        run_live_grader_bwrap_isolation_assertions(self)
+
     def test_inside_sandbox_seccomp_blocks_x32_and_32bit_kernel_entries(self) -> None:
         if os.uname().machine != "x86_64":
             self.assertEqual(os.uname().machine, "aarch64")

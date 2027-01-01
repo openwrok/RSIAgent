@@ -420,6 +420,11 @@ reason = "content of model_service_registrations table rows and preimage of the 
 anchor = "plan2:AM-38"
 
 [[not_a_format_added]]
+name = "rsia.release_candidate_id.v1"
+reason = "digest input of the step-produced release candidate id; not a stored record"
+anchor = "plan2:D-122"
+
+[[not_a_format_added]]
 name = "rsia.restore_receipt.v3"
 reason = "restore receipt file in a data directory; not a stored record"
 anchor = "plan2:D-119"
@@ -484,6 +489,21 @@ name = "rsia.identities.v1"
 reason = "local startup identity configuration file read by rsia serve; never stored in SQLite"
 anchor = "plan2:AM-22"
 
+[[not_a_format_added]]
+name = "rsia.management.development_control_register.v1"
+reason = "management request payload schema for development.control.register; wrapped inside management private input and never stored as a top-level record format"
+anchor = "plan2:D-123"
+
+[[not_a_format_added]]
+name = "rsia.management.optimization_step.v1"
+reason = "legacy management request payload schema for optimization.step retained only for pre-upgrade job replay; wrapped inside management private input and never stored as a top-level record format"
+anchor = "plan2:D-122"
+
+[[not_a_format_added]]
+name = "rsia.management.optimization_step.v2"
+reason = "management request payload schema for optimization.step v2; wrapped inside rsia.management_private_input.v2 and never stored as a top-level record format"
+anchor = "plan2:D-122"
+
 [[format]]
 schema = "rsia.release_candidate.v3"
 kind = "artifact"
@@ -522,31 +542,21 @@ occurrence_time = "none"
 
 [[format]]
 schema = "rsia.development_step_control.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "keep_metadata"
-occurrence_time = ""
-[format.named_only]
-reason = "the record type and its checks exist; nothing writes or reads it yet"
-anchor = "plan2:D-123"
-pattern = 'rsia\.development_step_control\.v1|\bSTEP_CONTROL_SCHEMA\b|\bDevelopmentStepControlV1\b'
-[format.named_only.sites]
-"crates/evo-engine/src/step_control.rs::build" = 1
-"crates/evo-engine/src/step_control.rs::const STEP_CONTROL_SCHEMA" = 1
-"crates/evo-engine/src/step_control.rs::impl DevelopmentStepControlV1" = 1
-"crates/evo-engine/src/step_control.rs::struct DevelopmentStepControlV1" = 1
-"crates/evo-engine/src/step_control.rs::validate" = 1
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.model_projection_control.v1"
-kind = ""
+kind = "artifact"
 class = "stored"
 capacity = "management_job_records"
 counted_as = "rsia.management_job.v2"
 cleanup = "keep_metadata"
-occurrence_time = ""
+occurrence_time = "none"
 
 [[format]]
 schema = "rsia.registered_formal_host.v3"
@@ -749,6 +759,14 @@ schema = "rsia.memory_record_content.v1"
 class = "digest_input"
 
 [[format]]
+schema = "rsia.memory_cleanup_page.v1"
+class = "digest_input"
+
+[[format]]
+schema = "rsia.memory_record_revoke.v1"
+class = "digest_input"
+
+[[format]]
 schema = "rsia.routing_price_set.v1"
 class = "digest_input"
 
@@ -852,8 +870,6 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::complete_authority_material_in_session" = 6
 "crates/evo-engine/src/formal_authority.rs::credential_binding_digest_v2" = 1
 "crates/evo-engine/src/formal_authority.rs::execute" = 5
-"crates/evo-engine/src/formal_authority.rs::execute_commit_grade_at" = 1
-"crates/evo-engine/src/formal_authority.rs::execute_prepare_grade" = 1
 "crates/evo-engine/src/formal_authority.rs::execute_status" = 7
 "crates/evo-engine/src/formal_authority.rs::from_original" = 6
 "crates/evo-engine/src/formal_authority.rs::new" = 3
@@ -882,10 +898,9 @@ pattern = '''grader_(uid|code_digest|workspace|pid|executable_digest|credential_
 "crates/evo-engine/src/formal_authority.rs::validate_pairing" = 3
 "crates/evo-engine/src/formal_authority.rs::validate_serving_host" = 1
 "crates/evo-engine/src/formal_authority.rs::validate_serving_socket_parent" = 1
-"crates/evo-engine/src/formal_authority.rs::validate_shape" = 3
+"crates/evo-engine/src/formal_authority.rs::validate_shape" = 1
 "crates/evo-engine/src/formal_authority.rs::verify_issue_authority_principal_and_pids" = 3
 "crates/evo-engine/src/formal_authority.rs::verify_per_target_grader_pid_independence" = 4
-"crates/evo-engine/src/formal_authority.rs::verify_v3_grader_operator_peer" = 9
 "crates/evo-engine/src/formal_authority.rs::verify_v3_host_operator_peer" = 6
 "crates/evo-engine/src/formal_authority.rs::verify_v3_worker_stage_credential" = 6
 
@@ -897,24 +912,28 @@ pattern = '''RevocableSourceKind::|ManagementRevocationSourceKind|\bvalidate_sou
 [inventory.sites]
 "crates/evo-engine/src/dispatch.rs::enum ManagementCommittedEffect" = 1
 "crates/evo-engine/src/dispatch.rs::required_management_role" = 1
-"crates/evo-engine/src/dispatch.rs::run_cleanup_continue" = 2
-"crates/evo-engine/src/dispatch.rs::run_source_revoke" = 2
+"crates/evo-engine/src/dispatch.rs::run_cleanup_continue" = 3
+"crates/evo-engine/src/dispatch.rs::run_source_revoke" = 3
 "crates/evo-engine/src/dispatch.rs::struct SourceRevokeManagementRequest" = 1
-"crates/evo-engine/src/evidence.rs::store_trace_authority_in_session" = 1
+"crates/evo-engine/src/evidence.rs::store_trace_authority_in_session" = 2
 "crates/evo-engine/src/optimization.rs::compiler_source_revoked" = 1
 "crates/evo-engine/src/optimization.rs::put_stage_content_edges" = 1
 "crates/evo-engine/src/review.rs::read_stage" = 1
-"crates/evo-engine/src/service.rs::refuse_trusted_run_id" = 1
 "crates/evo-engine/src/seeds.rs::revalidate" = 1
+"crates/evo-engine/src/service.rs::refuse_taken_run_id" = 1
 "crates/evo-engine/src/streaming_evaluator.rs::validate_node_shape" = 1
 "crates/evo-storage/src/capacity.rs::tombstone" = 1
 "crates/evo-storage/src/lib.rs::enum ManagementRevocationResultV2" = 2
 "crates/evo-storage/src/lib.rs::enum ManagementRevocationSourceKind" = 1
 "crates/evo-storage/src/lib.rs::upstream_rows_in_tx" = 3
 "crates/evo-storage/src/lifecycle.rs::begin_revoke_in_session" = 3
-"crates/evo-storage/src/lifecycle.rs::validate_source" = 1
-"crates/evo-storage/src/revocation.rs::namespace_collision_in_tx" = 2
-"crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 2
+"crates/evo-storage/src/lifecycle.rs::clears_run_content" = 1
+"crates/evo-storage/src/lifecycle.rs::validate_source" = 2
+"crates/evo-storage/src/memory/ingest.rs::require_untaken_record_id" = 2
+"crates/evo-storage/src/memory/scrub.rs::const PATCHED_RUNS" = 1
+"crates/evo-storage/src/revocation.rs::const MEMORY_RECORD_ID_CANDIDATES" = 1
+"crates/evo-storage/src/revocation.rs::namespace_collision_in_tx" = 1
+"crates/evo-storage/src/revocation.rs::registered_source_in_tx" = 4
 "crates/evo-storage/src/revocation.rs::revocation_dependency" = 1
 "crates/evo-storage/src/revocation.rs::valid_tombstone" = 1
 "crates/evo-storage/src/upgrade_scan.rs::check_run_service_run_collisions" = 1
@@ -984,7 +1003,8 @@ pattern = '''ResolvedBundleV3\b|AuthenticatedBundleRecordV3\b|BUNDLE_COMPILER_VE
 "crates/evo-engine/src/service.rs::project_current_skill_material" = 1
 "crates/evo-storage/src/capacity.rs::const SKILL_PREDICATE" = 1
 "crates/evo-storage/src/lib.rs::struct PersistentContractVersion" = 2
-"crates/evo-storage/src/lifecycle.rs::cleanup_node_content" = 4
+"crates/evo-storage/src/lifecycle.rs::cleanup_node_content" = 2
+"crates/evo-storage/src/lifecycle.rs::redacts_content" = 2
 "crates/evo-storage/src/lifecycle.rs::redact_candidate_bundle" = 2
 "crates/evo-storage/src/projection.rs::classify" = 1
 "crates/evo-storage/src/projection.rs::const CANDIDATE_V2" = 1
@@ -1078,3 +1098,18 @@ anchor = "plan2:RV-67"
 name = "rsia.stage_by_reference.v1"
 reason = "formal-socket stage-by-reference wire request; never stored as a record"
 anchor = "plan2:D-107"
+
+[[not_a_format_added]]
+name = "rsia.host_adapter_manifest.v1"
+reason = "client-side generic host adapter manifest JSON validated by conformance tooling; never stored in RSIA server storage"
+anchor = "plan2:A2-28"
+
+[[not_a_format_added]]
+name = "rsia.credential_reachability.v1"
+reason = "local measurement file produced by scripts/probe_credential_reachability.py and read once by rsia serve for GET /v2/health; never stored in RSIA server storage"
+anchor = "plan2:RV-115"
+
+[[not_a_format_added]]
+name = "rsia.non_goals_check.v1"
+reason = "read-only CLI JSON report emitted to stdout by scripts/check_non_goals.py; never stored as a record"
+anchor = "plan2:D-61"

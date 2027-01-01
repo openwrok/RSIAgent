@@ -1061,11 +1061,24 @@ pub trait OptimizationJournal: Send + Sync {
 }
 
 #[derive(Clone)]
+pub(crate) struct TerminalCandidateStaging {
+    pub(crate) job_id: String,
+    pub(crate) environment_digest: String,
+    pub(crate) revoke_watermark: u64,
+    /// Union of `source_selection.run_ids` and `step_control.in_use_source_ids`
+    /// frozen before terminal staging (never recomputed along edges at terminal).
+    pub(crate) source_run_ids: Vec<String>,
+}
+
+#[derive(Clone)]
 pub struct StoreOptimizationJournal {
     store: Store,
     context: Context,
     owner: String,
     management: Option<std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>>,
+    terminal_staging: Option<TerminalCandidateStaging>,
+    #[cfg(test)]
+    fail_after_terminal_stage: bool,
 }
 
 pub use crate::development::VerifiedDevelopmentTaskOutcome;
@@ -1587,14 +1600,34 @@ impl StoreOptimizationJournal {
             context,
             owner,
             management: None,
+            terminal_staging: None,
+            #[cfg(test)]
+            fail_after_terminal_stage: false,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_management(
         mut self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
     ) -> Self {
         self.management = Some(claim);
+        self
+    }
+
+    pub(crate) fn for_management_with_staging(
+        mut self,
+        claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        staging: TerminalCandidateStaging,
+    ) -> Self {
+        self.management = Some(claim);
+        self.terminal_staging = Some(staging);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fail_after_terminal_stage(mut self) -> Self {
+        self.fail_after_terminal_stage = true;
         self
     }
 
@@ -2226,14 +2259,6 @@ impl StoreOptimizationJournal {
                         .await?
                 }
             }
-            if fact.kind == StageFactKind::TerminalCandidate {
-                match crate::boxed(|| claim.check_candidate_ledger(&mut session)).await? {
-                    crate::dispatch::CandidateLedger::Equal => {}
-                    // Nothing stages a candidate yet, so withholding one writes
-                    // no record here.
-                    crate::dispatch::CandidateLedger::DoNotStage => {}
-                }
-            }
         }
         if session
             .cached::<StageFact, _>(&self.context, "optimization.stage", &key, &fact)
@@ -2304,8 +2329,83 @@ impl StoreOptimizationJournal {
                 &fact.artifact_id,
             )
             .await?;
+        // Check the job's ledger AFTER persisting `fact` into `objects` so
+        // `optimization_live_accounting_in_session` can read the registered
+        // `TerminalCandidate` stage reference in the same uncommitted
+        // transaction, then stage the candidate atomically before commit
+        // (plan2:D-122, plan2:H2-11).
+        if fact.kind == StageFactKind::TerminalCandidate
+            && let Some(claim) = &self.management
+        {
+            match crate::boxed(|| claim.check_candidate_ledger(&mut session)).await? {
+                crate::dispatch::CandidateLedger::Equal => {
+                    if let Some(staging) = &self.terminal_staging {
+                        crate::boxed(|| {
+                            stage_terminal_candidate_in_session(
+                                &mut session,
+                                &self.context,
+                                &fact,
+                                staging,
+                            )
+                        })
+                        .await?;
+                        #[cfg(test)]
+                        if self.fail_after_terminal_stage {
+                            return Err(Error::Internal);
+                        }
+                    }
+                }
+                crate::dispatch::CandidateLedger::DoNotStage => {}
+            }
+        }
         session.commit().await
     }
+}
+
+async fn stage_terminal_candidate_in_session(
+    session: &mut Session,
+    context: &Context,
+    fact: &StageFact,
+    staging: &TerminalCandidateStaging,
+) -> Result<()> {
+    let OptimizationStepOutcome::CurrentCandidate { bundle, .. } =
+        decode_current_outcome(fact.payload.clone())?
+    else {
+        return Err(Error::Conflict(
+            "terminal candidate fact does not contain a current candidate".into(),
+        ));
+    };
+    let candidate_id = crate::candidate_id::derive_candidate_id(
+        &fact.namespace,
+        &fact.episode_id,
+        u64::from(fact.step),
+        &bundle.digest,
+    )?;
+    let mut sources = Vec::with_capacity(staging.source_run_ids.len());
+    for run_id in &staging.source_run_ids {
+        let authority = crate::evidence::load_stored_source(session, context, run_id).await?;
+        sources.push(crate::release_store::TypedSourceRef {
+            kind: "run".into(),
+            id: run_id.clone(),
+            content_digest: authority.trace.source_digest,
+        });
+    }
+    let request = crate::release_store::CurrentStageBundleRequest {
+        candidate_id,
+        bundle: *bundle,
+        environment_digest: staging.environment_digest.clone(),
+        proposer_actor: context.actor().into(),
+        sources,
+        revoke_watermark: staging.revoke_watermark,
+    };
+    crate::release_store::ReleaseStore::stage_step_candidate_in_session(
+        context,
+        session,
+        &staging.job_id,
+        request,
+    )
+    .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -2668,6 +2768,10 @@ impl RoutedRuntimeFactory {
         })
     }
 
+    pub(crate) fn billing_scope(&self) -> &str {
+        &self.account.billing_scope
+    }
+
     /// The runtime of the stored policy `policy_digest`, whatever is bound now.
     /// `None` if that policy names no reflection service.
     pub(crate) async fn runtime(
@@ -2724,7 +2828,14 @@ trait ManagementOptimizationBackend: Send + Sync {
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort>;
+    /// The routed `development_execution` transport for model-backed evaluators.
+    fn development_transport(
+        &self,
+    ) -> Result<Option<std::sync::Arc<crate::routed_transport::RoutedServiceTransport>>> {
+        Ok(None)
+    }
 }
 
 struct ManagementOptimizationBackends<T> {
@@ -2745,8 +2856,12 @@ impl<T: crate::broker::ModelTransport + 'static> ManagementOptimizationBackend
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort> {
-        std::sync::Arc::new(self.broker.for_management(claim))
+        std::sync::Arc::new(
+            self.broker
+                .for_management_with_step_registration(claim, step_registration),
+        )
     }
 }
 
@@ -2766,8 +2881,19 @@ impl ManagementOptimizationBackend for RoutedOptimizationBackends {
     fn model(
         &self,
         claim: std::sync::Arc<crate::dispatch::ManagementOptimizationClaim>,
+        step_registration: crate::broker::StepSourceRegistration,
     ) -> std::sync::Arc<dyn ModelPort> {
-        std::sync::Arc::new(self.router.for_management(claim))
+        std::sync::Arc::new(
+            self.router
+                .for_management_with_step_registration(claim, step_registration),
+        )
+    }
+    fn development_transport(
+        &self,
+    ) -> Result<Option<std::sync::Arc<crate::routed_transport::RoutedServiceTransport>>> {
+        self.router
+            .development_transport()
+            .map(|transport| transport.cloned())
     }
 }
 
@@ -2855,13 +2981,20 @@ impl ManagementOptimizationRuntime {
     }
 
     /// [`crate::development::RegisteredDevelopmentRunner::job_evaluator`].
+    pub(crate) async fn expected_budget_binding(
+        &self,
+        namespace: &str,
+    ) -> Result<crate::broker::BudgetPortBinding> {
+        self.backend.budget_binding(namespace).await
+    }
+
     pub(crate) async fn job_evaluator(
         &self,
         control_id: &str,
     ) -> Result<std::result::Result<crate::development::JobEvaluator, &'static str>> {
         self.backend
             .evaluator_host()
-            .job_evaluator(control_id)
+            .job_evaluator(control_id, self.backend.development_transport())
             .await
     }
 
@@ -2910,6 +3043,47 @@ impl ManagementOptimizationRuntime {
             request.compiler.revoke_watermark,
         )
         .await?;
+        let binding_closure_runs: Vec<String> = current
+            .binding()
+            .closure
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "run")
+            .map(|node| node.id.clone())
+            .collect();
+        if let Some(step) = &control.step_control {
+            if step.source_ids.is_empty() {
+                return Err(Error::Conflict(
+                    "step_control_source_containment_mismatch".into(),
+                ));
+            }
+            let parent_source_set_l = crate::step_control::parent_source_set_l_in_session(
+                &mut session,
+                caller,
+                &request.compiler.profile.parent_digest,
+            )
+            .await?;
+            crate::step_control::check_step_source_containment(
+                step,
+                &selection.run_ids,
+                &binding_closure_runs,
+                &parent_source_set_l,
+            )?;
+            crate::step_control::require_step_sources_live_in_session(
+                &mut session,
+                caller,
+                &step.source_ids,
+            )
+            .await?;
+        } else if !control.source_ids.is_empty() {
+            for source_id in selection.run_ids.iter().chain(&binding_closure_runs) {
+                if !control.source_ids.contains(source_id) {
+                    return Err(Error::Conflict(
+                        "development_control_source_containment_mismatch".into(),
+                    ));
+                }
+            }
+        }
         let mut records = Vec::new();
         let mut bindings = Vec::new();
         let mut traces = Vec::new();
@@ -3066,6 +3240,20 @@ impl ManagementOptimizationRuntime {
         Ok((resolved, budget))
     }
 
+    fn step_registration_for_control(
+        step_control: Option<&crate::step_control::DevelopmentStepControlV1>,
+    ) -> Result<crate::broker::StepSourceRegistration> {
+        match step_control {
+            Some(step) => Ok(crate::broker::StepSourceRegistration::RequiredStepControl {
+                step_control_id: step.id.clone(),
+                required_parent_sources: Vec::new(),
+            }),
+            None => Err(Error::Conflict(
+                "management optimization step requires a persisted step control".into(),
+            )),
+        }
+    }
+
     pub(crate) async fn run_claimed(
         &self,
         store: &Store,
@@ -3073,14 +3261,27 @@ impl ManagementOptimizationRuntime {
         inputs: &OptimizationStepOwnedInputs,
         evaluator: &crate::development::JobEvaluator,
     ) -> Result<(StageFact, Vec<StageFact>)> {
-        let model = self.backend.model(claim.clone());
+        let step_registration =
+            Self::step_registration_for_control(evaluator.control.step_control.as_ref())?;
+        let model = self.backend.model(claim.clone(), step_registration);
         let runner = evaluator.runner.for_management(claim.clone());
+        let mut source_run_ids: BTreeSet<String> =
+            inputs.source_selection.run_ids.iter().cloned().collect();
+        if let Some(step) = &evaluator.control.step_control {
+            source_run_ids.extend(step.in_use_source_ids.iter().cloned());
+        }
+        let staging = TerminalCandidateStaging {
+            job_id: claim.job_id().to_owned(),
+            environment_digest: inputs.development_request.environment_digest.clone(),
+            revoke_watermark: inputs.model_context.revoke_watermark,
+            source_run_ids: source_run_ids.into_iter().collect(),
+        };
         let journal = StoreOptimizationJournal::new(
             store.clone(),
             self.journal_context.clone(),
             self.journal_context.actor(),
         )?
-        .for_management(claim.clone());
+        .for_management_with_staging(claim.clone(), staging);
         let outcome = run_optimization_step_with_stage_models(
             Some(model.as_ref()),
             Some(&runner),
@@ -5510,7 +5711,8 @@ async fn run_step_unboxed(
 async fn put_stage_content_edges(s: &mut Session, ctx: &Context, fact: &StageFact) -> Result<()> {
     for d in &fact.dependencies {
         match d.kind.as_str() {
-            "artifact" | "run" | "release" | "formal_parent" | "pointer" | "receipt" => {
+            "artifact" | "run" | "memory_record" | "release" | "formal_parent" | "pointer"
+            | "receipt" => {
                 // Late observations retain accounting truth after revocation;
                 // the caller redacts answers and ordinary consumers still gate.
                 s.put_edge(ctx, "artifact", &fact.artifact_id, &d.kind, &d.id)
@@ -5727,8 +5929,10 @@ async fn compiler_source_revoked(
         let tombstone = serde_json::from_value::<RevokeTombstone>(body).ok();
         match tombstone {
             Some(tombstone)
-                if matches!(tombstone.source_kind.as_str(), "run" | "artifact")
-                    && tombstone.source_kind != node.kind => {}
+                if matches!(
+                    tombstone.source_kind.as_str(),
+                    "run" | "artifact" | "memory_record"
+                ) && tombstone.source_kind != node.kind => {}
             _ => return Ok(true),
         }
     }
@@ -6305,7 +6509,7 @@ mod current_use_late_revocation_tests {
     // Deliberately untrusted data, not an issued Current input or an OS/role
     // fixture. The actual resolver must reject it. Its claimed source names a
     // real local run only so the late-revocation bookkeeping path is exercised.
-    fn untrusted_use(namespace: &str) -> CurrentCompilerInputUse {
+    pub(super) fn untrusted_use(namespace: &str) -> CurrentCompilerInputUse {
         let digest = evo_core::hash(b"unregistered compiler claim");
         let mut skill = SkillSnapshot::empty();
         skill.content = RAW_CLAIM.into();
@@ -6486,5 +6690,177 @@ mod current_use_late_revocation_tests {
         session.commit().await.unwrap();
         assert_eq!(store.verify_audit(&admin).await.unwrap(), before_audit);
         store.close().await;
+    }
+
+    #[test]
+    fn step_registration_for_control_requires_step_control_and_refuses_none() {
+        let step = crate::step_control::DevelopmentStepControlV1::build(
+            "n",
+            "base-ctl",
+            &evo_core::hash(b"base"),
+            crate::step_control::StepControlOwner {
+                kind: crate::step_control::StepOwnerKind::Job,
+                id: "job-1".into(),
+            },
+            &crate::step_control::StepSourceParts {
+                run_ids: vec!["run-1".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reg = ManagementOptimizationRuntime::step_registration_for_control(Some(&step))
+            .expect("persisted step control must yield RequiredStepControl");
+        assert!(matches!(
+            reg,
+            crate::broker::StepSourceRegistration::RequiredStepControl {
+                ref step_control_id,
+                ..
+            } if step_control_id == &step.id
+        ));
+
+        let err = ManagementOptimizationRuntime::step_registration_for_control(None)
+            .expect_err("missing step control must fail with Conflict, never fall back to Legacy");
+        assert!(
+            matches!(err, Error::Conflict(ref msg) if msg.contains("step control")),
+            "expected Conflict for missing step control, got {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_record_kind_tests {
+    use super::*;
+    use crate::formal_authority::{CompilerInputRequest, CurrentFormalCompilerInputBinding};
+    use evo_storage::sqlx::{self, Connection, SqliteConnection};
+    use serde_json::json;
+
+    async fn store() -> (tempfile::TempDir, evo_storage::Store, Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = evo_storage::Store::open(&dir.path().join("memory-kind.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        (dir, store, admin)
+    }
+
+    fn depending_on(kind: &str) -> StageFact {
+        StageFact {
+            schema_version: OPTIMIZATION_STAGE_FACT_SCHEMA.into(),
+            artifact_id: String::new(),
+            namespace: "n".into(),
+            episode_id: "episode".into(),
+            step: 0,
+            attempt: 0,
+            stage: OptimizationJournalStage::Consolidate,
+            kind: StageFactKind::ResponseObserved,
+            request_id: "request".into(),
+            input_digest: evo_core::hash(b"input"),
+            output_digest: None,
+            dependencies: vec![dependency(kind, "source".into())],
+            payload: json!({}),
+        }
+        .seal()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stage_fact_keeps_an_edge_to_a_memory_record() {
+        let (_dir, store, admin) = store().await;
+        let mut session = store.session().await.unwrap();
+        let fact = depending_on("memory_record");
+        put_stage_content_edges(&mut session, &admin, &fact)
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .dependency_edges(&admin, "artifact", &fact.artifact_id)
+                .await
+                .unwrap(),
+            vec![("memory_record".to_string(), "source".to_string())]
+        );
+        let unknown = depending_on("memory_bank");
+        assert!(matches!(
+            put_stage_content_edges(&mut session, &admin, &unknown).await,
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    /// The journal has no revocation rule for a record yet, so it takes no fact
+    /// that depends on one.
+    #[tokio::test]
+    async fn the_journal_refuses_a_fact_that_depends_on_a_memory_record() {
+        let (dir, store, admin) = store().await;
+        let record = crate::memory_record_fixture::memory_record(&store, "n").await;
+        let mut fact = depending_on("memory_record");
+        fact.dependencies[0].id = record;
+        fact.artifact_id.clear();
+        let fact = fact.seal().unwrap();
+        let journal = StoreOptimizationJournal::new(store.clone(), admin, "admin").unwrap();
+        let written = "SELECT (SELECT COUNT(*) FROM objects)||'|'||(SELECT COUNT(*) FROM dependencies)||'|'||(SELECT COUNT(*) FROM idempotency)||'|'||(SELECT COUNT(*) FROM audit)";
+        let mut conn = SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("memory-kind.sqlite3").display()
+        ))
+        .await
+        .unwrap();
+        let before: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let refused = journal.commit(fact).await;
+        assert!(
+            matches!(&refused, Err(Error::Conflict(reason)) if reason == "unsupported stage dependency kind"),
+            "{refused:?}"
+        );
+        let after: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(after, before);
+        // The same fact over a run is taken: the kind is what is refused.
+        journal.commit(depending_on("run")).await.unwrap();
+        let taken: String = sqlx::query_scalar(written)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_ne!(taken, before);
+    }
+
+    #[tokio::test]
+    async fn a_record_tombstone_revokes_the_record_and_no_other_kind_of_its_id() {
+        let (_dir, store, admin) = store().await;
+        let mut session = store.session().await.unwrap();
+        session
+            .put(
+                &admin,
+                "tombstone",
+                "source",
+                "admin",
+                &RevokeTombstone {
+                    id: "source".into(),
+                    schema_version: evo_storage::lifecycle::REVOKE_TOMBSTONE_SCHEMA.into(),
+                    source_kind: "memory_record".into(),
+                    reason: "revoked".into(),
+                    watermark_seq: 1,
+                    watermark_digest: evo_core::hash(b"watermark"),
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        for (kind, revoked) in [("memory_record", true), ("run", false), ("artifact", false)] {
+            let inputs = current_use_late_revocation_tests::untrusted_use("n");
+            let mut binding: CurrentFormalCompilerInputBinding = inputs.binding.clone();
+            binding.closure.nodes[0].kind = kind.into();
+            let request: CompilerInputRequest = inputs.request.clone();
+            let inputs = crate::model::CurrentCompilerInputUse::new(request, binding);
+            assert_eq!(
+                compiler_source_revoked(&mut session, &admin, &inputs)
+                    .await
+                    .unwrap(),
+                revoked,
+                "{kind}"
+            );
+        }
     }
 }
