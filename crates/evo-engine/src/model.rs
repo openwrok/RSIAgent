@@ -575,6 +575,26 @@ impl ReadBoundModelRequest {
         self.validate()?;
         self.compiler_use.verify_current(s, ctx).await
     }
+    pub(crate) fn binding_closure_run_ids(&self) -> Vec<String> {
+        match self.wire.as_ref() {
+            BoundRequestWire::Current(v) => v
+                .compiler_use
+                .binding
+                .closure
+                .nodes
+                .iter()
+                .filter(|node| node.kind == "run")
+                .map(|node| node.id.clone())
+                .collect(),
+            BoundRequestWire::Legacy(_) => Vec::new(),
+        }
+    }
+    pub(crate) fn parent_authorization_id(&self) -> Option<&str> {
+        match self.wire.as_ref() {
+            BoundRequestWire::Current(v) => Some(v.compiler_use.binding.parent_digest.as_str()),
+            BoundRequestWire::Legacy(_) => None,
+        }
+    }
 }
 impl std::ops::Deref for ReadBoundModelRequest {
     type Target = ReadBoundRequestView;

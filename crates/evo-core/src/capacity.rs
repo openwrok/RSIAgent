@@ -159,7 +159,7 @@ impl CapacityItem {
 
     pub const fn limit(self) -> u64 {
         match self {
-            Self::Run => 1000,
+            Self::Run => 10000,
             Self::Event => 10000,
             Self::Skill => 1000,
             Self::InflightPrepare => 5,
@@ -312,6 +312,8 @@ pub const MAX_DEV_PARENT_SELECTIONS: u64 = 1_200;
 pub const MAX_INSTANCE_KIND_RECORDS: u64 = 1;
 pub const MAX_DELIVERY_SURFACE_RECORDS: u64 = 10_000;
 pub const MAX_DELIVERY_SURFACE_SELECTIONS_PER_POINTER: u64 = 1;
+pub const DELIVERY_SURFACE_RECORDS_CAPACITY_NAME: &str = "delivery_surface_records";
+pub const DELIVERY_SURFACE_SELECTIONS_CAPACITY_NAME: &str = "delivery_surface_selections";
 pub const MAX_FORMAL_REGISTRATION_VERSIONS: u64 = 1_000;
 pub const MAX_META_HOLDOUTS: u64 = 10;
 pub const MAX_HOST_CERTIFICATIONS: u64 = 100;

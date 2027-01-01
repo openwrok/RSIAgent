@@ -5,8 +5,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_production_store_open import check_tree, lexical_code
+import check_production_store_open
+from check_production_store_open import SITES, check_tree, lexical_code
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -264,6 +266,99 @@ const C: char = '{';
                 self.assertTrue(check_tree(self.root))
                 path.write_text(original)
         path.write_text(original)
+
+    def test_restore_scrub_site_is_registered_and_omitting_any_site_fails(self):
+        self.assertIn(("apps/rsia/src/main.rs", "restore_scrub"), SITES)
+        for dropped in list(SITES):
+            reduced = {site: count for site, count in SITES.items() if site != dropped}
+            with self.subTest(dropped=dropped), mock.patch.object(check_production_store_open, "SITES", reduced):
+                errors = check_tree(ROOT)
+                self.assertTrue(errors, f"dropping {dropped} from SITES must fail")
+
+    def test_restore_scrub_guard_and_close_order_mutations_are_rejected(self):
+        path = self.root / "apps/rsia/src/main.rs"
+        original = path.read_text()
+        start = original.index("async fn restore_scrub")
+        variants = [
+            ("mount_gate_for_restore_scrub(&data, trusted_revocations_db)", "other_gate(&data, trusted_revocations_db)"),
+            ("mount_gate_for_restore_scrub(&data, trusted_revocations_db)", "mount_gate_for_restore_scrub(&other_data, trusted_revocations_db)"),
+            ("let store = Store::open_for_restore_scrub(&data).await?;", "drop(_data_lock); let store = Store::open_for_restore_scrub(&data).await?;"),
+            ("let store = Store::open_for_restore_scrub(&data).await?;", "let store = Store::open(&data).await?;"),
+            ("store.close().await;", "store.skip().await;"),
+            (
+                "let result = evo_storage::memory::scrub::restore_scrub(&store)",
+                "let result = evo_storage::memory::scrub::restore_scrub(&store).await?; let _ignored = Ok::<_, anyhow::Error>(())",
+            ),
+        ]
+        for old, new in variants:
+            with self.subTest(old=old):
+                self.assertEqual(check_tree(self.root), [])
+                self.assertIn(old, original[start:])
+                path.write_text(original[:start] + original[start:].replace(old, new, 1))
+                self.assertTrue(check_tree(self.root))
+                path.write_text(original)
+        # Dropping the under-lock read_control_plane_facts check must fail.
+        lock_pos = original.index("mount_gate_for_restore_scrub(&data, trusted_revocations_db)", start)
+        without_facts = (
+            original[:lock_pos]
+            + original[lock_pos:].replace("read_control_plane_facts(&data)", "skip_facts(&data)", 1)
+        )
+        path.write_text(without_facts)
+        self.assertTrue(check_tree(self.root))
+        path.write_text(original)
+        # Guard hidden in an inner scope must fail.
+        changed = original[start:].replace("let (_data_lock, gate)", "{ let (_data_lock, gate)", 1)
+        path.write_text(
+            original[:start]
+            + changed.replace(
+                "let store = Store::open_for_restore_scrub",
+                "} let store = Store::open_for_restore_scrub",
+                1,
+            )
+        )
+        self.assertTrue(check_tree(self.root))
+        path.write_text(original)
+        # Extra caller of restore_scrub must fail.
+        path.write_text(original + "\nasync fn rogue() { let _ = restore_scrub(data_dir, None).await; }\n")
+        self.assertTrue(check_tree(self.root))
+        path.write_text(original)
+
+    def test_unauthorized_open_for_restore_scrub_or_gate_bypass_is_rejected(self):
+        for source in (
+            "async fn rogue() { let _ = Store::open_for_restore_scrub(path).await; }",
+            "use evo_storage::Store as Alias; async fn rogue() { let _ = Alias::open_for_restore_scrub(path).await; }",
+            "async fn rogue() { let _ = evo_engine::data_directory_lock::mount_gate_for_restore_scrub(path, None).await; }",
+            "fn rogue() { let _ = evo_engine::startup_gate::StartupGate::new_for_restore_scrub(path, None); }",
+        ):
+            with self.subTest(source=source):
+                self.extra(source)
+                self.assertTrue(check_tree(self.root))
+        # Using Store::open_for_restore_scrub inside bootstrap() must also fail.
+        main_path = self.root / "apps/rsia/src/main.rs"
+        original = main_path.read_text()
+        self.assertIn("let store = Store::open(data).await?;", original)
+        main_path.write_text(
+            original.replace(
+                "let store = Store::open(data).await?;",
+                "let store = Store::open_for_restore_scrub(data).await?;",
+                1,
+            )
+        )
+        self.assertTrue(check_tree(self.root))
+        main_path.write_text(original)
+        # Using StartupGate::new_for_restore_scrub inside mount_gate() must also fail.
+        lock_path = self.root / "crates/evo-engine/src/data_directory_lock.rs"
+        lock_original = lock_path.read_text()
+        self.assertIn("StartupGate::new(data, trusted_revocations_db)", lock_original)
+        lock_path.write_text(
+            lock_original.replace(
+                "StartupGate::new(data, trusted_revocations_db)",
+                "StartupGate::new_for_restore_scrub(data, trusted_revocations_db)",
+                1,
+            )
+        )
+        self.assertTrue(check_tree(self.root))
+        lock_path.write_text(lock_original)
 
 
 if __name__ == "__main__": unittest.main()

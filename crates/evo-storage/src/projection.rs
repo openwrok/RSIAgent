@@ -72,6 +72,10 @@ pub struct DigestFallback {
 pub struct BackfillReport {
     pub candidates: ProjectionCounts,
     pub reports: ProjectionCounts,
+    /// Rows scanned from `objects` during projection collection.
+    pub scanned_object_rows: u64,
+    /// Rows scanned from `audit` while resolving first-seen timestamps.
+    pub scanned_audit_rows: u64,
     /// Rows given the time their table was created: neither the record nor
     /// the audit chain has a time for them. Early stopped and invalid reports
     /// are always among them, as no audit row names them.
@@ -194,10 +198,94 @@ pub async fn backfill_projections(store: &Store) -> Result<BackfillReport> {
 /// source is gone or redacted do not count against it.
 pub async fn projections_complete(store: &Store) -> Result<bool> {
     let mut tx = store.pool.begin().await.map_err(internal)?;
-    let sources = collect(&mut tx).await?;
-    let missing = missing_rows(&mut tx, &sources).await?;
+    let complete = projections_complete_in_tx(&mut tx).await?;
     tx.rollback().await.map_err(internal)?;
+    Ok(complete)
+}
+
+pub(crate) async fn projections_complete_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<bool> {
+    let sources = collect(tx).await?;
+    let missing = missing_rows(tx, &sources).await?;
     Ok(missing == 0)
+}
+
+pub(crate) async fn stale_revoked_projections_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<Vec<(bool, Key)>> {
+    let sources = collect(tx).await?;
+    let mut stale = Vec::new();
+    let rows: Vec<Key> = sqlx::query_as(
+        "SELECT namespace,candidate_id FROM view_candidate_index WHERE state<>'revoked'",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    for key in rows {
+        let roots = [
+            ("artifact".into(), key.1.clone()),
+            ("candidate".into(), key.1.clone()),
+        ];
+        if sources.candidates.get(&key).is_some_and(|c| c.revoked)
+            || upstream_revoked(tx, &key.0, &roots).await?
+        {
+            stale.push((true, key));
+        }
+    }
+    let rows: Vec<Key> =
+        sqlx::query_as("SELECT namespace,report_id FROM view_report_index WHERE state<>'revoked'")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(internal)?;
+    for key in rows {
+        let mut roots = vec![
+            ("artifact".into(), key.1.clone()),
+            (
+                "artifact".into(),
+                format!("e05-{}", fingerprint(&(FORMAL_KIND, &key.1))?),
+            ),
+        ];
+        if let Some(report) = sources.reports.get(&key)
+            && !roots.iter().any(|(_, id)| id == &report.physical_id)
+        {
+            roots.push(("artifact".into(), report.physical_id.clone()));
+        }
+        if sources.reports.get(&key).is_some_and(|r| r.revoked)
+            || upstream_revoked(tx, &key.0, &roots).await?
+        {
+            stale.push((false, key));
+        }
+    }
+    Ok(stale)
+}
+
+/// Sets the rows whose source is revoked to `revoked`, 500 to a transaction,
+/// and returns how many there were; with `write` false it only counts them. A
+/// revoked source is what the backfill takes for one, and also, since a
+/// cleared record no longer names its own sources, its redaction.
+pub(crate) async fn revoke_projections(store: &Store, write: bool) -> Result<u64> {
+    let mut tx = store.pool.begin().await.map_err(internal)?;
+    let stale = stale_revoked_projections_in_tx(&mut tx).await?;
+    tx.rollback().await.map_err(internal)?;
+    if write {
+        for page in stale.chunks(500) {
+            let mut tx = store
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(internal)?;
+            for (is_candidate, (namespace, id)) in page {
+                if *is_candidate {
+                    mark_candidate_projection_revoked(&mut tx, namespace, id).await?;
+                } else {
+                    mark_report_projection_revoked(&mut tx, namespace, id).await?;
+                }
+            }
+            tx.commit().await.map_err(internal)?;
+        }
+    }
+    Ok(stale.len() as u64)
 }
 
 /// (namespace, candidate id or report id)
@@ -239,6 +327,8 @@ struct Sources {
     skipped_candidates: BTreeSet<Key>,
     skipped_reports: BTreeSet<Key>,
     unknown_versions: BTreeMap<String, u64>,
+    scanned_object_rows: u64,
+    scanned_audit_rows: u64,
 }
 
 impl Sources {
@@ -251,6 +341,8 @@ impl Sources {
         BackfillReport {
             candidates: count(self.candidates.len(), self.skipped_candidates.len()),
             reports: count(self.reports.len(), self.skipped_reports.len()),
+            scanned_object_rows: self.scanned_object_rows,
+            scanned_audit_rows: self.scanned_audit_rows,
             untimed: Vec::new(),
             report_only_digests: Vec::new(),
             unknown_candidate_versions: self.unknown_versions.clone(),
@@ -734,6 +826,7 @@ async fn collect(tx: &mut Transaction<'_, Sqlite>) -> Result<Sources> {
             break;
         }
         for row in rows {
+            sources.scanned_object_rows += 1;
             let namespace: String = row.try_get("namespace").map_err(internal)?;
             let kind: String = row.try_get("kind").map_err(internal)?;
             let id: String = row.try_get("id").map_err(internal)?;
@@ -835,6 +928,7 @@ async fn read_audit_times(tx: &mut Transaction<'_, Sqlite>, sources: &mut Source
             return Ok(());
         }
         for row in rows {
+            sources.scanned_audit_rows += 1;
             after = row.try_get("seq").map_err(internal)?;
             let namespace: String = row.try_get("namespace").map_err(internal)?;
             let operation: Option<String> = row.try_get("operation").map_err(internal)?;

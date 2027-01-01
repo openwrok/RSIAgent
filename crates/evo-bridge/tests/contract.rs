@@ -23,7 +23,8 @@ use support::schema_check::{
     ErrorCodeRegistry, KNOWN_UNENFORCED_X_KEYWORDS, SchemaStore, jcs_canonical,
     load_capture_cli_routes, load_routes_manifest, repo_root, sha256_hex,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -52,6 +53,7 @@ const DUAL_RUN_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/tools/propose"),
     ("POST", "/v1/tools/inspect"),
     ("POST", "/v1/host/trace"),
+    ("POST", "/v1/host/memory/ingest_trace"),
 ];
 
 /// Routes present in the normative HTTP route table whose server-side handlers
@@ -59,7 +61,6 @@ const DUAL_RUN_ROUTES: &[(&str, &str)] = &[
 /// the mock server and probed against real `rsia serve` to assert unmounted 404
 /// so this list fails loudly the moment a route lands on the real server.
 const MOCK_ONLY_ROUTES: &[(&str, &str)] = &[
-    ("POST", "/v1/host/memory/ingest_trace"),
     ("POST", "/v1/host/memory/snapshot"),
     ("POST", "/v1/host/memory/snapshot/renew"),
     ("POST", "/v1/host/memory/promote_scope"),
@@ -423,13 +424,12 @@ fn assert_values_match(
 
 struct RealServe {
     base_url: String,
-    _child: tokio::process::Child,
-    _dir: tempfile::TempDir,
+    child: tokio::process::Child,
+    dir: tempfile::TempDir,
 }
 
 impl RealServe {
     async fn spawn(with_tokens: bool) -> Self {
-        let bin = resolve_rsia_binary();
         let dir = {
             let mut builder = tempfile::Builder::new();
             #[cfg(unix)]
@@ -439,6 +439,11 @@ impl RealServe {
             }
             builder.tempdir().expect("create private temp dir")
         };
+        Self::spawn_in_dir(dir, with_tokens).await
+    }
+
+    async fn spawn_in_dir(dir: tempfile::TempDir, with_tokens: bool) -> Self {
+        let bin = resolve_rsia_binary();
         let db = dir.path().join("rsia.sqlite3");
 
         let mut cmd = Command::new(&bin);
@@ -495,10 +500,56 @@ impl RealServe {
 
         Self {
             base_url: format!("http://{addr}"),
-            _child: child,
-            _dir: dir,
+            child,
+            dir,
         }
     }
+
+    async fn stop_into_dir(mut self) -> tempfile::TempDir {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.dir
+    }
+}
+
+fn seed_real_runs(db_path: &std::path::Path, count: u64) {
+    let script = r#"
+import json, sqlite3, sys
+db_path, namespace, actor, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+con = sqlite3.connect(db_path)
+rows = []
+for i in range(count):
+    run_id = f"seed-cap-run-{i:05d}"
+    body = json.dumps({
+        "id": run_id,
+        "owner": actor,
+        "goal": "seeded capacity run",
+        "snapshot_id": f"run-snapshot-v3-{run_id}",
+        "improver_version": "unavailable",
+        "capabilities": [],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": 1,
+    }, separators=(",", ":"))
+    rows.append((namespace, "artifact", run_id, actor, body, 1))
+with con:
+    con.executemany(
+        "INSERT INTO objects(namespace, kind, id, owner, body, revision) VALUES(?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+con.close()
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-B", "-c", script])
+        .arg(db_path)
+        .args([NAMESPACE, AGENT_ACTOR, &count.to_string()])
+        .output()
+        .expect("seed real rsia sqlite3 runs");
+    assert!(
+        output.status.success(),
+        "seed_real_runs failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[derive(Debug)]
@@ -537,6 +588,141 @@ impl CaseSpec {
     }
 }
 
+async fn send_oversized_http1(
+    base_url: &str,
+    method: &Method,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> RawObserved {
+    // When a server immediately rejects an oversized (>2 MiB) Content-Length
+    // with 413 without buffering the request body (RFC 9112 §9.6), hyper closes
+    // the connection while unread body bytes are still in flight. Reading the
+    // response concurrently while streaming the body avoids HTTP/1.1 write-side
+    // EPIPE/ECONNRESET flakes in reqwest on loopback TCP.
+    let authority = base_url
+        .strip_prefix("http://")
+        .unwrap_or_else(|| panic!("expected http:// base_url, got {base_url}"));
+    let stream = TcpStream::connect(authority)
+        .await
+        .unwrap_or_else(|e| panic!("connect to {authority} failed: {e}"));
+    let (mut reader, mut writer) = stream.into_split();
+
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(tok) = token {
+        head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    writer
+        .write_all(head.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write request headers to {base_url}{path} failed: {e}"));
+    writer
+        .flush()
+        .await
+        .unwrap_or_else(|e| panic!("flush request headers to {base_url}{path} failed: {e}"));
+
+    let body_bytes = body.as_bytes().to_vec();
+    let write_task = tokio::spawn(async move {
+        // Yield briefly before streaming body chunks so an immediate server-side
+        // 413 response can be read without racing a write-triggered TCP RST.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for chunk in body_bytes.chunks(64 * 1024) {
+            if writer.write_all(chunk).await.is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Keep `OwnedWriteHalf` alive until the response is fully read:
+        // dropping `OwnedWriteHalf` triggers TCP FIN, which hyper's default
+        // `half_close(false)` treats as an aborted request.
+        std::future::pending::<()>().await;
+    });
+
+    let raw = timeout(Duration::from_secs(10), async {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+        loop {
+            match reader.read(&mut tmp).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head_str = std::str::from_utf8(&buf[..pos]).unwrap_or("");
+                        for line in head_str.lines().skip(1) {
+                            if let Some((name, val)) = line.split_once(':')
+                                && name.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = val.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let (Some(end), Some(len)) = (header_end, content_len)
+                        && buf.len() >= end + len
+                    {
+                        break;
+                    }
+                }
+                Err(e) if buf.is_empty() => {
+                    panic!("read response from {base_url}{path} failed: {e}")
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out reading response from {base_url}{path}"));
+
+    write_task.abort();
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| {
+            panic!(
+                "invalid HTTP response from {base_url}{path}: {:?}",
+                String::from_utf8_lossy(&raw)
+            )
+        });
+    let head_str = std::str::from_utf8(&raw[..split]).unwrap();
+    let status: u16 = head_str
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut content_type = None;
+    for line in head_str.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-type")
+        {
+            content_type = Some(val.trim().to_owned());
+        }
+    }
+    RawObserved {
+        status,
+        content_type,
+        bytes: raw[split + 4..].to_vec(),
+    }
+}
+
 async fn send_raw(
     client: &Client,
     base_url: &str,
@@ -546,6 +732,11 @@ async fn send_raw(
     extra_headers: &[(&str, &str)],
     raw_body: Option<&str>,
 ) -> RawObserved {
+    if let Some(body) = raw_body
+        && body.len() > MAX_INGEST_BODY_BYTES
+    {
+        return send_oversized_http1(base_url, &method, path, token, extra_headers, body).await;
+    }
     let mut headers = HeaderMap::new();
     if let Some(tok) = token {
         headers.insert(
@@ -1732,6 +1923,120 @@ async fn dual_run_contract_table_matches_mock_and_real_serve() {
             ),
             expected_status: 403,
             expected_error_code: Some("forbidden"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_missing_token",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: None,
+            extra_headers: &[],
+            raw_body: Some("{}".into()),
+            expected_status: 401,
+            expected_error_code: Some("bearer_token_required"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_agent_role",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(AGENT_TOKEN),
+            extra_headers: &[],
+            raw_body: Some("{}".into()),
+            expected_status: 403,
+            expected_error_code: Some("forbidden"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_empty_object",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some("{}".into()),
+            expected_status: 400,
+            expected_error_code: Some("invalid_memory_ingest_trace_payload"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_reserved_scope_prefix",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(
+                json!({
+                    "schema_version": "rsia.memory_ingest.v1",
+                    "bank_id": "bank_missing",
+                    "bank_epoch_id": "bep_missing",
+                    "ingest_id": "ing-dual-sess",
+                    "run_id": "run-missing",
+                    "scope_id": "sess:00000000000000000000000000000000",
+                    "role_tag": "main",
+                    "trace_events": [{
+                        "event_index": 0,
+                        "kind": "message",
+                        "role": "user",
+                        "tool_class": null,
+                        "call_id": null,
+                        "command": null,
+                        "path": null,
+                        "outcome": null,
+                        "exit_code": null,
+                        "content": "hi"
+                    }],
+                    "workspace_diff_attachment": null
+                })
+                .to_string(),
+            ),
+            expected_status: 400,
+            expected_error_code: Some("reserved_scope_prefix"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_over_64kib_bypasses_root_cap_and_hits_404",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(padded_json(
+                &json!({
+                    "schema_version": "rsia.memory_ingest.v1",
+                    "bank_id": "bank_missing",
+                    "bank_epoch_id": "bep_missing",
+                    "ingest_id": "ing-dual-65k",
+                    "run_id": "run-missing",
+                    "scope_id": "proj:demo",
+                    "role_tag": "main",
+                    "trace_events": [{
+                        "event_index": 0,
+                        "kind": "message",
+                        "role": "user",
+                        "tool_class": null,
+                        "call_id": null,
+                        "command": null,
+                        "path": null,
+                        "outcome": null,
+                        "exit_code": null,
+                        "content": "hi"
+                    }],
+                    "workspace_diff_attachment": null
+                }),
+                MAX_HTTP_BODY_BYTES + 1,
+            )),
+            expected_status: 404,
+            expected_error_code: Some("not_found"),
+            response_schema: None,
+        },
+        CaseSpec {
+            name: "ingest_trace_reject_over_2mib_json_413",
+            method: Method::POST,
+            path: "/v1/host/memory/ingest_trace",
+            token: Some(HOST_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(padded_json(&json!({}), MAX_INGEST_BODY_BYTES + 1)),
+            expected_status: 413,
+            expected_error_code: Some("payload_too_large"),
             response_schema: None,
         },
     ];
@@ -3692,18 +3997,17 @@ async fn known_divergences_pin_current_real_serve_gaps() {
 
     // 2. 65,537-byte body (1 byte over 64 KiB) across all four tool routes
     //    (prepare, feedback, propose, inspect):
-    //    mock returns normative JSON 413 payload_too_large;
-    //    real currently returns non-JSON text/plain 413 "length limit exceeded".
+    //    both mock and real return normative JSON 413 payload_too_large (plan2:A1-15).
     let over_64k = padded_prepare_json("rk-over-64k", MAX_HTTP_BODY_BYTES + 1);
     let over_64k_tool_cases = [
         (
-            "prepare_65537_bytes_mock",
+            "prepare_65537_bytes",
             "/v1/tools/prepare",
             over_64k.clone(),
             over_64k.clone(),
         ),
         (
-            "feedback_65537_bytes_mock",
+            "feedback_65537_bytes",
             "/v1/tools/feedback",
             padded_json(
                 &json!({
@@ -3725,7 +4029,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
             ),
         ),
         (
-            "propose_65537_bytes_mock",
+            "propose_65537_bytes",
             "/v1/tools/propose",
             padded_json(
                 &json!({
@@ -3755,7 +4059,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
             ),
         ),
         (
-            "inspect_65537_bytes_mock",
+            "inspect_65537_bytes",
             "/v1/tools/inspect",
             padded_json(
                 &json!({"kind": "run", "id": m_exact_run_id}),
@@ -3768,70 +4072,25 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         ),
     ];
     for (case_name, path, m_body, r_body) in over_64k_tool_cases {
-        let m_over = send_case(
-            &client,
-            &mock.base_url,
-            &CaseSpec {
-                name: case_name,
-                method: Method::POST,
-                path,
-                token: Some(AGENT_TOKEN),
-                extra_headers: &[],
-                raw_body: Some(m_body),
-                expected_status: 413,
-                expected_error_code: Some("payload_too_large"),
-                response_schema: None,
-            },
-        )
-        .await;
-        assert_eq!(
-            m_over.status, 413,
-            "[{case_name}] mock body={}",
-            m_over.body
-        );
-        assert_eq!(
-            m_over.error_code.as_deref(),
-            Some("payload_too_large"),
-            "[{case_name}]"
-        );
-        errors
-            .validate_error(
-                &format!("POST {path}"),
-                m_over.status,
-                &m_over.body,
-                &schemas,
-            )
-            .unwrap();
-
-        let r_over = send_raw(
-            &client,
-            &real.base_url,
-            Method::POST,
+        let m_spec = CaseSpec {
+            name: case_name,
+            method: Method::POST,
             path,
-            Some(AGENT_TOKEN),
-            &[],
-            Some(&r_body),
-        )
-        .await;
-        assert_eq!(
-            r_over.status, 413,
-            "[{case_name}] real server must reject 65,537 B with 413"
-        );
-        assert!(
-            serde_json::from_slice::<Value>(&r_over.bytes).is_err(),
-            "[{case_name}] known divergence resolved: real server now returns JSON on 413 ({:?}); update contract test to exact parity",
-            String::from_utf8_lossy(&r_over.bytes)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&r_over.bytes),
-            "length limit exceeded",
-            "[{case_name}] real server 413 body changed from expected plain text"
-        );
+            token: Some(AGENT_TOKEN),
+            extra_headers: &[],
+            raw_body: Some(m_body),
+            expected_status: 413,
+            expected_error_code: Some("payload_too_large"),
+            response_schema: None,
+        };
+        let r_spec = m_spec.with_body(r_body);
+        let m_over = send_case(&client, &mock.base_url, &m_spec).await;
+        let r_over = send_case(&client, &real.base_url, &r_spec).await;
+        assert_case_matches(&m_spec, &m_over, &r_over, &schemas, &errors);
     }
 
     // 3. 65,537-byte body to a nonexistent route:
-    //    mock returns 404 (route check runs first);
-    //    real currently returns non-JSON 413 (RequestBodyLimitLayer wraps router).
+    //    both mock and real return 404 (route matching runs before route-group body limits).
     let m_unmounted_over = send_raw(
         &client,
         &mock.base_url,
@@ -3857,16 +4116,8 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     )
     .await;
     assert_eq!(
-        r_unmounted_over.status, 413,
-        "known divergence changed: real server no longer returns 413 before routing on /v1/does-not-exist"
-    );
-    assert!(
-        serde_json::from_slice::<Value>(&r_unmounted_over.bytes).is_err(),
-        "known divergence resolved: real server now returns JSON on unmounted 413"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&r_unmounted_over.bytes),
-        "length limit exceeded"
+        r_unmounted_over.status, 404,
+        "real server must return 404 before body limit on /v1/does-not-exist"
     );
 
     // 4. POST /v1/tools/prepare with protocol_version: 2:
@@ -3996,16 +4247,18 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         .validate_error("POST /v1/host/trace", m_diag.status, &m_diag.body, &schemas)
         .unwrap();
     assert_eq!(
-        r_diag.status, 200,
-        "known divergence resolved: real server now rejects diagnosis on /v1/host/trace ({}); promote to exact parity",
+        r_diag.status, 400,
+        "real server must reject diagnosis on /v1/host/trace ({})",
         r_diag.body
     );
+    assert_eq!(r_diag.error_code.as_deref(), Some("invalid_input"));
+    assert_eq!(r_diag.body, m_diag.body);
 
-    // Blank excerpt matching record.body: mock 400 invalid_input, real currently 200.
+    // Blank excerpt matching record.body: exact parity 400 invalid_input.
     let trace_blank =
         make_trace_authority_json("trace-diff-blank", "fam-diff", b"   ", None, Value::Null, 1);
     let blank_spec = CaseSpec {
-        name: "host_trace_blank_excerpt_known_diff",
+        name: "host_trace_blank_excerpt_parity",
         method: Method::POST,
         path: "/v1/host/trace",
         token: Some(HOST_TOKEN),
@@ -4028,14 +4281,15 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         )
         .unwrap();
     assert_eq!(
-        r_blank.status, 200,
-        "known divergence resolved: real server now rejects blank excerpt ({})",
+        r_blank.status, 400,
+        "real server must reject blank excerpt ({})",
         r_blank.body
     );
+    assert_eq!(r_blank.error_code.as_deref(), Some("invalid_input"));
+    assert_eq!(r_blank.body, m_blank.body);
 
     // Oversized excerpt (16,385 bytes, under 64 KiB total HTTP body):
-    // mock checks request_constraints before existing_validate -> 400 invalid_input;
-    // real skips request_constraints and hits existing_validate slice mismatch -> 403 forbidden.
+    // both mock and real enforce 16 KiB excerpt limit before existing_validate -> 400 invalid_input.
     let huge_excerpt = "a".repeat(16 * 1024 + 1);
     let trace_oversized_excerpt = make_trace_authority_json(
         "trace-diff-oversized-excerpt",
@@ -4051,7 +4305,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         "payload must stay below 64 KiB so the 16 KiB excerpt limit is exercised"
     );
     let over_ex_spec = CaseSpec {
-        name: "host_trace_oversized_excerpt_known_diff",
+        name: "host_trace_oversized_excerpt_parity",
         method: Method::POST,
         path: "/v1/host/trace",
         token: Some(HOST_TOKEN),
@@ -4074,13 +4328,14 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         )
         .unwrap();
     assert_eq!(
-        r_over_ex.status, 403,
-        "known divergence resolved: real server now enforces 16 KiB excerpt limit before existing_validate ({})",
+        r_over_ex.status, 400,
+        "real server must enforce 16 KiB excerpt limit before existing_validate ({})",
         r_over_ex.body
     );
-    assert_eq!(r_over_ex.error_code.as_deref(), Some("forbidden"));
+    assert_eq!(r_over_ex.error_code.as_deref(), Some("invalid_input"));
+    assert_eq!(r_over_ex.body, m_over_ex.body);
 
-    // Capture-family echo tag in excerpt: mock 400 invalid_input, real currently 200.
+    // Capture-family echo tag in excerpt: exact parity 400 invalid_input.
     let trace_echo = make_trace_authority_json(
         "trace-diff-echo",
         "rsia-capture-sessions",
@@ -4090,7 +4345,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         1,
     );
     let echo_spec = CaseSpec {
-        name: "host_trace_capture_echo_tag_known_diff",
+        name: "host_trace_capture_echo_tag_parity",
         method: Method::POST,
         path: "/v1/host/trace",
         token: Some(HOST_TOKEN),
@@ -4105,12 +4360,14 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     assert_eq!(m_echo.status, 400);
     assert_eq!(m_echo.error_code.as_deref(), Some("invalid_input"));
     assert_eq!(
-        r_echo.status, 200,
-        "known divergence resolved: real server now rejects capture echo tags ({})",
+        r_echo.status, 400,
+        "real server must reject capture echo tags ({})",
         r_echo.body
     );
+    assert_eq!(r_echo.error_code.as_deref(), Some("invalid_input"));
+    assert_eq!(r_echo.body, m_echo.body);
 
-    // NUL byte in excerpt: mock 400 invalid_input (plan2:AM-57), real currently 200.
+    // NUL byte in excerpt: exact parity 400 invalid_input (plan2:AM-57).
     let trace_nul = make_trace_authority_json(
         "trace-diff-nul",
         "fam-diff",
@@ -4120,7 +4377,7 @@ async fn known_divergences_pin_current_real_serve_gaps() {
         1,
     );
     let nul_spec = CaseSpec {
-        name: "host_trace_nul_excerpt_known_diff",
+        name: "host_trace_nul_excerpt_parity",
         method: Method::POST,
         path: "/v1/host/trace",
         token: Some(HOST_TOKEN),
@@ -4135,49 +4392,42 @@ async fn known_divergences_pin_current_real_serve_gaps() {
     assert_eq!(m_nul.status, 400);
     assert_eq!(m_nul.error_code.as_deref(), Some("invalid_input"));
     assert_eq!(
-        r_nul.status, 200,
-        "known divergence resolved: real server now rejects NUL excerpt ({})",
+        r_nul.status, 400,
+        "real server must reject NUL excerpt ({})",
         r_nul.body
     );
+    assert_eq!(r_nul.error_code.as_deref(), Some("invalid_input"));
+    assert_eq!(r_nul.body, m_nul.body);
 
-    // >64 KiB body on POST /v1/host/trace: mock 413 JSON, real 413 plain text.
-    let m_trace_over = send_case(
-        &client,
-        &mock.base_url,
-        &CaseSpec {
-            name: "host_trace_65537_bytes_mock",
-            method: Method::POST,
-            path: "/v1/host/trace",
-            token: Some(HOST_TOKEN),
-            extra_headers: &[],
-            raw_body: Some(over_64k.clone()),
-            expected_status: 413,
-            expected_error_code: Some("payload_too_large"),
-            response_schema: None,
-        },
-    )
-    .await;
-    assert_eq!(m_trace_over.status, 413);
-    assert_eq!(
-        m_trace_over.error_code.as_deref(),
-        Some("payload_too_large")
+    // >64 KiB body on POST /v1/host/trace: exact parity JSON 413 payload_too_large (plan2:A1-15).
+    let trace_over_spec = CaseSpec {
+        name: "host_trace_65537_bytes",
+        method: Method::POST,
+        path: "/v1/host/trace",
+        token: Some(HOST_TOKEN),
+        extra_headers: &[],
+        raw_body: Some(over_64k.clone()),
+        expected_status: 413,
+        expected_error_code: Some("payload_too_large"),
+        response_schema: None,
+    };
+    let m_trace_over = send_case(&client, &mock.base_url, &trace_over_spec).await;
+    let r_trace_over = send_case(&client, &real.base_url, &trace_over_spec).await;
+    assert_case_matches(
+        &trace_over_spec,
+        &m_trace_over,
+        &r_trace_over,
+        &schemas,
+        &errors,
     );
-    let r_trace_over = send_raw(
-        &client,
-        &real.base_url,
-        Method::POST,
-        "/v1/host/trace",
-        Some(HOST_TOKEN),
-        &[],
-        Some(&over_64k),
-    )
-    .await;
-    assert_eq!(r_trace_over.status, 413);
-    assert!(serde_json::from_slice::<Value>(&r_trace_over.bytes).is_err());
-    assert_eq!(
-        String::from_utf8_lossy(&r_trace_over.bytes),
-        "length limit exceeded"
-    );
+    errors
+        .validate_error(
+            "POST /v1/host/trace",
+            r_trace_over.status,
+            &r_trace_over.body,
+            &schemas,
+        )
+        .unwrap();
 }
 
 #[tokio::test]
@@ -6348,7 +6598,7 @@ async fn feedback_and_prepare_can_share_same_request_key_on_both_servers() {
 #[tokio::test]
 async fn capacity_bounds_runs_and_skills_match_real_serve() {
     assert_eq!(MAX_PREPARE, 5);
-    assert_eq!(MAX_RUNS, 1_000);
+    assert_eq!(MAX_RUNS, 10_000);
     assert_eq!(MAX_SKILLS, 1_000);
     assert_eq!(CapacityItem::InflightPrepare.label(), "inflight_prepare");
     assert_eq!(CapacityItem::Run.label(), "runs");
@@ -6358,7 +6608,10 @@ async fn capacity_bounds_runs_and_skills_match_real_serve() {
     let schemas = SchemaStore::load_default();
     let errors = ErrorCodeRegistry::load_default();
 
-    // 1. Run capacity (MAX_RUNS = 1,000): 1..=1,000 pass, replay at full passes, 1,001 -> 409 runs.
+    // 1. Run capacity (MAX_RUNS = 10,000): pre-seed to MAX_RUNS - 1 (1 live
+    //    prepare + 9,998 seeded runs), verify run 10,000 passes, replays at
+    //    full pass, and run 10,001 -> 409 conflict with exact runs details
+    //    (plan2:AM-50, plan2:A1-13).
     let mock_runs = RunningMock::spawn(MockConfig::single_identity_parity(
         NAMESPACE,
         AGENT_ACTOR,
@@ -6369,80 +6622,111 @@ async fn capacity_bounds_runs_and_skills_match_real_serve() {
         EVALUATOR_TOKEN,
     ))
     .await;
-    let real_runs = RealServe::spawn(true).await;
+    let real_init = RealServe::spawn(true).await;
 
-    for i in 0..MAX_RUNS {
-        let body = json!({
-            "request_key": format!("cap-run-{i}"),
-            "goal": "capacity run fill",
-            "capabilities": []
-        })
-        .to_string();
-        let m = send_raw(
-            &client,
-            &mock_runs.base_url,
-            Method::POST,
-            "/v1/tools/prepare",
-            Some(AGENT_TOKEN),
-            &[],
-            Some(&body),
-        )
-        .await;
-        let r = send_raw(
-            &client,
-            &real_runs.base_url,
-            Method::POST,
-            "/v1/tools/prepare",
-            Some(AGENT_TOKEN),
-            &[],
-            Some(&body),
-        )
-        .await;
-        assert_eq!(
-            m.status,
-            200,
-            "mock run #{i} failed: {}",
-            String::from_utf8_lossy(&m.bytes)
-        );
-        assert_eq!(
-            r.status,
-            200,
-            "real run #{i} failed: {}",
-            String::from_utf8_lossy(&r.bytes)
-        );
-    }
-
-    // Zero-delta replay of an existing key remains 200 at full run capacity on both servers.
-    let replay_run = json!({
+    let first_body = json!({
         "request_key": "cap-run-0",
         "goal": "capacity run fill",
         "capabilities": []
     })
     .to_string();
-    let m_rep = send_raw(
+    let m0 = send_raw(
         &client,
         &mock_runs.base_url,
         Method::POST,
         "/v1/tools/prepare",
         Some(AGENT_TOKEN),
         &[],
-        Some(&replay_run),
+        Some(&first_body),
     )
     .await;
-    let r_rep = send_raw(
+    let r0 = send_raw(
+        &client,
+        &real_init.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&first_body),
+    )
+    .await;
+    assert_eq!(m0.status, 200);
+    assert_eq!(r0.status, 200);
+
+    let seeded_count = MAX_RUNS - 2;
+    let real_dir = real_init.stop_into_dir().await;
+    seed_real_runs(&real_dir.path().join("rsia.sqlite3"), seeded_count);
+    let real_runs = RealServe::spawn_in_dir(real_dir, true).await;
+    mock_runs.seed_runs(AGENT_ACTOR, seeded_count as usize);
+
+    // 10,000th distinct run (one below the bound -> exact bound) succeeds on both servers.
+    let last_body = json!({
+        "request_key": format!("cap-run-{}", MAX_RUNS - 1),
+        "goal": "capacity run last admitted",
+        "capabilities": []
+    })
+    .to_string();
+    let m_last = send_raw(
+        &client,
+        &mock_runs.base_url,
+        Method::POST,
+        "/v1/tools/prepare",
+        Some(AGENT_TOKEN),
+        &[],
+        Some(&last_body),
+    )
+    .await;
+    let r_last = send_raw(
         &client,
         &real_runs.base_url,
         Method::POST,
         "/v1/tools/prepare",
         Some(AGENT_TOKEN),
         &[],
-        Some(&replay_run),
+        Some(&last_body),
     )
     .await;
-    assert_eq!(m_rep.status, 200);
-    assert_eq!(r_rep.status, 200);
+    assert_eq!(
+        m_last.status,
+        200,
+        "mock final run failed: {}",
+        String::from_utf8_lossy(&m_last.bytes)
+    );
+    assert_eq!(
+        r_last.status,
+        200,
+        "real final run failed: {}",
+        String::from_utf8_lossy(&r_last.bytes)
+    );
 
-    // 1,001st distinct prepare must fail with 409 conflict + exact runs details on both servers.
+    // Zero-delta replay of earlier and final keys remains 200 at full run capacity on both servers.
+    for replay_body in [&first_body, &last_body] {
+        let m_rep = send_raw(
+            &client,
+            &mock_runs.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(replay_body),
+        )
+        .await;
+        let r_rep = send_raw(
+            &client,
+            &real_runs.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(replay_body),
+        )
+        .await;
+        assert_eq!(m_rep.status, 200);
+        assert_eq!(r_rep.status, 200);
+    }
+
+    // 10,001st distinct prepare must fail with 409 conflict + exact runs details on both servers,
+    // and repeating it proves no idempotency record was written.
     let over_run_spec = CaseSpec {
         name: "prepare_reject_runs_capacity",
         method: Method::POST,
@@ -6461,23 +6745,25 @@ async fn capacity_bounds_runs_and_skills_match_real_serve() {
         expected_error_code: Some("conflict"),
         response_schema: None,
     };
-    let m_over = send_case(&client, &mock_runs.base_url, &over_run_spec).await;
-    let r_over = send_case(&client, &real_runs.base_url, &over_run_spec).await;
-    assert_case_matches(&over_run_spec, &m_over, &r_over, &schemas, &errors);
-    assert_eq!(
-        m_over.body,
-        json!({
-            "error": {
-                "code": "conflict",
-                "details": {
-                    "item": "runs",
-                    "used": MAX_RUNS,
-                    "limit": MAX_RUNS,
-                    "delta": 1
+    for _ in 0..2 {
+        let m_over = send_case(&client, &mock_runs.base_url, &over_run_spec).await;
+        let r_over = send_case(&client, &real_runs.base_url, &over_run_spec).await;
+        assert_case_matches(&over_run_spec, &m_over, &r_over, &schemas, &errors);
+        assert_eq!(
+            m_over.body,
+            json!({
+                "error": {
+                    "code": "conflict",
+                    "details": {
+                        "item": "runs",
+                        "used": MAX_RUNS,
+                        "limit": MAX_RUNS,
+                        "delta": 1
+                    }
                 }
-            }
-        })
-    );
+            })
+        );
+    }
     drop(real_runs);
     drop(mock_runs);
 
@@ -6893,4 +7179,699 @@ async fn capacity_bound_inflight_prepare_matches_max_prepare_on_mock() {
     )
     .await;
     assert_eq!(after.status, 200);
+}
+
+#[tokio::test]
+async fn mock_prepare_inflight_slot_release_ordering_and_v2_capacity_bounds() {
+    let client = Client::builder().no_proxy().build().unwrap();
+    let schemas = SchemaStore::load_default();
+    let errors = ErrorCodeRegistry::load_default();
+
+    // ------------------------------------------------------------------
+    // 1. v1 replay-conflict slot release (must NOT leak inflight slots)
+    // ------------------------------------------------------------------
+    {
+        let cfg = MockConfig::single_identity_parity(
+            NAMESPACE,
+            AGENT_ACTOR,
+            AGENT_TOKEN,
+            HOST_TOKEN,
+            ADMIN_TOKEN,
+            EVALUATOR_ACTOR,
+            EVALUATOR_TOKEN,
+        );
+        let mock = RunningMock::spawn(cfg).await;
+        let seed_body = json!({
+            "request_key": "rc-seed",
+            "goal": "original goal",
+            "capabilities": []
+        })
+        .to_string();
+        let seed = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&seed_body),
+        )
+        .await;
+        assert_eq!(seed.status, 200);
+
+        for i in 0..(MAX_PREPARE + 2) {
+            let conflict_body = json!({
+                "request_key": "rc-seed",
+                "goal": format!("conflicting goal {i}"),
+                "capabilities": []
+            })
+            .to_string();
+            let resp = send_raw(
+                &client,
+                &mock.base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&conflict_body),
+            )
+            .await;
+            assert_eq!(resp.status, 409, "conflict #{i}");
+            let parsed: Value = serde_json::from_slice(&resp.bytes).unwrap();
+            assert_eq!(
+                parsed,
+                json!({"error": {"code": "conflict"}}),
+                "replay conflict #{i} must not leak inflight slots into inflight_prepare error"
+            );
+        }
+
+        let after_body = json!({
+            "request_key": "rc-after-conflicts",
+            "goal": "fresh prepare after conflicts",
+            "capabilities": []
+        })
+        .to_string();
+        let after = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&after_body),
+        )
+        .await;
+        assert_eq!(
+            after.status,
+            200,
+            "fresh prepare after replay conflicts must succeed: {}",
+            String::from_utf8_lossy(&after.bytes)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 2. v1 slot ordering:
+    //    - role/input/capability validation runs BEFORE slot acquisition
+    //    - slot acquisition runs BEFORE idempotent replay lookup
+    // ------------------------------------------------------------------
+    {
+        let hold = PrepareHold::new_disarmed(MAX_PREPARE as usize);
+        let mut cfg = MockConfig::single_identity_parity(
+            NAMESPACE,
+            AGENT_ACTOR,
+            AGENT_TOKEN,
+            HOST_TOKEN,
+            ADMIN_TOKEN,
+            EVALUATOR_ACTOR,
+            EVALUATOR_TOKEN,
+        );
+        cfg.faults.prepare_hold = Some(hold.clone());
+        let mock = RunningMock::spawn(cfg).await;
+
+        // Pre-seed a v1 request key while the latch is disarmed.
+        let seeded_body = json!({
+            "request_key": "ord-seeded-replay",
+            "goal": "seeded before saturation",
+            "capabilities": []
+        })
+        .to_string();
+        let seeded = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&seeded_body),
+        )
+        .await;
+        assert_eq!(seeded.status, 200);
+
+        // Arm latch and fill all MAX_PREPARE slots.
+        hold.arm();
+        let mut held = Vec::new();
+        for i in 0..MAX_PREPARE {
+            let client = client.clone();
+            let base_url = mock.base_url.clone();
+            held.push(tokio::spawn(async move {
+                let body = json!({
+                    "request_key": format!("ord-held-{i}"),
+                    "goal": "hold slot for ordering check",
+                    "capabilities": []
+                })
+                .to_string();
+                send_raw(
+                    &client,
+                    &base_url,
+                    Method::POST,
+                    "/v1/tools/prepare",
+                    Some(AGENT_TOKEN),
+                    &[],
+                    Some(&body),
+                )
+                .await
+            }));
+        }
+        timeout(Duration::from_secs(5), hold.wait_all_entered())
+            .await
+            .expect("all MAX_PREPARE requests must enter hold");
+
+        // Replay of the pre-seeded key while all slots are full MUST hit
+        // 409 inflight_prepare (proving slot acquisition runs BEFORE replay lookup).
+        let replay_while_full = timeout(
+            Duration::from_secs(3),
+            send_raw(
+                &client,
+                &mock.base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&seeded_body),
+            ),
+        )
+        .await
+        .expect("v1 replay during saturation must return 409 immediately without entering hold");
+        assert_eq!(
+            replay_while_full.status,
+            409,
+            "v1 replay during saturation must hit 409 inflight_prepare, got {}: {}",
+            replay_while_full.status,
+            String::from_utf8_lossy(&replay_while_full.bytes)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&replay_while_full.bytes).unwrap(),
+            json!({
+                "error": {
+                    "code": "conflict",
+                    "details": {
+                        "item": "inflight_prepare",
+                        "used": MAX_PREPARE,
+                        "limit": MAX_PREPARE,
+                        "delta": 1
+                    }
+                }
+            })
+        );
+
+        // Role check (403 forbidden) must fire BEFORE slot acquisition (not 409 inflight_prepare).
+        let non_agent = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(HOST_TOKEN),
+            &[],
+            Some(
+                &json!({
+                    "request_key": "ord-non-agent",
+                    "goal": "host cannot prepare",
+                    "capabilities": []
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(non_agent.status, 403);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&non_agent.bytes).unwrap(),
+            json!({"error": {"code": "forbidden"}})
+        );
+
+        // Input validation (400 invalid_input) must fire BEFORE slot acquisition.
+        let invalid_input = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(
+                &json!({
+                    "request_key": "ord-bad-input",
+                    "goal": "",
+                    "capabilities": []
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(invalid_input.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&invalid_input.bytes).unwrap(),
+            json!({"error": {"code": "invalid_input"}})
+        );
+
+        // Duplicate capabilities (409 conflict without details) must fire BEFORE slot acquisition.
+        let dup_caps = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(
+                &json!({
+                    "request_key": "ord-dup-caps",
+                    "goal": "dup caps",
+                    "capabilities": ["fs_read", "fs_read"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(dup_caps.status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&dup_caps.bytes).unwrap(),
+            json!({"error": {"code": "conflict"}})
+        );
+
+        // Disallowed capability (403 forbidden) must fire BEFORE slot acquisition.
+        let bad_cap = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(
+                &json!({
+                    "request_key": "ord-bad-cap",
+                    "goal": "disallowed cap",
+                    "capabilities": ["shell_exec"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(bad_cap.status, 403);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bad_cap.bytes).unwrap(),
+            json!({"error": {"code": "forbidden"}})
+        );
+
+        hold.release();
+        for t in held {
+            assert_eq!(t.await.unwrap().status, 200);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 3. v1 capacity-rejection slot release (runs cap hit must drop slot)
+    //    AND v2 runs capacity check + v2 capacity-rejection slot release
+    // ------------------------------------------------------------------
+    {
+        let cfg =
+            MockConfig::multi_identity_bridge(NAMESPACE, AGENT_TOKEN, HOST_TOKEN, ADMIN_TOKEN);
+        let mock = RunningMock::spawn(cfg).await;
+
+        // Seed #0 as a v2 prepare and #1..MAX_RUNS as v1 prepares so store.runs reaches MAX_RUNS.
+        let v2_seed_body = json!({
+            "protocol_version": 2,
+            "request_key": "v2-cap-seed-0",
+            "goal": "seed v2 run 0",
+            "capabilities": ["fs_read"]
+        })
+        .to_string();
+        let v2_seed = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&v2_seed_body),
+        )
+        .await;
+        assert_eq!(
+            v2_seed.status,
+            200,
+            "v2 seed failed: {}",
+            String::from_utf8_lossy(&v2_seed.bytes)
+        );
+
+        let v1_seed_body = json!({
+            "request_key": "v1-cap-seed-1",
+            "goal": "seed v1 run 1",
+            "capabilities": ["fs_read"]
+        })
+        .to_string();
+        let v1_seed = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&v1_seed_body),
+        )
+        .await;
+        assert_eq!(v1_seed.status, 200);
+
+        for i in 2..MAX_RUNS {
+            let body = json!({
+                "request_key": format!("cap-fill-run-{i}"),
+                "goal": "fill runs cap",
+                "capabilities": []
+            })
+            .to_string();
+            let resp = send_raw(
+                &client,
+                &mock.base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&body),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "fill run #{i}");
+        }
+
+        // Send MAX_PREPARE + 2 rejected v1 prepares at MAX_RUNS: every one must
+        // report item="runs" (never "inflight_prepare") and release its slot.
+        for i in 0..(MAX_PREPARE + 2) {
+            let body = json!({
+                "request_key": format!("v1-over-runs-{i}"),
+                "goal": "overflow v1 runs",
+                "capabilities": []
+            })
+            .to_string();
+            let resp = send_raw(
+                &client,
+                &mock.base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&body),
+            )
+            .await;
+            assert_eq!(resp.status, 409, "v1 overflow #{i}");
+            let parsed: Value = serde_json::from_slice(&resp.bytes).unwrap();
+            assert_eq!(
+                parsed,
+                json!({
+                    "error": {
+                        "code": "conflict",
+                        "details": {
+                            "item": "runs",
+                            "used": MAX_RUNS,
+                            "limit": MAX_RUNS,
+                            "delta": 1
+                        }
+                    }
+                }),
+                "v1 capacity rejection #{i} must not leak inflight slots"
+            );
+        }
+
+        // Zero-delta v1 replay must still succeed (proving inflight counter returned to 0).
+        let v1_rep = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&v1_seed_body),
+        )
+        .await;
+        assert_eq!(v1_rep.status, 200);
+
+        // Zero-delta v2 replay stays 200 (replayed=true) at full run capacity.
+        let v2_rep = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&v2_seed_body),
+        )
+        .await;
+        assert_eq!(v2_rep.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&v2_rep.bytes).unwrap()["replayed"],
+            json!(true)
+        );
+
+        // Send MAX_PREPARE + 2 new v2 prepares at MAX_RUNS: every one must be
+        // refused with 409 item="runs" and drop its inflight slot.
+        for i in 0..(MAX_PREPARE + 2) {
+            let body = json!({
+                "protocol_version": 2,
+                "request_key": format!("v2-over-runs-{i}"),
+                "goal": "overflow v2 runs",
+                "capabilities": ["fs_read"]
+            })
+            .to_string();
+            let resp = send_raw(
+                &client,
+                &mock.base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&body),
+            )
+            .await;
+            assert_eq!(resp.status, 409, "v2 overflow #{i}");
+            let parsed: Value = serde_json::from_slice(&resp.bytes).unwrap();
+            assert_eq!(
+                parsed,
+                json!({
+                    "error": {
+                        "code": "conflict",
+                        "details": {
+                            "item": "runs",
+                            "used": MAX_RUNS,
+                            "limit": MAX_RUNS,
+                            "delta": 1
+                        }
+                    }
+                }),
+                "v2 runs capacity check #{i} failed"
+            );
+            errors
+                .validate_error("POST /v1/tools/prepare", resp.status, &parsed, &schemas)
+                .expect("409 runs error conforms to schema");
+        }
+
+        // After 7 rejected v2 prepares, replay still returns 200 (no leaked inflight slots).
+        let v2_rep_after = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&v2_seed_body),
+        )
+        .await;
+        assert_eq!(v2_rep_after.status, 200);
+    }
+
+    // ------------------------------------------------------------------
+    // 4. v2 inflight_prepare slot enforcement, validation ordering, and
+    //    v2 replay-conflict slot release
+    // ------------------------------------------------------------------
+    {
+        let hold = PrepareHold::new_disarmed(MAX_PREPARE as usize);
+        let mut cfg =
+            MockConfig::multi_identity_bridge(NAMESPACE, AGENT_TOKEN, HOST_TOKEN, ADMIN_TOKEN);
+        cfg.faults.prepare_hold = Some(hold.clone());
+        let mock = RunningMock::spawn(cfg).await;
+
+        let v2_seeded_body = json!({
+            "protocol_version": 2,
+            "request_key": "v2-seeded-replay",
+            "goal": "seeded v2 before saturation",
+            "capabilities": ["fs_read"]
+        })
+        .to_string();
+        let v2_seeded = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(&v2_seeded_body),
+        )
+        .await;
+        assert_eq!(v2_seeded.status, 200);
+
+        hold.arm();
+        let mut held = Vec::new();
+        for i in 0..MAX_PREPARE {
+            let client = client.clone();
+            let base_url = mock.base_url.clone();
+            held.push(tokio::spawn(async move {
+                let body = json!({
+                    "protocol_version": 2,
+                    "request_key": format!("v2-held-{i}"),
+                    "goal": "hold v2 inflight slot",
+                    "capabilities": ["fs_read"]
+                })
+                .to_string();
+                send_raw(
+                    &client,
+                    &base_url,
+                    Method::POST,
+                    "/v1/tools/prepare",
+                    Some(AGENT_TOKEN),
+                    &[],
+                    Some(&body),
+                )
+                .await
+            }));
+        }
+        timeout(Duration::from_secs(5), hold.wait_all_entered())
+            .await
+            .expect("all MAX_PREPARE v2 requests must enter hold");
+
+        // v2 replay while all slots are full must also hit 409 inflight_prepare.
+        let v2_rep_full = timeout(
+            Duration::from_secs(3),
+            send_raw(
+                &client,
+                &mock.base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(&v2_seeded_body),
+            ),
+        )
+        .await
+        .expect("v2 replay during saturation must return 409 immediately without entering hold");
+        assert_eq!(v2_rep_full.status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&v2_rep_full.bytes).unwrap(),
+            json!({
+                "error": {
+                    "code": "conflict",
+                    "details": {
+                        "item": "inflight_prepare",
+                        "used": MAX_PREPARE,
+                        "limit": MAX_PREPARE,
+                        "delta": 1
+                    }
+                }
+            })
+        );
+
+        // 6th concurrent v2 prepare must be refused with 409 inflight_prepare.
+        let v2_over = timeout(
+            Duration::from_secs(3),
+            send_raw(
+                &client,
+                &mock.base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(
+                    &json!({
+                        "protocol_version": 2,
+                        "request_key": "v2-overflow-6",
+                        "goal": "overflow v2 inflight",
+                        "capabilities": ["fs_read"]
+                    })
+                    .to_string(),
+                ),
+            ),
+        )
+        .await
+        .expect("6th concurrent v2 prepare must return 409 immediately without entering hold");
+        assert_eq!(v2_over.status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&v2_over.bytes).unwrap(),
+            json!({
+                "error": {
+                    "code": "conflict",
+                    "details": {
+                        "item": "inflight_prepare",
+                        "used": MAX_PREPARE,
+                        "limit": MAX_PREPARE,
+                        "delta": 1
+                    }
+                }
+            })
+        );
+
+        // Non-agent v2 prepare must still return 403 forbidden before slot check.
+        let v2_non_agent = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(HOST_TOKEN),
+            &[],
+            Some(
+                &json!({
+                    "protocol_version": 2,
+                    "request_key": "v2-host-denied",
+                    "goal": "host cannot v2 prepare",
+                    "capabilities": ["fs_read"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(v2_non_agent.status, 403);
+
+        hold.release();
+        for t in held {
+            assert_eq!(t.await.unwrap().status, 200);
+        }
+
+        // Conflicting v2 replays must release their inflight slots too.
+        for i in 0..(MAX_PREPARE + 2) {
+            let resp = send_raw(
+                &client,
+                &mock.base_url,
+                Method::POST,
+                "/v1/tools/prepare",
+                Some(AGENT_TOKEN),
+                &[],
+                Some(
+                    &json!({
+                        "protocol_version": 2,
+                        "request_key": "v2-held-0",
+                        "goal": format!("v2 conflicting goal {i}"),
+                        "capabilities": ["fs_read"]
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(resp.status, 409, "v2 conflict #{i}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&resp.bytes).unwrap(),
+                json!({"error": {"code": "idempotency_payload_mismatch"}})
+            );
+        }
+
+        let v2_fresh = send_raw(
+            &client,
+            &mock.base_url,
+            Method::POST,
+            "/v1/tools/prepare",
+            Some(AGENT_TOKEN),
+            &[],
+            Some(
+                &json!({
+                    "protocol_version": 2,
+                    "request_key": "v2-after-conflicts",
+                    "goal": "fresh v2 prepare after conflicts",
+                    "capabilities": ["fs_read"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(v2_fresh.status, 200);
+    }
 }

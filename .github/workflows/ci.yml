@@ -65,6 +65,12 @@ jobs:
             echo 'evo-bridge must not depend on storage, engine or sqlx (plan2:MT-16)'
             exit 1
           fi
+          cargo tree --locked -p evo-bridge --all-features -e normal --target all --prefix none > out/bridge-tree-all-features.txt
+          grep -q '^evo-bridge ' out/bridge-tree-all-features.txt
+          if grep -E '^(evo-storage|evo-engine|sqlx(-[a-z]+)?) ' out/bridge-tree-all-features.txt; then
+            echo 'evo-bridge --all-features must not depend on storage, engine or sqlx (plan2:MT-16)'
+            exit 1
+          fi
       - name: Format check
         id: format
         continue-on-error: true
@@ -183,6 +189,73 @@ jobs:
         id: mcp_stdio
         continue-on-error: true
         run: python3 scripts/test_mcp_stdio.py target/debug/rsia > out/mcp-stdio.txt 2>&1
+      - name: Release debug flags
+        id: release_debug_flags
+        continue-on-error: true
+        run: |
+          cargo build --release --locked -p rsia -p rsia-checkpoint
+          python3 scripts/check_release_debug_flags.py target/release/rsia target/release/rsia-checkpoint > out/release-debug-flags.txt 2>&1
+      - name: LC-02a live bwrap real backend smoke
+        id: lc02a_live_bwrap_real_backend
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          sudo apt-get -o Acquire::Retries=3 update > out/lc02a-live-bwrap-real-backend.txt 2>&1
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap >> out/lc02a-live-bwrap-real-backend.txt 2>&1
+          dpkg-query -W bubblewrap >> out/lc02a-live-bwrap-real-backend.txt 2>&1
+          sha256sum /usr/bin/bwrap >> out/lc02a-live-bwrap-real-backend.txt 2>&1
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap >> out/lc02a-live-bwrap-real-backend.txt 2>&1
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap >> out/lc02a-live-bwrap-real-backend.txt 2>&1
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+          unshare_out="$(/usr/bin/unshare --user --map-root-user /usr/bin/true 2>&1 || true)"
+          printf '%s\n' "$unshare_out" | grep -F 'write failed /proc/self/uid_map: Operation not permitted' >> out/lc02a-live-bwrap-real-backend.txt
+          cargo build --locked -p rsia >> out/lc02a-live-bwrap-real-backend.txt 2>&1
+          work_dir="$(mktemp -d /tmp/rsia-lc02a-live-XXXXXX)"
+          trap 'rm -rf "$work_dir"' EXIT
+          /usr/bin/python3 -B eval/runner/lc02a_smoke.py --work-root "$work_dir" --require-live-bwrap --rsia-binary target/debug/rsia > out/lc02a-live-bwrap-real-backend.json 2>> out/lc02a-live-bwrap-real-backend.txt
+          /usr/bin/python3 -B - out/lc02a-live-bwrap-real-backend.json >> out/lc02a-live-bwrap-real-backend.txt 2>&1 <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".")
+          from eval.runner import lc02a_smoke
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert report["passed"] is True, report
+          assert report["paid_calls"] == 0, report
+          assert report["lc02a_complete"] is False, report
+          unified = report["unified_bwrap_real_backend"]
+          assert isinstance(unified, dict), unified
+          for key in (
+              "passed",
+              "in_live_bwrap",
+              "bwrap_self_check_ok",
+              "bwrap_isolated_mode_all",
+              "in_bwrap_checks_executed_all",
+              "shared_hooks_byte_identical",
+              "hook_executed_inside_sandbox",
+              "mcp_executed_inside_sandbox",
+              "sqlite_run_ids_verified",
+              "f7_passed",
+              "canary_checkpoints_real_passed",
+              "eval_root_deleted",
+              "credential_scan_control_detected",
+          ):
+              assert unified.get(key) is True, f"unified[{key!r}]={unified.get(key)!r}"
+          assert unified["per_session_env_dumps_scanned"] == 6, unified
+          assert unified["memmin_jsonl_echo_leaks"] == 0, unified
+          assert unified["real_credential_findings"] == 0, unified
+          assert unified["disallowed_egress_attempts"] == 0, unified
+          assert unified["skill_deliveries_treat"] == 0, unified
+          assert unified["skill_deliveries_ctrl"] == 0, unified
+          assert unified["paid_calls"] == 0, unified
+          assert unified["backend_binary"]["matches_v1_0_1_kernel_tag"] is False, unified["backend_binary"]
+          extra = [s for s in report["stand_ins"] if s not in lc02a_smoke.BASE_ALLOWED_STAND_INS]
+          assert len(extra) == 1 and extra[0].startswith("backend_binary_not_rsia_v1_0_1_kernel:"), extra
+          print("LC02A_LIVE_BWRAP_REAL_BACKEND_OK", "extra_stand_ins=", extra)
+          PY
       - name: Baseline test inventory
         id: inventory
         continue-on-error: true
@@ -222,6 +295,8 @@ jobs:
           SMOKE_WORKSPACE: ${{ steps.smoke_workspace.outcome }}
           SMOKE: ${{ steps.smoke.outcome }}
           MCP_STDIO: ${{ steps.mcp_stdio.outcome }}
+          RELEASE_DEBUG_FLAGS: ${{ steps.release_debug_flags.outcome }}
+          LC02A_LIVE_BWRAP_REAL_BACKEND: ${{ steps.lc02a_live_bwrap_real_backend.outcome }}
           PYTHON_TESTS: ${{ steps.python_tests.outcome }}
           STATISTICS_REFERENCE: ${{ steps.statistics_reference.outcome }}
           MIGRATION_CHECKSUMS: ${{ steps.migration_checksums.outcome }}
@@ -246,6 +321,8 @@ jobs:
           test "$SMOKE_WORKSPACE" = success
           test "$SMOKE" = success
           test "$MCP_STDIO" = success
+          test "$RELEASE_DEBUG_FLAGS" = success
+          test "$LC02A_LIVE_BWRAP_REAL_BACKEND" = success
           test "$PYTHON_TESTS" = success
           test "$STATISTICS_REFERENCE" = success
           test "$MIGRATION_CHECKSUMS" = success

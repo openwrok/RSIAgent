@@ -2384,10 +2384,6 @@ async fn authenticated_management_submit_preserves_three_exact_fixed_codes() {
         ("release.rollback", "management_operation_plane_mismatch"),
         ("restore", "management_operation_plane_mismatch"),
         ("consolidation.run", "management_operation_not_wired"),
-        (
-            "development.control.register",
-            "management_operation_not_wired",
-        ),
         ("repair_template.register", "management_operation_not_wired"),
     ] {
         let response = post(
@@ -2404,9 +2400,11 @@ async fn authenticated_management_submit_preserves_three_exact_fixed_codes() {
             json!({"error":{"code":code}})
         );
     }
-    // Wired development.probe_compose.{enable,disable} reject empty/malformed
-    // payloads at the strict DTO boundary with 400 and zero database writes.
+    // Wired development.{control.register,probe_compose.{enable,disable}}
+    // reject empty/malformed payloads at the strict DTO boundary with 400 and
+    // zero database writes.
     for name in [
+        "development.control.register",
         "development.probe_compose.enable",
         "development.probe_compose.disable",
     ] {
@@ -3325,4 +3323,82 @@ async fn a_trace_under_the_id_of_a_service_run_is_a_409() {
     assert_eq!(other.status(), StatusCode::OK);
     assert_ne!(tables(), before);
     server.abort();
+}
+
+/// A memory record with a chosen id, in a bank of this namespace.
+async fn put_memory_record(store: &evo_storage::Store, database: &std::path::Path, id: &str) {
+    use evo_storage::memory::banks::{CreateBankRequest, DataUse, InstanceKind};
+    use evo_storage::sqlx::{self, Connection};
+    let mut session = store.session().await.unwrap();
+    let request = CreateBankRequest {
+        request_key: "memory-bank".into(),
+        repo_id: "repo".into(),
+        bank_label: "main".into(),
+        data_use: DataUse::Development,
+    };
+    let admin = evo_core::Context::new("tenant-a", "admin", evo_core::Role::Admin).unwrap();
+    let bank = session
+        .create_memory_bank(&admin, InstanceKind::PersistentDev, &request)
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+    let mut connection =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", database.display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO memory_records(record_id,bank_id,lineage_id,signal_sha256,scope_id,kind,state,narrative_summary,content_sha256,run_id,commit_seq,created_at_ms) VALUES(?,?,'lineage',?,'project','working_fact','active','summary',?,'run',1,0)",
+    )
+    .bind(id)
+    .bind(bank.bank_id)
+    .bind("a".repeat(64))
+    .bind("b".repeat(64))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_trace_under_the_id_of_a_memory_record_is_a_conflict_that_writes_nothing() {
+    let (dir, state) = state(registry()).await;
+    let database = dir.path().join("http.sqlite3");
+    let taken = format!("rec_{}", "a".repeat(32));
+    put_memory_record(state.service.store(), &database, &taken).await;
+    let (base, task) = spawn(state).await;
+    let client = reqwest::Client::new();
+    let trace = |id: &str| {
+        json!({
+            "schema_version": "rsia.optimization.source.v1",
+            "record": {"id": id, "body": id.as_bytes(), "parent_family": "family",
+                "task_origin": "trusted_run", "execution_attestation": "trusted_host",
+                "purpose": "development"},
+            "trace": {"run_id": id, "parent_family": "family", "source_digest": d(id),
+                "purpose": "development", "outcome": "success", "diagnosis": null,
+                "excerpt": id, "seed": 1},
+            "excerpt_start": 0, "excerpt_end": id.len(),
+        })
+    };
+    let before = management_sql_snapshot(&database);
+    let refused = post(
+        &client,
+        &base,
+        "/v1/host/trace",
+        Some(HOST_TOKEN),
+        trace(&taken),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(management_sql_snapshot(&database), before);
+    // The same body under a free id is stored.
+    let stored = post(
+        &client,
+        &base,
+        "/v1/host/trace",
+        Some(HOST_TOKEN),
+        trace(&format!("rec_{}", "b".repeat(32))),
+    )
+    .await;
+    assert_eq!(stored.status(), StatusCode::OK);
+    task.abort();
 }

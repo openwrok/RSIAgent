@@ -1,0 +1,137 @@
+name: Target decoupling check (manual)
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: 'Committed revision to check (default HEAD)'
+        required: false
+        default: 'HEAD'
+        type: string
+      only_case:
+        description: 'Optional single case to run (blank runs all cases)'
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+jobs:
+  target_decoupling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Require committed lock
+        run: |
+          test -f Cargo.lock
+          test ! -L Cargo.lock
+          git cat-file -e HEAD:Cargo.lock
+          git diff --exit-code HEAD -- Cargo.lock
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build input contract
+        id: build_inputs
+        run: python3 scripts/check_build_inputs.py
+      - name: Exact Rust toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustc --version --verbose
+          cargo --version
+          python3 scripts/check_build_inputs.py --check-runtime
+      - name: Dependency register inputs
+        id: dependency_inputs
+        run: python3 scripts/check_dependency_register.py --input-only
+      - name: Fetch locked dependencies for offline check
+        run: cargo fetch --locked
+      - name: Dependency primary evidence
+        id: dependency_primary
+        run: python3 scripts/check_dependency_register.py
+      - name: Run target decoupling check and collect manifest and digests only
+        id: decoupling_check
+        continue-on-error: true
+        shell: bash
+        env:
+          TARGET_REV: ${{ inputs.rev }}
+          ONLY_CASE: ${{ inputs.only_case }}
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != "0"
+          REV="${TARGET_REV:-HEAD}"
+          case "$REV" in
+            ''|-*|*[[:space:]]*)
+              echo "invalid rev input: $REV" >&2
+              exit 2
+              ;;
+          esac
+          COMMIT="$(git rev-parse --verify "${REV}^{commit}")"
+          ARGS=(scripts/check_target_decoupling.py . --rev "$COMMIT")
+          if [ -n "${ONLY_CASE:-}" ]; then
+            case "$ONLY_CASE" in
+              build|hosts|storage|member|snapshot-extra|snapshot-reorder|pin-target|pin-generator|pin-oracle)
+                ARGS+=(--only "$ONLY_CASE")
+                ;;
+              *)
+                echo "invalid only_case input: $ONLY_CASE" >&2
+                exit 2
+                ;;
+            esac
+          fi
+          rm -rf decoupling-evidence
+          mkdir -p decoupling-evidence
+          STDERR_FILE="$(mktemp)"
+          cleanup() {
+            rm -f "$STDERR_FILE"
+          }
+          trap cleanup EXIT
+          STARTED="$(date +%s)"
+          set +e
+          python3 "${ARGS[@]}" > decoupling-evidence/results.txt 2> "$STDERR_FILE"
+          RC=$?
+          set -e
+          cat "$STDERR_FILE" >&2
+          cat decoupling-evidence/results.txt
+          ENDED="$(date +%s)"
+          DURATION="$((ENDED - STARTED))"
+          TARGET_COMMIT="$COMMIT" REV_INPUT="$REV" CASE_INPUT="${ONLY_CASE:-}" EXIT_CODE="$RC" DURATION_SECONDS="$DURATION" STDERR_PATH="$STDERR_FILE" python3 - > decoupling-evidence/manifest.json <<'PY'
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          results_bytes = Path("decoupling-evidence/results.txt").read_bytes()
+          stderr_bytes = Path(os.environ["STDERR_PATH"]).read_bytes()
+          script_bytes = Path("scripts/check_target_decoupling.py").read_bytes()
+          lines = [line for line in results_bytes.decode("utf-8", errors="replace").splitlines() if line.strip()]
+          manifest = {
+              "source_commit": os.environ["TARGET_COMMIT"],
+              "rev_input": os.environ["REV_INPUT"],
+              "only_case": os.environ["CASE_INPUT"] or None,
+              "exit_code": int(os.environ["EXIT_CODE"]),
+              "case_results": lines,
+              "results_sha256": hashlib.sha256(results_bytes).hexdigest(),
+              "stderr_sha256": hashlib.sha256(stderr_bytes).hexdigest(),
+              "script_sha256": hashlib.sha256(script_bytes).hexdigest(),
+              "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "duration_seconds": int(os.environ["DURATION_SECONDS"]),
+          }
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+          sha256sum decoupling-evidence/manifest.json decoupling-evidence/results.txt > decoupling-evidence/SHA256SUMS
+          test "$(find decoupling-evidence -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')" = "decoupling-evidence/SHA256SUMS decoupling-evidence/manifest.json decoupling-evidence/results.txt "
+          exit "$RC"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.build_inputs.outcome == 'success' && hashFiles('decoupling-evidence/manifest.json') != ''
+        with:
+          name: target-decoupling-manifest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: decoupling-evidence/
+          retention-days: 14
+      - name: Target decoupling verdict
+        if: always()
+        env:
+          DECOUPLING_OUTCOME: ${{ steps.decoupling_check.outcome }}
+        run: test "$DECOUPLING_OUTCOME" = success
