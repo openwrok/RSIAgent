@@ -3,6 +3,7 @@
 
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
+use std::ops::Range;
 use unicode_normalization::UnicodeNormalization;
 
 const EXACT_TAG_NAMES: [&str; 3] = ["rsia_memory_context", "rsia_skill_context", "rsia_notice"];
@@ -61,7 +62,16 @@ fn earliest_forbidden_tag(folded: &str) -> Option<usize> {
 ///    originating instance.
 #[must_use]
 pub fn strip_echo_field(input: &str) -> String {
+    strip_echo_field_with_ranges(input).0
+}
+
+/// Variant of [`strip_echo_field`] that also returns the ordered, disjoint byte
+/// ranges removed from `input`, allowing tripwire redaction to map pre-strip
+/// hits identically to engine preparation (plan2:AM-11, plan2:AM-32).
+#[must_use]
+pub fn strip_echo_field_with_ranges(input: &str) -> (String, Vec<Range<usize>>) {
     let mut after_exact = String::with_capacity(input.len());
+    let mut removed: Vec<Range<usize>> = Vec::new();
     let mut cursor = 0;
 
     while cursor < input.len() {
@@ -83,16 +93,34 @@ pub fn strip_echo_field(input: &str) -> String {
         after_exact.push_str(&input[cursor..open_pos]);
 
         if let Some(span_end) = match_valid_wrapped_block(&input[open_pos..], tag_name) {
+            removed.push(open_pos..open_pos + span_end);
             cursor = open_pos + span_end;
         } else {
             // Step 2: residual open tag drops from this tag to end of field.
+            removed.push(open_pos..input.len());
             break;
         }
     }
 
     // Step 3: NFKC + casefold check on remaining text (catches variants, lone
     // close tags, and tags formed by splicing around a removed valid block).
-    truncate_at_first_folded_variant(&after_exact)
+    let kept = truncate_at_first_folded_variant(&after_exact);
+    if kept.len() < after_exact.len() {
+        let mut orig_cut = kept.len();
+        let mut final_removed = Vec::with_capacity(removed.len() + 1);
+        for range in removed {
+            if range.start < orig_cut {
+                orig_cut += range.len();
+                final_removed.push(range);
+            } else {
+                break;
+            }
+        }
+        final_removed.push(orig_cut..input.len());
+        return (kept, final_removed);
+    }
+
+    (kept, removed)
 }
 
 fn match_valid_wrapped_block(slice: &str, tag_name: &str) -> Option<usize> {

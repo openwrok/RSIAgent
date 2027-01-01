@@ -29,7 +29,9 @@ pub use convert::{
     ToolClass, TraceEvent, claude_tool_class, convert_claude_code_hook, convert_generic_hook_event,
     parse_claude_first_line_exit_code, parse_generic_hook_event,
 };
-pub use echo::{contains_forbidden_echo_tag, nfkc_casefold, strip_echo_field};
+pub use echo::{
+    contains_forbidden_echo_tag, nfkc_casefold, strip_echo_field, strip_echo_field_with_ranges,
+};
 pub use lifecycle::{
     CAPTURE_PHASE_TIMEOUT, CHECKPOINT_TIMEOUT, CaptureArgError, CaptureCliOptions,
     CaptureRunResult, CaptureRuntimeConfig, CaptureSessionState, HOOK_CAPTURE_STATE_SCHEMA,
@@ -43,7 +45,7 @@ pub use normalize::{
     DEFAULT_EVENT_CONTENT_MAX_BYTES, normalize_worktree_paths, redact_and_truncate_event,
     truncate_error_preserving_head_tail, truncate_utf8_bytes,
 };
-pub use tripwire::{DEFAULT_TRIPWIRE_PATH, TripwireError, TripwireRule, TripwireSet};
+pub use tripwire::TripwireSet;
 pub use trusted_trace::{
     CAPTURE_PARENT_FAMILY, CAPTURE_SOURCE_HEADER_SCHEMA, HOOK_TRACE_QUOTA_SCHEMA,
     TRACE_QUOTA_LOCK_TIMEOUT, TRUSTED_TRACE_BODY_MAX_BYTES, TRUSTED_TRACE_DAILY_LIMIT,

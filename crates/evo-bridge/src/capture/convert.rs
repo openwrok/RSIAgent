@@ -25,7 +25,6 @@ pub enum CaptureError {
     StateDirInvalid,
     LockContended,
     IoError,
-    TripwireUnavailable,
     EmptyBuffer,
 }
 
@@ -40,7 +39,6 @@ impl CaptureError {
             Self::StateDirInvalid => "state_dir_invalid",
             Self::LockContended => "lock_contended",
             Self::IoError => "capture_io_error",
-            Self::TripwireUnavailable => "tripwire_rules_unavailable",
             Self::EmptyBuffer => "empty_buffer",
         }
     }
@@ -56,7 +54,6 @@ impl CaptureError {
             | Self::StateDirInvalid
             | Self::LockContended
             | Self::IoError
-            | Self::TripwireUnavailable
             | Self::EmptyBuffer => 0,
         }
     }

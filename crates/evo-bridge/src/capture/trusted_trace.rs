@@ -5,7 +5,7 @@
 
 use crate::capture::buffer::{atomic_write_0600, derive_trace_id};
 use crate::capture::convert::{CaptureError, EventKind, Outcome, ToolClass, TraceEvent};
-use crate::capture::echo::{contains_forbidden_echo_tag, strip_echo_field};
+use crate::capture::echo::{contains_forbidden_echo_tag, strip_echo_field_with_ranges};
 use crate::capture::tripwire::TripwireSet;
 use crate::mcp_config::Tool;
 use crate::scope;
@@ -178,8 +178,8 @@ pub fn format_source_header(
 pub fn strip_and_redact_trace_event(event: &TraceEvent, tripwire: &TripwireSet) -> TraceEvent {
     let clean = |opt: &Option<String>| -> Option<String> {
         opt.as_ref().map(|s| {
-            let stripped = strip_echo_field(s);
-            tripwire.redact(&stripped)
+            let (stripped, removed) = strip_echo_field_with_ranges(s);
+            tripwire.redact_stripped(s, &stripped, &removed)
         })
     };
     TraceEvent {

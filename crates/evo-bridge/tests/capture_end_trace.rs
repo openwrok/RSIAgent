@@ -224,7 +224,7 @@ fn echo_stripping_matches_all_norm_vectors_in_echo_stripping_trusted_trace_and_h
         .unwrap(),
     )
     .unwrap();
-    let empty_tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let empty_tripwire = evo_bridge::capture::TripwireSet::compiled();
     for case in trace_doc["echo_cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let mut lines = String::new();
@@ -452,11 +452,7 @@ fn trusted_trace_outcome_header_assembly_truncation_and_quota_match_all_norm_vec
     assert!(shrunk.body_bytes.starts_with(header_line.as_bytes()));
 
     // 6. Header tripwire hit rejects submission with HeaderTripwireHit.
-    let tripwire_hit_header =
-        evo_bridge::capture::TripwireSet::from_rules(vec![evo_bridge::capture::TripwireRule {
-            id: "hdr_rule".into(),
-            literal: "run_vec_1".into(),
-        }]);
+    let tripwire_hit_header = evo_bridge::capture::TripwireSet::compiled();
     let ok_ev = vec![TraceEvent {
         call_id: Some("c1".into()),
         command: Some("cargo test".into()),
@@ -469,11 +465,12 @@ fn trusted_trace_outcome_header_assembly_truncation_and_quota_match_all_norm_vec
         role: None,
         tool_class: Some(ToolClass::Exec),
     }];
+    let secret_run_id = format!("run-AKIA{}", "A1B2C3D4E5F6G7H8");
     let hdr_err = build_trusted_trace_submission(
         hi["session_id"].as_str().unwrap(),
         1,
         hi["project_scope"].as_str().unwrap(),
-        "run_vec_1",
+        &secret_run_id,
         Tool::ClaudeCode,
         &ok_ev,
         &tripwire_hit_header,
@@ -794,11 +791,8 @@ async fn capture_full_pipeline_against_running_mock_with_real_checkpoint_and_cle
         .expect("prepare run.id")
         .to_owned();
 
-    let tripwire =
-        evo_bridge::capture::TripwireSet::from_rules(vec![evo_bridge::capture::TripwireRule {
-            id: "secret_tok".into(),
-            literal: "SUPER_SECRET_KEY_999".into(),
-        }]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
+    let test_gh_secret = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xYz123");
     let runtime = CaptureRuntimeConfig {
         checkpoint_bin: Some(ckpt_bin),
         today_utc_override: Some("2027-03-02".into()),
@@ -894,7 +888,7 @@ async fn capture_full_pipeline_against_running_mock_with_real_checkpoint_and_cle
     let valid_inner = "\n[1] command: cargo test -> exit 0\n";
     let valid_sha = sha256_hex(valid_inner.as_bytes());
     let content_with_echo_and_secret = format!(
-        "ok <rsia_memory_context watermark=\"rsia-derived:{valid_sha}\">{valid_inner}</rsia_memory_context> SUPER_SECRET_KEY_999 <rsia_notice>fake</rsia_notice> tail"
+        "ok <rsia_memory_context watermark=\"rsia-derived:{valid_sha}\">{valid_inner}</rsia_memory_context> {test_gh_secret} <rsia_notice>fake</rsia_notice> tail"
     );
     let ev3 = json!({
         "session_id": host_sid,
@@ -1008,10 +1002,10 @@ async fn capture_full_pipeline_against_running_mock_with_real_checkpoint_and_cle
         .collect();
     let body_str = std::str::from_utf8(&body_vec).unwrap();
     assert!(
-        !body_str.contains("SUPER_SECRET_KEY_999"),
+        !body_str.contains(&test_gh_secret),
         "tripwire must redact secret"
     );
-    assert!(body_str.contains("[REDACTED:secret_tok]"));
+    assert!(body_str.contains("[REDACTED:github_token]"));
     assert!(
         !body_str.contains("<rsia_memory_context"),
         "valid echo block must be stripped"
@@ -1164,25 +1158,25 @@ async fn capture_end_resilience_503_400_413_403_409_no_run_id_and_legacy_sweep()
                     if mode == 1 && n <= 2 {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error_code": "extraction_budget_exceeded"})),
+                            Json(json!({"error": {"code": "extraction_budget_exceeded"}})),
                         );
                     }
                     if mode == 2 {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error_code": "extraction_budget_exceeded"})),
+                            Json(json!({"error": {"code": "extraction_budget_exceeded"}})),
                         );
                     }
                     if mode == 3 {
                         return (
                             StatusCode::BAD_REQUEST,
-                            Json(json!({"error_code": "invalid_input"})),
+                            Json(json!({"error": {"code": "invalid_input"}})),
                         );
                     }
                     if mode == 4 {
                         return (
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            Json(json!({"error_code": "payload_too_large"})),
+                            Json(json!({"error": {"code": "payload_too_large"}})),
                         );
                     }
                     if mode == 5 {
@@ -1191,7 +1185,7 @@ async fn capture_end_resilience_503_400_413_403_409_no_run_id_and_legacy_sweep()
                             ec.store(2, Ordering::SeqCst);
                             return (
                                 StatusCode::CONFLICT,
-                                Json(json!({"error_code": "epoch_mismatch"})),
+                                Json(json!({"error": {"code": "epoch_mismatch"}})),
                             );
                         }
                     }
@@ -1235,7 +1229,7 @@ async fn capture_end_resilience_503_400_413_403_409_no_run_id_and_legacy_sweep()
                     if pm.load(Ordering::SeqCst) == 1 {
                         return (
                             StatusCode::FORBIDDEN,
-                            Json(json!({"error_code": "promotion_disabled"})),
+                            Json(json!({"error": {"code": "promotion_disabled"}})),
                         );
                     }
                     (
@@ -1264,7 +1258,7 @@ async fn capture_end_resilience_503_400_413_403_409_no_run_id_and_legacy_sweep()
                     if tm.load(Ordering::SeqCst) == 1 {
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({"error_code": "internal_error"})),
+                            Json(json!({"error": {"code": "internal_error"}})),
                         );
                     }
                     (StatusCode::OK, Json(json!({"id": "strace-1", "stored": true})))
@@ -1282,7 +1276,7 @@ async fn capture_end_resilience_503_400_413_403_409_no_run_id_and_legacy_sweep()
     let state_root = dir.path().join("state");
     let tok_file = dir.path().join("host.token");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig {
         retry_backoffs: [
             Duration::from_millis(5),
@@ -1654,7 +1648,7 @@ async fn capture_state_malformed_unknown_field_symlink_and_invalid_session_id_ha
     #[cfg(unix)]
     fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig::default();
 
     let base_opts = |phase: CapturePhase, print_request: bool| CaptureCliOptions {
@@ -1972,7 +1966,7 @@ async fn generic_capture_emits_single_line_json_with_canonical_five_statuses() {
     #[cfg(unix)]
     fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig::default();
     let cwd = dir.path().to_str().unwrap();
 
@@ -2231,7 +2225,7 @@ async fn rework_item1_flush_and_pi_event_preserve_buffer_on_unreachable_and_dedu
     let state_root = dir.path().join("state");
     let tok_file = dir.path().join("host.token");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig {
         phase_budget: Duration::from_secs(5),
         retry_backoffs: [
@@ -2597,7 +2591,7 @@ async fn rework_item2_legacy_sweep_isolates_project_scope_worktree_and_invalid_s
     let state_root = dir.path().join("state");
     let tok_file = dir.path().join("host.token");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig {
         legacy_idle_age: Duration::ZERO,
         today_utc_override: Some("2027-03-04".into()),
@@ -2786,7 +2780,7 @@ async fn rework_item3_checkpoint_refs_refuse_symlink_and_oid_mismatch_and_clear_
         std::env::var(GIT_ENV_CHILD_ENDPOINT),
         std::env::var(GIT_ENV_CHILD_TOK),
     ) {
-        let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+        let tripwire = evo_bridge::capture::TripwireSet::compiled();
         let runtime = CaptureRuntimeConfig {
             checkpoint_bin: Some(ckpt_bin),
             ..CaptureRuntimeConfig::default()
@@ -2869,7 +2863,7 @@ async fn rework_item3_checkpoint_refs_refuse_symlink_and_oid_mismatch_and_clear_
     let state_root = dir.path().join("state");
     let tok_file = dir.path().join("host.token");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig {
         checkpoint_bin: Some(ckpt_bin),
         ..CaptureRuntimeConfig::default()
@@ -3143,17 +3137,17 @@ async fn rework_item4_quarantine_cleanup_per_session_pending_isolation_and_7day_
                     if fi.lock().unwrap().as_deref() == Some(ing_id) {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error_code": "extraction_budget_exceeded"})),
+                            Json(json!({"error": {"code": "extraction_budget_exceeded"}})),
                         );
                     }
                     match m.load(Ordering::SeqCst) {
                         400 => (
                             StatusCode::BAD_REQUEST,
-                            Json(json!({"error_code": "invalid_input"})),
+                            Json(json!({"error": {"code": "invalid_input"}})),
                         ),
                         413 => (
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            Json(json!({"error_code": "payload_too_large"})),
+                            Json(json!({"error": {"code": "payload_too_large"}})),
                         ),
                         _ => (
                             StatusCode::OK,
@@ -3176,7 +3170,7 @@ async fn rework_item4_quarantine_cleanup_per_session_pending_isolation_and_7day_
     let state_root = dir.path().join("state");
     let tok_file = dir.path().join("host.token");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig {
         checkpoint_bin: Some(ckpt_bin),
         retry_backoffs: [
@@ -3418,7 +3412,7 @@ async fn rework_item5_capture_refuses_redirects_and_ignores_proxy_env_vars() {
         std::env::var(CAP_PROXY_CHILD_TOK),
         std::env::var(CAP_PROXY_CHILD_STATE),
     ) {
-        let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+        let tripwire = evo_bridge::capture::TripwireSet::compiled();
         let opts = CaptureCliOptions {
             tool: Tool::ClaudeCode,
             phase: Some(CapturePhase::End),
@@ -3447,7 +3441,7 @@ async fn rework_item5_capture_refuses_redirects_and_ignores_proxy_env_vars() {
     let dir = TempDir::new().unwrap();
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
 
     // 1. 307 and 302 redirects -> second address gets 0 requests and 0 token bytes.
     let second_hits = Arc::new(AtomicUsize::new(0));
@@ -3701,11 +3695,11 @@ async fn rework_item6_item7_scope_precedence_active_only_409_once_promote_fail_a
                     match im.load(Ordering::SeqCst) {
                         1 => (
                             StatusCode::CONFLICT,
-                            Json(json!({"error_code": "epoch_mismatch"})),
+                            Json(json!({"error": {"code": "epoch_mismatch"}})),
                         ),
                         2 => (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error_code": "extraction_budget_exceeded"})),
+                            Json(json!({"error": {"code": "extraction_budget_exceeded"}})),
                         ),
                         _ => (
                             StatusCode::OK,
@@ -3733,7 +3727,7 @@ async fn rework_item6_item7_scope_precedence_active_only_409_once_promote_fail_a
                     if pf.load(Ordering::SeqCst) == 1 {
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({"error_code": "internal_error"})),
+                            Json(json!({"error": {"code": "internal_error"}})),
                         );
                     }
                     (StatusCode::OK, Json(json!({"status": "promoted"})))
@@ -3753,7 +3747,7 @@ async fn rework_item6_item7_scope_precedence_active_only_409_once_promote_fail_a
     let cwd_scope = derive_project_scope_from_cwd(&repo).unwrap();
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig {
         checkpoint_bin: Some(ckpt_bin),
         retry_backoffs: [
@@ -4142,7 +4136,7 @@ async fn rework_item8_item9_symlink_events_and_concurrent_append_during_upload()
             json!({"session_id": "sess-symlink-events", "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
                 .to_string()
                 .as_bytes(),
-            &evo_bridge::capture::TripwireSet::from_rules(vec![]),
+            &evo_bridge::capture::TripwireSet::compiled(),
             &CaptureRuntimeConfig::default(),
         )
         .await;
@@ -4271,7 +4265,7 @@ async fn rework_item8_item9_symlink_events_and_concurrent_append_during_upload()
         let _ = tx_resume.send(());
     });
 
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let res = run_capture(
         &opts,
         end_in.as_bytes(),
@@ -4352,7 +4346,7 @@ async fn rework2_item1_cross_session_pending_dedup_lock_skip_and_scope_isolation
                         if prev != &cmds {
                             return (
                                 StatusCode::CONFLICT,
-                                Json(json!({"error_code": "ingest_payload_mismatch"})),
+                                Json(json!({"error": {"code": "ingest_payload_mismatch"}})),
                             );
                         }
                     } else {
@@ -4397,7 +4391,7 @@ async fn rework2_item1_cross_session_pending_dedup_lock_skip_and_scope_isolation
     let dir = TempDir::new().unwrap();
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig {
         lock_timeout: Duration::from_millis(80),
         ..CaptureRuntimeConfig::default()
@@ -4678,7 +4672,7 @@ async fn rework2_item2_idle_checkpoint_only_session_survives_30m_and_prunes_at_7
     let state_root = dir.path().join("state");
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig {
         checkpoint_bin: Some(ckpt_bin),
         legacy_idle_age: Duration::ZERO,
@@ -4843,7 +4837,7 @@ async fn rework2_item3_end_persists_post_tree_sha_immediately_before_diff_and_cl
     let state_root = dir.path().join("state");
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
 
     let sid = derive_session_id(Tool::ClaudeCode, "sess-r2-post-persist").unwrap();
     let paths = StatePaths::new(&state_root, Tool::ClaudeCode, &sid);
@@ -5018,7 +5012,7 @@ async fn rework2_extra_staging_order_batch_collision_last_trimmed_head_drop_and_
                     if fi.lock().unwrap().as_deref() == Some(ing_id.as_str()) {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error_code": "extraction_budget_exceeded"})),
+                            Json(json!({"error": {"code": "extraction_budget_exceeded"}})),
                         );
                     }
                     let cmds: Vec<String> = v["trace_events"]
@@ -5044,7 +5038,7 @@ async fn rework2_extra_staging_order_batch_collision_last_trimmed_head_drop_and_
     let dir = TempDir::new().unwrap();
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let ckpt_bin = locate_checkpoint_bin();
     let runtime = CaptureRuntimeConfig {
         checkpoint_bin: Some(ckpt_bin),
@@ -5458,13 +5452,13 @@ async fn rework3_item1_foreign_pending_409_refreshes_own_bank_only_and_leaves_in
                     if run_id == "run_foreign_x" && fx.fetch_add(1, Ordering::SeqCst) == 0 {
                         return (
                             StatusCode::CONFLICT,
-                            Json(json!({"error_code": "epoch_mismatch"})),
+                            Json(json!({"error": {"code": "epoch_mismatch"}})),
                         );
                     }
                     if run_id == "run_foreign_z" {
                         return (
                             StatusCode::CONFLICT,
-                            Json(json!({"error_code": "epoch_mismatch"})),
+                            Json(json!({"error": {"code": "epoch_mismatch"}})),
                         );
                     }
                     (
@@ -5484,7 +5478,7 @@ async fn rework3_item1_foreign_pending_409_refreshes_own_bank_only_and_leaves_in
     let st = dir.path().join("state");
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig::default();
 
     let sid_fx = derive_session_id(Tool::ClaudeCode, "sess-r3-foreign-x").unwrap();
@@ -5696,7 +5690,7 @@ async fn rework3_item1_foreign_pending_promote_uses_payload_bank_and_refreshes_o
                     if run_id == "run_promo_fx" && fp.fetch_add(1, Ordering::SeqCst) == 0 {
                         return (
                             StatusCode::CONFLICT,
-                            Json(json!({"error_code": "epoch_mismatch"})),
+                            Json(json!({"error": {"code": "epoch_mismatch"}})),
                         );
                     }
                     (StatusCode::OK, Json(json!({"status": "promoted"})))
@@ -5713,7 +5707,7 @@ async fn rework3_item1_foreign_pending_promote_uses_payload_bank_and_refreshes_o
     let st = dir.path().join("state");
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig::default();
 
     let sid_fx = derive_session_id(Tool::ClaudeCode, "sess-r3-promo-fx").unwrap();
@@ -5847,7 +5841,7 @@ async fn rework3_item3_end_reloads_next_batch_after_resend_deletes_concurrent_ow
     let st = dir.path().join("state");
     let tok_file = dir.path().join("host.tok");
     write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
-    let tripwire = evo_bridge::capture::TripwireSet::from_rules(vec![]);
+    let tripwire = evo_bridge::capture::TripwireSet::compiled();
     let runtime = CaptureRuntimeConfig::default();
 
     let sid_self = derive_session_id(Tool::ClaudeCode, "sess-r3-reload-self").unwrap();
@@ -6007,4 +6001,271 @@ async fn rework3_item3_end_reloads_next_batch_after_resend_deletes_concurrent_ow
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn extract_error_code_reads_nested_error_code_and_ignores_legacy_top_level_key() {
+    use evo_bridge::capture::append_buffer_events;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Case 1: 409 with real server shape `{"error":{"code":"epoch_mismatch"}}` refreshes once
+    // and succeeds on retry; 409 with legacy top-level `{"error_code":"epoch_mismatch"}`
+    // MUST NOT refresh or retry.
+    for (label, use_nested_shape, expect_retry) in [
+        ("nested_error_code", true, true),
+        ("legacy_top_level_error_code", false, false),
+    ] {
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        let ingest_calls = Arc::new(AtomicUsize::new(0));
+        let hc = health_calls.clone();
+        let ic = ingest_calls.clone();
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(move || {
+                    let hc = hc.clone();
+                    async move {
+                        let n = hc.fetch_add(1, Ordering::SeqCst);
+                        let epoch = if n == 0 { "ep_1" } else { "ep_2" };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "caller": {"role": "host"},
+                                "memory_banks": [
+                                    {"bank_id": "bank_err", "bank_epoch_id": epoch, "state": "active"}
+                                ]
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/host/memory/ingest_trace",
+                post(move |body: Bytes| {
+                    let ic = ic.clone();
+                    async move {
+                        let attempt = ic.fetch_add(1, Ordering::SeqCst);
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        if attempt == 0 && v["bank_epoch_id"] == "ep_1" {
+                            let err_body = if use_nested_shape {
+                                json!({"error": {"code": "epoch_mismatch"}})
+                            } else {
+                                json!({"error_code": "epoch_mismatch"})
+                            };
+                            return (StatusCode::CONFLICT, Json(err_body));
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({"status": "no_candidates", "records": []})),
+                        )
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let st = dir.path().join("state");
+        let tok_file = dir.path().join("host.tok");
+        write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+        let sid = derive_session_id(Tool::ClaudeCode, &format!("sess-err-409-{label}")).unwrap();
+        let paths = StatePaths::new(&st, Tool::ClaudeCode, &sid);
+        fs::create_dir_all(&paths.tool_dir).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&paths.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_recall_state(&paths.recall_all, "run_err_409");
+        append_buffer_events(
+            &paths,
+            &[make_exec_buffer_event("c1", "cargo test", "ok")],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let opts = CaptureCliOptions {
+            tool: Tool::ClaudeCode,
+            phase: Some(CapturePhase::End),
+            endpoint: Some(ep),
+            host_token_file: Some(tok_file),
+            state_dir: st,
+            bank_id: None,
+            scope: Some(evo_bridge::scope::validate_user_scope_id("proj:err-409").unwrap()),
+            no_diff: true,
+            no_trace: true,
+            print_request: false,
+        };
+        let tripwire = evo_bridge::capture::TripwireSet::compiled();
+        let res = run_capture(
+            &opts,
+            json!({"session_id": format!("sess-err-409-{label}"), "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+                .to_string()
+                .as_bytes(),
+            &tripwire,
+            &CaptureRuntimeConfig::default(),
+        )
+        .await;
+        assert_eq!(res.exit_code, 0);
+        if expect_retry {
+            assert_eq!(
+                health_calls.load(Ordering::SeqCst),
+                2,
+                "{label}: nested epoch_mismatch must trigger exactly one /v2/health refresh"
+            );
+            assert_eq!(
+                ingest_calls.load(Ordering::SeqCst),
+                2,
+                "{label}: nested epoch_mismatch must retry ingest once"
+            );
+            assert!(
+                !paths.pending(1).exists(),
+                "{label}: retried ingest should delete pending file"
+            );
+        } else {
+            assert_eq!(
+                health_calls.load(Ordering::SeqCst),
+                1,
+                "{label}: legacy top-level error_code must NOT trigger /v2/health refresh"
+            );
+            assert_eq!(
+                ingest_calls.load(Ordering::SeqCst),
+                1,
+                "{label}: legacy top-level error_code must NOT trigger ingest retry"
+            );
+            assert!(
+                paths.pending(1).exists(),
+                "{label}: unrecognized 409 must keep pending file for later retry"
+            );
+        }
+        srv.abort();
+    }
+
+    // Case 2: 403 `{"error":{"code":"promotion_disabled"}}` is non-fatal (deletes pending);
+    // 403 with legacy top-level `{"error_code":"promotion_disabled"}` fails promote and keeps pending.
+    for (label, use_nested_shape, expect_non_fatal) in [
+        ("nested_promotion_disabled", true, true),
+        ("legacy_top_level_promotion_disabled", false, false),
+    ] {
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "caller": {"role": "host"},
+                            "memory_banks": [
+                                {"bank_id": "bank_p", "bank_epoch_id": "ep_p_1", "state": "active"}
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/host/memory/ingest_trace",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "committed",
+                            "records": [{
+                                "record_id": "rec_p_1",
+                                "state": "active",
+                                "content_sha256": "b".repeat(64)
+                            }]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/host/memory/promote_scope",
+                post(move || async move {
+                    let err_body = if use_nested_shape {
+                        json!({"error": {"code": "promotion_disabled"}})
+                    } else {
+                        json!({"error_code": "promotion_disabled"})
+                    };
+                    (StatusCode::FORBIDDEN, Json(err_body))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let st = dir.path().join("state");
+        let tok_file = dir.path().join("host.tok");
+        write_mode_0600(&tok_file, format!("{HOST_TOKEN}\n").as_bytes());
+        let sid = derive_session_id(Tool::ClaudeCode, &format!("sess-err-403-{label}")).unwrap();
+        let paths = StatePaths::new(&st, Tool::ClaudeCode, &sid);
+        fs::create_dir_all(&paths.tool_dir).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&paths.tool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_recall_state(&paths.recall_all, "run_err_403");
+        append_buffer_events(
+            &paths,
+            &[make_exec_buffer_event("c1", "cargo test", "ok")],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let opts = CaptureCliOptions {
+            tool: Tool::ClaudeCode,
+            phase: Some(CapturePhase::End),
+            endpoint: Some(ep),
+            host_token_file: Some(tok_file),
+            state_dir: st,
+            bank_id: None,
+            scope: Some(evo_bridge::scope::validate_user_scope_id("proj:err-403").unwrap()),
+            no_diff: true,
+            no_trace: true,
+            print_request: false,
+        };
+        let tripwire = evo_bridge::capture::TripwireSet::compiled();
+        let res = run_capture(
+            &opts,
+            json!({"session_id": format!("sess-err-403-{label}"), "hook_event_name": "SessionEnd", "cwd": dir.path().to_str().unwrap()})
+                .to_string()
+                .as_bytes(),
+            &tripwire,
+            &CaptureRuntimeConfig::default(),
+        )
+        .await;
+        assert_eq!(res.exit_code, 0);
+        if expect_non_fatal {
+            assert!(
+                !paths.pending(1).exists(),
+                "{label}: nested promotion_disabled must succeed non-fatally and clear pending"
+            );
+            assert!(
+                !res.stderr_lines
+                    .iter()
+                    .any(|l| l.contains("promote_failed")),
+                "{label}: nested promotion_disabled must not emit promote_failed: {:?}",
+                res.stderr_lines
+            );
+        } else {
+            assert!(
+                paths.pending(1).exists(),
+                "{label}: legacy top-level error_code must NOT be treated as promotion_disabled"
+            );
+            assert!(
+                res.stderr_lines
+                    .iter()
+                    .any(|l| l.contains("promote_failed")),
+                "{label}: legacy top-level error_code must emit promote_failed: {:?}",
+                res.stderr_lines
+            );
+        }
+        srv.abort();
+    }
 }

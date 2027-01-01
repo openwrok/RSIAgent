@@ -1224,7 +1224,8 @@ async fn read_bounded_body(
 
 fn extract_error_code(body: &[u8]) -> Option<String> {
     let val: Value = serde_json::from_slice(body).ok()?;
-    val.get("error_code")
+    val.get("error")?
+        .get("code")
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
@@ -3219,21 +3220,7 @@ pub async fn run_capture_cli(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Fail closed when `governance/memory-tripwire.toml` is absent: never send unredacted content.
-    let tripwire =
-        match TripwireSet::load_from_path(Path::new(crate::capture::DEFAULT_TRIPWIRE_PATH)) {
-            Ok(set) => set,
-            Err(_) => {
-                if opts.tool == Tool::Generic {
-                    eprintln!(
-                        r#"{{"error_class":"tripwire_rules_unavailable","status":"failed"}}"#
-                    );
-                } else {
-                    eprintln!("tripwire_rules_unavailable");
-                }
-                return 0;
-            }
-        };
+    let tripwire = TripwireSet::compiled();
 
     let result = run_capture(
         &opts,
