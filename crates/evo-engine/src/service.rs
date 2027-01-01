@@ -19,7 +19,6 @@ use evo_core::{
     Improvement, Inspect, Job, Prepared, Proposal, Receipt, Release, Result, Role, Run, Skill,
     Validate, fingerprint, hash, identifier,
 };
-use evo_storage::memory::run_archive::SERVICE_RUN_ARCHIVE_SCHEMA;
 use evo_storage::{Session, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -343,6 +342,7 @@ impl HostService {
             ));
         }
         config.matches(&live)?;
+        refuse_archived_service_run(session, &self.trusted_host, caller, &existing.run.id).await?;
         let run: Run = session
             .need(caller, SERVICE_RUN_KIND, &existing.run.id)
             .await?;
@@ -390,6 +390,7 @@ impl HostService {
             let mut session = self.store.session().await?;
             if let Some(existing) = cached_prepare_or_archived(
                 &mut session,
+                &self.trusted_host,
                 caller,
                 &request.request_key,
                 &operation,
@@ -492,6 +493,7 @@ impl HostService {
         let mut session = self.store.session().await?;
         if let Some(existing) = cached_prepare_or_archived(
             &mut session,
+            &self.trusted_host,
             caller,
             &request.request_key,
             &operation,
@@ -579,7 +581,8 @@ impl HostService {
             &request.run_id,
         )
         .await?;
-        refuse_archived_service_run(&mut session, caller, &request.run_id).await?;
+        refuse_archived_service_run(&mut session, &self.trusted_host, caller, &request.run_id)
+            .await?;
         if let Some(existing) = session
             .cached::<FeedbackRecord, _>(caller, "service.feedback", &request.request_key, &request)
             .await?
@@ -644,7 +647,8 @@ impl HostService {
             &request.run_id,
         )
         .await?;
-        refuse_archived_service_run(&mut session, caller, &request.run_id).await?;
+        refuse_archived_service_run(&mut session, &self.trusted_host, caller, &request.run_id)
+            .await?;
         if let Some(existing) = session
             .cached::<Candidate, _>(caller, "service.propose", &request.request_key, &request)
             .await?
@@ -815,7 +819,48 @@ impl HostService {
         let mut session = self.store.session().await?;
         let value = match request.kind {
             EntityKind::Run => {
-                if let Some(raw) = session
+                if let Some(archived) = session
+                    .valid_archived_service_run(&self.trusted_host, &request.id)
+                    .await?
+                {
+                    caller.owns(&archived.owner)?;
+                    if let Some(expected_host_class) = scoped_host_class
+                        && archived.host_class.as_deref() != Some(expected_host_class)
+                    {
+                        return Err(Error::NotFound);
+                    }
+                    let mut view = json!({
+                        "kind": "run",
+                        "id": archived.id,
+                        "owner": archived.owner,
+                        "snapshot_id": archived.snapshot_id,
+                        "status": "archived",
+                        "source": "trusted_host_snapshot",
+                        "created_at": archived.created_at
+                    });
+                    let diagnostic_id = crate::monitoring::tool_only_diagnostic_id(
+                        caller.namespace(),
+                        &archived.id,
+                    )?;
+                    if let Some(diagnostic) =
+                        crate::monitoring::load_tool_only_diagnostic_in_session(
+                            &mut session,
+                            &self.trusted_host,
+                            &diagnostic_id,
+                            &archived.id,
+                        )
+                        .await?
+                    {
+                        view["diagnostic"] = json!({
+                            "id": diagnostic.id,
+                            "route": diagnostic.route,
+                            "consumer": diagnostic.consumer,
+                            "state": diagnostic.state,
+                            "failure_kind": diagnostic.failure_kind,
+                        });
+                    }
+                    view
+                } else if let Some(raw) = session
                     .get::<Value>(caller, SERVICE_RUN_KIND, &request.id)
                     .await?
                 {
@@ -879,17 +924,26 @@ impl HostService {
                     let record = serde_json::from_value::<HostApplicationRecord>(raw.clone())
                         .map_err(|_| Error::NotFound)?;
                     if let Some(expected_host_class) = scoped_host_class {
-                        let run_raw: Value = session
-                            .get(&self.trusted_host, SERVICE_RUN_KIND, &record.run_id)
+                        if let Some(archived) = session
+                            .valid_archived_service_run(&self.trusted_host, &record.run_id)
                             .await?
-                            .ok_or(Error::NotFound)?;
-                        let run: Run =
-                            serde_json::from_value(run_raw).map_err(|_| Error::NotFound)?;
-                        if run.id != record.run_id
-                            || run.source != "trusted_host_snapshot"
-                            || run.host_class.as_deref() != Some(expected_host_class)
                         {
-                            return Err(Error::NotFound);
+                            if archived.host_class.as_deref() != Some(expected_host_class) {
+                                return Err(Error::NotFound);
+                            }
+                        } else {
+                            let run_raw: Value = session
+                                .get(&self.trusted_host, SERVICE_RUN_KIND, &record.run_id)
+                                .await?
+                                .ok_or(Error::NotFound)?;
+                            let run: Run =
+                                serde_json::from_value(run_raw).map_err(|_| Error::NotFound)?;
+                            if run.id != record.run_id
+                                || run.source != "trusted_host_snapshot"
+                                || run.host_class.as_deref() != Some(expected_host_class)
+                            {
+                                return Err(Error::NotFound);
+                            }
                         }
                     }
                     raw
@@ -954,6 +1008,16 @@ impl HostService {
         self.authorize_host_caller(caller)?;
         identifier(run_id)?;
         let mut session = self.store.session().await?;
+        if let Some(archived) = session
+            .valid_archived_service_run(&self.trusted_host, run_id)
+            .await?
+        {
+            session.commit().await?;
+            return Ok(RunHostScope {
+                host_class: archived.host_class,
+                ingress: map_storage_ingress(archived.ingress),
+            });
+        }
         let raw: Value = session
             .get(&self.trusted_host, SERVICE_RUN_KIND, run_id)
             .await?
@@ -1042,6 +1106,27 @@ impl HostService {
 
         let mut effective_attribution = attribution.cloned();
         if let Some(header) = capture_header {
+            if let Some(archived) = session
+                .valid_archived_service_run(&self.trusted_host, &header.run_id)
+                .await?
+            {
+                if archived.session_id.as_deref() != Some(header.session_id.as_str()) {
+                    return Err(Error::NotFound);
+                }
+                if let Some(attr) = effective_attribution.as_ref()
+                    && archived.host_class.as_deref() != Some(attr.actor_host_class.as_str())
+                {
+                    return Err(Error::NotFound);
+                }
+                crate::revocation_gate::ensure_dependencies_live(
+                    &self.trusted_host,
+                    &mut session,
+                    &[(SERVICE_RUN_KIND.into(), header.run_id.clone())],
+                    "session trace",
+                )
+                .await?;
+                return Err(Error::Conflict("run_archived".into()));
+            }
             let raw: Value = session
                 .get(&self.trusted_host, SERVICE_RUN_KIND, &header.run_id)
                 .await?
@@ -1091,6 +1176,31 @@ impl HostService {
             .object_row(caller, SERVICE_RUN_KIND, service_run_id)
             .await?
             .ok_or(Error::NotFound)?;
+        if let Some(archived) = session
+            .valid_archived_service_run(&self.trusted_host, service_run_id)
+            .await?
+        {
+            if row.owner != archived.owner {
+                return Err(Error::Conflict("service run binding differs".into()));
+            }
+            let snapshot = ReleaseStore::validate_run_snapshot_live_in_session(
+                &self.trusted_host,
+                &mut session,
+                service_run_id,
+            )
+            .await?;
+            if snapshot.id != archived.snapshot_id {
+                return Err(Error::Conflict("service run snapshot differs".into()));
+            }
+            crate::revocation_gate::ensure_dependencies_live(
+                &self.trusted_host,
+                &mut session,
+                &[(SERVICE_RUN_KIND.into(), service_run_id.into())],
+                "service fact source",
+            )
+            .await?;
+            return Err(Error::Conflict("run_archived".into()));
+        }
         let run: Run = serde_json::from_str(&row.body)
             .map_err(|_| Error::Conflict("invalid service run".into()))?;
         if run.id != service_run_id
@@ -1444,27 +1554,41 @@ impl OwnedRecord for Improvement {
     }
 }
 
+fn map_storage_ingress(
+    ingress: Option<evo_storage::revocation::ServiceRunIngress>,
+) -> Option<evo_core::ServiceRunIngress> {
+    ingress.map(|ing| match ing {
+        evo_storage::revocation::ServiceRunIngress::Http => evo_core::ServiceRunIngress::Http,
+        evo_storage::revocation::ServiceRunIngress::McpBridge => {
+            evo_core::ServiceRunIngress::McpBridge
+        }
+    })
+}
+
 /// Returns `Err(Error::Conflict("run_archived"))` (410) when `run_id` has been
 /// archived in place to `rsia.service_run_archive.v1` (plan2:A1-17, plan2:D-84,
 /// plan2:RV-61). Cross-agent callers still get `NotFound` without leaking existence.
 async fn refuse_archived_service_run(
     session: &mut Session,
+    trusted_host: &Context,
     caller: &Context,
     run_id: &str,
 ) -> Result<()> {
-    let Some(raw) = session
-        .get::<Value>(caller, SERVICE_RUN_KIND, run_id)
+    let Some(archived) = session
+        .valid_archived_service_run(trusted_host, run_id)
         .await?
     else {
         return Ok(());
     };
-    if raw["schema_version"] == SERVICE_RUN_ARCHIVE_SCHEMA {
-        if let Some(owner) = raw["owner"].as_str() {
-            caller.owns(owner)?;
-        }
-        return Err(Error::Conflict("run_archived".into()));
-    }
-    Ok(())
+    caller.owns(&archived.owner)?;
+    crate::revocation_gate::ensure_dependencies_live(
+        trusted_host,
+        session,
+        &[(SERVICE_RUN_KIND.into(), run_id.into())],
+        "service run",
+    )
+    .await?;
+    Err(Error::Conflict("run_archived".into()))
 }
 
 /// Checks `service.prepare` idempotency using the existing payload-first order
@@ -1472,6 +1596,7 @@ async fn refuse_archived_service_run(
 /// service run was archived (rather than revoked), returns `run_archived` (410).
 async fn cached_prepare_or_archived<A: Serialize>(
     session: &mut Session,
+    trusted_host: &Context,
     caller: &Context,
     request_key: &str,
     operation: &A,
@@ -1485,7 +1610,7 @@ async fn cached_prepare_or_archived<A: Serialize>(
         Err(Error::Conflict(message))
             if message == "subject was deleted; request cannot be replayed" =>
         {
-            refuse_archived_service_run(session, caller, run_id).await?;
+            refuse_archived_service_run(session, trusted_host, caller, run_id).await?;
             Err(Error::Conflict(message))
         }
         Err(error) => Err(error),

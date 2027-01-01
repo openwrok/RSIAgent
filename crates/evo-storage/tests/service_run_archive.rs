@@ -1306,6 +1306,88 @@ async fn run_inside_another_revoked_source_cleanup_closure_is_archived() {
     );
 }
 
+/// Bounded `(created_at, id)` keyset continuation must advance past > 500
+/// older skipped/malformed rows and archive > 500 valid runs across multiple
+/// pages, including `created_at` ties spanning a 500-row boundary
+/// (`plan2:A1-17`, `plan2:D-84`).
+#[tokio::test]
+async fn archive_service_runs_from_paginates_by_created_at_and_id_past_500_with_skipped_noise() {
+    let f = fixture().await;
+    // Initialize namespace `n`'s level-0 revocation watermark through a normal Session write.
+    let base_ts = f.days_ago(90);
+    let tie_ts = f.days_ago(45);
+    f.put("valid-0001", &run_body("valid-0001", tie_ts - 499))
+        .await;
+    let mut sql = String::from("BEGIN;\n");
+    // 550 older malformed artifact rows (missing dependency edge + extra key) sitting
+    // ahead of all valid runs in index order (`550 > MAX_ARCHIVE_PAGE`).
+    for i in 1..=550 {
+        let ts = base_ts + i;
+        sql.push_str(&format!(
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact','noise-{i:04}','agent',\
+             '{{\"id\":\"noise-{i:04}\",\"owner\":\"agent\",\"goal\":\"skip\",\"snapshot_id\":\"{SNAPSHOT}\",\
+             \"improver_version\":\"unavailable\",\"capabilities\":[],\"status\":\"prepared\",\
+             \"source\":\"trusted_host_snapshot\",\"created_at\":{ts},\"extra_noise\":true}}');\n"
+        ));
+    }
+    // 1,204 more valid eligible old service runs (1,205 total), with a 25-run `created_at` tie
+    // spanning positions 490..514 across the first 500-row page boundary.
+    for i in 2..=1205 {
+        let ts = if (490..=514).contains(&i) {
+            tie_ts
+        } else if i < 490 {
+            tie_ts - (500 - i)
+        } else {
+            tie_ts + (i - 514)
+        };
+        let id = format!("valid-{i:04}");
+        let body = run_body(&id, ts).to_string();
+        sql.push_str(&format!(
+            "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','artifact','{id}','agent','{body}');\n\
+             INSERT INTO dependencies(namespace,src_kind,src_id,dst_kind,dst_id) VALUES('n','artifact','{id}','artifact','{SNAPSHOT}');\n"
+        ));
+    }
+    sql.push_str("COMMIT;\n");
+    f.sql(sql).await;
+
+    let mut cursor: Option<(i64, String)> = None;
+    let mut page_counts = Vec::new();
+    let mut total_archived = 0u64;
+    for _ in 0..10 {
+        let mut session = f.store.session().await.unwrap();
+        let (page, next) = session
+            .archive_service_runs_from(&admin(), f.now_ms, 30, 500, cursor.as_ref())
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+        page_counts.push(page.archived);
+        total_archived += page.archived;
+        cursor = next;
+        if !page.more {
+            break;
+        }
+    }
+
+    assert_eq!(total_archived, 1_205, "pages={page_counts:?}");
+    assert_eq!(page_counts, vec![500, 500, 205]);
+    assert_eq!(
+        f.count(
+            "SELECT COUNT(*) FROM objects WHERE namespace='n' AND kind='artifact' \
+             AND json_extract(body,'$.schema_version')='rsia.service_run_archive.v1'"
+        )
+        .await,
+        1_205
+    );
+    assert_eq!(
+        f.count(
+            "SELECT COUNT(*) FROM objects WHERE namespace='n' AND kind='artifact' \
+             AND id LIKE 'noise-%' AND json_extract(body,'$.schema_version') IS NULL"
+        )
+        .await,
+        550
+    );
+}
+
 /// The cost of the instance count at the bound. Release build:
 /// `cargo test --release -p evo-storage --test service_run_archive -- --ignored --nocapture`.
 #[tokio::test]
