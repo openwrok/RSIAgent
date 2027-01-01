@@ -1558,73 +1558,32 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     request_queue_size = 128
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._serve_lock = threading.RLock()
+        self._serve_lock = threading.Lock()
         self._stop_requested = False
         self._serving = False
         super().__init__(*args, **kwargs)
 
-    @staticmethod
-    def _serve_lock_rc(lock: threading.RLock) -> int:
-        is_owned_fn = getattr(lock, "_is_owned", None)
-        if callable(is_owned_fn) and not is_owned_fn():
-            return 0
-        rc_fn = getattr(lock, "_recursion_count", None)
-        if callable(rc_fn):
-            return int(rc_fn())
-        raw_count = getattr(lock, "_count", None)
-        return raw_count if type(raw_count) is int else 0
-
     def serve_forever(self, poll_interval: float = 0.5) -> None:
-        should_serve = False
-        before_rc = self._serve_lock_rc(self._serve_lock)
-        try:
-            with self._serve_lock:
-                if not self._stop_requested:
-                    self._serving = True
-                    should_serve = True
-        except BaseException:
-            while self._serve_lock_rc(self._serve_lock) > before_rc:
-                self._serve_lock.release()
-            raise
-        if not should_serve:
-            return
+        with self._serve_lock:
+            if self._stop_requested:
+                return
+            self._serving = True
         try:
             super().serve_forever(poll_interval=poll_interval)
         finally:
-            fin_rc = self._serve_lock_rc(self._serve_lock)
-            try:
-                with self._serve_lock:
-                    self._serving = False
-            except BaseException:
-                while self._serve_lock_rc(self._serve_lock) > fin_rc:
-                    self._serve_lock.release()
-                raise
+            with self._serve_lock:
+                self._serving = False
 
     def mark_stop_requested(self) -> bool:
         """Atomically request stop; return True iff serve_forever is currently active."""
-        was_serving = False
-        before_rc = self._serve_lock_rc(self._serve_lock)
-        try:
-            with self._serve_lock:
-                self._stop_requested = True
-                was_serving = self._serving
-        except BaseException:
-            while self._serve_lock_rc(self._serve_lock) > before_rc:
-                self._serve_lock.release()
-            raise
-        return was_serving
+        with self._serve_lock:
+            self._stop_requested = True
+            return self._serving
 
     def shutdown(self) -> None:
-        need_super = False
-        before_rc = self._serve_lock_rc(self._serve_lock)
-        try:
-            with self._serve_lock:
-                self._stop_requested = True
-                need_super = self._serving
-        except BaseException:
-            while self._serve_lock_rc(self._serve_lock) > before_rc:
-                self._serve_lock.release()
-            raise
+        with self._serve_lock:
+            self._stop_requested = True
+            need_super = self._serving
         if need_super:
             super().shutdown()
 
@@ -2163,15 +2122,8 @@ class MeteringProxyServer:
             raise RuntimeError(
                 "metering proxy is closing or closed; complete close() and construct a new instance"
             )
-        before_rc = self._lock_recursion_count(self._close_lock)
-        try:
-            with self._close_lock:
-                self._start_locked()
-        except BaseException:
-            if before_rc is not None:
-                while (self._lock_recursion_count(self._close_lock) or 0) > before_rc:
-                    self._close_lock.release()
-            raise
+        with self._close_lock:
+            self._start_locked()
 
     def _start_locked(self) -> None:
         if self._closing:
@@ -2237,17 +2189,8 @@ class MeteringProxyServer:
         lock = getattr(inner, "_lock", None)
         if lock is None:
             return str(proxy_id) in active
-        acquired = False
-        found = False
-        try:
-            acquired = bool(lock.acquire())
-            found = str(proxy_id) in active
-            acquired = lock.release() is not None
-        except BaseException:
-            if acquired:
-                acquired = lock.release() is not None
-            raise
-        return found
+        with lock:
+            return str(proxy_id) in active
 
     @staticmethod
     def _lock_recursion_count(lock: Any) -> int | None:
@@ -2263,19 +2206,11 @@ class MeteringProxyServer:
         return None
 
     def _drain_dispatch_serial_lock(self) -> None:
-        # Drain any in-flight serialized model dispatch before signaling gate unregister,
-        # preserving any outer recursion depth if close() was re-entered on a dispatch thread.
-        before_serial_rc = self._lock_recursion_count(self._dispatch_serial_lock)
-        try:
-            with self._dispatch_serial_lock:
-                _drained = True
-        except BaseException:
-            if before_serial_rc is not None:
-                while (
-                    self._lock_recursion_count(self._dispatch_serial_lock) or 0
-                ) > before_serial_rc:
-                    self._dispatch_serial_lock.release()
-            raise
+        # Drain any in-flight serialized model dispatch before signaling gate unregister.
+        # _dispatch_serial_lock is an RLock, so with-exit releases only this frame's
+        # acquisition and preserves any outer lock held if close() re-entered on a dispatch thread.
+        with self._dispatch_serial_lock:
+            _drained = True
 
     def _unregister_from_gate(self) -> None:
         if self._registered_with_gate or self._gate_has_proxy_registered(
@@ -2332,15 +2267,8 @@ class MeteringProxyServer:
         # Mark closing FIRST so any handler acquiring _dispatch_serial_lock after this point
         # refuses immediately (503, zero outbound, zero gate calls) and start() refuses to run.
         self._closing = True
-        before_rc = self._lock_recursion_count(self._close_lock)
-        try:
-            with self._close_lock:
-                self._run_cleanup_locked()
-        except BaseException:
-            if before_rc is not None:
-                while (self._lock_recursion_count(self._close_lock) or 0) > before_rc:
-                    self._close_lock.release()
-            raise
+        with self._close_lock:
+            self._run_cleanup_locked()
 
     @staticmethod
     def _write_json(

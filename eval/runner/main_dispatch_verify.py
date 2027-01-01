@@ -55,7 +55,6 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path, PurePosixPath
-import selectors
 import stat
 import subprocess
 import sys
@@ -285,6 +284,13 @@ def _run_git_readonly(
         *args,
     ]
     if not text and len(args) == 3 and args[0] == "cat-file" and args[1] in ("blob", "tree", "commit"):
+        timeout_secs = float(_GIT_COMMAND_TIMEOUT_SECS)
+        deadline = time.monotonic() + timeout_secs
+        timed_out = threading.Event()
+        chunks: list[bytes] = []
+        total = 0
+        proc: subprocess.Popen[bytes] | None = None
+        timer: threading.Timer | None = None
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -292,93 +298,76 @@ def _run_git_readonly(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-        except OSError as exc:
-            raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
-        assert proc.stdout is not None and proc.stderr is not None
-        chunks: list[bytes] = []
-        err_chunks: list[bytes] = []
-        err_total = 0
-        total = 0
-        deadline = time.monotonic() + float(_GIT_COMMAND_TIMEOUT_SECS)
-        sel = selectors.DefaultSelector()
-        try:
-            stdout_fd = proc.stdout.fileno()
-            stderr_fd = proc.stderr.fileno()
-            os.set_blocking(stdout_fd, False)
-            os.set_blocking(stderr_fd, False)
-            sel.register(stdout_fd, selectors.EVENT_READ, "stdout")
-            sel.register(stderr_fd, selectors.EVENT_READ, "stderr")
-            while sel.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+            timer = threading.Timer(timeout_secs, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+            assert proc.stdout is not None and proc.stderr is not None
+            while True:
+                if timed_out.is_set() or time.monotonic() > deadline:
                     proc.kill()
                     raise MainDispatchUnreadableError(
                         f"git {args[1]} object {args[2]} read timed out"
                     )
-                ready = sel.select(timeout=remaining)
-                if not ready:
+                buf = proc.stdout.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > MAX_GIT_OBJECT_BYTES:
                     proc.kill()
                     raise MainDispatchUnreadableError(
-                        f"git {args[1]} object {args[2]} read timed out"
+                        f"git {args[1]} object {args[2]} exceeds size limit"
                     )
-                for key, _events in ready:
-                    try:
-                        buf = os.read(key.fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    if not buf:
-                        sel.unregister(key.fd)
-                        continue
-                    if key.data == "stdout":
-                        total += len(buf)
-                        if total > MAX_GIT_OBJECT_BYTES:
-                            proc.kill()
-                            raise MainDispatchUnreadableError(
-                                f"git {args[1]} object {args[2]} exceeds size limit"
-                            )
-                        chunks.append(buf)
-                    else:
-                        if err_total < 65536:
-                            take = buf[: 65536 - err_total]
-                            err_chunks.append(take)
-                            err_total += len(take)
-            wait_remaining = max(0.01, deadline - time.monotonic())
-            rc = proc.wait(timeout=wait_remaining)
+                chunks.append(buf)
+            err_bytes = proc.stderr.read(65536)
+            rc = proc.wait()
+            if timed_out.is_set() or time.monotonic() > deadline:
+                raise MainDispatchUnreadableError(
+                    f"git {args[1]} object {args[2]} read timed out"
+                )
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=rc,
                 stdout=b"".join(chunks),
-                stderr=b"".join(err_chunks),
+                stderr=err_bytes,
             )
         except MainDispatchUnreadableError:
             raise
-        except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            raise MainDispatchUnreadableError(
-                f"git {args[1]} object {args[2]} read timed out"
-            ) from exc
         except OSError as exc:
-            proc.kill()
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
         finally:
-            try:
-                sel.close()
-            except OSError:
-                pass
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
-            if proc.poll() is None:
-                proc.kill()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+            if timer is not None:
+                timer.cancel()
+                timer.join(timeout=1.0)
+            if proc is not None:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
     try:
         return subprocess.run(
             cmd,
