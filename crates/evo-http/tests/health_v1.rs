@@ -880,7 +880,9 @@ async fn phase_two_names_are_refused_over_http_without_writing() {
                     | "optimization.source_selection.grant"
                     | "memory.bank.create"
                     | "memory.bank.configure"
-                    | "memory.bank.archive" => "invalid_input",
+                    | "memory.bank.archive"
+                    | "memory.records.archive"
+                    | "memory.cleanup.run" => "invalid_input",
                     _ => "management_operation_not_wired",
                 }
             } else {

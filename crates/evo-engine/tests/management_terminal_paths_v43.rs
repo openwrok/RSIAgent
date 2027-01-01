@@ -55,7 +55,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     ),
     (
         "dispatch.rs",
-        "execute_request_with_smoke_and_approval",
+        "execute_request_with_runtime",
         2,
         AfterClosing("worker outcome, persisted only by finish_observed_worker"),
     ),
@@ -315,7 +315,7 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
     (
         "dispatch.rs",
         "consumer_progress",
-        13,
+        15,
         AfterClosing("rebuilds outcomes that only finish_observed_worker applies"),
     ),
     (
@@ -399,6 +399,30 @@ const SITES: &[(&str, &str, usize, Kind)] = &[
         "finish_observed",
         5,
         Unrelated("backup.create only"),
+    ),
+    (
+        "dispatch/memory_cleanup.rs",
+        "failure_exit",
+        2,
+        Unrelated("memory.cleanup.run only"),
+    ),
+    (
+        "dispatch/memory_cleanup.rs",
+        "execute",
+        2,
+        Unrelated("memory.cleanup.run only"),
+    ),
+    (
+        "dispatch/memory_records_archive.rs",
+        "failure_exit",
+        3,
+        Unrelated("memory.records.archive only"),
+    ),
+    (
+        "dispatch/memory_records_archive.rs",
+        "execute",
+        2,
+        Unrelated("memory.records.archive only"),
     ),
 ];
 
