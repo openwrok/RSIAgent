@@ -47660,6 +47660,478 @@ c.close()
         println!("{DONE}");
     }
 
+    /// True Phase-1 legacy `v1` profile (`rsia.frozen_compiler_profile.v1`,
+    /// frozen via `FormalRegistry::freeze_profile` with zero
+    /// `rsia.formal_registration_version.v1` record) refuses in-place
+    /// `FreezeProfileComplete(version: 2)` append over the authority socket
+    /// with `formal_state_conflict` / `profile_append_unsupported` and exact
+    /// full-DB zero writes when referenced (both by an active Phase-1 release +
+    /// profile pointer and by a selection dependent without a pointer), while
+    /// preserving the legacy selection, release witness, and compiler inputs
+    /// (`plan2:MT-22`, `plan2:D-124`, `plan2:UV-38`, `plan2:UV-39`).
+    #[tokio::test]
+    async fn v1_legacy_referenced_profile_refuses_in_place_append_zero_writes() {
+        const CHILD: &str = "RSIA_REGVER_V1_LEGACY_CHILD";
+        const SERVING_KEY_1: &str = "RSIA_TEST_V1_LEG_SERVING_KEY_1";
+        const SERVING_SECRET_1: &str = "serving-v1-legacy-1-secret-32-bytes-min!";
+        const SERVING_KEY_2: &str = "RSIA_TEST_V1_LEG_SERVING_KEY_2";
+        const SERVING_SECRET_2: &str = "serving-v1-legacy-2-secret-32-bytes-min!";
+        const DONE: &str = "REGVER-V1-LEGACY-OK";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "formal_authority::registration_version_hardening_tests::v1_legacy_referenced_profile_refuses_in_place_append_zero_writes",
+                    "--nocapture",
+                ])
+                .current_dir(directory.path())
+                .env(CHILD, "1")
+                .env(SERVING_KEY_1, SERVING_SECRET_1)
+                .env(SERVING_KEY_2, SERVING_SECRET_2)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (left, _right) = tokio::net::UnixStream::pair().unwrap();
+        let self_uid = crate::executor::observe_kernel_peer(&left).unwrap().uid();
+        let self_pid = std::process::id();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let exe_digest = hash(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+        let peer_pid = |offset: u32| Some(self_pid.wrapping_add(offset).max(1));
+
+        async fn seed_legacy_v1_profile(
+            store: &Store,
+            profile_id: &str,
+            tag: &str,
+            admin_actor: &str,
+        ) -> (
+            RegisteredFormalHost,
+            FrozenCompilerProfile,
+            EmptyRootAuthorization,
+            String,
+        ) {
+            let admin_ctx = Context::new("n", admin_actor, Role::Admin).unwrap();
+            let available: std::collections::BTreeSet<String> = ["fs_read".to_owned()].into();
+            let caps = evo_core::contract::HostCapabilities {
+                available: available.clone(),
+                granted: available,
+            };
+            let snapshot = evo_core::contract::SystemSnapshot {
+                schema_version: "rsia.system_snapshot.v1".into(),
+                profile_id: profile_id.into(),
+                host_id: format!("legacy-v1-host-{tag}"),
+                host_version: "1.0.0".into(),
+                model_id: "legacy-v1-model".into(),
+                tools: vec![],
+                mandatory_context_digest: hash(MANDATORY_CTX.as_bytes()),
+            };
+            let env_digest =
+                fingerprint(&("rsia.legacy_environment.v1", &snapshot, &caps)).unwrap();
+            let host_v1 = RegisteredFormalHost {
+                id: format!("legacy-v1-host-reg-{tag}"),
+                schema_version: HOST_SCHEMA.into(),
+                namespace: "n".into(),
+                host_id: snapshot.host_id.clone(),
+                host_version: snapshot.host_version.clone(),
+                code_digest: hash(format!("legacy-v1-code-{tag}").as_bytes()),
+                grader_code_digest: hash(format!("legacy-v1-grader-{tag}").as_bytes()),
+                host_uid: 62001,
+                grader_uid: 62002,
+                administrator_uid: 62003,
+                host_workspace: "/unavailable/legacy-v1-host".into(),
+                grader_workspace: "/unavailable/legacy-v1-grader".into(),
+                grader_credential_environment_key: "RSIA_LEGACY_V1_GRADER_KEY".into(),
+                host_principal: hash(b"legacy-v1-host-principal"),
+                grader_principal: hash(b"legacy-v1-grader-principal"),
+                administrator_principal: hash(b"legacy-v1-admin-principal"),
+                worker_principal: hash(b"legacy-v1-worker-principal"),
+                credential_binding_digest: hash(b"legacy-v1-cred-binding"),
+                isolated_workspace_digest: hash(b"legacy-v1-host-ws"),
+                grader_workspace_digest: hash(b"legacy-v1-grader-ws"),
+                snapshot: snapshot.clone(),
+                capabilities: caps.clone(),
+                host_surface_digest: hash(b"legacy-v1-surface"),
+                adapter_digest: hash(b"legacy-v1-adapter"),
+                authorized_by: admin_actor.into(),
+            };
+            let provider_v1 = RegisteredExternalProvider {
+                id: format!("legacy-v1-provider-{tag}"),
+                schema_version: PROVIDER_SCHEMA.into(),
+                namespace: "n".into(),
+                host_registration_id: host_v1.id.clone(),
+                endpoint: "https://legacy-v1.invalid/v1/chat/completions".into(),
+                provider_model: "legacy-v1-model".into(),
+                model_digest: hash(b"legacy-v1-model"),
+                transport_code_digest: host_v1.code_digest.clone(),
+                credential_environment_key: "RSIA_LEGACY_V1_PROVIDER_KEY".into(),
+                credential_principal: host_v1.host_principal.clone(),
+                currency: "USD".into(),
+                pricing_version: "pricing-v1".into(),
+                input_micros_per_million_tokens: 1,
+                output_micros_per_million_tokens: 1,
+                max_output_tokens: 256,
+                authorized_by: admin_actor.into(),
+            };
+            let prof_v1 = FrozenCompilerProfile {
+                id: format!("legacy-v1-profile-{tag}"),
+                schema_version: PROFILE_SCHEMA.into(),
+                namespace: "n".into(),
+                profile_id: profile_id.into(),
+                version: 1,
+                host_registration_id: host_v1.id.clone(),
+                provider_registration_id: provider_v1.id.clone(),
+                resource_instrumentation_id: None,
+                system_snapshot: snapshot,
+                capabilities: caps,
+                environment_digest: env_digest.clone(),
+                baseline_skill: SkillSnapshot::empty(),
+                baseline_strategy: Strategy::default(),
+                dependencies: vec![],
+                purpose: Purpose::Development,
+                application_order: vec!["mandatory_context".into(), "skill".into(), "task".into()],
+                authorized_by: admin_actor.into(),
+            };
+            let root_v1 = EmptyRootAuthorization {
+                id: format!("legacy-v1-root-{tag}"),
+                schema_version: ROOT_SCHEMA.into(),
+                namespace: "n".into(),
+                profile_registration_id: prof_v1.id.clone(),
+                profile_digest: fingerprint(&prof_v1).unwrap(),
+                host_registration_id: host_v1.id.clone(),
+                skill: SkillSnapshot::empty(),
+                strategy: empty_root_strategy(),
+                authorized_by: admin_actor.into(),
+            };
+            FormalRegistry::register_host(&admin_ctx, store, host_v1.clone())
+                .await
+                .unwrap();
+            FormalRegistry::register_provider(&admin_ctx, store, provider_v1)
+                .await
+                .unwrap();
+            FormalRegistry::freeze_profile(&admin_ctx, store, prof_v1.clone())
+                .await
+                .unwrap();
+            FormalRegistry::authorize_empty_root(&admin_ctx, store, root_v1.clone())
+                .await
+                .unwrap();
+            (host_v1, prof_v1, root_v1, env_digest)
+        }
+
+        // Sub-case 1: Referenced by an active Phase-1 release + profile pointer.
+        {
+            let db_path = cwd.join("v1_legacy_pointer_refused.sqlite3");
+            let store = Store::open(&db_path).await.unwrap();
+            let profile_id = "prof-v1-legacy-ptr";
+            let (host_v2, set_v2, loaded_v2, prov_v2, meter_v2) = make_v3_bundle(
+                profile_id,
+                "v1legp",
+                "1.0.0",
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+                SERVING_KEY_1,
+                SERVING_SECRET_1,
+                b"v1-leg-ptr-code-v2",
+            );
+            let admin_ctx = Context::new("n", &set_v2.administrator.actor, Role::Admin).unwrap();
+            let worker_ctx = Context::new("n", &set_v2.worker.actor, Role::Worker).unwrap();
+            let (_host_v1, prof_v1, root_v1, env_digest) =
+                seed_legacy_v1_profile(&store, profile_id, "ptr", &set_v2.administrator.actor)
+                    .await;
+
+            let rel_v1 = crate::release_store::PersistentRelease {
+                id: "rel-v1-legacy-active".into(),
+                schema_version: crate::release_store::PERSISTENT_RELEASE_SCHEMA.into(),
+                candidate_id: "cand-v1-legacy-1".into(),
+                bundle_digest: hash(b"bundle-v1-legacy-1"),
+                environment_digest: env_digest.clone(),
+                profile_id: profile_id.into(),
+                parent_digest: root_v1.digest().unwrap(),
+                baseline_bundle_digest: prof_v1.baseline_digest().unwrap(),
+                report_id: "rep-v1-legacy-1".into(),
+                report_digest: hash(b"rep-v1-legacy-1"),
+                proposer_actor: set_v2.worker.actor.clone(),
+                evaluator_actor: set_v2.grader.actor.clone(),
+                approved_by: set_v2.administrator.actor.clone(),
+                expected_parent_release_id: None,
+                expected_pointer_epoch: 0,
+                state: crate::release_store::PersistentReleaseState::Active,
+                delivery_environment_digest: None,
+            };
+            let ptr_v1 = crate::release_store::PersistentProfilePointer {
+                id: format!("profile-pointer-{profile_id}"),
+                schema_version: crate::release_store::PROFILE_POINTER_SCHEMA.into(),
+                profile_id: profile_id.into(),
+                active_release_id: Some(rel_v1.id.clone()),
+                active_bundle_digest: Some(rel_v1.bundle_digest.clone()),
+                epoch: 1,
+            };
+            {
+                let mut s = store.session().await.unwrap();
+                s.put(
+                    &admin_ctx,
+                    "release",
+                    &rel_v1.id,
+                    admin_ctx.actor(),
+                    &rel_v1,
+                )
+                .await
+                .unwrap();
+                write_content_witness(&mut s, &admin_ctx, "release", &rel_v1.id, &rel_v1)
+                    .await
+                    .unwrap();
+                s.put(
+                    &admin_ctx,
+                    "pointer",
+                    &ptr_v1.id,
+                    admin_ctx.actor(),
+                    &ptr_v1,
+                )
+                .await
+                .unwrap();
+                write_content_witness(&mut s, &admin_ctx, "pointer", &ptr_v1.id, &ptr_v1)
+                    .await
+                    .unwrap();
+                s.commit().await.unwrap();
+            }
+
+            // Verify legacy v1 selection exists with zero registration-version records,
+            // release witness passes, and legacy compiler input resolution passes.
+            let compiler_req = CompilerInputRequest {
+                profile: evo_core::contract::Profile {
+                    id: profile_id.into(),
+                    evolution_enabled: true,
+                    parent_digest: root_v1.digest().unwrap(),
+                    baseline_digest: prof_v1.baseline_digest().unwrap(),
+                },
+                search_parent: SkillSnapshot::empty(),
+                baseline: prof_v1.baseline_skill.clone(),
+                search_parent_strategy: Strategy::default(),
+                expected_parent_strategy_digest: None,
+                baseline_strategy: prof_v1.baseline_strategy.clone(),
+                capabilities: prof_v1.capabilities.clone(),
+                environment_digest: env_digest.clone(),
+                purpose: Purpose::Development,
+                revoke_watermark: 0,
+            };
+            let sel_id = format!("formal-profile-{profile_id}");
+            {
+                let mut s = store.session().await.unwrap();
+                let sel: ProfileSelection = s.need(&admin_ctx, "artifact", &sel_id).await.unwrap();
+                assert_eq!(sel.registration_id, prof_v1.id);
+                let stored_prof: Value = s.need(&admin_ctx, "artifact", &prof_v1.id).await.unwrap();
+                assert_eq!(stored_prof["schema_version"], PROFILE_SCHEMA);
+                let reg_vers = s
+                    .artifacts_by_schema(&admin_ctx, REGISTRATION_VERSION_SCHEMA)
+                    .await
+                    .unwrap();
+                assert!(reg_vers.is_empty());
+                resolve_compiler_inputs(&mut s, &worker_ctx, &compiler_req)
+                    .await
+                    .expect("legacy v1 resolve_compiler_inputs must pass before refused append");
+                drop(s);
+            }
+            crate::release_store::ReleaseStore::verify_release_content_witness(
+                &admin_ctx, &store, &rel_v1,
+            )
+            .await
+            .expect("legacy release content witness must pass before refused append");
+
+            // Seed V3 host/provider/meter for v2 append attempt, snapshot DB, and attempt append.
+            seed_v3_env(
+                &store,
+                &admin_ctx,
+                &host_v2,
+                &set_v2,
+                &loaded_v2,
+                &prov_v2,
+                &meter_v2,
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+            )
+            .await;
+            let service_v2 =
+                PrincipalAuthorityService::new(loaded_v2.clone(), set_v2.clone()).unwrap();
+            let prof_v2 = make_profile_v2(
+                profile_id,
+                2,
+                &host_v2.id,
+                &prov_v2.id,
+                Some(meter_v2.id.clone()),
+                &host_v2.snapshot,
+                &host_v2.capabilities,
+                &set_v2.administrator.actor,
+                vec![],
+            );
+            let admin_peer = crate::executor::ObservedPeerIdentity::for_test(
+                set_v2.administrator.uid,
+                100,
+                peer_pid(101),
+            );
+            let dump_before = dump_sqlite_all_tables(&db_path);
+            let bytes = serde_json::to_vec(&json!({
+                "credential": ADMIN_SECRET,
+                "command": FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(prof_v2),
+                },
+            }))
+            .unwrap();
+            let (res, raw) = exchange_frame(&service_v2, &store, admin_peer, &bytes).await;
+            assert!(
+                res.is_err(),
+                "legacy v1 profile referenced by active release/pointer must refuse append"
+            );
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "profile_append_unsupported"}
+                    }
+                })
+            );
+            let dump_after = dump_sqlite_all_tables(&db_path);
+            assert_eq!(
+                dump_after, dump_before,
+                "refused in-place append on legacy v1 profile must leave zero SQLite writes"
+            );
+
+            // Legacy selection, release witness, and compiler resolution remain intact.
+            {
+                let mut s = store.session().await.unwrap();
+                let sel: ProfileSelection = s.need(&admin_ctx, "artifact", &sel_id).await.unwrap();
+                assert_eq!(sel.registration_id, prof_v1.id);
+                resolve_compiler_inputs(&mut s, &worker_ctx, &compiler_req)
+                    .await
+                    .expect("legacy v1 resolve_compiler_inputs must still pass after refusal");
+                drop(s);
+            }
+            crate::release_store::ReleaseStore::verify_release_content_witness(
+                &admin_ctx, &store, &rel_v1,
+            )
+            .await
+            .expect("legacy release content witness must still pass after refusal");
+            store.close().await;
+        }
+
+        // Sub-case 2: Referenced by a selection dependent edge (no profile pointer).
+        {
+            let db_path = cwd.join("v1_legacy_sel_dep_refused.sqlite3");
+            let store = Store::open(&db_path).await.unwrap();
+            let profile_id = "prof-v1-legacy-dep";
+            let (host_v2, set_v2, loaded_v2, prov_v2, meter_v2) = make_v3_bundle(
+                profile_id,
+                "v1legdep",
+                "1.0.0",
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+                SERVING_KEY_2,
+                SERVING_SECRET_2,
+                b"v1-leg-dep-code-v2",
+            );
+            let admin_ctx = Context::new("n", &set_v2.administrator.actor, Role::Admin).unwrap();
+            let (_host_v1, _prof_v1, _root_v1, _env_digest) =
+                seed_legacy_v1_profile(&store, profile_id, "dep", &set_v2.administrator.actor)
+                    .await;
+
+            let sel_id = format!("formal-profile-{profile_id}");
+            {
+                let mut s = store.session().await.unwrap();
+                s.put_edge(
+                    &admin_ctx,
+                    "artifact",
+                    "legacy-staged-candidate-1",
+                    "artifact",
+                    &sel_id,
+                )
+                .await
+                .unwrap();
+                s.commit().await.unwrap();
+            }
+
+            seed_v3_env(
+                &store,
+                &admin_ctx,
+                &host_v2,
+                &set_v2,
+                &loaded_v2,
+                &prov_v2,
+                &meter_v2,
+                self_uid,
+                &exe_digest,
+                &cwd_str,
+            )
+            .await;
+            let service_v2 =
+                PrincipalAuthorityService::new(loaded_v2.clone(), set_v2.clone()).unwrap();
+            let prof_v2 = make_profile_v2(
+                profile_id,
+                2,
+                &host_v2.id,
+                &prov_v2.id,
+                Some(meter_v2.id.clone()),
+                &host_v2.snapshot,
+                &host_v2.capabilities,
+                &set_v2.administrator.actor,
+                vec![],
+            );
+            let admin_peer = crate::executor::ObservedPeerIdentity::for_test(
+                set_v2.administrator.uid,
+                100,
+                peer_pid(102),
+            );
+            let dump_before = dump_sqlite_all_tables(&db_path);
+            let bytes = serde_json::to_vec(&json!({
+                "credential": ADMIN_SECRET,
+                "command": FormalOperatorCommand::FreezeProfileComplete {
+                    profile: Box::new(prof_v2),
+                },
+            }))
+            .unwrap();
+            let (res, raw) = exchange_frame(&service_v2, &store, admin_peer, &bytes).await;
+            assert!(
+                res.is_err(),
+                "legacy v1 profile with selection dependent must refuse append"
+            );
+            assert_eq!(
+                decode_framed_wire(&raw),
+                json!({
+                    "status": "refused",
+                    "error": {
+                        "schema_version": "rsia.formal_operator_refusal.v1",
+                        "code": "formal_state_conflict",
+                        "details": {"state": "profile_append_unsupported"}
+                    }
+                })
+            );
+            assert_eq!(
+                dump_sqlite_all_tables(&db_path),
+                dump_before,
+                "refused append on dependent-referenced legacy v1 profile must leave zero writes"
+            );
+            store.close().await;
+        }
+
+        println!("{DONE}");
+    }
+
     #[tokio::test]
     async fn t10_evaluation_start_stale_registration_maps_to_formal_registration_stale_job_error_code()
      {
