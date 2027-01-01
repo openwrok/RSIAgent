@@ -49129,12 +49129,312 @@ print(json.dumps(list(row)))
                 rep_page2.failures[0].failure_kind,
                 StartupRegistrationChainFailureKind::RecordUnreadable
             );
-            // Clean up pagination test pointers before Step 4.
+            // Clean up pagination test pointers before Step 3h.
             mutate_sqlite_object(
                 &db_path,
                 "DELETE FROM objects WHERE namespace=? AND kind='pointer' AND (id LIKE 'profile-pointer-prof-t11-page%' OR id='custom-non-profile-pointer-ignored')",
                 &["n"],
             );
+        })
+        .await;
+
+        // === Step 3h: Two broken active pointers are BOTH blocked & V3 chain genesis version != 1 is ChainBroken ===
+        Box::pin(async {
+            // (i) Break BOTH prof-a (delete v2) and prof-b (delete v1) simultaneously while keeping
+            //     prof-pre healthy: startup walk must record and enforce BOTH blocked profiles on
+            //     Store (failing closed if `.take(1)` drops the second blocked profile).
+            let regver_b1_id = FormalRegistrationVersion::compute_id("n", prof_b_id, 1).unwrap();
+            let (orig_b1_owner, orig_b1_body, orig_b1_rev) =
+                read_sqlite_object_row(&db_path, "n", "artifact", &regver_b1_id);
+            mutate_sqlite_object(
+                &db_path,
+                "DELETE FROM objects WHERE namespace=? AND kind=? AND id=?",
+                &["n", "artifact", &regver_a2_id],
+            );
+            mutate_sqlite_object(
+                &db_path,
+                "DELETE FROM objects WHERE namespace=? AND kind=? AND id=?",
+                &["n", "artifact", &regver_b1_id],
+            );
+
+            let snap_before_two_bad = dump_sqlite_all_tables(&db_path);
+            let (svc_two_bad, rep_two_bad) = Box::pin(
+                crate::service::HostService::new(store.clone(), host_ctx.clone())
+                    .unwrap()
+                    .validate_startup_pointer_registration_chains(&admin_ctx),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                dump_sqlite_all_tables(&db_path),
+                snap_before_two_bad,
+                "startup walk with two broken pointers must write zero bytes"
+            );
+            assert_eq!(rep_two_bad.checked_pointers, 3, "{rep_two_bad:?}");
+            assert_eq!(rep_two_bad.failures.len(), 2, "{rep_two_bad:?}");
+            let fail_a = rep_two_bad
+                .failures
+                .iter()
+                .find(|f| f.profile_id == prof_a_id)
+                .expect("prof-a failure must be reported");
+            assert_eq!(fail_a.failed_version, Some(2));
+            assert_eq!(
+                fail_a.failure_kind,
+                StartupRegistrationChainFailureKind::ChainBroken
+            );
+            let fail_b = rep_two_bad
+                .failures
+                .iter()
+                .find(|f| f.profile_id == prof_b_id)
+                .expect("prof-b failure must be reported");
+            assert_eq!(fail_b.failed_version, Some(1));
+            assert_eq!(
+                fail_b.failure_kind,
+                StartupRegistrationChainFailureKind::ChainBroken
+            );
+            assert!(
+                store.is_release_profile_blocked("n", prof_a_id).unwrap(),
+                "store must block first broken profile prof-a"
+            );
+            assert!(
+                store.is_release_profile_blocked("n", prof_b_id).unwrap(),
+                "store must block second broken profile prof-b"
+            );
+            assert!(
+                !store.is_release_profile_blocked("n", prof_pre_id).unwrap(),
+                "store must leave healthy prof-pre unblocked"
+            );
+            assert!(svc_two_bad.is_release_profile_blocked(prof_a_id));
+            assert!(svc_two_bad.is_release_profile_blocked(prof_b_id));
+            assert!(!svc_two_bad.is_release_profile_blocked(prof_pre_id));
+
+            for (label, key, cfg) in [
+                ("prof-a", "t11-two-bad-a", &cfg_a),
+                ("prof-b", "t11-two-bad-b", &cfg_b),
+            ] {
+                let err = Box::pin(svc_two_bad.prepare_complete(&agent_ctx, mk_prepare(key), cfg))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        Error::Conflict(ref msg)
+                            if msg == "active release registration chain failed startup validation"
+                    ),
+                    "blocked {label} must fail runtime delivery with startup conflict, got {err:?}"
+                );
+                assert_eq!(
+                    dump_sqlite_all_tables(&db_path),
+                    snap_before_two_bad,
+                    "refused runtime delivery on blocked {label} must write zero bytes"
+                );
+            }
+            let prep_two_bad_pre = Box::pin(svc_two_bad.prepare_complete(
+                &agent_ctx,
+                mk_prepare("t11-two-bad-pre"),
+                &cfg_pre,
+            ))
+            .await
+            .expect("healthy third active pointer prof-pre must still deliver");
+            assert_eq!(prep_two_bad_pre.skills.len(), 1);
+
+            // Restore both deleted registration version rows cleanly and verify unblocked.
+            mutate_sqlite_object(
+                &db_path,
+                "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES(?,?,?,?,?,?)",
+                &[
+                    "n",
+                    "artifact",
+                    &regver_a2_id,
+                    &orig_a2_owner,
+                    &orig_a2_body,
+                    &orig_a2_rev.to_string(),
+                ],
+            );
+            mutate_sqlite_object(
+                &db_path,
+                "INSERT INTO objects(namespace,kind,id,owner,body,revision) VALUES(?,?,?,?,?,?)",
+                &[
+                    "n",
+                    "artifact",
+                    &regver_b1_id,
+                    &orig_b1_owner,
+                    &orig_b1_body,
+                    &orig_b1_rev.to_string(),
+                ],
+            );
+            let rep_two_restored = validate_startup_pointer_registration_chains(&store, &admin_ctx)
+                .await
+                .unwrap();
+            assert!(rep_two_restored.failures.is_empty(), "{rep_two_restored:?}");
+            assert!(!store.is_release_profile_blocked("n", prof_a_id).unwrap());
+            assert!(!store.is_release_profile_blocked("n", prof_b_id).unwrap());
+
+            // (ii) Validly Admin-witnessed and PrincipalAction-signed V3 chain genesis with
+            //      `previous_version_digest: None` and `version == 2 != 1` on prof-b (whose
+            //      active release is pinned directly to v2 so membership passes on [v2]):
+            //      ONLY the V3 genesis `version == 1` check rejects it as ChainBroken!
+            let regver_b2_id = FormalRegistrationVersion::compute_id("n", prof_b_id, 2).unwrap();
+            let (_, orig_b2_body, _) =
+                read_sqlite_object_row(&db_path, "n", "artifact", &regver_b2_id);
+            let b2_val: Value = serde_json::from_str(&orig_b2_body).unwrap();
+            let host_b2_id = b2_val["host_registration_id"].as_str().unwrap().to_owned();
+            let (_, host_b2_body, _) =
+                read_sqlite_object_row(&db_path, "n", "artifact", &host_b2_id);
+            let host_b2_val: Value = serde_json::from_str(&host_b2_body).unwrap();
+            let serving_b2_actor = host_b2_val["serving_principal"]["actor"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let serving_b2 = Context::new("n", &serving_b2_actor, Role::Worker).unwrap();
+            let act_b2_id = principal_action_id("artifact", &regver_b2_id, Role::Admin).unwrap();
+            let (_, orig_act_b2_body, _) =
+                read_sqlite_object_row(&db_path, "n", "artifact", &act_b2_id);
+
+            let mut bad_genesis_b2: FormalRegistrationVersion =
+                serde_json::from_str(&orig_b2_body).unwrap();
+            assert_eq!(bad_genesis_b2.version, 2);
+            bad_genesis_b2.previous_version_digest = None;
+            {
+                let mut s = store.session().await.unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    &regver_b2_id,
+                    admin_ctx.actor(),
+                    &bad_genesis_b2,
+                )
+                .await
+                .unwrap();
+                write_content_witness(
+                    &mut s,
+                    &admin_ctx,
+                    "artifact",
+                    &regver_b2_id,
+                    &bad_genesis_b2,
+                )
+                .await
+                .unwrap();
+                let mut act: PrincipalAction = serde_json::from_str(&orig_act_b2_body).unwrap();
+                act.subject_content_digest = content_digest(&bad_genesis_b2).unwrap();
+                s.put(&serving_b2, "artifact", &act_b2_id, serving_b2.actor(), &act)
+                    .await
+                    .unwrap();
+                put_serving_audit(
+                    &mut s,
+                    serving_b2.namespace(),
+                    serving_b2.actor(),
+                    "artifact",
+                    &act_b2_id,
+                    &serde_json::to_value(&act).unwrap(),
+                )
+                .await;
+                s.commit().await.unwrap();
+            }
+
+            let snap_before_genesis = dump_sqlite_all_tables(&db_path);
+            let (svc_bad_genesis, rep_bad_genesis) = Box::pin(
+                crate::service::HostService::new(store.clone(), host_ctx.clone())
+                    .unwrap()
+                    .validate_startup_pointer_registration_chains(&admin_ctx),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                dump_sqlite_all_tables(&db_path),
+                snap_before_genesis,
+                "bad chain genesis startup walk must write zero bytes"
+            );
+            assert_eq!(rep_bad_genesis.failures.len(), 1, "{rep_bad_genesis:?}");
+            assert_eq!(rep_bad_genesis.failures[0].profile_id, prof_b_id);
+            assert_eq!(rep_bad_genesis.failures[0].failed_version, Some(2));
+            assert_eq!(
+                rep_bad_genesis.failures[0].failure_kind,
+                StartupRegistrationChainFailureKind::ChainBroken
+            );
+            assert_eq!(
+                rep_bad_genesis.failures[0].stderr_line(),
+                format!(
+                    "rsia startup registration chain validation failed: pointer=profile-pointer-{prof_b_id} failed_version=2 failure_kind=chain_broken"
+                )
+            );
+            assert!(store.is_release_profile_blocked("n", prof_b_id).unwrap());
+            assert!(svc_bad_genesis.is_release_profile_blocked(prof_b_id));
+            let err_genesis = Box::pin(svc_bad_genesis.prepare_complete(
+                &agent_ctx,
+                mk_prepare("t11-bad-genesis-b"),
+                &cfg_b,
+            ))
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err_genesis,
+                    Error::Conflict(ref msg)
+                        if msg == "active release registration chain failed startup validation"
+                ),
+                "bad V3 genesis version != 1 must block runtime delivery, got {err_genesis:?}"
+            );
+            assert_eq!(
+                dump_sqlite_all_tables(&db_path),
+                snap_before_genesis,
+                "refused delivery after bad genesis must write zero bytes"
+            );
+
+            // Restore prof-b v2, its Admin witness, and its PrincipalAction cleanly.
+            {
+                let orig_b2_obj: FormalRegistrationVersion =
+                    serde_json::from_str(&orig_b2_body).unwrap();
+                let orig_act_b2_obj: PrincipalAction =
+                    serde_json::from_str(&orig_act_b2_body).unwrap();
+                let mut s = store.session().await.unwrap();
+                s.put(
+                    &admin_ctx,
+                    "artifact",
+                    &regver_b2_id,
+                    admin_ctx.actor(),
+                    &orig_b2_obj,
+                )
+                .await
+                .unwrap();
+                write_content_witness(
+                    &mut s,
+                    &admin_ctx,
+                    "artifact",
+                    &regver_b2_id,
+                    &orig_b2_obj,
+                )
+                .await
+                .unwrap();
+                s.put(
+                    &serving_b2,
+                    "artifact",
+                    &act_b2_id,
+                    serving_b2.actor(),
+                    &orig_act_b2_obj,
+                )
+                .await
+                .unwrap();
+                put_serving_audit(
+                    &mut s,
+                    serving_b2.namespace(),
+                    serving_b2.actor(),
+                    "artifact",
+                    &act_b2_id,
+                    &serde_json::to_value(&orig_act_b2_obj).unwrap(),
+                )
+                .await;
+                s.commit().await.unwrap();
+            }
+            let rep_genesis_restored =
+                validate_startup_pointer_registration_chains(&store, &admin_ctx)
+                    .await
+                    .unwrap();
+            assert!(
+                rep_genesis_restored.failures.is_empty(),
+                "{rep_genesis_restored:?}"
+            );
+            assert!(!store.is_release_profile_blocked("n", prof_b_id).unwrap());
         })
         .await;
 
@@ -49226,6 +49526,10 @@ print(json.dumps(list(row)))
                 StartupRegistrationChainFailureKind::InconsistentRecord
             );
             assert!(meta_blocked.contains(*prof_id), "must block {prof_id}");
+            assert!(
+                store.is_release_profile_blocked("n", prof_id).unwrap(),
+                "store must block {prof_id}"
+            );
         }
         mutate_sqlite_object(
             &db_path,
