@@ -426,14 +426,15 @@ async fn async_main(command: Command) -> Result<()> {
                     }
                     AuthRegistry::from_plaintext(entries)?
                 };
-                // This reference Serve has no configured paid backends. The
-                // wired handler returns its fixed blocked state; bootstrap's
-                // model_id=disabled is not runtime authority.
+                // Assemble routed optimization per claimed job from the bound
+                // routing policy, control record, and built-in serve actors
+                // (plan2:D-97, plan2:H2-09). Without a binding or matching
+                // built-in evaluator, steps remain blocked with zero dispatch.
                 let management =
-                    evo_engine::dispatch::ManagementDispatcher::with_optimization_runtime(
+                    evo_engine::dispatch::ManagementDispatcher::with_serve_optimization_runtime(
                         service.store().clone(),
                         auth.management_contexts()?,
-                        None,
+                        false,
                     )?;
                 management.recover_pending().await?;
                 // Settled model calls whose execution close a crash lost and that carry

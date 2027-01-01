@@ -1424,7 +1424,7 @@ class BudgetAuthorizationValidatorTests(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------
-# plan2:D-79 / D-116 / D-121 / RV-95 / RV-97: reauthorization series,
+# plan2:D-79 / plan2:D-116 / plan2:D-121 / plan2:RV-95 / plan2:RV-97: reauthorization series,
 # dispatch-record recomputation, part formulas and B-14.
 # ----------------------------------------------------------------------
 VECTOR_DIR = REPO_ROOT / "docs/phase2/norms/n9-evidence-interfaces/vectors"
@@ -2023,7 +2023,7 @@ class ReauthorizationTests(_RepoCase):
         self.approve_all(github, "eval/budget/budget-auth-a1-gold.json", "eval/budget/budget-auth-a1-gold-s2.json")
         self.assert_rejected("dispatch_records_late", "--verify-git-commit")
 
-    # plan2:D-105 / D-121 B-14 -----------------------------------------
+    # plan2:D-105 / plan2:D-121 B-14 -----------------------------------------
     def test_b14_accepted_against_its_registration(self) -> None:
         write_json(self.root / "eval/registrations/a4-20270801-a.json", meta_registration())
         self.put(b14_doc())

@@ -3,7 +3,7 @@
 
 The checker never executes manifest commands, accesses the network, or writes
 repository files. It starts no subprocess except read-only git in the separate
---verify-git-ancestry mode (D-12, D-62). Exit 0 means structure plus, unless
+--verify-git-ancestry mode (plan2:D-12, plan2:D-62). Exit 0 means structure plus, unless
 --structure-only is given, the local evidence judgment; it is not an acceptance,
 effect, license, host, deployment, or merge decision. Without --evidence-root the
 check fails closed once an out/ evidence path is unjudged, unless --structure-only
@@ -66,7 +66,7 @@ SKILLOPT_COMMIT = "79124b37e9a6371e13b753f8bcd7adb1e493ade1"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Digits are ASCII [0-9] in every pattern: the regex digit class also matches other Unicode digits, which the Rust checker rejects.
-# Two repositories own records: the historical one and the current canonical one (A0A-13, D-101). Their pull request
+# Two repositories own records: the historical one and the current canonical one (plan2:A0A-13, plan2:D-101). Their pull request
 # numbers are independent sequences, so a pull request is identified by (owner, number), never by the number alone.
 HISTORICAL_PR_OWNER = "acosmi"
 CANONICAL_PR_OWNER = "openwrok"
@@ -2193,7 +2193,7 @@ ANCESTRY_EXCEPTIONS_SHA256 = "a848488b5019faf0a374ae7ef022dbaa901c6f2f1a871e49b2
 ANCESTRY_EXCEPTION_KEYS = {"record_id", "kind", "source_sha", "merged_sha", "checked_at_sha", "predicates"}
 ANCESTRY_PREDICATE_KEYS = ("source_object_present", "merged_object_missing", "is_first_parent_merge", "source_is_ancestor")
 ANCESTRY_KINDS = {"source_object_missing", "source_not_ancestor_of_merge", "merged_object_missing"}
-# The record set R24 is bounded by these immutable first-parent merge commits (D-62), never by pull request numbers.
+# The record set R24 is bounded by these immutable first-parent merge commits (plan2:D-62), never by pull request numbers.
 R24_MERGES = frozenset((
     "4f4dc6a2bd6a202e527b51bd5de3d629cca41b4b",
     "d8849117c9c22f92bf7e3230600a176e55584046",

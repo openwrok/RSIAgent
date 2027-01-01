@@ -277,4 +277,75 @@ async fn edit_template_and_improver_patch_work_over_http_with_strict_extra_key_a
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body, json!({"error": {"code": "already_exists"}}));
     assert_eq!(data_version(&mut watcher).await, before_conflict_v);
+
+    // Dev-instance (0 formal hosts) `bind` and `optimization.step` v2 refusals
+    // preserve exact HTTP status codes, error codes, and typed details with 0 writes.
+    let (status, body) = post_json(
+        &app,
+        "development.edit_template.register",
+        ADMIN_TOKEN,
+        json!({
+            "request_key": "http-bind-dev-missing",
+            "bind": {
+                "profile_id": "default",
+                "skill_id": "skill-a",
+                "skill_version": "v1"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({"error": {"code": "zero_skill_bundle_missing"}})
+    );
+    assert_eq!(data_version(&mut watcher).await, before_conflict_v);
+
+    let (status, body) = post_json(
+        &app,
+        "optimization.step",
+        ADMIN_TOKEN,
+        json!({
+            "schema_version": "rsia.management.optimization_step.v2",
+            "request_key": "http-v2-dev-release-kind",
+            "profile_id": "default",
+            "parent": {"kind": "approved_release", "release_id": "rel-1"},
+            "source_selection_ref": format!("optgrant-{}", "a".repeat(64)),
+            "edit_template_ref": format!("edtpl-{}", "b".repeat(64)),
+            "improver_patch_ref": format!("imppatch-{}", "c".repeat(64)),
+            "development_control_id": "base-ctl"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({
+            "error": {
+                "code": "step_inputs_mismatch",
+                "details": {"field": "parent", "reason": "kind_not_allowed"}
+            }
+        })
+    );
+    assert_eq!(data_version(&mut watcher).await, before_conflict_v);
+
+    let (status, body) = post_json(
+        &app,
+        "optimization.step",
+        ADMIN_TOKEN,
+        json!({
+            "schema_version": "rsia.management.optimization_step.v2",
+            "request_key": "http-v2-extra-compiler",
+            "profile_id": "default",
+            "compiler": {},
+            "source_selection_ref": format!("optgrant-{}", "a".repeat(64)),
+            "edit_template_ref": format!("edtpl-{}", "b".repeat(64)),
+            "improver_patch_ref": format!("imppatch-{}", "c".repeat(64)),
+            "development_control_id": "base-ctl"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": {"code": "invalid_input"}}));
+    assert_eq!(data_version(&mut watcher).await, before_conflict_v);
 }
