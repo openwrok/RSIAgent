@@ -177,6 +177,7 @@ scripts/check_lc04_state.py	print("LC04_STATE_ERROR draft_migrations_not_frozen:
 scripts/check_non_goals.py	mig9 = repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
 scripts/check_non_goals.py	return "fail", "0009_memory_substrate.sql weakened attached_status CHECK(attached_status = 'not_claimed')"	0009
 scripts/check_non_goals.py	return "fail", "missing 0009_memory_substrate.sql"	0009
+scripts/check_workspace_publish_and_denylist.py	DENYLIST_MIGRATION_GLOBS = ("0009_*.sql", "0010_*.sql")	0009
 scripts/gen_ledger.py	"0001_runtime.sql": "a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684",	a2ccef4eba4411a4a5f83aa6b32525345edd7e0cd5e3aaff54b8bc8ef672e684
 scripts/gen_ledger.py	"0002_revoke_graph.sql": "1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057",	1695a07425e95a13338a349887c98ba3e4a90ed9cfff35a2f46f49c488c1e057
 scripts/gen_ledger.py	"0004_replay_worlds.sql": "528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9",	528d50b397f49021c65484b26c2d4e9f0cfdadf4074648af55c19af843f47fb9
@@ -205,6 +206,11 @@ scripts/test_check_lc04_state.py	r"pub\s+const\s+PLAN2_MIGRATIONS_FROZEN\s*:\s*b
 scripts/test_check_lc04_state.py	self.assertIsNotNone(frozen_match, "PLAN2_MIGRATIONS_FROZEN constant missing")	PLAN2_MIGRATIONS_FROZEN
 scripts/test_check_non_goals.py	"crates/evo-storage/migrations/0009_memory_substrate.sql",	0009
 scripts/test_check_non_goals.py	m = self.repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
+scripts/test_check_workspace_publish_and_denylist.py	("mig_0009_orca", "crates/evo-storage/migrations/0009_memory_substrate.sql", "-- orca table\n", "orca"),	0009
+scripts/test_check_workspace_publish_and_denylist.py	("mig_0010_orca_snake", "crates/evo-storage/migrations/0010_model_routing.sql", "-- ORCA_POLICY\n", "orca"),	0010
+scripts/test_check_workspace_publish_and_denylist.py	(mig / "0009_memory_substrate.sql").write_text(	0009
+scripts/test_check_workspace_publish_and_denylist.py	(mig / "0010_model_routing.sql").write_text(	0010
+scripts/test_check_workspace_publish_and_denylist.py	for p in list((r4 / "crates" / "evo-storage" / "migrations").glob("0010_*.sql")):	0010
 scripts/test_gen_ledger.py	self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 9)	frozen_migration_count
 scripts/test_restore_backup.py	CURRENT = [1, 2, 4, 5, 6, 7, 8, 9, 10]	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	[1, 2, 4, 5, 6, 7, 999],	1, 2, 4, 5, 6, 7
