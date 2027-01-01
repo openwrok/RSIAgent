@@ -66,18 +66,68 @@ pub(super) async fn precheck_submit(
     Ok(())
 }
 
-fn failure_exit(error: Error) -> ObservedWorkerExit {
-    let (state, code) = match &error {
-        Error::Cancelled => (ManagementJobState::Cancelled, "cancelled"),
-        Error::Conflict(msg) if msg == "bank_archived" => {
-            (ManagementJobState::Failed, "bank_archived")
-        }
-        other => (ManagementJobState::Failed, error_code(other)),
+#[derive(Clone, Default)]
+struct ArchiveProgress {
+    archived: u64,
+    not_active: Vec<String>,
+    committed_any_page: bool,
+}
+
+impl ArchiveProgress {
+    fn has_committed_side_effect(&self) -> bool {
+        self.committed_any_page && self.archived > 0
+    }
+
+    fn partial_result(&self) -> ManagementResultV2 {
+        ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryRecordsArchivePartial {
+            archived: self.archived,
+            not_active: self.not_active.clone(),
+        })
+    }
+
+    fn completed_result(&self) -> ManagementResultV2 {
+        ManagementResultV2::Memory(ManagementMemoryResultV2::MemoryRecordsArchived {
+            archived: self.archived,
+            not_active: self.not_active.clone(),
+        })
+    }
+}
+
+fn failure_exit(error: Error, progress: &ArchiveProgress) -> ObservedWorkerExit {
+    let partial = progress.has_committed_side_effect();
+    let (state, step, code) = match &error {
+        Error::Cancelled => (
+            ManagementJobState::Cancelled,
+            if partial {
+                "memory_records_archive_cancelled_partial"
+            } else {
+                "memory_records_archive_cancelled"
+            },
+            "cancelled",
+        ),
+        Error::Conflict(msg) if msg == "bank_archived" => (
+            ManagementJobState::Failed,
+            if partial {
+                "memory_records_archive_failed_partial"
+            } else {
+                "memory_records_archive_failed"
+            },
+            "bank_archived",
+        ),
+        other => (
+            ManagementJobState::Failed,
+            if partial {
+                "memory_records_archive_failed_partial"
+            } else {
+                "memory_records_archive_failed"
+            },
+            error_code(other),
+        ),
     };
     ObservedWorkerExit::BeforeCommitFailed(JobOutcome {
         state,
-        step: "memory_records_archive_failed".into(),
-        result: None,
+        step: step.into(),
+        result: partial.then(|| progress.partial_result()),
         error_code: Some(code.into()),
     })
 }
@@ -90,26 +140,36 @@ pub(super) async fn execute(
     control: &WorkerControl,
 ) -> Result<ObservedWorkerExit> {
     ctx.require(&[Role::Admin])?;
-    let mut archived = 0u64;
-    let mut not_active = Vec::new();
+    let mut progress = ArchiveProgress::default();
     for chunk in request.record_ids.chunks(MAX_CLEANUP_PAGE) {
         let mut session = store.session().await?;
+        let mut next_progress = progress.clone();
         let page = async {
-            let _current = begin_management_step(ctx, &mut session, &claimed, control).await?;
-            session
+            let mut current = begin_management_step(ctx, &mut session, &claimed, control).await?;
+            let page = session
                 .archive_memory_records(ctx, &request.bank_id, chunk)
                 .await
-                .map_err(map_memory_error)
+                .map_err(map_memory_error)?;
+            next_progress.archived = next_progress
+                .archived
+                .checked_add(page.archived)
+                .ok_or(Error::Internal)?;
+            next_progress.not_active.extend(page.not_active);
+            next_progress.committed_any_page = true;
+            if next_progress.has_committed_side_effect() {
+                current.result = Some(next_progress.partial_result());
+                put_management_job(&mut session, ctx, ctx.actor(), &mut current).await?;
+            }
+            Ok::<(), Error>(())
         }
         .await;
         match page {
-            Ok(page) => {
+            Ok(()) => {
                 session.commit().await?;
-                archived = archived.checked_add(page.archived).ok_or(Error::Internal)?;
-                not_active.extend(page.not_active);
+                progress = next_progress;
             }
             Err(error @ (Error::ClockRegressed | Error::Internal)) => return Err(error),
-            Err(error) => return Ok(failure_exit(error)),
+            Err(error) => return Ok(failure_exit(error, &progress)),
         }
     }
     let mut session = store.session().await?;
@@ -118,12 +178,7 @@ pub(super) async fn execute(
         let outcome = JobOutcome {
             state: ManagementJobState::Succeeded,
             step: "memory_records_archived".into(),
-            result: Some(ManagementResultV2::Memory(
-                ManagementMemoryResultV2::MemoryRecordsArchived {
-                    archived,
-                    not_active,
-                },
-            )),
+            result: Some(progress.completed_result()),
             error_code: None,
         };
         apply_completed_outcome(&mut current, &outcome)?;
@@ -134,5 +189,12 @@ pub(super) async fn execute(
         Ok::<JobOutcome, Error>(outcome)
     }
     .await;
-    commit_management_outcome(session, claimed, finished).await
+    match finished {
+        Ok(outcome) => {
+            session.commit().await?;
+            Ok(ObservedWorkerExit::Completed(outcome))
+        }
+        Err(error @ (Error::ClockRegressed | Error::Internal)) => Err(error),
+        Err(error) => Ok(failure_exit(error, &progress)),
+    }
 }

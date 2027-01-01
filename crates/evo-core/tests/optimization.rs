@@ -8,7 +8,7 @@ use evo_core::optimization::{
     ModelRequestContext, ModelStage, OptimizationTrace, ReflectionBatchKind,
     ReflectionBatchOverflow, ReflectionSlot, RuleHypothesis, RuleHypothesisKind, SelectionEvidence,
     SkillFailureKind, TraceOutcome, TrustedSourceBinding, build_reflection_batches,
-    diagnose_application, merge_suggestions, reflection_slots,
+    diagnose_application, merge_suggestions, parse_model_suggestions, reflection_slots,
 };
 use evo_core::skill_edit::{EvidenceRef, SkillTextEdit, SkillTextField, TextEditOperation};
 
@@ -389,4 +389,116 @@ fn reflection_slots_cap_each_batch_and_report_failure_first() {
             actual: 10
         })
     );
+}
+
+#[test]
+fn a_name_is_read_only_where_it_is_written_as_a_string() {
+    let taken = |field: serde_json::Value, at: serde_json::Value| {
+        let answer = serde_json::json!([{
+            "id": "s", "hypothesis": "h", "batch_ids": [],
+            "support": [], "counterexamples": [], "dependencies": [],
+            "edit": {"field": field, "operation": {"op": "insert", "at": at, "text": "x"}},
+        }]);
+        parse_model_suggestions(&answer.to_string()).is_ok()
+    };
+    for at in ["start", "end"] {
+        assert!(taken("content".into(), at.into()), "{at}");
+        assert!(
+            !taken("content".into(), serde_json::json!({ at: null })),
+            "{at}"
+        );
+    }
+    assert!(!taken(serde_json::json!({"content": null}), "end".into()));
+}
+
+/// A build over `count` successful traces of one family, after `spoil`.
+fn batches_of(
+    count: usize,
+    spoil: impl FnOnce(&mut [OptimizationTrace]),
+) -> evo_core::Result<evo_core::optimization::ReflectionBuild> {
+    let ids: Vec<_> = (0..count).map(|index| format!("run-{index}")).collect();
+    let evidence = EvidenceSet::build(
+        "evidence-set",
+        ids.iter()
+            .map(|id| EvidenceMember {
+                source_id: id.clone(),
+                content_digest: hash(id.as_bytes()),
+                task_origin: TaskOrigin::TrustedRun,
+                execution_attestation: ExecutionAttestation::TrustedHost,
+                purpose: Purpose::Development,
+            })
+            .collect(),
+        SourceCoverage {
+            discovery_exhausted: true,
+            files_known: true,
+            ..SourceCoverage::default()
+        },
+        ["family-a".into()].into_iter().collect(),
+    )
+    .unwrap();
+    let bindings: Vec<_> = ids
+        .iter()
+        .map(|id| TrustedSourceBinding {
+            source_id: id.clone(),
+            source_digest: hash(id.as_bytes()),
+            parent_family: "family-a".into(),
+        })
+        .collect();
+    let mut traces: Vec<_> = ids
+        .iter()
+        .map(|id| trace(id, "family-a", TraceOutcome::Success, None))
+        .collect();
+    spoil(&mut traces);
+    build_reflection_batches(&evidence, &bindings, traces)
+}
+
+#[test]
+fn a_batch_over_eight_traces_is_refused() {
+    assert_eq!(batches_of(8, |_| {}).unwrap().batches[0].traces.len(), 8);
+    assert!(matches!(
+        batches_of(9, |_| {}),
+        Err(evo_core::Error::Invalid(reason)) if reason == "reflection batch exceeds eight traces"
+    ));
+}
+
+/// Every trace is checked before the batches are measured.
+#[test]
+fn a_bad_trace_answers_before_the_batch_limit() {
+    let spoiled = batches_of(9, |traces| traces[8].purpose = Purpose::Inspection);
+    assert!(matches!(spoiled, Err(evo_core::Error::Forbidden)));
+}
+
+#[test]
+fn parse_model_suggestions_refuses_array_encoded_operation_and_support_refs() {
+    use evo_core::optimization::parse_model_suggestions;
+
+    let zero_digest = "0".repeat(64);
+    let valid_ref = serde_json::json!({"id": "r", "digest": zero_digest});
+    let base = serde_json::json!({
+        "id": "edit-1",
+        "hypothesis": "h",
+        "batch_ids": ["reflection-failure"],
+        "support": [valid_ref],
+        "counterexamples": [],
+        "dependencies": [valid_ref],
+        "edit": {
+            "field": "content",
+            "operation": {"op": "insert", "at": "end", "text": "x"}
+        }
+    });
+    assert!(parse_model_suggestions(&serde_json::json!([base]).to_string()).is_ok());
+
+    let mut array_op = base.clone();
+    array_op["edit"]["operation"] = serde_json::json!(["insert", "end", "x"]);
+    assert!(matches!(
+        parse_model_suggestions(&serde_json::json!([array_op]).to_string()),
+        Err(evo_core::Error::Invalid(reason)) if reason == "not a model suggestion list"
+    ));
+
+    let mut array_support = base;
+    array_support["support"] = serde_json::json!([["r", zero_digest]]);
+    assert!(matches!(
+        parse_model_suggestions(&serde_json::json!([array_support]).to_string()),
+        Err(evo_core::Error::Invalid(reason)) if reason == "not a model suggestion list"
+    ));
 }

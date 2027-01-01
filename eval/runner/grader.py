@@ -111,6 +111,25 @@ def _load_sandbox() -> Any:
     return module
 
 
+def _load_bwrap_isolation() -> Any:
+    path = Path(__file__).resolve().parent / "bwrap_isolation.py"
+    module = sys.modules.get("rsia_bwrap_isolation")
+    if module is not None:
+        existing_file = getattr(module, "__file__", None)
+        if existing_file and os.path.realpath(existing_file) == os.path.realpath(str(path)):
+            return module
+    spec = importlib.util.spec_from_file_location("rsia_bwrap_isolation", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        sys.modules["rsia_bwrap_isolation"] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
 _SUPERVISOR_SCRIPT = r"""
 import ctypes, json, os, signal, subprocess, sys, time
 
@@ -1170,12 +1189,19 @@ def _run_supervisor_process(
 
 def _verify_control_spawn_healthy(
     *,
+    tmp_root: Path,
     cwd: Path,
     env: Mapping[str, str],
     timeout_secs: float,
     cleanup_deadline_secs: float,
 ) -> bool:
-    """Machine-health check step 1: run a no-op with the same Python interpreter via the same supervisor and launch params."""
+    """Machine-health check step 1:
+      (a) run a no-op with the same Python interpreter via the same supervisor, AND
+      (b) write an executable #!/bin/sh + exit 0 probe inside tmp_root (same filesystem
+          as work/, strictly outside work/) and run it via the same supervisor so a
+          noexec mount on the grading temp directory is detected as GraderError.
+    GraderCleanupError propagates unchanged so runners halt subsequent arms.
+    """
     try:
         ctrl_res = _run_supervisor_process(
             argv=[sys.executable, "-I", "-B", "-c", "pass"],
@@ -1184,12 +1210,52 @@ def _verify_control_spawn_healthy(
             timeout_secs=float(timeout_secs),
             cleanup_deadline_secs=float(cleanup_deadline_secs),
         )
+    except GraderCleanupError:
+        raise
     except (OSError, GraderError):
         return False
+    if (
+        "spawn_error" in ctrl_res
+        or ctrl_res["timed_out"]
+        or int(ctrl_res["returncode"]) != 0
+    ):
+        return False
+
+    probe_path = tmp_root / ".rsia-exec-probe.sh"
+    try:
+        fd = os.open(
+            os.fsencode(str(probe_path)),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o700,
+        )
+        try:
+            os.write(fd, b"#!/bin/sh\nexit 0\n")
+        finally:
+            os.close(fd)
+        os.chmod(probe_path, 0o700)
+    except OSError:
+        return False
+    try:
+        probe_res = _run_supervisor_process(
+            argv=[str(probe_path)],
+            cwd=cwd,
+            env=env,
+            timeout_secs=float(timeout_secs),
+            cleanup_deadline_secs=float(cleanup_deadline_secs),
+        )
+    except GraderCleanupError:
+        raise
+    except (OSError, GraderError):
+        return False
+    finally:
+        try:
+            os.unlink(probe_path)
+        except OSError:
+            pass
     return (
-        "spawn_error" not in ctrl_res
-        and not ctrl_res["timed_out"]
-        and int(ctrl_res["returncode"]) == 0
+        "spawn_error" not in probe_res
+        and not probe_res["timed_out"]
+        and int(probe_res["returncode"]) == 0
     )
 
 
@@ -1285,8 +1351,18 @@ def grade_worktree_copy(
     max_copy_bytes: int = DEFAULT_MAX_COPY_BYTES,
     max_copy_entries: int = DEFAULT_MAX_COPY_ENTRIES,
     max_copy_depth: int = DEFAULT_MAX_COPY_DEPTH,
+    use_bwrap: bool = False,
+    bwrap_path: Path | None = None,
+    bwrap_extra_ro_paths: Sequence[Path] = (),
+    bwrap_forbidden_paths: Sequence[Path] = (),
+    bwrap_forbidden_ancestors: Sequence[Path] = (),
+    bwrap_forbidden_path_tokens: Sequence[str] = (),
+    bwrap_home_tmpfs_size_bytes: int | None = None,
+    tmp_parent: Path | None = None,
 ) -> GradeOutcome:
     """Build a fresh baseline work/ tree, safely overlay submission and hidden tests, and run grader."""
+    if type(use_bwrap) is not bool:
+        raise ValueError("use_bwrap must be a bool")
     if (
         not isinstance(timeout_secs, (int, float))
         or isinstance(timeout_secs, bool)
@@ -1321,7 +1397,12 @@ def grade_worktree_copy(
     )
     protected_dirs, ancestors_to_p = _compute_protected_sets(hidden_files)
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="rsia-grade-"))
+    mkdtemp_dir: str | None = None
+    if tmp_parent is not None:
+        mkdtemp_dir = str(tmp_parent)
+    elif use_bwrap and sys.platform.startswith("linux") and os.path.isdir("/tmp"):
+        mkdtemp_dir = "/tmp"
+    tmp_root = Path(tempfile.mkdtemp(prefix="rsia-grade-", dir=mkdtemp_dir))
     cleanup_err: GraderCleanupError | None = None
     try:
         # Build fresh baseline work/ from trusted (repo_source, base_commit) via shared helper.
@@ -1359,8 +1440,117 @@ def grade_worktree_copy(
         # Overlay trusted hidden tests (removing conflicting targets, O_EXCL|O_NOFOLLOW).
         _overlay_hidden_files(grade_dir, hidden_files)
 
-        grader_env = _clean_grader_env(tmp_root, extra_env)
         cleanup_deadline = float(SUPERVISOR_CLEANUP_DEADLINE_SECS)
+        if use_bwrap:
+            bi = _load_bwrap_isolation()
+            forbidden_list: list[Path] = [Path(p) for p in bwrap_forbidden_paths]
+            forbidden_list.append(Path(worktree_dir))
+            if hidden_test_file is not None:
+                forbidden_list.append(Path(hidden_test_file))
+            if hidden_tests_dir is not None:
+                forbidden_list.append(Path(hidden_tests_dir))
+            if isinstance(repo_source, Path) or (
+                isinstance(repo_source, str) and "://" not in repo_source
+            ):
+                forbidden_list.append(Path(repo_source))
+            dedup_forbidden: list[Path] = []
+            seen_forb: set[Path] = set()
+            for fp in forbidden_list:
+                if fp not in seen_forb:
+                    seen_forb.add(fp)
+                    dedup_forbidden.append(fp)
+            home_size = (
+                bwrap_home_tmpfs_size_bytes
+                if bwrap_home_tmpfs_size_bytes is not None
+                else bi.DEFAULT_TMPFS_HOME_SIZE_BYTES
+            )
+            try:
+                bwrap_cfg = bi.BwrapSandboxConfig(
+                    worktree_dir=grade_dir,
+                    home_dir=None,
+                    proxy_port=None,
+                    arm_port=None,
+                    bwrap_path=(
+                        Path(bwrap_path)
+                        if bwrap_path is not None
+                        else bi.DEFAULT_BWRAP_PATH
+                    ),
+                    sock_dir=None,
+                    ro_bind_paths=tuple(Path(p) for p in bwrap_extra_ro_paths),
+                    forbidden_paths=tuple(dedup_forbidden),
+                    forbidden_ancestors=tuple(Path(p) for p in bwrap_forbidden_ancestors),
+                    forbidden_path_tokens=tuple(bwrap_forbidden_path_tokens),
+                    env=extra_env,
+                    timeout_secs=float(timeout_secs),
+                    cleanup_deadline_secs=cleanup_deadline,
+                    enable_network_bridge=False,
+                    home_tmpfs_size_bytes=home_size,
+                    allow_workspace_command=True,
+                    discard_output=True,
+                )
+                run_res = bi.run_in_bwrap_sandbox(bwrap_cfg, argv)
+            except bi.BwrapCleanupError as exc:
+                raise GraderCleanupError(f"bwrap grader cleanup unconfirmed: {exc}") from exc
+            except bi.BwrapTimeoutError as exc:
+                raise GraderTimeoutError(f"grader timed out after {timeout_secs}s: {exc}") from exc
+            except bi.BwrapCommandSpawnError as exc:
+                spawn_errno = int(exc.spawn_errno)
+                errno_name = errno.errorcode.get(spawn_errno, f"ERRNO_{spawn_errno}")
+                if (
+                    _is_in_tree_relative_command(argv[0])
+                    and spawn_errno > 0
+                    and spawn_errno not in HOST_RESOURCE_SPAWN_ERRNOS
+                ):
+                    bwrap_ctrl_ok = False
+                    try:
+                        ctrl_py = bi.resolve_sandbox_executable(Path(sys.executable))
+                        ctrl_run = bi.run_in_bwrap_sandbox(
+                            bwrap_cfg,
+                            [ctrl_py, "-I", "-B", "-c", "pass"],
+                        )
+                        bwrap_ctrl_ok = int(ctrl_run.returncode) == 0
+                    except bi.BwrapCleanupError as c_exc:
+                        raise GraderCleanupError(
+                            f"bwrap grader control cleanup unconfirmed: {c_exc}"
+                        ) from c_exc
+                    except (bi.BwrapIsolationError, bi.BwrapTimeoutError, OSError):
+                        bwrap_ctrl_ok = False
+                    grader_env = _clean_grader_env(tmp_root, None)
+                    if (
+                        bwrap_ctrl_ok
+                        and _verify_control_spawn_healthy(
+                            tmp_root=tmp_root,
+                            cwd=grade_dir,
+                            env=grader_env,
+                            timeout_secs=float(timeout_secs),
+                            cleanup_deadline_secs=cleanup_deadline,
+                        )
+                        and _verify_command_file_readable_no_eio(grade_dir, argv[0])
+                    ):
+                        rc = 127 if spawn_errno in (errno.ENOENT, errno.ENOTDIR) else 126
+                        return GradeOutcome(
+                            passed=False,
+                            returncode=rc,
+                            duration_ms=int(exc.duration_ms),
+                            rejected_reason="",
+                            skipped_entries=skipped_entries,
+                            spawn_errno_name=errno_name,
+                        )
+                raise GraderError(
+                    f"failed to start test command {argv[0]!r} in bwrap ({errno_name}): {exc.spawn_error}"
+                ) from exc
+            except bi.BwrapIsolationError as exc:
+                raise GraderError(f"bwrap grader isolation failed: {exc}") from exc
+            rc = int(run_res.returncode)
+            return GradeOutcome(
+                passed=(rc == 0),
+                returncode=rc,
+                duration_ms=int(run_res.duration_ms),
+                rejected_reason="",
+                skipped_entries=skipped_entries,
+            )
+
+        grader_env = _clean_grader_env(tmp_root, extra_env)
         res = _run_supervisor_process(
             argv=argv,
             cwd=grade_dir,
@@ -1376,6 +1566,7 @@ def grade_worktree_copy(
                 and spawn_errno > 0
                 and spawn_errno not in HOST_RESOURCE_SPAWN_ERRNOS
                 and _verify_control_spawn_healthy(
+                    tmp_root=tmp_root,
                     cwd=grade_dir,
                     env=grader_env,
                     timeout_secs=float(timeout_secs),

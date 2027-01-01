@@ -43,6 +43,9 @@ mod curriculum_target;
 #[path = "development_projection.rs"]
 pub mod projection;
 
+#[path = "development_model.rs"]
+pub mod model_projection;
+
 pub const DEVELOPMENT_CONTROL_SCHEMA: &str = "rsia.development_control.v1";
 pub const DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA: &str = "rsia.development_execution_receipt.v1";
 pub const DEVELOPMENT_EXECUTION_RECEIPT_SCHEMA_V2: &str = "rsia.development_execution_receipt.v2";
@@ -119,8 +122,18 @@ pub(crate) fn validate_content_envelope(id: &str, body: &serde_json::Value) -> R
     }
     let (payload_id, schema) = match e.record_kind.as_str() {
         CONTROL_KIND => {
+            if e.payload["schema_version"] == crate::step_control::STEP_CONTROL_SCHEMA {
+                return crate::step_control::validate_step_control_envelope(
+                    id,
+                    &e.record_kind,
+                    e.payload,
+                );
+            }
             if e.payload["schema_version"] == projection::CONFIG_PROJECTION_CONTROL_SCHEMA {
                 return projection::validate_control_envelope(id, &e.record_kind, e.payload);
+            }
+            if e.payload["schema_version"] == model_projection::MODEL_PROJECTION_CONTROL_SCHEMA {
+                return model_projection::validate_control_envelope(id, &e.record_kind, e.payload);
             }
             let v: DevelopmentControlV1 =
                 serde_json::from_value(e.payload).map_err(|_| Error::Forbidden)?;
@@ -132,6 +145,16 @@ pub(crate) fn validate_content_envelope(id: &str, body: &serde_json::Value) -> R
                 || e.payload["schema_version"] == projection::CONFIG_PROJECTION_EXECUTION_SCHEMA_V2
             {
                 return projection::validate_execution_envelope(id, &e.record_kind, e.payload);
+            }
+            if e.payload["receipt_id"]
+                .as_str()
+                .is_some_and(|r| r.starts_with(model_projection::MODEL_EXECUTION_RECEIPT_PREFIX))
+            {
+                return model_projection::validate_execution_envelope(
+                    id,
+                    &e.record_kind,
+                    e.payload,
+                );
             }
             let v = parse_execution_receipt(e.payload)?;
             (v.receipt_id, v.schema_version)
@@ -191,9 +214,6 @@ fn valid_time(value: i64) -> Result<()> {
 }
 
 fn canonical_ids(values: &[String], name: &str) -> Result<()> {
-    if values.is_empty() {
-        return Err(Error::Invalid(format!("{name} must not be empty")));
-    }
     for value in values {
         identifier(value)?;
     }
@@ -457,6 +477,12 @@ pub(crate) async fn rebuild_bound_development_pair_in_session(
     if projection::is_config_control(s, ctx, control_id).await? {
         return projection::rebuild_bound_pair_in_session(ctx, s, control_id, request, task_id)
             .await;
+    }
+    if model_projection::is_model_control(s, ctx, control_id).await? {
+        return model_projection::rebuild_bound_pair_in_session(
+            ctx, s, control_id, request, task_id,
+        )
+        .await;
     }
     let c = need_control(s, ctx, control_id).await?;
     if c.evidence_scope != DevelopmentEvidenceScope::RegisteredPureFunctionExecution {
@@ -1337,13 +1363,21 @@ async fn need_control(
     ctx: &Context,
     control_id: &str,
 ) -> Result<DevelopmentControlV1> {
-    identifier(control_id)?;
-    let control: DevelopmentControlV1 = need_record(session, ctx, CONTROL_KIND, control_id).await?;
-    control.validate()?;
-    if control.id != control_id || control.namespace != ctx.namespace() {
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        session,
+        ctx,
+        control_id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::IdentityOnly(mut control) = resolved.base else {
         return Err(Error::Forbidden);
+    };
+    if let Some(step) = resolved.step_control {
+        control.id = step.id;
+        control.source_ids = step.source_ids;
     }
-    Ok(control)
+    Ok(*control)
 }
 
 fn budget_call_ref_id(ctx: &Context, billing_scope: &str, call_id: &str) -> Result<String> {
@@ -2262,6 +2296,22 @@ pub(crate) async fn verify_observed_report_with_consumption_in_session(
             inputs,
         ));
     }
+    if model_projection::is_model_control(session, ctx, &run.control_id).await? {
+        let outcomes = model_projection::verify_observed_report_in_session(
+            ctx,
+            session,
+            observed_fact,
+            request,
+            report,
+            &run,
+        )
+        .await?;
+        return Ok((
+            outcomes,
+            Some(CandidateConsumption::ProjectionConsumed),
+            Vec::new(),
+        ));
+    }
     let mut control_ids = BTreeSet::new();
     for result in &report.results {
         for receipt_id in [&result.parent_execution_id, &result.candidate_execution_id] {
@@ -2506,17 +2556,122 @@ pub(crate) async fn run_receipt_candidate_consumption(
         projection::verify_current_run_in_session(session, ctx, &run).await?;
         return Ok(Some(CandidateConsumption::ProjectionConsumed));
     }
+    if model_projection::is_model_control(session, ctx, &run.control_id).await? {
+        model_projection::verify_current_run_in_session(session, ctx, &run).await?;
+        return Ok(Some(CandidateConsumption::ProjectionConsumed));
+    }
     let control = need_control(session, ctx, &run.control_id).await?;
     runner_candidate_consumption(&control.runner_digest)
 }
 
+/// What the optimization job reads of its development control, whatever type
+/// of control it is.
+pub(crate) struct ManagementControl {
+    pub id: String,
+    pub namespace: String,
+    pub executor_actor: String,
+    pub grader_actor: String,
+    pub proposer_actor: String,
+    pub billing_scope: String,
+    pub root_budget_id: String,
+    pub environment_digest: String,
+    pub grader_digest: String,
+    pub rules_digest: String,
+    pub tools_digest: String,
+    pub manifest: DevelopmentManifest,
+    pub source_ids: Vec<String>,
+    pub step_control: Option<crate::step_control::DevelopmentStepControlV1>,
+}
+
+/// Each type is read by its own strict parser through the unified control
+/// resolver (plan2:D-123).
 pub(crate) async fn management_control_in_session(
     session: &mut Session,
     ctx: &Context,
     id: &str,
-) -> Result<DevelopmentControlV1> {
-    need_control(session, ctx, id).await
+) -> Result<ManagementControl> {
+    if projection::is_config_control(session, ctx, id).await? {
+        return projection::management_control_in_session(session, ctx, id).await;
+    }
+    if model_projection::is_model_control(session, ctx, id).await? {
+        return model_projection::management_control_in_session(session, ctx, id).await;
+    }
+    let resolved = crate::step_control::resolve_development_control_in_session(
+        session,
+        ctx,
+        id,
+        crate::step_control::ControlReadMode::AccountingReadOnly,
+    )
+    .await?;
+    let crate::step_control::ResolvedBaseControl::IdentityOnly(mut control) = resolved.base else {
+        return Err(Error::Forbidden);
+    };
+    if let Some(step) = &resolved.step_control {
+        control.id = step.id.clone();
+        control.source_ids = step.source_ids.clone();
+    }
+    Ok(ManagementControl {
+        manifest: control.manifest()?,
+        id: control.id,
+        namespace: control.namespace,
+        executor_actor: control.executor_actor,
+        grader_actor: control.grader_actor,
+        proposer_actor: control.proposer_actor,
+        billing_scope: control.billing_scope,
+        root_budget_id: control.root_budget_id,
+        environment_digest: control.environment_digest,
+        grader_digest: control.grader_digest,
+        rules_digest: control.rules_digest,
+        tools_digest: control.tools_digest,
+        source_ids: control.source_ids,
+        step_control: resolved.step_control,
+    })
 }
+
+/// The runner constructed for one optimization job's development control.
+pub(crate) enum JobDevRunner {
+    ConfigProjection(projection::ConfigProjectionDevelopmentRunner),
+    ModelProjection(model_projection::ModelProjectionDevelopmentRunner),
+}
+
+impl JobDevRunner {
+    pub(crate) fn for_management(
+        &self,
+        claim: Arc<crate::dispatch::ManagementOptimizationClaim>,
+    ) -> Self {
+        match self {
+            Self::ConfigProjection(runner) => Self::ConfigProjection(runner.for_management(claim)),
+            Self::ModelProjection(runner) => Self::ModelProjection(runner.for_management(claim)),
+        }
+    }
+}
+
+#[async_trait]
+impl DevRunner for JobDevRunner {
+    fn development_control_selector(&self) -> Option<crate::model::DevelopmentControlSelector> {
+        match self {
+            Self::ConfigProjection(runner) => runner.development_control_selector(),
+            Self::ModelProjection(runner) => runner.development_control_selector(),
+        }
+    }
+
+    async fn run(&self, request: DevelopmentRunRequest) -> Result<DevelopmentRunReport> {
+        match self {
+            Self::ConfigProjection(runner) => runner.run(request).await,
+            Self::ModelProjection(runner) => runner.run(request).await,
+        }
+    }
+}
+
+/// The evaluator of one optimization job.
+pub(crate) struct JobEvaluator {
+    pub control: ManagementControl,
+    pub runner: JobDevRunner,
+}
+
+/// A step whose control is not the one this runtime can serve.
+pub(crate) const RUNTIME_DIFFERS: &str =
+    "management optimization runtime differs from original control";
 
 const JOB_STOPPED_RELEASE: &str = "management_pre_dispatch_v1.job_stopped";
 
@@ -2608,6 +2763,9 @@ pub(crate) async fn verify_management_budget_call(
         ));
     }
     let value = evo_storage::lifecycle::parse_strict_json(&artifact.body)?;
+    if value["target_id"].as_str() == Some(model_projection::MODEL_PROJECTION_TARGET) {
+        return model_projection::verify_management_budget_call(session, ctx, call, request).await;
+    }
     let original: RegisteredExecutionRequestV1 = serde_json::from_value(value)
         .map_err(|_| Error::Conflict("management_optimization_origin_unknown".into()))?;
     let control = need_control(session, ctx, &original.control_id).await?;
@@ -2657,7 +2815,9 @@ pub struct RegisteredDevelopmentRunner {
     control_id: String,
     lease_seconds: i64,
     clock: Arc<dyn Fn() -> Result<i64> + Send + Sync>,
+    uid_refused: fn() -> bool,
     management: Option<Arc<crate::dispatch::ManagementOptimizationClaim>>,
+    serve_actor_policy: Option<crate::dispatch::ServeActorPolicy>,
 }
 
 impl RegisteredDevelopmentRunner {
@@ -2721,10 +2881,27 @@ impl RegisteredDevelopmentRunner {
             control_id,
             lease_seconds,
             clock,
+            uid_refused: crate::development_evaluator::process_uid_is_refused,
             management: None,
+            serve_actor_policy: None,
         })
     }
 
+    pub(crate) fn with_serve_actor_policy(
+        mut self,
+        policy: crate::dispatch::ServeActorPolicy,
+    ) -> Self {
+        self.serve_actor_policy = Some(policy);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_uid_refusal(mut self, uid_refused: fn() -> bool) -> Self {
+        self.uid_refused = uid_refused;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_management(
         &self,
         claim: Arc<crate::dispatch::ManagementOptimizationClaim>,
@@ -2736,12 +2913,89 @@ impl RegisteredDevelopmentRunner {
             control_id: self.control_id.clone(),
             lease_seconds: self.lease_seconds,
             clock: self.clock.clone(),
+            uid_refused: self.uid_refused,
             management: Some(claim),
+            serve_actor_policy: self.serve_actor_policy.clone(),
         }
     }
 
-    pub(crate) async fn management_control(&self) -> Result<DevelopmentControlV1> {
-        load_development_control(&self.store, &self.executor, &self.control_id).await
+    /// The evaluator of the job whose control is `control_id`, chosen by that
+    /// record's type and run as this runner's actors, clock and lease. `Err`
+    /// holds the code a job ends with when there is none it can use, before it
+    /// reserves anything.
+    pub(crate) async fn job_evaluator(
+        &self,
+        control_id: &str,
+        development_transport: Result<Option<Arc<crate::routed_transport::RoutedServiceTransport>>>,
+    ) -> Result<std::result::Result<JobEvaluator, &'static str>> {
+        use crate::development_evaluator::{SelectedEvaluator, select_evaluator};
+        // Only the control record itself is read here, so `NotFound` is its
+        // absence.
+        let selected = match select_evaluator(&self.store, &self.executor, control_id).await {
+            Err(Error::NotFound) => return Err(Error::Conflict(RUNTIME_DIFFERS.into())),
+            selected => selected?,
+        };
+        if let Some(code) = selected.terminal_code() {
+            return Ok(Err(code));
+        }
+        let model_transport = match &selected {
+            SelectedEvaluator::ConfigProjection(_) => {
+                if (self.uid_refused)() {
+                    return Ok(Err("optimization_backend_unconfigured"));
+                }
+                None
+            }
+            SelectedEvaluator::ModelProjection(_) => {
+                let Some(transport) = development_transport? else {
+                    return Ok(Err("optimization_backend_unconfigured"));
+                };
+                Some(transport)
+            }
+            SelectedEvaluator::IdentityOnly(_) | SelectedEvaluator::OtherType => {
+                return Ok(Err("development_runner_identity_only"));
+            }
+        };
+        let mut session = self.store.session().await?;
+        let control =
+            management_control_in_session(&mut session, &self.executor, control_id).await?;
+        session.commit().await?;
+        if control.executor_actor != self.executor.actor()
+            || control.grader_actor != self.grader.actor()
+        {
+            return Err(Error::Conflict(RUNTIME_DIFFERS.into()));
+        }
+        let runner = match selected {
+            SelectedEvaluator::ConfigProjection(_) => JobDevRunner::ConfigProjection(
+                projection::ConfigProjectionDevelopmentRunner::with_result_clock(
+                    self.store.clone(),
+                    self.executor.clone(),
+                    self.grader.clone(),
+                    control_id,
+                    self.lease_seconds,
+                    self.clock.clone(),
+                )?,
+            ),
+            SelectedEvaluator::ModelProjection(_) => {
+                let mut runner =
+                    model_projection::ModelProjectionDevelopmentRunner::with_result_clock(
+                        self.store.clone(),
+                        self.executor.clone(),
+                        self.grader.clone(),
+                        control_id,
+                        self.lease_seconds,
+                        model_transport.ok_or(Error::Internal)?,
+                        self.clock.clone(),
+                    )?;
+                if let Some(policy) = &self.serve_actor_policy {
+                    runner = runner.with_serve_actor_policy(policy.clone());
+                }
+                JobDevRunner::ModelProjection(runner)
+            }
+            SelectedEvaluator::IdentityOnly(_) | SelectedEvaluator::OtherType => {
+                return Ok(Err("development_runner_identity_only"));
+            }
+        };
+        Ok(Ok(JobEvaluator { control, runner }))
     }
 
     fn now(&self) -> Result<i64> {
@@ -4084,5 +4338,123 @@ mod runner_contract_tests {
             Err(Error::Invalid(message))
                 if message == "control does not bind the registered oracle, target, and runner"
         ));
+    }
+
+    #[tokio::test]
+    async fn job_evaluator_enforces_injected_uid_refusal_and_actor_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("job-evaluator.sqlite3"))
+            .await
+            .unwrap();
+        let admin = Context::new("n", "admin", Role::Admin).unwrap();
+        let executor = Context::new("n", "dev-executor", Role::Worker).unwrap();
+        let grader = Context::new("n", "dev-grader", Role::Evaluator).unwrap();
+        store
+            .authorize_root_budget(
+                &admin,
+                &evo_storage::budget::RootBudgetAuthorization {
+                    root_budget_id: "root".into(),
+                    billing_scope: "scope".into(),
+                    allowed_namespaces: vec!["n".into()],
+                    currency: "USD".into(),
+                    pricing_version: "price".into(),
+                    payment_subject: "fixture".into(),
+                    authorization_receipt_digest: hash(b"auth"),
+                    per_call_cap_micros: 10,
+                    total_limit_micros: 100,
+                    created_at: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let make_control = |id: &str, exec_actor: &str, grade_actor: &str| {
+            projection::ConfigProjectionControlV1::registered(
+                id,
+                "n",
+                "scope",
+                "root",
+                exec_actor,
+                grade_actor,
+                "optimizer",
+                format!("{id}-manifest"),
+                vec![
+                    projection::ConfigProjectionTaskV1::registered(
+                        "family-a",
+                        serde_json::json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1}),
+                    )
+                    .unwrap(),
+                ],
+                hash(b"env"),
+                hash(b"rules"),
+                hash(b"tools"),
+                vec![],
+                1,
+            )
+            .unwrap()
+        };
+        projection::register_config_projection_control(
+            &admin,
+            &store,
+            make_control("matching-control", "dev-executor", "dev-grader"),
+        )
+        .await
+        .unwrap();
+        projection::register_config_projection_control(
+            &admin,
+            &store,
+            make_control("other-exec-control", "other-executor", "dev-grader"),
+        )
+        .await
+        .unwrap();
+        projection::register_config_projection_control(
+            &admin,
+            &store,
+            make_control("other-grader-control", "dev-executor", "other-grader"),
+        )
+        .await
+        .unwrap();
+
+        let refused_uid_runner = RegisteredDevelopmentRunner::new(
+            store.clone(),
+            executor.clone(),
+            grader.clone(),
+            "matching-control",
+            60,
+        )
+        .unwrap()
+        .with_uid_refusal(|| true);
+        let refused = refused_uid_runner
+            .job_evaluator("matching-control", Ok(None))
+            .await
+            .unwrap();
+        assert_eq!(refused.err(), Some("optimization_backend_unconfigured"));
+
+        let allowed_uid_runner = RegisteredDevelopmentRunner::new(
+            store.clone(),
+            executor,
+            grader,
+            "matching-control",
+            60,
+        )
+        .unwrap()
+        .with_uid_refusal(|| false);
+        let selected = allowed_uid_runner
+            .job_evaluator("matching-control", Ok(None))
+            .await
+            .unwrap()
+            .unwrap_or_else(|code| panic!("expected evaluator, got {code}"));
+        assert_eq!(selected.control.id, "matching-control");
+
+        for bad_id in ["other-exec-control", "other-grader-control"] {
+            let err = match allowed_uid_runner.job_evaluator(bad_id, Ok(None)).await {
+                Err(err) => err,
+                Ok(_) => panic!("expected runtime-differs conflict for {bad_id}"),
+            };
+            assert!(
+                matches!(err, Error::Conflict(ref message) if message == RUNTIME_DIFFERS),
+                "{bad_id}: {err:?}"
+            );
+        }
+        store.close().await;
     }
 }

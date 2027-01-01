@@ -51,6 +51,7 @@ and plan2:D-121.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import importlib.util
 import os
 from pathlib import Path, PurePosixPath
@@ -59,8 +60,22 @@ import subprocess
 import sys
 import threading
 from typing import Any, Mapping, Sequence
+import zlib
 
 MAIN_REF = "refs/remotes/origin/main"
+MAX_GIT_OBJECT_BYTES = 64 * 1024 * 1024
+_HEX_LOWER = frozenset("0123456789abcdef")
+_TREE_MODE_NORMALIZE: Mapping[str, str] = {
+    "40000": "040000",
+    "100644": "100644",
+    "100755": "100755",
+    "120000": "120000",
+    "160000": "160000",
+}
+
+
+def _is_hex_sha1(value: Any) -> bool:
+    return type(value) is str and len(value) == 40 and all(ch in _HEX_LOWER for ch in value)
 
 
 def _load_sibling(module_name: str, filename: str) -> Any:
@@ -91,6 +106,41 @@ def _load_sibling(module_name: str, filename: str) -> Any:
 
 dispatch_ledger = _load_sibling("rsia_dispatch_ledger", "dispatch_ledger.py")
 metering_proxy = _load_sibling("rsia_metering_proxy", "metering_proxy.py")
+
+
+def _active_metering_proxy() -> Any:
+    """Return the active sibling metering_proxy module if reloaded in sys.modules."""
+    candidate = sys.modules.get("rsia_metering_proxy")
+    if candidate is not None and candidate is not metering_proxy:
+        cand_file = getattr(candidate, "__file__", None)
+        if cand_file:
+            try:
+                if Path(cand_file).resolve() == (Path(__file__).resolve().parent / "metering_proxy.py").resolve():
+                    return candidate
+            except OSError:
+                pass
+    return metering_proxy
+
+
+def _dispatch_ledger_classes(attr_name: str) -> tuple[type, ...]:
+    """Return all loaded classes named attr_name from sibling dispatch_ledger.py."""
+    target = (Path(__file__).resolve().parent / "dispatch_ledger.py").resolve()
+    classes: list[type] = []
+    base_cls = getattr(dispatch_ledger, attr_name, None)
+    if isinstance(base_cls, type):
+        classes.append(base_cls)
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == target:
+                cls = getattr(mod, attr_name, None)
+                if isinstance(cls, type) and cls not in classes:
+                    classes.append(cls)
+        except OSError:
+            continue
+    return tuple(classes)
 
 
 class MainDispatchVerifyError(Exception):
@@ -221,18 +271,72 @@ def _read_regular_file_bytes(
 def _run_git_readonly(
     repo_root: Path, args: Sequence[str], *, text: bool = False
 ) -> subprocess.CompletedProcess[Any]:
+    cmd = [
+        "git",
+        "-C",
+        str(repo_root),
+        "-c",
+        "core.hooksPath=" + os.devnull,
+        "-c",
+        "core.fsmonitor=false",
+        *args,
+    ]
+    if not text and len(args) == 3 and args[0] == "cat-file" and args[1] in ("blob", "tree", "commit"):
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                env=_safe_git_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
+        assert proc.stdout is not None and proc.stderr is not None
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                buf = proc.stdout.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > MAX_GIT_OBJECT_BYTES:
+                    proc.kill()
+                    raise MainDispatchUnreadableError(
+                        f"git {args[1]} object {args[2]} exceeds size limit"
+                    )
+                chunks.append(buf)
+            err_bytes = proc.stderr.read(65536)
+            rc = proc.wait(timeout=30)
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=rc,
+                stdout=b"".join(chunks),
+                stderr=err_bytes,
+            )
+        except MainDispatchUnreadableError:
+            raise
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            proc.kill()
+            raise MainDispatchUnreadableError(f"git command failed: {exc}") from exc
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
     try:
         return subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "-c",
-                "core.hooksPath=" + os.devnull,
-                "-c",
-                "core.fsmonitor=false",
-                *args,
-            ],
+            cmd,
             env=_safe_git_env(),
             capture_output=True,
             text=text,
@@ -267,20 +371,24 @@ def _check_git_metadata_dir(git_dir: Path) -> None:
         )
 
 
-def _verify_git_repo_integrity(repo_root: Path) -> None:
+def _verify_git_repo_integrity(repo_root: Path) -> tuple[Path, ...]:
     if not repo_root.is_dir():
         raise MainDispatchUnreadableError(
             f"repo_root does not exist or is not a directory: {repo_root}"
         )
     res = _run_git_readonly(
         repo_root,
-        ("rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"),
+        ("rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", "--show-object-format"),
         text=True,
     )
     lines = res.stdout.splitlines() if res.returncode == 0 else []
-    if res.returncode != 0 or len(lines) != 3 or any(not ln.strip() for ln in lines):
+    if res.returncode != 0 or len(lines) != 4 or any(not ln.strip() for ln in lines):
         raise MainDispatchUnreadableError(f"cannot inspect git repository metadata at {repo_root}")
-    toplevel_raw, git_dir_raw, common_dir_raw = lines
+    toplevel_raw, git_dir_raw, common_dir_raw, obj_format = lines
+    if obj_format.strip() != "sha1":
+        raise MainDispatchUnreadableError(
+            f"unsupported git object format {obj_format!r} (expected 'sha1')"
+        )
     try:
         if Path(toplevel_raw).resolve() != repo_root.resolve():
             raise MainDispatchUnreadableError(
@@ -290,6 +398,7 @@ def _verify_git_repo_integrity(repo_root: Path) -> None:
         raise MainDispatchUnreadableError(f"cannot resolve repo_root {repo_root}: {exc}") from exc
 
     checked: set[Path] = set()
+    object_dirs: list[Path] = []
     for raw_dir in (git_dir_raw, common_dir_raw):
         d = Path(raw_dir)
         if not d.is_absolute():
@@ -298,6 +407,287 @@ def _verify_git_repo_integrity(repo_root: Path) -> None:
             continue
         checked.add(d)
         _check_git_metadata_dir(d)
+        obj_dir = (d / "objects").resolve()
+        if obj_dir not in object_dirs:
+            object_dirs.append(obj_dir)
+    return tuple(object_dirs)
+
+
+def _read_loose_git_object(
+    objects_dir: Path, expected_oid: str, expected_type: str
+) -> bytes | None:
+    """Read, decompress, and SHA-1-verify a loose Git object if present on disk."""
+    fanout_dir = objects_dir / expected_oid[:2]
+    try:
+        st_dir = os.lstat(fanout_dir)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise MainDispatchUnreadableError(
+            f"cannot inspect git loose object directory {fanout_dir}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        raise MainDispatchUnreadableError(
+            f"git loose object fanout directory is invalid or symlink: {fanout_dir}"
+        )
+
+    loose_path = fanout_dir / expected_oid[2:]
+    try:
+        fd = os.open(
+            os.fsencode(str(loose_path)),
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        )
+    except FileNotFoundError:
+        if loose_path.is_symlink():
+            raise MainDispatchUnreadableError(
+                f"git loose object path is a symlink: {loose_path}"
+            )
+        return None
+    except OSError as exc:
+        raise MainDispatchUnreadableError(
+            f"cannot open git loose object {loose_path}: {exc}"
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MainDispatchUnreadableError(
+                f"git loose object is not a regular file: {loose_path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > MAX_GIT_OBJECT_BYTES:
+                raise MainDispatchUnreadableError(
+                    f"git loose object exceeds size limit: {loose_path}"
+                )
+            chunks.append(buf)
+        compressed = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    try:
+        dobj = zlib.decompressobj()
+        raw = dobj.decompress(compressed, MAX_GIT_OBJECT_BYTES + 1)
+        if len(raw) > MAX_GIT_OBJECT_BYTES:
+            raise MainDispatchUnreadableError(
+                f"decompressed git loose object exceeds size limit: {loose_path}"
+            )
+        tail = dobj.flush()
+    except zlib.error as exc:
+        raise MainDispatchMismatchError(
+            f"corrupt zlib stream in loose git object {expected_oid}: {exc}"
+        ) from exc
+
+    if not dobj.eof or dobj.unconsumed_tail or dobj.unused_data or tail:
+        raise MainDispatchMismatchError(
+            f"incomplete or trailing data in loose git object {expected_oid}"
+        )
+
+    actual_oid = hashlib.sha1(raw).hexdigest()
+    if actual_oid != expected_oid:
+        raise MainDispatchMismatchError(
+            f"loose git object {expected_oid} content hash mismatch (computed {actual_oid})"
+        )
+
+    nul_idx = raw.find(b"\x00")
+    if nul_idx <= 0:
+        raise MainDispatchMismatchError(
+            f"malformed header in loose git object {expected_oid}"
+        )
+    try:
+        header_text = raw[:nul_idx].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise MainDispatchMismatchError(
+            f"non-ASCII header in loose git object {expected_oid}"
+        ) from exc
+    parts = header_text.split(" ")
+    payload = raw[nul_idx + 1 :]
+    if len(parts) != 2:
+        raise MainDispatchMismatchError(
+            f"malformed header fields in loose git object {expected_oid}"
+        )
+    obj_type, size_str = parts
+    if obj_type != expected_type:
+        raise MainDispatchMismatchError(
+            f"loose git object {expected_oid} type mismatch: expected {expected_type}, got {obj_type}"
+        )
+    if (
+        not size_str.isdigit()
+        or (len(size_str) > 1 and size_str.startswith("0"))
+        or int(size_str) != len(payload)
+    ):
+        raise MainDispatchMismatchError(
+            f"loose git object {expected_oid} size header mismatch"
+        )
+    return payload
+
+
+def _read_verified_git_object(
+    repo_root: Path,
+    object_dirs: Sequence[Path],
+    expected_type: str,
+    expected_oid: str,
+) -> bytes:
+    """Read a Git object and cryptographically verify its SHA-1 (loose file and cat-file)."""
+    if not _is_hex_sha1(expected_oid):
+        raise MainDispatchUnreadableError(f"invalid git object SHA-1: {expected_oid!r}")
+
+    loose_payload: bytes | None = None
+    for objects_dir in object_dirs:
+        cand = _read_loose_git_object(objects_dir, expected_oid, expected_type)
+        if cand is not None:
+            if loose_payload is not None and loose_payload != cand:
+                raise MainDispatchMismatchError(
+                    f"conflicting loose git object copies for {expected_oid}"
+                )
+            loose_payload = cand
+
+    size_res = _run_git_readonly(repo_root, ("cat-file", "-s", expected_oid), text=True)
+    size_text = size_res.stdout.strip() if size_res.returncode == 0 else ""
+    if size_res.returncode != 0 or not size_text.isdigit():
+        raise MainDispatchUnreadableError(
+            f"failed to inspect git {expected_type} object size {expected_oid}"
+        )
+    if int(size_text) > MAX_GIT_OBJECT_BYTES:
+        raise MainDispatchUnreadableError(
+            f"git {expected_type} object {expected_oid} exceeds size limit"
+        )
+
+    cat_res = _run_git_readonly(
+        repo_root, ("cat-file", expected_type, expected_oid), text=False
+    )
+    if cat_res.returncode != 0:
+        raise MainDispatchUnreadableError(
+            f"failed to read git {expected_type} object {expected_oid}"
+        )
+    payload = cat_res.stdout
+    if len(payload) > MAX_GIT_OBJECT_BYTES:
+        raise MainDispatchUnreadableError(
+            f"git {expected_type} object {expected_oid} exceeds size limit"
+        )
+    header = f"{expected_type} {len(payload)}\x00".encode("ascii")
+    computed_oid = hashlib.sha1(header + payload).hexdigest()
+    if computed_oid != expected_oid:
+        raise MainDispatchMismatchError(
+            f"git {expected_type} object {expected_oid} content hash mismatch (computed {computed_oid})"
+        )
+    if loose_payload is not None and loose_payload != payload:
+        raise MainDispatchMismatchError(
+            f"git {expected_type} object {expected_oid} diverges between loose store and cat-file"
+        )
+    return payload
+
+
+def _parse_git_tree_entries(tree_payload: bytes) -> dict[str, tuple[str, str]]:
+    """Parse raw binary Git tree payload into {name: (normalized_mode, oid_hex)}."""
+    entries: dict[str, tuple[str, str]] = {}
+    pos = 0
+    total = len(tree_payload)
+    while pos < total:
+        sp = tree_payload.find(b" ", pos)
+        if sp <= pos:
+            raise MainDispatchMismatchError("malformed git tree entry: missing mode separator")
+        nul = tree_payload.find(b"\x00", sp + 1)
+        if nul <= sp + 1 or nul + 21 > total:
+            raise MainDispatchMismatchError("malformed git tree entry: truncated name or SHA-1")
+        try:
+            raw_mode = tree_payload[pos:sp].decode("ascii")
+            name = tree_payload[sp + 1 : nul].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MainDispatchMismatchError(f"malformed git tree entry encoding: {exc}") from exc
+        norm_mode = _TREE_MODE_NORMALIZE.get(raw_mode)
+        if norm_mode is None:
+            raise MainDispatchMismatchError(f"unexpected git tree entry mode: {raw_mode!r}")
+        if not name or "/" in name or "\x00" in name or name in (".", ".."):
+            raise MainDispatchMismatchError(f"unsafe git tree entry name: {name!r}")
+        if name in entries:
+            raise MainDispatchMismatchError(f"duplicate git tree entry name: {name!r}")
+        oid = tree_payload[nul + 1 : nul + 21].hex()
+        entries[name] = (norm_mode, oid)
+        pos = nul + 21
+    return entries
+
+
+def _load_verified_tree(
+    repo_root: Path,
+    object_dirs: Sequence[Path],
+    tree_oid: str,
+    tree_cache: dict[str, dict[str, tuple[str, str]]],
+) -> dict[str, tuple[str, str]]:
+    cached = tree_cache.get(tree_oid)
+    if cached is not None:
+        return cached
+    payload = _read_verified_git_object(repo_root, object_dirs, "tree", tree_oid)
+    parsed = _parse_git_tree_entries(payload)
+    tree_cache[tree_oid] = parsed
+    return parsed
+
+
+def _extract_verified_root_tree(
+    repo_root: Path,
+    object_dirs: Sequence[Path],
+    main_commit: str,
+    tree_cache: dict[str, dict[str, tuple[str, str]]],
+) -> str:
+    """Verify the pinned commit object SHA-1 and return its verified root tree OID."""
+    commit_payload = _read_verified_git_object(repo_root, object_dirs, "commit", main_commit)
+    header_block = commit_payload.split(b"\n\n", 1)[0]
+    header_lines = header_block.split(b"\n")
+    if not header_lines or not header_lines[0].startswith(b"tree "):
+        raise MainDispatchMismatchError(
+            f"verified commit {main_commit} missing leading tree header"
+        )
+    tree_lines = [ln for ln in header_lines if ln.startswith(b"tree ")]
+    if len(tree_lines) != 1:
+        raise MainDispatchMismatchError(
+            f"verified commit {main_commit} has multiple tree headers"
+        )
+    try:
+        root_tree_oid = tree_lines[0][5:].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise MainDispatchMismatchError(
+            f"verified commit {main_commit} has non-ASCII tree OID"
+        ) from exc
+    if not _is_hex_sha1(root_tree_oid):
+        raise MainDispatchMismatchError(
+            f"verified commit {main_commit} has invalid root tree OID: {root_tree_oid!r}"
+        )
+    _load_verified_tree(repo_root, object_dirs, root_tree_oid, tree_cache)
+    return root_tree_oid
+
+
+def _lookup_verified_tree_entry(
+    repo_root: Path,
+    object_dirs: Sequence[Path],
+    root_tree_oid: str,
+    rel_path: str,
+    tree_cache: dict[str, dict[str, tuple[str, str]]],
+) -> tuple[str, str] | None:
+    """Walk rel_path through hash-verified Git trees, returning (mode, oid) or None."""
+    parts = rel_path.split("/")
+    cur_tree_oid = root_tree_oid
+    for idx, part in enumerate(parts):
+        entries = _load_verified_tree(repo_root, object_dirs, cur_tree_oid, tree_cache)
+        item = entries.get(part)
+        if item is None:
+            return None
+        mode, oid = item
+        if idx < len(parts) - 1:
+            if mode != "040000":
+                if mode in ("120000", "160000"):
+                    raise MainDispatchUnreadableError(
+                        f"intermediate main path component {part!r} in {rel_path} is not a directory (mode={mode})"
+                    )
+                return None
+            cur_tree_oid = oid
+        else:
+            return mode, oid
+    return None
 
 
 def _resolve_main_commit(repo_root: Path) -> str:
@@ -310,23 +700,47 @@ def _resolve_main_commit(repo_root: Path) -> str:
     if res.returncode != 0 or not res.stdout.strip():
         raise MainDispatchUnreadableError(f"cannot resolve {MAIN_REF!r}")
     commit = res.stdout.strip()
-    if len(commit) != 40 or any(ch not in "0123456789abcdef" for ch in commit):
+    if not _is_hex_sha1(commit):
         raise MainDispatchUnreadableError(f"unexpected commit SHA from git rev-parse: {commit!r}")
     return commit
 
 
 def _read_blob_from_main(
-    repo_root: Path, main_commit: str, rel_path: str, *, required: bool
+    repo_root: Path,
+    main_commit: str,
+    rel_path: str,
+    *,
+    required: bool,
+    object_dirs: Sequence[Path] | None = None,
+    root_tree_oid: str | None = None,
+    tree_cache: dict[str, dict[str, tuple[str, str]]] | None = None,
 ) -> bytes | None:
-    # Inspect the Git tree entry directly so Git symlinks (120000) and submodules (160000)
-    # are rejected fail-closed rather than misread as regular file blobs.
+    # Inspect the Git tree entry directly AND cross-check against the hash-verified
+    # Merkle chain (commit -> trees -> blob) so tampered loose/packed objects,
+    # Git symlinks (120000), and submodules (160000) are rejected fail-closed.
+    if object_dirs is None:
+        object_dirs = _verify_git_repo_integrity(repo_root)
+    if tree_cache is None:
+        tree_cache = {}
+    if root_tree_oid is None:
+        root_tree_oid = _extract_verified_root_tree(
+            repo_root, object_dirs, main_commit, tree_cache
+        )
+
     ls_res = _run_git_readonly(repo_root, ("ls-tree", "-z", main_commit, "--", rel_path), text=False)
     if ls_res.returncode != 0:
         raise MainDispatchUnreadableError(
             f"failed to inspect main tree ({main_commit[:12]}) for {rel_path}"
         )
+    merkle_entry = _lookup_verified_tree_entry(
+        repo_root, object_dirs, root_tree_oid, rel_path, tree_cache
+    )
     entries = [e for e in ls_res.stdout.split(b"\x00") if e]
     if not entries:
+        if merkle_entry is not None:
+            raise MainDispatchMismatchError(
+                f"ls-tree omitted entry present in verified tree for {rel_path}"
+            )
         if required:
             raise MainDispatchUnreadableError(
                 f"required prior dispatch file missing on main ({main_commit[:12]}): {rel_path}"
@@ -343,14 +757,15 @@ def _read_blob_from_main(
             f"malformed tree entry for {rel_path} on main ({main_commit[:12]})"
         )
     mode, obj_type, obj_sha = meta_parts
+    if merkle_entry is None or merkle_entry != (mode, obj_sha):
+        raise MainDispatchMismatchError(
+            f"ls-tree entry for {rel_path} diverges from hash-verified tree"
+        )
     if obj_type != "blob" or mode not in ("100644", "100755"):
         raise MainDispatchUnreadableError(
             f"main entry is not a regular file blob (mode={mode}, type={obj_type}): {rel_path}"
         )
-    show_res = _run_git_readonly(repo_root, ("cat-file", "blob", obj_sha), text=False)
-    if show_res.returncode != 0:
-        raise MainDispatchUnreadableError(f"failed to read blob {rel_path} from main")
-    return show_res.stdout
+    return _read_verified_git_object(repo_root, object_dirs, "blob", obj_sha)
 
 
 def _parse_dispatch_lines(
@@ -479,7 +894,7 @@ def targets_from_ledger_config(
     Validates canonical paths, zero symlinks, and complete 1..k-1 prior sequence
     coverage so callers cannot omit a prior directory or substitute non-canonical paths.
     """
-    if not isinstance(config, dispatch_ledger.HardStopConfig):
+    if not isinstance(config, _dispatch_ledger_classes("HardStopConfig")):
         raise ValueError("config must be a dispatch_ledger.HardStopConfig instance")
     if not isinstance(repo_root, Path) or not repo_root.is_absolute():
         raise ValueError(f"repo_root must be an absolute Path: {repo_root!r}")
@@ -489,7 +904,7 @@ def targets_from_ledger_config(
     expected_prior_seqs = set(range(1, config.authorization_seq))
     seen_prior_seqs: set[int] = set()
     for spec in config.prior_authorizations:
-        if not isinstance(spec, dispatch_ledger.PriorAuthorizationSpec):
+        if not isinstance(spec, _dispatch_ledger_classes("PriorAuthorizationSpec")):
             raise ValueError("prior_authorizations entries must be PriorAuthorizationSpec")
         if spec.authorization_seq in seen_prior_seqs:
             raise ValueError(f"duplicate prior authorization_seq {spec.authorization_seq}")
@@ -546,10 +961,69 @@ def targets_from_ledger_config(
     return tuple(result)
 
 
+def _collect_verified_subtree_leaves(
+    repo_root: Path,
+    object_dirs: Sequence[Path],
+    tree_oid: str,
+    prefix: str,
+    tree_cache: dict[str, dict[str, tuple[str, str]]],
+    out: dict[str, tuple[str, str, str]],
+) -> None:
+    entries = _load_verified_tree(repo_root, object_dirs, tree_oid, tree_cache)
+    for name, (mode, oid) in entries.items():
+        rel = f"{prefix}/{name}"
+        if mode == "040000":
+            _collect_verified_subtree_leaves(
+                repo_root, object_dirs, oid, rel, tree_cache, out
+            )
+        else:
+            obj_type = "commit" if mode == "160000" else "blob"
+            out[rel] = (mode, obj_type, oid)
+
+
 def _read_and_parse_main_authorizations(
-    repo_root: Path, main_commit: str
+    repo_root: Path,
+    main_commit: str,
+    *,
+    object_dirs: Sequence[Path] | None = None,
+    root_tree_oid: str | None = None,
+    tree_cache: dict[str, dict[str, tuple[str, str]]] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Read and strictly validate all authorization files under eval/budget and eval/gate0 on main_commit."""
+    if object_dirs is None:
+        object_dirs = _verify_git_repo_integrity(repo_root)
+    if tree_cache is None:
+        tree_cache = {}
+    if root_tree_oid is None:
+        root_tree_oid = _extract_verified_root_tree(
+            repo_root, object_dirs, main_commit, tree_cache
+        )
+
+    merkle_leaves: dict[str, tuple[str, str, str]] = {}
+    eval_entry = _lookup_verified_tree_entry(
+        repo_root, object_dirs, root_tree_oid, "eval", tree_cache
+    )
+    if eval_entry is not None:
+        eval_mode, eval_oid = eval_entry
+        if eval_mode != "040000":
+            raise MainDispatchUnreadableError(
+                f"authorization ancestor 'eval' is not a directory on main (mode={eval_mode})"
+            )
+        eval_tree = _load_verified_tree(repo_root, object_dirs, eval_oid, tree_cache)
+        for sub_name in ("budget", "gate0"):
+            sub_item = eval_tree.get(sub_name)
+            if sub_item is None:
+                continue
+            sub_mode, sub_oid = sub_item
+            sub_rel = f"eval/{sub_name}"
+            if sub_mode != "040000":
+                raise MainDispatchUnreadableError(
+                    f"authorization root {sub_rel!r} is not a directory on main (mode={sub_mode})"
+                )
+            _collect_verified_subtree_leaves(
+                repo_root, object_dirs, sub_oid, sub_rel, tree_cache, merkle_leaves
+            )
+
     ls_res = _run_git_readonly(
         repo_root,
         ("ls-tree", "-r", "-z", main_commit, "--", "eval/budget", "eval/gate0"),
@@ -561,6 +1035,7 @@ def _read_and_parse_main_authorizations(
         )
 
     entries = [e for e in ls_res.stdout.split(b"\x00") if e]
+    ls_leaves: dict[str, tuple[str, str, str]] = {}
     parsed: list[tuple[str, dict[str, Any]]] = []
     for entry in entries:
         if b"\t" not in entry:
@@ -579,19 +1054,16 @@ def _read_and_parse_main_authorizations(
             raise MainDispatchUnreadableError(
                 f"authorization root {rel!r} is not a directory on main (mode={mode}, type={obj_type})"
             )
+        ls_leaves[rel] = (mode, obj_type, obj_sha)
         if not _is_authorization_path(rel):
             continue
         if obj_type != "blob" or mode not in ("100644", "100755"):
             raise MainDispatchUnreadableError(
                 f"authorization entry is not a regular file blob (mode={mode}, type={obj_type}): {rel}"
             )
-        show_res = _run_git_readonly(repo_root, ("cat-file", "blob", obj_sha), text=False)
-        if show_res.returncode != 0:
-            raise MainDispatchUnreadableError(
-                f"failed to read authorization blob {rel} from main ({main_commit[:12]})"
-            )
+        blob_bytes = _read_verified_git_object(repo_root, object_dirs, "blob", obj_sha)
         try:
-            doc = dispatch_ledger._strict_json_loads(show_res.stdout.decode("utf-8"))
+            doc = dispatch_ledger._strict_json_loads(blob_bytes.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise MainDispatchMismatchError(
                 f"main:{rel}: invalid strict JSON in authorization file: {exc}"
@@ -630,6 +1102,10 @@ def _read_and_parse_main_authorizations(
             raise MainDispatchMismatchError(f"main:{rel}: invalid authorization_seq {seq!r}")
 
         parsed.append((rel, doc))
+    if ls_leaves != merkle_leaves:
+        raise MainDispatchMismatchError(
+            "ls-tree authorization listing diverges from hash-verified Git tree"
+        )
     return parsed
 
 
@@ -751,11 +1227,16 @@ def _verify_targets_against_main(
         expected_main_commit=expected_main_commit,
     )
 
+    object_dirs = _verify_git_repo_integrity(repo_root)
     main_commit = _resolve_main_commit(repo_root)
     if main_commit != expected_main_commit:
         raise MainDispatchMismatchError(
             f"{MAIN_REF!r} resolved to {main_commit}, expected {expected_main_commit}"
         )
+    tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
+    root_tree_oid = _extract_verified_root_tree(
+        repo_root, object_dirs, main_commit, tree_cache
+    )
     total_checked = 0
     file_results: list[dict[str, Any]] = []
     seen_rel_paths: set[str] = set()
@@ -772,6 +1253,9 @@ def _verify_targets_against_main(
             main_commit,
             rel_path,
             required=(authorization_seq >= 2 and target.required_on_main),
+            object_dirs=object_dirs,
+            root_tree_oid=root_tree_oid,
+            tree_cache=tree_cache,
         )
         main_bytes = b"" if main_blob is None else main_blob
         main_prior, _main_rows = _parse_dispatch_lines(
@@ -913,7 +1397,7 @@ class GuardedDispatchGate:
         repo_root: Path,
         expected_main_commit: str,
     ) -> None:
-        if not isinstance(inner_gate, dispatch_ledger.HardStopDispatchLedger):
+        if not isinstance(inner_gate, _dispatch_ledger_classes("HardStopDispatchLedger")):
             raise TypeError(
                 "inner_gate must be a dispatch_ledger.HardStopDispatchLedger instance"
             )
@@ -961,6 +1445,56 @@ class GuardedDispatchGate:
     def unregister_proxy(self, proxy_id: str) -> None:
         self._inner_gate.unregister_proxy(proxy_id)
 
+    def ledger_stop_snapshot(self) -> tuple[bool, str | None]:
+        """Read (stopped, stop_reason) atomically under the inner ledger lock."""
+        inner = self._inner_gate
+        with inner._lock:
+            return bool(inner.stopped), inner.stop_reason
+
+    def recorded_arm_run_ids(self) -> frozenset[str]:
+        """Return all arm_run_id values recorded in ledger rows or inflight entries."""
+        inner = self._inner_gate
+        with inner._lock:
+            ids: set[str] = set()
+            for row in inner._rows:
+                val = row.get("arm_run_id")
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            for row in inner._prior_external_rows:
+                val = row.get("arm_run_id")
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            for entry in inner._inflight.values():
+                val = getattr(entry, "arm_run_id", None)
+                if isinstance(val, str) and val:
+                    ids.add(val)
+            return frozenset(ids)
+
+    def arm_spend_summary(self, arm_run_ids: Sequence[str]) -> dict[str, int]:
+        """Sum settled spend and request counts for matching arm_run_id values under the ledger lock."""
+        target = {str(x) for x in arm_run_ids if isinstance(x, str) and x}
+        inner = self._inner_gate
+        cost_usd_micros = 0
+        row_count = 0
+        usage_incomplete = 0
+        with inner._lock:
+            for row in (*inner._rows, *inner._prior_external_rows):
+                if not isinstance(row, Mapping):
+                    continue
+                if row.get("arm_run_id") not in target:
+                    continue
+                row_count += 1
+                settled = row.get("settled_usd_micros")
+                if type(settled) is int and settled >= 0:
+                    cost_usd_micros += settled
+                if row.get("terminal_reason") in ("usage_incomplete", "no_response"):
+                    usage_incomplete += 1
+        return {
+            "cost_usd_micros": cost_usd_micros,
+            "row_count": row_count,
+            "usage_incomplete_requests": usage_incomplete,
+        }
+
     def _verify_inner_ledger_matches_disk(
         self, proxy_rows_by_resolved: dict[Path, list[dict[str, Any]]]
     ) -> None:
@@ -972,7 +1506,7 @@ class GuardedDispatchGate:
                 )
             try:
                 inner._verify_pinned_locked(inner._pinned_dispatches, "dispatches.jsonl")
-            except dispatch_ledger.LedgerError as exc:
+            except _dispatch_ledger_classes("LedgerError") as exc:
                 raise MainDispatchMismatchError(
                     f"inner ledger pinned dispatches.jsonl changed on disk: {exc}"
                 ) from exc
@@ -1023,7 +1557,7 @@ class GuardedDispatchGate:
         with self._guard_lock:
             if not self._verified:
                 if self._refusal_error is not None:
-                    return metering_proxy.PreForwardDecision(
+                    return _active_metering_proxy().PreForwardDecision(
                         allowed=False,
                         http_status=self._refusal_status,
                         reason=self._refusal_reason,
@@ -1049,7 +1583,7 @@ class GuardedDispatchGate:
                     self._refusal_error = exc
                     self._refusal_reason = "main_dispatch_unreadable"
                     self._refusal_status = 403
-                    return metering_proxy.PreForwardDecision(
+                    return _active_metering_proxy().PreForwardDecision(
                         allowed=False,
                         http_status=403,
                         reason=self._refusal_reason,
@@ -1058,7 +1592,7 @@ class GuardedDispatchGate:
                     self._refusal_error = exc
                     self._refusal_reason = "main_dispatch_mismatch"
                     self._refusal_status = 403
-                    return metering_proxy.PreForwardDecision(
+                    return _active_metering_proxy().PreForwardDecision(
                         allowed=False,
                         http_status=403,
                         reason=self._refusal_reason,
@@ -1067,7 +1601,7 @@ class GuardedDispatchGate:
                     self._refusal_error = exc
                     self._refusal_reason = "main_dispatch_verify_error"
                     self._refusal_status = 503
-                    return metering_proxy.PreForwardDecision(
+                    return _active_metering_proxy().PreForwardDecision(
                         allowed=False,
                         http_status=503,
                         reason=self._refusal_reason,

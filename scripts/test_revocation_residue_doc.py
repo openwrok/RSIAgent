@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADING = "## What a revocation leaves behind"
+SCRUB_HEADING = "## Physical erasure boundary of `rsia restore-scrub`"
 
 # Each paragraph and every name it puts in backticks.
 TABLES = {
@@ -54,15 +55,15 @@ KEPT_BESIDES_THE_LIST = {
 # Not a table or a column: a field of a stored body, a record format, a host's field.
 OTHER = {
     "Cleared": {"goal"},
-    "Kept, without text": {"rsia.memory_acceptance.v1"},
+    "Kept, without text": {"rsia.memory_acceptance.v1", "ingest_trace"},
     "Copies outside the engine": {"transcript_path"},
 }
 
 
-def section(text):
-    if text.count(HEADING + "\n") != 1:
-        raise ValueError("the section is not there exactly once")
-    return text.split(HEADING + "\n")[1].split("\n## ")[0]
+def section(text, heading=HEADING):
+    if text.count(heading + "\n") != 1:
+        raise ValueError(f"the section {heading!r} is not there exactly once")
+    return text.split(heading + "\n")[1].split("\n## ")[0]
 
 
 def paragraphs(text):
@@ -90,7 +91,9 @@ def schema():
 
 class RevocationResidueDoc(unittest.TestCase):
     def setUp(self):
-        self.section = section((ROOT / "docs/operations.md").read_text(encoding="utf-8"))
+        doc = (ROOT / "docs/operations.md").read_text(encoding="utf-8")
+        self.section = section(doc, HEADING)
+        self.scrub_section = section(doc, SCRUB_HEADING)
 
     def test_each_paragraph_names_its_tables_and_columns_and_no_others(self):
         want = {
@@ -133,6 +136,51 @@ class RevocationResidueDoc(unittest.TestCase):
     def test_complete_is_not_said_to_erase_the_disk(self):
         text = " ".join(self.section.split())
         self.assertIn("**It does not mean that the text is gone from the disk.**", text)
+        self.assertIn(
+            "replaying `ingest_trace` with the same idempotency key returns that stored first response and does not reflect subsequent revocations",
+            text,
+        )
+        self.assertIn(
+            "Revoking a single memory record directly does not guarantee clearing code-round patches written in the same ingest; to clear every patch of that run, revoke the service run itself.",
+            text,
+        )
+
+    def test_restore_scrub_physical_erasure_boundary_is_stated(self):
+        text = " ".join(self.scrub_section.split())
+        self.assertIn("`PRAGMA secure_delete = ON`", text)
+        self.assertIn("`VACUUM`", text)
+        self.assertIn("`PRAGMA wal_checkpoint(TRUNCATE)`", text)
+        self.assertIn(
+            "raw bytes of the three SQLite files inside the restored data directory (the main database file, `-wal`, and `-shm`)",
+            text,
+        )
+        self.assertIn("older backup files", text)
+        self.assertIn("physical storage-device", text)
+        self.assertIn("free pages left behind by routine online revocation cleanup", text)
+        # Operational requirements: every restore (including zero new revocations),
+        # in-DB marker, epoch rotation, --rsia-bin / RSIA_BIN / --defer-scrub /
+        # --scrub-timeout, manual command, and leftover .dest.restore-* staging dirs.
+        self.assertIn("including restores with zero new revocations", text)
+        self.assertIn("`PRAGMA user_version = 1`", text)
+        self.assertIn("`bank_epoch_id`", text)
+        self.assertIn("`--rsia-bin /path/to/rsia`", text)
+        self.assertIn("`RSIA_BIN=/path/to/rsia`", text)
+        self.assertIn("`--defer-scrub`", text)
+        self.assertIn("`--scrub-timeout <seconds>`", text)
+        self.assertIn("rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>", text)
+        self.assertIn("`.dest.restore-*`", text)
+
+        known_limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
+        self.assertIn("including restores with zero new revocations", known_limits)
+        self.assertIn("`PRAGMA user_version = 1`", known_limits)
+        self.assertIn("`--rsia-bin <path/to/rsia>`", known_limits)
+        self.assertIn("`RSIA_BIN=<path/to/rsia>`", known_limits)
+        self.assertIn("`--defer-scrub`", known_limits)
+        self.assertIn("`bank_epoch_id`", known_limits)
+        self.assertIn(
+            "rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>",
+            known_limits,
+        )
 
     def test_a_lost_or_foreign_name_is_seen(self):
         for old, new in [
@@ -143,6 +191,38 @@ class RevocationResidueDoc(unittest.TestCase):
             changed = self.section.replace(old, new)
             self.assertNotEqual(changed, self.section, old)
             self.assertNotEqual(paragraphs(changed), paragraphs(self.section), old)
+
+    def test_memory_cleanup_doc_states_prior_retention_and_backup_restore_behavior(self):
+        ops = (ROOT / "docs/operations.md").read_text(encoding="utf-8")
+        heading = "## Memory cleanup (`memory.cleanup.run`)"
+        self.assertEqual(ops.count(heading + "\n"), 1)
+        body = " ".join(ops.split(heading + "\n")[1].split("\n## ")[0].split())
+        self.assertIn(
+            "if an earlier cleanup ran with a shorter `receipt_retention_days`, idle archiving only sees the recall receipts that still remain.",
+            body,
+        )
+        self.assertIn("`backup.create` (`Store::backup`) backs up only `rsia.sqlite3` and `blobs/` and excludes `exports/`", body)
+        self.assertIn("`scripts/restore_backup.py` refuses backup directories containing `exports/`", body)
+        self.assertIn(
+            "contain at least every deleted recall receipt and may also contain receipts that remain in the database if the process exited before commit; whether a receipt is still in the database is authoritative",
+            body,
+        )
+        self.assertIn(
+            "same recall receipt may appear across export files from different jobs; deduplicate exported records by `receipt_id`",
+            body,
+        )
+        self.assertIn(
+            "last line of an export file may be incomplete; discard a trailing line that fails to parse",
+            body,
+        )
+        self.assertIn(
+            "When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`",
+            body,
+        )
+        self.assertIn(
+            "Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired",
+            body,
+        )
 
 
 if __name__ == "__main__":

@@ -740,6 +740,16 @@ impl ReleaseStore {
             ));
         }
         candidate.current()?;
+        let edit_manifest_digest = candidate.edit_manifest_digest()?;
+        session
+            .verify_candidate_projection_manifest(
+                ctx,
+                &candidate.id,
+                &candidate.parent_digest,
+                &candidate.bundle_digest,
+                &edit_manifest_digest,
+            )
+            .await?;
         let view = read.current_view()?.clone();
         validate_derived_report_storage_binding(&mut session, ctx, &view).await?;
         let pointer = load_pointer(&mut session, ctx, &candidate.profile_id).await?;
@@ -789,6 +799,191 @@ impl ReleaseStore {
         session.audit(ctx, "release.approve", &release.id).await?;
         session.commit().await?;
         Ok(release)
+    }
+
+    pub(crate) async fn approve_verified_with_expectations(
+        ctx: &Context,
+        store: &Store,
+        candidate_id: &str,
+        report_id: &str,
+        expectations: &ApprovalExpectations,
+    ) -> std::result::Result<PersistentRelease, ApprovalFailure> {
+        ctx.require(&[Role::Admin])
+            .map_err(ApprovalFailure::Other)?;
+        identifier(candidate_id).map_err(ApprovalFailure::Other)?;
+        identifier(report_id).map_err(ApprovalFailure::Other)?;
+        let mut session = store.session().await.map_err(ApprovalFailure::Other)?;
+        let candidate: ReadCandidate = session
+            .need(ctx, "artifact", candidate_id)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        if candidate.proposer_actor == ctx.actor() {
+            return Err(ApprovalFailure::Other(Error::Forbidden));
+        }
+        crate::boxed(|| validate_read_candidate_sources(&mut session, ctx, &candidate))
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        let read = crate::boxed(|| {
+            crate::streaming_evaluator::read_verified_formal_report_in_session(
+                ctx,
+                &mut session,
+                report_id,
+            )
+        })
+        .await
+        .map_err(ApprovalFailure::Other)?;
+        validate_read_verified_report_identity(&candidate, read.historical_view())
+            .map_err(ApprovalFailure::Other)?;
+        validate_read_approval_actor(ctx, &candidate, read.historical_view())
+            .map_err(ApprovalFailure::Other)?;
+        if !candidate.is_current() {
+            return Err(ApprovalFailure::Other(Error::Conflict(
+                "source_legacy: formal report is not Current input".into(),
+            )));
+        }
+        candidate.current().map_err(ApprovalFailure::Other)?;
+        let view = read.current_view().map_err(ApprovalFailure::Other)?.clone();
+        validate_derived_report_storage_binding(&mut session, ctx, &view)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+
+        // Step (2): recompute edit_manifest_digest from stored candidate bundle
+        // inside the approval transaction, cross-check any projected candidate
+        // row, and verify all three digests (plan2:AM-05, plan2:D-75, plan2:AM-40, plan2:D-74).
+        let edit_manifest_digest = candidate
+            .edit_manifest_digest()
+            .map_err(ApprovalFailure::Other)?;
+        session
+            .verify_candidate_projection_manifest(
+                ctx,
+                &candidate.id,
+                &candidate.parent_digest,
+                &candidate.bundle_digest,
+                &edit_manifest_digest,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        if expectations.expected_bundle_digest != candidate.bundle_digest
+            || expectations.expected_edit_manifest_digest != edit_manifest_digest
+            || expectations.expected_report_digest != view.report_digest
+        {
+            return Err(ApprovalFailure::MaterialMismatch);
+        }
+
+        let release_id = format!(
+            "release-{}",
+            &fingerprint(&(candidate_id, report_id, &view.report_digest))
+                .map_err(ApprovalFailure::Other)?[..32]
+        );
+        let proposed = PersistentRelease {
+            id: release_id.clone(),
+            schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+            candidate_id: candidate.id.clone(),
+            bundle_digest: candidate.bundle_digest.clone(),
+            environment_digest: candidate.environment_digest.clone(),
+            profile_id: candidate.profile_id.clone(),
+            parent_digest: candidate.parent_digest.clone(),
+            baseline_bundle_digest: view.baseline_bundle_digest.clone(),
+            report_id: view.report_id,
+            report_digest: view.report_digest,
+            proposer_actor: candidate.proposer_actor.clone(),
+            evaluator_actor: view.evaluator_actor,
+            approved_by: ctx.actor().into(),
+            expected_parent_release_id: expectations.expected_active_release_id.clone(),
+            expected_pointer_epoch: expectations.expected_pointer_epoch,
+            state: PersistentReleaseState::Approved,
+        };
+
+        // Step (3): existing release idempotency replay vs conflict; never re-compare
+        // against the current pointer on replay, and perform zero writes (plan2:UV-37).
+        if let Some(existing) = session
+            .get::<PersistentRelease>(ctx, "release", &release_id)
+            .await
+            .map_err(ApprovalFailure::Other)?
+        {
+            if !same_release_approval_identity(&existing, &proposed)
+                || existing.expected_parent_release_id != expectations.expected_active_release_id
+                || existing.expected_pointer_epoch != expectations.expected_pointer_epoch
+            {
+                return Err(ApprovalFailure::IdempotencyConflict);
+            }
+            require_body_content_witness(
+                &mut session,
+                ctx,
+                "release",
+                &existing.id,
+                &existing,
+                Role::Admin,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+            require_body_witness(
+                &mut session,
+                ctx,
+                "release",
+                &existing.id,
+                &existing,
+                Role::Admin,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+            crate::boxed(|| {
+                crate::formal_authority::verify_parent_approval_exists_in_session(
+                    &mut session,
+                    ctx,
+                    &existing,
+                )
+            })
+            .await
+            .map_err(ApprovalFailure::Other)?;
+            return Ok(existing);
+        }
+
+        // Step (4): new release requires caller-supplied active release id and
+        // pointer epoch to match the current pointer (plan2:UV-37).
+        let pointer = load_pointer(&mut session, ctx, &candidate.profile_id)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        if pointer.active_release_id != expectations.expected_active_release_id
+            || pointer.epoch != expectations.expected_pointer_epoch
+        {
+            return Err(ApprovalFailure::PointerMoved);
+        }
+
+        // Step (5): persist the approved release with the caller-confirmed
+        // superseded release and pointer epoch.
+        crate::boxed(|| write_release_state(&mut session, ctx, &proposed))
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        crate::boxed(|| {
+            crate::formal_authority::record_parent_approval(&mut session, ctx, &proposed)
+        })
+        .await
+        .map_err(ApprovalFailure::Other)?;
+        session
+            .put_edge(ctx, "release", &proposed.id, "artifact", &candidate.id)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        session
+            .put_edge(
+                ctx,
+                "release",
+                &proposed.id,
+                "artifact",
+                &crate::streaming_evaluator::storage_id(
+                    "formal_evaluation_v2",
+                    &proposed.report_id,
+                )
+                .map_err(ApprovalFailure::Other)?,
+            )
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        session
+            .audit(ctx, "release.approve", &proposed.id)
+            .await
+            .map_err(ApprovalFailure::Other)?;
+        session.commit().await.map_err(ApprovalFailure::Other)?;
+        Ok(proposed)
     }
 
     pub async fn advance_canary(
@@ -859,6 +1054,28 @@ impl ReleaseStore {
         Ok(release)
     }
 
+    /// Verifies the stored Admin content witness and registered principal
+    /// authority for a persisted release record without mutating store state
+    /// (plan2:MT-22).
+    pub async fn verify_release_content_witness(
+        ctx: &Context,
+        store: &Store,
+        release: &PersistentRelease,
+    ) -> Result<()> {
+        let mut session = store.session().await?;
+        require_body_witness(
+            &mut session,
+            ctx,
+            "release",
+            &release.id,
+            release,
+            Role::Admin,
+        )
+        .await?;
+        session.commit().await?;
+        Ok(())
+    }
+
     pub async fn register_host_surface(
         ctx: &Context,
         store: &Store,
@@ -923,16 +1140,38 @@ impl ReleaseStore {
         registration: HostSurfaceRegistrationV2,
         predecessor_surface_id: Option<String>,
     ) -> Result<HostSurfaceRecordV2> {
+        let mut session = store.session().await?;
+        let record = Self::register_host_surface_from_source_in_session(
+            ctx,
+            &mut session,
+            id,
+            source,
+            registration,
+            predecessor_surface_id,
+        )
+        .await?;
+        session.commit().await?;
+        Ok(record)
+    }
+
+    pub(crate) async fn register_host_surface_from_source_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        id: &str,
+        source: ReviewedHostSourceEnvelopeV1,
+        registration: HostSurfaceRegistrationV2,
+        predecessor_surface_id: Option<String>,
+    ) -> Result<HostSurfaceRecordV2> {
         ctx.require(&[Role::Admin])?;
         identifier(id)?;
         let (manifest, extracted_typed) = host_surface_v2_from_source(&source, &registration)?;
-        crate::hosts::validate_registerable_host_v2(&manifest.host, &manifest.host_version)?;
+        reject_uncertified_host_prefix(&manifest.host)?;
+        crate::hosts::validate_registerable_or_certified_host_v2(session, ctx, &manifest).await?;
         if predecessor_surface_id.as_deref() == Some(id) {
             return Err(Error::Conflict("self predecessor".into()));
         }
-        let mut session = store.session().await?;
         let predecessor = match predecessor_surface_id.as_deref() {
-            Some(id) => Some(load_host_surface_predecessor_v2(&mut session, ctx, id).await?),
+            Some(id) => Some(load_host_surface_predecessor_v2(session, ctx, id).await?),
             None => None,
         };
         if predecessor
@@ -980,8 +1219,7 @@ impl ReleaseStore {
                     "host surface id reused with different content".into(),
                 ));
             }
-            let existing = validate_host_surface_v2_live_in_session(&mut session, ctx, id).await?;
-            session.commit().await?;
+            let existing = validate_host_surface_v2_live_in_session(session, ctx, id).await?;
             return Ok(existing);
         }
         validate_host_surface_v2_new_use(&record.manifest)?;
@@ -997,10 +1235,397 @@ impl ReleaseStore {
                 .put_edge(ctx, "artifact", id, "artifact", predecessor_id)
                 .await?;
         }
-        crate::formal_authority::attest_content(&mut session, ctx, "artifact", id, &record).await?;
+        crate::formal_authority::attest_content(session, ctx, "artifact", id, &record).await?;
         session.audit(ctx, "host_surface.register", id).await?;
-        session.commit().await?;
         Ok(record)
+    }
+
+    /// Validates a `host_surface.register` admission request without writing
+    /// any rows (plan2:D-57, plan2:AM-41, plan2:H2-10, plan2:D-121, plan2:MT-07).
+    pub(crate) async fn validate_host_surface_register_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        source: &ReviewedHostSourceEnvelopeV1,
+        registration: &HostSurfaceRegistrationV2,
+        certification: Option<&serde_json::Value>,
+        approval_presence: crate::host_certification::ApprovalPresence,
+    ) -> Result<()> {
+        ctx.require(&[Role::Admin])?;
+        let (manifest, extracted_typed) = host_surface_v2_from_source(source, registration)?;
+        reject_uncertified_host_prefix(&manifest.host)?;
+        match certification {
+            None => {
+                crate::hosts::validate_registerable_host_v2(&manifest.host, &manifest.host_version)
+                    .map_err(|_| {
+                        Error::Conflict(crate::host_certification::HOST_SURFACE_REJECTED.into())
+                    })?;
+                Ok(())
+            }
+            Some(cert_value) => {
+                let _cert = validate_certification_admission_in_session(
+                    ctx,
+                    session,
+                    &manifest,
+                    &extracted_typed,
+                    cert_value,
+                    approval_presence,
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Atomically validates and writes a `rsia.host_certification.v1` artifact
+    /// and its `HostSurfaceRecordV2` in one SQLite write transaction
+    /// (plan2:D-57, plan2:AM-41, plan2:H2-10, plan2:MT-07).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_certified_host_surface_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        id: &str,
+        source: ReviewedHostSourceEnvelopeV1,
+        registration: HostSurfaceRegistrationV2,
+        predecessor_surface_id: Option<String>,
+        certification_value: &serde_json::Value,
+        approval_presence: crate::host_certification::ApprovalPresence,
+        fail_after_certification: bool,
+    ) -> Result<(
+        HostSurfaceRecordV2,
+        crate::host_certification::HostCertificationV1,
+    )> {
+        ctx.require(&[Role::Admin])?;
+        identifier(id)?;
+        let (manifest, extracted_typed) = host_surface_v2_from_source(&source, &registration)?;
+        reject_uncertified_host_prefix(&manifest.host)?;
+        let cert = validate_certification_admission_in_session(
+            ctx,
+            session,
+            &manifest,
+            &extracted_typed,
+            certification_value,
+            approval_presence,
+        )
+        .await?;
+        if predecessor_surface_id.as_deref() == Some(id) {
+            return Err(Error::Conflict("self predecessor".into()));
+        }
+        let predecessor = match predecessor_surface_id.as_deref() {
+            Some(pred_id) => Some(load_host_surface_predecessor_v2(session, ctx, pred_id).await?),
+            None => None,
+        };
+        if predecessor
+            .as_ref()
+            .is_some_and(|previous| previous.host() != manifest.host)
+        {
+            return Err(Error::Conflict(
+                "host surface predecessor belongs to another host".into(),
+            ));
+        }
+        let upgrade_diff = host_surface_upgrade_diff_v2(
+            &manifest,
+            predecessor.as_ref().map(|value| value.manifest()),
+        )?;
+        let record = HostSurfaceRecordV2 {
+            id: id.into(),
+            schema_version: HOST_SURFACE_RECORD_SCHEMA_V2.into(),
+            manifest_digest: fingerprint(&manifest)?,
+            source,
+            extracted: extracted_typed
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            extracted_typed,
+            manifest,
+            predecessor_surface_id,
+            upgrade_diff,
+        };
+        validate_host_record_v2_source(&record)?;
+        validate_host_surface_v2_predecessor(&record, predecessor.as_ref())?;
+        let raw = serde_json::to_string(&record).map_err(|_| Error::Internal)?;
+        evo_core::contract::decode_host_surface_record_v2_json(&raw)?;
+        let surface_exists = if let Some(existing) = session
+            .get::<serde_json::Value>(ctx, "artifact", id)
+            .await?
+        {
+            let existing: HostSurfaceRecordV2 = serde_json::from_value(existing).map_err(|_| {
+                Error::Conflict("host surface id reused with different content".into())
+            })?;
+            if fingerprint(&existing)? != fingerprint(&record)? {
+                return Err(Error::Conflict(
+                    "host surface id reused with different content".into(),
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        validate_host_surface_v2_new_use(&record.manifest)?;
+        if !surface_exists {
+            session
+                .admit_capacity(&[(evo_core::capacity::CapacityItem::HostSurface, 1)])
+                .await?;
+        }
+        // Write the immutable Admin-witnessed certification record first, then
+        // the host surface record, inside this single SQLite transaction.
+        session
+            .put(ctx, "artifact", &cert.id, ctx.actor(), &cert)
+            .await?;
+        crate::formal_authority::attest_content(session, ctx, "artifact", &cert.id, &cert).await?;
+        session
+            .audit(ctx, "host_certification.register", &cert.id)
+            .await?;
+        if fail_after_certification {
+            return Err(Error::Conflict(
+                "injected_fault_after_certification_write".into(),
+            ));
+        }
+        if !surface_exists {
+            session
+                .put(ctx, "artifact", id, ctx.actor(), &record)
+                .await?;
+            if let Some(predecessor_id) = &record.predecessor_surface_id {
+                session
+                    .put_edge(ctx, "artifact", id, "artifact", predecessor_id)
+                    .await?;
+            }
+            crate::formal_authority::attest_content(session, ctx, "artifact", id, &record).await?;
+            session.audit(ctx, "host_surface.register", id).await?;
+            Ok((record, cert))
+        } else {
+            let existing = validate_host_surface_v2_live_in_session(session, ctx, id).await?;
+            Ok((existing, cert))
+        }
+    }
+
+    /// Loads every chain-validated, `ToolOnly`-admissible `HostSurfaceRecordV2`
+    /// in `ctx.namespace()` whose `manifest.host` is in `host_classes`, paired
+    /// with its first-seen `host_surface.register` audit sequence number
+    /// (plan2:D-59, plan2:MT-20, plan2:MT-21).
+    ///
+    /// Called only at startup or surface registration refresh, never on prepare
+    /// hot paths.
+    pub async fn list_live_host_surfaces_v2_by_class(
+        ctx: &Context,
+        store: &Store,
+        host_classes: &BTreeSet<String>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<(HostSurfaceRecordV2, i64)>>> {
+        ctx.require(&[Role::Admin])?;
+        let mut by_class: std::collections::BTreeMap<String, Vec<(HostSurfaceRecordV2, i64)>> =
+            std::collections::BTreeMap::new();
+        if host_classes.is_empty() {
+            return Ok(by_class);
+        }
+        let fs_read_caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".to_string()]),
+            granted: BTreeSet::from(["fs_read".to_string()]),
+        };
+        let mut session = store.session().await?;
+        let first_seqs = session.host_surface_register_first_seqs(ctx).await?;
+        let mut after_rowid = None;
+        let mut candidate_ids = Vec::new();
+        loop {
+            let page = session
+                .object_rows_page(ctx, "artifact", after_rowid)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                after_rowid = Some(row.rowid);
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.body) else {
+                    continue;
+                };
+                if value
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(HOST_SURFACE_RECORD_SCHEMA_V2)
+                {
+                    continue;
+                }
+                let Some(host) = value
+                    .get("manifest")
+                    .and_then(|manifest| manifest.get("host"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                if host_classes.contains(host) {
+                    candidate_ids.push(row.id);
+                }
+            }
+        }
+        for id in candidate_ids {
+            let Some(&first_seq) = first_seqs.get(&id) else {
+                continue;
+            };
+            let record =
+                match validate_host_surface_v2_live_in_session(&mut session, ctx, &id).await {
+                    Ok(record) => record,
+                    Err(err) if is_skippable_surface_refusal(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+            if validate_host_surface_v2_new_use(&record.manifest).is_err() {
+                continue;
+            }
+            if validate_host_capability_level(
+                &record.manifest,
+                &fs_read_caps,
+                CapabilityLevel::ToolOnly,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if host_classes.contains(&record.manifest.host) {
+                by_class
+                    .entry(record.manifest.host.clone())
+                    .or_default()
+                    .push((record, first_seq));
+            }
+        }
+        session.commit().await?;
+        Ok(by_class)
+    }
+
+    /// Collects Admin-witnessed, non-expired `rsia.host_certification.v1`
+    /// rankings keyed by `host_class` for every chain-validated, `ToolOnly`-
+    /// admissible `HostSurfaceRecordV2` in `ctx.namespace()` (plan2:D-57,
+    /// plan2:D-59, plan2:AM-41, plan2:H2-10).
+    ///
+    /// Paginates both surface and certification reads completely without a
+    /// 1,000-row cap, skips only deterministic per-surface refusals via
+    /// [`is_skippable_surface_refusal`], and propagates storage, clock, and
+    /// audit-chain integrity errors. Never scans the `host_surface.register`
+    /// audit log.
+    pub async fn list_certified_surface_ranks_by_class(
+        ctx: &Context,
+        store: &Store,
+        host_classes: &BTreeSet<String>,
+        now_unix_seconds: i64,
+    ) -> Result<std::collections::BTreeMap<String, Vec<crate::hosts::CertifiedSurfaceRank>>> {
+        ctx.require(&[Role::Admin])?;
+        let mut by_class: std::collections::BTreeMap<
+            String,
+            Vec<crate::hosts::CertifiedSurfaceRank>,
+        > = std::collections::BTreeMap::new();
+        if host_classes.is_empty() {
+            return Ok(by_class);
+        }
+        let fs_read_caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".to_string()]),
+            granted: BTreeSet::from(["fs_read".to_string()]),
+        };
+        let mut session = store.session().await?;
+        let mut after_rowid = None;
+        let mut candidate_ids = Vec::new();
+        loop {
+            let page = session
+                .object_rows_page(ctx, "artifact", after_rowid)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                after_rowid = Some(row.rowid);
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.body) else {
+                    continue;
+                };
+                if value
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(HOST_SURFACE_RECORD_SCHEMA_V2)
+                {
+                    continue;
+                }
+                let Some(host) = value
+                    .get("manifest")
+                    .and_then(|manifest| manifest.get("host"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                if host_classes.contains(host) {
+                    candidate_ids.push(row.id);
+                }
+            }
+        }
+        let mut cert_cache: std::collections::BTreeMap<String, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for id in candidate_ids {
+            let record =
+                match validate_host_surface_v2_live_in_session(&mut session, ctx, &id).await {
+                    Ok(record) => record,
+                    Err(err) if is_skippable_surface_refusal(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+            if validate_host_surface_v2_new_use(&record.manifest).is_err() {
+                continue;
+            }
+            if validate_host_capability_level(
+                &record.manifest,
+                &fs_read_caps,
+                CapabilityLevel::ToolOnly,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if !host_classes.contains(&record.manifest.host) {
+                continue;
+            }
+            let Some(prefix) = crate::host_certification::host_certification_prefix(
+                &record.manifest.host,
+                &record.manifest.host_version,
+            ) else {
+                continue;
+            };
+            if !cert_cache.contains_key(&prefix) {
+                let rows = session.artifacts_with_id_prefix(ctx, &prefix).await?;
+                cert_cache.insert(prefix.clone(), rows);
+            }
+            let cert_rows = cert_cache.get(&prefix).expect("cached prefix rows");
+            for (cert_id, raw_body) in cert_rows {
+                let Some(certification_n) =
+                    crate::host_certification::certification_id_n(cert_id, &prefix)
+                else {
+                    continue;
+                };
+                let Ok(cert) = crate::host_certification::HostCertificationV1::parse(raw_body)
+                else {
+                    continue;
+                };
+                if cert.id != *cert_id
+                    || cert.host_id != record.manifest.host
+                    || cert.host_class != record.manifest.host
+                    || cert.semver_exact != record.manifest.host_version
+                    || cert.manifest_digest != record.manifest_digest
+                {
+                    continue;
+                }
+                let Some((certified_at_unix, expires_at_unix)) =
+                    crate::host_certification::certification_window_seconds(&cert)
+                else {
+                    continue;
+                };
+                if !(certified_at_unix <= now_unix_seconds && now_unix_seconds < expires_at_unix) {
+                    continue;
+                }
+                if has_admin_body_witness(&mut session, ctx, "artifact", cert_id, &cert).await? {
+                    by_class
+                        .entry(record.manifest.host.clone())
+                        .or_default()
+                        .push(crate::hosts::CertifiedSurfaceRank {
+                            surface_id: record.id.clone(),
+                            certified_at_unix,
+                            expires_at_unix,
+                            certification_n,
+                        });
+                }
+            }
+        }
+        session.commit().await?;
+        Ok(by_class)
     }
 
     pub async fn prepare_run(
@@ -1461,6 +2086,16 @@ impl ReleaseStore {
         run_id: &str,
         evidence: TrustedHostExecutionEvidence,
     ) -> Result<HostApplicationRecord> {
+        Self::record_applied_request_with_attribution(ctx, store, run_id, evidence, None).await
+    }
+
+    pub async fn record_applied_request_with_attribution(
+        ctx: &Context,
+        store: &Store,
+        run_id: &str,
+        evidence: TrustedHostExecutionEvidence,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<HostApplicationRecord> {
         ctx.require(&[Role::Host])?;
         identifier(run_id)?;
         let mut session = store.session().await?;
@@ -1583,7 +2218,9 @@ impl ReleaseStore {
             .put(ctx, "receipt", &id, ctx.actor(), &record)
             .await?;
         crate::formal_authority::attest_content(&mut session, ctx, "receipt", &id, &record).await?;
-        session.audit(ctx, "release.applied_request", &id).await?;
+        session
+            .audit_with_host_attribution(ctx, "release.applied_request", &id, attribution)
+            .await?;
         crate::monitoring::record_tool_only_diagnostic_in_session(
             &mut session,
             ctx,
@@ -2005,6 +2642,9 @@ async fn write_release_content(
         .put(ctx, "release", &release.id, ctx.actor(), release)
         .await?;
     crate::formal_authority::write_content_witness(session, ctx, "release", &release.id, release)
+        .await?;
+    session
+        .sync_candidate_projection_state(ctx, &release.candidate_id)
         .await
 }
 
@@ -2035,6 +2675,110 @@ async fn require_body_witness<T: Serialize>(
             .await?;
     }
     Ok(())
+}
+
+fn reject_uncertified_host_prefix(host: &str) -> Result<()> {
+    if host.to_ascii_lowercase().starts_with("uncertified-") {
+        return Err(Error::Conflict(
+            crate::host_certification::HOST_SURFACE_REJECTED.into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn has_admin_body_witness<T: Serialize>(
+    session: &mut Session,
+    ctx: &Context,
+    kind: &str,
+    id: &str,
+    body: &T,
+) -> Result<bool> {
+    match require_body_witness(session, ctx, kind, id, body, Role::Admin).await {
+        Ok(()) => Ok(true),
+        Err(err) if is_skippable_surface_refusal(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+async fn validate_certification_admission_in_session(
+    ctx: &Context,
+    session: &mut Session,
+    manifest: &HostSurfaceManifestV2,
+    extracted_typed: &[HostSurfaceDeclarationV2],
+    cert_value: &serde_json::Value,
+    approval_presence: crate::host_certification::ApprovalPresence,
+) -> Result<crate::host_certification::HostCertificationV1> {
+    use crate::host_certification::{
+        CertificationInput, HOST_CERTIFICATION_INVALID, HOST_CERTIFICATION_SCHEMA,
+        HostCertificationV1, PriorCertification, capability_surface_from_manifest,
+        check_host_certification, host_certification_prefix,
+    };
+
+    let invalid = || Error::Conflict(HOST_CERTIFICATION_INVALID.into());
+    let raw = serde_json::to_string(cert_value).map_err(|_| invalid())?;
+    let cert = HostCertificationV1::parse(&raw).map_err(|_| invalid())?;
+    let mut prior_owned: Vec<(HostCertificationV1, bool)> = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    if let Some(prefix) = host_certification_prefix(&cert.host_id, &cert.semver_exact) {
+        for (row_id, row_body) in session.artifacts_with_id_prefix(ctx, &prefix).await? {
+            let parsed = HostCertificationV1::parse(&row_body).map_err(|_| invalid())?;
+            if parsed.id != row_id {
+                return Err(invalid());
+            }
+            let admin_witnessed =
+                has_admin_body_witness(session, ctx, "artifact", &row_id, &parsed).await?;
+            seen_ids.insert(row_id);
+            prior_owned.push((parsed, admin_witnessed));
+        }
+    }
+    if let Some(prev_id) = cert.renewal_of.iter().flatten().next()
+        && !prev_id.is_empty()
+        && !seen_ids.contains(prev_id)
+        && identifier(prev_id).is_ok()
+        && let Some(row) = session.object_row(ctx, "artifact", prev_id).await?
+    {
+        let parsed = HostCertificationV1::parse(&row.body).map_err(|_| invalid())?;
+        if parsed.id != row.id {
+            return Err(invalid());
+        }
+        let admin_witnessed =
+            has_admin_body_witness(session, ctx, "artifact", &row.id, &parsed).await?;
+        prior_owned.push((parsed, admin_witnessed));
+    }
+    let prior: Vec<PriorCertification<'_>> = prior_owned
+        .iter()
+        .map(|(record, admin_witnessed)| PriorCertification {
+            record,
+            admin_witnessed: *admin_witnessed,
+        })
+        .collect();
+    let surface = capability_surface_from_manifest(manifest, extracted_typed)?;
+    let now_unix_seconds = session.now()?;
+    check_host_certification(&CertificationInput {
+        certification: &cert,
+        manifest,
+        surface: &surface,
+        now_unix_seconds,
+        approval_presence,
+        prior: &prior,
+    })
+    .map_err(|_| invalid())?;
+    if session
+        .object_row(ctx, "artifact", &cert.id)
+        .await?
+        .is_some()
+    {
+        return Err(invalid());
+    }
+    let cert_count = session
+        .count_artifacts_by_schema_field_instance(ctx, HOST_CERTIFICATION_SCHEMA)
+        .await?;
+    if cert_count >= evo_core::capacity::MAX_HOST_CERTIFICATIONS {
+        return Err(Error::Conflict(
+            "host_certifications capacity exceeded".into(),
+        ));
+    }
+    Ok(cert)
 }
 
 async fn revalidate_release(
@@ -2221,6 +2965,19 @@ fn validate_host_surface_v2_predecessor(
     Ok(())
 }
 
+fn is_skippable_surface_refusal(err: &Error) -> bool {
+    match err {
+        Error::Invalid(_) | Error::Forbidden | Error::NotFound => true,
+        Error::Conflict(msg) => msg != "audit chain or payload mismatch",
+        Error::Capacity(_)
+        | Error::Budget
+        | Error::Cancelled
+        | Error::ClockRegressed
+        | Error::OccurrenceTimeColumnInvalid
+        | Error::Internal => false,
+    }
+}
+
 /// Iterative exact-id chain re-read: no fabricated predecessor or depth quota.
 /// A v1 terminal remains its original wire; it supplies no typed/default facts.
 pub(crate) async fn validate_host_surface_v2_live_in_session(
@@ -2249,10 +3006,12 @@ pub(crate) async fn validate_host_surface_v2_live_in_session(
                     return Err(Error::Conflict("host surface id alias".into()));
                 }
                 validate_host_record_v2_source(&record)?;
-                crate::hosts::validate_registerable_host_v2(
-                    &record.manifest.host,
-                    &record.manifest.host_version,
-                )?;
+                crate::hosts::validate_registerable_or_certified_host_v2(
+                    session,
+                    ctx,
+                    &record.manifest,
+                )
+                .await?;
                 require_body_witness(session, ctx, "artifact", &cursor, &record, Role::Admin)
                     .await?;
                 let next = record.predecessor_surface_id.clone();
@@ -3564,6 +4323,89 @@ mod tests {
         session.commit().await.unwrap();
         store.close().await;
     }
+
+    #[tokio::test]
+    async fn write_release_state_syncs_candidate_projection_transitions() {
+        let f = activation_fixture().await;
+        let bundle = f.compile(&Default::default()).await.unwrap();
+        let candidate = f.stage("cand-proj-sync", &bundle).await.unwrap();
+        let db_path = std::fs::read_dir(f._dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|path| path.extension().and_then(|s| s.to_str()) == Some("sqlite3"))
+            .unwrap();
+        let namespace = f.worker.namespace().to_owned();
+
+        let state_of = || {
+            let db_path = db_path.clone();
+            let namespace = namespace.clone();
+            let candidate_id = candidate.id.clone();
+            async move {
+                use evo_storage::sqlx::{Connection, SqliteConnection};
+                let mut conn =
+                    SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+                        .await
+                        .unwrap();
+                let state: String = evo_storage::sqlx::query_scalar(
+                    "SELECT state FROM view_candidate_index WHERE namespace=? AND candidate_id=?",
+                )
+                .bind(&namespace)
+                .bind(&candidate_id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+                state
+            }
+        };
+        assert_eq!(state_of().await, "pending");
+
+        let mut release = PersistentRelease {
+            id: "release-proj-sync".into(),
+            schema_version: PERSISTENT_RELEASE_SCHEMA.into(),
+            candidate_id: candidate.id.clone(),
+            bundle_digest: candidate.bundle_digest.clone(),
+            environment_digest: candidate.environment_digest.clone(),
+            profile_id: candidate.profile_id.clone(),
+            parent_digest: candidate.parent_digest.clone(),
+            baseline_bundle_digest: "d".repeat(64),
+            report_id: "report-proj-sync".into(),
+            report_digest: "e".repeat(64),
+            proposer_actor: candidate.proposer_actor.clone(),
+            evaluator_actor: "evaluator".into(),
+            approved_by: f.admin.actor().into(),
+            expected_parent_release_id: None,
+            expected_pointer_epoch: 0,
+            state: PersistentReleaseState::Approved,
+        };
+        for (rel_state, expected_cand_state) in [
+            (PersistentReleaseState::Approved, "approved"),
+            (PersistentReleaseState::Canary, "approved"),
+            (PersistentReleaseState::Active, "approved"),
+            (PersistentReleaseState::Superseded, "superseded"),
+            (PersistentReleaseState::Active, "approved"),
+            (PersistentReleaseState::RolledBack, "superseded"),
+        ] {
+            release.state = rel_state;
+            let mut session = f.store.session().await.unwrap();
+            write_release_content(&mut session, &f.admin, &release)
+                .await
+                .unwrap();
+            session.commit().await.unwrap();
+            assert_eq!(state_of().await, expected_cand_state);
+        }
+
+        // Uncommitted write_release_content rolls back view_candidate_index atomically.
+        release.state = PersistentReleaseState::Active;
+        {
+            let mut session = f.store.session().await.unwrap();
+            write_release_content(&mut session, &f.admin, &release)
+                .await
+                .unwrap();
+            drop(session);
+        }
+        assert_eq!(state_of().await, "superseded");
+        f.store.close().await;
+    }
 }
 
 pub const RELEASE_CANDIDATE_SCHEMA_V2: &str = "rsia.release_candidate.v2";
@@ -3705,6 +4547,17 @@ impl ReadCandidate {
         matches!(self.wire.as_ref(), ReadCandidateWire::Current(_))
     }
 
+    pub(crate) fn edit_manifest_digest(&self) -> Result<String> {
+        evo_storage::projection::candidate_edit_manifest_digest(
+            &self.bundle.schema_version,
+            &self.bundle.parent_digest,
+            &self.bundle.origins,
+            &self.bundle.skill,
+            &self.bundle.improver,
+            None,
+        )
+    }
+
     pub(crate) fn validate_content(&self) -> Result<()> {
         identifier(&self.id)?;
         identifier(&self.profile_id)?;
@@ -3761,6 +4614,85 @@ impl<'de> Deserialize<'de> for ReadCandidate {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StageCurrentMode<'a> {
+    Direct,
+    StepTerminal { job_id: &'a str },
+    SkipPrincipalForTerminalTx,
+}
+
+async fn candidate_written_by_step_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    candidate_id: &str,
+) -> Result<bool> {
+    let dependents = session.dependents(ctx, "artifact", candidate_id).await?;
+    for (src_kind, src_id) in dependents {
+        if src_kind != "job" {
+            continue;
+        }
+        let Some(row) = session.object_row(ctx, "job", &src_id).await? else {
+            continue;
+        };
+        let Ok(job) = evo_storage::decode_management_job(&row.body) else {
+            continue;
+        };
+        let identity = job.identity();
+        if identity.id == src_id
+            && matches!(identity.operation, "optimization.step" | "exploration.step")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn verify_step_producing_job_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    job_id: &str,
+) -> Result<()> {
+    identifier(job_id)?;
+    let row = session
+        .object_row(ctx, "job", job_id)
+        .await?
+        .ok_or_else(|| Error::Conflict("step candidate producing job is absent".into()))?;
+    let job = evo_storage::decode_management_job(&row.body)
+        .map_err(|_| Error::Conflict("step candidate producing job is unreadable".into()))?;
+    let identity = job.identity();
+    if identity.id != job_id
+        || !matches!(identity.operation, "optimization.step" | "exploration.step")
+    {
+        return Err(Error::Conflict(
+            "step candidate producing job has invalid operation".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovalExpectations {
+    pub expected_bundle_digest: String,
+    pub expected_edit_manifest_digest: String,
+    pub expected_report_digest: String,
+    pub expected_active_release_id: Option<String>,
+    pub expected_pointer_epoch: u64,
+}
+
+#[derive(Debug)]
+pub(crate) enum ApprovalFailure {
+    MaterialMismatch,
+    IdempotencyConflict,
+    PointerMoved,
+    Other(Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagePrincipalMode {
+    BindWorkerPrincipal,
+    SkipForTerminalTx,
+}
+
 impl ReleaseStore {
     pub async fn stage_current_bundle(
         ctx: &Context,
@@ -3777,8 +4709,99 @@ impl ReleaseStore {
         session: &mut Session,
         request: CurrentStageBundleRequest,
     ) -> Result<CurrentReleaseCandidateRecord> {
+        crate::boxed(|| {
+            Self::stage_current_bundle_with_mode(ctx, session, request, StageCurrentMode::Direct)
+        })
+        .await
+    }
+
+    /// Internal step-terminal staging helper (plan2:D-122, plan2:RV-32).
+    ///
+    /// Runs inside the caller's terminal SQLite transaction, persists the
+    /// candidate record, bundle credential, compiler binding, `view_candidate_index`
+    /// row (`state = 'pending'`, `report_id = NULL`, `report_digest = NULL`),
+    /// and the `job -> candidate` edge, while skipping formal socket principal
+    /// binding (which is added later by formal `Stage`).
+    pub(crate) async fn stage_step_candidate_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        job_id: &str,
+        request: CurrentStageBundleRequest,
+    ) -> Result<CurrentReleaseCandidateRecord> {
+        crate::boxed(|| {
+            Self::stage_current_bundle_with_mode(
+                ctx,
+                session,
+                request,
+                StageCurrentMode::StepTerminal { job_id },
+            )
+        })
+        .await
+    }
+
+    /// Internal staging helper for `optimization.step` terminal transactions on
+    /// formal instances: persists the candidate, authenticated bundle, compiler
+    /// binding, `job -> candidate` dependency edge, and `view_candidate_index`
+    /// `pending` row without binding a formal-socket Worker principal action
+    /// (plan2:RV-32, plan2:D-107).
+    #[allow(dead_code)]
+    pub(crate) async fn stage_current_bundle_for_terminal_tx_in_session(
+        ctx: &Context,
+        session: &mut Session,
+        request: CurrentStageBundleRequest,
+        job_id: &str,
+        created_at_ms: i64,
+    ) -> Result<CurrentReleaseCandidateRecord> {
+        identifier(job_id)?;
+        let candidate = crate::boxed(|| {
+            Self::stage_current_bundle_with_mode(
+                ctx,
+                session,
+                request,
+                StageCurrentMode::SkipPrincipalForTerminalTx,
+            )
+        })
+        .await?;
+        let read_cand = ReadCandidate::from_current(candidate.clone())?;
+        let edit_manifest_digest = read_cand.edit_manifest_digest()?;
+        session
+            .put_edge(ctx, "job", job_id, "artifact", &candidate.id)
+            .await?;
+        session
+            .insert_view_candidate_index_pending(
+                ctx,
+                &evo_storage::ViewCandidateIndexInsert {
+                    candidate_id: candidate.id.clone(),
+                    parent_digest: candidate.parent_digest.clone(),
+                    bundle_digest: candidate.bundle_digest.clone(),
+                    edit_manifest_digest,
+                    profile_id: candidate.profile_id.clone(),
+                    proposer_actor: candidate.proposer_actor.clone(),
+                    created_at_ms,
+                },
+            )
+            .await?;
+        Ok(candidate)
+    }
+
+    async fn stage_current_bundle_with_mode(
+        ctx: &Context,
+        session: &mut Session,
+        request: CurrentStageBundleRequest,
+        mode: StageCurrentMode<'_>,
+    ) -> Result<CurrentReleaseCandidateRecord> {
         ctx.require(&[Role::Worker, Role::Admin])?;
-        validate_current_stage_request(ctx, &request)?;
+        let principal_mode = match mode {
+            StageCurrentMode::Direct => StagePrincipalMode::BindWorkerPrincipal,
+            StageCurrentMode::StepTerminal { .. }
+            | StageCurrentMode::SkipPrincipalForTerminalTx => StagePrincipalMode::SkipForTerminalTx,
+        };
+        validate_current_stage_request_with_mode(ctx, &request, principal_mode)?;
+        if matches!(mode, StageCurrentMode::StepTerminal { .. })
+            && request.proposer_actor != ctx.actor()
+        {
+            return Err(Error::Forbidden);
+        }
         let candidate = CurrentReleaseCandidateRecord {
             id: request.candidate_id,
             schema_version: RELEASE_CANDIDATE_SCHEMA_V2.into(),
@@ -3809,6 +4832,31 @@ impl ReleaseStore {
                 "candidate id reused with different content".into(),
             ));
         }
+        match mode {
+            StageCurrentMode::Direct => {
+                // plan2:D-122 / plan2:H2-11(16): a step-shaped candidate id
+                // (`cand_` + 32 lowercase hex) is accepted by `StageCurrent`
+                // only when that candidate was already written by a step.
+                if crate::candidate_id::is_step_candidate_id_shape(&candidate.id)
+                    && (existing.is_none()
+                        || !candidate_written_by_step_in_session(session, ctx, &candidate.id)
+                            .await?)
+                {
+                    return Err(Error::Conflict(
+                        "step-shaped candidate id was not written by a step".into(),
+                    ));
+                }
+            }
+            StageCurrentMode::StepTerminal { job_id } => {
+                if !crate::candidate_id::is_step_candidate_id_shape(&candidate.id) {
+                    return Err(Error::Conflict(
+                        "step terminal candidate id must use derived step shape".into(),
+                    ));
+                }
+                verify_step_producing_job_in_session(session, ctx, job_id).await?;
+            }
+            StageCurrentMode::SkipPrincipalForTerminalTx => {}
+        }
         let binding = crate::formal_authority::resolve_current_bundle_in_session(
             session,
             ctx,
@@ -3819,13 +4867,15 @@ impl ReleaseStore {
         )
         .await?;
         validate_current_candidate_sources(session, ctx, &candidate).await?;
-        crate::formal_authority::preflight_current_candidate_principal(
-            session,
-            ctx,
-            binding.binding(),
-            &candidate,
-        )
-        .await?;
+        if principal_mode == StagePrincipalMode::BindWorkerPrincipal {
+            crate::formal_authority::preflight_current_candidate_principal(
+                session,
+                ctx,
+                binding.binding(),
+                &candidate,
+            )
+            .await?;
+        }
         crate::compiler::preflight_current_authenticated_bundle(
             session,
             ctx,
@@ -3868,13 +4918,45 @@ impl ReleaseStore {
         .await?;
         if let Some(existing) = existing {
             let existing = existing.current()?.clone();
-            crate::formal_authority::bind_current_candidate_principal_from_binding(
-                session,
-                ctx,
-                binding.binding(),
-                &existing,
-            )
-            .await?;
+            match mode {
+                StageCurrentMode::Direct => {
+                    crate::formal_authority::bind_current_candidate_principal_from_binding(
+                        session,
+                        ctx,
+                        binding.binding(),
+                        &existing,
+                    )
+                    .await?;
+                }
+                StageCurrentMode::StepTerminal { job_id } => {
+                    session
+                        .put_edge(ctx, "job", job_id, "artifact", &existing.id)
+                        .await?;
+                    let edit_manifest_digest =
+                        evo_storage::projection::candidate_edit_manifest_digest(
+                            &existing.bundle.schema_version,
+                            &existing.bundle.parent_digest,
+                            &existing.bundle.origins,
+                            &existing.bundle.skill,
+                            &existing.bundle.improver,
+                            None,
+                        )?;
+                    session
+                        .project_candidate_staged(
+                            ctx,
+                            &evo_storage::projection::CandidateProjectionInput {
+                                candidate_id: &existing.id,
+                                parent_digest: &existing.parent_digest,
+                                bundle_digest: &existing.bundle_digest,
+                                edit_manifest_digest: &edit_manifest_digest,
+                                profile_id: &existing.profile_id,
+                                proposer_actor: &existing.proposer_actor,
+                            },
+                        )
+                        .await?;
+                }
+                StageCurrentMode::SkipPrincipalForTerminalTx => {}
+            }
             return Ok(existing);
         }
         session
@@ -3929,26 +5011,60 @@ impl ReleaseStore {
         session
             .put_edge(ctx, "artifact", &candidate.id, "artifact", &binding_id)
             .await?;
-        crate::formal_authority::bind_current_candidate_principal_from_binding(
-            session,
-            ctx,
-            binding.binding(),
-            &candidate,
-        )
-        .await?;
+        match mode {
+            StageCurrentMode::Direct => {
+                crate::formal_authority::bind_current_candidate_principal_from_binding(
+                    session,
+                    ctx,
+                    binding.binding(),
+                    &candidate,
+                )
+                .await?;
+            }
+            StageCurrentMode::StepTerminal { job_id } => {
+                session
+                    .put_edge(ctx, "job", job_id, "artifact", &candidate.id)
+                    .await?;
+            }
+            StageCurrentMode::SkipPrincipalForTerminalTx => {}
+        }
+        let edit_manifest_digest = evo_storage::projection::candidate_edit_manifest_digest(
+            &candidate.bundle.schema_version,
+            &candidate.bundle.parent_digest,
+            &candidate.bundle.origins,
+            &candidate.bundle.skill,
+            &candidate.bundle.improver,
+            None,
+        )?;
+        session
+            .project_candidate_staged(
+                ctx,
+                &evo_storage::projection::CandidateProjectionInput {
+                    candidate_id: &candidate.id,
+                    parent_digest: &candidate.parent_digest,
+                    bundle_digest: &candidate.bundle_digest,
+                    edit_manifest_digest: &edit_manifest_digest,
+                    profile_id: &candidate.profile_id,
+                    proposer_actor: &candidate.proposer_actor,
+                },
+            )
+            .await?;
         session
             .audit(ctx, "release.candidate.stage", &candidate.id)
             .await?;
         Ok(candidate)
     }
 }
-fn validate_current_stage_request(
+fn validate_current_stage_request_with_mode(
     ctx: &Context,
     request: &CurrentStageBundleRequest,
+    principal_mode: StagePrincipalMode,
 ) -> Result<()> {
     identifier(&request.candidate_id)?;
     identifier(&request.proposer_actor)?;
-    if request.proposer_actor != ctx.actor() {
+    if principal_mode == StagePrincipalMode::BindWorkerPrincipal
+        && request.proposer_actor != ctx.actor()
+    {
         return Err(Error::Forbidden);
     }
     validate_digest(&request.environment_digest, "environment_digest")?;

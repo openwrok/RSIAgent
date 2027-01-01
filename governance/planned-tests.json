@@ -496,7 +496,7 @@
       "file": "crates/evo-engine/tests/service.rs",
       "function": "prepare_refuses_the_run_past_mvp_capacity_and_writes_nothing",
       "asserts": [
-        "at the present bound of 1000 the last run is admitted",
+        "at the registered bound of 10000 the last run is admitted",
         "the next one is refused with zero writes"
       ],
       "state": "present",
@@ -511,7 +511,7 @@
         "on a throwaway instance with 9999 runs a new key prepares",
         "a replayed key still succeeds at the bound"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -523,7 +523,7 @@
         "run 10001 answers 409 conflict",
         "nothing is written"
       ],
-      "state": "planned",
+      "state": "present",
       "stage": "A-1"
     },
     {
@@ -637,7 +637,7 @@
       "asserts": [
         "with the count one below 10000, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -648,7 +648,7 @@
         "with 10000 records stored, 9990 of them outside the present candidate set, the 10001st acknowledgement succeeds",
         "the same write transaction first deletes those 9990 and keeps the rest"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -659,7 +659,7 @@
         "with the bound set to 8 by the test constructor and 8 records all in the present candidate set, one more answers 409 finding_ack_capacity_exceeded",
         "zero writes"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -897,7 +897,7 @@
       "asserts": [
         "with the count one below 100, one more write succeeds"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",
@@ -908,7 +908,7 @@
         "at 100, one more write answers 409 conflict (capacity)",
         "no row is written"
       ],
-      "state": "planned"
+      "state": "present"
     },
     {
       "clause": "plan2:AM-07",

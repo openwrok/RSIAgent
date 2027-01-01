@@ -4,7 +4,7 @@ use evo_core::capacity::{CapacityConflict, CapacityItem as I, CapacityScope as S
 #[test]
 fn registered_limits_pin_all_32_items_and_owner_scopes() {
     let expected = [
-        (I::Run, 1000, S::Instance),
+        (I::Run, 10000, S::Instance),
         (I::Event, 10000, S::Instance),
         (I::Skill, 1000, S::Instance),
         (I::InflightPrepare, 5, S::Instance),
@@ -36,6 +36,7 @@ fn registered_limits_pin_all_32_items_and_owner_scopes() {
         (I::DirectionHint, 100, S::Instance),
         (I::TraceExport, 1000, S::Instance),
         (I::ImproverRelease, 100, S::Instance),
+        (I::FormalRegistrationVersion, 1000, S::Instance),
     ];
     assert_eq!(I::ALL, expected.map(|(item, _, _)| item));
     for (item, limit, scope) in expected {

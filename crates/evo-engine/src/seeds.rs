@@ -742,7 +742,6 @@ impl SeedAccess {
         watermark: u64,
     ) -> Result<bool> {
         if !matches!(self, Self::CurrentReset)
-            || record.revoke_watermark == 0
             || record.revoke_watermark > watermark
             || record.source_refs.is_empty()
         {

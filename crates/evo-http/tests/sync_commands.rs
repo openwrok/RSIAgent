@@ -137,12 +137,6 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
     let (_dir, path, app) = app().await;
     let (mut watcher, before) = watch(&path).await;
     let refused = json!({"error": {"code": "forbidden"}});
-    let wired = [
-        "memory.bank.create",
-        "memory.bank.configure",
-        "memory.bank.archive",
-        "service.routing.bind",
-    ];
     for name in command_names() {
         let uri = format!("/v1/manage/{name}");
         for token in [AGENT_TOKEN, HOST_TOKEN, EVALUATOR_TOKEN, WORKER_TOKEN] {
@@ -155,12 +149,19 @@ async fn command_role_is_checked_before_the_body_and_before_wiring() {
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), "{}").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         // A wired command refuses the empty body at its own parser.
-        let expected_empty = if wired.contains(&name) {
-            "invalid_input"
-        } else {
-            "management_operation_not_wired"
+        let code = match name {
+            "budget.root.amend"
+            | "findings.ack"
+            | "service.routing.bind"
+            | "development.edit_template.register"
+            | "development.improver_patch.register"
+            | "optimization.source_selection.grant"
+            | "memory.bank.create"
+            | "memory.bank.configure"
+            | "memory.bank.archive" => "invalid_input",
+            _ => "management_operation_not_wired",
         };
-        assert_eq!(answer, json!({"error": {"code": expected_empty}}), "{name}");
+        assert_eq!(answer, json!({"error": {"code": code}}), "{name}");
         let (status, answer) = send(&app, &uri, Some(ADMIN_TOKEN), "{not json").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         assert_eq!(
@@ -488,7 +489,7 @@ async fn memory_archive_and_cleanup_async_jobs_roundtrip_over_http() {
     assert_eq!(status, StatusCode::OK);
     let bank_id = created["bank_id"].as_str().unwrap().to_owned();
 
-    // Service-run archiving parameter stays refused before 24b with zero writes.
+    // Service-run archiving stays explicitly unwired until its dedicated engine wiring lands.
     let before_unwired = version(&mut watcher).await;
     let (status, body) = send(
         &app,
