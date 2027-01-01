@@ -117,6 +117,10 @@ fn parse(operation: &str, payload: &Value) -> std::result::Result<(String, Comma
     }
     let request_key = string(map, "request_key")?;
     identifier(request_key).map_err(|_| invalid_input())?;
+    // Kept for the disable records `rsia restore-scrub` appends itself.
+    if request_key.starts_with("restore-scrub:") {
+        return Err(invalid_input());
+    }
     let command = if operation == "memory.policy.enable" {
         let unverified_benefit = switch(map, "unverified_benefit")?;
         let form = match (map.contains_key("report_sha256"), unverified_benefit) {
@@ -291,6 +295,18 @@ async fn run_with(
     .await
 }
 
+/// Only enabling reads the approval list, so a list that cannot be read never
+/// stands in the way of a disable.
+fn approvals_for<E>(
+    operation: &str,
+    load: impl FnOnce() -> std::result::Result<Vec<MemoryPolicyApproval>, E>,
+) -> Result<Vec<MemoryPolicyApproval>> {
+    if operation == "memory.policy.disable" {
+        return Ok(Vec::new());
+    }
+    load().map_err(|_| Error::Internal)
+}
+
 pub(super) async fn run(
     ctx: &Context,
     store: &Store,
@@ -299,7 +315,7 @@ pub(super) async fn run(
     payload: Value,
     approval_presence: ApprovalPresence,
 ) -> std::result::Result<Value, CommandError> {
-    let approvals = compiled_approvals().map_err(|_| Error::Internal)?;
+    let approvals = approvals_for(operation, compiled_approvals)?;
     run_with(
         ctx,
         store,
@@ -501,6 +517,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kept.unwrap().benefit_evidence, BenefitEvidence::None);
+    }
+
+    #[test]
+    fn an_unreadable_approval_list_stops_an_enable_but_not_a_disable() {
+        assert!(matches!(
+            approvals_for(ENABLE, || Err(())),
+            Err(Error::Internal)
+        ));
+        assert_eq!(
+            approvals_for("memory.policy.disable", || Err(())).unwrap(),
+            Vec::new()
+        );
     }
 
     #[tokio::test]

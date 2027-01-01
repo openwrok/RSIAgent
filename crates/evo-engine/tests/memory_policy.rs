@@ -251,6 +251,7 @@ async fn malformed_requests_are_invalid_input_and_write_nothing() {
         without(base.clone(), "expected_policy_digest"),
         without(base.clone(), "request_key"),
         with(base.clone(), "request_key", json!("a b")),
+        with(base.clone(), "request_key", json!("restore-scrub:r1")),
         json!(null),
     ];
     for pointer in [
@@ -278,6 +279,7 @@ async fn malformed_requests_are_invalid_input_and_write_nothing() {
         with(disable("d1"), "reason", json!("a\u{0}b")),
         with(disable("d1"), "unverified_benefit", json!(true)),
         with(disable("d1"), "pointer", json!("base")),
+        with(disable("d1"), "request_key", json!("restore-scrub:r1")),
     ] {
         assert_eq!(
             f.call(&f.admin, DISABLE, payload.clone()).await,
