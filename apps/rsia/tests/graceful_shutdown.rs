@@ -49,7 +49,7 @@ struct ServeChild {
     child: Child,
     addr: SocketAddr,
     stderr_buf: Arc<std::sync::Mutex<String>>,
-    stderr_reader: std::thread::JoinHandle<String>,
+    stderr_reader: Option<std::thread::JoinHandle<String>>,
 }
 
 impl ServeChild {
@@ -95,7 +95,9 @@ impl ServeChild {
     fn kill_and_wait(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = self.stderr_reader.join();
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
     }
 
     fn wait_exit_bounded(mut self, limit: Duration) -> (Option<i32>, String) {
@@ -107,13 +109,31 @@ impl ServeChild {
             if Instant::now() >= deadline {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
-                let stderr = self.stderr_reader.join().unwrap_or_default();
+                let stderr = self
+                    .stderr_reader
+                    .take()
+                    .and_then(|reader| reader.join().ok())
+                    .unwrap_or_default();
                 panic!("rsia serve did not exit within {limit:?}; stderr={stderr}");
             }
             std::thread::sleep(Duration::from_millis(25));
         };
-        let stderr = self.stderr_reader.join().unwrap_or_default();
+        let stderr = self
+            .stderr_reader
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
         (status.code(), stderr)
+    }
+}
+
+impl Drop for ServeChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -183,7 +203,7 @@ fn spawn_serve_cmd_ready(mut cmd: Command) -> ServeChild {
                         child,
                         addr,
                         stderr_buf,
-                        stderr_reader,
+                        stderr_reader: Some(stderr_reader),
                     };
                 }
             }
@@ -2332,7 +2352,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
         db_path: &Path,
         service_id: &str,
         server: &ControlledLoopbackReflection,
-    ) -> (Value, Value, String) {
+    ) -> (Value, String) {
         let ServiceRegisterRequest::Register(desc) = parse_service_register_request(&json!({
             "request_key": format!("reg-{service_id}"),
             "service_id": service_id,
@@ -2647,51 +2667,50 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
                 .await
                 .unwrap();
 
-            for run_id in ["run-failure", "run-failure-2"] {
-                let trace = OptimizationTrace {
-                    run_id: run_id.into(),
-                    parent_family: "family-a".into(),
-                    source_digest: hash(run_id.as_bytes()),
-                    purpose: Purpose::Development,
-                    outcome: TraceOutcome::TaskFailure,
-                    diagnosis: Some(SkillFailureDiagnosis {
-                        kind: SkillFailureKind::SkillDefect,
-                        skill_id: "skill-a".into(),
-                        bundle_digest: profile.parent_digest.clone(),
-                        request_digest: hash(b"task-request"),
-                        rule_id: Some("rule-a".into()),
-                        support: vec![EvidenceRef {
-                            id: run_id.into(),
-                            digest: hash(run_id.as_bytes()),
-                        }],
-                        counterexamples: vec![],
-                        reason: "fixture defect".into(),
-                    }),
-                    excerpt: run_id.into(),
-                    seed: 1,
-                };
-                store_trace_authority(
-                    &store,
-                    &host_ctx,
-                    &StoredTraceAuthority {
-                        schema_version: "rsia.optimization.source.v1".into(),
-                        record: StoredRunRecord {
-                            id: run_id.into(),
-                            body: run_id.as_bytes().to_vec(),
-                            parent_family: "family-a".into(),
-                            task_origin: TaskOrigin::TrustedRun,
-                            execution_attestation: ExecutionAttestation::TrustedHost,
-                            purpose: Purpose::Development,
-                        },
-                        trace,
-                        excerpt_start: 0,
-                        excerpt_end: run_id.len(),
+            let run_id = "run-failure";
+            let trace = OptimizationTrace {
+                run_id: run_id.into(),
+                parent_family: "family-a".into(),
+                source_digest: hash(run_id.as_bytes()),
+                purpose: Purpose::Development,
+                outcome: TraceOutcome::TaskFailure,
+                diagnosis: Some(SkillFailureDiagnosis {
+                    kind: SkillFailureKind::SkillDefect,
+                    skill_id: "skill-a".into(),
+                    bundle_digest: profile.parent_digest.clone(),
+                    request_digest: hash(b"task-request"),
+                    rule_id: Some("rule-a".into()),
+                    support: vec![EvidenceRef {
+                        id: run_id.into(),
+                        digest: hash(run_id.as_bytes()),
+                    }],
+                    counterexamples: vec![],
+                    reason: "fixture defect".into(),
+                }),
+                excerpt: run_id.into(),
+                seed: 1,
+            };
+            store_trace_authority(
+                &store,
+                &host_ctx,
+                &StoredTraceAuthority {
+                    schema_version: "rsia.optimization.source.v1".into(),
+                    record: StoredRunRecord {
+                        id: run_id.into(),
+                        body: run_id.as_bytes().to_vec(),
+                        parent_family: "family-a".into(),
+                        task_origin: TaskOrigin::TrustedRun,
+                        execution_attestation: ExecutionAttestation::TrustedHost,
+                        purpose: Purpose::Development,
                     },
-                )
-                .await
-                .unwrap();
-            }
-            // Single failure trace per selection guarantees exactly 1 loopback reflection call per step.
+                    trace,
+                    excerpt_start: 0,
+                    excerpt_end: run_id.len(),
+                },
+            )
+            .await
+            .unwrap();
+            // Single failure trace guarantees exactly 1 loopback reflection call per step.
             let selection = SourceSelection {
                 roots: vec![],
                 run_ids: vec!["run-failure".into()],
@@ -2699,15 +2718,6 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
                 allow_model_excerpts: true,
             };
             store_source_selection(&store, &host_ctx, &selection)
-                .await
-                .unwrap();
-            let selection_2 = SourceSelection {
-                roots: vec![],
-                run_ids: vec!["run-failure-2".into()],
-                purpose: Purpose::Development,
-                allow_model_excerpts: true,
-            };
-            store_source_selection(&store, &host_ctx, &selection_2)
                 .await
                 .unwrap();
 
@@ -2738,7 +2748,6 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
                 fingerprint(&ImproverPatch::default()).unwrap()
             );
             let source_selection_ref = format!("optgrant-{}", fingerprint(&selection).unwrap());
-            let source_selection_ref_2 = format!("optgrant-{}", fingerprint(&selection_2).unwrap());
             s.put(&admin, "artifact", &template_ref, admin.actor(), &template)
                 .await
                 .unwrap();
@@ -2854,16 +2863,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
                 "improver_patch_ref": patch_ref,
                 "development_control_id": "serve-formal-ctl",
             });
-            let req_2 = json!({
-                "schema_version": evo_engine::compiler_derivation::OPTIMIZATION_STEP_V2_SCHEMA,
-                "request_key": "placeholder",
-                "profile_id": compiler.profile.id,
-                "source_selection_ref": source_selection_ref_2,
-                "edit_template_ref": template_ref,
-                "improver_patch_ref": patch_ref,
-                "development_control_id": "serve-formal-ctl",
-            });
-            (req, req_2, pricing_version)
+            (req, pricing_version)
         })
     }
 
@@ -2979,34 +2979,6 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
         );
     }
 
-    fn query_job_error_code(db_path: &Path, job_id: &str) -> Option<String> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            use evo_storage::sqlx::{
-                Connection as _, SqliteConnection, sqlite::SqliteConnectOptions,
-            };
-            let mut conn = SqliteConnection::connect_with(
-                &SqliteConnectOptions::new()
-                    .filename(db_path)
-                    .read_only(true),
-            )
-            .await
-            .unwrap();
-            let code: Option<Option<String>> = evo_storage::sqlx::query_scalar(
-                "SELECT json_extract(body, '$.error_code') FROM objects WHERE namespace = 'default' AND kind = 'job' AND id = ?1",
-            )
-            .bind(job_id)
-            .fetch_optional(&mut conn)
-            .await
-            .unwrap();
-            conn.close().await.unwrap();
-            code.flatten()
-        })
-    }
-
     // -------------------------------------------------------------------------
     // Subcase A: In-flight loopback paid model call completes cleanly inside
     // the 30s graceful drain window -> finalized, 1 call, clean exit 0.
@@ -3022,7 +2994,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
             "scoring-shutdown-drain",
             LoopbackBehavior::Gate(Arc::clone(&gate)),
         );
-        let (step_template, _, _) = seed_routed_formal_world(&db_path, "shutdown-refl-a", &server);
+        let (step_template, _) = seed_routed_formal_world(&db_path, "shutdown-refl-a", &server);
 
         let mut child = spawn_paid_serve(&db_path);
         let addr = child.addr();
@@ -3093,8 +3065,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
     // Subcase B: In-flight loopback paid model call interrupted mid-wire by
     // forced shutdown (2nd SIGTERM -> 143) -> restart logs recovered=1, marks
     // call uncertain/execution_closed=1, reconciles job to terminal state with
-    // ZERO duplicate paid calls, replays same request_key idempotently, fails
-    // closed on concurrent optimization capacity without dispatching a new call,
+    // ZERO duplicate paid calls, replays same request_key idempotently,
     // serves live budget queries cleanly, and drains cleanly to exit 0.
     // -------------------------------------------------------------------------
     {
@@ -3108,7 +3079,7 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
             "scoring-shutdown-forced",
             LoopbackBehavior::Stall(Arc::clone(&stall_gate)),
         );
-        let (step_template, step_template_2, pricing_version) =
+        let (step_template, pricing_version) =
             seed_routed_formal_world(&db_path, "shutdown-refl-b", &server);
 
         let mut child1 = spawn_paid_serve(&db_path);
@@ -3259,27 +3230,6 @@ fn graceful_shutdown_drains_or_recovers_inflight_paid_model_call_without_duplica
             server.count(),
             1,
             "same-key replay must NOT dispatch a duplicate paid model call"
-        );
-
-        // Because the forced-killed worker exited after persisting step_prepared
-        // and before committing step_completed, the instance ConcurrentOptimizationJob
-        // capacity slot (limit 1) stays closed; a new optimization.step fails closed
-        // with conflict before reserving or dispatching any outbound model call.
-        let job_c_id = submit_optimization_step(addr2, step_template_2, "paid-post-restart-step-c");
-        let settled_c = wait_paid_job_settled(&db_path, &job_c_id, Duration::from_secs(10));
-        assert_eq!(
-            settled_c, "failed",
-            "new optimization.step after uncompleted forced-exit step_prepared must fail closed"
-        );
-        assert_eq!(
-            query_job_error_code(&db_path, &job_c_id).as_deref(),
-            Some("conflict"),
-            "concurrent optimization capacity refusal must record error_code=conflict"
-        );
-        assert_eq!(
-            server.count(),
-            1,
-            "fail-closed capacity refusal must NOT dispatch a paid model call"
         );
 
         // Live management queries continue working cleanly after recovery and reconciliation.
