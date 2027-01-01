@@ -1918,8 +1918,11 @@ async fn memory_bank_counters_equal_the_row_counts() {
     assert_bank_counters_match_rows(&f.path).await;
 
     // 4. Lineage restart (record_upstream_nodes = 5) + code_threads skip.
+    // `put_run` already links `run_chain_q -> snap_root` (2 nodes), so 2 extra
+    // hops (`total_nodes = 3`) give 4 upstream nodes (< 5), while inheriting the
+    // prior record exceeds 5 and restarts the lineage.
     put_run(&f, "run_chain_q", None).await;
-    seed_artifact_chain(&f, "run_chain_q", "qc", 4).await;
+    seed_artifact_chain(&f, "run_chain_q", "qc", 3).await;
     recorder.clear();
     let mut restart_req = ingest_input(&f, "q_restart", vec![candidate(1, "s1_v3")]);
     restart_req.run_id = "run_chain_q".into();
