@@ -203,6 +203,26 @@ class RevocationResidueDoc(unittest.TestCase):
         )
         self.assertIn("`backup.create` (`Store::backup`) backs up only `rsia.sqlite3` and `blobs/` and excludes `exports/`", body)
         self.assertIn("`scripts/restore_backup.py` refuses backup directories containing `exports/`", body)
+        self.assertIn(
+            "contain at least every deleted recall receipt and may also contain receipts that remain in the database if the process exited before commit; whether a receipt is still in the database is authoritative",
+            body,
+        )
+        self.assertIn(
+            "same recall receipt may appear across export files from different jobs; deduplicate exported records by `receipt_id`",
+            body,
+        )
+        self.assertIn(
+            "last line of an export file may be incomplete; discard a trailing line that fails to parse",
+            body,
+        )
+        self.assertIn(
+            "When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`",
+            body,
+        )
+        self.assertIn(
+            "Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired",
+            body,
+        )
 
 
 if __name__ == "__main__":
