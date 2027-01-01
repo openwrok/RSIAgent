@@ -3177,7 +3177,10 @@ mod contract_source_pins {
     }
 
     /// The three files `config_precedence.v1` registrations depend on. A change
-    /// to any of them needs a new contract version, not a new digest here (plan2:D-97).
+    /// to the oracle or the target needs a new contract version (plan2:D-97).
+    /// A generator change that keeps every existing task needs only a new
+    /// digest here; registered controls must then be registered again
+    /// (plan2:A4-01).
     #[test]
     fn contract_sources_are_frozen_per_version() {
         assert_eq!(
