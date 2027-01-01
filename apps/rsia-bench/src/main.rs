@@ -1007,10 +1007,13 @@ async fn main() -> ExitCode {
     if matches!(args.first().map(String::as_str), Some("capacity")) {
         return capacity::run().await;
     }
+    if matches!(args.first().map(String::as_str), Some("cas")) {
+        return rsia_bench::cas::run(&args[1..]).await;
+    }
     let result = match args.first().map(String::as_str) {
         Some("views") => run_views_cmd(&args[1..]),
         Some("mixed") => mixed::run_mixed_cmd(&args[1..]),
-        _ => Err("usage: rsia-bench <capacity|views|mixed> [flags]".to_owned()),
+        _ => Err("usage: rsia-bench <capacity|views|mixed|cas> [flags]".to_owned()),
     };
     match result {
         Ok(code) => code,
