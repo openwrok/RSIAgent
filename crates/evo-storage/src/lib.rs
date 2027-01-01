@@ -7527,10 +7527,45 @@ impl Session {
     }
 
     pub async fn commit(self) -> Result<()> {
-        self.tx.commit().await.map_err(internal)
+        self.tx.commit().await.map_err(internal)?;
+        #[cfg(feature = "test-seams")]
+        {
+            let delay = post_commit_delays()
+                .lock()
+                .map_err(|_| Error::Internal)?
+                .remove(&(Arc::as_ptr(&self.audit_chain) as usize));
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(())
     }
     pub async fn raw_object(&mut self, ctx: &Context, kind: &str, id: &str) -> Result<Value> {
         self.need(ctx, kind, id).await
+    }
+}
+
+/// Process-local table of armed one-shot post-`COMMIT` delays keyed by the
+/// store's `audit_chain` allocation identity (`plan2:A1-05`, `plan2:D-38`,
+/// `plan2:D-104`). Compiled only under `feature = "test-seams"`.
+#[cfg(feature = "test-seams")]
+fn post_commit_delays() -> &'static std::sync::Mutex<std::collections::BTreeMap<usize, Duration>> {
+    static DELAYS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<usize, Duration>>,
+    > = std::sync::OnceLock::new();
+    DELAYS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+#[cfg(feature = "test-seams")]
+impl Store {
+    /// Arms a one-shot post-`COMMIT`-before-return delay on the next
+    /// [`Session::commit`] of this store (plan2:A1-05, plan2:D-38, plan2:D-104).
+    pub fn arm_post_commit_delay(&self, delay: Duration) -> Result<()> {
+        post_commit_delays()
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .insert(Arc::as_ptr(&self.audit_chain) as usize, delay);
+        Ok(())
     }
 }
 

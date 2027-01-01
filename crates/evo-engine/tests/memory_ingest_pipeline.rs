@@ -704,3 +704,192 @@ async fn zero_remaining_write_budget_returns_budget_exceeded_without_polling_wri
     assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 0);
     assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
 }
+
+#[tokio::test]
+async fn post_commit_timeout_returns_503_and_same_key_replay_returns_200_replayed_true() {
+    let env = setup().await;
+    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n\
+                --- a/src/lib.rs\n\
+                +++ b/src/lib.rs\n\
+                @@ -1 +1 @@\n\
+                -pub fn v() -> u32 { 1 }\n\
+                +pub fn v() -> u32 { 2 }\n";
+    let mut payload = sample_payload(
+        &env,
+        "ing-post-commit-timeout",
+        "run-with-session",
+        "@session",
+    );
+    payload["workspace_diff_attachment"] = json!({
+        "step_key": "step-post-commit-1",
+        "turn": 1,
+        "pre_tree_sha": "1".repeat(40),
+        "post_tree_sha": "2".repeat(40),
+        "worktree_side": "none",
+        "worktree_state_sha256": null,
+        "diff": diff,
+        "patch_sha256": evo_core::hash(diff.as_bytes()),
+        "exact_replayable": true,
+        "gap_reasons": []
+    });
+    let parsed = parse_ingest_request(&payload).unwrap();
+
+    // 1. Arm the test-seams-only delay after SQLite COMMIT completes, inside
+    //    the write-stage timeout window: execute_ingest_trace returns
+    //    BudgetExceeded (HTTP 503 `extraction_budget_exceeded`), while the
+    //    committed rows already exist on disk (plan2:A1-05, plan2:D-38).
+    env.service
+        .store()
+        .arm_post_commit_delay(Duration::from_millis(200))
+        .unwrap();
+    let err = execute_ingest_trace_with_permit(
+        ExtractionPermit::test_only_bypass_kill_switch(),
+        env.service.store(),
+        &env.host,
+        &env.attribution,
+        parsed.clone(),
+        Instant::now(),
+        IngestDeadlineConfig {
+            hard_deadline: Duration::from_millis(500),
+            extract_timeout: Duration::from_millis(200),
+            write_timeout: Duration::from_millis(80),
+        },
+        prepare_only_extractor,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, IngestError::BudgetExceeded),
+        "expected BudgetExceeded on post-COMMIT timeout, got {err:?}"
+    );
+    assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
+    assert_eq!(count_rows(&env.db_path, "code_threads").await, 1);
+    assert_eq!(count_rows(&env.db_path, "code_rounds").await, 1);
+    assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+
+    // 2. Same-key, same-payload replay once returns 200 with replayed=true and
+    //    zero duplicate rows across every table.
+    let replayed = execute_ingest_trace_with_permit(
+        ExtractionPermit::test_only_bypass_kill_switch(),
+        env.service.store(),
+        &env.host,
+        &env.attribution,
+        parsed.clone(),
+        Instant::now(),
+        IngestDeadlineConfig::PRODUCTION,
+        prepare_only_extractor,
+    )
+    .await
+    .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.ingest_id, "ing-post-commit-timeout");
+    assert_eq!(replayed.bank_epoch_id, env.bank_epoch_id);
+    assert!(replayed.thread_id.is_some());
+    assert_eq!(replayed.round_seq, Some(1));
+
+    // Production HostService::ingest_trace also serves the committed replay
+    // through preflight with replayed=true.
+    let replayed_prod = env
+        .service
+        .ingest_trace(&env.host, &env.attribution, parsed, Instant::now())
+        .await
+        .unwrap();
+    assert_eq!(replayed_prod, replayed);
+    assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
+    assert_eq!(count_rows(&env.db_path, "memory_records").await, 0);
+    assert_eq!(count_rows(&env.db_path, "memory_diff_events").await, 0);
+    assert_eq!(count_rows(&env.db_path, "code_threads").await, 1);
+    assert_eq!(count_rows(&env.db_path, "code_rounds").await, 1);
+    assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+
+    // 3. Same key with a different payload is refused with 409
+    //    `ingest_payload_mismatch`, zero writes.
+    let mut mutated = payload.clone();
+    mutated["trace_events"][1]["content"] = json!("test result: ok. 99 passed; 0 failed");
+    let mismatch = env
+        .service
+        .ingest_trace(
+            &env.host,
+            &env.attribution,
+            parse_ingest_request(&mutated).unwrap(),
+            Instant::now(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        mismatch,
+        IngestError::Refused(ref r) if r.code == "ingest_payload_mismatch"
+    ));
+    assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 1);
+    assert_eq!(count_rows(&env.db_path, "code_threads").await, 1);
+    assert_eq!(count_rows(&env.db_path, "code_rounds").await, 1);
+
+    // 4. Repeat with IngestDeadlineConfig::PRODUCTION (1,000 ms write budget)
+    //    to prove the production timeout bound behaves identically.
+    let mut prod_payload = sample_payload(
+        &env,
+        "ing-post-commit-prod-timeout",
+        "run-with-session",
+        "@session",
+    );
+    prod_payload["workspace_diff_attachment"] = json!({
+        "step_key": "step-post-commit-prod",
+        "turn": 1,
+        "pre_tree_sha": "3".repeat(40),
+        "post_tree_sha": "4".repeat(40),
+        "worktree_side": "none",
+        "worktree_state_sha256": null,
+        "diff": diff,
+        "patch_sha256": evo_core::hash(diff.as_bytes()),
+        "exact_replayable": true,
+        "gap_reasons": []
+    });
+    let prod_parsed = parse_ingest_request(&prod_payload).unwrap();
+    env.service
+        .store()
+        .arm_post_commit_delay(Duration::from_millis(1_150))
+        .unwrap();
+    let prod_err = execute_ingest_trace_with_permit(
+        ExtractionPermit::test_only_bypass_kill_switch(),
+        env.service.store(),
+        &env.host,
+        &env.attribution,
+        prod_parsed.clone(),
+        Instant::now(),
+        IngestDeadlineConfig::PRODUCTION,
+        prepare_only_extractor,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(prod_err, IngestError::BudgetExceeded));
+    let prod_replayed = env
+        .service
+        .ingest_trace(&env.host, &env.attribution, prod_parsed, Instant::now())
+        .await
+        .unwrap();
+    assert!(prod_replayed.replayed);
+    assert_eq!(prod_replayed.ingest_id, "ing-post-commit-prod-timeout");
+    assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 2);
+    assert_eq!(count_rows(&env.db_path, "code_threads").await, 2);
+    assert_eq!(count_rows(&env.db_path, "code_rounds").await, 2);
+    assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+
+    // 5. Delay after COMMIT returns (no in-timeout delay) keeps HTTP 200.
+    let fresh_payload = sample_payload(&env, "ing-post-return-ok", "run-with-session", "@session");
+    let fresh_resp = execute_ingest_trace_with_permit(
+        ExtractionPermit::test_only_bypass_kill_switch(),
+        env.service.store(),
+        &env.host,
+        &env.attribution,
+        parse_ingest_request(&fresh_payload).unwrap(),
+        Instant::now(),
+        IngestDeadlineConfig::PRODUCTION,
+        prepare_only_extractor,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!fresh_resp.replayed);
+    assert_eq!(count_rows(&env.db_path, "memory_ingests").await, 3);
+    assert_eq!(count_rows(&env.db_path, "root_budget_calls").await, 0);
+}

@@ -118,12 +118,32 @@ fn shipped_sources_do_not_open_a_store_with_seams() {
                 !text.contains("open_with_seams"),
                 "{relative} names open_with_seams"
             );
+            assert!(
+                !text.contains("arm_post_commit_delay"),
+                "{relative} names arm_post_commit_delay"
+            );
         } else {
             assert_eq!(
                 text.matches("open_with_seams").count(),
                 1,
                 "only the cfg-gated definition in {relative} may name open_with_seams"
             );
+            assert_eq!(
+                text.matches("arm_post_commit_delay").count(),
+                1,
+                "only the cfg-gated definition in {relative} may name arm_post_commit_delay"
+            );
+            let lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if line.contains("fn arm_post_commit_delay") {
+                    let window = lines[idx.saturating_sub(6)..idx].join("\n");
+                    assert!(
+                        window.contains("#[cfg(feature = \"test-seams\")]"),
+                        "{relative}:{} must be gated by #[cfg(feature = \"test-seams\")]",
+                        idx + 1
+                    );
+                }
+            }
         }
         if relative != "crates/evo-core/src/clock.rs" {
             assert!(
