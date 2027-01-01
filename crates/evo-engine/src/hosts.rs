@@ -452,6 +452,19 @@ pub async fn verify_host_receipt(
 
 /// Pre-validated certification ranking input for plan2:D-59 item 2 surface selection
 /// (plan2:D-59, plan2:MT-21).
+/// Limitation emitted in `Prepared.limitations` whenever a multi-identity
+/// `host_class` lacks a valid non-expired `rsia.host_certification.v1` record
+/// (plan2:MT-07).
+pub const UNCERTIFIED_HOST_LIMITATION: &str = "uncertified_host";
+
+/// Whether a multi-identity `host_class` currently resolves through a valid
+/// non-expired `rsia.host_certification.v1` record (plan2:MT-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCertificationStatus {
+    Certified,
+    Uncertified,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertifiedSurfaceRank {
     pub surface_id: String,
@@ -465,6 +478,17 @@ pub struct CertifiedSurfaceRank {
 pub enum SelectedHostSurface {
     Registered(Box<HostSurfaceRecordV2>),
     UnregisteredGateway,
+}
+
+/// Resolved active surface together with optional certification expiry timestamp
+/// and precomputed uncertified fallback so the `prepare` hot path can enforce
+/// in-process certification expiry with zero DB or audit scans (plan2:D-59,
+/// plan2:MT-07).
+#[derive(Debug, Clone)]
+pub struct ResolvedHostClassSurface {
+    pub active: SelectedHostSurface,
+    pub certified_expires_at_unix: Option<i64>,
+    pub expired_fallback: SelectedHostSurface,
 }
 
 /// Selects the single authoritative surface record `R` among chain-validated
@@ -481,6 +505,20 @@ pub fn select_latest_host_surface_v2(
     certifications: &[CertifiedSurfaceRank],
     now_unix_seconds: i64,
 ) -> Option<HostSurfaceRecordV2> {
+    select_latest_host_surface_v2_with_expiry(candidates, certifications, now_unix_seconds)
+        .map(|(record, _)| record)
+}
+
+/// Same precedence as [`select_latest_host_surface_v2`], additionally returning
+/// `Some(expires_at_unix)` when the winning record was admitted by an active
+/// `rsia.host_certification.v1` record and `None` when selected via the
+/// uncertified registration fallback (plan2:D-59, plan2:MT-07).
+#[must_use]
+pub fn select_latest_host_surface_v2_with_expiry(
+    candidates: &[(&HostSurfaceRecordV2, i64)],
+    certifications: &[CertifiedSurfaceRank],
+    now_unix_seconds: i64,
+) -> Option<(HostSurfaceRecordV2, Option<i64>)> {
     if candidates.is_empty() {
         return None;
     }
@@ -489,7 +527,7 @@ pub fn select_latest_host_surface_v2(
         .map(|(record, seq)| (record.id.as_str(), (*record, *seq)))
         .collect();
 
-    if let Some(best_certified) = certifications
+    if let Some((record, expires_at_unix)) = certifications
         .iter()
         .filter(|cert| {
             cert.certified_at_unix <= now_unix_seconds && now_unix_seconds < cert.expires_at_unix
@@ -500,17 +538,18 @@ pub fn select_latest_host_surface_v2(
                 (cert.certified_at_unix, cert.certification_n),
                 *seq,
                 *record,
+                cert.expires_at_unix,
             ))
         })
-        .max_by(|(rank_a, seq_a, rec_a), (rank_b, seq_b, rec_b)| {
+        .max_by(|(rank_a, seq_a, rec_a, _), (rank_b, seq_b, rec_b, _)| {
             rank_a
                 .cmp(rank_b)
                 .then_with(|| seq_a.cmp(seq_b))
                 .then_with(|| rec_a.id.cmp(&rec_b.id))
         })
-        .map(|(_, _, record)| record.clone())
+        .map(|(_, _, record, expires_at_unix)| (record.clone(), expires_at_unix))
     {
-        return Some(best_certified);
+        return Some((record, Some(expires_at_unix)));
     }
 
     candidates
@@ -522,7 +561,7 @@ pub fn select_latest_host_surface_v2(
         .max_by(|(rec_a, seq_a), (rec_b, seq_b)| {
             seq_a.cmp(seq_b).then_with(|| rec_a.id.cmp(&rec_b.id))
         })
-        .map(|(record, _)| (*record).clone())
+        .map(|(record, _)| ((*record).clone(), None))
 }
 
 /// Resolves the latest usable `HostSurfaceRecordV2` (or unregistered gateway
@@ -538,12 +577,36 @@ pub async fn resolve_host_surfaces_for_classes(
     certifications_by_class: &BTreeMap<String, Vec<CertifiedSurfaceRank>>,
     now_unix_seconds: i64,
 ) -> Result<BTreeMap<String, SelectedHostSurface>> {
+    let resolved = resolve_host_surfaces_with_expiry_for_classes(
+        admin,
+        store,
+        host_classes,
+        certifications_by_class,
+        now_unix_seconds,
+    )
+    .await?;
+    Ok(resolved
+        .into_iter()
+        .map(|(host_class, entry)| (host_class, entry.active))
+        .collect())
+}
+
+/// Resolves each requested `host_class` into its active surface, optional
+/// certification expiry timestamp, and precomputed uncertified fallback in a
+/// single startup/refresh pass over storage (plan2:D-59, plan2:MT-07).
+pub async fn resolve_host_surfaces_with_expiry_for_classes(
+    admin: &Context,
+    store: &Store,
+    host_classes: &BTreeSet<String>,
+    certifications_by_class: &BTreeMap<String, Vec<CertifiedSurfaceRank>>,
+    now_unix_seconds: i64,
+) -> Result<BTreeMap<String, ResolvedHostClassSurface>> {
     admin.require(&[Role::Admin])?;
     let by_class =
         ReleaseStore::list_live_host_surfaces_v2_by_class(admin, store, host_classes).await?;
     let mut resolved = BTreeMap::new();
     for host_class in host_classes {
-        let selected = match by_class.get(host_class) {
+        let entry = match by_class.get(host_class) {
             Some(entries) if !entries.is_empty() => {
                 let refs: Vec<(&HostSurfaceRecordV2, i64)> =
                     entries.iter().map(|(record, seq)| (record, *seq)).collect();
@@ -551,14 +614,32 @@ pub async fn resolve_host_surfaces_for_classes(
                     .get(host_class)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                match select_latest_host_surface_v2(&refs, certs, now_unix_seconds) {
-                    Some(record) => SelectedHostSurface::Registered(Box::new(record)),
-                    None => SelectedHostSurface::UnregisteredGateway,
+                let (active, certified_expires_at_unix) =
+                    match select_latest_host_surface_v2_with_expiry(&refs, certs, now_unix_seconds)
+                    {
+                        Some((record, expires)) => {
+                            (SelectedHostSurface::Registered(Box::new(record)), expires)
+                        }
+                        None => (SelectedHostSurface::UnregisteredGateway, None),
+                    };
+                let expired_fallback =
+                    match select_latest_host_surface_v2(&refs, &[], now_unix_seconds) {
+                        Some(record) => SelectedHostSurface::Registered(Box::new(record)),
+                        None => SelectedHostSurface::UnregisteredGateway,
+                    };
+                ResolvedHostClassSurface {
+                    active,
+                    certified_expires_at_unix,
+                    expired_fallback,
                 }
             }
-            _ => SelectedHostSurface::UnregisteredGateway,
+            _ => ResolvedHostClassSurface {
+                active: SelectedHostSurface::UnregisteredGateway,
+                certified_expires_at_unix: None,
+                expired_fallback: SelectedHostSurface::UnregisteredGateway,
+            },
         };
-        resolved.insert(host_class.clone(), selected);
+        resolved.insert(host_class.clone(), entry);
     }
     Ok(resolved)
 }

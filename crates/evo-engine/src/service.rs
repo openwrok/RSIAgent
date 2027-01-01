@@ -265,6 +265,7 @@ impl HostService {
             PrepareConfiguration::legacy(config),
             ServiceRunMeta::default(),
             crate::delivery_surface::DeliveryMode::Serve,
+            None,
         ))
         .await
     }
@@ -280,6 +281,7 @@ impl HostService {
             PrepareConfiguration::complete(config),
             ServiceRunMeta::default(),
             crate::delivery_surface::DeliveryMode::Serve,
+            None,
         ))
         .await
     }
@@ -298,12 +300,17 @@ impl HostService {
             PrepareConfiguration::complete(config),
             ServiceRunMeta::default(),
             crate::delivery_surface::DeliveryMode::StandaloneMcp,
+            None,
         ))
         .await
     }
     /// Prepares a run using a complete host configuration together with optional
     /// phase-2 run metadata (`host_class`, `ingress`, `host_registration`,
     /// `session_id`, `host_model`, `eval_arm_sha256`, plan2:ER-12, plan2:MT-21).
+    ///
+    /// Multi-identity callers (`run_meta.host_class.is_some()`) without explicit
+    /// certification default to [`crate::hosts::HostCertificationStatus::Uncertified`]
+    /// so `Prepared.limitations` carries `"uncertified_host"` (plan2:MT-07).
     pub async fn prepare_complete_with_meta(
         &self,
         caller: &Context,
@@ -311,12 +318,37 @@ impl HostService {
         config: &CompleteHostPrepareConfig,
         run_meta: ServiceRunMeta,
     ) -> Result<Prepared> {
+        let certification = run_meta
+            .host_class
+            .as_ref()
+            .map(|_| crate::hosts::HostCertificationStatus::Uncertified);
         Box::pin(self.prepare_inner(
             caller,
             request,
             PrepareConfiguration::complete(config),
             run_meta,
             crate::delivery_surface::DeliveryMode::Serve,
+            certification,
+        ))
+        .await
+    }
+    /// Prepares a multi-identity run with an explicit host-certification status
+    /// resolved from live `rsia.host_certification.v1` records (plan2:MT-07).
+    pub async fn prepare_complete_with_meta_and_certification(
+        &self,
+        caller: &Context,
+        request: evo_core::Prepare,
+        config: &CompleteHostPrepareConfig,
+        run_meta: ServiceRunMeta,
+        certification: crate::hosts::HostCertificationStatus,
+    ) -> Result<Prepared> {
+        Box::pin(self.prepare_inner(
+            caller,
+            request,
+            PrepareConfiguration::complete(config),
+            run_meta,
+            crate::delivery_surface::DeliveryMode::Serve,
+            Some(certification),
         ))
         .await
     }
@@ -365,6 +397,7 @@ impl HostService {
         config: PrepareConfiguration<'_>,
         run_meta: ServiceRunMeta,
         delivery_mode: crate::delivery_surface::DeliveryMode,
+        certification: Option<crate::hosts::HostCertificationStatus>,
     ) -> Result<Prepared> {
         self.authorize_model_caller(caller)?;
         request.validate()?;
@@ -476,6 +509,11 @@ impl HostService {
         if snapshot.delivery_environment_differs() {
             limitations
                 .push(crate::delivery_surface::EVIDENCE_ENVIRONMENT_DIFFERS_LIMITATION.into());
+        }
+        if run.host_class.is_some()
+            && certification != Some(crate::hosts::HostCertificationStatus::Certified)
+        {
+            limitations.push(crate::hosts::UNCERTIFIED_HOST_LIMITATION.into());
         }
         let prepared = Prepared {
             run,

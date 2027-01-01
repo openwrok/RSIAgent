@@ -331,8 +331,16 @@ pub struct HttpState {
     pub management: evo_engine::dispatch::ManagementDispatcher,
 }
 
-type PrepareConfigMap =
-    BTreeMap<(String, String), (CompleteHostPrepareConfig, evo_core::HostRegistration)>;
+#[derive(Clone)]
+struct CachedPrepareEntry {
+    active_config: CompleteHostPrepareConfig,
+    active_registration: evo_core::HostRegistration,
+    certified_expires_at_unix: Option<i64>,
+    expired_fallback_config: CompleteHostPrepareConfig,
+    expired_fallback_registration: evo_core::HostRegistration,
+}
+
+type PrepareConfigMap = BTreeMap<(String, String), CachedPrepareEntry>;
 
 /// Cached per-`(host_class, ingress)` prepare configurations computed once at
 /// startup and refreshed only when a new host surface is registered, so the
@@ -354,6 +362,19 @@ impl PrepareConfigTable {
         }
     }
 
+    fn registration_for_selected(
+        selected: &evo_engine::hosts::SelectedHostSurface,
+    ) -> evo_core::HostRegistration {
+        match selected {
+            evo_engine::hosts::SelectedHostSurface::Registered(_) => {
+                evo_core::HostRegistration::Registered
+            }
+            evo_engine::hosts::SelectedHostSurface::UnregisteredGateway => {
+                evo_core::HostRegistration::Unregistered
+            }
+        }
+    }
+
     /// Builds a validated table from pre-constructed `(host_class, ingress)`
     /// prepare configurations. Every entry must satisfy plan2:D-59/MT-20 invariants
     /// (`ToolOnly`, `{fs_read}`, `model_id = "disabled"`, no `uncertified-` prefix).
@@ -371,7 +392,16 @@ impl PrepareConfigTable {
             }
             evo_engine::hosts::validate_v2_prepare_config(&config)?;
             let reg = Self::infer_registration(&config);
-            with_reg.insert((host_class, ingress), (config, reg));
+            with_reg.insert(
+                (host_class, ingress),
+                CachedPrepareEntry {
+                    active_config: config.clone(),
+                    active_registration: reg,
+                    certified_expires_at_unix: None,
+                    expired_fallback_config: config,
+                    expired_fallback_registration: reg,
+                },
+            );
         }
         Ok(Self {
             entries: Arc::new(std::sync::RwLock::new(with_reg)),
@@ -388,7 +418,7 @@ impl PrepareConfigTable {
         pairs: &BTreeSet<(String, String)>,
     ) -> evo_core::Result<Self> {
         let map = Self::compute_entries(admin, store, base_profile_id, pairs).await?;
-        for ((host_class, ingress), (config, _)) in &map {
+        for ((host_class, ingress), entry) in &map {
             if !is_valid_host_class(host_class)
                 || !matches!(ingress.as_str(), "http" | "mcp_bridge")
             {
@@ -396,7 +426,8 @@ impl PrepareConfigTable {
                     "invalid (host_class, ingress) key in prepare config table".into(),
                 ));
             }
-            evo_engine::hosts::validate_v2_prepare_config(config)?;
+            evo_engine::hosts::validate_v2_prepare_config(&entry.active_config)?;
+            evo_engine::hosts::validate_v2_prepare_config(&entry.expired_fallback_config)?;
         }
         Ok(Self {
             entries: Arc::new(std::sync::RwLock::new(map)),
@@ -413,8 +444,9 @@ impl PrepareConfigTable {
         pairs: &BTreeSet<(String, String)>,
     ) -> evo_core::Result<()> {
         let map = Self::compute_entries(admin, store, base_profile_id, pairs).await?;
-        for (config, _) in map.values() {
-            evo_engine::hosts::validate_v2_prepare_config(config)?;
+        for entry in map.values() {
+            evo_engine::hosts::validate_v2_prepare_config(&entry.active_config)?;
+            evo_engine::hosts::validate_v2_prepare_config(&entry.expired_fallback_config)?;
         }
         let mut guard = self.entries.write().expect("prepare config lock poisoned");
         *guard = map;
@@ -455,9 +487,7 @@ impl PrepareConfigTable {
         store: &evo_storage::Store,
         base_profile_id: &str,
         pairs: &BTreeSet<(String, String)>,
-    ) -> evo_core::Result<
-        BTreeMap<(String, String), (CompleteHostPrepareConfig, evo_core::HostRegistration)>,
-    > {
+    ) -> evo_core::Result<PrepareConfigMap> {
         let host_classes: BTreeSet<String> = pairs.iter().map(|(hc, _)| hc.clone()).collect();
         let now = store.now()?;
         let certifications_by_class =
@@ -468,7 +498,7 @@ impl PrepareConfigTable {
                 now,
             )
             .await?;
-        let resolved = evo_engine::hosts::resolve_host_surfaces_for_classes(
+        let resolved = evo_engine::hosts::resolve_host_surfaces_with_expiry_for_classes(
             admin,
             store,
             &host_classes,
@@ -480,17 +510,9 @@ impl PrepareConfigTable {
         let mcp_source = evo_mcp::mcp_tool_source()?;
         let mut map = BTreeMap::new();
         for (host_class, ingress) in pairs {
-            let selected = resolved
+            let resolved_class = resolved
                 .get(host_class)
                 .ok_or_else(|| Error::Conflict("unresolved host class surface".into()))?;
-            let host_registration = match selected {
-                evo_engine::hosts::SelectedHostSurface::Registered(_) => {
-                    evo_core::HostRegistration::Registered
-                }
-                evo_engine::hosts::SelectedHostSurface::UnregisteredGateway => {
-                    evo_core::HostRegistration::Unregistered
-                }
-            };
             let tool_source = match ingress.as_str() {
                 "http" => http_source.clone(),
                 "mcp_bridge" => mcp_source.clone(),
@@ -500,16 +522,32 @@ impl PrepareConfigTable {
                     ));
                 }
             };
-            let config = evo_engine::hosts::build_host_prepare_config_for_ingress(
+            let active_config = evo_engine::hosts::build_host_prepare_config_for_ingress(
                 base_profile_id,
                 host_class,
                 ingress,
-                selected,
+                &resolved_class.active,
+                tool_source.clone(),
+            )?;
+            let active_registration = Self::registration_for_selected(&resolved_class.active);
+            let expired_fallback_config = evo_engine::hosts::build_host_prepare_config_for_ingress(
+                base_profile_id,
+                host_class,
+                ingress,
+                &resolved_class.expired_fallback,
                 tool_source,
             )?;
+            let expired_fallback_registration =
+                Self::registration_for_selected(&resolved_class.expired_fallback);
             map.insert(
                 (host_class.clone(), ingress.clone()),
-                (config, host_registration),
+                CachedPrepareEntry {
+                    active_config,
+                    active_registration,
+                    certified_expires_at_unix: resolved_class.certified_expires_at_unix,
+                    expired_fallback_config,
+                    expired_fallback_registration,
+                },
             );
         }
         Ok(map)
@@ -532,7 +570,42 @@ impl PrepareConfigTable {
         let guard = self.entries.read().expect("prepare config lock poisoned");
         guard
             .get(&(host_class.to_string(), ingress.to_string()))
-            .cloned()
+            .map(|entry| (entry.active_config.clone(), entry.active_registration))
+    }
+
+    /// Pure in-memory lookup evaluated against `now_unix` so short-TTL host
+    /// certifications expire in-process without DB or audit scans on the
+    /// `prepare` hot path (plan2:D-59, plan2:MT-07).
+    #[must_use]
+    pub fn get_entry_at_unix(
+        &self,
+        host_class: &str,
+        ingress: &str,
+        now_unix: i64,
+    ) -> Option<(
+        CompleteHostPrepareConfig,
+        evo_core::HostRegistration,
+        evo_engine::hosts::HostCertificationStatus,
+    )> {
+        let guard = self.entries.read().expect("prepare config lock poisoned");
+        let entry = guard.get(&(host_class.to_string(), ingress.to_string()))?;
+        match entry.certified_expires_at_unix {
+            Some(expires_at_unix) if now_unix < expires_at_unix => Some((
+                entry.active_config.clone(),
+                entry.active_registration,
+                evo_engine::hosts::HostCertificationStatus::Certified,
+            )),
+            Some(_) => Some((
+                entry.expired_fallback_config.clone(),
+                entry.expired_fallback_registration,
+                evo_engine::hosts::HostCertificationStatus::Uncertified,
+            )),
+            None => Some((
+                entry.active_config.clone(),
+                entry.active_registration,
+                evo_engine::hosts::HostCertificationStatus::Uncertified,
+            )),
+        }
     }
 
     /// Number of cached `(host_class, ingress)` configurations.
@@ -557,7 +630,7 @@ impl PrepareConfigTable {
             .read()
             .expect("prepare config lock poisoned")
             .iter()
-            .map(|(k, (cfg, _))| (k.clone(), cfg.clone()))
+            .map(|(k, entry)| (k.clone(), entry.active_config.clone()))
             .collect()
     }
 }
@@ -1297,8 +1370,10 @@ async fn prepare(
             )
             .into());
         };
-        let (config, host_registration) =
-            table.get_entry(host_class, ingress).ok_or_else(|| {
+        let now_unix = state.service.store().now()?;
+        let (config, host_registration, host_certification) = table
+            .get_entry_at_unix(host_class, ingress, now_unix)
+            .ok_or_else(|| {
                 Error::Conflict("missing prepare config for caller host_class and ingress".into())
             })?;
         evo_engine::hosts::validate_v2_prepare_config(&config)?;
@@ -1326,7 +1401,7 @@ async fn prepare(
         }
         let result = state
             .service
-            .prepare_complete_with_meta(
+            .prepare_complete_with_meta_and_certification(
                 &caller,
                 request,
                 &config,
@@ -1338,6 +1413,7 @@ async fn prepare(
                     host_model: None,
                     eval_arm_sha256: None,
                 },
+                host_certification,
             )
             .await
             .map_err(|error| prepare_error_to_http(error, PrepareProtocolVersion::V1))?;
@@ -1443,6 +1519,7 @@ async fn review(
         .authorize_review(&caller)
         .map_err(|_| HttpError::new(StatusCode::NOT_FOUND, "review_unavailable"))?;
     let value = parse_unique_value(&body, "invalid_review_payload")?;
+    reject_body_identity(&value)?;
     let request: ReviewRequest = serde_json::from_value(value)
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid_review_payload"))?;
     let response = state
