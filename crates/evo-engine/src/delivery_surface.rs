@@ -7778,4 +7778,109 @@ con.close()
             );
         }
     }
+
+    #[tokio::test]
+    async fn freeze_profile_delivery_surface_rejects_valid_record_stored_under_alias_id() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("uv42-alias-id.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx(Role::Admin, ADMIN_ACTOR);
+        let profile_id = "default--hc-a--mcp-bridge";
+        let caps = HostCapabilities {
+            available: BTreeSet::from(["fs_read".into(), "shell".into()]),
+            granted: BTreeSet::from(["fs_read".into()]),
+        };
+
+        let (rec_real, _digest_real, dep_real) =
+            make_default_delivery_record(NS, profile_id, "serve-host", caps.clone(), "proj-real");
+        let rec_real_val = serde_json::to_value(&rec_real).unwrap();
+        put_attested_admin_artifact(&store, &admin, &rec_real.id, &rec_real_val).await;
+        put_delivery_selection(&store, &admin, profile_id, &rec_real.id).await;
+
+        // Store the exact valid DeliverySurfaceRecordV1 JSON under a distinct
+        // objects.id alias key with a matching Admin content witness on that
+        // alias key. Every other step (d), witness, StrictJsonValue,
+        // validate(), content_digest, (f) profile_id, (g) selection.record_id,
+        // and (h) host_capabilities passes, isolating step (e)'s
+        // `record.id != dep.id` guard.
+        let alias_id = format!("delivery-surface-{}", d("alias-storage-key"));
+        assert_ne!(alias_id, rec_real.id);
+        {
+            let mut s = store.session().await.unwrap();
+            let placeholder = json!({
+                "id": alias_id,
+                "schema_version": "rsia.note.v1",
+            });
+            s.put(&admin, "artifact", &alias_id, admin.actor(), &placeholder)
+                .await
+                .unwrap();
+            attest_content(&mut s, &admin, "artifact", &alias_id, &rec_real_val)
+                .await
+                .unwrap();
+            s.commit().await.unwrap();
+        }
+        store.close().await;
+
+        let alias_body = serde_json::to_string(&rec_real_val).unwrap();
+        let script = r#"
+import sqlite3, sys
+db, ns, kind, oid, body = sys.argv[1:6]
+con = sqlite3.connect(db)
+con.execute("PRAGMA ignore_check_constraints = ON")
+cur = con.execute("UPDATE objects SET body=? WHERE namespace=? AND kind=? AND id=?", (body, ns, kind, oid))
+assert cur.rowcount == 1, f"expected 1 updated row, got {cur.rowcount}"
+con.commit()
+con.close()
+"#;
+        let out = Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                script,
+                db_path.to_str().unwrap(),
+                NS,
+                "artifact",
+                &alias_id,
+                &alias_body,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite alias-id overwrite failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let dep_alias = TypedContentRef {
+            kind: "artifact".into(),
+            id: alias_id,
+            schema_version: DELIVERY_SURFACE_SCHEMA.into(),
+            content_digest: dep_real.content_digest,
+        };
+        let profile_alias = make_delivery_surface_test_profile(
+            profile_id,
+            caps,
+            vec![dep_alias],
+            "eval-host",
+            "eval-model",
+            d("eval-mc"),
+        );
+
+        let before = full_sqlite_export(&db_path);
+        let store = Store::open(&db_path).await.unwrap();
+        assert_freeze_refusal(
+            run_freeze_check(&store, &admin, FreezeProfileHostKind::V3, &profile_alias).await,
+            FormalOperatorRefusal::DeliverySurfaceMissing(
+                DeliverySurfaceMissingCause::RecordUnreadable,
+            ),
+            "record_unreadable",
+            "(e) valid record stored under alias objects.id must be rejected",
+        );
+        store.close().await;
+        assert_eq!(
+            full_sqlite_export(&db_path),
+            before,
+            "alias-id refusal must perform zero writes"
+        );
+    }
 }
