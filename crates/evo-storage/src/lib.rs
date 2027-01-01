@@ -4580,6 +4580,9 @@ impl Store {
     pub fn now(&self) -> Result<i64> {
         self.clock.seconds()
     }
+    pub fn clock(&self) -> Clock {
+        self.clock.clone()
+    }
     pub fn now_millis(&self) -> Result<i64> {
         self.clock.millis()
     }
@@ -5983,6 +5986,9 @@ impl Session {
     /// The time of the store this session belongs to, in Unix seconds.
     pub fn now(&self) -> Result<i64> {
         self.clock.seconds()
+    }
+    pub fn clock(&self) -> Clock {
+        self.clock.clone()
     }
     pub fn now_millis(&self) -> Result<i64> {
         self.clock.millis()

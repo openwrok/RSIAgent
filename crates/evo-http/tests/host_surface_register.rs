@@ -1058,7 +1058,8 @@ async fn mt07_short_ttl_certification_expiry_reverts_prepare_config_and_reemits_
         management,
         auth,
     };
-    let app = router_with_health_and_prepare_configs(state, HealthControl::new(), Some(table));
+    let app =
+        router_with_health_and_prepare_configs(state, HealthControl::new(), Some(table.clone()));
 
     // 1. Registered uncertified non-claude host_class emits uncertified_host immediately.
     let (status, resp_hca) = send(
@@ -1124,6 +1125,18 @@ async fn mt07_short_ttl_certification_expiry_reverts_prepare_config_and_reemits_
     };
     assert_eq!(snap_before["host_surface_id"], "claude-short-ttl");
     assert_eq!(snap_before["system_snapshot"]["host_id"], "claude-code");
+    let snap_map_before = table.entries_snapshot();
+    assert_eq!(
+        snap_map_before
+            .get(&("claude-code".to_owned(), "http".to_owned()))
+            .unwrap()
+            .host_surface_id,
+        "claude-short-ttl"
+    );
+    assert_eq!(
+        table.get_entry("claude-code", "http").unwrap().1,
+        evo_core::HostRegistration::Registered
+    );
 
     // 3. Wait past the 2-second TTL in the SAME process (zero restart, zero refresh calls).
     while store.now().unwrap() < expires_unix {
@@ -1170,6 +1183,20 @@ async fn mt07_short_ttl_certification_expiry_reverts_prepare_config_and_reemits_
     assert_eq!(
         snap_after["system_snapshot"]["host_id"],
         HTTP_GATEWAY_HOST_ID
+    );
+    let snap_map_after = table.entries_snapshot();
+    assert_eq!(
+        snap_map_after
+            .get(&("claude-code".to_owned(), "http".to_owned()))
+            .unwrap()
+            .host_surface_id,
+        HTTP_GATEWAY_SURFACE_ID,
+        "entries_snapshot must align with prepare after in-process certification expiry"
+    );
+    assert_eq!(
+        table.get_entry("claude-code", "http").unwrap().1,
+        evo_core::HostRegistration::Unregistered,
+        "get_entry must align with prepare after in-process certification expiry"
     );
     // Hot path performed ZERO additional audit table scans (MT-21(5)).
     assert_eq!(store.host_surface_audit_scan_count(), scans_after_build);

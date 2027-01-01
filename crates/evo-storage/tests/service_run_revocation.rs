@@ -733,9 +733,16 @@ async fn mt21_item2_evaluation_and_source_selection_use_strict_typed_deserializa
         );
     }
 
-    // Negative paths: same key count & exact key names, but invalid field types or extra keys
-    // must fail strict typed deserialization and stop at blocked_unknown_scope.
+    // Negative paths: same key count & exact key names, JSON arrays (which
+    // serde accepts as sequence-form structs unless `is_object()` is checked),
+    // invalid field types, or extra keys must fail strict typed deserialization
+    // and stop at blocked_unknown_scope.
     let malformed_cases: Vec<(&str, &str, Value)> = vec![
+        (
+            "evaluation",
+            "eval-array",
+            json!(["eval-array", 7, "leftover"]),
+        ),
         (
             "evaluation",
             "eval-bad-types",
@@ -750,6 +757,11 @@ async fn mt21_item2_evaluation_and_source_selection_use_strict_typed_deserializa
             "evaluation",
             "eval-extra-key",
             json!({"id": "eval-extra-key", "score": 7, "state": "failed", "extra": 1}),
+        ),
+        (
+            "artifact",
+            "sel-array",
+            json!([[], [RUN], "development", false]),
         ),
         (
             "artifact",
@@ -796,5 +808,49 @@ async fn mt21_item2_evaluation_and_source_selection_use_strict_typed_deserializa
             "malformed {kind}/{id}: {done:?}"
         );
         assert_eq!(get(&store, kind, id).await, body);
+    }
+
+    // Mismatched `body.id` vs row `node.id` on an `evaluation` object must also
+    // block cleanup (bypass the table CHECK only in this test via
+    // `PRAGMA ignore_check_constraints = ON` so cleanup's own `fact.id == id`
+    // predicate is exercised end-to-end).
+    {
+        let (_dir, path, store) = database().await;
+        put_service_run(&store, &run_body(RUN)).await;
+        let orig_body = json!({"id": "eval-id-mismatch", "score": 7, "state": "failed"});
+        put_as_worker(&store, "evaluation", "eval-id-mismatch", &orig_body).await;
+        edge(&store, "evaluation", "eval-id-mismatch", "artifact", RUN).await;
+        let mismatched_body = json!({"id": "different-eval-id", "score": 7, "state": "failed"});
+        let mut raw = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE objects SET body = ?1 WHERE kind = 'evaluation' AND id = ?2")
+            .bind(mismatched_body.to_string())
+            .bind("eval-id-mismatch")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        raw.close().await.unwrap();
+
+        let status = begin_revoke(&store, &admin(), RUN).await.unwrap();
+        let done = finish(&store, status).await;
+        assert_eq!(
+            done.state,
+            CleanupState::Failed,
+            "mismatched evaluation body.id must block cleanup: {done:?}"
+        );
+        assert_eq!(
+            done.last_error,
+            Some("blocked_unknown_scope:evaluation::".to_owned()),
+            "mismatched evaluation body.id: {done:?}"
+        );
+        assert_eq!(
+            get(&store, "evaluation", "eval-id-mismatch").await,
+            mismatched_body
+        );
     }
 }

@@ -349,6 +349,7 @@ type PrepareConfigMap = BTreeMap<(String, String), CachedPrepareEntry>;
 #[derive(Clone, Default)]
 pub struct PrepareConfigTable {
     entries: Arc<std::sync::RwLock<PrepareConfigMap>>,
+    clock: evo_core::clock::Clock,
 }
 
 impl PrepareConfigTable {
@@ -405,6 +406,7 @@ impl PrepareConfigTable {
         }
         Ok(Self {
             entries: Arc::new(std::sync::RwLock::new(with_reg)),
+            clock: evo_core::clock::Clock::process(),
         })
     }
 
@@ -431,6 +433,7 @@ impl PrepareConfigTable {
         }
         Ok(Self {
             entries: Arc::new(std::sync::RwLock::new(map)),
+            clock: store.clock(),
         })
     }
 
@@ -560,17 +563,18 @@ impl PrepareConfigTable {
     }
 
     /// Pure in-memory lookup returning both the cached config and whether the
-    /// selected surface is registered or an unregistered gateway (plan2:ER-12).
+    /// selected surface is registered or an unregistered gateway, evaluated
+    /// against the table's clock so short-TTL certifications expire in-process
+    /// consistently with `prepare` (plan2:ER-12, plan2:D-59, plan2:MT-07).
     #[must_use]
     pub fn get_entry(
         &self,
         host_class: &str,
         ingress: &str,
     ) -> Option<(CompleteHostPrepareConfig, evo_core::HostRegistration)> {
-        let guard = self.entries.read().expect("prepare config lock poisoned");
-        guard
-            .get(&(host_class.to_string(), ingress.to_string()))
-            .map(|entry| (entry.active_config.clone(), entry.active_registration))
+        let now_unix = self.clock.seconds().unwrap_or(i64::MAX);
+        self.get_entry_at_unix(host_class, ingress, now_unix)
+            .map(|(cfg, reg, _)| (cfg, reg))
     }
 
     /// Pure in-memory lookup evaluated against `now_unix` so short-TTL host
@@ -623,15 +627,38 @@ impl PrepareConfigTable {
         self.len() == 0
     }
 
-    /// Returns a cloned snapshot of all cached configurations.
+    /// Returns a cloned snapshot of all cached configurations evaluated at
+    /// `now_unix`, falling back to `expired_fallback_config` once a short-TTL
+    /// certification reaches `certified_expires_at_unix` (plan2:D-59,
+    /// plan2:MT-07).
     #[must_use]
-    pub fn entries_snapshot(&self) -> BTreeMap<(String, String), CompleteHostPrepareConfig> {
+    pub fn entries_snapshot_at_unix(
+        &self,
+        now_unix: i64,
+    ) -> BTreeMap<(String, String), CompleteHostPrepareConfig> {
         self.entries
             .read()
             .expect("prepare config lock poisoned")
             .iter()
-            .map(|(k, entry)| (k.clone(), entry.active_config.clone()))
+            .map(|(k, entry)| {
+                let cfg = match entry.certified_expires_at_unix {
+                    Some(expires_at_unix) if now_unix >= expires_at_unix => {
+                        &entry.expired_fallback_config
+                    }
+                    _ => &entry.active_config,
+                };
+                (k.clone(), cfg.clone())
+            })
             .collect()
+    }
+
+    /// Returns a cloned snapshot of all cached configurations evaluated against
+    /// the table's clock so in-process certification expiry matches `prepare`
+    /// (plan2:D-59, plan2:MT-07).
+    #[must_use]
+    pub fn entries_snapshot(&self) -> BTreeMap<(String, String), CompleteHostPrepareConfig> {
+        let now_unix = self.clock.seconds().unwrap_or(i64::MAX);
+        self.entries_snapshot_at_unix(now_unix)
     }
 }
 

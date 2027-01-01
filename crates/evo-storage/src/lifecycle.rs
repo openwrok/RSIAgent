@@ -4354,10 +4354,7 @@ async fn cleanup_node_content(
             | "replay_economic_report_v1"
             | "replay_economic_report_v2",
         ) => true,
-        ("evaluation", "", _) => {
-            serde_json::from_value::<PreservedEvaluationFact>(value.clone())
-                .is_ok_and(|fact| fact.id == node.id)
-        }
+        ("evaluation", "", _) => preserved_evaluation_fact_body(&node.id, &value),
         // E07 management jobs are the audit record of an action that already
         // happened: who asked for which operation, how far it got and how it
         // ended. `ManagementJob` and its `ManagementResult` hold ids, digests,
@@ -4666,9 +4663,7 @@ fn redacts_content(node: &TypedObjectRef, value: &serde_json::Value) -> bool {
         ("candidate", "", _) if service_proposal_body(&node.id, value) => true,
         // E03's persisted SourceSelection predates a schema field; deserialize
         // strictly through its typed deny_unknown_fields struct (plan2:MT-21).
-        ("artifact", "", _) => {
-            serde_json::from_value::<evo_core::evidence::SourceSelection>(value.clone()).is_ok()
-        }
+        ("artifact", "", _) => source_selection_body(value),
         // E07 management private input: the complete request payload of a
         // management job (for exploration.start the whole world and its run
         // closure). It is content derived from sources and is redacted; the
@@ -4961,6 +4956,18 @@ fn service_proposal_kind(id: &str, value: &serde_json::Value) -> Option<evo_core
         .ok()
         .filter(|record| record.id == id)
         .map(|record| record.proposal.kind)
+}
+
+// serde would also read these structs from JSON arrays, hence `is_object` (plan2:MT-21).
+fn preserved_evaluation_fact_body(id: &str, value: &serde_json::Value) -> bool {
+    value.is_object()
+        && serde_json::from_value::<PreservedEvaluationFact>(value.clone())
+            .is_ok_and(|fact| fact.id == id)
+}
+
+fn source_selection_body(value: &serde_json::Value) -> bool {
+    value.is_object()
+        && serde_json::from_value::<evo_core::evidence::SourceSelection>(value.clone()).is_ok()
 }
 
 fn historical_stage_facts(value: &serde_json::Value) -> serde_json::Value {
@@ -7013,7 +7020,9 @@ fn formal_ordinary_inner_version(
 #[cfg(test)]
 mod service_record_shape_tests {
     use super::{
-        StoredFeedbackStrict, StoredProposalStrict, service_feedback_body, service_proposal_body,
+        PreservedEvaluationFact, StoredFeedbackStrict, StoredProposalStrict,
+        preserved_evaluation_fact_body, service_feedback_body, service_proposal_body,
+        source_selection_body,
     };
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -7059,5 +7068,28 @@ mod service_record_shape_tests {
         assert!(StoredProposalStrict::deserialize(&proposal).is_ok());
         assert!(!service_feedback_body("f", &feedback));
         assert!(!service_proposal_body("c", &proposal));
+    }
+
+    #[test]
+    fn evaluation_and_source_selection_reject_arrays_and_mismatched_id() {
+        let valid_eval = json!({"id": "eval-1", "score": 7, "state": "failed"});
+        assert!(preserved_evaluation_fact_body("eval-1", &valid_eval));
+        assert!(!preserved_evaluation_fact_body("other-eval", &valid_eval));
+
+        let eval_array = json!(["eval-1", 7, "leftover"]);
+        assert!(PreservedEvaluationFact::deserialize(&eval_array).is_ok());
+        assert!(!preserved_evaluation_fact_body("eval-1", &eval_array));
+
+        let valid_sel = json!({
+            "roots": [],
+            "run_ids": ["r1"],
+            "purpose": "development",
+            "allow_model_excerpts": false
+        });
+        assert!(source_selection_body(&valid_sel));
+
+        let sel_array = json!([[], ["r1"], "development", false]);
+        assert!(evo_core::evidence::SourceSelection::deserialize(&sel_array).is_ok());
+        assert!(!source_selection_body(&sel_array));
     }
 }
