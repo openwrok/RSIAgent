@@ -247,6 +247,18 @@ class RevocationResidueDoc(unittest.TestCase):
             "Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired",
             body,
         )
+        self.assertIn(
+            "Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite",
+            body,
+        )
+        self.assertIn(
+            "5,000 receipts without receipt items, with 90 concurrent writes",
+            body,
+        )
+        self.assertIn(
+            "slower rotational or network-backed storage increases per-page writer wait proportionally to `fsync` latency",
+            body,
+        )
 
 
 if __name__ == "__main__":

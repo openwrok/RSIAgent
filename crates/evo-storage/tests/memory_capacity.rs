@@ -50,7 +50,7 @@ const MEMORY_TABLES: [&str; 11] = [
 
 // ---------------------------------------------------------------------------
 // Global sqlx::query recorder used by the write-transaction query-log test.
-// Only stores opened with `Store::open_with_seams_and_query_log` emit events.
+// Only stores opened with `Store::open_for_query_log_test` emit events.
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -244,7 +244,7 @@ async fn empty_store(
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rsia.sqlite3");
     let store = if log_queries {
-        Store::open_with_seams_and_query_log(&path, fixed_clock(), limits)
+        Store::open_for_query_log_test(&path, fixed_clock(), limits)
             .await
             .unwrap()
     } else {
@@ -322,7 +322,7 @@ fn service_run_body(id: &str, session_id: Option<&str>) -> Value {
         "status": "prepared",
         "source": "trusted_host_snapshot",
         "created_at": 1,
-        "host_class": "claude",
+        "host_class": "host-class",
         "ingress": "http"
     });
     if let Some(sid) = session_id {
@@ -341,6 +341,10 @@ async fn put_run(f: &Fixture, id: &str, session_id: Option<&str>) {
             "admin",
             &service_run_body(id, session_id),
         )
+        .await
+        .unwrap();
+    session
+        .put_edge(&admin("n"), "artifact", id, "artifact", "snap_root")
         .await
         .unwrap();
     session.commit().await.unwrap();
@@ -414,6 +418,10 @@ async fn db_state_at(path: &Path) -> Vec<String> {
 }
 
 async fn assert_bank_counters_match_rows(path: &Path) {
+    assert_bank_counters_match_rows_with_record_offset(path, 0).await;
+}
+
+async fn assert_bank_counters_match_rows_with_record_offset(path: &Path, record_offset: i64) {
     let rows = texts_at(
         path,
         "SELECT json_array(
@@ -430,7 +438,12 @@ async fn assert_bank_counters_match_rows(path: &Path) {
     for row in rows {
         let arr: Value = serde_json::from_str(&row).unwrap();
         let bank_id = arr[0].as_str().unwrap();
-        assert_eq!(arr[1], arr[2], "record_count mismatch for {bank_id}: {row}");
+        let expected_records = arr[2].as_i64().unwrap() + record_offset;
+        assert_eq!(
+            arr[1].as_i64().unwrap(),
+            expected_records,
+            "record_count mismatch for {bank_id} (offset={record_offset}): {row}"
+        );
         assert_eq!(arr[3], arr[4], "active_count mismatch for {bank_id}: {row}");
         assert_eq!(
             arr[5], arr[6],
@@ -465,7 +478,7 @@ fn ingest_input(f: &Fixture, ingest_id: &str, candidates: Vec<IngestCandidate>) 
         role_tag: "coder".into(),
         payload_sha256: digest(),
         actor_host: "host-1".into(),
-        actor_host_class: "claude".into(),
+        actor_host_class: "host-class".into(),
         echo_spans_json: "[]".into(),
         echo_spans_truncated: false,
         redactions: BTreeMap::new(),
@@ -492,7 +505,13 @@ fn sample_round(step_key: &str, patch: String) -> CodeRoundInput {
 
 async fn try_ingest(f: &Fixture, input: &IngestInput) -> Result<IngestResponse, MemoryError> {
     let mut session = f.store.session().await.unwrap();
-    let out = session.ingest_memory_trace(&host("n"), input).await;
+    let out = session
+        .ingest_memory_trace(
+            evo_core::extraction_permit::ExtractionPermit::test_only_bypass_kill_switch(),
+            &host("n"),
+            input,
+        )
+        .await;
     // Commit even after refusal so any leak inside the transaction would stick.
     session.commit().await.unwrap();
     out
@@ -584,7 +603,7 @@ async fn seed_ingests(f: &Fixture, count: u64) {
         &format!(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{count})
              INSERT INTO memory_ingests(bank_id,bank_epoch_id,ingest_id,actor_host,actor_host_class,run_id,scope_id,role_tag,payload_sha256,candidate_ids_json,status,first_response_json,recorded_at_ms)
-             SELECT '{bank}','{epoch}','seed_ing_'||i,'host-1','claude','run1','project','coder','{d}','[]','no_candidates','{{}}',0 FROM n",
+             SELECT '{bank}','{epoch}','seed_ing_'||i,'host-1','host-class','run1','project','coder','{d}','[]','no_candidates','{{}}',0 FROM n",
             bank = f.bank,
             epoch = f.epoch,
             d = digest()
@@ -710,6 +729,7 @@ async fn memory_banks_is_accepted_just_below_the_limit() {
     let (_dir, path, store) = empty_store(CapacityLimits::default(), false).await;
     seed_banks(&path, MAX_MEMORY_BANKS - 1).await;
     assert_eq!(count_at(&path, "memory_banks").await, 99);
+    assert_bank_counters_match_rows(&path).await;
 
     let mut session = store.session().await.unwrap();
     let created = session
@@ -740,6 +760,7 @@ async fn memory_banks_is_refused_at_the_limit() {
     let (_dir, path, store) = empty_store(CapacityLimits::default(), false).await;
     seed_banks(&path, MAX_MEMORY_BANKS).await;
     assert_eq!(count_at(&path, "memory_banks").await, 100);
+    assert_bank_counters_match_rows(&path).await;
     let before = db_state_at(&path).await;
 
     let mut session = store.session().await.unwrap();
@@ -764,6 +785,7 @@ async fn memory_banks_is_refused_at_the_limit() {
         before,
         "refusal must write nothing"
     );
+    assert_bank_counters_match_rows(&path).await;
 }
 
 // ===========================================================================
@@ -802,6 +824,7 @@ async fn active_shared_records_is_accepted_just_below_the_limit() {
 async fn active_shared_records_is_refused_at_the_limit() {
     let f = fixture().await;
     seed_active_records(&f, "sh_", MAX_ACTIVE_SHARED_RECORDS - 1, "project", 10).await;
+    assert_bank_counters_match_rows(&f.path).await;
     let target = ingest_ok(
         &f,
         &ingest_input(&f, "i_target", vec![candidate(1, "original")]),
@@ -853,12 +876,14 @@ async fn active_shared_records_is_refused_at_the_limit() {
         before,
         "refusal must write nothing"
     );
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 #[tokio::test]
 async fn active_shared_records_is_refused_when_other_skips_leave_nothing_to_write() {
     let f = fixture().await;
     seed_active_records(&f, "sh_", MAX_ACTIVE_SHARED_RECORDS - 1, "project", 10).await;
+    assert_bank_counters_match_rows(&f.path).await;
     let mut first = ingest_input(&f, "i_2000", vec![candidate(1, "unchanged summary")]);
     first.candidates[0].own_details = Some("unchanged details".into());
     ingest_ok(&f, &first).await;
@@ -891,6 +916,7 @@ async fn active_shared_records_is_refused_when_other_skips_leave_nothing_to_writ
         before,
         "refusal must write nothing"
     );
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 // ===========================================================================
@@ -940,6 +966,7 @@ async fn active_session_records_is_refused_at_the_limit() {
         10,
     )
     .await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     let mut seed_target = ingest_input(&f, "i_sess_target", vec![candidate(1, "sess v1")]);
     seed_target.run_id = "run_sess_full".into();
@@ -983,6 +1010,7 @@ async fn active_session_records_is_refused_at_the_limit() {
         before,
         "refusal must write nothing"
     );
+    assert_bank_counters_match_rows(&f.path).await;
 
     // Project-layer write still succeeds while session layer is full.
     let mut proj = ingest_input(
@@ -1005,6 +1033,8 @@ async fn active_session_records_is_refused_at_the_limit() {
 #[tokio::test]
 async fn memory_records_total_is_accepted_just_below_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
+    let synthetic_offset = (MAX_MEMORY_RECORDS - 1) as i64;
     execute_at(
         &f.path,
         &format!(
@@ -1015,6 +1045,7 @@ async fn memory_records_total_is_accepted_just_below_the_limit() {
         ),
     )
     .await;
+    assert_bank_counters_match_rows_with_record_offset(&f.path, synthetic_offset).await;
 
     let response = ingest_ok(
         &f,
@@ -1034,11 +1065,14 @@ async fn memory_records_total_is_accepted_just_below_the_limit() {
         .await,
         [MAX_MEMORY_RECORDS.to_string()]
     );
+    assert_bank_counters_match_rows_with_record_offset(&f.path, synthetic_offset).await;
 }
 
 #[tokio::test]
 async fn memory_records_total_is_refused_at_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
+    let synthetic_offset = MAX_MEMORY_RECORDS as i64;
     execute_at(
         &f.path,
         &format!(
@@ -1047,6 +1081,7 @@ async fn memory_records_total_is_refused_at_the_limit() {
         ),
     )
     .await;
+    assert_bank_counters_match_rows_with_record_offset(&f.path, synthetic_offset).await;
     let before = db_state_at(&f.path).await;
 
     let err = try_ingest(
@@ -1067,6 +1102,7 @@ async fn memory_records_total_is_refused_at_the_limit() {
         before,
         "refusal must write nothing"
     );
+    assert_bank_counters_match_rows_with_record_offset(&f.path, synthetic_offset).await;
 }
 
 // ===========================================================================
@@ -1085,6 +1121,7 @@ async fn memory_diff_events_is_accepted_just_below_the_limit() {
         ),
     )
     .await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     let response = ingest_ok(
         &f,
@@ -1107,6 +1144,7 @@ async fn memory_diff_events_is_accepted_just_below_the_limit() {
         .await,
         [MAX_MEMORY_DIFF_EVENTS.to_string()]
     );
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 #[tokio::test]
@@ -1120,6 +1158,7 @@ async fn memory_diff_events_is_refused_at_the_limit() {
         ),
     )
     .await;
+    assert_bank_counters_match_rows(&f.path).await;
     let before = db_state_at(&f.path).await;
 
     let err = try_ingest(&f, &ingest_input(&f, "i_1m_1", vec![candidate(1, "over")]))
@@ -1137,11 +1176,13 @@ async fn memory_diff_events_is_refused_at_the_limit() {
         before,
         "refusal must write nothing"
     );
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 #[tokio::test]
 async fn memory_archive_and_cleanup_complete_at_the_event_bound() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     let seeded = ingest_ok(
         &f,
         &ingest_input(
@@ -1169,6 +1210,7 @@ async fn memory_archive_and_cleanup_complete_at_the_event_bound() {
         ),
     )
     .await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     // Normal ingest is refused at the event bound.
     let err = try_ingest(&f, &ingest_input(&f, "i_blocked", vec![candidate(3, "no")]))
@@ -1181,6 +1223,7 @@ async fn memory_archive_and_cleanup_complete_at_the_event_bound() {
         MAX_MEMORY_DIFF_EVENTS,
         1,
     );
+    assert_bank_counters_match_rows(&f.path).await;
 
     // 1. memory.records.archive completes and writes+counts its archive event.
     let mut session = f.store.session().await.unwrap();
@@ -1191,6 +1234,7 @@ async fn memory_archive_and_cleanup_complete_at_the_event_bound() {
     session.commit().await.unwrap();
     assert_eq!(arch_page.archived, 1);
     assert!(arch_page.not_active.is_empty());
+    assert_bank_counters_match_rows(&f.path).await;
 
     // 2. memory.cleanup.run (expired snapshots) completes and writes+counts its cleanup event.
     let mut session = f.store.session().await.unwrap();
@@ -1200,6 +1244,7 @@ async fn memory_archive_and_cleanup_complete_at_the_event_bound() {
         .unwrap();
     session.commit().await.unwrap();
     assert_eq!(deleted, 1);
+    assert_bank_counters_match_rows(&f.path).await;
 
     // 3. Revocation cleanup completes and writes+counts its revoke event.
     let mut status = LifecycleStore::begin_revoke(
@@ -1267,6 +1312,7 @@ async fn memory_archive_and_cleanup_complete_at_the_event_bound() {
 #[tokio::test]
 async fn record_upstream_closure_is_accepted_just_below_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     // run1 -> snap_root: closure([first]) = {first, run1, snap_root} = 3 nodes.
     let first = ingest_ok(
         &f,
@@ -1274,6 +1320,7 @@ async fn record_upstream_closure_is_accepted_just_below_the_limit() {
     )
     .await;
     let first_id = first.records[0].record_id.clone();
+    assert_bank_counters_match_rows(&f.path).await;
 
     // Build run2 with 8,996 nodes in closure([run2]).
     // Together with {first, run1, snap_root} (3 nodes) + the new record itself (1 node)
@@ -1311,6 +1358,7 @@ async fn record_upstream_closure_is_accepted_just_below_the_limit() {
 #[tokio::test]
 async fn record_upstream_closure_restarts_the_lineage_on_ingest() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     // closure([first]) = {first, run1, snap_root} = 3 nodes.
     let first = ingest_ok(
         &f,
@@ -1319,6 +1367,7 @@ async fn record_upstream_closure_restarts_the_lineage_on_ingest() {
     .await;
     let first_id = first.records[0].record_id.clone();
     let lineage = first.records[0].lineage_id.clone();
+    assert_bank_counters_match_rows(&f.path).await;
 
     // Build run_over with 8,997 nodes in closure([run_over]).
     // Inheriting `first` would yield 8,997 + 3 + 1 = 9,001 > 9,000 nodes, while
@@ -1369,6 +1418,7 @@ async fn record_upstream_closure_restarts_the_lineage_on_ingest() {
 async fn memory_ingests_is_accepted_just_below_the_limit() {
     let f = fixture().await;
     seed_ingests(&f, MAX_MEMORY_INGESTS - 1).await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     let response = ingest_ok(&f, &ingest_input(&f, "i_50000", Vec::new())).await;
     assert_eq!(response.status, IngestStatus::NoCandidates);
@@ -1383,8 +1433,10 @@ async fn memory_ingests_is_accepted_just_below_the_limit() {
 async fn memory_ingests_is_refused_at_the_limit() {
     let f = fixture().await;
     seed_ingests(&f, MAX_MEMORY_INGESTS - 1).await;
+    assert_bank_counters_match_rows(&f.path).await;
     let last_in = ingest_input(&f, "i_50000", Vec::new());
     ingest_ok(&f, &last_in).await;
+    assert_bank_counters_match_rows(&f.path).await;
     let before = db_state_at(&f.path).await;
 
     let err = try_ingest(&f, &ingest_input(&f, "i_50001", vec![candidate(1, "over")]))
@@ -1396,11 +1448,13 @@ async fn memory_ingests_is_refused_at_the_limit() {
         before,
         "refusal must write nothing"
     );
+    assert_bank_counters_match_rows(&f.path).await;
 
     // Replaying an existing ingest at the limit still returns the cached response.
     let replay = ingest_ok(&f, &last_in).await;
     assert!(replay.replayed);
     assert_eq!(db_state_at(&f.path).await, before);
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 // ===========================================================================
@@ -1410,6 +1464,7 @@ async fn memory_ingests_is_refused_at_the_limit() {
 #[tokio::test]
 async fn ingest_echo_spans_bytes_is_accepted_just_below_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     let exact = exact_echo_spans_json(MAX_ECHO_SPANS_BYTES);
     assert_eq!(exact.len(), MAX_ECHO_SPANS_BYTES);
 
@@ -1435,11 +1490,13 @@ async fn ingest_echo_spans_bytes_is_accepted_just_below_the_limit() {
         .await,
         ["0"]
     );
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 #[tokio::test]
 async fn ingest_echo_spans_bytes_is_refused_at_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     // Construct a compact JSON array exactly 1 byte over 16,384 bytes.
     let exact = exact_echo_spans_json(MAX_ECHO_SPANS_BYTES);
     let mut parsed: Vec<Value> = serde_json::from_str(&exact).unwrap();
@@ -1507,6 +1564,43 @@ async fn ingest_echo_spans_bytes_is_refused_at_the_limit() {
         .await,
         ["1", "1", "1"]
     );
+    assert_bank_counters_match_rows(&f.path).await;
+}
+
+#[tokio::test]
+async fn ingest_echo_spans_json_must_be_a_json_array() {
+    let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
+    let before = db_state_at(&f.path).await;
+    let oversized_object = format!("{{\"pad\":\"{}\"}}", "x".repeat(MAX_ECHO_SPANS_BYTES));
+    let invalid_payloads = [
+        ("i_echo_obj", "{}"),
+        ("i_echo_null", "null"),
+        ("i_echo_num", "42"),
+        ("i_echo_str", "\"span\""),
+        ("i_echo_malformed", "[1,"),
+        ("i_echo_big_obj", oversized_object.as_str()),
+    ];
+    for (ingest_id, payload) in invalid_payloads {
+        let mut req = ingest_input(&f, ingest_id, vec![candidate(1, "never written")]);
+        req.echo_spans_json = payload.to_owned();
+        let err = try_ingest(&f, &req).await.unwrap_err();
+        match err {
+            MemoryError::Store(evo_core::Error::Invalid(msg)) => {
+                assert!(
+                    msg.contains("echo_spans_json: expected a JSON array"),
+                    "unexpected error message for `{payload}`: {msg}"
+                );
+            }
+            other => panic!("expected Invalid error for `{payload}`, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        db_state_at(&f.path).await,
+        before,
+        "invalid echo_spans_json must write nothing"
+    );
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 // ===========================================================================
@@ -1517,6 +1611,7 @@ async fn ingest_echo_spans_bytes_is_refused_at_the_limit() {
 async fn code_threads_is_accepted_just_below_the_limit() {
     let f = fixture().await;
     seed_code_threads(&f, MAX_CODE_THREADS - 1).await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     let mut req = ingest_input(&f, "i_thr_last", Vec::new());
     req.code_round = Some(sample_round("step_20000", "@@ -1 +1 @@".into()));
@@ -1530,12 +1625,14 @@ async fn code_threads_is_accepted_just_below_the_limit() {
         MAX_CODE_THREADS as i64
     );
     assert_eq!(count_at(&f.path, "code_rounds").await, 1);
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 #[tokio::test]
 async fn code_threads_is_refused_at_the_limit() {
     let f = fixture().await;
     seed_code_threads(&f, MAX_CODE_THREADS).await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     let mut req = ingest_input(
         &f,
@@ -1561,10 +1658,12 @@ async fn code_threads_is_refused_at_the_limit() {
 #[tokio::test]
 async fn code_rounds_is_accepted_just_below_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     let mut first = ingest_input(&f, "i_r1", Vec::new());
     first.code_round = Some(sample_round("step_a", "@@ -1 +1 @@".into()));
     let thread = ingest_ok(&f, &first).await.thread_id.unwrap();
     seed_code_rounds(&f, &thread, 2, MAX_CODE_ROUNDS - 1).await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     let mut last = ingest_input(&f, "i_r_20000", Vec::new());
     last.code_round = Some(sample_round("step_a", "@@ -2 +2 @@".into()));
@@ -1577,15 +1676,18 @@ async fn code_rounds_is_accepted_just_below_the_limit() {
         count_at(&f.path, "code_rounds").await,
         MAX_CODE_ROUNDS as i64
     );
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 #[tokio::test]
 async fn code_rounds_is_refused_at_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     let mut first = ingest_input(&f, "i_r1", Vec::new());
     first.code_round = Some(sample_round("step_a", "@@ -1 +1 @@".into()));
     let thread = ingest_ok(&f, &first).await.thread_id.unwrap();
     seed_code_rounds(&f, &thread, 2, MAX_CODE_ROUNDS).await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     let mut over = ingest_input(
         &f,
@@ -1611,6 +1713,7 @@ async fn code_rounds_is_refused_at_the_limit() {
 #[tokio::test]
 async fn code_round_patch_bytes_is_accepted_just_below_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     let mut req = ingest_input(&f, "i_patch_max", Vec::new());
     req.code_round = Some(sample_round(
         "step_max",
@@ -1629,11 +1732,13 @@ async fn code_round_patch_bytes_is_accepted_just_below_the_limit() {
         .await,
         [MAX_CODE_ROUND_PATCH_BYTES.to_string()]
     );
+    assert_bank_counters_match_rows(&f.path).await;
 }
 
 #[tokio::test]
 async fn code_round_patch_bytes_is_refused_at_the_limit() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
     let mut req = ingest_input(&f, "i_patch_over", vec![candidate(1, "kept")]);
     req.code_round = Some(sample_round(
         "step_over",
@@ -1688,6 +1793,7 @@ fn distinct_ascii_tokens_of_bytes(max_bytes: usize, start: usize) -> String {
 #[tokio::test]
 async fn postings_per_record_stay_within_the_field_bound() {
     let f = fixture().await;
+    assert_bank_counters_match_rows(&f.path).await;
 
     // 1. Worst-case CJK bigrams (each 3-byte char yields unigram + bigram = 2
     //    distinct terms per 3 bytes) across full 512 B summary + 4000 B details
@@ -1908,8 +2014,11 @@ async fn memory_bank_counters_equal_the_row_counts() {
     assert_bank_counters_match_rows(&f.path).await;
 
     // 4. Lineage restart (record_upstream_nodes = 5) + code_threads skip.
+    // `put_run` already links `run_chain_q -> snap_root` (2 nodes), so 2 extra
+    // hops (`total_nodes = 3`) give 4 upstream nodes (< 5), while inheriting the
+    // prior record exceeds 5 and restarts the lineage.
     put_run(&f, "run_chain_q", None).await;
-    seed_artifact_chain(&f, "run_chain_q", "qc", 4).await;
+    seed_artifact_chain(&f, "run_chain_q", "qc", 3).await;
     recorder.clear();
     let mut restart_req = ingest_input(&f, "q_restart", vec![candidate(1, "s1_v3")]);
     restart_req.run_id = "run_chain_q".into();
@@ -1938,7 +2047,7 @@ async fn memory_bank_counters_equal_the_row_counts() {
             "INSERT INTO memory_snapshots(snapshot_id,bank_id,bank_epoch_id,freeze_request_id,allowed_scopes_json,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,index_version,initial_lease_secs,request_digest,first_response_digest,created_at_ms,expires_at_ms)
              VALUES('snap_q','{bank}','{epoch}','fr_q','[\"project\"]',1,0,'x','v',60,'{d}','{d}',{old},{exp});
              INSERT INTO memory_recall_receipts(receipt_id,bank_id,bank_epoch_id,snapshot_id,actor,actor_host_class,request_key,request_payload_sha256,run_id,read_watermark_seq,ns_revoke_seq,ns_revoke_digest,memory_context_sha256,policy_digest,offered_count,delivered_count,recorded_at_ms)
-             VALUES('rcpt_q','{bank}','{epoch}','snap_q','h','claude','rk_q','{d}','run1',1,0,'x',NULL,'p',1,0,{very_old});
+             VALUES('rcpt_q','{bank}','{epoch}','snap_q','h','host-class','rk_q','{d}','run1',1,0,'x',NULL,'p',1,0,{very_old});
              INSERT INTO memory_recall_receipt_items(receipt_id,bank_id,role,rank,record_id)
              VALUES('rcpt_q','{bank}','offered',1,'{sess_rec_id}');",
             bank = f.bank,
@@ -2030,6 +2139,74 @@ async fn memory_bank_counters_equal_the_row_counts() {
     }
     assert_no_memory_count_star("revoke_cleanup_and_archive_bank", &recorder.drain());
     assert_bank_counters_match_rows(&f.path).await;
+}
+
+#[tokio::test]
+async fn production_store_open_disables_sql_statement_logging() {
+    let _guard = query_log_lock().lock().await;
+    let recorder = query_recorder();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Production Store::open must disable sqlx::query statement logging so
+    // memory content and SQL statements are never emitted on the query target.
+    let prod_path = dir.path().join("prod.sqlite3");
+    recorder.clear();
+    let prod_store = Store::open(&prod_path).await.unwrap();
+    {
+        let mut session = prod_store.session().await.unwrap();
+        session
+            .create_memory_bank(
+                &admin("n"),
+                PERSISTENT,
+                &CreateBankRequest {
+                    request_key: "prod-sql-log-check".into(),
+                    repo_id: "repo".into(),
+                    bank_label: "prod".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let prod_logged = recorder.drain();
+    assert!(
+        prod_logged.is_empty(),
+        "production Store::open must not emit sqlx::query statements, got: {prod_logged:#?}"
+    );
+    assert_bank_counters_match_rows(&prod_path).await;
+
+    // Control check: Store::open_for_query_log_test on the same subscriber DOES
+    // record sqlx::query statements, proving the subscriber is active.
+    let logged_path = dir.path().join("logged.sqlite3");
+    recorder.clear();
+    let logged_store =
+        Store::open_for_query_log_test(&logged_path, fixed_clock(), CapacityLimits::default())
+            .await
+            .unwrap();
+    {
+        let mut session = logged_store.session().await.unwrap();
+        session
+            .create_memory_bank(
+                &admin("n"),
+                PERSISTENT,
+                &CreateBankRequest {
+                    request_key: "logged-sql-log-check".into(),
+                    repo_id: "repo".into(),
+                    bank_label: "logged".into(),
+                    data_use: DataUse::Development,
+                },
+            )
+            .await
+            .unwrap();
+        session.commit().await.unwrap();
+    }
+    let test_logged = recorder.drain();
+    assert!(
+        !test_logged.is_empty(),
+        "open_for_query_log_test must record sqlx::query statements"
+    );
+    assert_bank_counters_match_rows(&logged_path).await;
 }
 
 // ===========================================================================
