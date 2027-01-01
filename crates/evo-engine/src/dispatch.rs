@@ -991,7 +991,7 @@ const RECORD_TOO_LARGE_CODE: &str = "management_record_too_large";
 const LEDGER_MISSING_CODE: &str = "ledger_call_missing";
 const FOREIGN_LEDGER_CODE: &str = "foreign_ledger_call";
 const ZERO_SKILL_MISSING_CODE: &str = "zero_skill_bundle_missing";
-const SKILL_CAPACITY_CONFLICT_CODE: &str = "step_error_conflict";
+const SKILL_CAPACITY_FULL_CODE: &str = "skill_capacity_full";
 
 impl ManagementDispatcher {
     pub fn new(store: Store, trusted_contexts: Vec<Context>) -> Result<Self> {
@@ -3206,6 +3206,7 @@ fn protected_diagnostic_code(code: &str) -> bool {
             | "optimization_backend_unconfigured"
             | "development_runner_identity_only"
             | ZERO_SKILL_MISSING_CODE
+            | SKILL_CAPACITY_FULL_CODE
             | "routing_service_code_changed"
             | SOURCE_REVOKED_CODE
             | RECORD_TOO_LARGE_CODE
@@ -4670,30 +4671,25 @@ async fn prepare_optimization<'a>(
 
 /// Before the first reservation only, probe skill capacity read-only so a full
 /// skill table blocks cleanly with zero spend (plan2:D-122, plan2:H2-11). Once
-/// optimization progress or ledger rows already exist, never misclassify an
-/// already-paid job as zero-spend.
+/// ledger rows already exist for the job's dispatch group, skip the probe so an
+/// already-paid continuation settles through ledger reconciliation instead.
 async fn probe_skill_capacity_before_first_reservation(
     ctx: &Context,
     store: &Store,
     job: &ManagementJobV2,
 ) -> Result<std::result::Result<(), &'static str>> {
-    if job.optimization.is_some() {
-        return Ok(Ok(()));
-    }
-    let episode = crate::optimization::management_episode_id(&job.id);
     let mut session = store.session().await?;
-    let existing_rows = optimization_group_rows(ctx, &mut session, &episode).await?;
-    let capacity = if existing_rows.is_empty() {
+    let capacity = if job_group_holds_rows(ctx, &mut session, job).await? {
+        Ok(())
+    } else {
         session
             .admit_capacity(&[(evo_core::capacity::CapacityItem::Skill, 1)])
             .await
-    } else {
-        Ok(())
     };
     session.commit().await?;
     match capacity {
         Ok(()) => Ok(Ok(())),
-        Err(Error::Capacity(_)) => Ok(Err(SKILL_CAPACITY_CONFLICT_CODE)),
+        Err(Error::Capacity(_)) => Ok(Err(SKILL_CAPACITY_FULL_CODE)),
         Err(error) => Err(error),
     }
 }
@@ -4706,7 +4702,7 @@ fn blocked_before_reservation(job: &ManagementJobV2) -> bool {
             "optimization_backend_unconfigured"
                 | "development_runner_identity_only"
                 | ZERO_SKILL_MISSING_CODE
-                | SKILL_CAPACITY_CONFLICT_CODE
+                | SKILL_CAPACITY_FULL_CODE
         )
         && job.error_code.as_deref() == Some(job.step.as_str())
 }
@@ -14450,11 +14446,12 @@ print(json.dumps(result,sort_keys=True))
         let mut job = ag129_unit_job(ManagementJobState::Blocked);
         push_diagnostic(&mut job, "development_runner_identity_only", 1);
         push_diagnostic(&mut job, ZERO_SKILL_MISSING_CODE, 2);
+        push_diagnostic(&mut job, SKILL_CAPACITY_FULL_CODE, 3);
         for index in 0..DIAGNOSTIC_LIMIT {
             push_diagnostic(
                 &mut job,
                 &format!("non_protected_probe_{index}"),
-                3 + index as i64,
+                4 + index as i64,
             );
         }
         assert_eq!(job.diagnostics.len(), DIAGNOSTIC_LIMIT);
@@ -14467,6 +14464,11 @@ print(json.dumps(result,sort_keys=True))
             job.diagnostics
                 .iter()
                 .any(|entry| entry.code == ZERO_SKILL_MISSING_CODE)
+        );
+        assert!(
+            job.diagnostics
+                .iter()
+                .any(|entry| entry.code == SKILL_CAPACITY_FULL_CODE)
         );
     }
 
@@ -14790,14 +14792,14 @@ print(json.dumps(result,sort_keys=True))
         let mut job = diagnostic_job("optimization.step");
         job.id = "management-job-probe-guard".into();
 
-        // 1. Fresh job before any reservation -> blocked with step_error_conflict.
+        // 1. Fresh job before any reservation -> blocked with skill_capacity_full.
         let blocked = probe_skill_capacity_before_first_reservation(&admin, &store, &job)
             .await
             .unwrap();
-        assert_eq!(blocked, Err(SKILL_CAPACITY_CONFLICT_CODE));
+        assert_eq!(blocked, Err(SKILL_CAPACITY_FULL_CODE));
 
-        // 2. Job already carrying optimization progress -> probe skipped (never
-        //    misclassified as zero-spend).
+        // 2. Unpaid continuation carrying optimization progress but zero ledger rows ->
+        //    must still probe and block with skill_capacity_full before first reservation.
         let mut started = job.clone();
         started.optimization = Some(ManagementOptimizationProgressV2 {
             private_input_digest: hash(b"input"),
@@ -14809,11 +14811,13 @@ print(json.dumps(result,sort_keys=True))
             probe_skill_capacity_before_first_reservation(&admin, &store, &started)
                 .await
                 .unwrap(),
-            Ok(())
+            Err(SKILL_CAPACITY_FULL_CODE)
         );
 
-        // 3. Job with optimization == None but an existing root_budget_calls row for
-        //    its episode -> probe skipped so ledger reconciliation handles it.
+        // 3. Once a root_budget_calls row exists for the job's dispatch group -> probe
+        //    is skipped regardless of job.optimization so ledger reconciliation handles it.
+        let producer = fingerprint(&(admin.namespace(), admin.actor(), &job.id)).unwrap();
+        let episode = crate::optimization::management_episode_id(&producer);
         store
             .authorize_root_budget(
                 &admin,
@@ -14838,7 +14842,7 @@ print(json.dumps(result,sort_keys=True))
                 &evo_storage::budget::BudgetCallReservation {
                     billing_scope: "probe-scope".into(),
                     call_id: "existing-call-1".into(),
-                    dispatch_group_id: crate::optimization::management_episode_id(&job.id),
+                    dispatch_group_id: episode,
                     stage: evo_storage::budget::BudgetStage::Reflection,
                     actual_input_digest: hash(b"existing-call-1"),
                     max_cost_micros: 100,
@@ -14852,6 +14856,12 @@ print(json.dumps(result,sort_keys=True))
             .unwrap();
         assert_eq!(
             probe_skill_capacity_before_first_reservation(&admin, &store, &job)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            probe_skill_capacity_before_first_reservation(&admin, &store, &started)
                 .await
                 .unwrap(),
             Ok(())
