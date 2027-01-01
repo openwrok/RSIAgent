@@ -2901,6 +2901,13 @@ impl IndependentEvaluationControl {
             &candidate_binding.nodes,
         )
         .await?;
+        crate::formal_authority::verify_formal_episode_root_in_session(
+            &mut session,
+            ctx,
+            &control,
+            &candidate.id,
+        )
+        .await?;
         let source_plan_binding = current_source_plan_binding_from_candidate(
             ctx.namespace(),
             &request.ticket_id,
