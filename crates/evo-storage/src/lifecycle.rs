@@ -215,8 +215,9 @@ impl BackupPreparation {
         lease_token: Option<String>,
     ) -> Result<PreparingBackup> {
         let guard = self.store.blob_lock.clone().write_owned().await;
-        // A successful pool borrow precedes even the first filesystem operation.
-        let connection = self.store.pool.acquire().await.map_err(internal)?;
+        // A successful pool borrow and pending-scrub check precede even the first filesystem operation.
+        let mut connection = self.store.pool.acquire().await.map_err(internal)?;
+        crate::check_restore_scrub_marker_conn(&mut connection, false).await?;
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Error::Invalid("backup unsupported platform".into()));
         }
@@ -452,6 +453,7 @@ impl PreparingBackup {
 
     async fn snapshot(&mut self, deadline: Instant, stopped: Arc<AtomicBool>) -> Result<()> {
         let mut connection = self.store.pool.acquire().await.map_err(internal)?;
+        crate::check_restore_scrub_marker_conn(&mut connection, false).await?;
         if backup_identity(&self.root, true)? != self.progress.source
             || backup_identity(&self.parent, true)? != self.progress.parent
             || backup_identity(&self.temp, true)? != self.progress.temporary
@@ -4280,7 +4282,7 @@ async fn cleanup_node_content(
             | "execution_receipt_v2"
             | "independent_grader_receipt_v2"
             | "formal_evaluation_v2"
-            // Covers "rsia.model_projection_control.v1" stored inside typed envelopes.
+            // Covers "rsia.model_projection_control.v1" and "rsia.development_step_control.v1" stored inside typed envelopes.
             | "development_control_v1"
             | "development_execution_receipt_v1"
             | "development_grader_receipt_v1"

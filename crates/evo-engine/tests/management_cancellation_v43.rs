@@ -1056,6 +1056,7 @@ async fn paid_fixture(mode: u8) -> PaidFixture {
         admin,
         journal,
         request,
+        ..
     } = paid_world("price-v1", 20, &["run-failure", "run-success"]).await;
     // The modes whose reflection answers with an edit go on to evaluate it.
     if matches!(mode, 0 | 3 | 6) {
@@ -3409,7 +3410,7 @@ async fn an_ending_without_ledger_rows_writes_what_it_always_wrote() {
             Ending::RevokedInput => (
                 ManagementJobState::Failed,
                 "failed",
-                "conflict",
+                "source_revoked",
                 &["management.job.admission_failed"],
             ),
             Ending::BackgroundFailure => (
@@ -3471,7 +3472,8 @@ async fn shown_codes(fx: &PaidFixture, id: &str) -> Vec<String> {
 fn own_code(ending: Ending) -> &'static str {
     match ending {
         Ending::Cancel => "cancelled",
-        Ending::InvalidInput | Ending::RevokedInput | Ending::BackgroundFailure => "conflict",
+        Ending::InvalidInput | Ending::BackgroundFailure => "conflict",
+        Ending::RevokedInput => "source_revoked",
         Ending::Unconfigured => "optimization_backend_unconfigured",
     }
 }

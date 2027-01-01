@@ -130,7 +130,15 @@ Read this section before you rely on any backup. `restore_backup.py` accepts a b
 - **Restoring twice.** Work on a second copy of the backup. If a repeated restore says `unlisted backup file`, delete `rsia.sqlite3-wal` and `rsia.sqlite3-shm` from the **backup** directory (never from a data directory).
 - **The trusted database is taken on your word.** The script cannot detect an old copy that you name as current.
 - **Namespaces without a watermark are mostly not compared.** Their management jobs, evaluations and other records are checked neither at restore nor at the first start. Budget tables are compared for all namespaces.
-- **First start.** Start a restored directory with `--trusted-revocations-db` on `serve` or `mcp`. After it has been admitted, later starts must omit the option.
+- **Every restore must complete offline `rsia restore-scrub` before any production entry point will open it (`plan2:AM-47`, `plan2:A1-03`).** This applies to **every** restore produced by `scripts/restore_backup.py`, including restores with zero new revocations. Before publishing, `scripts/restore_backup.py` writes an in-database pending-scrub marker (`PRAGMA user_version = 1`) into the restored SQLite file so the requirement travels with the file even if `restore.json` or `restore.scrub.json` is deleted or the SQLite files are copied or renamed. While the marker is set, `rsia serve`, `rsia mcp`, `formal_local_host`, `rsia upgrade-snapshot`, `Store::open`, and `backup.create` all refuse with a non-zero exit code and zero writes; only `rsia restore-scrub` is permitted to open it and clears `PRAGMA user_version = 0` atomically inside its final post-verification transaction.
+- **Pass `--rsia-bin` or `RSIA_BIN` to `scripts/restore_backup.py`, or opt into two-step restore with `--defer-scrub`.** By default, `scripts/restore_backup.py` refuses upfront (with zero writes) unless you pass `--rsia-bin <path/to/rsia>` or set `RSIA_BIN=<path/to/rsia>` so it can run `rsia restore-scrub` inside staging before publishing (use `--scrub-timeout <seconds>`, default `1800`, for large databases). If you must split restore and scrub into two steps, pass `--defer-scrub` explicitly: the script publishes the restored directory with the in-database marker still set and prints the exact manual scrub command. If the script's scrub step fails or times out, or after `--defer-scrub`, run manually:
+
+  ```sh
+  rsia restore-scrub --data-dir <restored-dir> --trusted-revocations-db <trusted-anchor-db>
+  ```
+
+- **Memory bank epochs rotate on every restore.** `rsia restore-scrub` assigns a new `bank_epoch_id` to every memory bank. Clients caching an earlier bank epoch must re-fetch the current bank epoch after a restore.
+- **First start.** Only after `rsia restore-scrub` succeeds (either inside `scripts/restore_backup.py --rsia-bin` or manually after `--defer-scrub`), start the restored directory once with `--trusted-revocations-db` on `rsia serve` or `rsia mcp` so it verifies and writes `restore.admission.json`. After it has been admitted, later starts must omit `--trusted-revocations-db`.
 
 ### Going back from a later version
 

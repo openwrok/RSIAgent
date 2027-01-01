@@ -456,6 +456,7 @@ async fn startup_gate_detects_only_new_ref_drift_with_identical_real_ledger_and_
             .arg(delta)
             .arg("--trusted-revocations-db")
             .arg(&f.live)
+            .arg("--defer-scrub")
             .output()
             .unwrap();
         assert!(
@@ -465,6 +466,14 @@ async fn startup_gate_detects_only_new_ref_drift_with_identical_real_ledger_and_
             String::from_utf8_lossy(&output.stderr)
         );
         let data = restored.join("rsia.sqlite3");
+        {
+            let scrub_store = Store::open_for_restore_scrub(&data).await.unwrap();
+            evo_storage::memory::scrub::restore_scrub(&scrub_store)
+                .await
+                .unwrap();
+            scrub_store.close().await;
+            evo_engine::startup_gate::write_restore_scrub_receipt(&data).unwrap();
+        }
         let before = snapshot(&restored);
         let gate = StartupGate::new(&data, Some(&f.live))
             .evaluate()

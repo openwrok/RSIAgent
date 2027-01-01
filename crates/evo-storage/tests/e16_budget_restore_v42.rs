@@ -259,6 +259,7 @@ impl Fixture {
             .arg(delta)
             .arg("--trusted-revocations-db")
             .arg(&self.live)
+            .arg("--defer-scrub")
             .output()
             .unwrap();
         (dest, output)
@@ -319,6 +320,13 @@ async fn identical_finalized_and_closed_budget_and_e16_ref_restore_without_repla
         .await
         .unwrap();
     assert_eq!(facts, original);
+    {
+        let s = Store::open_for_restore_scrub(&dest.join("rsia.sqlite3"))
+            .await
+            .unwrap();
+        evo_storage::memory::scrub::restore_scrub(&s).await.unwrap();
+        s.close().await;
+    }
     let store = Store::open(&dest.join("rsia.sqlite3")).await.unwrap();
     let call = store
         .budget_call(&host(), "scope", "call")
@@ -483,6 +491,13 @@ async fn redacted_three_bodies_and_preserved_fee_ref_and_watermark_restore_witho
             .unwrap(),
         facts
     );
+    {
+        let s = Store::open_for_restore_scrub(&dest.join("rsia.sqlite3"))
+            .await
+            .unwrap();
+        evo_storage::memory::scrub::restore_scrub(&s).await.unwrap();
+        s.close().await;
+    }
     let store = Store::open(&dest.join("rsia.sqlite3")).await.unwrap();
     assert_eq!(
         store
@@ -530,6 +545,13 @@ async fn restored_unknown_usage_remains_uncertain_until_real_admin_reconciliatio
     let backup = f.backup("uncertain-backup").await;
     let (dest, out) = f.restore(&backup, "uncertain-restored");
     restored_ok(&out);
+    {
+        let s = Store::open_for_restore_scrub(&dest.join("rsia.sqlite3"))
+            .await
+            .unwrap();
+        evo_storage::memory::scrub::restore_scrub(&s).await.unwrap();
+        s.close().await;
+    }
     let store = Store::open(&dest.join("rsia.sqlite3")).await.unwrap();
     let call = store
         .budget_call(&host(), "scope", "call")

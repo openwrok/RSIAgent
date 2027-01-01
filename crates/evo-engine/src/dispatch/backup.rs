@@ -428,7 +428,7 @@ mod tests {
         let worker_claim = claimed.clone();
         let worker_control = control.clone();
         let handle = tokio::spawn(async move {
-            let request = load_private_request(&worker_ctx, &worker_store, &worker_claim)
+            let request = load_private_input(&worker_ctx, &worker_store, &worker_claim)
                 .await
                 .map_err(InputFault::into_error)?;
             execute_request(
