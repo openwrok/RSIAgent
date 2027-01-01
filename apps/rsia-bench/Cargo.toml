@@ -8,7 +8,12 @@ license-file.workspace = true
 workspace = true
 [dependencies]
 evo-core = { path = "../../crates/evo-core" }
+evo-engine = { path = "../../crates/evo-engine" }
 evo-storage = { path = "../../crates/evo-storage" }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+evo-core = { path = "../../crates/evo-core", features = ["test-extraction-permit"] }
+evo-http = { path = "../../crates/evo-http" }

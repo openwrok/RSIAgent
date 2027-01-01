@@ -1551,10 +1551,10 @@
     }
   ],
   "inputs": {
-    "cargo_lock_sha256": "7e7ca587576e07cd1ae589a49ab968c1e84b1eeb26906fd7bda168480f1b6b30",
+    "cargo_lock_sha256": "52948f980e1af861ad2adbe843f0e5c47634347f4a8c5b992f5cd6bcff58c067",
     "manifests": {
       "Cargo.toml": "2694682937a02cc7b0a76b7ced7a72bf5dcb1a2a61068e9d12b2dd3b8ec97c70",
-      "apps/rsia-bench/Cargo.toml": "cdbe6d5a83c9db70671cf446f65779cb400792900aeb9a04415e3bdafe8c4196",
+      "apps/rsia-bench/Cargo.toml": "1b9d253fd550da29e74ee0f7f2cc5ebc0822f8422c67d1a0de66888da66628da",
       "apps/rsia/Cargo.toml": "709d1d9fdd4355b78f61428ee05aa9c154e2ee1549e297fe186dc96a9d9a5912",
       "crates/evo-bridge/Cargo.toml": "feb75b357bc0142ee65a982b9e42b47257eebadc4c35a68cd7971fcc0fe6105a",
       "crates/evo-core/Cargo.toml": "bf2c9237315c47fb7c2e655e33ad18e8834dbbd8a0b3dfe94dbfd036aae66e90",
@@ -1588,6 +1588,23 @@
     },
     {
       "consumers": [
+        {
+          "alias": "evo-core",
+          "declaration": {
+            "features": [
+              "test-extraction-permit"
+            ],
+            "path": "../../crates/evo-core"
+          },
+          "default_features": true,
+          "features": [
+            "test-extraction-permit"
+          ],
+          "kind": "dev",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
         {
           "alias": "evo-core",
           "declaration": {
@@ -1733,6 +1750,18 @@
           "default_features": true,
           "features": [],
           "kind": "regular",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
+        {
+          "alias": "evo-engine",
+          "declaration": {
+            "path": "../../crates/evo-engine"
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "regular",
           "manifest": "apps/rsia/Cargo.toml",
           "target": null,
           "workspace_declaration": null
@@ -1768,6 +1797,18 @@
     },
     {
       "consumers": [
+        {
+          "alias": "evo-http",
+          "declaration": {
+            "path": "../../crates/evo-http"
+          },
+          "default_features": true,
+          "features": [],
+          "kind": "dev",
+          "manifest": "apps/rsia-bench/Cargo.toml",
+          "target": null,
+          "workspace_declaration": null
+        },
         {
           "alias": "evo-http",
           "declaration": {
@@ -1949,7 +1990,7 @@
       "version": "0.2.0"
     }
   ],
-  "inventory_sha256": "e49be40e1d0349afd116274538e753741797a2362f5f2eb851e0983cf9cdb607",
+  "inventory_sha256": "16005ca50328fd218d702ca90a2d31ad58909ea46e04d726a7d2f9e957f5d31a",
   "legacy_license_exceptions": {
     "Apache-2.0/MIT": [
       {

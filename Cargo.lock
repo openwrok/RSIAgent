@@ -1686,6 +1686,8 @@ name = "rsia-bench"
 version = "0.2.0"
 dependencies = [
  "evo-core",
+ "evo-engine",
+ "evo-http",
  "evo-storage",
  "serde_json",
  "tempfile",

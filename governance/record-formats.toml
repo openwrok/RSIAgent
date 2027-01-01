@@ -490,6 +490,11 @@ reason = "local startup identity configuration file read by rsia serve; never st
 anchor = "plan2:AM-22"
 
 [[not_a_format_added]]
+name = "rsia.bench_report.v1"
+reason = "benchmark report printed by rsia-bench; never stored in SQLite"
+anchor = "plan2:D-45"
+
+[[not_a_format_added]]
 name = "rsia.management.development_control_register.v1"
 reason = "management request payload schema for development.control.register; wrapped inside management private input and never stored as a top-level record format"
 anchor = "plan2:D-123"
