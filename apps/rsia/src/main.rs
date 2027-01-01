@@ -214,6 +214,8 @@ enum Command {
     },
     /// Poll out-of-session findings over loopback HTTP without opening a data directory.
     Findings(findings_cli::FindingsArgs),
+    /// Prepare a local rsia installation without opening a data directory.
+    Init(init_cli::InitArgs),
     /// Render host MCP or hook configuration snippets to stdout without opening a data directory.
     McpConfig(mcp_config_cli::McpConfigArgs),
     /// Offline pre-upgrade scanner, level-0 watermark backfill, and non-WAL snapshot creator.
@@ -282,10 +284,6 @@ fn main() -> Result<()> {
             .block_on(evo_bridge::capture::run_capture_cli(&raw_args[2..]));
         std::process::exit(code);
     }
-    // `rsia init` is a pure client command with its own parser (plan2:A2-30).
-    if raw_args.get(1).map(String::as_str) == Some("init") {
-        std::process::exit(init_cli::run(&raw_args[1..]));
-    }
     // Parse diagnostics can contain arbitrary argv values, including a rejected
     // credential. Help/version contain only the fixed argument model.
     let cli = match Cli::try_parse() {
@@ -311,6 +309,13 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Init(args) => {
+            let code = init_cli::run(args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         command => async_main(command),
     }
 }
@@ -318,7 +323,7 @@ fn main() -> Result<()> {
 #[tokio::main]
 async fn async_main(command: Command) -> Result<()> {
     match command {
-        Command::Findings(_) | Command::McpConfig(_) => {
+        Command::Findings(_) | Command::Init(_) | Command::McpConfig(_) => {
             unreachable!("pure client subcommands are handled before entering the async runtime")
         }
         Command::Review {
