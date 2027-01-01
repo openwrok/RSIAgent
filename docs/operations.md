@@ -206,6 +206,117 @@ revocation watermark in the backup, if any service run was archived after the ba
 trusted database (namespaces without a watermark in the backup are outside this check). Take a
 fresh backup after service-run archiving runs in a watermarked namespace.
 
+## Cross-version upgrade and restore verification from `rsia-v1.0.1-kernel`
+
+Cross-version upgrade compatibility against the pinned phase-one kernel tag `rsia-v1.0.1-kernel`
+(tag object `f6f46229e2067334383351199476c664627c2589`, commit
+`e96a11bf66333f7a8c9c839571ef38033e375813`) is verified in two layers (`plan2:A1-21`,
+`plan2:MT-22`, `plan2:AM-59`, `plan2:D-119`, `plan2:D-124`).
+
+### 1. Default `cargo test` coverage (runs automatically)
+
+- `cargo test --locked -p rsia --test kernel_v101_upgrade_compat` extracts the verbatim tagged
+  `scripts/restore_backup.py` and phase-one SQL migration set directly from `rsia-v1.0.1-kernel`,
+  creates a two-namespace phase-one database (one namespace without a revocation watermark row and
+  one namespace with an existing watermark row, both holding multiple legacy role authorization and
+  content audit witnesses), runs the current `rsia upgrade-snapshot` (`--check` and live snapshot),
+  executes the tagged `scripts/restore_backup.py` twice consecutively verifying zero added files in
+  the snapshot directory, runs the current `scripts/restore_backup.py` plus `rsia restore-scrub`,
+  starts the current `rsia serve` on both the upgraded live database and the restored directory,
+  and verifies legacy role audit witnesses (`has_role_audit_witness` and `resolve_compiler_inputs`)
+  with a tamper counterexample.
+- `cargo test --locked -p evo-engine --lib v1_legacy_referenced_profile_refuses_in_place_append_zero_writes`
+  verifies that a referenced unversioned phase-one `rsia.frozen_compiler_profile.v1` profile
+  refuses in-place version-2 append over the formal operator socket with `formal_state_conflict` /
+  `profile_append_unsupported` and zero writes across all SQLite tables while preserving legacy
+  compiler inputs and release content witnesses.
+
+### 2. Real `rsia-v1.0.1-kernel` binary bidirectional verification (not run in default `cargo test`)
+
+Compiling the tagged `rsia-v1.0.1-kernel` workspace is marked `#[ignore]` in default
+`cargo test --workspace --locked` because the tagged `Cargo.lock` pins historical dependency
+versions outside the current workspace lockfile and requires building a second workspace checkout.
+
+Prerequisites:
+
+1. Full git clone with the pinned tag present:
+
+   ```sh
+   git rev-parse refs/tags/rsia-v1.0.1-kernel
+   # Expected: f6f46229e2067334383351199476c664627c2589
+   git rev-parse 'refs/tags/rsia-v1.0.1-kernel^{commit}'
+   # Expected: e96a11bf66333f7a8c9c839571ef38033e375813
+   ```
+
+2. Rust toolchain `1.98.1` and Python 3. If running in an offline environment, prefetch the tagged
+   lockfile's crates once into `CARGO_HOME` from a temporary detached worktree at
+   `e96a11bf66333f7a8c9c839571ef38033e375813` (`cargo fetch --locked`), then export
+   `RSIA_V101_REQUIRE_OFFLINE=1` to forbid network fallback.
+
+Trigger command (non-root, cleans up its temporary worktree and build target directory on exit):
+
+```sh
+CARGO_INCREMENTAL=0 cargo test --locked -p rsia --test kernel_v101_upgrade_compat -- --ignored --nocapture --test-threads=1
+```
+
+Expected output:
+
+- The test compiles the tagged `rsia-v1.0.1-kernel` `rsia` binary and tagged engine driver in an
+  isolated temporary worktree, seeds a live phase-one database exclusively through tagged kernel
+  APIs and tagged `rsia serve`, runs current `rsia upgrade-snapshot` (`status == "ok"`), restores
+  the snapshot twice with the tagged `scripts/restore_backup.py` (zero added snapshot files),
+  starts tagged `rsia serve` on both the backfilled live database and the kernel-restored directory
+  (`/v1/health` HTTP `200` with `git_sha == "e96a11bf66333f7a8c9c839571ef38033e375813"`), verifies
+  legacy role audit witnesses in both locations using tagged `has_role_audit_witness` and
+  `resolve_compiler_inputs` with zero `audit chain or payload mismatch` errors, then runs the
+  current `scripts/restore_backup.py` + `rsia restore-scrub`, starts the current `rsia serve` on
+  both the upgraded live database and the restored directory (`/healthz`, `/v1/health`,
+  `/v2/health`, and `/v1/tools/prepare` HTTP `200`), and verifies all legacy witnesses under the
+  current build (plus a 1-byte tamper negative check).
+- Console completion lines:
+
+  ```text
+  A1_21_1B_REAL_KERNEL_V101_OK
+  test real_v101_kernel_binary_builds_db_and_passes_bidirectional_upgrade_restore_startup_and_witnesses ... ok
+  ```
+
+### 3. Root multi-UID phase-one release fixture and `plan2:MT-22` real-fixture check
+
+Generating a multi-principal `formal_local_host` release fixture requires `root` (distinct OS UIDs
+`61001` through `61004`), `gh` authentication, and live verification of the repository owner's
+approval comment on `rsia-v1.0.1-kernel`, so it cannot run in default `cargo test`.
+
+Trigger steps (either via manual GitHub Actions workflow or locally as `root`):
+
+- Manual workflow:
+
+  ```sh
+  gh workflow run phase1-fixture-manual.yml --ref main -f candidates=3
+  ```
+
+- Local execution as `root` (writes `<out>/data/rsia.sqlite3` and `<out>/manifest.json`):
+
+  ```sh
+  python3 fixtures/kernel-v1.0.1/generate.py --out /var/tmp/rsia-v101-fixture --candidates 3
+  RSIA_KERNEL_V101_FIXTURE_DIR=/var/tmp/rsia-v101-fixture \
+    CARGO_INCREMENTAL=0 cargo test --locked -p evo-engine --test v1_forward_compat \
+    v101_real_fixture_reserialization_and_witness_check -- --ignored --nocapture
+  RSIA_KERNEL_V101_FIXTURE_DIR=/var/tmp/rsia-v101-fixture \
+    CARGO_INCREMENTAL=0 cargo test --locked -p evo-engine --test mt22_real_fixture \
+    -- --ignored --nocapture --test-threads=1
+  ```
+
+Expected output:
+
+- `manifest.json` pins `tag == "rsia-v1.0.1-kernel"`,
+  `tag_object == "f6f46229e2067334383351199476c664627c2589"`,
+  `commit == "e96a11bf66333f7a8c9c839571ef38033e375813"`, `releases == 3` (`superseded`,
+  `rolled_back`, `active`), and one `uncertain` closed budget call.
+- Both ignored tests exit `0` with `test result: ok.` confirming byte-exact re-serialization,
+  Admin content witness verification without `rsia.environment_signature.v1`, exit-2 zero-write
+  refusal of the old-build authority window, `profile_append_unsupported` zero-write refusal on
+  the referenced phase-one profile, and versioned `v1` -> `v2` rollback/stale-activate checks.
+
 ## Memory cleanup (`memory.cleanup.run`)
 
 - **Idle archiving and prior receipt cleanup (`plan2:AM-16`, `plan2:D-84`):** Within a single `memory.cleanup.run`, `idle_archive_after_days` may not exceed `receipt_retention_days` and idle archiving runs before old recall receipts are deleted. However, if an earlier cleanup ran with a shorter `receipt_retention_days`, idle archiving only sees the recall receipts that still remain.
