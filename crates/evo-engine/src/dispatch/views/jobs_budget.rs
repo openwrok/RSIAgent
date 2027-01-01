@@ -877,4 +877,209 @@ mod tests {
 
         store.close().await;
     }
+
+    #[tokio::test]
+    async fn view_jobs_and_budget_enforce_filter_bounds_operation_filter_and_stopped_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("jobs-budget-bounds.sqlite3");
+        let store = Store::open(&db_path).await.unwrap();
+        let admin = ctx("ns_v");
+        let mut session = store.session().await.unwrap();
+        for (id, op, state, created, finished) in [
+            (
+                "job-4",
+                "backup.create",
+                ManagementJobState::Failed,
+                300,
+                Some(305),
+            ),
+            (
+                "job-3",
+                "seed.install",
+                ManagementJobState::Failed,
+                300,
+                Some(304),
+            ),
+            (
+                "job-2",
+                "backup.create",
+                ManagementJobState::Failed,
+                300,
+                Some(303),
+            ),
+            (
+                "job-1",
+                "backup.create",
+                ManagementJobState::Failed,
+                250,
+                Some(255),
+            ),
+            (
+                "job-0",
+                "backup.create",
+                ManagementJobState::Succeeded,
+                250,
+                Some(251),
+            ),
+        ] {
+            let job = make_job(id, op, state, created, finished, None);
+            session
+                .put(&admin, "job", id, "admin-1", &job)
+                .await
+                .unwrap();
+        }
+        session.commit().await.unwrap();
+
+        for scope in ["scope-active", "scope-stopped"] {
+            store
+                .authorize_root_budget(
+                    &admin,
+                    &RootBudgetAuthorization {
+                        billing_scope: scope.into(),
+                        root_budget_id: format!("rb-{scope}"),
+                        currency: "USD".into(),
+                        pricing_version: "p-v1".into(),
+                        payment_subject: "payer".into(),
+                        authorization_receipt_digest: hash(scope.as_bytes()),
+                        per_call_cap_micros: 50_000,
+                        total_limit_micros: 500_000,
+                        allowed_namespaces: vec!["ns_v".into()],
+                        created_at: 1_700_000_010,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // Mark `scope-stopped` as stopped via direct SQL update on `root_budgets`.
+        {
+            use evo_storage::sqlx::{
+                Connection as _, SqliteConnection, sqlite::SqliteConnectOptions,
+            };
+            let mut conn =
+                SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db_path))
+                    .await
+                    .unwrap();
+            evo_storage::sqlx::query(
+                "UPDATE root_budgets SET stopped = 1, stop_reason = 'unit_test_stop', stop_committed_at = 1700000020 WHERE billing_scope = 'scope-stopped'",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            conn.close().await.unwrap();
+        }
+
+        let ro = ReadOnlyStore::from_store(&store);
+        let vc = vctx("ns_v");
+
+        // 1. Exact 128-byte filter strings are accepted; 129-byte and control characters are rejected.
+        let ok_128 = "a".repeat(128);
+        let bad_129 = "a".repeat(129);
+        let req_op_128 = json!({"operation": ok_128});
+        let resp_op_128 = jobs_list(&vc, &ro, &req_op_128, req_op_128.to_string().len(), 1)
+            .await
+            .unwrap();
+        assert_eq!(resp_op_128["items"], json!([]));
+        let req_scope_128 = json!({"billing_scope": ok_128});
+        let resp_scope_128 =
+            budget_summary(&vc, &ro, &req_scope_128, req_scope_128.to_string().len(), 1)
+                .await
+                .unwrap();
+        assert_eq!(resp_scope_128["items"], json!([]));
+
+        for bad in [
+            json!({"operation": bad_129}),
+            json!({"operation": "backup\ncreate"}),
+            json!({"operation": "backup\0create"}),
+            json!({"operation": "backup\x7fcreate"}),
+            json!({"state": "failed\n"}),
+        ] {
+            let b = bad.to_string().len();
+            assert_eq!(
+                invalid_code(jobs_list(&vc, &ro, &bad, b, 1).await.unwrap_err()),
+                "invalid_input",
+                "expected invalid_input for {bad}"
+            );
+        }
+        for bad in [
+            json!({"billing_scope": bad_129}),
+            json!({"billing_scope": "scope\n1"}),
+            json!({"billing_scope": "scope\x001"}),
+            json!({"billing_scope": "scope\x7f1"}),
+        ] {
+            let b = bad.to_string().len();
+            assert_eq!(
+                invalid_code(budget_summary(&vc, &ro, &bad, b, 1).await.unwrap_err()),
+                "invalid_input",
+                "expected invalid_input for {bad}"
+            );
+        }
+
+        // 2. `operation` filter alone and combined `state + operation` filter + Q1/Q2 cursor.
+        let op_only = jobs_list(
+            &vc,
+            &ro,
+            &json!({"operation": "seed.install"}),
+            30,
+            1_700_000_000_000,
+        )
+        .await
+        .unwrap();
+        let op_ids: Vec<&str> = op_only["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["job_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(op_ids, vec!["job-3"]);
+
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let req = match &cursor {
+                None => json!({"state": "failed", "operation": "backup.create", "page_size": 1}),
+                Some(c) => {
+                    json!({"state": "failed", "operation": "backup.create", "page_size": 1, "cursor": c})
+                }
+            };
+            let resp = jobs_list(&vc, &ro, &req, req.to_string().len(), 1_700_000_000_000)
+                .await
+                .unwrap();
+            assert_jobs_list_matches_frozen_schema(&resp);
+            for item in resp["items"].as_array().unwrap() {
+                seen.push(item["job_id"].as_str().unwrap().to_owned());
+            }
+            if seen.len() == 1 {
+                // Reusing the filtered cursor with a changed `operation` must return invalid_cursor.
+                let c = resp["next_cursor"].as_str().unwrap();
+                let mismatch = json!({"state": "failed", "operation": "seed.install", "page_size": 1, "cursor": c});
+                assert_eq!(
+                    invalid_code(
+                        jobs_list(&vc, &ro, &mismatch, mismatch.to_string().len(), 1)
+                            .await
+                            .unwrap_err()
+                    ),
+                    "invalid_cursor"
+                );
+            }
+            cursor = resp["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, vec!["job-4", "job-2", "job-1"]);
+
+        // 3. `budget_summary` accurately projects `stopped: true` vs `stopped: false`.
+        let b_resp = budget_summary(&vc, &ro, &json!({}), 2, 1_700_000_000_000)
+            .await
+            .unwrap();
+        assert_budget_summary_matches_frozen_schema(&b_resp);
+        let items = b_resp["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["billing_scope"], "scope-active");
+        assert_eq!(items[0]["stopped"], false);
+        assert_eq!(items[1]["billing_scope"], "scope-stopped");
+        assert_eq!(items[1]["stopped"], true);
+
+        store.close().await;
+    }
 }
