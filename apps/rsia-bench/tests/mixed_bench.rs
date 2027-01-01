@@ -365,6 +365,9 @@ struct MockMixedConfig {
     collapse_run_id_across_actors: bool,
     fail_nth_prepare: Option<usize>,
     prepare_delay: Option<Duration>,
+    /// Close one connection, once, before answering a request at or after this global
+    /// sequence number. Only a connection that already answered a request qualifies: the
+    /// client retries a dropped reused connection, never a dropped fresh one.
     drop_idle_before_reply_on_seq: Option<usize>,
 }
 
@@ -437,6 +440,7 @@ fn handle_mock_conn(
     next_id: Arc<AtomicUsize>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut answered_on_conn = 0usize;
     loop {
         let mut reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
@@ -481,11 +485,13 @@ fn handle_mock_conn(
 
         let seq = req_seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(target_seq) = config.drop_idle_before_reply_on_seq
-            && seq == target_seq
+            && seq >= target_seq
+            && answered_on_conn > 0
             && !idle_drop_fired.swap(true, Ordering::Relaxed)
         {
             return;
         }
+        answered_on_conn += 1;
 
         let actor = config.token_to_actor.get(&token).cloned();
         if method == "GET" && path == "/v2/health" {
