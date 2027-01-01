@@ -3184,42 +3184,208 @@ raise SystemExit(int(st["rc"]))
                         self.assertFalse(s2_dir.exists())
                 self.assertEqual(spy_run.call_count, 0)
 
-            # (e) Interrupted init at after_fsync:init_dispatches -> normal run refuses,
-            #     --init-ledger completes via resume_interrupted_init and writes marker.
-            cfg_e_path = _write_cfg("e", reg_id="g0-interrupted-1", auth_seq=1)
-            e_dir = fixed_ledger_root / "reports" / "gate0" / "g0-interrupted-1"
-            e_marker = fixed_init_root / "reports" / "gate0" / "g0-interrupted-1" / "ledger-init.json"
+            # (c-3) Strict lstat on init marker: EACCES (not ENOENT) MUST refuse fail-closed even when ledger
+            #       files are absent, preventing silent empty-ledger re-init under unreadable marker dir.
+            import errno as _errno
 
-            orig_init_new = self.dl.HardStopDispatchLedger.initialize_new
+            orig_lstat = os.lstat
 
-            def _crash_at_dispatches(config: Any, **kw: Any) -> Any:
+            def _eacces_marker_lstat(path: Any, *a: Any, **kw: Any) -> Any:
+                if Path(os.fsdecode(path)) == m_path:
+                    raise PermissionError(_errno.EACCES, "Permission denied", str(path))
+                return orig_lstat(path, *a, **kw)
+
+            with (
+                mock.patch("os.lstat", side_effect=_eacces_marker_lstat),
+                mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run_eacces,
+                mock.patch.object(
+                    self.dl.HardStopDispatchLedger,
+                    "initialize_new",
+                    wraps=self.dl.HardStopDispatchLedger.initialize_new,
+                ) as spy_init_eacces,
+            ):
+                for argv in (
+                    ["--config", str(cfg_a_path)],
+                    ["--config", str(cfg_a_path), "--init-ledger"],
+                ):
+                    with self.subTest(marker_eacces=argv):
+                        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "cannot inspect init marker"):
+                            self.run_eval.main(argv)
+                        self.assertFalse(series_dir.exists())
+                self.assertEqual(spy_run_eacces.call_count, 0)
+                self.assertEqual(spy_init_eacces.call_count, 0)
+
+            # (c-4) Marker exists alongside partial/interrupted ledger files that WOULD otherwise pass
+            #       _can_prove_interrupted_zero_spend_init -> --init-ledger MUST still refuse ("ledger damaged").
+            cfg_partial_path = _write_cfg("partial-with-marker", reg_id="g0-partial-marker-1", auth_seq=1)
+            pm_dir = fixed_ledger_root / "reports" / "gate0" / "g0-partial-marker-1"
+            pm_marker = fixed_init_root / "reports" / "gate0" / "g0-partial-marker-1" / "ledger-init.json"
+            _, hcfg_pm = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(cfg_partial_path.read_text(encoding="utf-8"))
+            )
+            orig_init_new_pm = self.dl.HardStopDispatchLedger.initialize_new
+
+            def _stop_after_dispatches_pm(config: Any, **kw: Any) -> Any:
                 def _hook(stage: str) -> None:
                     if stage == "after_fsync:init_dispatches":
-                        raise RuntimeError("simulated crash after init_dispatches fsync")
-                return orig_init_new(config, _write_hook=_hook)
+                        raise RuntimeError("stop after init_dispatches")
+                return orig_init_new_pm(config, _write_hook=_hook)
 
-            with mock.patch.object(self.dl.HardStopDispatchLedger, "initialize_new", side_effect=_crash_at_dispatches):
-                with self.assertRaisesRegex(RuntimeError, "simulated crash"):
-                    self.run_eval.main(["--config", str(cfg_e_path), "--init-ledger"])
+            with mock.patch.object(self.dl.HardStopDispatchLedger, "initialize_new", side_effect=_stop_after_dispatches_pm):
+                with self.assertRaisesRegex(RuntimeError, "stop after init_dispatches"):
+                    self.run_eval.main(["--config", str(cfg_partial_path), "--init-ledger"])
+            # Confirm traces alone WOULD be provable zero-spend interrupted init, then place marker on disk.
+            prov_pm, _, _ = self.dl.HardStopDispatchLedger._can_prove_interrupted_zero_spend_init(hcfg_pm)
+            self.assertTrue(prov_pm)
+            self.run_eval._write_init_marker_atomic(pm_marker, hcfg_pm)
+            with self.assertRaises(self.runner.PreDispatchCheckError) as err_pm:
+                self.run_eval.main(["--config", str(cfg_partial_path), "--init-ledger"])
+            self.assertIn("ledger damaged", str(err_pm.exception))
+            self.assertIn("stop dispatch under this authorization and escalate for ruling", str(err_pm.exception))
+            self.assertFalse((pm_dir / "inflight.jsonl").exists())
 
-            self.assertTrue((e_dir / "dispatches.jsonl").is_file())
-            self.assertFalse((e_dir / "inflight.jsonl").exists())
-            self.assertFalse(os.path.lexists(e_marker))
+            # (e) Hard-kill (os._exit) at EVERY _write_hook stage of initialize_new()!
+            #     First discover every stage emitted during a clean initialize_new run so none can be missed.
+            probe_cfg_path = _write_cfg("e-probe", reg_id="g0-hook-probe", auth_seq=1)
+            _, probe_hcfg = self.run_eval.build_hard_stop_config_from_run_config(
+                json.loads(probe_cfg_path.read_text(encoding="utf-8"))
+            )
+            discovered_stages: list[str] = []
+            with self.dl.HardStopDispatchLedger.initialize_new(
+                probe_hcfg, _write_hook=lambda st: discovered_stages.append(st)
+            ):
+                pass
+            self.assertIn("partial_write:init_sentinel", discovered_stages)
+            self.assertIn("after_fsync:init_dispatches", discovered_stages)
+            self.assertIn("after_fsync:init_inflight", discovered_stages)
+            self.assertIn("after_unlink:init_sentinel", discovered_stages)
+            self.assertEqual(len(discovered_stages), len(set(discovered_stages)))
 
-            with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run:
-                with self.assertRaises((self.dl.LedgerError, self.runner.PreDispatchCheckError)):
-                    self.run_eval.main(["--config", str(cfg_e_path)])
-                self.assertEqual(spy_run.call_count, 0)
-                self.assertFalse(os.path.lexists(e_marker))
+            kill_helper = (
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(sys.argv[1])))\n"
+                "import dispatch_ledger as dl\n"
+                "target_stage = sys.argv[2]\n"
+                "spec = json.loads(sys.argv[3])\n"
+                "cfg = dl.HardStopConfig(\n"
+                "    budget_line=spec['budget_line'],\n"
+                "    registration_id=spec['registration_id'],\n"
+                "    authorization_seq=spec['authorization_seq'],\n"
+                "    limit_total_usd_micros=spec['limit_total_usd_micros'],\n"
+                "    part_limits_usd_micros=spec['part_limits_usd_micros'],\n"
+                "    dispatches_path=Path(spec['dispatches_path']),\n"
+                "    inflight_log_path=Path(spec['inflight_log_path']),\n"
+                "    ledger_root=Path(spec['ledger_root']),\n"
+                ")\n"
+                "def _hook(stage):\n"
+                "    if stage == target_stage:\n"
+                "        os._exit(99)\n"
+                "dl.HardStopDispatchLedger.initialize_new(cfg, _write_hook=_hook)\n"
+            )
 
-                buf_e = io.StringIO()
-                with contextlib.redirect_stdout(buf_e):
-                    rc_e = self.run_eval.main(["--config", str(cfg_e_path), "--init-ledger"])
-                self.assertEqual(rc_e, 0)
-                self.assertEqual(spy_run.call_count, 0)
-                self.assertTrue((e_dir / "dispatches.jsonl").is_file())
-                self.assertTrue((e_dir / "inflight.jsonl").is_file())
-                self.assertTrue(e_marker.is_file())
+            for stage_idx, stage_name in enumerate(discovered_stages):
+                with self.subTest(interrupted_hook_stage=stage_name):
+                    reg_e = f"g0-intr-stage-{stage_idx}"
+                    cfg_e_path = _write_cfg(f"e-{stage_idx}", reg_id=reg_e, auth_seq=1)
+                    _, hcfg_e = self.run_eval.build_hard_stop_config_from_run_config(
+                        json.loads(cfg_e_path.read_text(encoding="utf-8"))
+                    )
+                    e_dir = fixed_ledger_root / "reports" / "gate0" / reg_e
+                    e_marker = fixed_init_root / "reports" / "gate0" / reg_e / "ledger-init.json"
+                    e_sentinel = e_dir / self.dl.INIT_SENTINEL_NAME
+
+                    spec_json = json.dumps(
+                        {
+                            "budget_line": hcfg_e.budget_line,
+                            "registration_id": hcfg_e.registration_id,
+                            "authorization_seq": hcfg_e.authorization_seq,
+                            "limit_total_usd_micros": hcfg_e.limit_total_usd_micros,
+                            "part_limits_usd_micros": dict(hcfg_e.part_limits_usd_micros),
+                            "dispatches_path": str(hcfg_e.dispatches_path),
+                            "inflight_log_path": str(hcfg_e.inflight_log_path),
+                            "ledger_root": str(hcfg_e.ledger_root),
+                        }
+                    )
+                    proc_kill = subprocess.run(
+                        [sys.executable, "-c", kill_helper, str(RUNNER_DIR), stage_name, spec_json],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc_kill.returncode,
+                        99,
+                        f"expected hard os._exit(99) at {stage_name}, got rc={proc_kill.returncode} stderr={proc_kill.stderr}",
+                    )
+                    self.assertFalse(os.path.lexists(e_marker))
+
+                    with mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run:
+                        # Before --init-ledger: every stage with sentinel or partial files refuses normal run!
+                        if stage_name != "after_unlink:init_sentinel":
+                            with self.assertRaises((self.dl.LedgerError, self.runner.PreDispatchCheckError)):
+                                self.run_eval.main(["--config", str(cfg_e_path)])
+                            self.assertEqual(spy_run.call_count, 0)
+                            self.assertFalse(os.path.lexists(e_marker))
+
+                        # --init-ledger MUST complete initialization cleanly at every single hook stage!
+                        buf_e = io.StringIO()
+                        with contextlib.redirect_stdout(buf_e):
+                            rc_e = self.run_eval.main(["--config", str(cfg_e_path), "--init-ledger"])
+                        self.assertEqual(rc_e, 0)
+                        self.assertEqual(spy_run.call_count, 0)
+                        out_e = json.loads(buf_e.getvalue().strip())
+                        expected_status = (
+                            "marker_backfilled"
+                            if stage_name == "after_unlink:init_sentinel"
+                            else "resumed_initialized"
+                        )
+                        self.assertEqual(out_e["status"], expected_status)
+                        self.assertTrue((e_dir / "dispatches.jsonl").is_file())
+                        self.assertTrue((e_dir / "inflight.jsonl").is_file())
+                        self.assertTrue(e_marker.is_file())
+                        self.assertFalse(os.path.lexists(e_sentinel))
+
+                        # Verify recovered spend is 0 and marker matches ledger config digest.
+                        with self.dl.HardStopDispatchLedger(hcfg_e) as ld_e:
+                            ld_e.recover()
+                            self.assertEqual(ld_e.settled_total_current, 0)
+                            self.assertEqual((e_dir / "dispatches.jsonl").read_bytes(), b"")
+                        marker_e_doc = json.loads(e_marker.read_text(encoding="utf-8"))
+                        self.assertEqual(marker_e_doc["schema"], "rsia.ledger_init.v1")
+                        self.assertEqual(marker_e_doc["budget_line"], hcfg_e.budget_line)
+                        self.assertEqual(marker_e_doc["registration_id"], hcfg_e.registration_id)
+                        self.assertEqual(marker_e_doc["authorization_seq"], hcfg_e.authorization_seq)
+                        self.assertEqual(marker_e_doc["limit_digest"], self.dl._compute_limit_digest(hcfg_e))
+
+                        # Re-running resume_interrupted_init or initialize_new after completion MUST be refused!
+                        with self.assertRaises(self.dl.LedgerError):
+                            self.dl.HardStopDispatchLedger.resume_interrupted_init(hcfg_e)
+                        with self.assertRaises(self.dl.LedgerError):
+                            self.dl.HardStopDispatchLedger.initialize_new(hcfg_e)
+
+                        # Re-running --init-ledger is an idempotent no-op, and deleting ledger dir refuses re-init.
+                        snap_e = (
+                            (e_dir / "dispatches.jsonl").read_bytes(),
+                            (e_dir / "inflight.jsonl").read_bytes(),
+                            e_marker.read_bytes(),
+                        )
+                        buf_e2 = io.StringIO()
+                        with contextlib.redirect_stdout(buf_e2):
+                            rc_e2 = self.run_eval.main(["--config", str(cfg_e_path), "--init-ledger"])
+                        self.assertEqual(rc_e2, 0)
+                        self.assertEqual(json.loads(buf_e2.getvalue().strip())["status"], "already_initialized")
+                        self.assertEqual(
+                            snap_e,
+                            (
+                                (e_dir / "dispatches.jsonl").read_bytes(),
+                                (e_dir / "inflight.jsonl").read_bytes(),
+                                e_marker.read_bytes(),
+                            ),
+                        )
+                        shutil.rmtree(e_dir)
+                        with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger lost"):
+                            self.run_eval.main(["--config", str(cfg_e_path), "--init-ledger"])
 
     def test_fixed_root_ownership_sunk_runner_checks_loopback_prior_and_dup_json(self) -> None:
         """Tests (f)-(k): root ownership checks, direct factory refusal, loopback isolation, seq=2 prior non-loopback check, duplicate JSON keys, and setUp guard."""
@@ -3329,6 +3495,39 @@ raise SystemExit(int(st["rc"]))
                         if label == "missing":
                             self.assertFalse(missing_root.exists(), "program must never mkdir FIXED_LEDGER_ROOT")
 
+        # Also verify ancestor owner uid check independently (root itself owned by euid & mode 0700,
+        # immediate parent owned by foreign uid != 0 and != euid with safe mode 0755 -> MUST refuse!).
+        orig_lstat_f = os.lstat
+        foreign_uid = os.geteuid() + 1
+
+        def _foreign_parent_lstat(path: Any, *a: Any, **kw: Any) -> Any:
+            real_st = orig_lstat_f(path, *a, **kw)
+            if Path(os.fsdecode(path)) == good_ledger.parent:
+                return os.stat_result(
+                    (
+                        stat.S_IFDIR | 0o755,
+                        real_st.st_ino,
+                        real_st.st_dev,
+                        real_st.st_nlink,
+                        foreign_uid,
+                        real_st.st_gid,
+                        real_st.st_size,
+                        real_st.st_atime,
+                        real_st.st_mtime,
+                        real_st.st_ctime,
+                    )
+                )
+            return real_st
+
+        with mock.patch("os.lstat", side_effect=_foreign_parent_lstat):
+            with self.assertRaises(self.dl.LedgerStateError) as err_anc_uid:
+                self.dl.verify_fixed_root_ownership(good_ledger)
+        self.assertTrue(
+            str(err_anc_uid.exception).startswith(f"ancestor {good_ledger.parent} of fixed root {good_ledger} owner uid"),
+            f"expected ancestor uid refusal, got: {err_anc_uid.exception}",
+        )
+        self.assertIn("install -d -m 0700", str(err_anc_uid.exception))
+
         # (g) Direct call surface: non-loopback endpoint with temp ledger_root calling
         #     runner.make_verified_bound_proxy_factory MUST refuse BEFORE running validator script or creating proxy.
         val_called_marker = root / "validator_was_called.txt"
@@ -3360,6 +3559,45 @@ raise SystemExit(int(st["rc"]))
             self.assertEqual(spy_val_online.call_count, 0)
             self.assertEqual(spy_proxy_cls.call_count, 0)
             self.assertFalse(val_called_marker.exists())
+
+        # (g-2) Direct call surface: valid FIXED_LEDGER_ROOT + invalid FIXED_LEDGER_INIT_ROOT
+        #       (mode 0777 or missing) MUST be refused by runner.py before _verify_authorization_online!
+        g2_series = good_ledger / "reports" / "gate0" / "g0-sec-1"
+        g2_cfg = self.dl.HardStopConfig(
+            budget_line="B-01",
+            registration_id="g0-sec-1",
+            authorization_seq=1,
+            limit_total_usd_micros=10_045_000,
+            part_limits_usd_micros={"smoke": 2_000_000, "pilot": 4_000_000, "canary": 4_000_000, "main": 45_000},
+            dispatches_path=g2_series / "dispatches.jsonl",
+            inflight_log_path=g2_series / "inflight.jsonl",
+            ledger_root=good_ledger,
+        )
+        g2_ledger = mock.Mock(spec=self.dl.HardStopDispatchLedger)
+        g2_ledger.config = g2_cfg
+        for init_lbl, bad_init_root in (("init_mode_0777", mode777_root), ("init_missing", missing_root)):
+            with self.subTest(runner_init_root=init_lbl):
+                with (
+                    mock.patch.object(self.dl, "FIXED_LEDGER_ROOT", good_ledger),
+                    mock.patch.object(self.dl, "FIXED_LEDGER_INIT_ROOT", bad_init_root),
+                    mock.patch.object(self.runner, "_verify_authorization_online") as spy_val_g2,
+                ):
+                    with self.assertRaises(self.dl.LedgerStateError) as err_g2:
+                        self.runner.make_verified_bound_proxy_factory(
+                            ledger=g2_ledger,
+                            repo_root=auth_repo,
+                            authorization_file=auth_rel,
+                            model_endpoint="https://api.example.invalid/v1/messages",
+                            network_allowlist=("api.example.invalid",),
+                            prices=_sample_prices(),
+                            profile_max_output_tokens=2000,
+                            expected_model_version="syn-model-v1",
+                            allowed_request_body_keys=("model", "max_tokens"),
+                            allowed_request_headers=("content-type",),
+                        )
+                    self.assertIn(str(bad_init_root), str(err_g2.exception))
+                    self.assertIn("install -d -m 0700", str(err_g2.exception))
+                    self.assertEqual(spy_val_g2.call_count, 0)
 
         # (h) Loopback isolation: ledger_root equal to or under FIXED_LEDGER_ROOT MUST be refused by BOTH
         #     make_loopback_test_proxy_factory and make_verified_bound_proxy_factory; loopback main() writes

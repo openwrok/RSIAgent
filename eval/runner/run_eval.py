@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import errno
 import importlib.util
 import inspect
 import json
@@ -794,6 +795,19 @@ def _build_plan_from_config(raw_plan: Sequence[Mapping[str, Any]]) -> list[Any]:
     return specs
 
 
+def _path_exists_strict_lstat(path: Path, *, label: str) -> bool:
+    """Return True if path exists via lstat, False ONLY on ENOENT; fail closed on other OSError."""
+    try:
+        os.lstat(path)
+        return True
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return False
+        raise runner_mod.PreDispatchCheckError(
+            f"cannot inspect {label} at {path}: {exc}"
+        ) from exc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="RSIAgent sole production two-arm evaluation runner entrypoint."
@@ -823,8 +837,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--init-ledger is forbidden for loopback model_endpoint; loopback runs auto-initialize under LOOPBACK_LEDGER_ROOT"
             )
         if (
-            os.path.lexists(ledger_cfg.dispatches_path)
-            or os.path.lexists(ledger_cfg.inflight_log_path)
+            _path_exists_strict_lstat(ledger_cfg.dispatches_path, label="dispatches.jsonl")
+            or _path_exists_strict_lstat(ledger_cfg.inflight_log_path, label="inflight.jsonl")
         ):
             ledger_ctx = dispatch_ledger.HardStopDispatchLedger(ledger_cfg)
             ledger_ctx.recover()
@@ -842,11 +856,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         marker_path = derive_fixed_init_marker_path(
             ledger_cfg.budget_line, ledger_cfg.registration_id
         )
-        d_exists = os.path.lexists(ledger_cfg.dispatches_path)
-        i_exists = os.path.lexists(ledger_cfg.inflight_log_path)
+        sentinel_path = ledger_cfg.dispatches_path.parent / dispatch_ledger.INIT_SENTINEL_NAME
+        d_exists = _path_exists_strict_lstat(ledger_cfg.dispatches_path, label="dispatches.jsonl")
+        i_exists = _path_exists_strict_lstat(ledger_cfg.inflight_log_path, label="inflight.jsonl")
         both_present = d_exists and i_exists
         neither_present = (not d_exists) and (not i_exists)
-        marker_exists = os.path.lexists(marker_path)
+        marker_exists = _path_exists_strict_lstat(marker_path, label="init marker")
+        sentinel_exists = _path_exists_strict_lstat(sentinel_path, label="init sentinel")
         traces = dispatch_ledger.HardStopDispatchLedger._has_ledger_traces(ledger_cfg)
 
         if neither_present and marker_exists:
@@ -858,7 +874,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if args.init_ledger:
-            if both_present and marker_exists:
+            if both_present and marker_exists and not sentinel_exists:
                 print(
                     json.dumps(
                         {
@@ -875,7 +891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 )
                 return 0
-            if both_present and not marker_exists:
+            if both_present and not marker_exists and not sentinel_exists:
                 with dispatch_ledger.HardStopDispatchLedger(ledger_cfg) as ledger_ctx:
                     ledger_ctx.recover()
                     _write_init_marker_atomic(marker_path, ledger_cfg)
