@@ -385,6 +385,10 @@ async fn async_main(command: Command) -> Result<()> {
             let mut signals: Option<ShutdownSignals> = None;
             let serving: Result<ServeExit> = async {
                 gate.admit()?;
+                // Reopen cleanup jobs whose applied cleanup rules version lags
+                // behind this build before backfilling projections or binding
+                // the serving port (`plan2:D-124`, `plan2:AM-58`, `plan2:LC-07`).
+                reopen_outdated_cleanup_jobs_on_startup(service.store()).await?;
                 // Backfill projection tables before recovering or binding the HTTP port
                 // (`plan2:A1-16`, `plan2:D-82`, `plan2:D-104`, `plan2:D-114`).
                 let backfill_started = std::time::Instant::now();
@@ -605,6 +609,10 @@ async fn async_main(command: Command) -> Result<()> {
             let mounted_store = service.store().clone();
             let serving: Result<()> = async {
                 gate.admit()?;
+                // Reopen cleanup jobs whose applied cleanup rules version lags
+                // behind this build before serving stdio (`plan2:D-124`,
+                // `plan2:AM-58`, `plan2:LC-07`).
+                reopen_outdated_cleanup_jobs_on_startup(service.store()).await?;
                 let caller = Context::new(&namespace, &actor, Role::Agent)?;
                 let server = evo_mcp::McpHost::new(service, caller, prepare_config)?;
                 evo_mcp::serve_stdio(server)
@@ -682,6 +690,29 @@ async fn async_main(command: Command) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn reopen_outdated_cleanup_jobs_on_startup(
+    store: &Store,
+) -> Result<evo_storage::lifecycle::CleanupReopenReport> {
+    let report = evo_storage::lifecycle::LifecycleStore::reopen_outdated_cleanup_jobs(
+        store,
+        evo_core::now()?,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    // stderr only: stdout is the MCP JSON-RPC channel.
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "cleanup_rules_reopen",
+            "current_rules_version": report.current_rules_version,
+            "jobs_scanned": report.jobs_scanned,
+            "reopened_count": report.reopened.len(),
+            "reopened": &report.reopened,
+        })
+    );
+    Ok(report)
 }
 
 /// Offline physical scrub of a restored data directory under the shared mount

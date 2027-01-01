@@ -201,6 +201,16 @@ Running `scripts/restore_backup.py`:
 - **Leftover export file on failed job:** When a cleanup job fails and its result omits `export_file`, a file for that job id (`cleanup-<job_id>.jsonl`) may still remain under `exports/`.
 - **Unwired service-run archiving parameter:** Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired.
 
+## Continuing reopened cleanup jobs
+
+When a newer build expands revocation cleanup rules (`CLEANUP_RULES_VERSION` increases), `rsia serve` and `rsia mcp` scan `revoke_cleanup_jobs` on startup after startup-gate admission and before binding the serving port or starting stdio serving (`plan2:D-124`, `plan2:AM-58`, `plan2:LC-07`). Any job whose latest `cleanup_rules_applied` event version is older than the current build (including Phase-1 jobs with no such event) is reset to `pending` and logged on `stderr` as a JSON line with `"event":"cleanup_rules_reopen"`. Reopening never runs cleanup automatically, writes no audit rows, and leaves tombstones, watermarks, objects, and protected control-plane facts unchanged so the rollback window remains open until an administrator acts.
+
+After upgrading to a build that reopens older cleanup jobs:
+
+1. **Confirm no rollback first:** inspect the `"event":"cleanup_rules_reopen"` startup report on `stderr` (listing `reopened_count` and each reopened `job_id`, `namespace`, `source_kind`, `source_id`, `from_version`, `to_version`, and `previous_state`). Do not run `cleanup.continue` until you have confirmed that you will not roll back to the earlier build.
+2. **Advance each reopened job one by one:** once rollback is ruled out, run `rsia manage cleanup.continue` for each reopened job one by one (with a fresh `request_key` per page and an explicit `edge_page_limit` such as `128`) until the job result reports `cleanup_state: complete`.
+3. **List jobs that still end `failed`:** if any reopened job still stops `blocked` with `cleanup_state: failed`, record and list its `job_id`, revoked `source_kind` and `source_id`, `error_code` / `last_error`, and the last node recorded in `revoke_cleanup_events`. Treat the database and its backups as still holding derived text for those sources until resolved.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.

@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HEADING = "## What a revocation leaves behind"
 SCRUB_HEADING = "## Physical erasure boundary of `rsia restore-scrub`"
+REOPEN_HEADING = "## Continuing reopened cleanup jobs"
 
 # Each paragraph and every name it puts in backticks.
 TABLES = {
@@ -94,6 +95,7 @@ class RevocationResidueDoc(unittest.TestCase):
         doc = (ROOT / "docs/operations.md").read_text(encoding="utf-8")
         self.section = section(doc, HEADING)
         self.scrub_section = section(doc, SCRUB_HEADING)
+        self.reopen_section = section(doc, REOPEN_HEADING)
 
     def test_each_paragraph_names_its_tables_and_columns_and_no_others(self):
         want = {
@@ -223,6 +225,28 @@ class RevocationResidueDoc(unittest.TestCase):
             "Supplying `run_archive_after_days` currently returns HTTP 400 `management_operation_not_wired`; do not pass `run_archive_after_days` until service-run archiving is wired",
             body,
         )
+
+    def test_reopened_cleanup_jobs_resume_procedure_is_documented(self):
+        ops = " ".join(self.reopen_section.split())
+        self.assertIn("`CLEANUP_RULES_VERSION`", ops)
+        self.assertIn('"event":"cleanup_rules_reopen"', ops)
+        self.assertIn("Confirm no rollback first", ops)
+        self.assertIn("will not roll back to the earlier build", ops)
+        self.assertIn("Advance each reopened job one by one", ops)
+        self.assertIn("rsia manage cleanup.continue", ops)
+        self.assertIn("cleanup_state: complete", ops)
+        self.assertIn("cleanup_state: failed", ops)
+        self.assertIn("`job_id`", ops)
+        self.assertIn("`last_error`", ops)
+        self.assertIn("`revoke_cleanup_events`", ops)
+
+        limits = " ".join((ROOT / "docs/known-limits.md").read_text(encoding="utf-8").split())
+        self.assertNotIn("They are not reopened", limits)
+        self.assertIn('"event":"cleanup_rules_reopen"', limits)
+        self.assertIn("reopened to `pending`", limits)
+        self.assertIn("without running automatically", limits)
+        self.assertIn("cleanup.continue", limits)
+        self.assertIn("operations.md#continuing-reopened-cleanup-jobs", limits)
 
 
 if __name__ == "__main__":

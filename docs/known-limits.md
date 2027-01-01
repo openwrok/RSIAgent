@@ -96,7 +96,7 @@ The broker is the library component that sends model calls and records them agai
 - **Model calls (custom hosts).** Model requests and responses, if the host reserves the budget call itself and leaves out some of the candidate's sources, or if the revoked source reached the call only through another derived record.
 - **Optimization (custom hosts).** Optimization requests, their responses and compiler-input records, if the host enables the optimization runtime and the registered control does not list every source the step used.
 - **Bundles never staged (custom hosts).** Bundles that were compiled but never staged.
-- **Jobs completed by an earlier build (shipped programs too).** They are not reopened, so text they missed stays.
+- **Jobs completed by an earlier build (shipped programs too).** On startup (after the startup gate admits the directory and before the serving port binds), jobs whose recorded `CLEANUP_RULES_VERSION` is older than the current build are reopened to `pending` and reported on `stderr` (`"event":"cleanup_rules_reopen"`), without running automatically. Text missed by an earlier build stays in the database until an administrator advances each reopened job to `complete` with `cleanup.continue`; see [Continuing reopened cleanup jobs](operations.md#continuing-reopened-cleanup-jobs).
 - **Shared bundles (shipped programs too).** A bundle still used by another candidate whose sources are not revoked is kept. This is intended, and the job records it.
 
 ### After cleanup
