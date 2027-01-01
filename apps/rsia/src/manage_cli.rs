@@ -264,31 +264,60 @@ pub(crate) fn has_linux_dbus_session(
         .is_some_and(|dir| Path::new(dir).join("bus").exists())
 }
 
-pub(crate) struct OsKeychainBackend;
+pub(crate) struct OsKeychainBackend {
+    #[allow(dead_code)]
+    pub(crate) macos_program: PathBuf,
+    #[allow(dead_code)]
+    pub(crate) linux_program: PathBuf,
+    #[allow(dead_code)]
+    pub(crate) timeout: Duration,
+}
+
+impl OsKeychainBackend {
+    pub(crate) fn new() -> Self {
+        Self {
+            macos_program: PathBuf::from(MACOS_SECURITY_BIN),
+            linux_program: PathBuf::from(LINUX_SECRET_TOOL_BIN),
+            timeout: KEYCHAIN_COMMAND_TIMEOUT,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_programs(
+        macos_program: PathBuf,
+        linux_program: PathBuf,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            macos_program,
+            linux_program,
+            timeout,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn read_macos_with_process_env(&self, entry: &str) -> KeychainOutcome {
+        read_macos_keychain_entry(&self.macos_program, entry, self.timeout, None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn read_linux_with_process_env(&self, entry: &str) -> KeychainOutcome {
+        let dbus_addr = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let has_bus = has_linux_dbus_session(dbus_addr.as_deref(), xdg_runtime.as_deref());
+        read_linux_keychain_entry(&self.linux_program, entry, has_bus, self.timeout, None)
+    }
+}
 
 impl KeychainBackend for OsKeychainBackend {
     fn read_entry(&self, entry: &str) -> KeychainOutcome {
         #[cfg(target_os = "macos")]
         {
-            read_macos_keychain_entry(
-                Path::new(MACOS_SECURITY_BIN),
-                entry,
-                KEYCHAIN_COMMAND_TIMEOUT,
-                None,
-            )
+            self.read_macos_with_process_env(entry)
         }
         #[cfg(target_os = "linux")]
         {
-            let dbus_addr = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
-            let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR");
-            let has_bus = has_linux_dbus_session(dbus_addr.as_deref(), xdg_runtime.as_deref());
-            read_linux_keychain_entry(
-                Path::new(LINUX_SECRET_TOOL_BIN),
-                entry,
-                has_bus,
-                KEYCHAIN_COMMAND_TIMEOUT,
-                None,
-            )
+            self.read_linux_with_process_env(entry)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -751,7 +780,7 @@ impl ManageTransport for ReqwestTransport {
 
 pub(crate) fn production_credential_provider()
 -> KeychainWithEnvProvider<OsKeychainBackend, ProcessEnvBackend> {
-    KeychainWithEnvProvider::new(OsKeychainBackend, ProcessEnvBackend)
+    KeychainWithEnvProvider::new(OsKeychainBackend::new(), ProcessEnvBackend)
 }
 
 pub(crate) async fn run_manage(args: ManageArgs) -> i32 {
@@ -2750,29 +2779,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn production_path_wires_os_keychain_backend() {
-        // Concrete return type enforces production_credential_provider wires OsKeychainBackend.
-        let provider: KeychainWithEnvProvider<OsKeychainBackend, ProcessEnvBackend> =
-            production_credential_provider();
-        let probe_entry = format!(
-            "rsia-admin:rsia-nonexistent-wiring-probe-{}-{}",
+    #[tokio::test]
+    async fn request_file_exceeding_max_request_bytes_is_rejected_before_credentials() {
+        const EXPECTED_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+        let dir = std::env::temp_dir().join(format!(
+            "rsia-manage-reqfile-size-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        // Build valid JSON matching ACK_DIGEST padded with ASCII spaces so removing
+        // the file size limit would parse and succeed instead of failing JSON parse.
+        let mut exact_bytes = ACK_BODY.to_vec();
+        exact_bytes.resize(EXPECTED_MAX_REQUEST_BYTES, b' ');
+        let exact_path = dir.join("exact.json");
+        std::fs::write(&exact_path, &exact_bytes).unwrap();
+
+        let mut oversized_bytes = ACK_BODY.to_vec();
+        oversized_bytes.resize(EXPECTED_MAX_REQUEST_BYTES + 1, b' ');
+        let oversized_path = dir.join("oversized.json");
+        std::fs::write(&oversized_path, &oversized_bytes).unwrap();
+
+        // 1. Exact 4 MiB request file is accepted end-to-end.
+        let provider_ok = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+            StubEnv::none(),
         );
-        let outcome = provider.keychain.read_entry(&probe_entry);
-        assert!(
-            matches!(
-                outcome,
-                KeychainOutcome::NotFound
-                    | KeychainOutcome::BackendUnavailable
-                    | KeychainOutcome::AccessDenied
-            ),
-            "unexpected probe outcome for nonexistent entry: {outcome:?}"
+        let transport_ok = CountingTransport::ok(r#"{"acked":true}"#);
+        let mut args_ok = base_args(Some(ACK_DIGEST));
+        args_ok.request_file = Some(exact_path);
+        let mut empty_stdin = io::Cursor::new(b"");
+        let mut stdout_ok = Vec::new();
+        let mut stderr_ok = Vec::new();
+        let code_ok = run_with_deps(
+            args_ok,
+            &provider_ok,
+            &transport_ok,
+            &mut empty_stdin,
+            &mut stdout_ok,
+            &mut stderr_ok,
+        )
+        .await;
+        assert_eq!(
+            code_ok,
+            EXIT_OK,
+            "exact 4 MiB file must succeed: stderr={}",
+            String::from_utf8_lossy(&stderr_ok)
         );
+        assert_eq!(transport_ok.count(), 1);
+
+        // 2. 4 MiB + 1 byte valid-JSON request file is rejected before credentials/transport.
+        let provider_bad = KeychainWithEnvProvider::new(
+            StubKeychain::new(KeychainOutcome::Found(KEYCHAIN_TOKEN.to_owned())),
+            StubEnv::some(ENV_TOKEN),
+        );
+        let transport_bad = CountingTransport::ok(r#"{"acked":true}"#);
+        let mut args_bad = base_args(Some(ACK_DIGEST));
+        args_bad.request_file = Some(oversized_path);
+        let mut empty_stdin2 = io::Cursor::new(b"");
+        let mut stdout_bad = Vec::new();
+        let mut stderr_bad = Vec::new();
+        let code_bad = run_with_deps(
+            args_bad,
+            &provider_bad,
+            &transport_bad,
+            &mut empty_stdin2,
+            &mut stdout_bad,
+            &mut stderr_bad,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(code_bad, EXIT_ERROR);
+        assert!(String::from_utf8_lossy(&stderr_bad).contains("exceeds maximum size"));
+        assert!(provider_bad.keychain.reads().is_empty());
+        assert_eq!(provider_bad.env.reads(), 0);
+        assert_eq!(transport_bad.count(), 0);
+    }
+
+    #[test]
+    fn production_path_wires_os_keychain_backend() {
+        // Concrete return type and fixed OS helper paths enforce that
+        // production_credential_provider wires OsKeychainBackend without
+        // ever invoking the live host macOS/Linux keychain during `cargo test`.
+        let provider: KeychainWithEnvProvider<OsKeychainBackend, ProcessEnvBackend> =
+            production_credential_provider();
+        assert_eq!(
+            provider.keychain.macos_program,
+            Path::new("/usr/bin/security")
+        );
+        assert_eq!(
+            provider.keychain.linux_program,
+            Path::new("/usr/bin/secret-tool")
+        );
+        assert_eq!(provider.keychain.timeout, Duration::from_secs(120));
+
         // Ensure run_manage itself invokes production_credential_provider rather than a stub.
         let src = include_str!("manage_cli.rs");
         let run_manage_start = src

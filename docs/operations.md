@@ -67,22 +67,28 @@ whose draft has changed refuses it too. Only `rsia serve` warns about this, on s
 
 ## Stopping the service
 
-Stop `rsia serve` with SIGTERM or Ctrl-C. It takes no new connections, finishes the
-requests it has begun, and exits with code 0. There is no time limit of its own: a client
-that has sent only part of a request (its headers or its body) and then stays silent keeps
-the process waiting until that client disconnects. Code 0 says that the requests are
-finished, not that every background management job is; the next start takes up what is left.
-Whoever stops the service has to set the limit:
+Stop `rsia serve` with `SIGTERM` or `Ctrl-C` (`SIGINT`) (`plan2:RV-39`, `plan2:A0A-08`).
+On the first signal:
 
-1. Send SIGTERM and wait up to 30 seconds.
-2. If the process is still there, send SIGKILL.
-3. After a SIGKILL, `rsia.sqlite3-wal` still holds the latest data. Do not delete it. Start
-   the service once on the same data directory, with the same version of the program, wait
-   until `GET /v1/health` answers, and stop it normally; the file is then gone. A signal sent
-   before the service answers can end it at once and leave the file there.
+- The listener stops accepting new connections immediately and idle keep-alive connections are closed.
+- Any in-flight `GET /healthz` request processed during drain answers `503` with `{"error":{"code":"shutting_down"}}`.
+- Requests already in flight are allowed to finish for up to **30 seconds** by default (`RSIA_SHUTDOWN_TIMEOUT_MS` overrides the drain limit within `100..=300000` milliseconds; invalid values refuse startup before opening the database).
+- When all in-flight requests complete within the drain limit, the server runs a bounded SQLite store close (up to **5 seconds**, checkpointing the WAL) and exits with code **`0`**. Code `0` says that HTTP requests have finished, not that every background management job has; the next start takes up what is left. If store close exceeds the 5-second bound, `rsia serve` exits with code `124`; a second `SIGTERM` or `SIGINT` arriving during store close still forces immediate exit (`143` or `130`).
 
-Before a copy of the data directory or an upgrade, the last stop must have been a normal
-one: exit code 0, and no `rsia.sqlite3-wal`, or an empty one.
+Forced-stop exit codes:
+
+- **`124` (drain or store-close timeout):** if an in-flight or stalled client request (for example a client that sent partial headers or body and stayed silent) has not finished within the 30-second drain limit, or if the post-drain SQLite store close exceeds its 5-second bound, `rsia serve` cancels remaining connections, runs a bounded SQLite close where applicable, and exits with code `124`.
+- **`143` (second `SIGTERM`) / `130` (second `SIGINT`):** sending a second stop signal while draining or closing the store immediately cancels the wait, runs a bounded SQLite close when interrupting HTTP drain, and exits with code `143` or `130`.
+- **Forced-exit store-close bound (2 seconds):** when HTTP drain is cut short by a drain timeout (`124`) or a second stop signal (`143` or `130`), `rsia serve` waits at most **2 seconds** to close the SQLite store; if that close times out (or a second stop signal arrives during store close), it exits immediately and any remaining `rsia.sqlite3-wal` frames are recovered on the next startup.
+
+Maintenance-window procedure:
+
+1. Configure your service manager's force-kill wait timeout (for example `TimeoutStopSec=` in `systemd`) to **at least 40 seconds** (30 seconds for HTTP request drain plus the bounded SQLite store close) when using the default 30-second drain limit, or at least `RSIA_SHUTDOWN_TIMEOUT_MS` plus 10 seconds when overridden.
+2. Send `SIGTERM` and wait for `rsia serve` to exit (`0` on clean drain and close, or `124` on timeout).
+3. If the process is still present after the grace window (at least 40 seconds), send `SIGKILL`.
+4. After a `SIGKILL` (or any forced stop that leaves a non-empty `rsia.sqlite3-wal`), do not delete the WAL file. Start the service once on the same data directory with the same version of the program, wait until `GET /v1/health` (or loopback `GET /healthz`) answers `200`, and stop it normally so the WAL checkpoints cleanly. A signal sent before the service answers can end it at once and leave the file there.
+
+Before copying the data directory, starting a maintenance-window `serve_owned` session, or upgrading, the last stop must have been a normal one: exit code `0`, and no `rsia.sqlite3-wal` or an empty one.
 
 Measured on a development build of this tree, three times: 27 answered writes, a request body
 sent halfway, SIGTERM, 30 seconds, SIGKILL. After a restart all 27 results were there and
@@ -347,7 +353,7 @@ WantedBy=timers.target
 
 `rsia manage` loads the admin bearer token from the OS keychain under entry `rsia-admin:<namespace>` first (macOS `/usr/bin/security`, Linux `/usr/bin/secret-tool`), falling back to `RSIA_MANAGEMENT_TOKEN` (logging `credential_source=env` on stderr) only when the entry or backend is unavailable, and exiting with code `6` (`credential_access_denied`) when keychain access is denied (plan2:D-49, plan2:H2-08, plan2:RV-116, plan2:RV-128).
 
-- **Transport safety for OS keychain credentials:** when `--url` uses plaintext `http://` with a non-loopback host, `rsia manage` refuses to read the OS keychain before invoking any keychain helper and exits `2` (`use https:// or a loopback address`). Legacy `RSIA_MANAGEMENT_TOKEN` environment usage is unchanged.
+- **Transport safety for OS keychain credentials:** for non-loopback `http://` URLs, `rsia manage` does not read the OS keychain and only uses the token from `RSIA_MANAGEMENT_TOKEN` (exiting `2` with `use https:// or a loopback address` before invoking any keychain helper when `RSIA_MANAGEMENT_TOKEN` is unset).
 - **Request digest canonicalization:** `--expect-digest` verifies `SHA-256(JCS(body))` per RFC 8785 before reading credentials or opening network connections (exiting `5` on mismatch); integer literals outside the RFC 8785 safe integer range (`-(2^53 - 1)` to `2^53 - 1`) are rejected.
 
 ## Optimization step terminal staging failures, retries, and upgrades
