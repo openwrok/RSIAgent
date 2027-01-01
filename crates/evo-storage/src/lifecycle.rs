@@ -1,6 +1,7 @@
 //! Resumable cleanup derived from the authoritative tombstone, watermark and typed edges.
 
 use super::{Store, internal};
+use crate::memory::run_archive::{SERVICE_RUN_ARCHIVE_SCHEMA, service_run_archive_body};
 use evo_core::evidence::RevocableSourceKind;
 use evo_core::{Context, Error, Result, Role, fingerprint, identifier};
 use serde::{Deserialize, Serialize};
@@ -4609,6 +4610,11 @@ async fn cleanup_node_content(
         // redacted below), so a job survives a source revocation. Revocation must
         // not erase a performed action.
         ("job", "rsia.management_job.v1" | "rsia.management_job.v2", _) => true,
+        // An archived service run holds no goal or capabilities, only ids,
+        // times and the digest of the replaced body. It stays a source.
+        ("artifact", SERVICE_RUN_ARCHIVE_SCHEMA, _) => {
+            service_run_archive_body(&value).is_some_and(|run| run.id == node.id)
+        }
         (
             "artifact",
             "rsia.registered_formal_host.v3"
@@ -4792,7 +4798,11 @@ pub(crate) async fn clears_run_content(
     Ok(load_node_object(tx, ctx, node)
         .await?
         .is_some_and(|(_, value, _)| {
-            value["schema_version"] == "rsia.redacted.v1" || redacts_content(node, &value)
+            value["schema_version"] == "rsia.redacted.v1"
+                || redacts_content(node, &value)
+                // Archiving cleared the body; the patches of its rounds remain.
+                || (node.kind == "artifact"
+                    && service_run_archive_body(&value).is_some_and(|run| run.id == node.id))
         }))
 }
 
@@ -5565,9 +5575,15 @@ pub const PROTECTED_ACTION_SCHEMA_VERSIONS: [&str; 14] = [
     "rsia.practice_attempt_set.v2",
 ];
 
+/// Archiving is a performed action that a restore must not undo: a backup that
+/// holds the run in its present form is behind the anchor (plan2:AM-50).
+/// `restore_backup.py` lists it with the two sets above.
+pub const PROTECTED_ARCHIVE_SCHEMA_VERSIONS: [&str; 1] = [SERVICE_RUN_ARCHIVE_SCHEMA];
+
 fn is_protected_schema(schema: &str) -> bool {
     PROTECTED_SCHEMA_VERSIONS.contains(&schema)
         || PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema)
+        || PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema)
 }
 
 /// The exact table selector `restore_backup.py::protected_facts` uses. SQLite

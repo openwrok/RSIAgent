@@ -18,8 +18,9 @@ use evo_engine::startup_gate::{
 use evo_storage::Store;
 use evo_storage::lifecycle::{
     BackupManifest, BackupName, LifecycleStore, PROTECTED_ACTION_SCHEMA_VERSIONS,
-    PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS, ROOT_BUDGET_TABLE_QUERY, RevokeTombstone,
-    TypedObjectRef, read_anchor_control_plane_facts, read_control_plane_facts,
+    PROTECTED_ARCHIVE_SCHEMA_VERSIONS, PROTECTED_OBJECT_KINDS, PROTECTED_SCHEMA_VERSIONS,
+    ROOT_BUDGET_TABLE_QUERY, RevokeTombstone, TypedObjectRef, read_anchor_control_plane_facts,
+    read_control_plane_facts,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1637,6 +1638,7 @@ fn protected_fact_selectors_match_restore_backup_py() {
     let mut rust_schemas: Vec<String> = PROTECTED_SCHEMA_VERSIONS
         .iter()
         .chain(PROTECTED_ACTION_SCHEMA_VERSIONS.iter())
+        .chain(PROTECTED_ARCHIVE_SCHEMA_VERSIONS.iter())
         .map(|s| (*s).to_owned())
         .collect();
     assert!(!kinds.is_empty() && !schemas.is_empty());
@@ -2738,4 +2740,83 @@ async fn formal_local_host_refuses_pending_scrub_database_with_zero_writes() {
         "formal_local_host refusal must leave restored dir byte-identical with zero writes"
     );
     assert!(!restored.join(".rsia.lock").exists());
+}
+
+#[tokio::test]
+async fn formal_local_host_refuses_restored_directory_missing_scrub_receipt_with_zero_writes() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let fixture = Fixture::new().await;
+    // Fixture::new() produces a scrubbed restored directory (`PRAGMA user_version = 0`)
+    // containing `restore.json` and `restore.scrub.json` without `restore.admitted.json`.
+    // Remove `restore.scrub.json` so the restored directory has no scrub receipt.
+    std::fs::remove_file(
+        fixture
+            .restored
+            .join(evo_engine::startup_gate::RESTORE_SCRUB_FILE),
+    )
+    .unwrap();
+    let before = snapshot(&fixture.restored);
+
+    let run_formal_finalize = || {
+        let payload = serde_json::to_vec(&json!({
+            "operation": "finalize",
+            "database": fixture.data.to_str().unwrap(),
+            "namespace": "n",
+            "actor": "evaluator",
+            "ticket_id": "ticket-1",
+        }))
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_formal_local_host"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let refused = run_formal_finalize();
+    assert!(
+        !refused.status.success(),
+        "formal_local_host must exit non-zero when restore.scrub.json is missing: out={} err={}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap(),
+        json!({"status": "refused", "reason": "conflict"})
+    );
+    assert_eq!(
+        snapshot(&fixture.restored),
+        before,
+        "formal_local_host refusal without scrub receipt must leave restored dir untouched"
+    );
+    assert!(!fixture.restored.join(".rsia.lock").exists());
+
+    // Anchored startup gate also refuses explicitly for missing scrub receipt with zero writes.
+    expect_quarantine(
+        &fixture.with_anchor(&fixture.live),
+        &fixture.restored,
+        "restored data directory has not been scrubbed; run rsia restore-scrub",
+    )
+    .await;
+    assert_eq!(snapshot(&fixture.restored), before);
+
+    // Once the scrub receipt is present and first-start admission completes, formal_local_host
+    // passes mount_gate and reaches the ticket lookup ("missing").
+    evo_engine::startup_gate::write_restore_scrub_receipt(&fixture.data).unwrap();
+    let decision = fixture.with_anchor(&fixture.live).evaluate().await.unwrap();
+    assert_eq!(decision.posture(), RecoveryPosture::RestoredVerified);
+    decision.admit().unwrap();
+
+    let admitted = run_formal_finalize();
+    assert!(!admitted.status.success());
+    assert!(admitted.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&admitted.stderr).unwrap(),
+        json!({"status": "refused", "reason": "missing"})
+    );
 }
