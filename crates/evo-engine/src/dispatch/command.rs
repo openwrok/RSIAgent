@@ -157,6 +157,15 @@ const ERROR_CODES: &[(&str, &str, u16)] = &[
     ("optimization.source_selection.grant", "invalid_input", 400),
     ("optimization.source_selection.grant", "source_revoked", 409),
     ("optimization.source_selection.grant", "already_exists", 409),
+    ("memory.policy.enable", "invalid_input", 400),
+    ("memory.policy.enable", "policy_report_mismatch", 409),
+    ("memory.policy.enable", "policy_not_shipped_default", 409),
+    ("memory.policy.enable", "unverified_host_class", 409),
+    ("memory.policy.enable", "memory_capacity_exceeded", 409),
+    ("memory.policy.enable", "write_deadline_exceeded", 503),
+    ("memory.policy.disable", "invalid_input", 400),
+    ("memory.policy.disable", "policy_not_enabled", 409),
+    ("memory.policy.disable", "write_deadline_exceeded", 503),
     ("findings.ack", "invalid_input", 400),
     ("findings.ack", "finding_not_ackable", 409),
     ("findings.ack", "finding_ack_capacity_exceeded", 409),
@@ -244,6 +253,7 @@ async fn run_family(
     config: CommandConfig,
     operation: &'static str,
     payload: Value,
+    approval_presence: crate::host_certification::ApprovalPresence,
 ) -> std::result::Result<Value, CommandError> {
     let (ctx, store, config) = (&ctx, &store, &config);
     match operation {
@@ -263,7 +273,7 @@ async fn run_family(
             optimization_sources::run(ctx, store, config, op, payload).await
         }
         op if memory_policy::OPERATIONS.contains(&op) => {
-            memory_policy::run(ctx, store, config, op, payload).await
+            memory_policy::run(ctx, store, config, op, payload, approval_presence).await
         }
         op if dev_channel::OPERATIONS.contains(&op) => {
             dev_channel::run(ctx, store, config, op, payload).await
@@ -285,7 +295,11 @@ impl ManagementDispatcher {
         operation: &str,
         payload: Value,
     ) -> std::result::Result<ManagementOutcome, CommandError> {
-        self.execute_with(ctx, operation, payload, run_family).await
+        let presence = self.current_approval_presence();
+        let family = move |ctx, store, config, operation, payload| {
+            run_family(ctx, store, config, operation, payload, presence)
+        };
+        self.execute_with(ctx, operation, payload, family).await
     }
 
     async fn execute_with<F, Fut>(
@@ -390,9 +404,8 @@ mod tests {
 
     /// The families whose `run` still refuses. Wiring one takes it out of this
     /// list, and the register check then asks for all of its codes.
-    const UNWIRED: [&[&str]; 3] = [
+    const UNWIRED: [&[&str]; 2] = [
         &memory_records_correct::OPERATIONS,
-        &memory_policy::OPERATIONS,
         &dev_channel::OPERATIONS,
     ];
 
