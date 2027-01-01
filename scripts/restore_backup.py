@@ -635,6 +635,7 @@ def verify_manifest(backup):
 NOT_PROTECTED_SCHEMAS = (
     "rsia.management_private_input.v2",
     "rsia.finding_ack.v1",
+    "rsia.release_candidate.v3",
 )
 # These formats are restored with the database and are not compared item-by-item against the trusted store.
 UNCOMPARED_STORED_SCHEMAS = (

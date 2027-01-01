@@ -359,8 +359,8 @@ const SKILL_PREDICATE: &str = concat!(
     "(kind='candidate' AND (json_extract(body,'$.proposal.kind')='skill' \
      OR json_extract(body,'$.schema_version')='rsia.redacted.v1')) OR (kind='artifact' AND ",
     schema!(),
-    " IN ('rsia.release_candidate.v1','rsia.release_candidate.v2')) \
-     OR (kind='artifact' AND ",
+    " IN ('rsia.release_candidate.v1','rsia.release_candidate.v2',\
+     'rsia.release_candidate.v3')) OR (kind='artifact' AND ",
     schema!(),
     "='rsia.e16.staged_asset.v1' AND COALESCE(json_extract(body,'$.metadata.payload.package_kind'),\
      json_extract(body,'$.payload.package_kind'))='skill')"

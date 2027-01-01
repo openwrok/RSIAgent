@@ -786,7 +786,7 @@ async fn future_compiler_record_versions_fail_closed_without_rewriting_their_bod
     // Every unknown version gets an independent real Store and source closure;
     // claiming a familiar schema family grants neither cleanup nor authority.
     for schema in [
-        "rsia.release_candidate.v3",
+        "rsia.release_candidate.v4",
         "rsia.optimization.compiler_use.v3",
         "rsia.authenticated_bundle.v4",
         "rsia.persisted_compiler_binding.v3",
