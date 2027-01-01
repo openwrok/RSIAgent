@@ -660,9 +660,9 @@ async fn an_empty_root_compiles_against_its_authorization_and_evaluates_the_zero
     );
 }
 
-/// The evaluator is chosen before the compile request's purpose is read.
+/// Selecting an identity-only control blocks the job with zero reservations or requests.
 #[tokio::test]
-async fn another_purpose_with_an_identity_only_control_is_blocked_for_the_control() {
+async fn a_request_naming_an_identity_only_control_is_blocked_for_the_control() {
     let (mut world, table) = world("scoring").await;
     let environment = world.compiler.environment_digest.clone();
     register_identity_control(

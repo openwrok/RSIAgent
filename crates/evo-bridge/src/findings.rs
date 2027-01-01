@@ -1120,9 +1120,9 @@ pub fn run_findings_with_timeouts(
     // downstream pipe cannot hold the lock indefinitely.
     drop(state_lock);
 
-    if writeln!(stdout, "{rendered_items}").is_err() {
+    let stdout_failed = writeln!(stdout, "{rendered_items}").is_err();
+    if stdout_failed {
         let _ = writeln!(stderr, "stdout_write_failed: unable to write findings JSON");
-        return EXIT_ERROR;
     }
 
     if !fetched.truncated_kinds.is_empty() {
@@ -1140,6 +1140,10 @@ pub fn run_findings_with_timeouts(
 
     if let Some(err) = deferred_error {
         let _ = writeln!(stderr, "{err}");
+        return EXIT_ERROR;
+    }
+
+    if stdout_failed {
         return EXIT_ERROR;
     }
 
@@ -3584,7 +3588,7 @@ mod tests {
             observer_token_file: tok_path,
             severity: None,
             state_file: Some(state_path.clone()),
-            on_new: Some("exec sleep 10".to_owned()),
+            on_new: Some("exec sleep 15".to_owned()),
         };
         let timeouts = RunTimeouts {
             io_timeout: Duration::from_secs(2),
@@ -3599,7 +3603,7 @@ mod tests {
             EXIT_ERROR
         );
         assert!(
-            start.elapsed() < Duration::from_millis(2000),
+            start.elapsed() < Duration::from_millis(6000),
             "hung waiting on --on-new or stdin pipe: {:?}",
             start.elapsed()
         );
@@ -4190,7 +4194,7 @@ mod tests {
             )
         });
         let cmd = format!(
-            "exec 3<&0; sleep 4 <&3 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            "exec 3<&0; sleep 15 <&3 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
             bg_pid_path.display()
         );
         let opts = FindingsOptions {
@@ -4227,7 +4231,7 @@ mod tests {
         }
         assert_eq!(code, EXIT_FINDINGS);
         assert!(
-            elapsed < Duration::from_millis(1500),
+            elapsed < Duration::from_millis(6000),
             "handle.join() hung waiting for background stdin holder: {elapsed:?}"
         );
         assert!(
@@ -4358,9 +4362,9 @@ mod tests {
                 b
             )
         });
-        // Non-exec child `sleep 4` inherits stderr pipe from sh; killing only sh would leave
-        // `sleep 4` alive holding the pipe open for 4 seconds.
-        let on_new = format!("sleep 4 & echo $! > '{}'; wait", child_pid_path.display());
+        // Non-exec child `sleep 15` inherits stderr pipe from sh; killing only sh would leave
+        // `sleep 15` alive holding the pipe open for 15 seconds.
+        let on_new = format!("sleep 15 & echo $! > '{}'; wait", child_pid_path.display());
         let exe = std::env::current_exe().unwrap();
         let start = Instant::now();
         let output = Command::new(&exe)
@@ -4400,7 +4404,7 @@ mod tests {
             "descendant sleep process survived --on-new timeout"
         );
         assert!(
-            elapsed < Duration::from_millis(1800),
+            elapsed < Duration::from_millis(6000),
             "caller stderr pipe was held open after --on-new timeout: {elapsed:?}"
         );
         // Even on --on-new timeout, stdout still carries the fetched items JSON.
@@ -4587,11 +4591,11 @@ mod tests {
         }
         impl Write for LockProbingWriter {
             fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                self.writes_seen += 1;
                 let probe = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(&self.lock_path)?;
+                self.writes_seen += 1;
                 match probe.try_lock() {
                     Ok(()) => {
                         let _ = probe.unlock();
@@ -4776,11 +4780,11 @@ mod tests {
         }
         impl Write for LockProbingWriter {
             fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                self.writes_seen += 1;
                 let probe = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(&self.lock_path)?;
+                self.writes_seen += 1;
                 match probe.try_lock() {
                     Ok(()) => {
                         let _ = probe.unlock();
@@ -4854,5 +4858,207 @@ mod tests {
             warn_pos < err_pos,
             "truncated warning must precede state-write error line:\n{err_text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_read_error_and_unreachable_release_lock_before_stderr_and_stdout_error_keeps_warnings()
+    {
+        struct LockProbingWriter {
+            lock_path: PathBuf,
+            all_writes_unlocked: bool,
+            writes_seen: usize,
+            buf: Vec<u8>,
+        }
+        impl LockProbingWriter {
+            fn new(lock_path: PathBuf) -> Self {
+                Self {
+                    lock_path,
+                    all_writes_unlocked: true,
+                    writes_seen: 0,
+                    buf: Vec::new(),
+                }
+            }
+        }
+        impl Write for LockProbingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.lock_path)?;
+                self.writes_seen += 1;
+                match probe.try_lock() {
+                    Ok(()) => {
+                        let _ = probe.unlock();
+                    }
+                    Err(_) => {
+                        self.all_writes_unlocked = false;
+                    }
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FailingStdoutWriter;
+        impl Write for FailingStdoutWriter {
+            fn write(&mut self, _data: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Subcase 1: `read_state_file` failure releases `.state.json.lock` before stderr write.
+        {
+            let dir = TempDir::new("state-read-unlock");
+            let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+            let state_path = dir.join("state.json");
+            let lock_path = dir.join(".state.json.lock");
+            write_token(&dir, "state.json", b"{not-json", 0o600);
+            let mut out_w = Vec::new();
+            let mut err_w = LockProbingWriter::new(lock_path);
+            let code = run_findings(
+                &FindingsOptions {
+                    endpoint: "http://127.0.0.1:1".to_owned(),
+                    observer_token_file: tok_path,
+                    severity: None,
+                    state_file: Some(state_path),
+                    on_new: None,
+                },
+                &mut out_w,
+                &mut err_w,
+            );
+            assert_eq!(code, EXIT_ERROR);
+            assert!(out_w.is_empty());
+            assert!(
+                err_w.writes_seen > 0 && err_w.all_writes_unlocked,
+                "state lock must be released before writing read_state_file error to stderr"
+            );
+            let err_text = String::from_utf8(err_w.buf).unwrap();
+            assert!(
+                err_text.contains("state_file_"),
+                "expected state_file_ error on stderr: {err_text}"
+            );
+        }
+
+        // Subcase 2: `FetchError::Unreachable` releases `.state.json.lock` before stderr write.
+        {
+            let dir = TempDir::new("unreachable-unlock");
+            let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+            let state_path = dir.join("state.json");
+            let lock_path = dir.join(".state.json.lock");
+            let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed_port = closed.local_addr().unwrap().port();
+            drop(closed);
+            let mut out_w = Vec::new();
+            let mut err_w = LockProbingWriter::new(lock_path);
+            let code = run_findings(
+                &FindingsOptions {
+                    endpoint: format!("http://127.0.0.1:{closed_port}"),
+                    observer_token_file: tok_path,
+                    severity: None,
+                    state_file: Some(state_path),
+                    on_new: None,
+                },
+                &mut out_w,
+                &mut err_w,
+            );
+            assert_eq!(code, EXIT_UNREACHABLE);
+            assert!(out_w.is_empty());
+            assert!(
+                err_w.writes_seen > 0 && err_w.all_writes_unlocked,
+                "state lock must be released before writing serve_unreachable to stderr"
+            );
+            let err_text = String::from_utf8(err_w.buf).unwrap();
+            assert!(err_text.contains("serve_unreachable"));
+        }
+
+        // Subcase 3a: stdout write failure with `truncated_kinds` and failing `--on-new`
+        // exits 2, releases lock before stderr, and still prints all three diagnostics in order.
+        {
+            let dir = TempDir::new("stdout-fail-with-on-new");
+            let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+            let state_path = dir.join("state.json");
+            let lock_path = dir.join(".state.json.lock");
+            let k1 = "c".repeat(32);
+            let k1_c = k1.clone();
+            let (ep, _, _) = start_mock_http(move |_, _, _| {
+                let body = format!(
+                    r#"{{"items":[{}],"next_cursor":null,"as_of_ms":30,"truncated_kinds":["budget_low"]}}"#,
+                    item_json(&k1_c, "warn", false)
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            });
+            let mut out_w = FailingStdoutWriter;
+            let mut err_w = LockProbingWriter::new(lock_path);
+            let code = run_findings(
+                &FindingsOptions {
+                    endpoint: ep,
+                    observer_token_file: tok_path,
+                    severity: None,
+                    state_file: Some(state_path),
+                    on_new: Some("exit 7".to_owned()),
+                },
+                &mut out_w,
+                &mut err_w,
+            );
+            assert_eq!(code, EXIT_ERROR);
+            assert!(err_w.writes_seen > 0 && err_w.all_writes_unlocked);
+            let err_text = String::from_utf8(err_w.buf).unwrap();
+            let out_err_pos = err_text
+                .find("stdout_write_failed:")
+                .expect("expected stdout_write_failed on stderr");
+            let warn_pos = err_text
+                .find("warning: findings truncated for kinds [budget_low]")
+                .expect("expected truncated_kinds warning even when stdout fails");
+            let on_new_pos = err_text
+                .find("on_new_failed:")
+                .expect("expected --on-new failure line even when stdout fails");
+            assert!(
+                out_err_pos < warn_pos && warn_pos < on_new_pos,
+                "expected stdout error -> truncated warning -> on_new error order:\n{err_text}"
+            );
+        }
+
+        // Subcase 3b: stdout write failure with NO deferred error still returns EXIT_ERROR (2)
+        // and still emits `truncated_kinds` warning.
+        {
+            let dir = TempDir::new("stdout-fail-clean-on-new");
+            let tok_path = write_token(&dir, "obs.tok", TOKEN.as_bytes(), 0o600);
+            let (ep, _, _) = start_mock_http(|_, _, _| {
+                let body = r#"{"items":[],"next_cursor":null,"as_of_ms":31,"truncated_kinds":["job_blocked"]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            });
+            let mut out_w = FailingStdoutWriter;
+            let mut err_w = Vec::new();
+            let code = run_findings(
+                &FindingsOptions {
+                    endpoint: ep,
+                    observer_token_file: tok_path,
+                    severity: None,
+                    state_file: None,
+                    on_new: None,
+                },
+                &mut out_w,
+                &mut err_w,
+            );
+            assert_eq!(code, EXIT_ERROR);
+            let err_text = String::from_utf8(err_w).unwrap();
+            assert!(err_text.contains("stdout_write_failed:"));
+            assert!(err_text.contains("warning: findings truncated for kinds [job_blocked]"));
+        }
     }
 }

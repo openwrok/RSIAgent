@@ -361,3 +361,10 @@ WantedBy=timers.target
 - **Transport safety for OS keychain credentials:** when `--url` uses plaintext `http://` with a non-loopback host, `rsia manage` refuses to read the OS keychain before invoking any keychain helper and exits `2` (`use https:// or a loopback address`). Legacy `RSIA_MANAGEMENT_TOKEN` environment usage is unchanged.
 - **Request digest canonicalization:** `--expect-digest` verifies `SHA-256(JCS(body))` per RFC 8785 before reading credentials or opening network connections (exiting `5` on mismatch); integer literals outside the RFC 8785 safe integer range (`-(2^53 - 1)` to `2^53 - 1`) are rejected.
 
+## Optimization step terminal staging failures, retries, and upgrades
+
+- An `optimization.step` job that fails while staging its terminal candidate finishes `blocked` with `error_code` `"blocked_partial_commit"` (distinct from pre-reservation zero-spend refusals such as `"step_error_conflict"`): its reflection, ranking, and development evaluation calls have already been dispatched and charged to the root budget without producing a staged candidate (plan2:D-122, plan2:H2-11).
+- Re-submitting `optimization.step` with the same `request_key` is idempotent and returns that recorded terminal job record without re-running the step, staging a candidate, or incurring additional charges.
+- Retrying with a new `request_key` starts a fresh `optimization.step` job that executes and pays for the entire step again.
+- Drain all queued and in-flight management jobs to terminal states before stopping and upgrading `rsia`: legacy `v1` `optimization.step` jobs left queued across an upgrade are blocked without running (`"optimization_backend_unconfigured"`), and jobs bound to development controls or provider registrations from an earlier build are refused by build-digest checks (plan2:D-123, plan2:D-124).
+

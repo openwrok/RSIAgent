@@ -42,7 +42,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const NS: &str = "hub-live-ns";
+fn unique_test_namespace() -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("hub-live-{}-{}", std::process::id(), nonce % 1_000_000_000)
+}
 
 const ALL_AUTH_ENV_KEYS: [&str; 7] = [
     "RSIA_AGENT_IDENTITIES_FILE",
@@ -159,11 +165,41 @@ fn free_loopback_port() -> u16 {
 
 fn base_rsia_command(cwd: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsia"));
-    cmd.current_dir(cwd).stdin(Stdio::null());
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR");
     for key in ALL_AUTH_ENV_KEYS {
         cmd.env_remove(key);
     }
     cmd
+}
+
+fn run_rendered_shell_command(
+    cwd: &Path,
+    command_text: &str,
+    admin_token: &str,
+) -> std::process::Output {
+    let rsia_bin = Path::new(env!("CARGO_BIN_EXE_rsia"));
+    let bin_dir = rsia_bin.parent().expect("rsia bin parent directory");
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&inherited_path));
+    let joined_path = std::env::join_paths(paths).expect("join PATH");
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(command_text)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .env("PATH", joined_path)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR");
+    for key in ALL_AUTH_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    cmd.env("RSIA_MANAGEMENT_TOKEN", admin_token);
+    cmd.output().expect("execute Hub-rendered shell command")
 }
 
 async fn write_admin_witness(
@@ -183,6 +219,7 @@ async fn write_admin_witness(
 }
 
 fn compile_live_bundle(
+    ns: &str,
     profile_id: &str,
     content: &str,
     env_digest: &str,
@@ -203,7 +240,7 @@ fn compile_live_bundle(
     let frozen = FrozenCompilerProfile {
         id: format!("prof-reg-{profile_id}"),
         schema_version: PROFILE_SCHEMA.into(),
-        namespace: NS.into(),
+        namespace: ns.into(),
         profile_id: profile_id.into(),
         version: 1,
         host_registration_id: "host-reg-1".into(),
@@ -222,7 +259,7 @@ fn compile_live_bundle(
     let root = EmptyRootAuthorization {
         id: format!("empty-root-{profile_id}"),
         schema_version: ROOT_SCHEMA.into(),
-        namespace: NS.into(),
+        namespace: ns.into(),
         profile_registration_id: frozen.id.clone(),
         profile_digest: fingerprint(&frozen).unwrap(),
         host_registration_id: "host-reg-1".into(),
@@ -295,10 +332,10 @@ fn compile_live_bundle(
     (root, bundle)
 }
 
-async fn seed_live_database(db_path: &Path) {
+async fn seed_live_database(db_path: &Path, ns: &str) {
     let store = Store::open(db_path).await.unwrap();
-    let admin = Context::new(NS, "admin-live", Role::Admin).unwrap();
-    let host = Context::new(NS, "host-live", Role::Host).unwrap();
+    let admin = Context::new(ns, "admin-live", Role::Admin).unwrap();
+    let host = Context::new(ns, "host-live", Role::Host).unwrap();
     let now_s = store.now().unwrap();
 
     // 1. Seed a real trace authority, candidate, release, pointer, and projection rows.
@@ -333,6 +370,7 @@ async fn seed_live_database(db_path: &Path) {
 
     let env_digest = d("env-views-profile");
     let (root, bundle) = compile_live_bundle(
+        ns,
         "views-profile",
         "Live integration skill guidance for Hub workbench.\n",
         &env_digest,
@@ -510,7 +548,7 @@ async fn seed_live_database(db_path: &Path) {
                 authorization_receipt_digest: d("scope-live-low"),
                 per_call_cap_micros: 1_000_000,
                 total_limit_micros: 10_000_000,
-                allowed_namespaces: vec![NS.into()],
+                allowed_namespaces: vec![ns.into()],
                 created_at: now_s - 120,
             },
         )
@@ -528,7 +566,7 @@ async fn seed_live_database(db_path: &Path) {
          report_id,report_digest,profile_id,proposer_actor,state,created_at_ms\
          ) VALUES(?1,1,'cand-live-1',?2,?3,?4,'rep-live-1',?5,'views-profile','worker-1','pending',?6)",
     )
-    .bind(NS)
+    .bind(ns)
     .bind(&bundle.parent_digest)
     .bind(&bundle.digest)
     .bind(&edit_digest)
@@ -544,7 +582,7 @@ async fn seed_live_database(db_path: &Path) {
          grader_isolation,applicable_config_json,model_unverified,state,created_at_ms\
          ) VALUES(?1,1,'rep-live-1',?2,'formal_evaluation_v2','formal','accept','distinct_uid','null',0,'active',?3)",
     )
-    .bind(NS)
+    .bind(ns)
     .bind(d("rep-live-1"))
     .bind(ts_ms)
     .execute(&pool)
@@ -623,13 +661,14 @@ async fn wait_for_bff_ready(
 #[tokio::test]
 async fn hub_bff_and_findings_cli_live_integration_against_rsia_serve() {
     let scratch = Scratch::new("e2e");
+    let ns = unique_test_namespace();
     let data_dir = scratch.0.join("data");
     fs::DirBuilder::new().mode(0o700).create(&data_dir).unwrap();
     let db_path = data_dir.join("rsia.sqlite3");
     write_mode_file(&db_path, b"", 0o600);
     let db_path = db_path.canonicalize().unwrap();
 
-    seed_live_database(&db_path).await;
+    seed_live_database(&db_path, &ns).await;
 
     let tok_agent = "LIVE-E2E-AGENT-TOKEN-0123456789";
     let tok_obs = "LIVE-E2E-OBSERVER-TOKEN-0123456789";
@@ -645,7 +684,7 @@ async fn hub_bff_and_findings_cli_live_integration_against_rsia_serve() {
     let id_file = scratch.0.join("identities.json");
     let id_doc = json!({
         "schema": IDENTITIES_SCHEMA_V1,
-        "namespace": NS,
+        "namespace": &ns,
         "identities": [
             {
                 "role": "agent",
@@ -674,7 +713,7 @@ async fn hub_bff_and_findings_cli_live_integration_against_rsia_serve() {
             "--bind",
             "127.0.0.1:0",
             "--namespace",
-            NS,
+            &ns,
             "--data",
         ])
         .arg(&db_path)
@@ -704,7 +743,7 @@ async fn hub_bff_and_findings_cli_live_integration_against_rsia_serve() {
             "--observer-token-file",
             obs_file.to_str().unwrap(),
             "--namespace",
-            NS,
+            &ns,
         ])
         .stdin(Stdio::null())
         .stdout(File::create(&bff_stdout).unwrap())
@@ -982,7 +1021,7 @@ async fn hub_bff_and_findings_cli_live_integration_against_rsia_serve() {
     assert_eq!(lines.len(), 3, "expected 3-line heredoc: {command_text}");
     assert!(lines[0].contains("rsia manage 'findings.ack'"));
     assert!(lines[0].contains(&serve_url));
-    assert!(lines[0].contains(NS));
+    assert!(lines[0].contains(&ns));
     assert!(lines[0].contains(request_sha256));
     assert_eq!(lines[2], "RSIA_JSON");
     let jcs_payload = lines[1];
@@ -1003,17 +1042,77 @@ async fn hub_bff_and_findings_cli_live_integration_against_rsia_serve() {
     assert_eq!(still_unacked["items"].as_array().unwrap().len(), 1);
     assert_eq!(still_unacked["items"][0]["finding_key"], finding_key);
 
-    // Operator submits the exact rendered JCS payload as Admin -> live `findings.ack`.
-    let ack_resp = client
-        .post(format!("{serve_url}/v1/manage/findings.ack"))
-        .bearer_auth(tok_admin)
-        .header("content-type", "application/json")
-        .body(jcs_payload.to_owned())
+    // Deny path: tampering --expect-digest in the Hub-rendered shell command must
+    // exit 5 (`request_digest_mismatch`) before contacting serve, with zero writes.
+    let flipped_first = if request_sha256.starts_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    let bad_digest = format!("{flipped_first}{}", &request_sha256[1..]);
+    let tampered_command = command_text.replacen(request_sha256, &bad_digest, 1);
+    assert_ne!(tampered_command, command_text);
+    let tampered_out = run_rendered_shell_command(&scratch.0, &tampered_command, tok_admin);
+    assert_eq!(
+        tampered_out.status.code(),
+        Some(5),
+        "tampered --expect-digest must exit 5; stdout={} stderr={}",
+        String::from_utf8_lossy(&tampered_out.stdout),
+        String::from_utf8_lossy(&tampered_out.stderr)
+    );
+    assert_no_secrets(
+        &tampered_out.stdout,
+        &all_secrets,
+        "tampered rendered manage stdout",
+    );
+    assert_no_secrets(
+        &tampered_out.stderr,
+        &all_secrets,
+        "tampered rendered manage stderr",
+    );
+    assert!(
+        String::from_utf8_lossy(&tampered_out.stderr).contains("request_digest_mismatch"),
+        "expected request_digest_mismatch on stderr: {}",
+        String::from_utf8_lossy(&tampered_out.stderr)
+    );
+    let still_unacked_after_tamper: Value = client
+        .post(format!("{bff_origin}/api/view/view.findings.list"))
+        .header("host", &bff_authority)
+        .header("origin", &bff_origin)
+        .json(&json!({"kind": "budget_low", "include_acked": false}))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert_eq!(ack_resp.status(), 200);
-    let ack_json: Value = ack_resp.json().await.unwrap();
+    assert_eq!(
+        still_unacked_after_tamper["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "digest mismatch must leave finding unacked"
+    );
+
+    // Operator executes the exact unmodified Hub-rendered heredoc command via `/bin/sh`
+    // (`rsia manage 'findings.ack' ... --request-file - --expect-digest <sha256>`).
+    let ack_out = run_rendered_shell_command(&scratch.0, command_text, tok_admin);
+    assert_eq!(
+        ack_out.status.code(),
+        Some(0),
+        "Hub-rendered manage command must exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&ack_out.stdout),
+        String::from_utf8_lossy(&ack_out.stderr)
+    );
+    assert_no_secrets(&ack_out.stdout, &all_secrets, "rendered manage stdout");
+    assert_no_secrets(&ack_out.stderr, &all_secrets, "rendered manage stderr");
+    assert!(
+        String::from_utf8_lossy(&ack_out.stderr).contains("credential_source=env"),
+        "expected credential_source=env on stderr when using random test namespace: {}",
+        String::from_utf8_lossy(&ack_out.stderr)
+    );
+    let ack_json: Value = serde_json::from_slice(&ack_out.stdout).unwrap();
     assert_eq!(ack_json["replayed"], false);
     assert_eq!(ack_json["ack"]["finding_key"], finding_key);
     assert_eq!(
@@ -1021,19 +1120,19 @@ async fn hub_bff_and_findings_cli_live_integration_against_rsia_serve() {
         hash(b"verified live via hub")
     );
 
-    // Idempotent replay returns replayed=true.
-    let replay_resp: Value = client
-        .post(format!("{serve_url}/v1/manage/findings.ack"))
-        .bearer_auth(tok_admin)
-        .header("content-type", "application/json")
-        .body(jcs_payload.to_owned())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(replay_resp["replayed"], true);
+    // Re-executing the exact rendered command replays idempotently (`replayed: true`).
+    let replay_out = run_rendered_shell_command(&scratch.0, command_text, tok_admin);
+    assert_eq!(
+        replay_out.status.code(),
+        Some(0),
+        "replay of Hub-rendered manage command must exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&replay_out.stdout),
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    assert_no_secrets(&replay_out.stdout, &all_secrets, "replay manage stdout");
+    assert_no_secrets(&replay_out.stderr, &all_secrets, "replay manage stderr");
+    let replay_json: Value = serde_json::from_slice(&replay_out.stdout).unwrap();
+    assert_eq!(replay_json["replayed"], true);
 
     // 8. Live BFF now sees `acked: true`, `include_acked: false` is empty,
     //    and `rsia findings` CLI exits 0!

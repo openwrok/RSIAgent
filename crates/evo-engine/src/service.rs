@@ -131,6 +131,31 @@ impl HostService {
         })
     }
 
+    /// Walks every active profile pointer's formal registration version chain
+    /// once at startup with zero writes and records failing `profile_id`s on
+    /// the process-local `Store` so their active releases are refused across
+    /// every runtime entrypoint until repaired and restarted
+    /// (plan2:RV-180, plan2:UV-38).
+    pub async fn validate_startup_pointer_registration_chains(
+        self,
+        ctx: &Context,
+    ) -> Result<(Self, crate::formal_authority::StartupPointerChainReport)> {
+        ctx.require(&[Role::Admin, Role::Host])?;
+        if ctx.namespace() != self.trusted_host.namespace() {
+            return Err(Error::Forbidden);
+        }
+        let report =
+            crate::formal_authority::validate_startup_pointer_registration_chains(&self.store, ctx)
+                .await?;
+        Ok((self, report))
+    }
+
+    pub fn is_release_profile_blocked(&self, profile_id: &str) -> bool {
+        self.store
+            .is_release_profile_blocked(self.trusted_host.namespace(), profile_id)
+            .unwrap_or(true)
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -179,6 +204,35 @@ impl HostService {
 
     pub fn trusted_namespace(&self) -> &str {
         self.trusted_host.namespace()
+    }
+
+    pub fn trusted_host_actor(&self) -> &str {
+        self.trusted_host.actor()
+    }
+
+    /// Orchestrate `POST /v1/host/memory/ingest_trace` with read-only preflight,
+    /// off-lock extraction, and `plan2:D-38` deadline budget (plan2:A1-05, plan2:D-38,
+    /// plan2:AM-42).
+    pub async fn ingest_trace(
+        &self,
+        caller: &Context,
+        attribution: &crate::memory_ingest::HostAttribution,
+        request: crate::memory_ingest::ParsedIngestRequest,
+        received_at: std::time::Instant,
+    ) -> std::result::Result<
+        evo_storage::memory::ingest::IngestResponse,
+        crate::memory_ingest::IngestError,
+    > {
+        self.authorize_host_caller(caller)?;
+        crate::memory_ingest::execute_ingest_trace(
+            &self.store,
+            caller,
+            attribution,
+            request,
+            received_at,
+            crate::memory_ingest::IngestDeadlineConfig::PRODUCTION,
+        )
+        .await
     }
 
     fn authorize_model_caller(&self, caller: &Context) -> Result<()> {

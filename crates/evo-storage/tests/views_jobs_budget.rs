@@ -939,3 +939,257 @@ async fn budget_summary_occupied_micros_covers_all_call_states_and_mismatch_fall
     tx.close().await.unwrap();
     store.close().await;
 }
+
+#[tokio::test]
+async fn filtered_q1_q2_pagination_stopped_flag_and_stage_plan_digest_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("filtered-q1-q2.sqlite3");
+    let store = Store::open(&db_path).await.unwrap();
+    let admin = ctx("ns_fq", "admin-fq", Role::Admin);
+
+    // Seed jobs spanning tied timestamps (Q1) and earlier timestamps (Q2) across
+    // distinct (state, operation) combinations plus a Phase-1 distractor.
+    let mut session = store.session().await.unwrap();
+    for (id, op, state, created, finished) in [
+        (
+            "job-f",
+            "backup.create",
+            ManagementJobState::Failed,
+            500,
+            Some(510),
+        ),
+        (
+            "job-e",
+            "seed.install",
+            ManagementJobState::Failed,
+            500,
+            Some(509),
+        ),
+        (
+            "job-d",
+            "backup.create",
+            ManagementJobState::Failed,
+            500,
+            Some(508),
+        ),
+        (
+            "job-c",
+            "backup.create",
+            ManagementJobState::Succeeded,
+            500,
+            Some(507),
+        ),
+        (
+            "job-b",
+            "backup.create",
+            ManagementJobState::Failed,
+            400,
+            Some(405),
+        ),
+        (
+            "job-a",
+            "seed.install",
+            ManagementJobState::Failed,
+            300,
+            Some(302),
+        ),
+    ] {
+        let job = make_v2_job(id, op, state, created, finished, None);
+        session
+            .put(&admin, "job", id, admin.actor(), &job)
+            .await
+            .unwrap();
+    }
+    session
+        .put(
+            &admin,
+            "job",
+            "legacy-phase1",
+            admin.actor(),
+            &json!({"id": "legacy-phase1", "state": "failed", "operation": "backup.create", "created_at": 999}),
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    let ro = ReadOnlyStore::from_store(&store);
+    let collect_all =
+        |state: Option<&'static str>, operation: Option<&'static str>, page_size: usize| {
+            let ro = ro.clone();
+            async move {
+                let mut ids = Vec::new();
+                let mut after: Option<(i64, String)> = None;
+                loop {
+                    let mut tx = ro.begin_read("ns_fq").await.unwrap();
+                    let page = tx
+                        .list_management_jobs(
+                            state,
+                            operation,
+                            after.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+                            page_size + 1,
+                        )
+                        .await
+                        .unwrap();
+                    tx.close().await.unwrap();
+                    let has_more = page.len() > page_size;
+                    let take = if has_more { page_size } else { page.len() };
+                    for row in &page[..take] {
+                        ids.push(row.job_id.clone());
+                    }
+                    if !has_more {
+                        break;
+                    }
+                    let last = &page[take - 1];
+                    after = Some((last.created_at, last.job_id.clone()));
+                }
+                ids
+            }
+        };
+
+    // Exercise Q1 (same timestamp, id < cursor) and Q2 (earlier timestamp) under all filter combos.
+    for page_size in [1usize, 2] {
+        assert_eq!(
+            collect_all(Some("failed"), None, page_size).await,
+            vec!["job-f", "job-e", "job-d", "job-b", "job-a"],
+            "state-only filtered Q1/Q2 pagination (page_size={page_size})"
+        );
+        assert_eq!(
+            collect_all(None, Some("backup.create"), page_size).await,
+            vec!["job-f", "job-d", "job-c", "job-b"],
+            "operation-only filtered Q1/Q2 pagination (page_size={page_size})"
+        );
+        assert_eq!(
+            collect_all(Some("failed"), Some("backup.create"), page_size).await,
+            vec!["job-f", "job-d", "job-b"],
+            "combined state+operation filtered Q1/Q2 pagination (page_size={page_size})"
+        );
+    }
+
+    // Authorize two root budgets: one active, one stopped, plus a valid stage plan on active.
+    for scope in ["scope-active", "scope-stopped"] {
+        store
+            .authorize_root_budget(
+                &admin,
+                &RootBudgetAuthorization {
+                    billing_scope: scope.into(),
+                    root_budget_id: format!("rb-{scope}"),
+                    currency: "USD".into(),
+                    pricing_version: "pricing-v1".into(),
+                    payment_subject: "payer-fq".into(),
+                    authorization_receipt_digest: hash(scope.as_bytes()),
+                    per_call_cap_micros: 100_000,
+                    total_limit_micros: 1_000_000,
+                    allowed_namespaces: vec!["ns_fq".into()],
+                    created_at: 1_700_000_000,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let money = |amount: &str| Money {
+        currency: "USD".into(),
+        pricing_version: "pricing-v1".into(),
+        amount: amount.into(),
+    };
+    let stages = [
+        OptimizationStage::HistoryCollection,
+        OptimizationStage::Reflection,
+        OptimizationStage::Merge,
+        OptimizationStage::Ranking,
+        OptimizationStage::DevelopmentExecution,
+        OptimizationStage::DevelopmentScoring,
+        OptimizationStage::Practice,
+        OptimizationStage::Consolidation,
+        OptimizationStage::Guidance,
+        OptimizationStage::HumanReview,
+        OptimizationStage::StorageCpu,
+    ]
+    .into_iter()
+    .map(|stage| StageMoneyBudget {
+        stage,
+        per_call_limit: if stage == OptimizationStage::Reflection {
+            money("0.05")
+        } else {
+            money("0")
+        },
+        experiment_total: if stage == OptimizationStage::Reflection {
+            money("0.2")
+        } else {
+            money("0")
+        },
+    })
+    .collect();
+    let plan = RootStageBudgetPlanV1 {
+        schema_version: ROOT_STAGE_BUDGET_PLAN_SCHEMA.into(),
+        optimization_budget: OptimizationBudgetPlan {
+            schema_version: OPTIMIZATION_BUDGET_SCHEMA.into(),
+            root_budget_scope_id: "scope-active".into(),
+            payer_id: "payer-fq".into(),
+            root_total: money("1"),
+            admin_authorization_receipt_digest: Some(hash(b"scope-active")),
+            stages,
+        },
+        curriculum: None,
+        candidate_generation: None,
+        meta_evaluation: None,
+        gray_operations: None,
+    };
+    let mut session = store.session().await.unwrap();
+    session
+        .bind_root_stage_plan(
+            &admin,
+            &evo_storage::budget::RootStagePlanBindRequest {
+                billing_scope: "scope-active".into(),
+                expected_seq: 0,
+                plan,
+            },
+        )
+        .await
+        .unwrap();
+    session.commit().await.unwrap();
+
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db_path))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE root_budgets SET stopped = 1, stop_reason = 'test_stop', stop_committed_at = 1700000010 \
+         WHERE billing_scope = 'scope-stopped'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let mut tx = ro.begin_read("ns_fq").await.unwrap();
+    let page = tx.list_budget_summaries(None, None, 10).await.unwrap();
+    tx.close().await.unwrap();
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0].billing_scope, "scope-active");
+    assert!(!page.rows[0].stopped);
+    assert!(page.rows[0].stage_plan.is_some());
+    assert_eq!(page.rows[1].billing_scope, "scope-stopped");
+    assert!(page.rows[1].stopped);
+    assert!(page.rows[1].stage_plan.is_none());
+
+    // Tampering `plan_digest` in `root_budget_stage_plan_bindings` must fail closed with Conflict.
+    sqlx::query(
+        "UPDATE root_budget_stage_plan_bindings SET plan_digest = ?1 \
+         WHERE billing_scope = 'scope-active'",
+    )
+    .bind("0".repeat(64))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let mut tx = ro.begin_read("ns_fq").await.unwrap();
+    let tampered = tx
+        .list_budget_summaries(Some("scope-active"), None, 10)
+        .await;
+    tx.close().await.unwrap();
+    assert!(
+        matches!(tampered, Err(Error::Conflict(_))),
+        "corrupted stage plan digest must return Error::Conflict, got {tampered:?}"
+    );
+
+    store.close().await;
+}
