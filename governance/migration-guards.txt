@@ -205,6 +205,7 @@ scripts/test_check_lc04_state.py	r"pub\s+const\s+PLAN2_MIGRATIONS_FROZEN\s*:\s*b
 scripts/test_check_lc04_state.py	self.assertIsNotNone(frozen_match, "PLAN2_MIGRATIONS_FROZEN constant missing")	PLAN2_MIGRATIONS_FROZEN
 scripts/test_check_non_goals.py	"crates/evo-storage/migrations/0009_memory_substrate.sql",	0009
 scripts/test_check_non_goals.py	m = self.repo / "crates/evo-storage/migrations/0009_memory_substrate.sql"	0009
+scripts/test_compare_rollback.py	OLD_VERSIONS = [1, 2, 4, 5, 6, 7, 8]	1, 2, 4, 5, 6, 7
 scripts/test_gen_ledger.py	self.assertEqual(ledger["stage_a0a_gates"]["frozen_migration_count"], 9)	frozen_migration_count
 scripts/test_restore_backup.py	CURRENT = [1, 2, 4, 5, 6, 7, 8, 9, 10]	1, 2, 4, 5, 6, 7
 scripts/test_restore_backup.py	[1, 2, 4, 5, 6, 7, 999],	1, 2, 4, 5, 6, 7
