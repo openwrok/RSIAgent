@@ -2014,8 +2014,9 @@ impl PersistentPackageStore {
         }
         verify_sources(session, ctx, &current_staged.source_refs).await?;
 
-        let candidate: crate::release_store::ReadCandidate =
-            session.need(ctx, "artifact", candidate_id).await?;
+        let candidate =
+            crate::release_store::need_unredacted_read_candidate(session, ctx, candidate_id)
+                .await?;
         candidate.current()?;
         crate::release_store::validate_read_candidate_in_session(session, ctx, &candidate).await?;
         if candidate.schema_version != crate::release_store::RELEASE_CANDIDATE_SCHEMA_V2

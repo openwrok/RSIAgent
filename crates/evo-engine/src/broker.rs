@@ -612,15 +612,24 @@ impl<T: ModelTransport> PersistentModelBroker<T> {
             )
             .await?,
         });
+        let ticket: crate::streaming_evaluator::ReadEvaluationTicket =
+            crate::streaming_evaluator::need_record(
+                &mut s,
+                &ctx,
+                crate::streaming_evaluator::TICKET_KIND,
+                &request.task.ticket_id,
+            )
+            .await?;
+        let formal_sources =
+            crate::streaming_evaluator::collect_formal_ticket_source_ids_in_session(
+                &mut s, &ctx, &ticket, &candidate,
+            )
+            .await?;
         let call = s
             .reserve_budget_call_with_stage_plan_typed(
                 &ctx,
                 &reservation,
-                &candidate
-                    .sources
-                    .iter()
-                    .map(|v| v.id.clone())
-                    .collect::<Vec<_>>(),
+                &formal_sources,
                 &ticket_witness,
             )
             .await?

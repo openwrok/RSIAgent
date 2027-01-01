@@ -13,8 +13,7 @@ use crate::executor::RootBudget;
 use crate::optimization::verified_development_observation_in_session;
 use crate::release_store::{
     HostApplicationRecord, PERSISTENT_RELEASE_SCHEMA, PersistentRelease, PersistentReleaseState,
-    RELEASE_CANDIDATE_SCHEMA, ReleaseCandidateRecord, ReleaseStore, TrustedHostExecutionReceipt,
-    TypedSourceRef,
+    RELEASE_CANDIDATE_SCHEMA, ReleaseStore, TrustedHostExecutionReceipt, TypedSourceRef,
 };
 use evo_core::curriculum::{
     AppliedLearnerAssetRef, CurriculumControlProfileV1, CurriculumRuntimeStatus,
@@ -161,9 +160,12 @@ async fn record_applied_asset(
             "applied release differs from its record".into(),
         ));
     }
-    let candidate: ReleaseCandidateRecord = session
-        .need(context, "artifact", &release.candidate_id)
-        .await?;
+    let candidate = crate::release_store::need_unredacted_legacy_candidate(
+        &mut session,
+        context,
+        &release.candidate_id,
+    )
+    .await?;
     if candidate.schema_version != RELEASE_CANDIDATE_SCHEMA
         || candidate.id != release.candidate_id
         || candidate.bundle_digest != release.bundle_digest

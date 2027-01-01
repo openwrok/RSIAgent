@@ -635,6 +635,76 @@ pub(crate) struct PersistedCompilerBinding {
     pub binding: crate::formal_authority::FormalCompilerInputBinding,
 }
 
+pub(crate) async fn redacted_record_refusal_in_session(
+    session: &mut Session,
+    ctx: &Context,
+    value: &serde_json::Value,
+) -> Result<Error> {
+    let current_wm = session.watermark(ctx).await?.map(|w| w.0);
+    if let Some(expected_wm) = value
+        .get("metadata")
+        .and_then(|m| m.get("revoke_watermark"))
+        .and_then(serde_json::Value::as_u64)
+    {
+        if current_wm != i64::try_from(expected_wm).ok() {
+            return Ok(Error::Conflict("source revoke watermark changed".into()));
+        }
+        return Ok(Error::Forbidden);
+    }
+    if current_wm.is_some_and(|seq| seq > 0) {
+        return Ok(Error::Conflict("source revoke watermark changed".into()));
+    }
+    Ok(Error::Forbidden)
+}
+
+pub(crate) async fn get_unredacted_read_candidate(
+    session: &mut Session,
+    ctx: &Context,
+    id: &str,
+) -> Result<Option<ReadCandidate>> {
+    let Some(raw) = session.get::<StrictJsonValue>(ctx, "artifact", id).await? else {
+        return Ok(None);
+    };
+    if raw
+        .0
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        == Some("rsia.redacted.v1")
+    {
+        return Err(redacted_record_refusal_in_session(session, ctx, &raw.0).await?);
+    }
+    serde_json::from_value::<ReadCandidate>(raw.0)
+        .map(Some)
+        .map_err(|_| Error::Internal)
+}
+
+pub(crate) async fn need_unredacted_read_candidate(
+    session: &mut Session,
+    ctx: &Context,
+    id: &str,
+) -> Result<ReadCandidate> {
+    get_unredacted_read_candidate(session, ctx, id)
+        .await?
+        .ok_or(Error::NotFound)
+}
+
+pub(crate) async fn need_unredacted_legacy_candidate(
+    session: &mut Session,
+    ctx: &Context,
+    id: &str,
+) -> Result<ReleaseCandidateRecord> {
+    let raw = session.need::<StrictJsonValue>(ctx, "artifact", id).await?;
+    if raw
+        .0
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        == Some("rsia.redacted.v1")
+    {
+        return Err(redacted_record_refusal_in_session(session, ctx, &raw.0).await?);
+    }
+    serde_json::from_value::<ReleaseCandidateRecord>(raw.0).map_err(|_| Error::Internal)
+}
+
 pub struct ReleaseStore;
 
 impl ReleaseStore {
@@ -647,7 +717,7 @@ impl ReleaseStore {
     ) -> Result<ReleaseCandidateRecord> {
         ctx.require(&[Role::Admin])?;
         identifier(id)?;
-        let candidate: ReleaseCandidateRecord = session.need(ctx, "artifact", id).await?;
+        let candidate = need_unredacted_legacy_candidate(session, ctx, id).await?;
         if candidate.schema_version != RELEASE_CANDIDATE_SCHEMA {
             return Err(Error::NotFound);
         }
@@ -734,7 +804,7 @@ impl ReleaseStore {
         identifier(candidate_id)?;
         identifier(report_id)?;
         let mut session = store.session().await?;
-        let candidate: ReadCandidate = session.need(ctx, "artifact", candidate_id).await?;
+        let candidate = need_unredacted_read_candidate(&mut session, ctx, candidate_id).await?;
         if candidate.proposer_actor == ctx.actor() {
             return Err(Error::Forbidden);
         }
@@ -849,8 +919,7 @@ impl ReleaseStore {
         identifier(candidate_id).map_err(ApprovalFailure::Other)?;
         identifier(report_id).map_err(ApprovalFailure::Other)?;
         let mut session = store.session().await.map_err(ApprovalFailure::Other)?;
-        let candidate: ReadCandidate = session
-            .need(ctx, "artifact", candidate_id)
+        let candidate = need_unredacted_read_candidate(&mut session, ctx, candidate_id)
             .await
             .map_err(ApprovalFailure::Other)?;
         if candidate.proposer_actor == ctx.actor() {
@@ -1909,8 +1978,9 @@ impl ReleaseStore {
                     false
                 };
                 revalidate_current_release(&mut session, ctx, &release).await?;
-                let candidate: ReadCandidate =
-                    session.need(ctx, "artifact", &release.candidate_id).await?;
+                let candidate =
+                    need_unredacted_read_candidate(&mut session, ctx, &release.candidate_id)
+                        .await?;
                 if !uses_delivery_digest && let Some(complete) = request.system_snapshot.complete()
                 {
                     validate_versioned_release_snapshot_source(
@@ -2229,8 +2299,8 @@ impl ReleaseStore {
                     }
                     false
                 };
-            let candidate: ReadCandidate =
-                session.need(ctx, "artifact", &release.candidate_id).await?;
+            let candidate =
+                need_unredacted_read_candidate(session, ctx, &release.candidate_id).await?;
             if candidate.bundle_digest != release.bundle_digest
                 || candidate.environment_digest != release.environment_digest
             {
@@ -3001,8 +3071,7 @@ async fn revalidate_release(
     release: &PersistentRelease,
 ) -> Result<()> {
     require_body_witness(session, ctx, "release", &release.id, release, Role::Admin).await?;
-    let candidate: ReleaseCandidateRecord =
-        session.need(ctx, "artifact", &release.candidate_id).await?;
+    let candidate = need_unredacted_legacy_candidate(session, ctx, &release.candidate_id).await?;
     validate_candidate_sources(session, ctx, &candidate).await?;
     validate_persisted_approval_binding(release, &candidate)?;
     crate::formal_authority::verify_release_principal(session, ctx, release, &candidate).await?;
@@ -5511,7 +5580,7 @@ async fn revalidate_current_release(
     release: &PersistentRelease,
 ) -> Result<()> {
     require_body_witness(session, ctx, "release", &release.id, release, Role::Admin).await?;
-    let candidate: ReadCandidate = session.need(ctx, "artifact", &release.candidate_id).await?;
+    let candidate = need_unredacted_read_candidate(session, ctx, &release.candidate_id).await?;
     candidate.current()?;
     validate_read_candidate_sources(session, ctx, &candidate).await?;
     validate_read_persisted_approval_binding(release, &candidate)?;
@@ -5604,27 +5673,51 @@ async fn load_run_original_in_session(
 ) -> Result<Option<LoadedRunApplicationSnapshot>> {
     let old_id = run_snapshot_storage_id(run_id, false);
     let new_id = run_snapshot_storage_id(run_id, true);
-    let old = s
-        .get::<LoadedRunApplicationSnapshot>(ctx, "artifact", &old_id)
-        .await?;
-    let new = s
-        .get::<LoadedRunApplicationSnapshot>(ctx, "artifact", &new_id)
-        .await?;
-    if old.is_some() && new.is_some() {
+    let old_raw = s.get::<StrictJsonValue>(ctx, "artifact", &old_id).await?;
+    let new_raw = s.get::<StrictJsonValue>(ctx, "artifact", &new_id).await?;
+    if old_raw.is_some() && new_raw.is_some() {
         return Err(Error::Conflict(
             "run id has both physical generations".into(),
         ));
     }
-    for (id, record) in [(&old_id, old.as_ref()), (&new_id, new.as_ref())] {
-        if let Some(record) = record
-            && (record.id != *id
-                || record.run_id != run_id
-                || (record.current_v3().is_some() != (id == &new_id)))
+    let Some((id, raw)) = new_raw
+        .map(|v| (new_id.as_str(), v))
+        .or_else(|| old_raw.map(|v| (old_id.as_str(), v)))
+    else {
+        return Ok(None);
+    };
+    if raw
+        .0
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        == Some("rsia.redacted.v1")
+    {
+        if let Some(rel_id) = raw
+            .0
+            .get("metadata")
+            .and_then(|m| m.get("release_id"))
+            .and_then(serde_json::Value::as_str)
+            && identifier(rel_id).is_ok()
+            && let Some(release) = s.get::<PersistentRelease>(ctx, "release", rel_id).await?
         {
-            return Err(Error::Conflict("run physical key/version differs".into()));
+            let candidate = need_unredacted_read_candidate(s, ctx, &release.candidate_id).await?;
+            if candidate.is_current() {
+                revalidate_current_release(s, ctx, &release).await?;
+            } else {
+                revalidate_release(s, ctx, &release).await?;
+            }
         }
+        return Err(redacted_record_refusal_in_session(s, ctx, &raw.0).await?);
     }
-    Ok(new.or(old))
+    let record: LoadedRunApplicationSnapshot =
+        serde_json::from_value(raw.0).map_err(|_| Error::Internal)?;
+    if record.id != id
+        || record.run_id != run_id
+        || (record.current_v3().is_some() != (id == new_id.as_str()))
+    {
+        return Err(Error::Conflict("run physical key/version differs".into()));
+    }
+    Ok(Some(record))
 }
 fn baseline_loaded_projection(snapshot: &LoadedSystemSnapshot) -> RunProjection {
     if let Some(old) = snapshot.legacy() {

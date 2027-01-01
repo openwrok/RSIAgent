@@ -65,10 +65,23 @@ pub async fn persist_authenticated_bundle(
         input: output,
         binding: output_inputs.binding().clone(),
     };
-    if let Some(old) = s
-        .get::<AuthenticatedBundleRecord>(ctx, "artifact", &record.id)
+    if let Some(old_raw) = s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &record.id)
         .await?
     {
+        if old_raw
+            .0
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            == Some("rsia.redacted.v1")
+        {
+            return Err(crate::release_store::redacted_record_refusal_in_session(
+                s, ctx, &old_raw.0,
+            )
+            .await?);
+        }
+        let old: AuthenticatedBundleRecord =
+            serde_json::from_value(old_raw.0).map_err(|_| Error::Internal)?;
         if fingerprint(&old)? != fingerprint(&record)? {
             return Err(Error::Conflict("compiled bundle identity reused".into()));
         }
@@ -91,9 +104,29 @@ pub async fn verify_bundle_in_session(
     environment: &str,
     watermark: u64,
 ) -> Result<AuthenticatedBundleRecord> {
-    let record: AuthenticatedBundleRecord = s
-        .need(ctx, "artifact", &format!("formal-bundle-{bundle_digest}"))
+    let raw = s
+        .need::<evo_core::contract::StrictJsonValue>(
+            ctx,
+            "artifact",
+            &format!("formal-bundle-{bundle_digest}"),
+        )
         .await?;
+    if raw
+        .0
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        == Some("rsia.redacted.v1")
+    {
+        return Err(redacted_bundle_refusal_in_session(
+            s,
+            ctx,
+            Some(watermark),
+            "full P/B profile/environment/version/capability binding mismatch",
+        )
+        .await?);
+    }
+    let record: AuthenticatedBundleRecord =
+        serde_json::from_value(raw.0).map_err(|_| Error::Internal)?;
     if record.schema_version != "rsia.authenticated_bundle.v1"
         || record.bundle.digest != bundle_digest
         || record.id != format!("formal-bundle-{bundle_digest}")
@@ -545,10 +578,23 @@ async fn prepare_or_persist_current_bundle(
         })
     };
     record.validate_content_version()?;
-    if let Some(old) = s
-        .get::<LoadedAuthenticatedBundleRecord>(ctx, "artifact", &record.id)
+    if let Some(old_raw) = s
+        .get::<evo_core::contract::StrictJsonValue>(ctx, "artifact", &record.id)
         .await?
     {
+        if old_raw
+            .0
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            == Some("rsia.redacted.v1")
+        {
+            return Err(crate::release_store::redacted_record_refusal_in_session(
+                s, ctx, &old_raw.0,
+            )
+            .await?);
+        }
+        let old: LoadedAuthenticatedBundleRecord =
+            serde_json::from_value(old_raw.0).map_err(|_| Error::Internal)?;
         if serde_json::to_vec(&old).map_err(|_| Error::Internal)?
             != serde_json::to_vec(&record).map_err(|_| Error::Internal)?
         {
@@ -591,7 +637,16 @@ pub(crate) async fn verify_current_bundle_in_session_inner(
     visiting: &mut std::collections::BTreeSet<String>,
 ) -> Result<LoadedAuthenticatedBundleRecord> {
     let record_id = format!("formal-bundle-{bundle_digest}");
-    let record = crate::boxed(|| need_current_authenticated_record(s, ctx, &record_id)).await?;
+    let record = crate::boxed(|| {
+        need_current_authenticated_record(
+            s,
+            ctx,
+            &record_id,
+            watermark,
+            "full P/B profile/environment/version/capability binding mismatch",
+        )
+    })
+    .await?;
     if record.bundle.schema_version != evo_core::contract::BUNDLE_SCHEMA_V3
         || record.bundle.compiler_version != evo_core::contract::BUNDLE_COMPILER_VERSION_V3
         || record.binding.schema_version != crate::formal_authority::CURRENT_BINDING_SCHEMA
@@ -641,8 +696,14 @@ pub(crate) async fn read_current_parent_bundle_in_session(
         return Err(Error::Conflict("cyclic compiler parent lineage".into()));
     }
     let result = async {
-        let record =
-            need_current_authenticated_record(s, ctx, &format!("formal-bundle-{digest}")).await?;
+        let record = need_current_authenticated_record(
+            s,
+            ctx,
+            &format!("formal-bundle-{digest}"),
+            watermark,
+            "source revoke watermark changed",
+        )
+        .await?;
         if record.bundle.schema_version != evo_core::contract::BUNDLE_SCHEMA_V3
             || record.bundle.compiler_version != evo_core::contract::BUNDLE_COMPILER_VERSION_V3
             || record.binding.schema_version != crate::formal_authority::CURRENT_BINDING_SCHEMA
@@ -691,12 +752,52 @@ impl<'de> Deserialize<'de> for AuthenticatedRecordRead {
         }
     }
 }
+async fn redacted_bundle_refusal_in_session(
+    s: &mut Session,
+    ctx: &Context,
+    watermark: Option<u64>,
+    watermark_conflict_message: &'static str,
+) -> Result<Error> {
+    let current = s.watermark(ctx).await?.map(|w| w.0);
+    if let Some(expected) = watermark {
+        if current != i64::try_from(expected).ok() {
+            return Ok(Error::Conflict(watermark_conflict_message.into()));
+        }
+        return Ok(Error::Forbidden);
+    }
+    if current.is_some_and(|seq| seq > 0) {
+        return Ok(Error::Conflict(watermark_conflict_message.into()));
+    }
+    Ok(Error::Forbidden)
+}
+
 async fn need_current_authenticated_record(
     s: &mut Session,
     ctx: &Context,
     id: &str,
+    watermark: u64,
+    watermark_conflict_message: &'static str,
 ) -> Result<LoadedAuthenticatedBundleRecord> {
-    match crate::boxed(|| s.need::<AuthenticatedRecordRead>(ctx, "artifact", id)).await? {
+    let raw = s
+        .need::<evo_core::contract::StrictJsonValue>(ctx, "artifact", id)
+        .await?;
+    if raw
+        .0
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        == Some("rsia.redacted.v1")
+    {
+        return Err(redacted_bundle_refusal_in_session(
+            s,
+            ctx,
+            Some(watermark),
+            watermark_conflict_message,
+        )
+        .await?);
+    }
+    let decoded: AuthenticatedRecordRead =
+        serde_json::from_value(raw.0).map_err(|_| Error::Internal)?;
+    match decoded {
         AuthenticatedRecordRead::Current(record) => {
             if record.id != id {
                 return Err(Error::Invalid(
