@@ -2320,6 +2320,506 @@ raise SystemExit(int(st["rc"]))
         self.assertEqual(reconciled3["manifest_total_usd_micros"], 42_000)
         self.assertEqual(reconciled3["ledger_total_usd_micros"], 42_000)
 
+    def _base_cli_run_config(
+        self,
+        *,
+        work_dir: Path,
+        auth_repo: Path,
+        main_sha: str,
+        auth_rel: str,
+        task_repo: Path,
+        base_commit: str,
+        cfg_dir: Path,
+        hook_sha: str,
+        agent_tok: Path,
+        exp_ans: Path,
+        endpoint: str,
+        allowlist: list[str],
+        reg_id: str = "g0-fixedroot-1",
+        budget_line: str = "B-01",
+        limit_total: int = 25_000,
+        part_main: int = 25_000,
+    ) -> dict[str, Any]:
+        return {
+            "ledger": {
+                "budget_line": budget_line,
+                "registration_id": reg_id,
+                "authorization_seq": 1,
+                "limit_total_usd_micros": limit_total,
+                "part_limits_usd_micros": {
+                    "smoke": 2_000_000 if limit_total >= 10_000_000 else 0,
+                    "pilot": 4_000_000 if limit_total >= 10_000_000 else 0,
+                    "canary": 4_000_000 if limit_total >= 10_000_000 else 0,
+                    "main": part_main,
+                },
+            },
+            "repo_root": str(auth_repo),
+            "authorization_file": auth_rel,
+            "model_endpoint": endpoint,
+            "network_allowlist": allowlist,
+            "prices": _sample_prices(),
+            "profile_max_output_tokens": 2000,
+            "expected_model_version": "syn-model-v1",
+            "allowed_request_body_keys": ["model", "max_tokens"],
+            "allowed_request_headers": ["content-type"],
+            "registration_id": reg_id,
+            "level": "gate0",
+            "outcomes_path": str(work_dir / "out" / "outcomes.jsonl"),
+            "transcript_manifest_path": str(work_dir / "out" / "manifest.json"),
+            "registration_commit": main_sha,
+            "shared_host_config_dir": str(cfg_dir),
+            "expected_hook_config_sha256": hook_sha,
+            "arm_loopback_port": 18981,
+            "agent_token_source": str(agent_tok),
+            "budget_line": budget_line,
+            "part": "main",
+            "c_cap_usd_micros": part_main,
+            "expected_runs_per_arm": 1,
+            "interim_seed": 7,
+            "require_bwrap_isolation": False,
+            "require_grader_bwrap_isolation": False,
+            "plan": [
+                {
+                    "repo": "syn/r",
+                    "cluster_id": "c1",
+                    "arm": "No-Mem-Matched",
+                    "run_index": 0,
+                    "repo_source": str(task_repo),
+                    "base_commit": base_commit,
+                    "subtasks": [
+                        {
+                            "subtask_id": "s1",
+                            "prompt": "p1",
+                            "answer_file": "ans.txt",
+                            "expected_answer_path": str(exp_ans),
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def test_run_eval_cli_rejects_config_ledger_and_eval_root_overrides(self) -> None:
+        """Run config MUST NOT specify eval_root, ledger_root, dispatches_path, or inflight_log_path (plan2:P0-5, plan2:D-79)."""
+        self.assertEqual(self.run_eval.FIXED_EVAL_ROOT, Path("/var/tmp/rsia-eval-root"))
+        prod_src = (RUNNER_DIR / "run_eval.py").read_text(encoding="utf-8")
+        self.assertNotIn('cfg["eval_root"]', prod_src)
+        self.assertNotIn('ledger_cfg_raw["ledger_root"]', prod_src)
+        self.assertNotIn('ledger_cfg_raw["dispatches_path"]', prod_src)
+        self.assertNotIn('ledger_cfg_raw["inflight_log_path"]', prod_src)
+        self.assertNotIn("os.environ", prod_src)
+
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-fixedroot-refuse-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        fixed_root = root / "fixed-eval-root"
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-fixedroot-1", limit_total=25_000, part_main=25_000
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        base_cfg = self._base_cli_run_config(
+            work_dir=root / "work",
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint="http://127.0.0.1:1/v1/messages",
+            allowlist=["127.0.0.1:1"],
+        )
+
+        # Even passing the exact derived values or None MUST be rejected fail-closed!
+        derived_ledger = fixed_root.resolve() / "ledger"
+        derived_series = derived_ledger / "reports" / "gate0" / "g0-fixedroot-1"
+        bad_cases: list[tuple[str, Any]] = [
+            ("ledger.ledger_root_alt", lambda c: c["ledger"].__setitem__("ledger_root", str(root / "alt-ledger"))),
+            ("ledger.ledger_root_derived", lambda c: c["ledger"].__setitem__("ledger_root", str(derived_ledger))),
+            ("ledger.ledger_root_none", lambda c: c["ledger"].__setitem__("ledger_root", None)),
+            ("ledger.dispatches_path_alt", lambda c: c["ledger"].__setitem__("dispatches_path", str(root / "d" / "dispatches.jsonl"))),
+            ("ledger.dispatches_path_derived", lambda c: c["ledger"].__setitem__("dispatches_path", str(derived_series / "dispatches.jsonl"))),
+            ("ledger.inflight_log_path_alt", lambda c: c["ledger"].__setitem__("inflight_log_path", str(derived_series / "inflight.jsonl"))),
+            ("ledger.eval_root", lambda c: c["ledger"].__setitem__("eval_root", str(root / "other-eval"))),
+            ("ledger.unknown_key", lambda c: c["ledger"].__setitem__("extra_root", str(root / "x"))),
+            ("top.eval_root_alt", lambda c: c.__setitem__("eval_root", str(root / "other-eval"))),
+            ("top.eval_root_fixed", lambda c: c.__setitem__("eval_root", str(fixed_root))),
+            ("top.eval_root_none", lambda c: c.__setitem__("eval_root", None)),
+            ("top.ledger_root", lambda c: c.__setitem__("ledger_root", str(root / "alt-ledger"))),
+            ("top.dispatches_path", lambda c: c.__setitem__("dispatches_path", str(derived_series / "dispatches.jsonl"))),
+            ("top.inflight_log_path", lambda c: c.__setitem__("inflight_log_path", str(derived_series / "inflight.jsonl"))),
+            ("prior.dispatches_path", lambda c: c["ledger"].update({
+                "authorization_seq": 2,
+                "prior_authorizations": [{"authorization_seq": 1, "dispatches_path": str(derived_series / "dispatches.jsonl")}],
+            })),
+            ("prior.inflight_log_path", lambda c: c["ledger"].update({
+                "authorization_seq": 2,
+                "prior_authorizations": [{"authorization_seq": 1, "inflight_log_path": str(derived_series / "inflight.jsonl")}],
+            })),
+            ("mismatched_budget_line", lambda c: c.__setitem__("budget_line", "B-06")),
+            ("mismatched_registration_id", lambda c: c.__setitem__("registration_id", "g0-other-9")),
+            ("reserved_registration_id_ledger", lambda c: (c.__setitem__("registration_id", "ledger"), c["ledger"].__setitem__("registration_id", "ledger"))),
+            ("bool_auth_seq", lambda c: c["ledger"].__setitem__("authorization_seq", True)),
+        ]
+
+        with (
+            mock.patch.object(self.run_eval, "FIXED_EVAL_ROOT", fixed_root),
+            mock.patch.object(self.run_eval, "run_production_evaluation") as spy_run,
+        ):
+            for label, mutator in bad_cases:
+                with self.subTest(refuse=label):
+                    cfg_copy = json.loads(json.dumps(base_cfg))
+                    mutator(cfg_copy)
+                    cfg_path = root / f"cfg-{label.replace('.', '_')}.json"
+                    cfg_path.write_text(json.dumps(cfg_copy), encoding="utf-8")
+                    with self.assertRaises(self.runner.PreDispatchCheckError) as err_ctx:
+                        self.run_eval.main(["--config", str(cfg_path)])
+                    if any(
+                        tok in label
+                        for tok in ("eval_root", "ledger_root", "dispatches_path", "inflight_log_path")
+                    ):
+                        self.assertIn("must not specify", str(err_ctx.exception))
+                    self.assertEqual(spy_run.call_count, 0)
+                    self.assertFalse(fixed_root.exists(), f"refused {label} must not create ledger dir")
+
+            # Duplicate JSON key in run config MUST be refused.
+            dup_path = root / "cfg-dup.json"
+            dup_path.write_text('{"budget_line":"B-01","budget_line":"B-01","ledger":{}}', encoding="utf-8")
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.main(["--config", str(dup_path)])
+
+            # Unknown CLI flags (e.g. --eval-root / --ledger-root) MUST be rejected by argparse.
+            import contextlib, io
+
+            valid_cfg_path = root / "cfg-valid-for-flag.json"
+            valid_cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
+            for bad_flag in ("--eval-root", "--ledger-root", "--dispatches-path"):
+                with self.subTest(cli_flag=bad_flag):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as cm:
+                            self.run_eval.main(["--config", str(valid_cfg_path), bad_flag, str(root / "override")])
+                    self.assertNotEqual(cm.exception.code, 0)
+            self.assertEqual(spy_run.call_count, 0)
+
+            # Symlink at FIXED_EVAL_ROOT or FIXED_EVAL_ROOT/ledger MUST be refused fail-closed.
+            real_target = root / "real-target"
+            real_target.mkdir()
+            sym_eval_root = root / "sym-eval-root"
+            sym_eval_root.symlink_to(real_target)
+            with mock.patch.object(self.run_eval, "FIXED_EVAL_ROOT", sym_eval_root):
+                with self.assertRaises(self.runner.PreDispatchCheckError):
+                    self.run_eval.main(["--config", str(valid_cfg_path)])
+
+            fixed_root.mkdir()
+            (fixed_root / "ledger").symlink_to(real_target)
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.main(["--config", str(valid_cfg_path)])
+
+            # Symlink at derived dispatches.jsonl MUST be refused fail-closed.
+            (fixed_root / "ledger").unlink()
+            series_dir = fixed_root / "ledger" / "reports" / "gate0" / "g0-fixedroot-1"
+            series_dir.mkdir(parents=True)
+            (series_dir / "dispatches.jsonl").symlink_to(real_target / "fake.jsonl")
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.main(["--config", str(valid_cfg_path)])
+            (series_dir / "dispatches.jsonl").unlink()
+
+            # repo_root enclosing FIXED_EVAL_ROOT MUST be refused fail-closed.
+            bad_repo_cfg = json.loads(json.dumps(base_cfg))
+            bad_repo_cfg["repo_root"] = str(root)
+            bad_repo_path = root / "cfg-bad-repo.json"
+            bad_repo_path.write_text(json.dumps(bad_repo_cfg), encoding="utf-8")
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.main(["--config", str(bad_repo_path)])
+
+        # Direct Python non-loopback call to run_production_evaluation MUST also reject
+        # custom eval_root or custom ledger_root before calling make_verified_bound_proxy_factory.
+        alt_ledger = self._make_ledger(root / "alt-direct-ledger", reg_id="g0-fixedroot-1")
+        subtask_direct = self.runner.SubtaskSpec(
+            subtask_id="s1", prompt="p1", test_command=["/usr/bin/true"]
+        )
+        plan_direct = [
+            self.runner.ArmRunSpec(
+                "syn/r", "c1", "No-Mem-Matched", 0, task_repo, base_commit, (subtask_direct,)
+            )
+        ]
+        direct_kw: dict[str, Any] = {
+            "ledger": alt_ledger,
+            "repo_root": auth_repo,
+            "authorization_file": auth_rel,
+            "model_endpoint": "https://api.example.invalid/v1/messages",
+            "network_allowlist": ("api.example.invalid",),
+            "prices": _sample_prices(),
+            "profile_max_output_tokens": 2000,
+            "expected_model_version": "syn-model-v1",
+            "allowed_request_body_keys": ("model", "max_tokens"),
+            "allowed_request_headers": ("content-type",),
+            "registration_id": "g0-fixedroot-1",
+            "level": "gate0",
+            "eval_root": root / "custom-direct-eval",
+            "outcomes_path": root / "out-direct" / "outcomes.jsonl",
+            "transcript_manifest_path": root / "out-direct" / "manifest.json",
+            "registration_commit": main_sha,
+            "shared_host_config_dir": cfg_dir,
+            "expected_hook_config_sha256": hook_sha,
+            "arm_loopback_port": 18980,
+            "agent_token_source": agent_tok,
+            "budget_line": "B-01",
+            "part": "main",
+            "c_cap_usd_micros": 25_000,
+            "plan": plan_direct,
+            "expected_runs_per_arm": 1,
+            "interim_seed": 7,
+            "require_bwrap_isolation": True,
+            "require_grader_bwrap_isolation": True,
+            "bwrap_executor_argv": ("/usr/bin/true",),
+        }
+        with (
+            mock.patch.object(self.run_eval, "FIXED_EVAL_ROOT", fixed_root),
+            mock.patch.object(
+                self.run_eval.runner_mod,
+                "make_verified_bound_proxy_factory",
+                wraps=self.run_eval.runner_mod.make_verified_bound_proxy_factory,
+            ) as spy_direct_pf,
+        ):
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "eval_root"):
+                self.run_eval.run_production_evaluation(**direct_kw)
+            self.assertEqual(spy_direct_pf.call_count, 0)
+
+            direct_kw_fixed_eval = dict(direct_kw, eval_root=fixed_root)
+            with self.assertRaisesRegex(self.runner.PreDispatchCheckError, "ledger_root"):
+                self.run_eval.run_production_evaluation(**direct_kw_fixed_eval)
+            self.assertEqual(spy_direct_pf.call_count, 0)
+
+        # Subprocess end-to-end check: env vars and config overrides cannot bypass FIXED_EVAL_ROOT.
+        sub_cfg = json.loads(json.dumps(base_cfg))
+        sub_cfg["eval_root"] = str(root / "sub-eval")
+        sub_cfg_path = root / "sub-bad.json"
+        sub_cfg_path.write_text(json.dumps(sub_cfg), encoding="utf-8")
+        sub_env = dict(os.environ)
+        sub_env["RSIA_EVAL_ROOT"] = str(root / "env-eval")
+        sub_env["EVAL_ROOT"] = str(root / "env-eval")
+        sub_env["LEDGER_ROOT"] = str(root / "env-ledger")
+        proc = subprocess.run(
+            [sys.executable, str(RUNNER_DIR / "run_eval.py"), "--config", str(sub_cfg_path)],
+            cwd=root,
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("eval_root", proc.stderr)
+        self.assertFalse((root / "sub-eval").exists())
+        self.assertFalse((root / "env-eval").exists())
+        self.assertFalse((root / "env-ledger").exists())
+
+    def test_run_eval_cli_preserves_prior_spend_across_directory_changes(self) -> None:
+        """Changing working directory / config directory / output directory still reads prior spend from FIXED_EVAL_ROOT and enforces hard stop (plan2:P0-5, plan2:D-79)."""
+        tmp = tempfile.TemporaryDirectory(prefix="rsia-fixedroot-persist-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        fixed_root = root / "fixed-eval-root"
+        dir_a = root / "workspace-a"
+        dir_b = root / "workspace-b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+
+        # Limit = 10_045_000 micros (matching auth_repo's smoke=2M/pilot=4M/canary=4M + main=45_000);
+        # max_tokens=2000 reserves ~30_000 micros; actual call uses 1_000 in (3_000) + 1_000 out (15_000) = 18_000 micros.
+        # Run 1 in dir_a: main prior=0, 0 + ~30_000 <= 45_000 -> succeeds and settles 18_000 micros.
+        # Run 2 in dir_b: main prior=18_000, 18_000 + ~30_000 > 45_000 -> MUST hard-stop with 0 upstream calls!
+        limit_total = 10_045_000
+        part_main = 45_000
+        auth_repo, main_sha, auth_rel = _make_git_auth_repo(
+            root, registration_id="g0-fixedroot-1", limit_total=limit_total, part_main=part_main
+        )
+        task_repo, base_commit = _make_task_repo(root)
+        cfg_dir, hook_sha = _make_host_config_dir(root, self.sb)
+        agent_tok = root / "agent.tok"
+        agent_tok.write_text("tok\n", encoding="utf-8")
+        os.chmod(agent_tok, 0o600)
+        exp_ans = root / "expected" / "ans.txt"
+        exp_ans.parent.mkdir()
+        exp_ans.write_text("ok\n", encoding="utf-8")
+
+        up = _ScriptedUpstream(
+            [
+                {
+                    "mode": "json",
+                    "status": 200,
+                    "body": {
+                        "id": "msg-fixed-1",
+                        "model": "syn-model-v1",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {"input_tokens": 1_000, "output_tokens": 1_000},
+                    },
+                }
+            ]
+        )
+        self.addCleanup(up.close)
+
+        endpoint = f"http://{up.host}:{up.port}/v1/messages"
+        allowlist = [f"{up.host}:{up.port}"]
+        cfg_a = self._base_cli_run_config(
+            work_dir=dir_a,
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint=endpoint,
+            allowlist=allowlist,
+            limit_total=limit_total,
+            part_main=part_main,
+        )
+        cfg_b = self._base_cli_run_config(
+            work_dir=dir_b,
+            auth_repo=auth_repo,
+            main_sha=main_sha,
+            auth_rel=auth_rel,
+            task_repo=task_repo,
+            base_commit=base_commit,
+            cfg_dir=cfg_dir,
+            hook_sha=hook_sha,
+            agent_tok=agent_tok,
+            exp_ans=exp_ans,
+            endpoint=endpoint,
+            allowlist=allowlist,
+            limit_total=limit_total,
+            part_main=part_main,
+        )
+        cfg_a_path = dir_a / "run_a.json"
+        cfg_b_path = dir_b / "run_b.json"
+        cfg_a_path.write_text(json.dumps(cfg_a), encoding="utf-8")
+        cfg_b_path.write_text(json.dumps(cfg_b), encoding="utf-8")
+
+        observed_runs: list[dict[str, Any]] = []
+
+        def _dispatch_one_call_via_real_ledger(*, ledger: Any, eval_root: Path, **kwargs: Any) -> dict[str, Any]:
+            prior_settled = ledger.settled_total_current
+            run_idx = len(observed_runs)
+            pf = self.runner.make_loopback_test_proxy_factory(
+                model_endpoint=kwargs["model_endpoint"],
+                network_allowlist=kwargs["network_allowlist"],
+                prices=kwargs["prices"],
+                profile_max_output_tokens=kwargs["profile_max_output_tokens"],
+                ledger=ledger,
+                repo_root=kwargs["repo_root"],
+                expected_main_commit=main_sha,
+                expected_model_version=kwargs["expected_model_version"],
+                allowed_request_body_keys=kwargs["allowed_request_body_keys"],
+                allowed_request_headers=kwargs["allowed_request_headers"],
+            )
+            ctx = self.mp.BoundDispatchContext(
+                budget_line=kwargs["budget_line"],
+                registration_id=kwargs["registration_id"],
+                preimage=self.mp.ArmRunPreimage(
+                    kwargs["registration_id"], f"c-{run_idx}", "No-Mem-Matched", None, 0, 0
+                ),
+                part=kwargs["part"],
+                attempt_no=0,
+                c_cap_usd_micros=kwargs["c_cap_usd_micros"],
+            )
+            proxy = pf(ctx)
+            try:
+                status = _post_model_call(proxy.base_url, f"{up.host}:{up.port}", up.model)
+            finally:
+                proxy.close()
+            rec = {
+                "eval_root": eval_root,
+                "ledger_root": ledger.config.ledger_root,
+                "dispatches_path": ledger.config.dispatches_path,
+                "prior_settled": prior_settled,
+                "after_settled": ledger.settled_total_current,
+                "http_status": status,
+                "stopped": ledger.stopped,
+            }
+            observed_runs.append(rec)
+            return {"prior_settled": prior_settled, "after_settled": ledger.settled_total_current, "status": status}
+
+        orig_cwd = os.getcwd()
+        self.addCleanup(os.chdir, orig_cwd)
+        expected_eval_root = fixed_root.resolve()
+        expected_ledger_root = expected_eval_root / "ledger"
+        expected_dispatches = expected_ledger_root / "reports" / "gate0" / "g0-fixedroot-1" / "dispatches.jsonl"
+
+        import contextlib, io
+
+        with (
+            mock.patch.object(self.run_eval, "FIXED_EVAL_ROOT", fixed_root),
+            mock.patch.object(self.run_eval, "run_production_evaluation", side_effect=_dispatch_one_call_via_real_ledger),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            # Run 1 from dir_a: initializes ledger under FIXED_EVAL_ROOT and spends 18_000 micros.
+            os.chdir(dir_a)
+            rc1 = self.run_eval.main(["--config", str(cfg_a_path)])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(len(observed_runs), 1)
+            self.assertEqual(observed_runs[0]["eval_root"], expected_eval_root)
+            self.assertEqual(observed_runs[0]["ledger_root"], expected_ledger_root)
+            self.assertEqual(observed_runs[0]["dispatches_path"], expected_dispatches)
+            self.assertEqual(observed_runs[0]["prior_settled"], 0)
+            self.assertEqual(observed_runs[0]["after_settled"], 18_000)
+            self.assertEqual(observed_runs[0]["http_status"], 200)
+            self.assertEqual(up.call_count, 1)
+            self.assertTrue(expected_dispatches.is_file())
+
+            # Run 2 from dir_b (different cwd, different config path, different output dir):
+            # MUST recover the SAME ledger under FIXED_EVAL_ROOT, read prior_settled=18_000,
+            # and hard-stop before forwarding a second call that would exceed main part limit 45_000!
+            os.chdir(dir_b)
+            rc2 = self.run_eval.main(["--config", str(cfg_b_path)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(observed_runs), 2)
+            self.assertEqual(observed_runs[1]["eval_root"], expected_eval_root)
+            self.assertEqual(observed_runs[1]["ledger_root"], expected_ledger_root)
+            self.assertEqual(observed_runs[1]["dispatches_path"], expected_dispatches)
+            self.assertEqual(observed_runs[1]["prior_settled"], 18_000)
+            self.assertEqual(observed_runs[1]["after_settled"], 18_000)
+            self.assertEqual(observed_runs[1]["http_status"], 429)
+            self.assertTrue(observed_runs[1]["stopped"])
+            self.assertEqual(up.call_count, 1, "over-budget call from new directory must never reach upstream")
+            self.assertFalse((dir_b / "ledger").exists())
+            self.assertFalse((dir_a / "ledger").exists())
+
+            # Also verify X-plane non-registration line (B-05) derives under reports/budget/B-05,
+            # while non-X-plane line (B-10) is refused fail-closed.
+            eval_r, l_root, d_path, i_path = self.run_eval.derive_fixed_ledger_paths("B-05", None)
+            self.assertEqual(eval_r, expected_eval_root)
+            self.assertEqual(l_root, expected_ledger_root)
+            self.assertEqual(d_path, expected_ledger_root / "reports" / "budget" / "B-05" / "dispatches.jsonl")
+            self.assertEqual(i_path, expected_ledger_root / "reports" / "budget" / "B-05" / "inflight.jsonl")
+            with self.assertRaises(self.runner.PreDispatchCheckError):
+                self.run_eval.derive_fixed_ledger_paths("B-10", None)
+
+            cfg_seq2 = json.loads(json.dumps(cfg_b))
+            cfg_seq2["ledger"]["authorization_seq"] = 2
+            cfg_seq2["ledger"]["prior_authorizations"] = [
+                {"authorization_seq": 1, "part_names": ["main"]}
+            ]
+            e_r2, hc2 = self.run_eval.build_hard_stop_config_from_run_config(cfg_seq2)
+            self.assertEqual(e_r2, expected_eval_root)
+            self.assertEqual(len(hc2.prior_authorizations), 1)
+            self.assertEqual(hc2.prior_authorizations[0].dispatches_path, expected_dispatches)
+            self.assertEqual(
+                hc2.prior_authorizations[0].inflight_log_path,
+                expected_dispatches.parent / "inflight.jsonl",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

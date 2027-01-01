@@ -47,6 +47,396 @@ grader_mod = runner_mod.grader_mod
 bwrap_mod = runner_mod.bwrap_mod
 main_dispatch_verify_mod = runner_mod.main_dispatch_verify_mod
 
+# Fixed evaluation root (plan2:P0-5, plan2:D-79). Run configs, CLI flags, and
+# environment variables MUST NOT override this root or any ledger path derived
+# beneath it, so changing directories or config files cannot reset prior spend.
+FIXED_EVAL_ROOT: Path = Path("/var/tmp/rsia-eval-root")
+LEDGER_ROOT_SUBDIR = "ledger"
+
+_FORBIDDEN_CONFIG_PATH_KEYS = frozenset(
+    {"eval_root", "ledger_root", "dispatches_path", "inflight_log_path"}
+)
+_ALLOWED_LEDGER_CONFIG_KEYS = frozenset(
+    {
+        "budget_line",
+        "registration_id",
+        "authorization_seq",
+        "limit_total_usd_micros",
+        "part_limits_usd_micros",
+        "smoke_per_call_ceiling_usd_micros",
+        "golden_trace_unit_ceiling_usd_micros",
+        "prior_authorizations",
+    }
+)
+_ALLOWED_PRIOR_AUTH_KEYS = frozenset({"authorization_seq", "part_names", "registration_id"})
+
+
+def _strict_json_object_pairs_hook(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise runner_mod.PreDispatchCheckError(
+                f"duplicate key in run configuration JSON: {k!r}"
+            )
+        obj[k] = v
+    return obj
+
+
+def _load_run_config_json(config_path: Path) -> dict[str, Any]:
+    try:
+        raw = config_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw, object_pairs_hook=_strict_json_object_pairs_hook)
+    except runner_mod.PreDispatchCheckError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise runner_mod.PreDispatchCheckError(
+            f"failed to parse run configuration {config_path}: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise runner_mod.PreDispatchCheckError("run configuration must be a JSON object")
+    return parsed
+
+
+def _require_no_symlink_components(base: Path, rel: Path) -> None:
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise runner_mod.PreDispatchCheckError(
+                f"symlink forbidden in derived ledger path: {cur}"
+            )
+
+
+def derive_fixed_ledger_paths(
+    budget_line: str, registration_id: str | None
+) -> tuple[Path, Path, Path, Path]:
+    """Derive (eval_root, ledger_root, dispatches_path, inflight_log_path) from FIXED_EVAL_ROOT."""
+    if (
+        not isinstance(FIXED_EVAL_ROOT, Path)
+        or not FIXED_EVAL_ROOT.is_absolute()
+        or FIXED_EVAL_ROOT == Path("/")
+        or ".." in FIXED_EVAL_ROOT.parts
+    ):
+        raise runner_mod.PreDispatchCheckError(
+            f"FIXED_EVAL_ROOT must be a canonical non-root absolute Path: {FIXED_EVAL_ROOT!r}"
+        )
+    if FIXED_EVAL_ROOT.is_symlink():
+        raise runner_mod.PreDispatchCheckError(
+            f"FIXED_EVAL_ROOT must not be a symlink: {FIXED_EVAL_ROOT}"
+        )
+    if registration_id == LEDGER_ROOT_SUBDIR:
+        raise runner_mod.PreDispatchCheckError(
+            f"registration_id {registration_id!r} collides with reserved ledger subdirectory"
+        )
+    try:
+        rel_dir = dispatch_ledger.expected_dispatch_relative_dir(budget_line, registration_id)
+    except ValueError as exc:
+        raise runner_mod.PreDispatchCheckError(str(exc)) from exc
+
+    try:
+        resolved_eval_root = FIXED_EVAL_ROOT.resolve()
+        ledger_root = resolved_eval_root / LEDGER_ROOT_SUBDIR
+        if ledger_root.is_symlink() or ledger_root.resolve() != ledger_root:
+            raise runner_mod.PreDispatchCheckError(
+                f"symlink forbidden at fixed ledger_root: {ledger_root}"
+            )
+        _require_no_symlink_components(ledger_root, rel_dir)
+        series_dir = ledger_root / rel_dir
+        if series_dir.is_symlink() or series_dir.resolve() != series_dir:
+            raise runner_mod.PreDispatchCheckError(
+                f"symlink forbidden in derived ledger directory: {series_dir}"
+            )
+    except runner_mod.PreDispatchCheckError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise runner_mod.PreDispatchCheckError(
+            f"cannot resolve fixed evaluation root paths: {exc}"
+        ) from exc
+
+    dispatches_path = series_dir / "dispatches.jsonl"
+    inflight_log_path = series_dir / "inflight.jsonl"
+    if dispatches_path.is_symlink() or inflight_log_path.is_symlink():
+        raise runner_mod.PreDispatchCheckError(
+            f"symlink forbidden at derived ledger file under {series_dir}"
+        )
+    return resolved_eval_root, ledger_root, dispatches_path, inflight_log_path
+
+
+def build_hard_stop_config_from_run_config(
+    cfg: Mapping[str, Any],
+) -> tuple[Path, Any]:
+    """Validate run config and build (fixed_eval_root, HardStopConfig) strictly from FIXED_EVAL_ROOT.
+
+    Rejects startup fail-closed if run config attempts to supply eval_root,
+    ledger_root, dispatches_path, or inflight_log_path anywhere in top-level,
+    ledger, or prior_authorizations objects.
+    """
+    if not isinstance(cfg, Mapping):
+        raise runner_mod.PreDispatchCheckError("run configuration must be a JSON object")
+
+    for forbidden in sorted(_FORBIDDEN_CONFIG_PATH_KEYS):
+        if forbidden in cfg:
+            raise runner_mod.PreDispatchCheckError(
+                f"run configuration must not specify {forbidden!r}; "
+                "evaluation root and ledger paths are fixed and derived internally"
+            )
+
+    ledger_cfg_raw = cfg.get("ledger")
+    if not isinstance(ledger_cfg_raw, Mapping):
+        raise runner_mod.PreDispatchCheckError("run configuration requires a 'ledger' object")
+
+    for forbidden in sorted(_FORBIDDEN_CONFIG_PATH_KEYS):
+        if forbidden in ledger_cfg_raw:
+            raise runner_mod.PreDispatchCheckError(
+                f"run configuration 'ledger' must not specify {forbidden!r}; "
+                "ledger paths are derived from FIXED_EVAL_ROOT"
+            )
+
+    unknown_ledger_keys = sorted(set(ledger_cfg_raw.keys()) - _ALLOWED_LEDGER_CONFIG_KEYS)
+    if unknown_ledger_keys:
+        raise runner_mod.PreDispatchCheckError(
+            f"run configuration 'ledger' contains unknown key(s): {unknown_ledger_keys}"
+        )
+
+    budget_line = ledger_cfg_raw.get("budget_line")
+    if type(budget_line) is not str or not budget_line:
+        raise runner_mod.PreDispatchCheckError("ledger.budget_line must be a non-empty string")
+    if "budget_line" in cfg and cfg["budget_line"] != budget_line:
+        raise runner_mod.PreDispatchCheckError(
+            f"run configuration budget_line ({cfg['budget_line']!r}) does not match "
+            f"ledger.budget_line ({budget_line!r})"
+        )
+
+    registration_id = ledger_cfg_raw.get("registration_id")
+    if registration_id is not None and type(registration_id) is not str:
+        raise runner_mod.PreDispatchCheckError(
+            "ledger.registration_id must be a string or null"
+        )
+    if budget_line in dispatch_ledger.BUDGET_LINES_REQUIRING_REGISTRATION_ID:
+        if "registration_id" in cfg and cfg["registration_id"] != registration_id:
+            raise runner_mod.PreDispatchCheckError(
+                f"run configuration registration_id ({cfg['registration_id']!r}) does not match "
+                f"ledger.registration_id ({registration_id!r})"
+            )
+
+    authorization_seq = ledger_cfg_raw.get("authorization_seq")
+    if type(authorization_seq) is not int or authorization_seq < 1:
+        raise runner_mod.PreDispatchCheckError(
+            "ledger.authorization_seq must be a positive integer"
+        )
+
+    limit_total_usd_micros = ledger_cfg_raw.get("limit_total_usd_micros")
+    if type(limit_total_usd_micros) is not int or limit_total_usd_micros < 1:
+        raise runner_mod.PreDispatchCheckError(
+            "ledger.limit_total_usd_micros must be a positive integer"
+        )
+
+    raw_parts = ledger_cfg_raw.get("part_limits_usd_micros")
+    if not isinstance(raw_parts, Mapping):
+        raise runner_mod.PreDispatchCheckError(
+            "ledger.part_limits_usd_micros must be an object"
+        )
+    part_limits_usd_micros: dict[str, int] = {}
+    for pk, pv in raw_parts.items():
+        if type(pk) is not str or type(pv) is not int or pv < 0:
+            raise runner_mod.PreDispatchCheckError(
+                f"invalid ledger.part_limits_usd_micros entry: {pk!r}: {pv!r}"
+            )
+        part_limits_usd_micros[pk] = pv
+
+    smoke_ceiling = ledger_cfg_raw.get(
+        "smoke_per_call_ceiling_usd_micros",
+        dispatch_ledger.SMOKE_PER_CALL_CEILING_MAX_MICROS,
+    )
+    if type(smoke_ceiling) is not int or smoke_ceiling < 1:
+        raise runner_mod.PreDispatchCheckError(
+            "ledger.smoke_per_call_ceiling_usd_micros must be a positive integer"
+        )
+
+    golden_ceiling = ledger_cfg_raw.get(
+        "golden_trace_unit_ceiling_usd_micros",
+        dispatch_ledger.GOLDEN_TRACE_UNIT_CEILING_MAX_MICROS,
+    )
+    if type(golden_ceiling) is not int or golden_ceiling < 1:
+        raise runner_mod.PreDispatchCheckError(
+            "ledger.golden_trace_unit_ceiling_usd_micros must be a positive integer"
+        )
+
+    fixed_eval_root, ledger_root, dispatches_path, inflight_log_path = (
+        derive_fixed_ledger_paths(budget_line, registration_id)
+    )
+
+    if "repo_root" in cfg and type(cfg["repo_root"]) is str and cfg["repo_root"]:
+        try:
+            resolved_repo = Path(cfg["repo_root"]).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise runner_mod.PreDispatchCheckError(
+                f"cannot resolve repo_root {cfg['repo_root']!r}: {exc}"
+            ) from exc
+        if (
+            fixed_eval_root == resolved_repo
+            or resolved_repo in fixed_eval_root.parents
+            or fixed_eval_root in resolved_repo.parents
+        ):
+            raise runner_mod.PreDispatchCheckError(
+                f"FIXED_EVAL_ROOT ({fixed_eval_root}) must be outside repo_root ({resolved_repo})"
+            )
+
+    prior_specs: list[Any] = []
+    raw_priors = ledger_cfg_raw.get("prior_authorizations")
+    if raw_priors is not None:
+        if not isinstance(raw_priors, list):
+            raise runner_mod.PreDispatchCheckError(
+                "ledger.prior_authorizations must be a list"
+            )
+        for idx, item in enumerate(raw_priors):
+            if not isinstance(item, Mapping):
+                raise runner_mod.PreDispatchCheckError(
+                    f"ledger.prior_authorizations[{idx}] must be an object"
+                )
+            for forbidden in sorted(_FORBIDDEN_CONFIG_PATH_KEYS):
+                if forbidden in item:
+                    raise runner_mod.PreDispatchCheckError(
+                        f"ledger.prior_authorizations[{idx}] must not specify {forbidden!r}; "
+                        "prior ledger paths are derived from FIXED_EVAL_ROOT"
+                    )
+            unknown_prior = sorted(set(item.keys()) - _ALLOWED_PRIOR_AUTH_KEYS)
+            if unknown_prior:
+                raise runner_mod.PreDispatchCheckError(
+                    f"ledger.prior_authorizations[{idx}] contains unknown key(s): {unknown_prior}"
+                )
+            p_seq = item.get("authorization_seq")
+            if type(p_seq) is not int or p_seq < 1:
+                raise runner_mod.PreDispatchCheckError(
+                    f"ledger.prior_authorizations[{idx}].authorization_seq must be a positive integer"
+                )
+            p_reg = item.get("registration_id")
+            if p_reg is not None and type(p_reg) is not str:
+                raise runner_mod.PreDispatchCheckError(
+                    f"ledger.prior_authorizations[{idx}].registration_id must be a string or null"
+                )
+            eff_prior_reg = (
+                p_reg
+                if p_reg is not None
+                else (
+                    registration_id
+                    if budget_line in dispatch_ledger.BUDGET_LINES_REQUIRING_REGISTRATION_ID
+                    else None
+                )
+            )
+            _, _, p_dispatches, p_inflight = derive_fixed_ledger_paths(
+                budget_line, eff_prior_reg
+            )
+            raw_p_parts = item.get("part_names", ())
+            if not isinstance(raw_p_parts, (list, tuple)) or any(
+                type(x) is not str for x in raw_p_parts
+            ):
+                raise runner_mod.PreDispatchCheckError(
+                    f"ledger.prior_authorizations[{idx}].part_names must be a list of strings"
+                )
+            try:
+                prior_specs.append(
+                    dispatch_ledger.PriorAuthorizationSpec(
+                        authorization_seq=p_seq,
+                        dispatches_path=p_dispatches,
+                        inflight_log_path=p_inflight,
+                        part_names=tuple(raw_p_parts),
+                        registration_id=p_reg,
+                    )
+                )
+            except ValueError as exc:
+                raise runner_mod.PreDispatchCheckError(str(exc)) from exc
+
+    ledger_cfg = dispatch_ledger.HardStopConfig(
+        budget_line=budget_line,
+        registration_id=registration_id,
+        authorization_seq=authorization_seq,
+        limit_total_usd_micros=limit_total_usd_micros,
+        part_limits_usd_micros=part_limits_usd_micros,
+        dispatches_path=dispatches_path,
+        inflight_log_path=inflight_log_path,
+        ledger_root=ledger_root,
+        smoke_per_call_ceiling_usd_micros=smoke_ceiling,
+        golden_trace_unit_ceiling_usd_micros=golden_ceiling,
+        prior_authorizations=tuple(prior_specs),
+    )
+    return fixed_eval_root, ledger_cfg
+
+
+def _validate_non_loopback_fixed_eval_and_ledger(
+    *,
+    eval_root: Path | str,
+    ledger: Any,
+    budget_line: str,
+    registration_id: str,
+) -> None:
+    """Enforce FIXED_EVAL_ROOT and derived ledger paths even on direct Python calls."""
+    expected_reg_id = (
+        registration_id
+        if budget_line in dispatch_ledger.BUDGET_LINES_REQUIRING_REGISTRATION_ID
+        else None
+    )
+    expected_eval_root, expected_ledger_root, expected_dispatches, expected_inflight = (
+        derive_fixed_ledger_paths(budget_line, expected_reg_id)
+    )
+    eval_root_p = Path(eval_root)
+    if (
+        not eval_root_p.is_absolute()
+        or eval_root_p.is_symlink()
+        or eval_root_p.resolve() != expected_eval_root
+    ):
+        raise runner_mod.PreDispatchCheckError(
+            f"non-loopback production runs require eval_root={expected_eval_root}, "
+            f"got {eval_root_p!r}"
+        )
+    lcfg = getattr(ledger, "config", None)
+    if lcfg is None:
+        raise runner_mod.PreDispatchCheckError(
+            "non-loopback production runs require a HardStopDispatchLedger with fixed config"
+        )
+    if getattr(lcfg, "budget_line", None) != budget_line:
+        raise runner_mod.PreDispatchCheckError(
+            f"ledger budget_line ({getattr(lcfg, 'budget_line', None)!r}) does not match "
+            f"run budget_line ({budget_line!r})"
+        )
+    if getattr(lcfg, "registration_id", None) != expected_reg_id:
+        raise runner_mod.PreDispatchCheckError(
+            f"ledger registration_id ({getattr(lcfg, 'registration_id', None)!r}) does not match "
+            f"expected ({expected_reg_id!r})"
+        )
+    for label, actual, expected in (
+        ("ledger_root", getattr(lcfg, "ledger_root", None), expected_ledger_root),
+        ("dispatches_path", getattr(lcfg, "dispatches_path", None), expected_dispatches),
+        ("inflight_log_path", getattr(lcfg, "inflight_log_path", None), expected_inflight),
+    ):
+        if (
+            not isinstance(actual, Path)
+            or not actual.is_absolute()
+            or actual.is_symlink()
+            or actual.resolve() != expected
+        ):
+            raise runner_mod.PreDispatchCheckError(
+                f"non-loopback production runs require ledger {label}={expected}, got {actual!r}"
+            )
+    for idx, prior in enumerate(getattr(lcfg, "prior_authorizations", ())):
+        eff_prior_reg = (
+            prior.registration_id
+            if prior.registration_id is not None
+            else expected_reg_id
+        )
+        _, _, exp_p_disp, exp_p_infl = derive_fixed_ledger_paths(budget_line, eff_prior_reg)
+        act_p_disp = prior.dispatches_path
+        act_p_infl = prior.effective_inflight_log_path()
+        if (
+            act_p_disp.is_symlink()
+            or act_p_infl.is_symlink()
+            or act_p_disp.resolve() != exp_p_disp
+            or act_p_infl.resolve() != exp_p_infl
+        ):
+            raise runner_mod.PreDispatchCheckError(
+                f"non-loopback prior_authorizations[{idx}] paths must derive from FIXED_EVAL_ROOT"
+            )
+
 
 def _resolve_gate0_main_arms(
     plan: Sequence[Any],
@@ -195,6 +585,12 @@ def run_production_evaluation(
             raise runner_mod.PreDispatchCheckError(
                 "non-loopback production runs require pinned bwrap_executor_argv"
             )
+        _validate_non_loopback_fixed_eval_and_ledger(
+            eval_root=eval_root,
+            ledger=ledger,
+            budget_line=budget_line,
+            registration_id=registration_id,
+        )
 
     effective_on_arm_complete = on_arm_complete
     if level == "gate0" and part == "main":
@@ -353,19 +749,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Path to JSON run configuration file.",
     )
     args = parser.parse_args(argv)
-    cfg = json.loads(args.config.read_text(encoding="utf-8"))
-    ledger_cfg_raw = cfg["ledger"]
-    ledger_cfg = dispatch_ledger.HardStopConfig(
-        budget_line=str(ledger_cfg_raw["budget_line"]),
-        registration_id=ledger_cfg_raw.get("registration_id"),
-        authorization_seq=int(ledger_cfg_raw["authorization_seq"]),
-        limit_total_usd_micros=int(ledger_cfg_raw["limit_total_usd_micros"]),
-        part_limits_usd_micros=dict(ledger_cfg_raw["part_limits_usd_micros"]),
-        dispatches_path=Path(ledger_cfg_raw["dispatches_path"]),
-        inflight_log_path=Path(ledger_cfg_raw["inflight_log_path"]),
-        ledger_root=Path(ledger_cfg_raw["ledger_root"]),
-    )
-    if ledger_cfg.dispatches_path.exists() or ledger_cfg.inflight_log_path.exists():
+    cfg = _load_run_config_json(args.config)
+    fixed_eval_root, ledger_cfg = build_hard_stop_config_from_run_config(cfg)
+    if (
+        ledger_cfg.dispatches_path.exists()
+        or ledger_cfg.dispatches_path.is_symlink()
+        or ledger_cfg.inflight_log_path.exists()
+        or ledger_cfg.inflight_log_path.is_symlink()
+    ):
         ledger_ctx = dispatch_ledger.HardStopDispatchLedger(ledger_cfg)
         ledger_ctx.recover()
     else:
@@ -388,7 +779,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             credential_prefix=str(cfg.get("credential_prefix", "")),
             registration_id=str(cfg["registration_id"]),
             level=str(cfg["level"]),
-            eval_root=Path(cfg["eval_root"]),
+            eval_root=fixed_eval_root,
             outcomes_path=Path(cfg["outcomes_path"]),
             transcript_manifest_path=Path(cfg["transcript_manifest_path"]),
             registration_commit=str(cfg["registration_commit"]),
