@@ -1000,3 +1000,156 @@ async fn rsia_serve_dynamically_uses_routing_binding_without_restart_and_gates_d
     dev_verify_store.close().await;
     assert_eq!(opt_jobs, 0, "dev instance v2 refusal must write 0 jobs");
 }
+
+#[tokio::test]
+async fn rsia_serve_blocks_queued_dev_actor_v2_job_on_zero_formal_host_startup_recovery() {
+    let scratch = Scratch::new("dev-queued-recovery");
+    let data_dir = scratch.0.join("data");
+    fs::DirBuilder::new().mode(0o700).create(&data_dir).unwrap();
+    let db_path = data_dir.join("rsia.sqlite3");
+
+    let server = LoopbackReflection::spawn("scoring-dev-rec");
+    let (policy, reg_json, reg_digest, pricing_version) =
+        build_policy_and_registration("dev-rec-svc", &server);
+
+    let store = Store::open(&db_path).await.unwrap();
+    let (mut step_req, env_digest) = seed_formal_step_world(&store, &pricing_version).await;
+    let admin = Context::new(NS, ADMIN_ACTOR, Role::Admin).unwrap();
+    bind_policy(
+        &store,
+        &admin,
+        "dev-rec-svc",
+        &reg_json,
+        &reg_digest,
+        &policy,
+    )
+    .await;
+
+    let selector = json!({"template":"F","layer_count":2,"key_type":"B","placement":"E","seed":1});
+    let (catalog_profile, materials) = build_descriptive_catalog().unwrap();
+    let case = generate_case(parse_case_selector(&selector).unwrap()).unwrap();
+    let cluster_id = catalog_profile
+        .registered_cluster_id_against(&materials, case.task_id())
+        .unwrap();
+    let dev_ctl = ConfigProjectionControlV1::registered(
+        "serve-dev-actor-ctl",
+        NS,
+        "serve-scope",
+        "serve-root-budget",
+        "rsia-dev-executor",
+        "rsia-dev-grader",
+        "rsia-engine-worker",
+        "serve-dev-actor-manifest",
+        vec![ConfigProjectionTaskV1::registered(cluster_id, selector).unwrap()],
+        env_digest,
+        hash(b"rules"),
+        hash(b"tools"),
+        vec![],
+        1,
+    )
+    .unwrap();
+    register_config_projection_control(&admin, &store, dev_ctl)
+        .await
+        .unwrap();
+
+    step_req["request_key"] = json!("dev-queued-v2-recovery");
+    step_req["development_control_id"] = json!("serve-dev-actor-ctl");
+    let submit_store = store.clone();
+    let submit_admin = admin.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let accepted = runtime.block_on(async {
+            evo_engine::dispatch::ManagementDispatcher::new(
+                submit_store,
+                vec![submit_admin.clone()],
+            )
+            .unwrap()
+            .submit(&submit_admin, "optimization.step", step_req)
+            .await
+            .unwrap()
+        });
+        drop(runtime);
+        accepted
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        accepted.identity().state,
+        evo_engine::dispatch::ManagementJobState::Queued
+    );
+    assert_eq!(accepted.generation(), 0);
+    let queued_job_id = accepted.identity().id.to_owned();
+    store.close().await;
+
+    // Remove only the formal-host registration artifacts so startup recovery
+    // runs on a zero-formal-host instance (`formal_host_count == 0`) while the
+    // queued v2 job targets built-in dev serve actors (plan2:H2-09).
+    {
+        let pool =
+            evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+                .await
+                .unwrap();
+        evo_storage::sqlx::query(
+            "DELETE FROM dependencies WHERE dst_kind = 'artifact' AND dst_id IN (
+                SELECT id FROM objects WHERE json_valid(body) AND json_extract(body, '$.schema_version') IN (
+                    'rsia.registered_formal_host.v1',
+                    'rsia.registered_formal_host.v2',
+                    'rsia.registered_formal_host.v3'
+                )
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        evo_storage::sqlx::query(
+            "DELETE FROM objects WHERE json_valid(body) AND json_extract(body, '$.schema_version') IN (
+                'rsia.registered_formal_host.v1',
+                'rsia.registered_formal_host.v2',
+                'rsia.registered_formal_host.v3'
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    let check_store = Store::open(&db_path).await.unwrap();
+    let mut s = check_store.session().await.unwrap();
+    assert_eq!(
+        s.count_formal_host_registrations_instance().await.unwrap(),
+        0
+    );
+    s.commit().await.unwrap();
+    check_store.close().await;
+
+    let stderr_path = scratch.0.join("dev-rec-serve.stderr");
+    let (_child, base_url) = spawn_serve(&scratch.0, &db_path, &stderr_path, true).await;
+    let client = reqwest::Client::new();
+    let recovered_job = poll_job(&client, &base_url, &queued_job_id).await;
+    assert_eq!(recovered_job["state"], json!("blocked"), "{recovered_job}");
+    assert_eq!(
+        recovered_job["error_code"],
+        json!("optimization_backend_unconfigured"),
+        "{recovered_job}"
+    );
+    assert_eq!(
+        recovered_job["step"],
+        json!("optimization_backend_unconfigured"),
+        "{recovered_job}"
+    );
+    assert_eq!(server.count(), 0);
+    let budget_pool =
+        evo_storage::sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+    let budget_calls: i64 =
+        evo_storage::sqlx::query_scalar("SELECT COUNT(*) FROM root_budget_calls")
+            .fetch_one(&budget_pool)
+            .await
+            .unwrap();
+    budget_pool.close().await;
+    assert_eq!(budget_calls, 0);
+}

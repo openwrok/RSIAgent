@@ -4716,4 +4716,195 @@ mod tests {
             )
         );
     }
+
+    #[tokio::test]
+    async fn reserve_side_refuses_when_step_control_source_run_is_revoked_at_matching_watermark() {
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let grader = Context::new("n", "dev-grader", Role::Evaluator).unwrap();
+
+        // Build a step control whose `in_use_sources` run depends on a revoked upstream
+        // artifact, and align `request.revoke_watermark` to the post-revocation watermark
+        // so the watermark check alone passes and `require_step_sources_live_in_session`
+        // MUST reject before any budget reservation is written.
+        let step = crate::step_control::DevelopmentStepControlV1::build(
+            "n",
+            "unit-control",
+            &w.control.digest,
+            crate::step_control::StepControlOwner {
+                kind: crate::step_control::StepOwnerKind::Job,
+                id: "job-dev-revoked-src".into(),
+            },
+            &crate::step_control::StepSourceParts {
+                run_ids: vec!["run-unit-1".into()],
+                in_use_sources: vec!["run-dev-revoked-upstream".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let step_sid = storage_id(CONTROL_KIND, &step.id).unwrap();
+        {
+            let mut s = w.store.session().await.unwrap();
+            s.put(
+                &w.admin,
+                "run",
+                "run-dev-upstream-revoked",
+                w.admin.actor(),
+                &json!({ "id": "run-dev-upstream-revoked" }),
+            )
+            .await
+            .unwrap();
+            s.put(
+                &w.admin,
+                "run",
+                "run-dev-revoked-upstream",
+                w.admin.actor(),
+                &json!({ "id": "run-dev-revoked-upstream" }),
+            )
+            .await
+            .unwrap();
+            s.put_edge(
+                &w.admin,
+                "run",
+                "run-dev-revoked-upstream",
+                "run",
+                "run-dev-upstream-revoked",
+            )
+            .await
+            .unwrap();
+            s.put(
+                &w.admin,
+                "artifact",
+                &step_sid,
+                w.admin.actor(),
+                &json!({
+                    "schema_version": "rsia.typed_artifact_envelope.v1",
+                    "id": step_sid,
+                    "record_kind": CONTROL_KIND,
+                    "payload": step,
+                }),
+            )
+            .await
+            .unwrap();
+            s.commit().await.unwrap();
+        }
+        let revoked = evo_storage::lifecycle::LifecycleStore::begin_revoke(
+            &w.admin,
+            &w.store,
+            evo_storage::lifecycle::TypedObjectRef {
+                kind: "run".into(),
+                id: "run-dev-upstream-revoked".into(),
+            },
+            "revoke-dev-step-source-upstream",
+            50,
+        )
+        .await
+        .unwrap();
+        let mut req = w.request.clone();
+        req.revoke_watermark = revoked.watermark_seq;
+
+        let dev_reg = make_service_registration(
+            "svc-dev",
+            &srv.endpoint,
+            "unit-dev-model",
+            "temperature_zero_v1",
+        );
+        let transport = Arc::new(
+            RoutedServiceTransport::new(
+                "n",
+                &dev_reg,
+                SamplingProfile::TemperatureZeroV1,
+                "unit-price-v1",
+            )
+            .unwrap(),
+        );
+        let runner = ModelProjectionDevelopmentRunner::with_result_clock(
+            w.store.clone(),
+            w.executor.clone(),
+            grader,
+            &step.id,
+            60,
+            transport,
+            Arc::new(|| Ok(100)),
+        )
+        .unwrap();
+        let err = runner
+            .run(req)
+            .await
+            .expect_err("revoked step-control source run must refuse before reserving");
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == crate::step_control::SOURCE_REVOKED_CODE),
+            "expected source_revoked, got {err:?}"
+        );
+        assert_eq!(srv.count(), 0);
+        assert_eq!(w.snapshot().await, (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn runner_execute_side_rechecks_serve_actor_policy_on_existing_reserved_call_and_releases()
+     {
+        use crate::dispatch::ServeActorPolicy;
+
+        let srv = UnitLoopback::spawn("ANSWER: unused".into());
+        let w = UnitWorld::open(&srv.endpoint).await;
+        let grader = Context::new("n", "dev-grader", Role::Evaluator).unwrap();
+
+        // Pre-seed an undispatched `Reserved` parent development_execution call, so
+        // `runner.run` reuses the existing reservation in `reserve_side` (skipping
+        // `PreconditionMode::Reserve`) and reaches `execute_side` -> `begin_model_dispatch`.
+        let (_frozen, _wire, call, _fence) = w.reserve_parent().await;
+        assert_eq!(w.snapshot().await, (1, 0, 100_000));
+
+        // Configure a `ServeActorPolicy` whose formal proposer worker is not registered
+        // on `UnitWorld`'s formal host (`verify_serve_actor_policy_in_session` == false).
+        let policy = ServeActorPolicy {
+            dev_bootstrap_enabled: false,
+            proposer_actor: "revoked-formal-worker".into(),
+            executor_actor: "rsia-engine-dev-executor".into(),
+            grader_actor: "rsia-engine-dev-grader".into(),
+        };
+        let dev_reg = make_service_registration(
+            "svc-dev",
+            &srv.endpoint,
+            "unit-dev-model",
+            "temperature_zero_v1",
+        );
+        let transport = Arc::new(
+            RoutedServiceTransport::new(
+                "n",
+                &dev_reg,
+                SamplingProfile::TemperatureZeroV1,
+                "unit-price-v1",
+            )
+            .unwrap(),
+        );
+        let runner = ModelProjectionDevelopmentRunner::with_result_clock(
+            w.store.clone(),
+            w.executor.clone(),
+            grader,
+            "unit-control",
+            60,
+            transport,
+            Arc::new(|| Ok(100)),
+        )
+        .unwrap()
+        .with_serve_actor_policy(policy);
+        let err = runner
+            .run(w.request.clone())
+            .await
+            .expect_err("runner dispatch phase must re-check serve_actor_policy");
+        assert!(
+            matches!(err, Error::Conflict(ref code) if code == "configuration_mismatch"),
+            "expected configuration_mismatch from dispatch-phase policy recheck, got {err:?}"
+        );
+        assert_eq!(srv.count(), 0);
+        assert_eq!(w.snapshot().await, (1, 0, 0));
+        assert_eq!(
+            w.call_state(&call.call_id).await,
+            (
+                "released".into(),
+                Some("development_pre_dispatch_v1.configuration_mismatch".into())
+            )
+        );
+    }
 }
