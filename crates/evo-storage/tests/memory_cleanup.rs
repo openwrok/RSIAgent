@@ -781,6 +781,16 @@ async fn an_archived_bank_is_cleaned_but_its_records_are_not_archived() {
             other => panic!("{step:?}: {other:?}"),
         }
     }
+    {
+        let mut session = f.store.session().await.unwrap();
+        match session
+            .archive_memory_records(&admin("n"), &f.bank, &["s1".into()])
+            .await
+        {
+            Err(MemoryError::Refused(refusal)) => assert_eq!(refusal.code, "bank_archived"),
+            other => panic!("archive_memory_records on archived bank: {other:?}"),
+        }
+    }
     assert_eq!(state(&f).await, before);
 }
 
