@@ -188,14 +188,17 @@ Running `scripts/restore_backup.py`:
   `scripts/restore_backup.py` warn on `stderr` when `.dest.restore-*` directories exist next to
   `--dest`; remove them once you confirm no restore is active.
 
-## Fresh backup after cleanup or service-run archiving
+## Fresh backup after service-run archiving
 
-Archiving old service runs writes `rsia.service_run_archive.v1` records, which are protected
+Only archiving old service runs writes `rsia.service_run_archive.v1` records, which are protected
 control-plane facts checked during restore and startup recovery (`plan2:A1-17`, `plan2:AM-50`).
-After cleanup or service-run archiving runs, older backups made before that operation can no longer
-be restored against the newer trusted database (the restore script and recovery gate reject them so
-completed archiving cannot be silently undone). Operators must take a fresh backup immediately
-after cleanup or service-run archiving.
+Service-run archiving has no command entry point yet: passing `run_archive_after_days` to
+`memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command
+currently produces `rsia.service_run_archive.v1` records. Once wired, in any namespace that has a
+revocation watermark in the backup, if any service run was archived after the backup,
+`scripts/restore_backup.py` and the startup recovery gate reject that backup against the newer
+trusted database (namespaces without a watermark in the backup are outside this check). Take a
+fresh backup after service-run archiving runs in a watermarked namespace.
 
 ## Phase-2 plan pin
 

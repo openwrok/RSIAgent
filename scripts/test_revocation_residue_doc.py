@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HEADING = "## What a revocation leaves behind"
 SCRUB_HEADING = "## Physical erasure boundary of `rsia restore-scrub`"
-ARCHIVE_BACKUP_HEADING = "## Fresh backup after cleanup or service-run archiving"
+ARCHIVE_BACKUP_HEADING = "## Fresh backup after service-run archiving"
 
 # Each paragraph and every name it puts in backticks.
 TABLES = {
@@ -186,12 +186,24 @@ class RevocationResidueDoc(unittest.TestCase):
             known_limits,
         )
 
-    def test_fresh_backup_after_cleanup_or_archiving_is_documented(self):
+    def test_fresh_backup_after_service_run_archiving_is_documented(self):
         ops = " ".join(self.archive_backup_section.split())
         limits = " ".join(self.known_limits.split())
         for text in (ops, limits):
+            self.assertNotIn("cleanup or", text.lower())
             self.assertIn("`rsia.service_run_archive.v1`", text)
-            self.assertIn("older backups", text.lower())
+            self.assertIn(
+                "passing `run_archive_after_days` to `memory.cleanup.run` still returns HTTP 400 `management_operation_not_wired`, so no command currently produces `rsia.service_run_archive.v1` records",
+                text,
+            )
+            self.assertIn(
+                "in any namespace that has a revocation watermark in the backup, if any service run was archived after the backup",
+                text,
+            )
+            self.assertIn(
+                "namespaces without a watermark in the backup are outside this check",
+                text,
+            )
             self.assertIn("fresh backup", text.lower())
 
     def test_a_lost_or_foreign_name_is_seen(self):

@@ -1039,6 +1039,201 @@ async fn an_archived_run_is_a_protected_fact_of_a_restore() {
     assert!(facts.protected_objects.contains_key(&key));
 }
 
+#[tokio::test]
+async fn archiving_preserves_all_six_optional_fields_verbatim() {
+    let f = fixture().await;
+    let eval_arm = "e".repeat(64);
+    let original = json!({
+        "id": "run-six-fields",
+        "owner": "agent",
+        "goal": "goal-run-six-fields-marker",
+        "snapshot_id": SNAPSHOT,
+        "improver_version": "unavailable",
+        "capabilities": ["fs_read"],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": f.days_ago(35),
+        "host_class": "host-class",
+        "ingress": "mcp_bridge",
+        "host_registration": "registered",
+        "session_id": "session-six-fields",
+        "host_model": "model-alpha-1",
+        "eval_arm_sha256": eval_arm,
+    });
+    f.put("run-six-fields", &original).await;
+
+    let page = f.page().await;
+    assert_eq!(page.archived, 1);
+
+    let archived: Value = serde_json::from_str(&f.body("run-six-fields").await).unwrap();
+    let parsed: ServiceRunArchive = serde_json::from_value(archived.clone()).unwrap();
+    assert_eq!(parsed.id, "run-six-fields");
+
+    for removed in [
+        "goal",
+        "capabilities",
+        "improver_version",
+        "status",
+        "source",
+    ] {
+        assert!(
+            archived.get(removed).is_none(),
+            "field {removed} must be removed on archive: {archived}"
+        );
+    }
+    for key in [
+        "host_class",
+        "ingress",
+        "host_registration",
+        "session_id",
+        "host_model",
+        "eval_arm_sha256",
+    ] {
+        assert_eq!(
+            archived.get(key),
+            original.get(key),
+            "optional field {key} must equal original value verbatim: {archived}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn archiving_omits_all_six_optional_keys_when_absent() {
+    let f = fixture().await;
+    let minimal = json!({
+        "id": "run-no-optional",
+        "owner": "agent",
+        "goal": "goal-run-no-optional-marker",
+        "snapshot_id": SNAPSHOT,
+        "improver_version": "unavailable",
+        "capabilities": ["fs_read"],
+        "status": "prepared",
+        "source": "trusted_host_snapshot",
+        "created_at": f.days_ago(35),
+    });
+    f.put("run-no-optional", &minimal).await;
+
+    let page = f.page().await;
+    assert_eq!(page.archived, 1);
+
+    let archived: Value = serde_json::from_str(&f.body("run-no-optional").await).unwrap();
+    let parsed: ServiceRunArchive = serde_json::from_value(archived.clone()).unwrap();
+    assert!(parsed.host_class.is_none());
+    assert!(parsed.ingress.is_none());
+    assert!(parsed.host_registration.is_none());
+    assert!(parsed.session_id.is_none());
+    assert!(parsed.host_model.is_none());
+    assert!(parsed.eval_arm_sha256.is_none());
+
+    let obj = archived.as_object().unwrap();
+    assert_eq!(
+        obj.len(),
+        7,
+        "expected only the 7 required keys: {archived}"
+    );
+    for key in [
+        "host_class",
+        "ingress",
+        "host_registration",
+        "session_id",
+        "host_model",
+        "eval_arm_sha256",
+    ] {
+        assert!(
+            !obj.contains_key(key),
+            "absent optional key {key} must not appear in archived body: {archived}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tombstoned_run_is_not_archived() {
+    let f = fixture().await;
+    f.old_run("tombstoned-run", 35).await;
+    let before = f.body("tombstoned-run").await;
+    let tombstone = json!({
+        "schema_version": "rsia.revoke_tombstone.v1",
+        "id": "tombstoned-run",
+        "source_kind": "artifact",
+        "watermark_seq": 1,
+        "watermark_digest": "a".repeat(64),
+        "reason": "operator revoked run",
+        "created_at": f.days_ago(1),
+    });
+    f.sql(format!(
+        "INSERT INTO objects(namespace,kind,id,owner,body) VALUES('n','tombstone','tombstoned-run','admin','{tombstone}')"
+    ))
+    .await;
+
+    let page = f.page().await;
+    assert_eq!(page.archived, 0);
+    assert!(!f.archived("tombstoned-run").await);
+    assert_eq!(f.body("tombstoned-run").await, before);
+}
+
+#[tokio::test]
+async fn run_inside_another_revoked_source_cleanup_closure_is_archived() {
+    let f = fixture().await;
+    let b = written_then_archived(&f, "run1").await;
+    let record = f.strings("SELECT record_id FROM memory_records").await;
+    f.old_run("run-downstream", 35).await;
+    f.sql(format!(
+        "INSERT INTO dependencies VALUES('n','artifact','run-downstream','memory_record','{}');
+         INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms)
+           SELECT 'thr_00000000000000000000000000000009',bank_id,'run-downstream',step_key,scope_id,state,
+             created_at_ms FROM code_threads;
+         INSERT INTO code_rounds(thread_id,bank_id,round_seq,record_id,pre_tree_sha,post_tree_sha,
+           original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,recorded_at_ms)
+         SELECT 'thr_00000000000000000000000000000009','{}',round_seq,NULL,pre_tree_sha,
+           post_tree_sha,original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,
+           recorded_at_ms FROM code_rounds",
+        record[0], b.bank
+    ))
+    .await;
+
+    // Begin revocation of the upstream memory record without running cleanup steps yet,
+    // so run-downstream sits inside another source's pending cleanup closure.
+    let mut status = LifecycleStore::begin_revoke(
+        &admin(),
+        &f.store,
+        TypedObjectRef {
+            kind: "memory_record".into(),
+            id: record[0].clone(),
+        },
+        "revoke upstream record",
+        f.store.now().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.state, CleanupState::Pending);
+
+    // Archiving still archives run-downstream while preserving its dependency edge.
+    let page = f.page().await;
+    assert_eq!(page.archived, 1);
+    assert!(f.archived("run-downstream").await);
+    let archive_body = f.body("run-downstream").await;
+
+    for _ in 0..40 {
+        if matches!(status.state, CleanupState::Complete | CleanupState::Failed) {
+            break;
+        }
+        let now = f.store.now().unwrap();
+        status = LifecycleStore::cleanup_step(&admin(), &f.store, &status.job_id, 16, now)
+            .await
+            .unwrap();
+    }
+    assert_eq!(status.state, CleanupState::Complete);
+    assert_eq!(f.body("run-downstream").await, archive_body);
+    assert_eq!(
+        f.strings(
+            "SELECT thread_id FROM code_rounds WHERE patch_blob IS NOT NULL
+             AND thread_id='thr_00000000000000000000000000000009'"
+        )
+        .await,
+        Vec::<String>::new()
+    );
+}
+
 /// The cost of the instance count at the bound. Release build:
 /// `cargo test --release -p evo-storage --test service_run_archive -- --ignored --nocapture`.
 #[tokio::test]
