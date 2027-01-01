@@ -2442,7 +2442,11 @@ class UncomparedStoredSchemasTests(unittest.TestCase):
         self.assertEqual(restore.protected_facts(con, {"n"}), [])
         rust = (ROOT / "crates/evo-storage/src/lifecycle.rs").read_text(encoding="utf-8")
         protected = set()
-        for name in ("PROTECTED_SCHEMA_VERSIONS", "PROTECTED_ACTION_SCHEMA_VERSIONS"):
+        for name in (
+            "PROTECTED_SCHEMA_VERSIONS",
+            "PROTECTED_ACTION_SCHEMA_VERSIONS",
+            "PROTECTED_ARCHIVE_SCHEMA_VERSIONS",
+        ):
             match = re.search(rf"{name}: \[&str; \d+\] = \[(.*?)\];", rust, re.S)
             self.assertIsNotNone(match, name)
             protected.update(re.findall(r'"([^"]+)"', match.group(1)))

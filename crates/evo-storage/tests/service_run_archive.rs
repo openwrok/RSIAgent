@@ -3,6 +3,7 @@
 //! plan2:D-84, plan2:D-104, plan2:AM-50, plan2:RV-61).
 use evo_core::capacity::{CapacityItem, CapacityLimits, MAX_ARCHIVED_SERVICE_RUNS};
 use evo_core::clock::Clock;
+use evo_core::extraction_permit::ExtractionPermit;
 use evo_core::{Context, Error, Role, hash};
 use evo_storage::Store;
 use evo_storage::lifecycle::{CleanupState, LifecycleStore, TypedObjectRef};
@@ -327,6 +328,15 @@ async fn only_an_old_free_run_is_archived() {
     ] {
         f.old_run(id, 31).await;
     }
+    // Archiving must not filter on `status`: old non-`prepared` runs archive too.
+    for (id, status) in [
+        ("feedback-old", "feedback_recorded"),
+        ("proposed-old", "proposed"),
+    ] {
+        let mut body = run_body(id, f.days_ago(31));
+        body["status"] = json!(status);
+        f.put(id, &body).await;
+    }
     f.old_run("young", 29).await;
     f.snapshot(&bank, &epoch, "anchored", 60_000).await;
     f.snapshot(&bank, &epoch, "expired", 0).await;
@@ -354,12 +364,12 @@ async fn only_an_old_free_run_is_archived() {
     assert_eq!(
         page,
         ArchivedPage {
-            archived: 3,
-            remaining_capacity: MAX_ARCHIVED_SERVICE_RUNS - 3,
+            archived: 5,
+            remaining_capacity: MAX_ARCHIVED_SERVICE_RUNS - 5,
             more: false,
         }
     );
-    for id in ["old", "expired", "done"] {
+    for id in ["old", "expired", "done", "feedback-old", "proposed-old"] {
         assert!(f.archived(id).await, "{id}");
         assert_eq!(f.goal_rows(id).await, (0, 0), "{id}");
     }
@@ -392,7 +402,7 @@ async fn only_an_old_free_run_is_archived() {
             "SELECT subject_id FROM idempotency WHERE redacted=1 AND response='null' ORDER BY 1"
         )
         .await,
-        ["done", "expired", "old"]
+        ["done", "expired", "feedback-old", "old", "proposed-old"]
     );
     assert_eq!(
         f.count("SELECT COUNT(*) FROM audit WHERE instr(payload,'archive_service_runs')>0")
@@ -447,16 +457,17 @@ async fn pages_go_oldest_first_over_one_namespace_and_end() {
 #[tokio::test]
 async fn a_page_holds_at_most_500_runs() {
     let f = fixture().await;
+    f.old_run("run-0", 31).await;
     let created = f.days_ago(31);
     f.sql(format!(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
          INSERT INTO objects(namespace,kind,id,owner,body)
            SELECT 'n','artifact','run-'||i,'agent',json_object('id','run-'||i,'owner','agent',
              'goal','g','snapshot_id','{SNAPSHOT}','improver_version','unavailable',
              'capabilities',json_array(),'status','prepared',
              'source','trusted_host_snapshot','created_at',{created}) FROM n;
          INSERT INTO dependencies SELECT 'n','artifact',id,'artifact','{SNAPSHOT}'
-           FROM objects WHERE id LIKE 'run-%'"
+           FROM objects WHERE id LIKE 'run-%' AND id<>'run-0'"
     ))
     .await;
     let page = f.page_of(f.now_ms, usize::MAX).await;
@@ -617,7 +628,13 @@ fn ingest(b: &Bank, ingest_id: &str, run: &str) -> IngestInput {
 
 async fn ingested(f: &Fixture, input: &IngestInput) -> Result<bool, String> {
     let mut session = f.store.session().await.unwrap();
-    let outcome = session.ingest_memory_trace(&host(), input).await;
+    let outcome = session
+        .ingest_memory_trace(
+            ExtractionPermit::test_only_bypass_kill_switch(),
+            &host(),
+            input,
+        )
+        .await;
     session.commit().await.unwrap();
     match outcome {
         Ok(response) => {
@@ -654,6 +671,13 @@ async fn an_archived_run_takes_no_new_ingest_but_replays_the_first() {
     assert_eq!(
         ingested(&f, &ingest(&b, "second", "run1")).await,
         refused("run_archived")
+    );
+    // Cross-host caller against an archived run still gets 404 (not 410), zero writes.
+    let mut other_host = ingest(&b, "second", "run1");
+    other_host.actor_host_class = "codex".into();
+    assert_eq!(
+        ingested(&f, &other_host).await,
+        Err(Error::NotFound.to_string())
     );
     let mut other_epoch = ingest(&b, "second", "run1");
     other_epoch.bank_epoch_id = "another".into();
@@ -742,6 +766,98 @@ async fn an_archived_run_below_a_revoked_record_loses_its_patches() {
 }
 
 #[tokio::test]
+async fn a_malformed_archive_below_a_revoked_record_keeps_patches_and_blocks_cleanup() {
+    let f = fixture().await;
+    let b = written_then_archived(&f, "run1").await;
+    let record = f.strings("SELECT record_id FROM memory_records").await;
+    f.old_run("run2", 31).await;
+    f.sql(format!(
+        "INSERT INTO dependencies VALUES('n','artifact','run2','memory_record','{}');
+         INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms)
+           SELECT 'thr_00000000000000000000000000000002',bank_id,'run2',step_key,scope_id,state,
+             created_at_ms FROM code_threads",
+        record[0]
+    ))
+    .await;
+    f.sql(format!(
+        "INSERT INTO code_rounds(thread_id,bank_id,round_seq,record_id,pre_tree_sha,post_tree_sha,
+           original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,recorded_at_ms)
+         SELECT 'thr_00000000000000000000000000000002','{}',round_seq,NULL,pre_tree_sha,
+           post_tree_sha,original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,
+           recorded_at_ms FROM code_rounds",
+        b.bank
+    ))
+    .await;
+    assert_eq!(f.page().await.archived, 1);
+    let mut forged: Value = serde_json::from_str(&f.body("run2").await).unwrap();
+    forged["extra"] = json!(1);
+    f.sql(format!(
+        "UPDATE objects SET body='{forged}' WHERE id='run2'"
+    ))
+    .await;
+    assert_eq!(
+        revoke(&f.store, "memory_record", &record[0]).await.unwrap(),
+        CleanupState::Failed
+    );
+    assert_eq!(
+        f.strings(
+            "SELECT thread_id FROM code_rounds WHERE patch_blob IS NOT NULL
+            AND thread_id='thr_00000000000000000000000000000002'"
+        )
+        .await,
+        vec!["thr_00000000000000000000000000000002".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn an_archive_with_mismatched_body_id_keeps_patches_and_blocks_cleanup() {
+    let f = fixture().await;
+    let b = written_then_archived(&f, "run1").await;
+    let record = f.strings("SELECT record_id FROM memory_records").await;
+    f.old_run("run2", 31).await;
+    f.sql(format!(
+        "INSERT INTO dependencies VALUES('n','artifact','run2','memory_record','{}');
+         INSERT INTO code_threads(thread_id,bank_id,run_id,step_key,scope_id,state,created_at_ms)
+           SELECT 'thr_00000000000000000000000000000002',bank_id,'run2',step_key,scope_id,state,
+             created_at_ms FROM code_threads",
+        record[0]
+    ))
+    .await;
+    f.sql(format!(
+        "INSERT INTO code_rounds(thread_id,bank_id,round_seq,record_id,pre_tree_sha,post_tree_sha,
+           original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,recorded_at_ms)
+         SELECT 'thr_00000000000000000000000000000002','{}',round_seq,NULL,pre_tree_sha,
+           post_tree_sha,original_patch_sha256,patch_blob,exact_replayable,gap_reasons_json,
+           recorded_at_ms FROM code_rounds",
+        b.bank
+    ))
+    .await;
+    assert_eq!(f.page().await.archived, 1);
+    let mut forged: Value = serde_json::from_str(&f.body("run2").await).unwrap();
+    forged["id"] = json!("other-run");
+    // Bypass the SQLite CHECK(json_extract(body,'$.id') = id) to simulate a drifted row
+    // whose JSON body is a valid archive record for a different id.
+    f.sql(format!(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE objects SET body='{forged}' WHERE id='run2';
+         PRAGMA ignore_check_constraints = OFF;"
+    ))
+    .await;
+    assert_eq!(
+        revoke(&f.store, "memory_record", &record[0]).await.unwrap(),
+        CleanupState::Failed
+    );
+    assert_eq!(
+        f.strings(
+            "SELECT thread_id FROM code_rounds WHERE patch_blob IS NOT NULL
+            AND thread_id='thr_00000000000000000000000000000002'"
+        )
+        .await,
+        vec!["thr_00000000000000000000000000000002".to_string()]
+    );
+}
+
+#[tokio::test]
 async fn an_archive_that_is_not_exact_is_not_a_source() {
     let f = fixture().await;
     f.old_run("run1", 31).await;
@@ -752,6 +868,7 @@ async fn an_archive_that_is_not_exact_is_not_a_source() {
         ("capabilities", json!([])),
         ("original_sha256", json!("ab")),
         ("original_sha256", json!("g".repeat(64))),
+        ("original_sha256", json!("A".repeat(64))),
         ("schema_version", json!("rsia.service_run_archive.v2")),
     ] {
         let mut body = good.clone();
@@ -766,6 +883,35 @@ async fn an_archive_that_is_not_exact_is_not_a_source() {
         );
         assert_eq!(f.everything().await, before, "{key}");
     }
+    // A 13-element JSON array matching ServiceRunArchive field order is never a valid object.
+    let array_body = json!([
+        "rsia.service_run_archive.v1",
+        "run1",
+        "agent",
+        SNAPSHOT,
+        f.days_ago(31),
+        "a".repeat(64),
+        f.now_ms,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+    ]);
+    f.sql(format!(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE objects SET body='{array_body}' WHERE id='run1';
+         PRAGMA ignore_check_constraints = OFF;"
+    ))
+    .await;
+    let before = f.everything().await;
+    let refused = revoke(&f.store, "artifact", "run1").await;
+    assert!(
+        matches!(refused, Err(Error::Invalid(_))),
+        "array body: {refused:?}"
+    );
+    assert_eq!(f.everything().await, before, "array body");
     // Without its edge the exact form is no source either.
     f.sql(format!(
         "UPDATE objects SET body='{good}' WHERE id='run1';
@@ -824,12 +970,14 @@ module.replay_delta(sys.argv[2],json.loads(sys.argv[3]))";
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 
-    let restored = Store::open(&copy).await.unwrap();
+    assert!(Store::open(&copy).await.is_err());
+    let restored = Store::open_for_restore_scrub(&copy).await.unwrap();
     let report = evo_storage::memory::scrub::restore_scrub(&restored)
         .await
         .unwrap();
     assert_eq!(report.cleanup_jobs_run, 1);
     restored.close().await;
+    Store::open(&copy).await.unwrap().close().await;
     let mut connection = connect(&copy).await;
     for (sql, left) in [(LIVE_TEXT, 0i64), (PATCHES, 0)] {
         let count: i64 = sqlx::query_scalar(sql)

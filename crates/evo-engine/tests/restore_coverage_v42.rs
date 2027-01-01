@@ -1972,6 +1972,10 @@ fn the_formats_the_restore_knows_but_does_not_compare_are_in_no_protected_list()
             !PROTECTED_ACTION_SCHEMA_VERSIONS.contains(&schema.as_str()),
             "{schema}"
         );
+        assert!(
+            !PROTECTED_ARCHIVE_SCHEMA_VERSIONS.contains(&schema.as_str()),
+            "{schema}"
+        );
     }
 }
 

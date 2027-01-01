@@ -4533,7 +4533,8 @@ pub(crate) async fn clears_run_content(
             value["schema_version"] == "rsia.redacted.v1"
                 || redacts_content(node, &value)
                 // Archiving cleared the body; the patches of its rounds remain.
-                || (node.kind == "artifact" && service_run_archive_body(&value).is_some())
+                || (node.kind == "artifact"
+                    && service_run_archive_body(&value).is_some_and(|run| run.id == node.id))
         }))
 }
 

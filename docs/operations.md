@@ -185,6 +185,15 @@ Running `scripts/restore_backup.py`:
   `scripts/restore_backup.py` warn on `stderr` when `.dest.restore-*` directories exist next to
   `--dest`; remove them once you confirm no restore is active.
 
+## Fresh backup after cleanup or service-run archiving
+
+Archiving old service runs writes `rsia.service_run_archive.v1` records, which are protected
+control-plane facts checked during restore and startup recovery (`plan2:A1-17`, `plan2:AM-50`).
+After cleanup or service-run archiving runs, older backups made before that operation can no longer
+be restored against the newer trusted database (the restore script and recovery gate reject them so
+completed archiving cannot be silently undone). Operators must take a fresh backup immediately
+after cleanup or service-run archiving.
+
 ## Phase-2 plan pin
 
 `governance/plan2-manifest.json` pins the two private phase-2 plan documents by digest (plan2:D-91, plan2:A0A-14). It holds ids, digests, sizes, dates and a numeric account id, never text.
