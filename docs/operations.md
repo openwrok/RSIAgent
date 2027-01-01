@@ -231,11 +231,14 @@ Cross-version upgrade compatibility against the pinned phase-one kernel tag `rsi
   `profile_append_unsupported` and zero writes across all SQLite tables while preserving legacy
   compiler inputs and release content witnesses.
 
-### 2. Real `rsia-v1.0.1-kernel` binary bidirectional verification (not run in default `cargo test`)
+### 2. Real `rsia-v1.0.1-kernel` binary bidirectional verification (not run in default `cargo test` or CI)
 
 Compiling the tagged `rsia-v1.0.1-kernel` workspace is marked `#[ignore]` in default
 `cargo test --workspace --locked` because the tagged `Cargo.lock` pins historical dependency
 versions outside the current workspace lockfile and requires building a second workspace checkout.
+Verifying that the real `rsia-v1.0.1-kernel` binary starts cleanly and reads legacy audit witnesses
+without error lives exclusively in this `#[ignore]` layer: CI does not run it, so operators must
+execute it manually once and retain the console output before cutting a release.
 
 Prerequisites:
 
@@ -280,31 +283,29 @@ Expected output:
   test real_v101_kernel_binary_builds_db_and_passes_bidirectional_upgrade_restore_startup_and_witnesses ... ok
   ```
 
-### 3. Root multi-UID phase-one release fixture and `plan2:MT-22` real-fixture check
+### 3. Root multi-UID phase-one release fixture and `plan2:MT-22` real-fixture check (local `root` only; not run in CI)
 
 Generating a multi-principal `formal_local_host` release fixture requires `root` (distinct OS UIDs
 `61001` through `61004`), `gh` authentication, and live verification of the repository owner's
-approval comment on `rsia-v1.0.1-kernel`, so it cannot run in default `cargo test`.
+approval comment on `rsia-v1.0.1-kernel`, so neither the generator nor the two `#[ignore]`
+fixture tests below run in default `cargo test` or CI.
 
-Trigger steps (either via manual GitHub Actions workflow or locally as `root`):
+Note on `.github/workflows/phase1-fixture-manual.yml`: that manual workflow only runs
+`fixtures/kernel-v1.0.1/generate.py`, uploads `fixture-evidence/` (`manifest.json`, `digests.json`,
+and `SHA256SUMS`), and deletes the temporary fixture directory on exit. It does **not** run
+`v101_real_fixture_reserialization_and_witness_check` or `mt22_real_fixture`. To execute those two
+`#[ignore]` checks before cutting a release (and retain the console output), use the local `root`
+procedure below:
 
-- Manual workflow:
-
-  ```sh
-  gh workflow run phase1-fixture-manual.yml --ref main -f candidates=3
-  ```
-
-- Local execution as `root` (writes `<out>/data/rsia.sqlite3` and `<out>/manifest.json`):
-
-  ```sh
-  python3 fixtures/kernel-v1.0.1/generate.py --out /var/tmp/rsia-v101-fixture --candidates 3
-  RSIA_KERNEL_V101_FIXTURE_DIR=/var/tmp/rsia-v101-fixture \
-    CARGO_INCREMENTAL=0 cargo test --locked -p evo-engine --test v1_forward_compat \
-    v101_real_fixture_reserialization_and_witness_check -- --ignored --nocapture
-  RSIA_KERNEL_V101_FIXTURE_DIR=/var/tmp/rsia-v101-fixture \
-    CARGO_INCREMENTAL=0 cargo test --locked -p evo-engine --test mt22_real_fixture \
-    -- --ignored --nocapture --test-threads=1
-  ```
+```sh
+python3 fixtures/kernel-v1.0.1/generate.py --out /var/tmp/rsia-v101-fixture --candidates 3
+RSIA_KERNEL_V101_FIXTURE_DIR=/var/tmp/rsia-v101-fixture \
+  CARGO_INCREMENTAL=0 cargo test --locked -p evo-engine --test v1_forward_compat \
+  v101_real_fixture_reserialization_and_witness_check -- --ignored --nocapture
+RSIA_KERNEL_V101_FIXTURE_DIR=/var/tmp/rsia-v101-fixture \
+  CARGO_INCREMENTAL=0 cargo test --locked -p evo-engine --test mt22_real_fixture \
+  -- --ignored --nocapture --test-threads=1
+```
 
 Expected output:
 
