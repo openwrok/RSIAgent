@@ -4483,7 +4483,7 @@ impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
         let clock = Clock::process();
         let limits = CapacityLimits::default();
-        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal, true).await?;
         // One connection serializes state transitions, including read/modify/write budget transactions.
         // Production entry points hold a shared data-directory OS lock until close.
         let pool = SqlitePoolOptions::new()
@@ -4506,7 +4506,8 @@ impl Store {
     pub async fn open_for_restore_scrub(path: &Path) -> Result<Self> {
         let clock = Clock::process();
         let limits = CapacityLimits::default();
-        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::RestoreScrub).await?;
+        let (root, opts) =
+            Self::prepare_open(path, &clock, StoreOpenMode::RestoreScrub, true).await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(opts);
@@ -4524,7 +4525,27 @@ impl Store {
         clock: Clock,
         limits: CapacityLimits,
     ) -> Result<Self> {
-        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal).await?;
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal, true).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts);
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(internal(error));
+        }
+        Self::finish_open(pool, root, clock, limits).await
+    }
+
+    /// A test-only store that leaves SQLite statement logging enabled on the
+    /// `sqlx::query` tracing target so query-log assertions can inspect every
+    /// statement run inside a write transaction (plan2:A1-13).
+    #[cfg(feature = "test-seams")]
+    pub async fn open_for_query_log_test(
+        path: &Path,
+        clock: Clock,
+        limits: CapacityLimits,
+    ) -> Result<Self> {
+        let (root, opts) = Self::prepare_open(path, &clock, StoreOpenMode::Normal, false).await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(opts);
@@ -4541,6 +4562,7 @@ impl Store {
         path: &Path,
         clock: &Clock,
         mode: StoreOpenMode,
+        disable_statement_logging: bool,
     ) -> Result<(PathBuf, SqliteConnectOptions)> {
         let root = local_data_directory(path);
         let allow_pending = mode == StoreOpenMode::RestoreScrub;
@@ -4582,14 +4604,16 @@ impl Store {
         }
         cleanup_private_blob_staging(&root).await?;
         cleanup_private_export_staging(&root).await?;
-        let opts = SqliteConnectOptions::new()
+        let mut opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(Duration::from_secs(5))
-            .disable_statement_logging();
+            .busy_timeout(Duration::from_secs(5));
+        if disable_statement_logging {
+            opts = opts.disable_statement_logging();
+        }
         Ok((root, opts))
     }
 
