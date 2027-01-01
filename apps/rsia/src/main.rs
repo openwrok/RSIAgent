@@ -1123,6 +1123,7 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
+                | Command::Init(_)
                 | Command::McpBridge { .. }
                 | Command::UpgradeSnapshot { .. }
                 | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
@@ -1142,6 +1143,7 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
+                | Command::Init(_)
                 | Command::McpBridge { .. }
                 | Command::UpgradeSnapshot { .. }
                 | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
@@ -1208,6 +1210,7 @@ mod tests {
                 | Command::Review { .. }
                 | Command::Findings(_)
                 | Command::McpConfig(_)
+                | Command::Init(_)
                 | Command::McpBridge { .. }
                 | Command::UpgradeSnapshot { .. }
                 | Command::RestoreScrub { .. } => panic!("unexpected subcommand"),
