@@ -373,3 +373,13 @@ WantedBy=timers.target
 - Retrying with a new `request_key` starts a fresh `optimization.step` job that executes and pays for the entire step again.
 - Drain all queued and in-flight management jobs to terminal states before stopping and upgrading `rsia`: legacy `v1` `optimization.step` jobs left queued across an upgrade are blocked without running (`"optimization_backend_unconfigured"`), and jobs bound to development controls or provider registrations from an earlier build are refused by build-digest checks (plan2:D-123, plan2:D-124).
 
+## Pre-release benchmark verification commands
+
+Run the 1,000-skill uncapped tokenization and scoring microbenchmark in release mode before cutting a release to verify `p99 <= 200 ms` across 100 samples of 1,000 worst-case 3-byte CJK skills (4,095 bytes each, 255-byte query; plan2:D-45, plan2:D-60, plan2:H1-10):
+
+```bash
+cargo run --release --locked -p rsia-bench -- skills-search
+cargo test --release --locked -p evo-core --lib search_tokens::tests::bench_1000_skills_p99_under_200ms -- --ignored --exact --nocapture
+```
+
+
