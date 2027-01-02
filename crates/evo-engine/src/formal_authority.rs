@@ -985,7 +985,7 @@ async fn verify_service_run_application_snapshot_typed(
                 "service run snapshot missing schema_version".into(),
             ))
         })?;
-    let release_id = match snapshot_schema {
+    let (release_id, bundle_digest) = match snapshot_schema {
         "rsia.run_application.v1" => {
             let snap: crate::release_store::RunApplicationSnapshot =
                 decode(snapshot_body.clone()).map_err(snapshot_invalid)?;
@@ -999,7 +999,7 @@ async fn verify_service_run_application_snapshot_typed(
                     Error::Conflict("service run snapshot run_id differs".into()),
                 ));
             }
-            snap.release_id
+            (snap.release_id, snap.bundle_digest)
         }
         "rsia.run_application.v2" => {
             let snap: crate::release_store::RunApplicationSnapshotV2 =
@@ -1016,7 +1016,7 @@ async fn verify_service_run_application_snapshot_typed(
                     Error::Conflict("service run snapshot run_id differs".into()),
                 ));
             }
-            snap.release_id
+            (snap.release_id, snap.bundle_digest)
         }
         "rsia.run_application.v3" => {
             let snap: crate::release_store::RunApplicationSnapshotV3 =
@@ -1033,7 +1033,7 @@ async fn verify_service_run_application_snapshot_typed(
                     Error::Conflict("service run snapshot run_id differs".into()),
                 ));
             }
-            snap.release_id
+            (snap.release_id, snap.bundle_digest)
         }
         _ => {
             return Err(CompilerInputsResolveError::ServiceRunSnapshotInvalid(
@@ -1047,7 +1047,10 @@ async fn verify_service_run_application_snapshot_typed(
     .await
     .map_err(snapshot_invalid)?;
     let snap_edges = crate::boxed(|| s.dependency_edges(ctx, "artifact", snapshot_id)).await?;
-    if release_id.is_some() || snap_edges.iter().any(|(to_kind, _)| to_kind == "release") {
+    if release_id.is_some()
+        || bundle_digest.is_some()
+        || snap_edges.iter().any(|(to_kind, _)| to_kind == "release")
+    {
         return Err(CompilerInputsResolveError::ServiceRunNotInFormalClosure {
             message: SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED,
         });
@@ -1063,9 +1066,10 @@ async fn verify_service_run_application_snapshot_typed(
 /// Authorized witness relaxation: accepting `memory_record` and service-run
 /// `artifact` nodes relaxes the prior refusal of witness-free nodes for these
 /// two node kinds only. Service runs remain anchored to their `Role::Host`
-/// content-witnessed `rsia.run_application.v1/v2/v3` snapshot (which refuses
-/// release-bearing snapshots with `service_run_release_snapshot_unsupported`)
-/// and live revocation gates; memory records are verified against
+/// content-witnessed `rsia.run_application.v1/v2/v3` zero-skill baseline
+/// snapshot (requiring `release_id == None`, `bundle_digest == None`, and no
+/// outgoing `"release"` edge; refusing release- or bundle-bearing snapshots
+/// with `service_run_release_snapshot_unsupported`) and live revocation gates; memory records are verified against
 /// `memory_records` + `memory_banks`, recomputed `content_sha256`, same-bank
 /// `memory_record` edges, and live revocation gates.
 ///

@@ -1843,21 +1843,43 @@ async fn restore_scrub_resets_and_stamps_half_finished_v0_running_job() {
     {
         let mut conn = open_raw(&db).await;
         sqlx::query(
-            "UPDATE revoke_cleanup_jobs SET state='running', processed_nodes=1 \
+            "UPDATE revoke_cleanup_jobs SET state='running', processed_nodes=3 \
              WHERE namespace='n' AND job_id=?",
         )
         .bind(&job.job_id)
         .execute(&mut conn)
         .await
         .unwrap();
+        // Mark every existing frontier row (`src-half-running`, `dep-running-1`,
+        // `dep-running-2`) already expanded so `restore_scrub` can only clear
+        // `dep-running-1` and `dep-running-2` if reopen genuinely resets the
+        // frontier (`expanded = 0`) before resweeping.
         sqlx::query(
             "UPDATE revoke_cleanup_frontier SET expanded=1 \
-             WHERE namespace='n' AND job_id=? AND node_kind='run' AND node_id='src-half-running'",
+             WHERE namespace='n' AND job_id=?",
         )
         .bind(&job.job_id)
         .execute(&mut conn)
         .await
         .unwrap();
+        let expanded_total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM revoke_cleanup_frontier \
+             WHERE namespace='n' AND job_id=? AND expanded=1",
+        )
+        .bind(&job.job_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(expanded_total > 0);
+        let unexpanded_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM revoke_cleanup_frontier \
+             WHERE namespace='n' AND job_id=? AND expanded=0",
+        )
+        .bind(&job.job_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(unexpanded_count, 0);
         conn.close().await.unwrap();
     }
 

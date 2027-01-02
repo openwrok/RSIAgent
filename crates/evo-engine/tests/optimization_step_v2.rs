@@ -5193,6 +5193,27 @@ async fn formal_dependency_memory_skill_dep_in_use_zero_skill_and_invalid_snapsh
         install_dep_profile("prof-fdm-active", "ctl-fdm-active", &svc_active_id).await;
     let (invalid_fx, invalid_tpl_ref) =
         install_dep_profile("prof-fdm-invalid", "ctl-fdm-invalid", &svc_invalid_id).await;
+    // Mixed profile whose `empty_root` carries BOTH a physical edge to the
+    // invalid-snapshot service run (`"artifact"`, visited first in formal
+    // closure -> `ServiceRunSnapshotInvalid`) and a skill dependency on the
+    // active-release service-fact `"run"` (`svc_active_id`). The
+    // `OptimizationStep` fallback on `ServiceRunSnapshotInvalid` must still
+    // run `check_step_in_use_content_typed` and refuse with `409 trace_content_in_use`.
+    let (mixed_fx, mixed_tpl_ref) =
+        install_dep_profile("prof-fdm-mixed", "ctl-fdm-mixed", &svc_active_id).await;
+    {
+        let mut s = store.session().await.unwrap();
+        s.put_edge(
+            &admin,
+            "artifact",
+            &mixed_fx.root.id,
+            "artifact",
+            &invalid_run_id,
+        )
+        .await
+        .unwrap();
+        s.commit().await.unwrap();
+    }
 
     // Backdate all 3 service runs BEFORE capturing the pre-archive formal closure
     // digest and compiling `zero_fx` so archiving changes only storage form
@@ -5416,6 +5437,40 @@ async fn formal_dependency_memory_skill_dep_in_use_zero_skill_and_invalid_snapsh
             assert!(
                 matches!(err, CommandError::Engine(Error::Conflict(ref msg)) if msg != "trace_content_in_use"),
                 "{phase}: expected generic 409 conflict, got {err:?}"
+            );
+            assert_eq!(before, store_snapshot(&store, &admin).await);
+            assert_eq!(sqlite_admission_counts(&path).await, counts);
+        })
+        .await;
+
+        // 4) Mixed closure hitting `ServiceRunSnapshotInvalid` on an earlier
+        //    `"artifact"` edge while `skill.dependencies` also references the
+        //    active-release `"run"` -> `OptimizationStep` fallback on
+        //    `ServiceRunSnapshotInvalid` MUST still surface `409 trace_content_in_use`
+        //    with zero writes (plan2:D-123, plan2:A1-17).
+        Box::pin(async {
+            let before = store_snapshot(&store, &admin).await;
+            let counts = sqlite_admission_counts(&path).await;
+            assert_refusal(
+                "optimization.step",
+                dispatcher
+                    .execute(
+                        &admin,
+                        "optimization.step",
+                        json!({
+                            "schema_version": OPTIMIZATION_STEP_V2_SCHEMA,
+                            "request_key": format!("fdm-mixed-invalid-inuse-{phase}"),
+                            "profile_id": "prof-fdm-mixed",
+                            "parent": {"kind": "empty_root", "id": mixed_fx.root.id},
+                            "source_selection_ref": grant_clean,
+                            "edit_template_ref": mixed_tpl_ref,
+                            "improver_patch_ref": patch_ref,
+                            "development_control_id": "ctl-fdm-mixed",
+                        }),
+                    )
+                    .await,
+                409,
+                "trace_content_in_use",
             );
             assert_eq!(before, store_snapshot(&store, &admin).await);
             assert_eq!(sqlite_admission_counts(&path).await, counts);

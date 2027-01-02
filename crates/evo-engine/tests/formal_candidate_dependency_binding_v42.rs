@@ -3193,6 +3193,7 @@ async fn issue_refuses_a_candidate_that_leads_to_an_archived_service_run() {
 }
 
 struct AttestedMemoryChain {
+    bank_id: String,
     run_id: String,
     snapshot_id: String,
     parent_record_id: String,
@@ -3375,6 +3376,7 @@ async fn install_attested_memory_chain(fx: &Fixture, run_id: &str) -> AttestedMe
         )
         .await
         .unwrap();
+    let bank_id = bank.bank_id.clone();
     let second = session
         .ingest_memory_trace(
             evo_core::extraction_permit::ExtractionPermit::test_only_bypass_kill_switch(),
@@ -3405,6 +3407,7 @@ async fn install_attested_memory_chain(fx: &Fixture, run_id: &str) -> AttestedMe
         .unwrap();
     session.commit().await.unwrap();
     AttestedMemoryChain {
+        bank_id,
         run_id: run_id.into(),
         snapshot_id: snapshot.id.clone(),
         parent_record_id: first.records[0].record_id.clone(),
@@ -3537,6 +3540,190 @@ async fn real_archive_preserves_formal_identity_across_ticket_compile_and_ga18()
     // 5) Post-archive: compile binding (`verify_typed_closure` & `read_typed_closure`),
     //    ticket verification (`status` & `verified_report_view_in_session`), and
     //    GA-18 cyclic rebuild MUST all pass and produce byte-identical `(schema, digest)`.
+    {
+        let mut session = fx.store.session().await.unwrap();
+        evo_engine::formal_authority::verify_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+            &before_closure,
+        )
+        .await
+        .unwrap();
+        let after_closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_closure.digest, before_closure.digest);
+        assert_eq!(after_closure.nodes, before_closure.nodes);
+        assert_eq!(after_closure.edges, before_closure.edges);
+
+        let after_ga18 = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &ticket_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_ga18.digest, before_ga18.digest);
+        assert_eq!(after_ga18.nodes, before_ga18.nodes);
+
+        let view = verified_report_view_in_session(&fx.evaluator, &mut session, fx.ticket_id())
+            .await
+            .unwrap();
+        assert_eq!(view.ticket_id, fx.ticket_id());
+        session.commit().await.unwrap();
+    }
+    let status = IndependentEvaluationControl::status(&fx.evaluator, &fx.store, fx.ticket_id())
+        .await
+        .unwrap();
+    let after_ticket_run = status
+        .ticket
+        .candidate_dependency_binding
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .unwrap();
+    assert_eq!(after_ticket_run.schema_version, closure_run.schema_version);
+    assert_eq!(after_ticket_run.content_digest, closure_run.content_digest);
+}
+
+/// Real `memory.cleanup.run` management entrypoint archiving preserves exact
+/// pre/post formal identity across compile binding, ticket verification, and
+/// independent evaluation (plan2:A1-17, plan2:AM-50).
+#[tokio::test]
+async fn real_memory_cleanup_run_archive_preserves_formal_identity_across_ticket_compile_and_ga18()
+{
+    use evo_engine::dispatch::{ManagementDispatcher, ManagementOutcome};
+    use evo_storage::ManagementJobState;
+
+    let fx = prepared(20, true).await;
+    let admin = Context::new("n", "admin", Role::Admin).unwrap();
+    let chain = install_attested_memory_chain(&fx, "svc-run-cleanup-cmd-parity").await;
+    add_edge(
+        &fx,
+        "artifact",
+        &fx.holdout.pair.candidate_digest,
+        "memory_record",
+        &chain.child_record_id,
+    )
+    .await;
+
+    // 1) Pre-archive compile closure (`read_typed_closure`).
+    let candidate_root = vec![("artifact".into(), fx.holdout.pair.candidate_digest.clone())];
+    let before_closure = {
+        let mut session = fx.store.session().await.unwrap();
+        let closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &candidate_root,
+        )
+        .await
+        .unwrap();
+        session.commit().await.unwrap();
+        closure
+    };
+    let closure_run = before_closure
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .expect("service run in compile closure");
+
+    // 2) Pre-archive ticket issuance, grading, and finalization.
+    let ticket = issue(&fx).await.unwrap();
+    let before_ticket_run = ticket
+        .candidate_dependency_binding
+        .as_ref()
+        .expect("candidate binding")
+        .nodes
+        .iter()
+        .find(|n| n.kind == "artifact" && n.id == chain.run_id)
+        .expect("service run in ticket binding")
+        .clone();
+    assert_eq!(before_ticket_run.schema_version, closure_run.schema_version);
+    assert_eq!(before_ticket_run.content_digest, closure_run.content_digest);
+
+    for index in 0..20 {
+        grade_target(&fx, &format!("r{index}"), "ok", "wrong", index + 1).await;
+    }
+    grade_target(&fx, "a0", "ok", "ok", 21).await;
+    let _formal = finalize(&fx).await;
+
+    let ticket_root = vec![(
+        "artifact".into(),
+        sid("evaluation_ticket_v2", fx.ticket_id()),
+    )];
+    let before_ga18 = {
+        let mut session = fx.store.session().await.unwrap();
+        let closure = evo_engine::formal_authority::read_typed_closure(
+            &mut session,
+            &fx.evaluator,
+            &ticket_root,
+        )
+        .await
+        .unwrap();
+        session.commit().await.unwrap();
+        closure
+    };
+
+    // 3) Archive through the real `memory.cleanup.run` management entrypoint.
+    let dispatcher = ManagementDispatcher::new(fx.store.clone(), vec![admin.clone()]).unwrap();
+    let ManagementOutcome::Job(job) = dispatcher
+        .execute(
+            &admin,
+            "memory.cleanup.run",
+            json!({
+                "request_key": "fdm-real-cleanup-archive-1",
+                "bank_id": chain.bank_id,
+                "receipt_retention_days": 30,
+                "run_archive_after_days": 30,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected async management job for memory.cleanup.run");
+    };
+    let done = {
+        let mut terminal = None;
+        for _ in 0..400 {
+            let current = dispatcher.status(&admin, &job.id).await.unwrap();
+            if matches!(
+                current.identity().state,
+                ManagementJobState::Succeeded
+                    | ManagementJobState::Failed
+                    | ManagementJobState::Blocked
+                    | ManagementJobState::Cancelled
+            ) {
+                terminal = Some(match current {
+                    evo_engine::dispatch::VersionedManagementJob::V2(j) => j,
+                    _ => panic!("expected V2 management job"),
+                });
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        terminal.expect("memory.cleanup.run job did not reach terminal state")
+    };
+    assert_eq!(done.state, ManagementJobState::Succeeded, "{done:?}");
+    let res_val = serde_json::to_value(done.result.as_ref().unwrap()).unwrap();
+    assert_eq!(res_val["runs_archived"], 1);
+
+    let archived_raw = raw(&fx, "artifact", &chain.run_id).await;
+    assert_eq!(
+        archived_raw["schema_version"],
+        json!(evo_storage::memory::run_archive::SERVICE_RUN_ARCHIVE_SCHEMA)
+    );
+    assert!(archived_raw.get("goal").is_none());
+    assert!(archived_raw.get("capabilities").is_none());
+
+    // 4) Post-archive: compile binding, GA-18 cyclic rebuild, verified report
+    //    view, and ticket status must all pass and match pre-archive byte-for-byte.
     {
         let mut session = fx.store.session().await.unwrap();
         evo_engine::formal_authority::verify_typed_closure(
@@ -3792,6 +3979,50 @@ async fn service_run_snapshot_refusals_and_named_release_code_leave_zero_writes(
         .await;
         add_edge(&fx, "artifact", &chain.snapshot_id, "release", "rel-edge-1").await;
         let _ = &admin;
+        let before = catalog(&fx).await;
+        let err = issue(&fx).await;
+        assert!(
+            matches!(
+                &err,
+                Err(Error::Conflict(code))
+                    if code == evo_engine::formal_authority::SERVICE_RUN_RELEASE_SNAPSHOT_UNSUPPORTED
+            ),
+            "{err:?}"
+        );
+        assert_eq!(catalog(&fx).await, before);
+    }
+
+    // (g) Snapshot with `release_id: None` and `bundle_digest: Some(...)` (no
+    //     outgoing `"release"` edge, valid Role::Host witness) is NOT a zero-skill
+    //     baseline and MUST also be refused with `service_run_release_snapshot_unsupported`
+    //     and zero writes (aligned with `step_control.rs` and `docs/known-limits.md`).
+    {
+        let fx = prepared(2, true).await;
+        let chain = install_attested_memory_chain(&fx, "snap-with-bundle-digest-only").await;
+        add_edge(
+            &fx,
+            "artifact",
+            &fx.holdout.pair.candidate_digest,
+            "memory_record",
+            &chain.child_record_id,
+        )
+        .await;
+        let mut snap = raw(&fx, "artifact", &chain.snapshot_id).await;
+        snap["release_id"] = Value::Null;
+        snap["bundle_digest"] = json!(d("bundle-only-1"));
+        write_raw(&fx, "artifact", &chain.snapshot_id, &snap).await;
+        {
+            let mut session = fx.store.session().await.unwrap();
+            let digest = evo_core::canonical_fingerprint(&snap).unwrap();
+            let operation = format!(
+                "formal.host.content.v1.{}",
+                evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id)).unwrap()
+            );
+            let entity =
+                evo_core::fingerprint(&("n", "artifact", &chain.snapshot_id, &digest)).unwrap();
+            session.audit(&host, &operation, &entity).await.unwrap();
+            session.commit().await.unwrap();
+        }
         let before = catalog(&fx).await;
         let err = issue(&fx).await;
         assert!(
