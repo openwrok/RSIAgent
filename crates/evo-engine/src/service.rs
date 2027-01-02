@@ -1268,21 +1268,11 @@ impl HostService {
             .await
     }
 
-    pub async fn record_application_with_attribution(
+    fn validate_application_evidence(
         &self,
-        caller: &Context,
-        run_id: &str,
-        evidence: TrustedHostExecutionEvidence,
-        attribution: Option<&evo_core::HostAttribution>,
-    ) -> Result<HostApplicationRecord> {
-        self.authorize_host_caller(caller)?;
-        if let Some(attr) = attribution {
-            attr.validate()?;
-        }
-        let _guard = self.application_lock.lock().await;
-        let snapshot =
-            ReleaseStore::validate_run_snapshot_live(&self.trusted_host, &self.store, run_id)
-                .await?;
+        snapshot: &crate::release_store::LoadedRunApplicationSnapshot,
+        evidence: &TrustedHostExecutionEvidence,
+    ) -> Result<(String, Option<AppliedReceipt>)> {
         let actual_request_digest =
             snapshot.applied_request_digest(&evidence.actual_request_material)?;
         if actual_request_digest != snapshot.request_digest
@@ -1324,21 +1314,43 @@ impl HostService {
                 None
             }
         };
+        Ok((actual_request_digest, expected_receipt))
+    }
+
+    pub async fn record_application_with_attribution(
+        &self,
+        caller: &Context,
+        run_id: &str,
+        evidence: TrustedHostExecutionEvidence,
+        attribution: Option<&evo_core::HostAttribution>,
+    ) -> Result<HostApplicationRecord> {
+        self.authorize_host_caller(caller)?;
+        if let Some(attr) = attribution {
+            attr.validate()?;
+        }
+        identifier(run_id)?;
+        let _guard = self.application_lock.lock().await;
         let id = format!("host-application-{run_id}");
         let mut session = self.store.session().await?;
-        let current_snapshot = ReleaseStore::validate_run_snapshot_live_in_session(
+        let snapshot = ReleaseStore::validate_run_snapshot_live_in_session(
             &self.trusted_host,
             &mut session,
             run_id,
         )
         .await?;
-        if fingerprint(&current_snapshot)? != fingerprint(&snapshot)? {
-            return Err(Error::Conflict("frozen run snapshot changed".into()));
-        }
+        crate::revocation_gate::ensure_dependencies_live(
+            &self.trusted_host,
+            &mut session,
+            &[(SERVICE_RUN_KIND.into(), run_id.into())],
+            "host application",
+        )
+        .await?;
         if let Some(existing) = session
             .get::<HostApplicationRecord>(&self.trusted_host, "receipt", &id)
             .await?
         {
+            let (actual_request_digest, expected_receipt) =
+                self.validate_application_evidence(&snapshot, &evidence)?;
             let same = existing.actual_request_digest == actual_request_digest
                 && existing.execution_receipt_id == evidence.execution_receipt_id
                 && fingerprint(&existing.receipt)? == fingerprint(&expected_receipt)?;
@@ -1357,6 +1369,16 @@ impl HostService {
                 "run application already recorded with different evidence".into(),
             ));
         }
+        if let Some(archived) = session
+            .valid_archived_service_run(&self.trusted_host, run_id)
+            .await?
+        {
+            if snapshot.id != archived.snapshot_id {
+                return Err(Error::Conflict("service run snapshot differs".into()));
+            }
+            return Err(Error::Conflict("run_archived".into()));
+        }
+        self.validate_application_evidence(&snapshot, &evidence)?;
         session.commit().await?;
         ReleaseStore::record_applied_request_with_attribution(
             &self.trusted_host,

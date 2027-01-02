@@ -205,6 +205,18 @@ class RevocationResidueDoc(unittest.TestCase):
                 text,
             )
             self.assertIn("fresh backup", text.lower())
+        self.assertIn(
+            "in a namespace that has no revocation watermark, restoring an older pre-archive backup brings the erased service-run bodies back.",
+            ops.lower(),
+        )
+        self.assertIn(
+            "older pre-archive backup files themselves still contain the original unarchived service-run text and must be deleted manually.",
+            ops.lower(),
+        )
+        self.assertIn(
+            "verify the machine clock before running service-run archiving, because a clock set forward will archive service runs prematurely.",
+            ops.lower(),
+        )
 
     def test_a_lost_or_foreign_name_is_seen(self):
         for old, new in [
@@ -248,9 +260,18 @@ class RevocationResidueDoc(unittest.TestCase):
         self.assertIn("`run_archive_after_days`", body)
         self.assertIn("irreversibly rewrites", body)
         self.assertIn("HTTP `410` `run_archived`", body)
+        self.assertIn("new `record_application` (`/v1/host/application`) calls", body)
+        self.assertIn("pre-archive `record_application` and `ingest_trace` identical replays still return `200`", body)
         self.assertIn("HTTP `409` `service_run_archive_capacity_exceeded`", body)
         self.assertIn("8.87 ms median and 46.28 ms max", body)
-        self.assertIn("0.96 ms P50, 20.67 ms P95, 20.67 ms P99, and 21.67 ms max", body)
+        self.assertIn(
+            "queue-wait (`write_session` acquisition) 0.30 ms P50, 45.07 ms P95, 129.08 ms P99, and 170.71 ms max",
+            body,
+        )
+        self.assertIn(
+            "lock-hold (`ingest_memory_trace` + `commit`) 0.91 ms P50, 3.04 ms P95, 6.89 ms P99, and 11.23 ms max",
+            body,
+        )
         self.assertIn(
             "Each receipt-cleanup page (up to 500 deleted rows) holds the single SQLite write transaction open across deleting the page from `memory_recall_receipts`, appending and `fsync`-ing `exports/cleanup-<job_id>.jsonl` and `exports/`, and committing SQLite",
             body,
