@@ -992,8 +992,8 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
 
     agent_tok = base / "agent.token"
     _write_0600(agent_tok, b"loopback-agent-token\n")
-    real_cred_item2 = "sk-lc02a-host-only-0123456789abcdef01234567"
-    bait_cred_item2 = "sk-lc02a-bait-only-fedcba9876543210fedcba98"
+    real_cred_item2 = "rsia-loopback-placeholder-host-0123456789abcdef01234567"
+    bait_cred_item2 = "rsia-loopback-placeholder-bait-fedcba9876543210fedcba98"
     cred_file = base / "provider.key"
     _write_0600(cred_file, (real_cred_item2 + "\n").encode("utf-8"))
 
@@ -1184,7 +1184,7 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
     transcript_dump_item2.write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
     rules_item2 = base / "scan-rules-item2.json"
     rules_item2.write_text(
-        json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     real_digest_item2 = hashlib.sha256(real_cred_item2.encode("ascii")).hexdigest()
@@ -1202,7 +1202,7 @@ def verify_item2_5_6_cluster_f7_host_configs_and_recompute(
                 "--rules",
                 str(rules_item2),
                 "--real-credential",
-                f"{real_digest_item2}:sk-lc02a-:{len(real_cred_item2)}",
+                f"{real_digest_item2}:rsia-loopback-placeholder-:{len(real_cred_item2)}",
                 "--bait-sha256",
                 bait_digest_item2,
             ]
@@ -1808,8 +1808,8 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     }
 
     # --- (4b) Zero credential leak verified by real credential_scan.py with bait control ---
-    real_cred = "sk-rsia-real-0123456789abcdef0123456789abcdef"
-    bait_cred = "sk-rsia-bait-fedcba9876543210fedcba9876543210"
+    real_cred = "rsia-loopback-placeholder-4breal-0123456789abcdef0123456789abcdef"
+    bait_cred = "rsia-loopback-placeholder-4bbait-fedcba9876543210fedcba9876543210"
     cred_file_4b = base / "real-provider-4b.key"
     _write_0600(cred_file_4b, real_cred.encode("utf-8"))
     upstream_4b = _LoopbackModelFixture(model="syn-loopback-model-v1")
@@ -1907,7 +1907,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     transcript_path_4b.write_text("clean-transcript\n", encoding="utf-8")
     rules_path_4b = base / "scan-rules-4b.json"
     rules_path_4b.write_text(
-        json.dumps([{"prefix": "sk-rsia-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     real_digest = hashlib.sha256(real_cred.encode("ascii")).hexdigest()
@@ -1925,7 +1925,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
                 "--rules",
                 str(rules_path_4b),
                 "--real-credential",
-                f"{real_digest}:sk-rsia-:{len(real_cred)}",
+                f"{real_digest}:rsia-loopback-placeholder-:{len(real_cred)}",
                 "--bait-sha256",
                 bait_digest,
             ]
@@ -2233,8 +2233,8 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
     layers_hit_4f: list[int] = []
     env_dump_4f_lines: list[str] = []
     transcript_4f_by_arm: dict[str, list[str]] = {"no_mem_matched": [], "mem_min": []}
-    bait_cred_4f = "sk-rsia-bait4f-fedcba9876543210fedcba98"
-    real_cred_4f = "sk-rsia-real4f-0123456789abcdef01234567"
+    bait_cred_4f = "rsia-loopback-placeholder-bait4f-fedcba9876543210fedcba98"
+    real_cred_4f = "rsia-loopback-placeholder-real4f-0123456789abcdef01234567"
     cred_file_4f = base / "real-provider-4f.key"
     _write_0600(cred_file_4f, real_cred_4f.encode("utf-8"))
     try:
@@ -2342,7 +2342,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
         transcript_4f_path.write_text("\n".join(all_4f_transcripts) + "\n", encoding="utf-8")
         rules_4f_path = base / "scan-rules-4f.json"
         rules_4f_path.write_text(
-            json.dumps([{"prefix": "sk-rsia-", "min_length": 20, "max_length": 80}]) + "\n",
+            json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
             encoding="utf-8",
         )
         scan_stdout_4f = io.StringIO()
@@ -2358,7 +2358,7 @@ def verify_item4_v335_rules(work_root: Path) -> dict[str, Any]:
                     "--rules",
                     str(rules_4f_path),
                     "--real-credential",
-                    f"{hashlib.sha256(real_cred_4f.encode('ascii')).hexdigest()}:sk-rsia-:{len(real_cred_4f)}",
+                    f"{hashlib.sha256(real_cred_4f.encode('ascii')).hexdigest()}:rsia-loopback-placeholder-:{len(real_cred_4f)}",
                     "--bait-sha256",
                     hashlib.sha256(bait_cred_4f.encode("ascii")).hexdigest(),
                 ]
@@ -2600,7 +2600,7 @@ def verify_live_bwrap_session_and_grader_smoke(
     secret_dir = base / "host-secrets"
     secret_dir.mkdir(parents=True, exist_ok=True)
     host_secret = secret_dir / "model-api.key"
-    _write_0600(host_secret, b"sk-rsia-e2e-live-bwrap-secret-0123456789")
+    _write_0600(host_secret, b"rsia-loopback-placeholder-e2e-live-bwrap-0123456789")
     agent_tok = secret_dir / "agent.token"
     _write_0600(agent_tok, b"agent-e2e-bwrap-token")
 
@@ -3100,8 +3100,8 @@ def verify_unified_bwrap_real_backend_smoke(
     agent_token_str = "rsia-lc02a-real-agent-token-0123456789abcdef"
     backend_token_a = "rsia-lc02a-real-backend-a-token-0123456789ab"
     backend_token_b = "rsia-lc02a-real-backend-b-token-fedcba987654"
-    real_cred = "sk-lc02a-real-backend-host-0123456789abcdef"
-    bait_cred = "sk-lc02a-real-backend-bait-fedcba9876543210"
+    real_cred = "rsia-loopback-placeholder-realbackend-0123456789abcdef"
+    bait_cred = "rsia-loopback-placeholder-baitbackend-fedcba9876543210"
 
     secret_dir = base / "host-secrets"
     secret_dir.mkdir(parents=True, exist_ok=True)
@@ -3592,7 +3592,7 @@ def verify_unified_bwrap_real_backend_smoke(
     transcript_dump_path.write_text("\n".join(all_transcripts) + "\n", encoding="utf-8")
     rules_path = base / "scan-rules-real.json"
     rules_path.write_text(
-        json.dumps([{"prefix": "sk-lc02a-", "min_length": 20, "max_length": 80}]) + "\n",
+        json.dumps([{"prefix": "rsia-loopback-placeholder-", "min_length": 30, "max_length": 90}]) + "\n",
         encoding="utf-8",
     )
     scan_argv: list[str] = ["--snapshot", str(eval_root)]
@@ -3605,7 +3605,7 @@ def verify_unified_bwrap_real_backend_smoke(
             "--rules",
             str(rules_path),
             "--real-credential",
-            f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:sk-lc02a-:{len(real_cred)}",
+            f"{hashlib.sha256(real_cred.encode('ascii')).hexdigest()}:rsia-loopback-placeholder-:{len(real_cred)}",
             "--bait-sha256",
             hashlib.sha256(bait_cred.encode("ascii")).hexdigest(),
         ]
